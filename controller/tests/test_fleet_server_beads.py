@@ -22,7 +22,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fleet import beads, server_beads
+from fleet import beads, isolation, server_beads
 from vapula import config as vapula_config, coordclaims, handoff_runner, handoff_opencode, handoff_local, handoff_service, server as vapula_server
 from vapula.store import Store
 from real_bd import native_bd
@@ -775,6 +775,12 @@ class RealServerTests(_RealServerCase):
         if not shutil.which("docker") or subprocess.run(
                 ["docker", "image", "inspect", image], capture_output=True, timeout=15).returncode:
             self.skipTest("local pinned OpenCode v2 handoff image required")
+        if subprocess.run(["docker", "image", "inspect", "python:3.13-slim"],
+                          capture_output=True, timeout=15).returncode:
+            self.skipTest("local Python handoff and verifier image required")
+        verifier = patch.object(isolation, "IMAGE", "python:3.13-slim")
+        verifier.start()
+        self.addCleanup(verifier.stop)
         with self.as_stub(0):
             bead_id = server_beads.run("itest", ["create", "Local API handoff", "--silent"]).strip()
             server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
