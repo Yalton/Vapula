@@ -21,7 +21,7 @@ the caller's token to the existing Beelze API, which applies scopes, policy,
 attribution and budgets. The sidecar listens only on ancillabox loopback.
 
 On devhost, verify the `fleet-workers` Docker bridge gateway is `172.20.0.1`
-and establish SSH host-key trust for `ancilla-box` before enabling
+and establish SSH host-key trust for `192.168.1.212` before enabling
 `agent-fleet-beelze-tunnel.service`. The tunnel binds that bridge gateway and
 forwards to ancillabox loopback port 18081. Change both the service bind and
 MCP URL if the bridge gateway differs. Restart `agent-fleet-scan.service` and
