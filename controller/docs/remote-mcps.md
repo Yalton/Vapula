@@ -26,6 +26,8 @@ and establish SSH host-key trust for `192.168.1.212` before enabling
 forwards to ancillabox loopback port 18081. Change both the service bind and
 MCP URL if the bridge gateway differs. Restart `agent-fleet-scan.service` and
 `vapula.service` after updating `mcp.env`; new workers receive the credentials.
+The tunnel uses `~/.ssh/fleet-beelze-tunnel`, whose public key on ancillabox
+should be limited to forwarding to `127.0.0.1:18081`.
 
 Normal local and Codex agents use OpenCode; Claude agents use Claude Code.
 Vapula's service-owned local OpenCode path uses the same registrations. The
