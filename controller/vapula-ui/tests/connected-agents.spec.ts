@@ -11,6 +11,13 @@ test("connected agents are separate from named contacts and follow the live rost
     lastHeartbeatAt: 1000, expiresAt: 1030,
   }));
   await page.route("**/api/coordination/agents", (route) => route.fulfill({ json: rows }));
+  await page.route("**/api/coordination/beads", (route) => route.fulfill({ json: { repositories: [
+    { repository: "yalt/repo-a", state: "ok",
+      ready: [{ beadId: "repo-a-1", title: "Parse headers", status: "open", assignee: null, priority: 1 }],
+      inProgress: [{ beadId: "repo-a-2", title: "Fix lexer", status: "in_progress", assignee: "alice", priority: 2 }] },
+    { repository: "yalt/repo-b", state: "unavailable", ready: [], inProgress: [] },
+    { repository: "yalt/repo-c", state: "not-enrolled", ready: [], inProgress: [] },
+  ] } }));
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");
   await page.getByRole("button", { name: "Sign in" }).click();
@@ -22,6 +29,13 @@ test("connected agents are separate from named contacts and follow the live rost
     await expect(page.getByRole("region", { name: repo })).toBeVisible();
   }
   await expect(page.getByText("same-principal", { exact: true })).toHaveCount(3);
+  const repoA = page.getByRole("region", { name: "yalt/repo-a" });
+  await expect(repoA.getByText("Ready (1)")).toBeVisible();
+  await expect(repoA.getByText("In progress (1)")).toBeVisible();
+  await expect(repoA.getByRole("listitem").filter({ hasText: "repo-a-2" })).toContainText("alice");
+  await expect(repoA.getByRole("listitem").filter({ hasText: "repo-a-1" })).toContainText("P1");
+  await expect(page.getByRole("region", { name: "yalt/repo-b" })).toContainText("Could not read this repository's Beads.");
+  await expect(page.getByRole("region", { name: "yalt/repo-c" })).toContainText("No shared Beads database");
   await expect(page.getByText("Working on: vap-123")).toContainText("reported");
   await expect(page.getByText("opencode 2.0.32 · gemini · model")).toBeVisible();
   await expect(page.locator("article").first().getByText("Capabilities")).toContainText("adapter reported");

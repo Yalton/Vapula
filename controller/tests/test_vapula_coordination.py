@@ -558,6 +558,51 @@ class SharedBeadsApiTests(unittest.TestCase):
         )))
         self.app.engine.git.settings.return_value = {"beads": {"database": "watchtower"}}
 
+    def test_owner_lists_remaining_beads_for_each_connected_repository(self):
+        self.register("owner")
+        self.register("peer", token=PEER_TOKEN)
+        self.register("elsewhere", repo="yalt/other")
+        ready = [{"id": "watchtower-1", "title": "Parser", "status": "open", "priority": 1}]
+        working = [{"id": "watchtower-2", "title": "Lexer", "status": "in_progress", "priority": 2,
+                    "assignee": "alice"}]
+
+        def bd(database, args):
+            self.assertEqual(database, "watchtower")
+            return ready if args[0] == "ready" else working
+
+        self.app.engine.git.settings.side_effect = lambda repo: (
+            {"beads": {"database": "watchtower"}} if repo == "yalt/watchtower" else {})
+        self.assertEqual(self.call("GET", "/api/coordination/beads")[0], 401)
+        with patch("vapula.server.server_beads.run_existing_json", side_effect=bd) as read:
+            status, body = self.call("GET", "/api/coordination/beads", cookie=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["repositories"], [
+            {"repository": "yalt/other", "state": "not-enrolled", "ready": [], "inProgress": []},
+            {"repository": "yalt/watchtower", "state": "ok",
+             "ready": [{"beadId": "watchtower-1", "title": "Parser", "status": "open",
+                        "assignee": None, "priority": 1}],
+             "inProgress": [{"beadId": "watchtower-2", "title": "Lexer", "status": "in_progress",
+                             "assignee": "alice", "priority": 2}]}])
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(read.call_args_list[1].args[1], ["list", "--status", "in_progress"])
+
+    def test_owner_beads_report_a_read_failure_not_an_empty_list(self):
+        self.register("owner")
+        for failure, state in ((server.server_beads.Unreachable, "unavailable"),
+                               (TimeoutError, "unavailable"),
+                               (server.server_beads.NotEnrolled, "not-enrolled")):
+            with patch("vapula.server.server_beads.run_existing_json", side_effect=failure):
+                self.assertEqual(self.call("GET", "/api/coordination/beads", cookie=True)[1]["repositories"],
+                                 [{"repository": "yalt/watchtower", "state": state, "ready": [],
+                                   "inProgress": []}])
+        with patch("vapula.server.server_beads.run_existing_json", return_value=[{"title": "no id"}]):
+            self.assertEqual(self.call("GET", "/api/coordination/beads", cookie=True)[1]
+                             ["repositories"][0]["state"], "unavailable")
+
+    def test_owner_beads_hidden_when_coordination_is_disabled(self):
+        self.app.cfg = Config((), (), "x:y", 2)
+        self.assertEqual(self.call("GET", "/api/coordination/beads", cookie=True)[0], 404)
+
     def test_claim_requires_scope_matching_session_repository_and_enrollment(self):
         _, owner = self.register("owner")
         _, peer = self.register("peer", token=PEER_TOKEN)

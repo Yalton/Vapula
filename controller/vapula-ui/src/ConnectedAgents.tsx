@@ -1,6 +1,43 @@
-import { ConnectedAgent } from "./api";
+import { useEffect, useState } from "react";
+import { api, ConnectedAgent, RepoBead, RepoBeads } from "./api";
+
+function BeadRow({ bead }: { bead: RepoBead }) {
+  return <li className="flex gap-2 truncate">
+    <span className="text-slate-500">{bead.priority === null ? "" : `P${bead.priority}`}</span>
+    <span className="text-slate-300">{bead.beadId}</span>
+    <span className="truncate">{bead.title}</span>
+    {bead.assignee && <span className="text-slate-500">· {bead.assignee}</span>}
+  </li>;
+}
+
+function RemainingBeads({ beads }: { beads: RepoBeads | undefined }) {
+  if (!beads) return null;
+  if (beads.state === "not-enrolled") return <p className="mt-3 text-xs text-slate-500">No shared Beads database for this repository.</p>;
+  if (beads.state !== "ok") return <p className="mt-3 text-xs text-amber-200">Could not read this repository's Beads.</p>;
+  return <div className="mt-3 grid gap-3 text-xs text-slate-400 md:grid-cols-2" aria-label={`${beads.repository} beads`}>
+    <div>
+      <div className="font-semibold text-slate-300">In progress ({beads.inProgress.length})</div>
+      <ul className="mt-1 space-y-1">{beads.inProgress.map((bead) => <BeadRow key={bead.beadId} bead={bead} />)}</ul>
+    </div>
+    <div>
+      <div className="font-semibold text-slate-300">Ready ({beads.ready.length})</div>
+      <ul className="mt-1 space-y-1">{beads.ready.map((bead) => <BeadRow key={bead.beadId} bead={bead} />)}</ul>
+    </div>
+  </div>;
+}
 
 export function ConnectedAgents({ agents, error }: { agents: ConnectedAgent[]; error: string }) {
+  // Each refresh runs bd against every connected repository, so it polls slower than the roster.
+  const [beads, setBeads] = useState<Map<string, RepoBeads>>(new Map());
+  useEffect(() => {
+    let active = true;
+    const refresh = () => api.connectedBeads().then((body) => {
+      if (active) setBeads(new Map(body.repositories.map((repo) => [repo.repository, repo])));
+    }).catch(() => undefined);
+    refresh();
+    const timer = window.setInterval(refresh, 30000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
   const byRepo = new Map<string, ConnectedAgent[]>();
   for (const agent of agents) {
     const repo = agent.repository ?? "No repository";
@@ -36,6 +73,7 @@ export function ConnectedAgents({ agents, error }: { agents: ConnectedAgent[]; e
               <p className="mt-3 text-[11px] text-slate-500">Session {agent.sessionId}</p>
             </article>)}
           </div>
+          <RemainingBeads beads={beads.get(repo)} />
         </section>)}
     </div>
   </main>;
