@@ -91,6 +91,11 @@ add the idle handler under `Interrupt` too. For Antigravity, add them to the
 script at a stable path outside a temporary Git worktree. A hook never prints
 the principal or session credential into model context.
 
+At registration the hook also sends `beadsDatabase`, the `dolt_database`
+named by the checkout's `.beads/metadata.json` (the main checkout's for a
+linked worktree) when it uses a Beads server. The owner's agents page lists a
+repository's Beads from it when the repository has no fleet enrollment.
+
 A session reports no Bead until it claims one. Run `hook.py tool RUNTIME`
 after each shell tool call; it reads the command and records the Bead that
 `bd update <id> --claim` (or `bd update --claim <id>`) names for this harness

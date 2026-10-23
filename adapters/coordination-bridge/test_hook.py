@@ -214,10 +214,50 @@ class HookTests(unittest.TestCase):
                                        "modelName": "gemini-test"})
             path = hook.state_path("antigravity", "conversation-one", 42)
         state = json.loads(path.read_text())
-        self.assertEqual((state["ownerPid"], state["repository"], state["model"]),
-                         (42, "yalt/Vapula", "gemini-test"))
+        self.assertEqual((state["ownerPid"], state["repository"], state["model"], state["beadsDatabase"]),
+                         (42, "yalt/Vapula", "gemini-test", None))
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(spawn.call_args.args[0][-2:], ["watch", str(path)])
+
+    def test_beads_database_comes_from_the_checkout_shared_server_settings(self):
+        main = self.root / "main"
+        subprocess.run(["git", "init", "-q", str(main)], check=True)
+        subprocess.run(["git", "-C", str(main), "commit", "-q", "--allow-empty", "-m", "x"], check=True,
+                       env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
+                            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"})
+        (main / ".beads").mkdir()
+        metadata = main / ".beads" / "metadata.json"
+        metadata.write_text(json.dumps({"backend": "dolt", "dolt_mode": "server", "dolt_database": "vap"}))
+        (main / "sub").mkdir()
+        self.assertEqual(hook.beads_database(str(main / "sub")), "vap")
+        # A linked worktree has no .beads of its own; bd uses the main checkout's.
+        worktree = self.root / "linked"
+        subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", str(worktree)], check=True)
+        self.assertEqual(hook.beads_database(str(worktree)), "vap")
+        for value in ({"dolt_mode": "embedded", "dolt_database": "vap"},
+                      {"dolt_mode": "server", "dolt_database": "Bad Name"}, ["vap"]):
+            metadata.write_text(json.dumps(value))
+            self.assertIsNone(hook.beads_database(str(main)))
+        metadata.write_text("{not json")
+        self.assertIsNone(hook.beads_database(str(main)))
+        self.assertIsNone(hook.beads_database(str(self.root)))
+        self.assertIsNone(hook.beads_database(None))
+
+    def test_registration_sends_the_reported_beads_database(self):
+        with patch.dict(os.environ, self.env):
+            path = hook.state_path("claude-code", "with-beads", os.getpid())
+        bridge.save_state(path, {
+            "ownerPid": os.getpid(), "ownerBirth": hook.process_record(os.getpid())[1],
+            "runtime": "claude-code", "instanceId": "claude-code:db", "repository": "yalt/Vapula",
+            "model": "claude-test", "beadsDatabase": "vap"})
+        child = subprocess.Popen([sys.executable, str(Path(hook.__file__)), "watch", str(path)],
+                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(child.kill)
+        self.addCleanup(child.wait)
+        self.until(lambda: any(e[0] == "register" for e in self.events))
+        self.assertEqual(self.events[0][1]["beadsDatabase"], "vap")
+        path.with_suffix(".stop").touch()
+        self.assertEqual(child.wait(timeout=4), 0)
 
     def test_missing_model_uses_server_accepted_value(self):
         with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=(42, "birth")), \

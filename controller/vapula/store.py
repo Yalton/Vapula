@@ -162,6 +162,7 @@ CREATE TABLE IF NOT EXISTS coordination_sessions (
   generation INTEGER NOT NULL, token_hash TEXT NOT NULL UNIQUE, credential_hash TEXT NOT NULL,
   runtime TEXT NOT NULL, model_provider TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT '',
   repo TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', bead_id TEXT NOT NULL DEFAULT '',
+  beads_database TEXT NOT NULL DEFAULT '',
   capabilities_json TEXT NOT NULL DEFAULT '{}', started_at REAL NOT NULL, last_heartbeat_at REAL NOT NULL,
   expires_at REAL NOT NULL, ended_at REAL,
   UNIQUE (principal_id, instance_id, generation));
@@ -242,6 +243,8 @@ BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
                 "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed", "last_failure"}
 MIGRATIONS = {
+    # The shared-server Beads database a session says its repository uses (vap-fywr).
+    "coordination_sessions": {"beads_database": "TEXT NOT NULL DEFAULT ''"},
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
                 "bead_seq": "INTEGER NOT NULL DEFAULT 0",
                 # Job API: which client asked, its own reference, where to report back.
@@ -607,7 +610,7 @@ class Store:
             return [dict(r) for r in db.execute(sql, args).fetchall()]
 
     def coordination_register(self, principal_id, credential_hash, instance_id, runtime, model_provider,
-                              model_id, repo, capabilities, *, clock, lease):
+                              model_id, repo, capabilities, *, clock, lease, beads_database=""):
         """Replace this runtime instance's old connection and issue a fresh fenced session."""
         session_id = f"cs-{secrets.token_hex(12)}"
         token = f"vcs_{secrets.token_urlsafe(32)}"
@@ -622,9 +625,11 @@ class Store:
                        "AND ended_at IS NULL", (at, principal_id, instance_id))
             db.execute("INSERT INTO coordination_sessions (id, principal_id, instance_id, generation, token_hash, "
                        "credential_hash, runtime, model_provider, model_id, repo, capabilities_json, "
-                       "started_at, last_heartbeat_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       "started_at, last_heartbeat_at, expires_at, beads_database) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (session_id, principal_id, instance_id, generation, digest, credential_hash, runtime,
-                        model_provider, model_id, repo, json.dumps(capabilities), at, at, at + lease))
+                        model_provider, model_id, repo, json.dumps(capabilities), at, at, at + lease,
+                        beads_database))
         return {"sessionId": session_id, "sessionToken": token, "generation": generation}
 
     def coordination_session(self, token_hash, *, at):

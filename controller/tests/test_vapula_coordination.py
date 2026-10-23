@@ -599,6 +599,48 @@ class SharedBeadsApiTests(unittest.TestCase):
             self.assertEqual(self.call("GET", "/api/coordination/beads", cookie=True)[1]
                              ["repositories"][0]["state"], "unavailable")
 
+    def test_owner_beads_fall_back_to_the_database_sessions_report(self):
+        # yalt/Vapula keeps its Beads on the shared server without fleet intake (vap-fywr).
+        self.app.engine.git.settings.side_effect = lambda repo: {}
+        body = lambda instance, database: {
+            "schemaVersion": 1, "instanceId": instance, "runtime": "claude-code", "repository": "yalt/watchtower",
+            **({"beadsDatabase": database} if database is not None else {})}
+        for instance, database in (("a", "watchtower"), ("b", None), ("c", "watchtower")):
+            self.assertEqual(self.call("POST", "/api/v1/coordination/sessions", PRINCIPAL_TOKEN,
+                                       body(instance, database))[0], 201)
+        with patch("vapula.server.server_beads.run_existing_json", return_value=[]) as read:
+            repos = self.call("GET", "/api/coordination/beads", cookie=True)[1]["repositories"]
+        self.assertEqual(repos, [{"repository": "yalt/watchtower", "state": "ok", "ready": [], "inProgress": []}])
+        self.assertEqual({call.args[0] for call in read.call_args_list}, {"watchtower"})
+        # A reported database that does not exist on the shared server is not trusted.
+        with patch("vapula.server.server_beads.run_existing_json", side_effect=server.server_beads.NotEnrolled):
+            self.assertEqual(self.call("GET", "/api/coordination/beads", cookie=True)[1]["repositories"][0]
+                             ["state"], "not-enrolled")
+        # Sessions that disagree are shown as such: the page never picks one.
+        self.call("POST", "/api/v1/coordination/sessions", PRINCIPAL_TOKEN, body("d", "other"))
+        with patch("vapula.server.server_beads.run_existing_json") as read:
+            repos = self.call("GET", "/api/coordination/beads", cookie=True)[1]["repositories"]
+        read.assert_not_called()
+        self.assertEqual(repos, [{"repository": "yalt/watchtower", "state": "conflict", "ready": [],
+                                  "inProgress": [], "databases": ["other", "watchtower"]}])
+
+    def test_fleet_enrollment_wins_over_a_reported_database(self):
+        self.call("POST", "/api/v1/coordination/sessions", PRINCIPAL_TOKEN, {
+            "schemaVersion": 1, "instanceId": "a", "runtime": "claude-code", "repository": "yalt/watchtower",
+            "beadsDatabase": "other"})
+        with patch("vapula.server.server_beads.run_existing_json", return_value=[]) as read:
+            self.assertEqual(self.call("GET", "/api/coordination/beads", cookie=True)[1]["repositories"][0]
+                             ["state"], "ok")
+        self.assertEqual({call.args[0] for call in read.call_args_list}, {"watchtower"})
+
+    def test_a_malformed_reported_database_is_refused(self):
+        for value in ("has space", "x" * 200, 7, "../vap", None):
+            with self.subTest(value=value):
+                status, _ = self.call("POST", "/api/v1/coordination/sessions", PRINCIPAL_TOKEN, {
+                    "schemaVersion": 1, "instanceId": "a", "runtime": "claude-code",
+                    "repository": "yalt/watchtower", "beadsDatabase": value})
+                self.assertEqual(status, 400)
+
     def test_owner_beads_hidden_when_coordination_is_disabled(self):
         self.app.cfg = Config((), (), "x:y", 2)
         self.assertEqual(self.call("GET", "/api/coordination/beads", cookie=True)[0], 404)
