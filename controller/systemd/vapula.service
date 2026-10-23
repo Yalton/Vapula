@@ -23,6 +23,7 @@ EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 EnvironmentFile=-%h/.config/agent-fleet/search.env
 # Written by deploy.sh once the read-only Gitea catalog answers (fleet-catalog.service).
 EnvironmentFile=-%h/.config/agent-fleet/catalog.env
+EnvironmentFile=-%h/.config/agent-fleet/mcp.env
 # The firewall comes first: without it a fleet worker could reach port 8800.
 ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/vapula-firewall
 ExecStart=%h/agent-fleet/vapula-venv/bin/python -u -m vapula

@@ -2226,7 +2226,8 @@ class TierRuntimeTests(unittest.TestCase):
         opencode, claude = self._launch("local")
         local = scan.FLEET_SETTINGS.engine_for(scan.FLEET_SETTINGS.agent("local"), "local")
         self.assertEqual(opencode.call_args.kwargs, {"name": opencode.call_args.kwargs["name"],
-                                                     "model": local.model, "base_url": local.endpoint})
+                                                     "model": local.model, "base_url": local.endpoint,
+                                                     "agent_id": "local"})
         claude.assert_not_called()
 
     def test_without_fleet_settings_nothing_launches(self):

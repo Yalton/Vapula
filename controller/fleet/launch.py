@@ -57,7 +57,7 @@ def launched_model(tier, engine):
 
 
 def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=None,
-          claude_state=None, read_only=False, writable=(), engine=None, team_token=None):
+          claude_state=None, read_only=False, writable=(), engine=None, team_token=None, agent_id=None):
     """Launch one isolated worker; return it with its broker token ("" for local).
 
     Local (any non-subscription tier) and codex workers serve OpenCode
@@ -89,6 +89,8 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
     # Passed only when set, so worker launches call the runtimes exactly as before.
     limits = {"read_only": True, "writable": writable_names(writable)} if read_only else {}
     models = _engine_args(tier, engine)
+    if agent_id:
+        models["agent_id"] = agent_id
     if team_token:
         models["team_token"] = team_token
     # Imported per call: opencode_worker imports this module.

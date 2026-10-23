@@ -893,7 +893,7 @@ class TeamRunner:
             # Team workers are one turn each: never resumed, so no Claude session is kept.
             worker = self.e.spawn(attempt_id, workdir, name, prompt, provider, resolved, settings,
                                   use_opencode=use_opencode, resumable=False, read_only=read_only,
-                                  writable=writable, team_token=team_token)
+                                  writable=writable, team_token=team_token, agent_id=agent)
         except Exception as exc:  # noqa: BLE001 - the caller decides what a failed start means
             self.no_agent = isinstance(exc, launch.MissingAgentEngine)
             if team_token and team_token in str(exc):  # the reason is stored and shown

@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 
+from fleet import remote_mcp
+
 # Why a permission request was refused; the model reads it as the tool error.
 # Replying with a message lets the turn continue instead of stopping it.
 REJECT_MESSAGE = ("No one can approve permission requests in this headless worker. "
@@ -125,7 +127,7 @@ def mcp_servers() -> dict:
 
 def local_model_config(
     model_id: str, base_url: str, *, context_tokens: int, output_tokens: int,
-    api_key: str | None = None, team_token: str | None = None,
+    api_key: str | None = None, team_token: str | None = None, agent_id: str | None = None,
 ) -> str:
     """Return OPENCODE_CONFIG_CONTENT for a model behind Ollama or Headroom.
 
@@ -151,5 +153,6 @@ def local_model_config(
             }
         },
         "permission": headless_permission(),
-        "mcp": {**mcp_servers(), **search_mcp(), **team_mcp(team_token)},
+        "mcp": {**mcp_servers(), **search_mcp(), **team_mcp(team_token),
+                **remote_mcp.servers(agent_id, harness="opencode")},
     })

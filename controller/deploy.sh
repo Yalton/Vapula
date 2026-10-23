@@ -392,9 +392,11 @@ ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fle
 # state. Restored last, to its pre-deploy state: image and broker exist.
 scp "$SRC/systemd/agent-fleet-scan.service" "$HOST:/tmp/agent-fleet-scan.service"
 scp "$SRC/systemd/agent-fleet-scan.timer" "$HOST:/tmp/agent-fleet-scan.timer"
+scp "$SRC/systemd/agent-fleet-beelze-tunnel.service" "$HOST:/tmp/agent-fleet-beelze-tunnel.service"
 ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/systemd/user/agent-fleet-scan.service \
   && install -m 0644 /tmp/agent-fleet-scan.timer \$HOME/.config/systemd/user/agent-fleet-scan.timer \
-  && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer \
+  && install -m 0644 /tmp/agent-fleet-beelze-tunnel.service \$HOME/.config/systemd/user/agent-fleet-beelze-tunnel.service \
+  && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer /tmp/agent-fleet-beelze-tunnel.service \
   && systemctl --user daemon-reload \
   && ${scan_timer_restore}"
 if [ "$scan_timer_state" != new ] && [ "${scan_timer_state#* }" = inactive ]; then

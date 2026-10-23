@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 
 from fleet import broker_client, isolation, launch, usage
+from fleet import remote_mcp
 from fleet import settings as fleet_settings
 from fleet.harness_contract import stable_event_id
 from fleet.opencode_config import (REJECT_MESSAGE, SEARCH_MCP_NAME, TEAM_MCP_NAME, TEAM_TOOLS, headless_permission,
@@ -83,7 +84,8 @@ def read_only_permission(writable: tuple[str, ...] = (), *, local: bool = False,
 
 def config(provider: str = "local", token: str | None = None, *, read_only: bool = False,
            writable: tuple[str, ...] = (), model: str | None = None,
-           base_url: str | None = None, team_token: str | None = None) -> tuple[str, dict]:
+           base_url: str | None = None, team_token: str | None = None,
+           agent_id: str | None = None) -> tuple[str, dict]:
     """OPENCODE_CONFIG_CONTENT and the prompt's model for one tier.
 
     Every agent gets headless_permission(), so nothing waits on an answer;
@@ -110,7 +112,8 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
                                                 "apiKey": token},
                                     "models": {model_id: {}}}},
             "permission": headless_permission(),
-            "mcp": {**mcp_servers(), **team_mcp(team_token)},
+            "mcp": {**mcp_servers(), **team_mcp(team_token),
+                    **remote_mcp.servers(agent_id, harness="opencode")},
         })
         return _limited(content, read_only, writable), prompt_model(provider, model)
     if provider in usage.PROVIDERS:
@@ -119,6 +122,7 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
     content = local_model_config(
         model or MODEL, url, context_tokens=131072, output_tokens=16384,
         api_key="headroom-local" if "8787" in url else None, team_token=team_token,
+        agent_id=agent_id,
     )
     return _limited(content, read_only, writable, local=True), prompt_model(provider, model)
 
@@ -145,11 +149,12 @@ def prompt_model(provider: str = "local", model: str | None = None) -> dict:
 def start(workspace: str | Path, prompt: str, *, name: str, provider: str = "local",
           token: str | None = None, read_only: bool = False, writable: tuple[str, ...] = (),
           model: str | None = None, base_url: str | None = None,
-          team_token: str | None = None) -> isolation.Worker:
+          team_token: str | None = None, agent_id: str | None = None) -> isolation.Worker:
     """Start the worker and submit *prompt*; return once OpenCode has accepted it."""
     return asyncio.run(_start(workspace, prompt, name,
                               *config(provider, token, read_only=read_only, writable=writable,
-                                      model=model, base_url=base_url, team_token=team_token)))
+                                      model=model, base_url=base_url, team_token=team_token,
+                                      agent_id=agent_id)))
 
 
 async def _start(workspace, prompt, name, content, model):

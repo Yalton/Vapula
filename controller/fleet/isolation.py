@@ -163,8 +163,9 @@ def launch_diagnostic(stderr: str | None, values: dict[str, str] | None) -> str:
         # Flags such as CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 are not secrets, and
         # replacing every "1" would destroy the reason; credentials are long.
         secrets_to_hide = [value for value in values.values() if len(value) >= 8]
-        config = values.get("OPENCODE_CONFIG_CONTENT")
-        if config:
+        for config in (values.get("OPENCODE_CONFIG_CONTENT"), values.get("FLEET_MCP_CONFIG")):
+            if not config:
+                continue
             try:
                 def strings(value):
                     if isinstance(value, dict):
