@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""sync-fleet-skills: copy the fleet's skills from AgentSkills into fleet-skills.
+
+    sync-fleet-skills ~/Projects/AgentSkills             # opens a fleet-skills PR
+    sync-fleet-skills ~/Projects/AgentSkills --dry-run   # shows what would change
+
+Citreum-LLC/AgentSkills is the source of truth for the skills listed in
+SKILLS below; yalt/fleet-skills is the copy deploy.sh puts on devhost. This
+clones fleet-skills (FLEET_SKILLS_REPO, or --fleet-skills) into a temporary
+directory, replaces each listed skill's directory with the version committed
+at the AgentSkills checkout's HEAD (so deleted files go too), and, if anything
+changed, commits on a new branch, pushes it and opens a pull request with tea
+(TEA_BIN overrides the binary). Nothing changed: it says so and exits 0.
+
+It refuses when a listed skill is missing from AgentSkills' HEAD, or has
+uncommitted or untracked files there; other skills in the checkout may be
+dirty. Only listed skills are copied: skills that need a person to talk to
+stay out of the fleet. Standard library only, Python 3.9+.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+# The headless-safe skills fleet workers get. Adding one here is the only way
+# a skill reaches the fleet through this script.
+SKILLS = (
+    "domain-modeling",
+    "failure-recipes",
+    "pre-landing-review",
+    "search-first",
+    "shared-code-audit",
+    "test-audit",
+    "writing-for-agents",
+)
+DEFAULT_REPO = "git@gitea.example:yalt/fleet-skills.git"
+GITEA_REPO = "yalt/fleet-skills"
+BASE = "main"
+
+
+class SyncError(Exception):
+    pass
+
+
+def git(*args, cwd, check=True, binary=False):
+    result = subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=not binary)
+    if check and result.returncode != 0:
+        err = result.stderr.decode() if binary else result.stderr
+        raise SyncError(f"git {' '.join(args[:2])} failed in {cwd}: {err.strip()}")
+    return result.stdout
+
+
+def check_source(source: Path, skills) -> str:
+    """Return AgentSkills' HEAD commit once every listed skill is committed there."""
+    if not (source / ".git").exists():
+        raise SyncError(f"{source} is not a git checkout of AgentSkills")
+    missing = [s for s in skills
+               if subprocess.run(["git", "cat-file", "-e", f"HEAD:{s}/SKILL.md"], cwd=source,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode]
+    if missing:
+        raise SyncError("not committed in AgentSkills (no SKILL.md at HEAD): " + ", ".join(missing))
+    dirty = git("status", "--porcelain", "--", *skills, cwd=source).strip()
+    if dirty:
+        raise SyncError("AgentSkills has uncommitted changes in listed skills; commit them first:\n"
+                        + dirty)
+    return git("rev-parse", "HEAD", cwd=source).strip()
+
+
+def copy_skills(source: Path, target: Path, skills) -> None:
+    """Replace each skill directory in *target* with its committed tree in *source*."""
+    for skill in skills:
+        shutil.rmtree(target / skill, ignore_errors=True)
+        archive = git("archive", "--format=tar", "HEAD", f"{skill}/", cwd=source, binary=True)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(target, filter="data")
+            else:  # Python < 3.12; git archive of our own repo
+                tar.extractall(target)
+
+
+def stage(target: Path, skills) -> str:
+    """Stage the listed skills; return a diff summary, or "" if nothing changed."""
+    git("add", "-A", "--", *skills, cwd=target)
+    return git("diff", "--cached", "--stat", cwd=target).strip()
+
+
+def open_pr(target: Path, commit: str, subject: str, summary: str) -> None:
+    branch = f"sync/agentskills-{commit[:12]}"
+    title = f"Sync skills from AgentSkills {commit[:12]}"
+    git("switch", "-c", branch, cwd=target)
+    git("commit", "--quiet", "-m", title, "-m", f"Source: Citreum-LLC/AgentSkills {commit}\n"
+        f"({subject})\n\nCopied by Vapula bin/sync-fleet-skills.", cwd=target)
+    git("push", "--quiet", "-u", "origin", branch, cwd=target)
+    description = (f"Copies the fleet's skills from Citreum-LLC/AgentSkills at `{commit}` "
+                   f"({subject}).\n\n```\n{summary}\n```\n\n"
+                   "Made by Vapula `bin/sync-fleet-skills`. After merging, redeploy (or "
+                   "`git -C ~/agent-fleet/skills pull --ff-only` on devhost).")
+    tea = os.environ.get("TEA_BIN", "tea")
+    result = subprocess.run([tea, "pulls", "create", "--repo", GITEA_REPO, "--base", BASE,
+                             "--head", branch, "--title", title, "--description", description],
+                            cwd=target, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode != 0:
+        raise SyncError(f"pushed {branch}, but tea could not open the PR: {result.stdout.strip()}")
+    print(result.stdout.strip())
+
+
+def sync(source: Path, repo: str, dry_run: bool, skills=SKILLS) -> int:
+    commit = check_source(source, skills)
+    subject = git("log", "-1", "--format=%s", commit, cwd=source).strip()
+    with tempfile.TemporaryDirectory(prefix="fleet-skills-") as tmp:
+        target = Path(tmp) / "fleet-skills"
+        git("clone", "--quiet", "--branch", BASE, repo, str(target), cwd=tmp)
+        copy_skills(source, target, skills)
+        summary = stage(target, skills)
+        if not summary:
+            print(f"fleet-skills already matches AgentSkills {commit[:12]}; nothing to do")
+            return 0
+        print(f"AgentSkills {commit[:12]} ({subject}) changes fleet-skills:\n{summary}")
+        if dry_run:
+            print("dry run: no branch, commit or PR made")
+            return 0
+        open_pr(target, commit, subject, summary)
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("agentskills", type=Path, help="a checkout of Citreum-LLC/AgentSkills")
+    parser.add_argument("--fleet-skills", default=os.environ.get("FLEET_SKILLS_REPO", DEFAULT_REPO),
+                        help=f"fleet-skills clone URL or path (default {DEFAULT_REPO})")
+    parser.add_argument("--dry-run", action="store_true", help="print the change summary only")
+    args = parser.parse_args(argv)
+    try:
+        return sync(args.agentskills.resolve(), args.fleet_skills, args.dry_run)
+    except SyncError as exc:
+        print(f"sync-fleet-skills: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
