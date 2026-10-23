@@ -128,6 +128,67 @@ class HookTests(unittest.TestCase):
         self.assertEqual(child.wait(timeout=4), 0)
         self.assertFalse(path.with_suffix(".status").exists())
 
+    def claim_event(self, command, session="beads", **response):
+        return {"session_id": session, "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                "tool_input": {"command": command},
+                "tool_response": {"stdout": "", "stderr": "", "interrupted": False, **response}}
+
+    def test_claimed_bead_is_reported_until_its_close_clears_it(self):
+        with patch.dict(os.environ, self.env):
+            path = hook.state_path("claude-code", "beads", os.getpid())
+        owner = (os.getpid(), hook.process_record(os.getpid())[1])
+        bridge.save_state(path, {
+            "ownerPid": owner[0], "ownerBirth": owner[1], "runtime": "claude-code",
+            "instanceId": "claude-code:beads", "repository": None, "model": "claude-test",
+        })
+        child = subprocess.Popen([sys.executable, str(Path(hook.__file__)), "watch", str(path)],
+                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(child.kill)
+        self.addCleanup(child.wait)
+        beats = lambda: [e[1] for e in self.events if e[0] == "heartbeat"]
+        self.until(lambda: beats())
+        self.assertNotIn("beadId", beats()[0])
+        with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=owner):
+            hook.tool("claude-code", self.claim_event("cd /repo && bd update vap-a1 --claim --json"))
+            self.until(lambda: beats()[-1].get("beadId") == "vap-a1", deadline=1.8)
+            self.assertEqual(path.with_suffix(".bead").stat().st_mode & 0o777, 0o600)
+            hook.tool("claude-code", self.claim_event("bd close vap-zz --reason 'other work'"))
+            self.assertEqual(hook.current_bead(path.with_suffix(".bead")), "vap-a1")
+            hook.tool("claude-code", self.claim_event("bd close vap-q vap-a1 --reason done"))
+            # The server keeps the last Bead, so clearing sends an empty one once.
+            self.until(lambda: beats()[-1].get("beadId") == "", deadline=1.8)
+            self.until(lambda: "beadId" not in beats()[-1])
+            hook.end("claude-code", {"session_id": "beads"})
+        self.assertEqual(child.wait(timeout=4), 0)
+        self.assertFalse(path.with_suffix(".bead").exists())
+
+    def test_claim_detection_is_conservative(self):
+        with patch.dict(os.environ, self.env):
+            path = hook.state_path("codex", "beads", 42)
+            other = hook.state_path("codex", "peer", 42)
+            bridge.save_state(path, {"ownerBirth": "first"})
+            bridge.save_state(other, {"ownerBirth": "first"})
+            bead = lambda p: hook.current_bead(p.with_suffix(".bead"))
+            with patch.object(hook, "harness_process", return_value=(42, "first")):
+                for command in ("bd show vap-b1", "bd update vap-b1 --status in_progress",
+                                "echo 'bd update vap-b1 --claim'", "bd update vap-b1 vap-b2 --claim",
+                                "bd update --title vap-b1 --claim"):
+                    hook.tool("codex", self.claim_event(command))
+                self.assertEqual(bead(path), "")
+                hook.tool("codex", self.claim_event("bd update vap-b1 --claim", exit_code=1))
+                hook.tool("codex", self.claim_event("bd update vap-b1 --claim", interrupted=True))
+                hook.tool("codex", {**self.claim_event("bd update vap-b1 --claim"),
+                                    "hook_event_name": "PostToolUseFailure"})
+                self.assertEqual(bead(path), "")
+                hook.tool("codex", self.claim_event("git pull; BEADS_DIR=x bd --actor me update --claim vap-b3.1\n"
+                                                    "bd show vap-b3.1 | head"))
+                self.assertEqual(bead(path), "vap-b3.1")
+                hook.tool("codex", self.claim_event("bd update vap-c1 --claim", session="peer"))
+                hook.tool("codex", self.claim_event("bd close vap-b3.1", session="peer"))
+            with patch.object(hook, "harness_process", return_value=(42, "other")):
+                hook.tool("codex", self.claim_event("bd close vap-b3.1"))
+        self.assertEqual((bead(path), bead(other)), ("vap-b3.1", "vap-c1"))
+
     def test_status_ignores_another_process_and_unknown_sessions(self):
         with patch.dict(os.environ, self.env):
             path = hook.state_path("codex", "shared", 42)

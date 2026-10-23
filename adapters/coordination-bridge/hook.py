@@ -4,7 +4,8 @@
 SessionStart launches a private watcher. The watcher renews its Vapula lease
 while the harness process exists; SessionEnd asks it to disconnect promptly.
 Antigravity has no SessionEnd hook, so process exit is its cleanup signal.
-Turn hooks record working or idle; the watcher reports a change at once.
+Turn hooks record working or idle, and a PostToolUse hook records the Bead
+this session claimed; the watcher reports either change at once.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -27,6 +29,12 @@ RUNTIMES = {"codex": ("codex",), "claude-code": ("claude",),
 PROVIDERS = {"codex": "openai", "claude-code": "anthropic", "antigravity": "google"}
 DEFAULT_URL = "http://192.168.1.154:8800"
 STATUSES = ("idle", "working")
+BEAD_ID = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*-[A-Za-z0-9_.]+")
+# bd flags that take no value; any other flag without "=" consumes the next word.
+BD_SWITCHES = {"--allow-empty-description", "--claim", "--ephemeral", "--force", "-f", "-h", "--help",
+               "--history", "--no-history", "--persistent", "--stdin", "--global", "--ignore-schema-skew",
+               "--json", "--no-color", "-q", "--quiet", "--readonly", "--sandbox", "-v", "--verbose",
+               "--claim-next", "--continue", "--no-auto", "--suggest-next"}
 
 
 def process_record(pid):
@@ -135,6 +143,83 @@ def mark(runtime, event, status):
         bridge.save_state(path.with_suffix(".status"), {"status": status})
 
 
+def bd_commands(command):
+    """Yield (subcommand, bead ids, flags) for each plain bd invocation in a shell line."""
+    # A newline separates commands like ";" (inside quotes it only edits a value).
+    lexer = shlex.shlex(command.replace("\\\n", " ").replace("\n", ";"), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:
+        return
+    segment = []
+    for word in words + [";"]:
+        if word and set(word) <= set(";&|()"):
+            while segment and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", segment[0]):
+                segment.pop(0)
+            if segment[:1] and Path(segment[0]).name == "bd":
+                args, positional, flags, skip = segment[1:], [], set(), False
+                for arg in args:
+                    if skip:
+                        skip = False
+                    elif arg.startswith("-"):
+                        flags.add(arg.split("=", 1)[0])
+                        skip = "=" not in arg and arg not in BD_SWITCHES
+                    else:
+                        positional.append(arg)
+                if positional:
+                    ids = [a for a in positional[1:] if BEAD_ID.fullmatch(a) and len(a) <= 128]
+                    yield positional[0], ids, flags
+            segment = []
+        else:
+            segment.append(word)
+
+
+def failed(event):
+    if event.get("hook_event_name") not in (None, "PostToolUse"):
+        return True
+    response = event.get("tool_response")
+    if not isinstance(response, dict):
+        return False
+    if response.get("interrupted") or response.get("is_error") or response.get("isError"):
+        return True
+    return any(isinstance(response.get(k), int) and response[k] != 0
+               for k in ("exit_code", "exitCode", "returnCode"))
+
+
+def tool(runtime, event):
+    """Record the Bead a successful bd claim names; a matching close or unclaim clears it."""
+    tool_input = event.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if isinstance(command, list) and all(isinstance(w, str) for w in command):
+        command = command[-1] if command[:1] and Path(command[0]).name in ("bash", "sh", "zsh") else shlex.join(command)
+    if not isinstance(command, str) or "bd" not in command or failed(event):
+        return
+    if not (path := own_state(runtime, event)):
+        return
+    bead_path = path.with_suffix(".bead")
+    bead = before = current_bead(bead_path)
+    for name, ids, flags in bd_commands(command):
+        if name == "update" and "--claim" in flags and len(ids) == 1:
+            bead = ids[0]
+        elif name in ("close", "unclaim") and bead in ids:
+            bead = ""
+    if bead == before:
+        return
+    if bead:
+        bridge.save_state(bead_path, {"beadId": bead})
+    else:
+        bead_path.unlink(missing_ok=True)
+
+
+def current_bead(path):
+    try:
+        bead = json.loads(path.read_text()).get("beadId")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return bead if isinstance(bead, str) and BEAD_ID.fullmatch(bead) else ""
+
+
 def current_status(path):
     try:
         status = json.loads(path.read_text()).get("status")
@@ -161,11 +246,14 @@ def watch(path):
         next_heartbeat = 0.0
         stop = path.with_suffix(".stop")
         status_path = path.with_suffix(".status")
+        bead_path = path.with_suffix(".bead")
         reported = None
+        reported_bead = ""
         try:
             while live(state) and not stop.exists():
                 status = current_status(status_path)
-                if time.monotonic() < next_heartbeat and status == reported:
+                bead = current_bead(bead_path)
+                if time.monotonic() < next_heartbeat and status == reported and bead == reported_bead:
                     time.sleep(1)
                     continue
                 try:
@@ -181,10 +269,13 @@ def watch(path):
                         })
                         state.update(issued)
                         bridge.save_state(path, state)
+                        reported_bead = ""  # A new session starts with no Bead.
                     else:
+                        # The server keeps a Bead until replaced, so an empty one clears it.
+                        body = {"status": status, **({"beadId": bead} if bead or reported_bead else {})}
                         bridge.request(url, f"/sessions/{state['sessionId']}/heartbeat",
-                                       state["sessionToken"], "POST", {"status": status})
-                        reported = status
+                                       state["sessionToken"], "POST", body)
+                        reported, reported_bead = status, bead
                     interval = state.get("heartbeatIntervalSeconds", 10)
                     next_heartbeat = time.monotonic() + max(1, min(float(interval) / 2, 30))
                 except (bridge.BridgeError, OSError, ValueError, KeyError):
@@ -202,6 +293,7 @@ def watch(path):
             path.unlink(missing_ok=True)
             stop.unlink(missing_ok=True)
             status_path.unlink(missing_ok=True)
+            bead_path.unlink(missing_ok=True)
 
 
 def main(argv=None):
@@ -211,10 +303,10 @@ def main(argv=None):
         return
     if argv[:1] == ["status"] and len(argv) == 3 and argv[1] in RUNTIMES and argv[2] in STATUSES:
         action = lambda runtime, event: mark(runtime, event, argv[2])
-    elif len(argv) == 2 and argv[0] in ("start", "end") and argv[1] in RUNTIMES:
-        action = begin if argv[0] == "start" else end
+    elif len(argv) == 2 and argv[0] in ("start", "end", "tool") and argv[1] in RUNTIMES:
+        action = {"start": begin, "end": end, "tool": tool}[argv[0]]
     else:
-        raise SystemExit("usage: hook.py start|end RUNTIME | hook.py status RUNTIME idle|working\n"
+        raise SystemExit("usage: hook.py start|end|tool RUNTIME | hook.py status RUNTIME idle|working\n"
                          "RUNTIME: codex|claude-code|antigravity")
     try:
         event = json.load(sys.stdin)
