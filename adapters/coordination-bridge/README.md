@@ -57,7 +57,8 @@ the repositories it may report. Place its credential in a private file named
 `0600`). Set `VAPULA_URL` if the coordinator is not at
 `http://192.168.1.154:8800`. Session credentials and state live under
 `~/.local/state/vapula/presence/` with private permissions. These hooks report
-presence only; they do not inject mail, claim Beads, or accept handoffs.
+presence and the Bead a session claimed; they do not inject mail, claim Beads,
+or accept handoffs.
 
 For Codex, add command handlers to the user `~/.codex/hooks.json` under
 `SessionStart` (matcher `startup|resume|fork`) and `SessionEnd`:
@@ -89,3 +90,28 @@ add the idle handler under `Interrupt` too. For Antigravity, add them to the
 `vapula-presence` entry under `PreInvocation` and `Stop`. Keep the
 script at a stable path outside a temporary Git worktree. A hook never prints
 the principal or session credential into model context.
+
+A session reports no Bead until it claims one. Run `hook.py tool RUNTIME`
+after each shell tool call; it reads the command and records the Bead that
+`bd update <id> --claim` (or `bd update --claim <id>`) names for this harness
+session only, so parallel sessions sharing one Beads actor never mix. A later
+`bd close` or `bd unclaim` naming that Bead clears it. The watcher sends the
+Bead as `beadId` on each heartbeat within a second of a change, and an empty
+`beadId` once when it clears, because the coordinator keeps the last one. The
+hook reads only plain `bd` invocations, including ones joined by `&&`, `;`,
+`|` or newlines and preceded by `cd` or environment assignments. It ignores a
+call the harness reports as failed or interrupted, an update naming several
+Beads, and `bd` run inside a script, `bash -c`, `sudo` or a quoted string.
+It does not learn the Bead that `bd close --claim-next` picks. A failed claim inside a compound line that still
+succeeds overall is recorded; the card shows the Bead as reported, not
+verified. For Claude Code, add it under `PostToolUse` in
+`~/.claude/settings.json`:
+
+```json
+{"hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 /path/to/hook.py tool claude-code","timeout":5}]}]}}
+```
+
+Codex also runs `PostToolUse` handlers with `tool_input` and
+`tool_response`; add the same entry to `~/.codex/hooks.json` with `codex` as
+the runtime. This hook is not wired for Antigravity, so its sessions report no
+Bead.
