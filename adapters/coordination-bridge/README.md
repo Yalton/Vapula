@@ -76,6 +76,16 @@ SessionStart matcher. For Antigravity App, CLI, or IDE, add a named entry to
 {"vapula-presence":{"SessionStart":[{"type":"command","command":"python3 /path/to/hook.py start antigravity"}]}}
 ```
 
-Antigravity's `/hooks` view shows whether the global hook is loaded. Keep the
+Antigravity's `/hooks` view shows whether the global hook is loaded.
+
+A session reports `idle` until a turn hook says otherwise. Run
+`hook.py status RUNTIME working` when a prompt is submitted and
+`hook.py status RUNTIME idle` when the turn ends; the watcher sends the new
+status within a second. For Claude Code, add them under `UserPromptSubmit`
+and `Stop` in `~/.claude/settings.json`. Claude Code has no hook for an
+interrupted turn, so a session interrupted with Esc shows `working` until its
+next turn ends. For Codex, add them under `UserPromptSubmit` and `Stop`, and
+add the idle handler under `Interrupt` too. For Antigravity, add them to the
+`vapula-presence` entry under `PreInvocation` and `Stop`. Keep the
 script at a stable path outside a temporary Git worktree. A hook never prints
 the principal or session credential into model context.
