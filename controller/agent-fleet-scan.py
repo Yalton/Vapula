@@ -6494,6 +6494,15 @@ def run_maintenance_discovery(repos, token, dry_run, live_detections=None):
             if result["status"] in {"scanned", "current"}:
                 for gap in result.get("upkeep_gaps") or ():
                     print(f"  {repo}: upkeep check gap ({one_line(gap, token)})", file=sys.stderr)
+                ci = result.get("default_ci") or {}
+                if ci.get("gap"):
+                    print(f"  {repo}: default-branch CI not read ({one_line(ci['gap'], token)})",
+                          file=sys.stderr)
+                elif ci.get("failing") and not dry_run:
+                    # Repeated every scan while red; the alert list counts repeats.
+                    issue = f" (issue #{ci['issue']})" if ci.get("issue") else ""
+                    view_registry.record_alert(f"{repo}: default branch {ci['branch']} CI "
+                                               f"failing at {ci['commit'][:7]}{issue}")
         except Exception as exc:  # one repository must not halt the others
             maintenance_failed = True
             detail = one_line(exc, token)
