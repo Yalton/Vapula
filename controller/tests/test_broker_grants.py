@@ -6,7 +6,6 @@ import json
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 
@@ -15,6 +14,9 @@ from broker import grants
 from fleet import isolation
 
 WORKER = "fleet-worker-0123456789abcdef"
+# Bounds a wait that only a regression would exhaust. Tests order threads with
+# events rather than racing the clock, so a loaded host never comes near it.
+HANG_GUARD = 60
 
 
 class GrantTableTests(unittest.TestCase):
@@ -125,25 +127,46 @@ class GrantTableTests(unittest.TestCase):
         self.assertEqual(first["input_tokens"], 5)
         self.assertEqual(self.table.revoke(WORKER), first)
 
+    def watch_revoke_waits(self):
+        """Record each timeout revoke() waits with; the event is set on the first.
+
+        Asserting on the timeouts revoke asks for, not on elapsed wall time,
+        keeps these tests independent of how loaded the host is.
+        """
+        timeouts, waiting = [], threading.Event()
+        real_wait = self.table._settled.wait
+
+        def wait(timeout=None):
+            timeouts.append(timeout)
+            waiting.set()
+            return real_wait(timeout)
+        self.table._settled.wait = wait
+        return timeouts, waiting
+
     def test_revoke_waits_for_in_flight_requests_to_settle(self):
         grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
         self.table.admit(grant, 100)
+        timeouts, waiting = self.watch_revoke_waits()
 
         def drain_ends():
-            time.sleep(0.2)
+            # Settle only once revoke is waiting, so it must wait for this.
+            waiting.wait(HANG_GUARD)
             self.table.charge(grant, 7, 3)
             self.table.finish(grant, 100)
-        threading.Thread(target=drain_ends).start()
-        record = self.table.revoke(WORKER)
+        threading.Thread(target=drain_ends, daemon=True).start()
+        record = self.table.revoke(WORKER, wait=HANG_GUARD)
+        self.assertTrue(timeouts)
         self.assertEqual((record["input_tokens"], record["output_tokens"]), (7, 3))
         self.assertNotIn("pending_requests", record)
 
     def test_revoke_gives_up_waiting_and_flags_pending_requests(self):
         grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
         self.table.admit(grant, 100)
-        started = time.monotonic()
+        timeouts, _ = self.watch_revoke_waits()
         record = self.table.revoke(WORKER, wait=0.1)
-        self.assertLess(time.monotonic() - started, 1)
+        # Every wait is bounded by what is left of the 0.1 s, never REVOKE_WAIT.
+        self.assertTrue(timeouts)
+        self.assertLessEqual(max(timeouts), 0.1)
         self.assertEqual(record["pending_requests"], 1)
         # The late charge still corrects the on-disk record.
         self.table.charge(grant, 7, 3)
