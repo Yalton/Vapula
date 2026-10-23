@@ -20,6 +20,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 from broker import credentials, grants, proxy
 
 WORKER = "fleet-worker-0123456789abcdef"
+# Bounds a wait that only a regression would exhaust. The drain tests order
+# threads with events rather than racing the clock, so a loaded host never
+# comes near it.
+HANG_GUARD = 60
 STREAM = (b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n'
           b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5}}\n\n'
           b'event: message_stop\ndata: {"type":"message_stop"}\n\n')
@@ -584,6 +588,9 @@ class CodexDrainTests(unittest.TestCase):
     def setUp(self):
         self.client_gone = threading.Event()
         self.stall = threading.Event()  # set: upstream goes silent after the hang-up
+        self.unstall = threading.Event()  # set: a silent upstream finally hangs up
+        self.send_usage = threading.Event()  # clear: upstream holds back its usage
+        self.send_usage.set()
         test = self
 
         class Upstream(http.server.BaseHTTPRequestHandler):
@@ -604,8 +611,9 @@ class CodexDrainTests(unittest.TestCase):
                 self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"x"}\n\n')
                 self.wfile.flush()
                 if test.stall.is_set():
-                    time.sleep(5)
+                    test.unstall.wait(HANG_GUARD)
                     return
+                test.send_usage.wait(HANG_GUARD)
                 time.sleep(0.2)
                 self.wfile.write(b'data: {"type":"response.completed","response":{"usage":'
                                  b'{"input_tokens":20,"output_tokens":9}}}\n\n')
@@ -618,6 +626,9 @@ class CodexDrainTests(unittest.TestCase):
         threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
         self.addCleanup(self.upstream.server_close)
         self.addCleanup(self.upstream.shutdown)
+        # Runs first: server_close joins upstream handlers held on these.
+        self.addCleanup(self.send_usage.set)
+        self.addCleanup(self.unstall.set)
         self.tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tempdir.cleanup)
         self.table = grants.GrantTable(Path(self.tempdir.name))
@@ -660,9 +671,18 @@ class CodexDrainTests(unittest.TestCase):
     def test_revoke_right_after_the_hang_up_reports_the_drained_charge(self):
         # stop_and_revoke kills the container and revokes at once: the record
         # it gets back must already hold what the drain goes on to meter.
+        # Upstream holds back its usage until revoke is waiting, so the drain
+        # is still in flight when revoke starts and revoke must wait for it.
         grant = self.table.check(self.token)
+        self.send_usage.clear()
+        real_wait = self.table._settled.wait
+
+        def wait(timeout=None):
+            self.send_usage.set()
+            return real_wait(timeout)
+        self.table._settled.wait = wait
         self.hang_up(json.dumps({"model": "gpt-5.6-terra", "stream": True, "input": "hi"}).encode())
-        usage = self.table.revoke(self.CODEX_WORKER)
+        usage = self.table.revoke(self.CODEX_WORKER, wait=HANG_GUARD)
         self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (20, 9))
         self.assertNotIn("pending_requests", usage)
         self.assertEqual((grant.active, grant.reserved), (0, 0))
@@ -672,13 +692,13 @@ class CodexDrainTests(unittest.TestCase):
         payload = json.dumps({"model": "gpt-5.6-terra", "stream": True, "input": "hi",
                               "max_output_tokens": 500}).encode()
         grant = self.table.check(self.token)
+        # Upstream stays silent until cleanup, so only DRAIN_TIMEOUT can end
+        # the drain: no wall-clock bound is needed to tell the two apart.
         with unittest.mock.patch.object(proxy, "DRAIN_TIMEOUT", 0.5):
-            started = time.monotonic()
             self.hang_up(payload)
-            deadline = time.monotonic() + 4
+            deadline = time.monotonic() + HANG_GUARD
             while time.monotonic() < deadline and (grant.active or not grant.output_tokens):
                 time.sleep(0.02)
-        self.assertLess(time.monotonic() - started, 3)
         self.assertEqual(grant.active, 0)
         # Cut short without usage: charged the worst case, never nothing.
         self.assertEqual((grant.input_tokens, grant.output_tokens), (math.ceil(len(payload) / 4), 500))
