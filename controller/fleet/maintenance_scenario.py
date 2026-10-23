@@ -29,6 +29,8 @@ OWNER_MERGE_MARKER = "<!-- fleet-owner-merge -->"
 WRITTEN_KEYS = ("host", "scenario")
 # CI configuration directories: a scenario script never lives in them.
 CI_DIRECTORIES = (".github", ".gitea", ".forgejo")
+# Where the worker is told to put the scenario: a directory of its own.
+SUGGESTED_PATH = "live-check/scenario.sh"
 # The live check varies this host component, so the host list must name it.
 ENGINE = "docker-engine"
 
@@ -109,8 +111,9 @@ def verify_change(workspace, starting_sha):
     one the candidate itself wrote), a .fleet.json that fails maintenance
     policy validation, lacks a host list and scenario or has no docker-engine
     host entry, a change to any other .fleet.json setting, a scenario script
-    under CI configuration or missing, and any changed path other than
-    .fleet.json, the script, and files new to the script's directory.
+    under CI configuration, at the repository root, in a directory that
+    already holds other repository files, or missing, and any changed path other
+    than .fleet.json, the script, and files new to the script's directory.
     """
     root = Path(workspace)
     paths, added = _candidate_paths(root, starting_sha)
@@ -152,15 +155,30 @@ def verify_change(workspace, starting_sha):
     if script.parts[0] in CI_DIRECTORIES:
         return False, (f"the scenario script {script.as_posix()} is in CI configuration "
                        f"({script.parts[0]}/); put it outside {', '.join(CI_DIRECTORIES)}"), None
-    # Beside the script only new files may appear: an existing file in its
-    # directory (src/, say) is the program, never the scenario's to change.
+    # maintenance_live.scope freezes the script's whole directory for every
+    # later fix, so the directory must be the scenario's own: at the root the
+    # rule would cover only the script, and in src/ it would refuse every fix
+    # to the program there.
+    if folder == ".":
+        return False, (f"the scenario script {script.as_posix()} is at the repository root; "
+                       f"put it in a directory of its own, such as {SUGGESTED_PATH}"), None
+    existing = _git_names(root, "ls-tree", "-r", "--name-only", starting_sha, "--",
+                          folder + "/")
+    if existing is None:
+        return False, "cannot list the scenario directory at the starting commit", None
+    existing = [name for name in existing if name != script.as_posix()]
+    if existing:
+        return False, (f"the scenario script {script.as_posix()} is in {folder}/, which "
+                       f"already holds {', '.join(existing[:5])}; the live check freezes "
+                       "the scenario's whole directory for later fixes, so put the script "
+                       f"in a new directory of its own, such as {SUGGESTED_PATH}"), None
+    # Beside the script only new files may appear.
     outside = [path for path in paths if path != project.CONFIG_PATH and path != script.as_posix()
-               and not (folder != "." and path.startswith(folder + "/") and path in added)]
+               and not (path.startswith(folder + "/") and path in added)]
     if outside:
-        where = (f"the script and new files in {folder}/" if folder != "."
-                 else script.as_posix())
         return False, (f"the scenario candidate changes {', '.join(outside[:5])}; only "
-                       f"{project.CONFIG_PATH} and {where} may change"), None
+                       f"{project.CONFIG_PATH} and the script and new files in {folder}/ "
+                       "may change"), None
     if not _regular_file(root, script.as_posix()):
         return False, f"the scenario script {script.as_posix()} does not exist", None
     for number, step in enumerate(policy["scenario"]["steps"], 1):

@@ -1858,7 +1858,8 @@ class ScenarioEnrollmentTests(unittest.TestCase):
                          [("Write the live-check scenario", [1])])
         target = scanner.maintenance.target_from_issue(issues[0]["body"])
         self.assertEqual(target["kind"], "scenario")
-        self.assertIn("scripts/live-check.sh", issues[0]["body"])
+        self.assertIn("live-check/scenario.sh", issues[0]["body"])
+        self.assertIn("directory of its own", issues[0]["body"])
 
     def test_a_repository_that_does_not_run_under_docker_gets_no_scenario_issue(self):
         # Its scenario would have to name docker-engine; a host list alone is valid.
@@ -1885,7 +1886,8 @@ class ScenarioEnrollmentTests(unittest.TestCase):
             "scenario", "live-check", ".fleet.json", "missing", {}, "maintenance policy"))
         step = scanner.maintenance_step(body)
         self.assertEqual(step, scanner.SCENARIO_STEP)
-        for text in ("maintenance.host", "maintenance.scenario", "scripts/live-check.sh",
+        for text in ("maintenance.host", "maintenance.scenario", "live-check/scenario.sh",
+                     "new directory of its own", "Never put it at the repository root",
                      "ENGINE_VERSION", "REGISTRY", "PROGRAM_IMAGE", "/work",
                      "cites the documentation", "Never cite a URL", "docker-engine",
                      "scenario script's directory", "cannot run the live check here",
@@ -1993,13 +1995,33 @@ class ScenarioEnrollmentTests(unittest.TestCase):
             self.write(root)
             (root / "scripts" / "fixture.json").write_text("{}")
         self.assertTrue(self.verify(helper)[0])
-        def at_root(root):
-            self.write(root, path="live-check.sh")
-            (root / "helper.sh").write_text("")
-        passed, detail, _ = self.verify(at_root)
-        self.assertIn("only .fleet.json and live-check.sh may change", detail)
         passed, detail, _ = self.verify(lambda root: None)
         self.assertIn("does not change .fleet.json", detail)
+
+    def test_a_scenario_outside_a_directory_of_its_own_is_refused(self):
+        # maintenance_live.scope freezes the script's whole directory: at the
+        # root that protects only the script, in src/ it refuses every fix there.
+        passed, detail, _ = self.verify(lambda root: self.write(root, path="live-check.sh"))
+        self.assertFalse(passed)
+        self.assertIn("live-check.sh is at the repository root; put it in a directory of "
+                      "its own, such as live-check/scenario.sh", detail)
+        def source(root):
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("print('hi')\n")
+        passed, detail, _ = self.verify(lambda root: self.write(root, path="src/live-check.sh"),
+                                        before=source)
+        self.assertFalse(passed)
+        self.assertIn("src/live-check.sh is in src/, which already holds src/app.py", detail)
+        self.assertIn("new directory of its own", detail)
+        passed, detail, _ = self.verify(lambda root: self.write(root, path="docs/check.sh"))
+        self.assertIn("already holds docs/arguments.md", detail)
+        passed, detail, _ = self.verify(lambda root: self.write(root, path="src/check/run.sh"),
+                                        before=source)
+        self.assertTrue(passed, detail)
+        passed, detail, policy = self.verify(
+            lambda root: self.write(root, path="live-check/scenario.sh"))
+        self.assertTrue(passed, detail)
+        self.assertEqual(policy["scenario"]["path"], "live-check/scenario.sh")
 
     def finalize(self, check):
         candidate = scanner.recovery.Candidate(Path("/projects/c"), "base", True, "dirty")
@@ -2251,21 +2273,21 @@ class ScenarioEnrollmentTests(unittest.TestCase):
             (root / "src").mkdir()
             (root / "src" / "main.py").write_text("print('hi')\n")
         def edits_program(root):
-            self.write(root, path="src/live-check.sh")
+            self.write(root, path="live-check/scenario.sh")
             (root / "src" / "main.py").write_text("print('changed')\n")
         passed, detail, _ = self.verify(edits_program, before=program)
         self.assertFalse(passed)
         self.assertIn("changes src/main.py; only .fleet.json and the script and new files in "
-                      "src/ may change", detail)
+                      "live-check/ may change", detail)
         def deletes_program(root):
-            self.write(root, path="src/live-check.sh")
+            self.write(root, path="live-check/scenario.sh")
             (root / "src" / "main.py").unlink()
         self.assertIn("changes src/main.py", self.verify(deletes_program, before=program)[1])
         def adds_helpers(root):
-            self.write(root, path="src/live-check.sh")
-            (root / "src" / "fixtures").mkdir()
-            (root / "src" / "fixtures" / "compose.yml").write_text("services: {}\n")
-            (root / "src" / "helper.sh").write_text("")
+            self.write(root, path="live-check/scenario.sh")
+            (root / "live-check" / "fixtures").mkdir()
+            (root / "live-check" / "fixtures" / "compose.yml").write_text("services: {}\n")
+            (root / "live-check" / "helper.sh").write_text("")
         passed, detail, _ = self.verify(adds_helpers, before=program)
         self.assertTrue(passed, detail)
         def existing_script(root):
@@ -2280,10 +2302,10 @@ class ScenarioEnrollmentTests(unittest.TestCase):
             (root / "src").mkdir()
             (root / "src" / "main.py").write_text(body)
         def renames_program(root):
-            self.write(root, path="src/live-check.sh")
+            self.write(root, path="live-check/scenario.sh")
             (root / "src" / "main.py").unlink()
             # Close enough to the original that Git would call it a rename.
-            (root / "src" / "live-check.sh").write_text("#!/bin/sh\n" + body)
+            (root / "live-check" / "scenario.sh").write_text("#!/bin/sh\n" + body)
         passed, detail, _ = self.verify(renames_program, before=program)
         self.assertFalse(passed)
         self.assertIn("changes src/main.py", detail)
