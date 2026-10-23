@@ -174,6 +174,30 @@ class GrantTableTests(unittest.TestCase):
         on_disk = json.loads((Path(self.tempdir.name) / f"{WORKER}.json").read_text())
         self.assertEqual((on_disk["input_tokens"], on_disk.get("pending_requests")), (7, None))
 
+    def on_disk(self):
+        return json.loads((Path(self.tempdir.name) / f"{WORKER}.json").read_text())
+
+    def test_a_request_charged_before_revoke_clears_pending_when_it_settles(self):
+        grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
+        self.table.admit(grant, 100)
+        self.table.charge(grant, 7, 3)
+        self.assertEqual(self.table.revoke(WORKER, wait=0)["pending_requests"], 1)
+        self.assertEqual(self.on_disk()["pending_requests"], 1)
+        self.table.finish(grant, 100)
+        self.assertEqual((self.on_disk()["input_tokens"], self.on_disk().get("pending_requests")), (7, None))
+
+    def test_a_late_charge_keeps_pending_until_its_request_settles(self):
+        grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
+        self.table.admit(grant, 100)
+        self.table.admit(grant, 100)
+        self.table.revoke(WORKER, wait=0)
+        self.table.charge(grant, 7, 3)
+        self.assertEqual(self.on_disk()["pending_requests"], 2)
+        self.table.finish(grant, 100)
+        self.assertEqual(self.on_disk()["pending_requests"], 1)
+        self.table.finish(grant, 100)
+        self.assertNotIn("pending_requests", self.on_disk())
+
     def test_a_revoked_grant_reserves_nothing_more(self):
         grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
         self.table.acquire(grant)

@@ -66,6 +66,10 @@ class GrantTable:
     def __init__(self, usage_dir: Path, clock=time.time):
         self.usage_dir, self.clock = Path(usage_dir), clock
         self._lock = threading.Lock()
+        # Held from taking a record to writing it, so usage files are written
+        # in the order their records were taken: a slower writer holding an
+        # older record cannot overwrite a newer one.
+        self._save_lock = threading.Lock()
         self._settled = threading.Condition(self._lock)
         self._by_digest: dict[str, Grant] = {}
         self._by_worker: dict[str, str] = {}
@@ -136,29 +140,46 @@ class GrantTable:
             grant.requests += 1
 
     def finish(self, grant: Grant, reservation: int) -> None:
-        """Settle an admitted request: free its slot and release its reservation."""
-        with self._lock:
-            grant.active = max(0, grant.active - 1)
-            grant.reserved = max(0, grant.reserved - max(0, int(reservation)))
-            self._settled.notify_all()
+        """Settle an admitted request: free its slot and release its reservation.
+
+        Once a grant is revoked its on-disk record counts the requests still
+        open, so each one settling rewrites it.
+        """
+        with self._save_lock:
+            with self._lock:
+                grant.active = max(0, grant.active - 1)
+                grant.reserved = max(0, grant.reserved - max(0, int(reservation)))
+                self._settled.notify_all()
+                record = self._record(grant) if grant.revoked else None
+            if record is not None:
+                self._save(record)
 
     def charge(self, grant: Grant, input_tokens: int, output_tokens: int) -> None:
-        with self._lock:
-            grant.input_tokens += max(0, int(input_tokens))
-            grant.output_tokens += max(0, int(output_tokens))
-            record = self.usage(grant)
-        self._save(record)
+        with self._save_lock:
+            with self._lock:
+                grant.input_tokens += max(0, int(input_tokens))
+                grant.output_tokens += max(0, int(output_tokens))
+                record = self._record(grant)
+            self._save(record)
 
     def deny(self, grant: Grant) -> None:
-        with self._lock:
-            grant.denied += 1
-            record = self.usage(grant)
-        self._save(record)
+        with self._save_lock:
+            with self._lock:
+                grant.denied += 1
+                record = self._record(grant)
+            self._save(record)
 
     def usage(self, grant: Grant) -> dict:
         return {"worker": grant.worker, "provider": grant.provider,
                 "input_tokens": grant.input_tokens, "output_tokens": grant.output_tokens,
                 "requests": grant.requests, "denied": grant.denied}
+
+    def _record(self, grant: Grant) -> dict:
+        """The on-disk usage record; a revoked grant's lists requests still open."""
+        record = self.usage(grant)
+        if grant.revoked and grant.active:
+            record["pending_requests"] = grant.active
+        return record
 
     def live(self) -> dict[str, dict]:
         """Every live grant's usage so far, by worker (read-only)."""
@@ -174,7 +195,8 @@ class GrantTable:
         responses, whose charges land only when each request settles. So
         revoke waits (up to REVOKE_WAIT) for in-flight requests before taking
         the record; any still open after that are counted in
-        ``pending_requests`` and correct the on-disk record when they settle.
+        ``pending_requests``, and finish() rewrites the on-disk record as each
+        one settles.
         """
         if not isinstance(worker, str) or not WORKER_NAME.fullmatch(worker):
             return {}
@@ -182,17 +204,19 @@ class GrantTable:
         with self._lock:
             digest = self._by_worker.pop(worker, None)
             grant = self._by_digest.pop(digest, None) if digest else None
-            record = None
             if grant is not None:
                 grant.revoked = True
                 end = time.monotonic() + wait
                 while grant.active and (left := end - time.monotonic()) > 0:
                     self._settled.wait(left)
-                record = self.usage(grant)
-                if grant.active:
-                    record["pending_requests"] = grant.active
-        if record is not None:
-            self._save(record)
+        if grant is not None:
+            # Taken again under the save lock, which must come before _lock:
+            # a request settling in between is then either in this record or
+            # written after it.
+            with self._save_lock:
+                with self._lock:
+                    record = self._record(grant)
+                self._save(record)
             return record
         path = self.usage_dir / f"{worker}.json"
         try:
