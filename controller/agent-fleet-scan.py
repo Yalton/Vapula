@@ -3548,6 +3548,14 @@ def dispatch_safely(token, bot, max_spawn, dry_run, used=None):
         return 0, True
 
 
+# What a bead worked before must forget to be worked again from the start.
+FRESH_ATTEMPT_FIELDS = {
+    "learned": "", "completion_pr": "", "conflict_attempts": 0, "merge_conflict_sha": "",
+    "recovery_result": "", "stuck_reason": "", "conflict_finalize_failures": 0,
+    "verify_infra_failures": 0, "candidate_commit": "", "publication_state": "",
+    "merge_commit_sha": "", **{attempts_key(t): 0 for t in project.TIERS}}
+
+
 def queue_repo_bead(repo, database, claimed, tier, index, agent=None):
     """Put a claimed repo bead in the fleet queue as a mirror bead; return its id.
 
@@ -3578,11 +3586,7 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None):
     beads.set_description(existing["id"], body)
     beads.set_metadata(existing["id"], phase="queued", issue_title=title, bead_intake_at=now,
                        bead_give_up="", bead_released="", bead_closed="", bead_noted_pr="",
-                       bead_noted_attempts=0, learned="", completion_pr="",
-                       conflict_attempts=0, merge_conflict_sha="", recovery_result="",
-                       stuck_reason="", conflict_finalize_failures=0, verify_infra_failures=0,
-                       candidate_commit="", publication_state="", merge_commit_sha="",
-                       **{attempts_key(t): 0 for t in project.TIERS})
+                       bead_noted_attempts=0, **FRESH_ATTEMPT_FIELDS)
     print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier}{pinned})")
     return existing["id"]
 
@@ -6692,6 +6696,45 @@ def open_enable_pulls(repos, token):
     return found
 
 
+def requeue_refreshed_issues(repo, issues, token):
+    """Bring the beads of maintenance issues rewritten in place up to their text.
+
+    The controller wrote the new text itself, so its bead takes it without a
+    trusted re-label; any other edit still holds the bead at launch. A bead
+    whose earlier work is settled (closed or stuck) is queued again from the
+    start, as a new issue's would have been, while the issue still carries
+    the agent label. A bead with work under way only takes the text.
+    """
+    if not issues:
+        return
+    index = beads.index_by_external_ref()
+    for issue in issues:
+        bead = index.get(sync.external_ref(repo, issue["number"]))
+        if bead is None:
+            continue
+        title, body = issue.get("title") or "", issue.get("body") or ""
+        labels = bead.get("labels") or []
+        settled = (bead.get("status") == "closed" or STUCK_LABEL in labels
+                   or (bead.get("metadata") or {}).get("phase") == PHASE_STUCK)
+        requeue = settled and sync._declares(issue, LABEL)
+        fields = {sync.SNAPSHOT_KEY: sync.snapshot_digest(title, body)}
+        if requeue:
+            fields.update(phase="queued", **FRESH_ATTEMPT_FIELDS)
+        # Text first: a bead reopened with its old snapshot would be held.
+        beads.set_text(bead["id"], title, body, **fields)
+        if not requeue:
+            print(f"  {repo}#{issue['number']}: refreshed in place; bead {bead['id']} has the new text")
+            continue
+        if bead.get("status") == "closed":
+            beads.reopen_closed(bead["id"])
+        else:
+            beads.reopen(bead["id"])
+        tier = sync.tier_label(issue) or f"tier:{project_settings(repo, token)['tier']}"
+        beads.set_labels(bead["id"], [*(label for label in labels if label != STUCK_LABEL
+                                         and not str(label).startswith("tier:")), tier])
+        print(f"  {repo}#{issue['number']}: refreshed in place; bead {bead['id']} queued again")
+
+
 def run_maintenance_discovery(repos, token, dry_run, live_detections=None):
     """Scan tracked repos independently and update Vapula maintenance state.
 
@@ -6764,6 +6807,8 @@ def run_maintenance_discovery(repos, token, dry_run, live_detections=None):
                 if not (row.get("status") == "pending" and
                         any(pull["number"] == row.get("pr_number") for pull in pulls)):
                     maintenance_view.pending(repo, max(pulls, key=lambda pull: pull["number"]))
+            if not dry_run and result.get("refreshed_issues"):
+                requeue_refreshed_issues(repo, result["refreshed_issues"], token)
             if not dry_run and result["status"] == "scanned" and result.get("new_issues"):
                 try:
                     queued = queue_decision_assessments(repo, result["new_issues"], token)
@@ -7105,9 +7150,10 @@ def run_live_detection(request, token, state_dir):
             finding = maintenance_upkeep.UpkeepFinding(
                 finding.kind, finding.ecosystem, finding.component, finding.version,
                 {**finding.evidence, "upstream_lead": lead}, finding.source)
-        filed = []
+        filed, refreshed = [], []
         created = maintenance_upkeep.publish_upkeep(repo, [finding], token, gitea,
-                                                    created_rows=filed)
+                                                    created_rows=filed, refreshed_rows=refreshed)
+        requeue_refreshed_issues(repo, refreshed, token)
         print(f"  {repo}: host breakage on docker-engine {found.finding.version}; "
               f"{created} issue(s) filed")
         try:  # vap-u6go: the repository's row shows it, as a scan's findings are

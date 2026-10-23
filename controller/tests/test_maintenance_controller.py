@@ -2943,3 +2943,64 @@ class OwnerChoiceControllerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefreshedIssueTests(unittest.TestCase):
+    """vap-0dce: an issue rewritten in place keeps its bead in step with it."""
+
+    ISSUE = {"number": 7, "title": "Assess GO-X in lib", "body": "new evidence",
+             "labels": [{"id": 1, "name": "agent"}]}
+
+    def requeue(self, bead, issue=None):
+        calls = []
+        record = lambda name: (lambda *args, **kwargs: calls.append((name, args, kwargs)))
+        with patch.object(scanner.beads, "index_by_external_ref",
+                          return_value={"gitea-mine/a#7": bead}), \
+                patch.object(scanner.beads, "set_text", side_effect=record("set_text")), \
+                patch.object(scanner.beads, "reopen_closed", side_effect=record("reopen_closed")), \
+                patch.object(scanner.beads, "reopen", side_effect=record("reopen")), \
+                patch.object(scanner.beads, "set_labels", side_effect=record("set_labels")), \
+                patch.object(scanner, "project_settings", return_value={"tier": "local"}), \
+                patch("builtins.print"):
+            scanner.requeue_refreshed_issues("mine/a", [issue or self.ISSUE], "token")
+        return calls
+
+    def test_settled_bead_is_queued_again_from_the_start(self):
+        bead = _bead("b1", "mine/a", "closed", labels=["tier:frontier", scanner.STUCK_LABEL],
+                     metadata={"attempts_local": 2, "completion_pr": 3})
+        calls = self.requeue(bead)
+        self.assertEqual([name for name, _, _ in calls], ["set_text", "reopen_closed", "set_labels"])
+        _, args, fields = calls[0]
+        self.assertEqual(args, ("b1", "Assess GO-X in lib", "new evidence"))
+        self.assertEqual(fields[scanner.sync.SNAPSHOT_KEY],
+                         scanner.sync.snapshot_digest("Assess GO-X in lib", "new evidence"))
+        self.assertEqual((fields["attempts_local"], fields["completion_pr"], fields["phase"]),
+                         (0, "", "queued"))
+        self.assertEqual(calls[2][1], ("b1", ["tier:local"]))
+
+    def test_stuck_open_bead_is_reopened_not_reopened_closed(self):
+        bead = _bead("b1", "mine/a", "in_progress", labels=["tier:frontier"],
+                     metadata={"phase": scanner.PHASE_STUCK})
+        self.assertEqual([name for name, _, _ in self.requeue(bead)],
+                         ["set_text", "reopen", "set_labels"])
+
+    def test_bead_with_work_under_way_only_takes_the_text(self):
+        bead = _bead("b1", "mine/a", "in_progress", metadata={"phase": scanner.PHASE_RUNNING,
+                                                               "attempts_local": 1})
+        calls = self.requeue(bead)
+        self.assertEqual([name for name, _, _ in calls], ["set_text"])
+        self.assertNotIn("attempts_local", calls[0][2])
+
+    def test_settled_bead_without_the_agent_label_stays_settled(self):
+        bead = _bead("b1", "mine/a", "closed")
+        decision = {**self.ISSUE, "labels": [{"id": 2, "name": "maintenance-decision"}]}
+        self.assertEqual([name for name, _, _ in self.requeue(bead, decision)], ["set_text"])
+
+    def test_refreshed_text_passes_the_launch_snapshot_check(self):
+        bead = _bead("b1", "mine/a", "in_progress")
+        _, _, fields = self.requeue(bead)[0]
+        bead.update(title=self.ISSUE["title"], description=self.ISSUE["body"])
+        bead["metadata"].update(fields)
+        with patch.object(scanner, "gitea", return_value=dict(self.ISSUE)):
+            task = scanner.work_task(bead, "token")
+        self.assertEqual(task["body"], "new evidence")

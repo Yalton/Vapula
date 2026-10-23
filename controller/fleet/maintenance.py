@@ -546,16 +546,54 @@ def _agent_label(gitea, repo, token):
 
 
 def _fresh_body(existing, marker, context, body):
-    """Return the body to file, or None when this identity and context exist."""
+    """Return (prior, body): what to do with a finding against filed issues.
+
+    (None, None) when this identity and context are already filed. An open
+    issue for the identity is returned as the prior with the plain body, to be
+    refreshed in place: filing beside it would leave two live tasks for one
+    finding (vap-0dce). Otherwise prior is None and body is the issue to file,
+    marked as a reassessment of a closed one when there is one.
+    """
     if any(marker in (issue.get("body") or "") and context in (issue.get("body") or "")
            for issue in existing):
-        return None
-    prior = next((issue for issue in existing if marker in (issue.get("body") or "")), None)
-    if prior:
-        # Beads never reopens a completed projection, even if its Gitea
-        # issue remains open after an unresolved or no-patch assessment.
-        return f"Reassess after #{prior['number']}.\n\n" + body
-    return body
+        return None, None
+    matching = [issue for issue in existing if marker in (issue.get("body") or "")]
+    current = next((issue for issue in matching if issue.get("state") == "open"), None)
+    if current:
+        return current, body
+    if matching:
+        # Beads never reopens a completed projection, and a closed issue
+        # is a settled record: the changed evidence gets an issue of its own.
+        return None, f"Reassess after #{matching[0]['number']}.\n\n" + body
+    return None, body
+
+
+def _label_id(label):
+    return label.get("id") if isinstance(label, dict) else label
+
+
+def refresh_issue(gitea, repo, token, issue, title, body, label=None, drop_name=None):
+    """Rewrite an open maintenance issue for changed evidence; return the issue.
+
+    The issue keeps its number, comments and labels. Only a finding that
+    became an owner decision (or stopped being one) moves queues: label id
+    *label* is put on and the *drop_name* label comes off. Otherwise labels
+    are the owner's, who may have added or removed `agent` by hand.
+    """
+    gitea(f"/repos/{repo}/issues/{issue['number']}", token, "PATCH",
+          {"title": title, "body": body})
+    issue.update(title=title, body=body)
+    if label is None:
+        return issue
+    drop = {row["id"] for row in gitea(f"/repos/{repo}/labels?limit=100", token) or []
+            if row.get("name") == drop_name}
+    labels = [_label_id(row) for row in issue.get("labels") or []]
+    wanted = [value for value in labels if value not in drop and value != label] + [label]
+    if wanted != labels:
+        # Gitea answers with the label rows, which carry the names sync reads.
+        issue["labels"] = gitea(f"/repos/{repo}/issues/{issue['number']}/labels", token,
+                                "PUT", {"labels": wanted}) or wanted
+    return issue
 
 
 def _reachability_text(row, ecosystem="go"):
@@ -588,8 +626,12 @@ def _reachability_text(row, ecosystem="go"):
 
 
 def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_ISSUES,
-                     created_rows=None, ecosystem="go"):
-    """Create or refresh durable Gitea intake; closed records are deduped too."""
+                     created_rows=None, ecosystem="go", refreshed_rows=None):
+    """Create or refresh durable Gitea intake; closed records are deduped too.
+
+    An open issue whose evidence changed is rewritten in place, outside the
+    new-issue limit, and appended to *refreshed_rows* so its bead can follow.
+    """
     if not rows:
         return 0
     manifest = maintenance_ecosystems.get(ecosystem).manifest
@@ -620,16 +662,27 @@ def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_I
                 f"{_reachability_text(row, ecosystem)}\n"
                 f"{task}\n\n"
                 f"{marker}\n{context}\n{_target(row)}")
-        body = _fresh_body(existing, marker, context, body)
+        prior, body = _fresh_body(existing, marker, context, body)
         if body is None:
             continue
-        if created >= limit:
+        if prior is None and created >= limit:
             break
-        if not dry_run:
+        moved = prior is not None and (prior.get("title") or "").startswith(
+            "Decide on unfixed") != unfixed
+        if not dry_run and (prior is None or moved):
             if unfixed not in labels:
                 labels[unfixed] = (_label(gitea, repo, token, DECISION_LABEL, "d93f0b",
                                           "Maintenance waits for the owner's choice")
                                    if unfixed else _agent_label(gitea, repo, token))
+        if prior:
+            if not dry_run:
+                issue = refresh_issue(gitea, repo, token, prior, title, body,
+                                      *((labels[unfixed], "agent" if unfixed else DECISION_LABEL)
+                                        if moved else ()))
+                if refreshed_rows is not None:
+                    refreshed_rows.append(issue)
+            continue
+        if not dry_run:
             issue = gitea(f"/repos/{repo}/issues", token, "POST",
                           {"title": title, "body": body, "labels": [labels[unfixed]]})
             existing.insert(0, issue)
@@ -956,6 +1009,7 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         result["upkeep_gaps"] = upkeep["gaps"]
         result["upkeep_incomplete"] = upkeep["incomplete"]
         result.setdefault("new_issues", []).extend(upkeep["new_issues"])
+        result.setdefault("refreshed_issues", []).extend(upkeep.get("refreshed_issues", []))
         result["upkeep_deferred"] = upkeep["deferred"]
         # A source that did not answer leaves the period unchecked, so the next
         # scan retries it instead of treating the gap as "nothing found".
@@ -975,7 +1029,9 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
                                               limit=max(0, policy["max_new_issues"]
                                                         - upkeep_created),
                                               created_rows=result.setdefault("new_issues", []),
-                                              ecosystem=ecosystem)
+                                              ecosystem=ecosystem,
+                                              refreshed_rows=result.setdefault(
+                                                  "refreshed_issues", []))
         result["deferred"] = pending_findings(
             repo, matches, token, gitea, ecosystem=ecosystem) if not dry_run else max(
             0, len(matches) - result["created"])
