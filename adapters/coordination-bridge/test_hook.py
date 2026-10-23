@@ -103,6 +103,42 @@ class HookTests(unittest.TestCase):
         self.assertEqual(child.wait(timeout=4), 0)
         self.assertFalse(path.exists())
 
+    def test_turn_hooks_report_working_then_idle_on_the_next_heartbeat(self):
+        with patch.dict(os.environ, self.env):
+            path = hook.state_path("claude-code", "turns", os.getpid())
+        owner = (os.getpid(), hook.process_record(os.getpid())[1])
+        bridge.save_state(path, {
+            "ownerPid": owner[0], "ownerBirth": owner[1], "runtime": "claude-code",
+            "instanceId": "claude-code:test", "repository": None, "model": "claude-test",
+        })
+        child = subprocess.Popen([sys.executable, str(Path(hook.__file__)), "watch", str(path)],
+                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(child.kill)
+        self.addCleanup(child.wait)
+        statuses = lambda: [e[1]["status"] for e in self.events if e[0] == "heartbeat"]
+        self.until(lambda: statuses()[-1:] == ["idle"])
+        with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=owner):
+            hook.mark("claude-code", {"session_id": "turns"}, "working")
+            # The interval is 2 s, so a prompt change must not wait for the next renewal.
+            self.until(lambda: statuses()[-1:] == ["working"], deadline=1.8)
+            self.assertEqual(path.with_suffix(".status").stat().st_mode & 0o777, 0o600)
+            hook.mark("claude-code", {"session_id": "turns"}, "idle")
+            self.until(lambda: statuses()[-1:] == ["idle"], deadline=1.8)
+            hook.end("claude-code", {"session_id": "turns"})
+        self.assertEqual(child.wait(timeout=4), 0)
+        self.assertFalse(path.with_suffix(".status").exists())
+
+    def test_status_ignores_another_process_and_unknown_sessions(self):
+        with patch.dict(os.environ, self.env):
+            path = hook.state_path("codex", "shared", 42)
+            bridge.save_state(path, {"ownerBirth": "first"})
+            with patch.object(hook, "harness_process", return_value=(42, "other")):
+                hook.mark("codex", {"session_id": "shared"}, "working")
+            with patch.object(hook, "harness_process", return_value=(42, "first")):
+                hook.mark("codex", {"session_id": "never-started"}, "working")
+        self.assertFalse(path.with_suffix(".status").exists())
+        self.assertEqual(list(self.state_dir.glob("*.status")), [])
+
     def test_start_uses_harness_identity_and_maps_git_origin(self):
         repo = self.root / "project"
         repo.mkdir()

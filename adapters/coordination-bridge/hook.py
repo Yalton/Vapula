@@ -4,6 +4,7 @@
 SessionStart launches a private watcher. The watcher renews its Vapula lease
 while the harness process exists; SessionEnd asks it to disconnect promptly.
 Antigravity has no SessionEnd hook, so process exit is its cleanup signal.
+Turn hooks record working or idle; the watcher reports a change at once.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ RUNTIMES = {"codex": ("codex",), "claude-code": ("claude",),
             "antigravity": ("agy", "antigravity")}
 PROVIDERS = {"codex": "openai", "claude-code": "anthropic", "antigravity": "google"}
 DEFAULT_URL = "http://192.168.1.154:8800"
+STATUSES = ("idle", "working")
 
 
 def process_record(pid):
@@ -108,19 +110,37 @@ def begin(runtime, event):
                      start_new_session=True, close_fds=True)
 
 
-def end(runtime, event):
+def own_state(runtime, event):
+    """Return this harness process's state path, or None for another process."""
     session = session_id(runtime, event)
     owner = harness_process(runtime)
     if not session or not owner:
-        return
+        return None
     pid, birth = owner
     path = state_path(runtime, session, pid)
     try:
         state = json.loads(path.read_text())
     except (OSError, ValueError):
-        return
-    if state.get("ownerBirth") == birth:
+        return None
+    return path if state.get("ownerBirth") == birth else None
+
+
+def end(runtime, event):
+    if path := own_state(runtime, event):
         path.with_suffix(".stop").touch(mode=0o600)
+
+
+def mark(runtime, event, status):
+    if path := own_state(runtime, event):
+        bridge.save_state(path.with_suffix(".status"), {"status": status})
+
+
+def current_status(path):
+    try:
+        status = json.loads(path.read_text()).get("status")
+    except (OSError, ValueError, AttributeError):
+        return "idle"
+    return status if status in STATUSES else "idle"
 
 
 def live(state):
@@ -140,9 +160,12 @@ def watch(path):
         url = os.environ.get("VAPULA_URL", DEFAULT_URL)
         next_heartbeat = 0.0
         stop = path.with_suffix(".stop")
+        status_path = path.with_suffix(".status")
+        reported = None
         try:
             while live(state) and not stop.exists():
-                if time.monotonic() < next_heartbeat:
+                status = current_status(status_path)
+                if time.monotonic() < next_heartbeat and status == reported:
                     time.sleep(1)
                     continue
                 try:
@@ -160,7 +183,8 @@ def watch(path):
                         bridge.save_state(path, state)
                     else:
                         bridge.request(url, f"/sessions/{state['sessionId']}/heartbeat",
-                                       state["sessionToken"], "POST", {"status": "idle"})
+                                       state["sessionToken"], "POST", {"status": status})
+                        reported = status
                     interval = state.get("heartbeatIntervalSeconds", 10)
                     next_heartbeat = time.monotonic() + max(1, min(float(interval) / 2, 30))
                 except (bridge.BridgeError, OSError, ValueError, KeyError):
@@ -177,6 +201,7 @@ def watch(path):
         finally:
             path.unlink(missing_ok=True)
             stop.unlink(missing_ok=True)
+            status_path.unlink(missing_ok=True)
 
 
 def main(argv=None):
@@ -184,12 +209,17 @@ def main(argv=None):
     if argv[:1] == ["watch"] and len(argv) == 2:
         watch(Path(argv[1]))
         return
-    if len(argv) != 2 or argv[0] not in ("start", "end") or argv[1] not in RUNTIMES:
-        raise SystemExit("usage: hook.py start|end codex|claude-code|antigravity")
+    if argv[:1] == ["status"] and len(argv) == 3 and argv[1] in RUNTIMES and argv[2] in STATUSES:
+        action = lambda runtime, event: mark(runtime, event, argv[2])
+    elif len(argv) == 2 and argv[0] in ("start", "end") and argv[1] in RUNTIMES:
+        action = begin if argv[0] == "start" else end
+    else:
+        raise SystemExit("usage: hook.py start|end RUNTIME | hook.py status RUNTIME idle|working\n"
+                         "RUNTIME: codex|claude-code|antigravity")
     try:
         event = json.load(sys.stdin)
         if isinstance(event, dict):
-            (begin if argv[0] == "start" else end)(argv[1], event)
+            action(argv[1], event)
     except (OSError, ValueError, TypeError):
         pass  # Presence cannot stop the harness or leak credentials into prompts.
 
