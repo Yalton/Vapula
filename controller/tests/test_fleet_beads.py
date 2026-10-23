@@ -15,7 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import beads
-from real_bd import native_bd
+from real_bd import init_workspace, native_bd
 
 REAL_BD = native_bd()
 
@@ -451,11 +451,7 @@ class RealBdReopenTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        db = Path(self.temp.name)
-        subprocess.run(["git", "init", "-q", str(db)], check=True)
-        subprocess.run([_bd_path(), "init", "--prefix", "t", "--non-interactive",
-                        "--init-if-missing", "--stealth"], cwd=db, check=True,
-                       capture_output=True, text=True)
+        db = init_workspace(self.temp.name)
         for name, value in (("BD_BIN", _bd_path()), ("DB_DIR", db)):
             patcher = patch.object(beads, name, value)
             patcher.start()
@@ -516,11 +512,7 @@ class RealBdNoOpWriteTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        db = Path(self.temp.name)
-        subprocess.run(["git", "init", "-q", str(db)], check=True)
-        subprocess.run([_bd_path(), "init", "--prefix", "t", "--non-interactive",
-                        "--init-if-missing", "--stealth"], cwd=db, check=True,
-                       capture_output=True, text=True)
+        db = init_workspace(self.temp.name)
         for name, value in (("BD_BIN", _bd_path()), ("DB_DIR", db)):
             patcher = patch.object(beads, name, value)
             patcher.start()

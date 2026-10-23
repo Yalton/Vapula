@@ -16,7 +16,7 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from real_bd import native_bd
+from real_bd import init_workspace, native_bd
 
 REAL_BD = native_bd()
 
@@ -391,26 +391,29 @@ class DoctorTests(unittest.TestCase):
 
 @unittest.skipUnless(REAL_BD and shutil.which("git"), "real bd and git required")
 class MigrateTests(unittest.TestCase):
-    def make_db(self, root, name):
-        path = Path(root, name)
-        subprocess.run(["git", "init", "-q", str(path)], check=True)
-        subprocess.run([REAL_BD, "init", "--prefix", "t", "--non-interactive", "--stealth", "-q"],
-                       cwd=path, check=True, capture_output=True)
-        return path
-
-    def bd(self, path, *args):
+    @staticmethod
+    def bd(path, *args):
         return subprocess.run([REAL_BD, "-C", str(path), *args], check=True, capture_output=True,
                               text=True).stdout
+
+    @classmethod
+    def setUpClass(cls):
+        # Seeded once; each test gets its own copy, so one test's import never reaches another.
+        cls.seeded = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.seeded.cleanup)
+        local = init_workspace(Path(cls.seeded.name, "local"))
+        server = init_workspace(Path(cls.seeded.name, "server"))
+        cls.bd(local, "create", "Shared", "--id", "t-shared")
+        cls.bd(server, "create", "Shared", "--id", "t-shared")
+        cls.bd(local, "create", "Only local", "--id", "t-local")
+        cls.bd(local, "remember", "--key", "only-local", "--", "a local fact")
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.local = self.make_db(self.temp.name, "local")
-        self.server = self.make_db(self.temp.name, "server")
-        self.bd(self.local, "create", "Shared", "--id", "t-shared")
-        self.bd(self.server, "create", "Shared", "--id", "t-shared")
-        self.bd(self.local, "create", "Only local", "--id", "t-local")
-        self.bd(self.local, "remember", "--key", "only-local", "--", "a local fact")
+        self.local, self.server = (
+            shutil.copytree(Path(self.seeded.name, name), Path(self.temp.name, name), symlinks=True)
+            for name in ("local", "server"))
         self.migrate = load_migrate()
         self.migrate.BD = REAL_BD
 
