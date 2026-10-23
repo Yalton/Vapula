@@ -770,7 +770,11 @@ class RealServerTests(_RealServerCase):
             threading.Thread(target=model_server.serve_forever, daemon=True).start()
             self.addCleanup(model_server.server_close)
             self.addCleanup(model_server.shutdown)
-            settings = {"ledger": str(runner.path), "stateRoot": str(self.root / "handoff-state"),
+            # Broker sockets live under the state root's parent; the run's
+            # TMPDIR is too deep for AF_UNIX's 107 bytes (vap-9uhd).
+            short = tempfile.TemporaryDirectory(prefix="vh-", dir="/var/tmp" if os.access("/var/tmp", os.W_OK) else None)
+            self.addCleanup(short.cleanup)
+            settings = {"ledger": str(runner.path), "stateRoot": str(Path(short.name) / "handoff-state"),
                         "image": image, "writerImage": "python:3.13-slim", "pluginDir": str(plugin),
                         "modelConfig": {"model": "fake/test", "providers": {"fake": {
                             "name": "Fake", "package": "@opencode/ai/providers/openai-compatible",

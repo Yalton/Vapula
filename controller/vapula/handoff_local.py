@@ -28,7 +28,15 @@ from vapula.handoff_service import LocalHandoff
 from vapula.store import Store
 
 
+# sun_path holds 108 bytes on Linux, one of them the terminating NUL.
+MAX_SOCKET_PATH = 107
+
+
 def _broker(runner, gate_id, directory):
+    socket_path = directory / "handoff.sock"
+    if len(os.fsencode(socket_path)) > MAX_SOCKET_PATH:
+        raise RuntimeError(f"sender broker socket path is {len(os.fsencode(socket_path))} bytes; "
+                           f"AF_UNIX allows at most {MAX_SOCKET_PATH}: {socket_path}")
     directory.mkdir(mode=0o755)
     LocalHandoff._sync_dir(directory.parent)
     directory.chmod(0o755)
@@ -40,14 +48,17 @@ def _broker(runner, gate_id, directory):
         stream.flush()
         os.fsync(stream.fileno())
     LocalHandoff._sync_dir(directory)
-    socket_path = directory / "handoff.sock"
-    process = subprocess.Popen(
-        [sys.executable, "-m", "vapula.handoff_broker", "--db", str(runner.path),
-         "--id", gate_id, "--socket", str(socket_path), "--token-file", str(token_file)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env={**os.environ, "BEADS_SERVER_HOST": server_beads.HOST,
-             "BEADS_SERVER_PORT": str(server_beads.PORT), "BEADS_SERVER_USER": server_beads.USER,
-             "BEADS_ROOT": str(server_beads.STUB_ROOT), "BD_BIN": beads.BD_BIN})
+    # Beside the broker directory, not in it: that directory is mounted into
+    # the sandboxed OpenCode container.
+    log_path = directory.with_name(directory.name + ".log")
+    with os.fdopen(os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as log:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "vapula.handoff_broker", "--db", str(runner.path),
+             "--id", gate_id, "--socket", str(socket_path), "--token-file", str(token_file)],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            env={**os.environ, "BEADS_SERVER_HOST": server_beads.HOST,
+                 "BEADS_SERVER_PORT": str(server_beads.PORT), "BEADS_SERVER_USER": server_beads.USER,
+                 "BEADS_ROOT": str(server_beads.STUB_ROOT), "BD_BIN": beads.BD_BIN})
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         probe = socket.socket(socket.AF_UNIX)
@@ -60,9 +71,13 @@ def _broker(runner, gate_id, directory):
             time.sleep(.05)
         finally:
             probe.close()
-    process.terminate()
-    process.wait(timeout=10)
-    raise RuntimeError("sender broker did not become ready")
+    status = process.poll()
+    if status is None:
+        process.terminate()
+        process.wait(timeout=10)
+    what = "did not become ready" if status is None else f"exited with status {status}"
+    output = log_path.read_text(errors="replace").strip()[-2000:]
+    raise RuntimeError(f"sender broker {what}" + (f":\n{output}" if output else ""))
 
 
 def run(args, *, stop_event=None):
