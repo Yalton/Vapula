@@ -1386,6 +1386,32 @@ class CrossRepoBlockerDispatchTests(unittest.TestCase):
         set_labels.assert_called_once_with("fleet-1", [scan.sync.WAITING_LABEL, "x", "tier:frontier"])
 
 
+    def test_an_exhausted_repair_keeps_the_install_error_past_a_pip_version_list(self):
+        versions = ", ".join(f"4.{minor}.0" for minor in range(300))
+        output = f"ERROR: Could not find a version (from versions: {versions})\n" \
+                 "ERROR: No matching distribution found for gradio==6.15.0\n"
+        stored = output[-2000:]  # a recovery_result cut before this was shortened
+        bead = {"id": "fleet-1", "labels": ["tier:frontier"],
+                "metadata": {"repo": "o/r", "issue": 1, "recovery_result": stored,
+                             "attempts_frontier": scan.MAX_ATTEMPTS_PER_TIER}}
+        with patch.object(scan, "project_settings", return_value={"ladder": ["local", "frontier"]}), \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            self.assertTrue(scan.advance_retained_tier(bead, "token"))
+        reason = stuck.call_args.args[2]
+        self.assertIn("No matching distribution found for gradio==6.15.0", reason)
+        self.assertTrue(reason.startswith("frontier exhausted after 2 attempts: "
+                                          "(from versions: ..., 4.298.0, 4.299.0)\nERROR: No matching"))
+        self.assertLess(len(reason), 300)
+        self.assertEqual(scan.failure_excerpt(output, 2000).splitlines()[0],
+                         "ERROR: Could not find a version (from versions: 4.0.0, 4.1.0, ..., "
+                         "4.298.0, 4.299.0; 300 versions)")
+
+    def test_a_failure_excerpt_leaves_short_lists_and_plain_text_alone(self):
+        text = "pytest: 2 failed (a, b, c)\n" + "x" * 50
+        self.assertEqual(scan.failure_excerpt(text, 1000), text)
+        self.assertEqual(scan.failure_excerpt("y" * 20, 5), "yyyyy")
+
+
 class SyncIsObservationalTests(unittest.TestCase):
     def test_a_failing_projection_does_not_abort_the_scan(self):
         """Phase 1 runs the sync alongside the working scheduler. A queue that is
