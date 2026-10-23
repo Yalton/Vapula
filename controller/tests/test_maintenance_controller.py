@@ -1770,6 +1770,71 @@ class MaintenanceConcurrencyTests(unittest.TestCase):
         self.assertEqual(reopened, ["a1"])
         self.assertIn(self.W, queue["a1"]["labels"])
 
+    def retained(self, bead_id="held", repo="mine/a", **metadata):
+        workspace = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workspace, True)
+        return _bead(bead_id, repo, "in_progress", labels=["tier:frontier"], metadata={
+            "phase": "verification-failed", "attempt_kind": "normal",
+            "candidate_workspace": workspace, "recovery_result": "1 failed", **metadata})
+
+    def repair(self, bead, rows, usable):
+        """Run one retained repair with frontier usable or not; return the launches."""
+        def save(_bead_id, **fields):
+            bead["metadata"].update(fields)
+        with patch.object(scanner, "advance_retained_tier", return_value=False), \
+                patch.object(scanner, "project_settings", return_value={"verify_command": "t"}), \
+                patch.object(scanner, "prepare_retained_repair", return_value={"title": "T"}), \
+                patch.object(scanner, "provider_usage", return_value={}), \
+                patch.object(scanner, "launch_tier", return_value="codex" if usable else None), \
+                patch.object(scanner, "wait_for_ticket_agent", return_value=False), \
+                patch.object(scanner, "start_isolated", side_effect=lambda *a, **k: (
+                    k["on_launch"](), SimpleNamespace(conversation="c1"))[1]) as start, \
+                patch.object(scanner.isolation, "metadata", return_value={}), \
+                patch.object(scanner.beads, "list_all", return_value=rows), \
+                patch.object(scanner.beads, "set_metadata", side_effect=save), \
+                patch.object(scanner.view_registry, "record_alert") as alert, \
+                patch("builtins.print"):
+            scanner.repair_retained_candidate(bead, "token")
+        return start.call_count, alert
+
+    def test_repair_waiting_for_frontier_frees_its_repository(self):
+        held = self.retained()
+        launched, alert = self.repair(held, [held], usable=False)
+        self.assertEqual(launched, 0)
+        self.assertEqual(held["status"], "in_progress")  # the candidate is kept
+        self.assertEqual(held["metadata"]["phase"], "verification-failed")
+        self.assertTrue(held["metadata"]["capacity_wait_reason"])
+        alert.assert_called_once()
+        busy, added, _ = self.gate([held, _bead("q1", "mine/a")])
+        self.assertEqual(busy, set())
+        self.assertEqual(added, [])
+        # A second blocked scan does not repeat the alert.
+        _, alert = self.repair(held, [held], usable=False)
+        alert.assert_not_called()
+
+    def test_parked_repair_resumes_when_capacity_returns(self):
+        held = self.retained(capacity_wait_reason="frontier usage unavailable")
+        launched, _ = self.repair(held, [held], usable=True)
+        self.assertEqual(launched, 1)
+        self.assertEqual(held["metadata"]["capacity_wait_reason"], "")
+        busy, _, _ = self.gate([held, _bead("q1", "mine/a")])
+        self.assertEqual(busy, {"mine/a"})
+
+    def test_parked_repair_waits_for_a_worker_that_took_its_turn(self):
+        held = self.retained(capacity_wait_reason="frontier usage unavailable")
+        other = _bead("run", "mine/a", "in_progress")
+        launched, _ = self.repair(held, [held, other], usable=True)
+        self.assertEqual(launched, 0)
+        self.assertTrue(held["metadata"]["capacity_wait_reason"])
+        launched, _ = self.repair(held, [held, {**other, "status": "closed"}], usable=True)
+        self.assertEqual(launched, 1)
+
+    def test_stale_wait_reason_does_not_free_a_running_repair(self):
+        running = self.retained(phase=scanner.PHASE_RUNNING,
+                                capacity_wait_reason="frontier usage unavailable")
+        busy, _, _ = self.gate([running])
+        self.assertEqual(busy, {"mine/a"})
+
 
 @unittest.skipUnless(shutil.which("bd"), "needs bd for the real claim queue")
 class RealMaintenanceClaimTests(unittest.TestCase):
