@@ -91,6 +91,9 @@ PHASE_CI_PREPARING = "ci-preparing"
 PHASE_VERIFYING = "verifying"
 PHASE_AWAITING_CI = "awaiting-ci"
 PHASE_STUCK = "stuck"
+# Retained-repair phases with no worker running. A bead here that is waiting
+# for provider usage (capacity_wait_reason) is parked, not busy (vap-lqtc).
+CAPACITY_PARKED_PHASES = {"verification-failed", "ci-failed"}
 # publication_state once the completion PR merged. Written before any close, so
 # a failed close can never read as a dead worker to requeue (vap-uyy).
 PUBLICATION_MERGED = "merged"
@@ -2841,7 +2844,8 @@ def _maintenance_gate_state(rows, exclude_labels=(), eligible_ids=None):
     maintenance_rows = [bead for bead in rows
                         if (bead.get("metadata") or {}).get("repo") and _is_maintenance_bead(bead)]
     busy = {bead["metadata"]["repo"] for bead in maintenance_rows
-            if bead.get("status") == "in_progress" and not stuck(bead)}
+            if bead.get("status") == "in_progress" and not stuck(bead)
+            and not capacity_parked(bead)}
     busy |= maintenance_view.suppressed_repos()
     contenders = {}
     excluded = set(exclude_labels) - {MAINTENANCE_WAIT_LABEL}
@@ -2862,6 +2866,47 @@ def _maintenance_gate_state(rows, exclude_labels=(), eligible_ids=None):
         if any(total_attempts(bead.get("metadata") or {}) for bead in candidates)
         or any(_is_security_maintenance_bead(bead) for bead in candidates)}
     return maintenance_rows, busy, preferred
+
+
+def capacity_parked(bead):
+    """True while a retained repair waits for provider usage between workers.
+
+    It keeps its claim and candidate, but no worker runs, so it does not hold
+    its repository's maintenance turn. The phase check keeps a stale reason
+    from freeing a repository whose repair is running again.
+    """
+    metadata = bead.get("metadata") or {}
+    return (bool(metadata.get("capacity_wait_reason"))
+            and metadata.get("phase") in CAPACITY_PARKED_PHASES)
+
+
+def park_for_capacity(bead, why):
+    """Leave a retained repair waiting for usage; say so once per reason."""
+    metadata = bead.setdefault("metadata", {})
+    print(f"  {work_name(metadata)}: {why}; repair parked until usage returns")
+    if metadata.get("capacity_wait_reason") == why:
+        return
+    beads.set_metadata(bead["id"], capacity_wait_reason=why)
+    metadata["capacity_wait_reason"] = why
+    try:
+        view_registry.record_alert(f"{work_name(metadata)}: {why}; the retained repair is parked "
+                                   "and its repository is free for other maintenance")
+    except Exception as exc:  # noqa: BLE001 - the park holds; the report is best effort
+        print(f"  {work_name(metadata)}: could not report the parked repair ({exc})", file=sys.stderr)
+
+
+def parked_turn_taken(bead):
+    """True when a parked maintenance repair must keep waiting because another
+    maintenance worker took its repository while it was parked."""
+    if not capacity_parked(bead) or not _is_maintenance_bead(bead):
+        return False
+    repo = bead["metadata"].get("repo")
+    _, busy, _ = _maintenance_gate_state(beads.list_all())
+    if repo not in busy:
+        return False
+    print(f"  {work_name(bead['metadata'])}: usage is back, but another maintenance "
+          f"worker holds {repo}; repair stays parked")
+    return True
 
 
 def _maintenance_waits(bead, busy, preferred):
@@ -5489,8 +5534,11 @@ Report the result. The controller will verify and publish the existing candidate
         used = provider_usage()
         tier = launch_tier(bead, tier, used)
         if tier is None:
-            print(f"  {work_name(metadata)}: retained repair blocked; frontier usage unavailable")
+            # Waiting here must not hold the repository's maintenance turn.
+            park_for_capacity(bead, "retained repair blocked; frontier usage unavailable")
             return None
+    if parked_turn_taken(bead):
+        return None
     if wait_for_ticket_agent(bead, tier):
         return None
     launched, names = [], []
@@ -5498,7 +5546,9 @@ Report the result. The controller will verify and publish the existing candidate
     def preparing():
         # The crash window this phase marks opens only once a launch is certain.
         # The container name is recorded in the same write, before it starts.
+        # Clearing the park in that write keeps the repository busy from here.
         set_phase(bead, PHASE_REPAIR_PREPARING,
+                  **({"capacity_wait_reason": ""} if metadata.get("capacity_wait_reason") else {}),
                   repair_attempts=int(metadata.get("repair_attempts") or 0) + 1,
                   publication_state="repair-preparing", attempt_kind="repair",
                   repair_origin_kind=(metadata.get("repair_origin_kind")
@@ -6080,17 +6130,22 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                 print(f"  {work_name(bead.get('metadata') or {})}: CI red, but spawn cap reached")
                 continue
             tier = current_tier(bead)
+            blocked = None
             if tier == "frontier":
                 resolved = launch_tier(bead, tier, used)
                 if resolved is None:
-                    print(f"  {work_name(bead.get('metadata') or {})}: CI repair blocked; frontier usage unavailable")
-                    continue
-                if wait_for_ticket_agent(bead, resolved, dry_run=dry_run):
-                    continue
+                    blocked = "CI repair blocked; frontier usage unavailable"
             elif tier in usage.PROVIDERS and not usage.available(tier, used.get(tier)):
-                print(f"  {work_name(bead.get('metadata') or {})}: CI repair blocked; {tier} usage unavailable")
+                blocked = f"CI repair blocked; {tier} usage unavailable"
+            if blocked:
+                if dry_run:
+                    print(f"  {work_name(bead.get('metadata') or {})}: {blocked}")
+                else:
+                    park_for_capacity(bead, blocked)
                 continue
-            elif wait_for_ticket_agent(bead, tier, dry_run=dry_run):
+            if parked_turn_taken(bead):
+                continue
+            if wait_for_ticket_agent(bead, resolved if tier == "frontier" else tier, dry_run=dry_run):
                 continue
             # The attempt marker is posted once the launch is certain (after any
             # broker grant), so a refused launch does not consume a CI attempt.
@@ -6099,7 +6154,7 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
 
             def name_worker(name, bead_id=bead["id"]):
                 beads.set_metadata(
-                    bead_id, worker_container=name, phase=PHASE_CI_PREPARING,
+                    bead_id, worker_container=name, phase=PHASE_CI_PREPARING, capacity_wait_reason="",
                     candidate_workspace=str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-pr-{pr_number}-cifix-{attempts + 1}"),
                     candidate_branch=(pr.get("head") or {}).get("ref", ""),
                     destination_branch=(pr.get("base") or {}).get("ref", ""),

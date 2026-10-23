@@ -4142,7 +4142,10 @@ class BrokerRefusalTests(unittest.TestCase):
                 patch("builtins.print"):
             scan.recover_ci_candidates("token")
         start.assert_not_called()
-        metadata.assert_not_called()
+        # No usage figure means no frontier capacity: the repair is parked,
+        # which frees its repository, and keeps its phase and candidate.
+        metadata.assert_called_once_with(
+            "fleet-repair", capacity_wait_reason="retained repair blocked; frontier usage unavailable")
         stuck.assert_not_called()
         self.assertEqual(bead["metadata"]["phase"], "verification-failed")
         self.assertEqual(bead["metadata"]["repair_attempts"], 1)
@@ -4193,6 +4196,29 @@ class BrokerRefusalTests(unittest.TestCase):
         start.assert_called_once()
         # Only the launch that actually started consumed a CI attempt.
         record.assert_called_once_with("o/r", 12, "token")
+
+    def test_ci_repair_without_usage_is_parked_not_left_busy(self):
+        bead = {"id": "fleet-1", "status": "in_progress", "labels": ["tier:claude"],
+                "metadata": {"repo": "o/r", "issue": 1, "phase": "ci-failed"}}
+        pr = pull(11)
+        pr["body"] = "Closes #1"
+        spent = {"five_hour": 100.0, "seven_day": 100.0}
+        used = {"claude": spent, "codex": spent}
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#1": bead}), \
+                patch.object(scan, "failing_bot_prs", return_value=[(pr, {"statuses": []})]), \
+                patch.object(scan, "ci_phase_allows_retry", return_value=True), \
+                patch.object(scan, "ci_fix_attempts", return_value=0), \
+                patch.object(scan, "spawn_ci_fix") as spawn_ci_fix, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.view_registry, "record_alert") as alert, \
+                patch("builtins.print"):
+            spawned = scan.remediate_ci_failures(["o/r"], "bot", "token", False, 5, used)
+        self.assertEqual(spawned, 0)
+        spawn_ci_fix.assert_not_called()
+        set_metadata.assert_called_once_with(
+            "fleet-1", capacity_wait_reason="CI repair blocked; frontier usage unavailable")
+        alert.assert_called_once()
+        self.assertTrue(scan.capacity_parked(bead))
 
     def test_ci_fix_is_never_launched_for_a_bead_that_is_not_in_progress(self):
         # reap_orphan_workers owns only in_progress beads' workers, so a fix
