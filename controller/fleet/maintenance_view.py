@@ -111,6 +111,18 @@ def scan(repo, result, *, error=""):
         row["events"] = row["events"][-MAX_EVENTS:]
 
 
+def live_finding(repo, new_issues):
+    """Record issues the live phase filed; the last scan's counts stay as they were."""
+    if not new_issues:
+        return
+    with _edit() as rows:
+        row = rows.setdefault(repo, {"events": []})
+        row["events"].append({"at": datetime.now(timezone.utc).isoformat(),
+                              "kind": "live", "text": "Live check found host breakage.",
+                              "new_issues": list(new_issues)})
+        row["events"] = row["events"][-MAX_EVENTS:]
+
+
 def outcome(repo, issue, bead_id, status, evidence=""):
     """Append a worker result once; Gitea remains the human triage queue."""
     with _edit() as rows:
