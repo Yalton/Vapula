@@ -564,7 +564,7 @@ class DirectRuntimeTests(unittest.TestCase):
         worker = Worker(self.NAME, "http://127.0.0.1:4100", "pw", "ses_1", "opencode")
         tid, oc, _ = self.launch("codex", opencode=worker)
         self.assertEqual(oc.call_args.kwargs, {"name": self.NAME, "provider": "codex", "token": "grant",
-                                              "model": launch_mod.CODEX_MODEL})
+                                              "model": launch_mod.CODEX_MODEL, "agent_id": "claude"})
         attempt = self.store.current_attempt(tid)
         self.assertEqual((self.store.thread(tid)["state"], attempt["runtime"]), ("running", "opencode-worker"))
         self.assertEqual(self.eng.worker(attempt), worker)
@@ -741,7 +741,8 @@ class SettingsEngineTests(unittest.TestCase):
         runtime.launch.return_value = RuntimeWorker(self.NAME, "http://e", "k", "ses_1")
         tid, _ = self.step(self.engine(SETTINGS_CFG, runtime), "local", "local")
         self.assertEqual(runtime.launch.call_args.kwargs,
-                         {"model": "qwen3-coder:30b", "base_url": "http://mlbox:11434/v1"})
+                         {"model": "qwen3-coder:30b", "base_url": "http://mlbox:11434/v1",
+                          "agent_id": "local"})
         self.assertEqual(runtime.start_turn.call_args.args[0]["model"], "qwen3-coder:30b")
 
     def test_every_direct_contact_plans_into_beads(self):

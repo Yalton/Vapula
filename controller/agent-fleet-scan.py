@@ -2519,7 +2519,8 @@ def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=No
     # Taken before the launch, so the prompt sorts ahead of the worker's first event.
     prompt_at = view_registry.now()
     worker, token = launch.start(workdir, prompt, tier, settings=settings,
-                                 name=name, on_worker=on_worker, on_launch=on_launch, engine=engine)
+                                 name=name, on_worker=on_worker, on_launch=on_launch, engine=engine,
+                                 agent_id=(agent.id if (agent := ticket_agent_for_tier(tier, bead)) else None))
     return record_view(worker, tier, token, view, prompt, prompt_at, gitea_token, bead)
 
 

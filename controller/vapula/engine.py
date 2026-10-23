@@ -697,7 +697,8 @@ class Engine:
             elif carried:
                 prompt += CARRIED_WORK
             worker = self.spawn(attempt_id, workdir, name, prompt, provider, resolved, settings,
-                                use_opencode=use_opencode, resumable=True, read_only=is_help)
+                                use_opencode=use_opencode, resumable=True, read_only=is_help,
+                                agent_id=agent)
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
             reason = f"launch failed: {self.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)}"
             if self.store.coordination_help_reservation(thread["id"]):
@@ -934,7 +935,7 @@ class Engine:
             # implements the task instead of planning it does the work twice.
             worker = self.spawn(attempt_id, workdir, name, prompt, planner, resolved,
                                 dict(settings, broker_budget=budget), use_opencode=False,
-                                read_only=True, writable=(plan.PLAN_FILE,))
+                                read_only=True, writable=(plan.PLAN_FILE,), agent_id=planner_agent)
         except Exception as exc:  # noqa: BLE001 - a planner that cannot start means one bead
             reason = self.abort_spawn(attempt_id, name, exc)
             if quota_source is not None:
@@ -1085,7 +1086,7 @@ class Engine:
                 and self.opencode_runtime.interrupted_by_restart(attempt))
 
     def spawn(self, attempt_id, workdir, name, prompt, provider, resolved, settings, *, use_opencode,
-              resumable=False, read_only=False, writable=(), team_token=None):
+              resumable=False, read_only=False, writable=(), team_token=None, agent_id=None):
         """Start one worker in a prepared checkout. An OpenCode worker is recorded here;
         a fleet worker is returned for record_worker once the caller is ready.
 
@@ -1099,6 +1100,8 @@ class Engine:
                                             "without an agent")
         if use_opencode:
             models = {"model": resolved.model, "base_url": resolved.endpoint}
+            if agent_id:
+                models["agent_id"] = agent_id
             if team_token:  # passed only when set, so other launches call the runtime as before
                 models["team_token"] = team_token
             worker = self.opencode_runtime.launch(str(workdir), name, **models)
@@ -1116,6 +1119,8 @@ class Engine:
                 claude_state = claude_worker.ensure_state_dir(claude_worker.state_dir(workdir))
             options["claude_state"] = claude_state
         options["engine"] = resolved
+        if agent_id:
+            options["agent_id"] = agent_id
         if team_token:
             options["team_token"] = team_token
         worker, token = launch.start(str(workdir), prompt, provider, settings=settings, name=name,
