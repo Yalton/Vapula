@@ -31,7 +31,7 @@ MISSING_LOCKFILE = "missing_lockfile"
 # the owner to review (fleet/maintenance_scenario.py).
 SCENARIO = "scenario"
 KINDS = (END_OF_SUPPORT, HOST_BREAKAGE, OWNER_DECISION, MISSING_LOCKFILE, SCENARIO)
-DECISION_LABEL = "maintenance-decision"
+DECISION_LABEL = maintenance.DECISION_LABEL
 # Distinct from the advisory "<!-- maintenance:" prefix, so dispatch keeps
 # advisory assessments ahead of upkeep, and still a maintenance issue.
 MARKER_PREFIX = "maintenance-upkeep"
