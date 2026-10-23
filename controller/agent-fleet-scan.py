@@ -6252,6 +6252,39 @@ def drop_stray_agent(repo, issue, events, bot, token):
     return True
 
 
+CHOICE_CHANGED_MARKER = "<!-- maintenance-choice-changed:{recorded}:{choice} -->"
+
+
+def notice_changed_choice(repo, issue, bead, bot, token):
+    """Tell the owner, once per change, that a new choice label is not acted on.
+
+    The bead keeps the choice it was created with (owner_choice_pickup), so
+    swapping the label afterwards changes nothing. Only the repository owner's
+    one choice label counts, as for the first choice. True when one was posted.
+    """
+    number = issue["number"]
+    recorded = ((bead or {}).get("metadata") or {}).get(maintenance_choice.CHOICE_KEY)
+    choice = maintenance_choice.choice_from_labels(issue)
+    if recorded not in maintenance_choice.CHOICES or not choice or choice == recorded:
+        return False
+    marker = CHOICE_CHANGED_MARKER.format(recorded=recorded, choice=choice)
+    if any(marker in body for body in bot_comments(repo, number, bot, token)):
+        return False
+    status, choice = maintenance_choice.owner_choice(
+        issue, issue_timeline(repo, number, token), repo.split("/", 1)[0], bot)
+    if status != "chosen":
+        return False
+    prefix = maintenance_choice.CHOICE_PREFIX
+    gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {"body": (
+        f"{marker}\nThe fleet already took the earlier choice, `{prefix}{recorded}`, and "
+        f"keeps working it: changing the label to `{prefix}{choice}` does not switch it. "
+        f"To change course, close the fleet's pull request for this issue, if it opened one, "
+        f"and make the {choice} change yourself.")})
+    print(f"  {repo}#{number}: owner changed the choice from {recorded} to {choice} after "
+          "work started; told them it is not switched")
+    return True
+
+
 def act_on_owner_choice(repo, issue, bot, token):
     """Turn the owner's one choice label into work; the status it found.
 
@@ -6325,8 +6358,11 @@ def act_on_owner_choices(repos, token, bot):
                 if any(label.get("name") == LABEL for label in issue.get("labels") or []):
                     if index is None:
                         index = beads.index_by_external_ref()
-                    if sync.external_ref(repo, issue["number"]) in index:
-                        continue  # handed to the fleet; its bead is the work
+                    ref = sync.external_ref(repo, issue["number"])
+                    if ref in index:
+                        # Handed to the fleet; its bead is the work.
+                        notice_changed_choice(repo, issue, index[ref], bot, token)
+                        continue
                     if not drop_stray_agent(repo, issue, issue_timeline(
                             repo, issue["number"], token), bot, token):
                         continue  # the bot's own label: sync picks it up

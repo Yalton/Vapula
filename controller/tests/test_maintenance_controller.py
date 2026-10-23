@@ -2491,6 +2491,43 @@ class OwnerChoiceControllerTests(unittest.TestCase):
             scanner.act_on_owner_choices([self.REPO], "t", "bot")
         self.assertEqual(self.writes(calls), [])
 
+    def test_a_changed_choice_after_the_bead_exists_is_answered_once(self):
+        ref = scanner.sync.external_ref(self.REPO, 7)
+        bead = {"id": "a1", "status": "open", "metadata": {"maintenance_choice": "swap"}}
+        events = [self.added("maintenance-choice:swap", "mine", 5),
+                  self.added("maintenance-choice:fork", "mine", 9)]
+        posted = []
+        for _ in range(3):  # repeated scans: one comment in all
+            comments = [{"body": body, "user": {"login": "bot"}} for body in posted]
+            gitea, calls = self.forge([self.issue("fork", agent=True)], events, comments)
+            with patch.object(scanner, "gitea", side_effect=gitea), \
+                    patch.object(scanner.beads, "index_by_external_ref",
+                                 return_value={ref: bead}), \
+                    patch("builtins.print"):
+                scanner.act_on_owner_choices([self.REPO], "t", "bot")
+            posted += [payload["body"] for _, _, payload in self.writes(calls)]
+        self.assertEqual(len(posted), 1)
+        self.assertIn("<!-- maintenance-choice-changed:swap:fork -->", posted[0])
+        self.assertIn("`maintenance-choice:swap`", posted[0])
+        self.assertEqual(bead["metadata"], {"maintenance_choice": "swap"})  # work unchanged
+
+    def test_an_unchanged_or_non_owner_choice_on_a_bead_posts_nothing(self):
+        ref = scanner.sync.external_ref(self.REPO, 7)
+        bead = {"id": "a1", "status": "open", "metadata": {"maintenance_choice": "swap"}}
+        cases = [("swap", [self.added("maintenance-choice:swap", "mine", 5)]),
+                 ("fork", [self.added("maintenance-choice:swap", "mine", 5),
+                           self.added("maintenance-choice:fork", "mallory", 9)]),
+                 ("fork", [self.added("maintenance-choice:swap", "mine", 5),
+                           self.added("maintenance-choice:fork", "bot", 9)])]
+        for label, events in cases:
+            gitea, calls = self.forge([self.issue(label, agent=True)], events)
+            with patch.object(scanner, "gitea", side_effect=gitea), \
+                    patch.object(scanner.beads, "index_by_external_ref",
+                                 return_value={ref: bead}), \
+                    patch("builtins.print"):
+                scanner.act_on_owner_choices([self.REPO], "t", "bot")
+            self.assertEqual(self.writes(calls), [], label)
+
     def test_a_stray_agent_label_is_removed_once_and_the_choice_still_counts(self):
         events = [self.added("agent", "mallory", 4)]
         gitea, calls = self.forge([self.issue(agent=True)], events)
