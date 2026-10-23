@@ -16,7 +16,7 @@ export type ConnectedAgent = {
 };
 export type RepoBead = { beadId: string; title: string; status: string; assignee: string | null; priority: number | null };
 /** A connected repository's remaining Beads; state is "ok", "not-enrolled" or "unavailable". */
-export type RepoBeads = { repository: string; state: string; ready: RepoBead[]; inProgress: RepoBead[] };
+export type RepoBeads = { repository: string; state: string; ready: RepoBead[]; inProgress: RepoBead[]; databases?: string[] };
 export type Thread = {
   id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
   issue: number | null;

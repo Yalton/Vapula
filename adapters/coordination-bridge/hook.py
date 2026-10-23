@@ -29,6 +29,7 @@ RUNTIMES = {"codex": ("codex",), "claude-code": ("claude",),
 PROVIDERS = {"codex": "openai", "claude-code": "anthropic", "antigravity": "google"}
 DEFAULT_URL = "http://192.168.1.154:8800"
 STATUSES = ("idle", "working")
+BEADS_DATABASE = re.compile(r"[a-z][a-z0-9_-]{0,63}")  # fleet.project.BEADS_DATABASE, length-capped
 BEAD_ID = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*-[A-Za-z0-9_.]+")
 # bd flags that take no value; any other flag without "=" consumes the next word.
 BD_SWITCHES = {"--allow-empty-description", "--claim", "--ephemeral", "--force", "-f", "-h", "--help",
@@ -76,6 +77,33 @@ def repository(directory):
     return match.group(1) if match else None
 
 
+def beads_database(directory):
+    """The shared-server Beads database the checkout at *directory* uses, or None.
+
+    Read from .beads/metadata.json at the checkout's top, or at the main
+    checkout's for a linked worktree, as bd finds it. Vapula shows a
+    repository's Beads from it only after finding it on the shared server.
+    """
+    if not isinstance(directory, str) or not directory:
+        return None
+    try:
+        top, common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--show-toplevel",
+                                      "--git-common-dir"], cwd=directory, text=True, capture_output=True,
+                                     check=True, timeout=2).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    for root in (Path(top), Path(common).parent):
+        try:
+            metadata = json.loads((root / ".beads" / "metadata.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(metadata, dict) or metadata.get("dolt_mode") != "server":
+            return None
+        database = metadata.get("dolt_database")
+        return database if isinstance(database, str) and BEADS_DATABASE.fullmatch(database) else None
+    return None
+
+
 def state_path(runtime, session, pid):
     root = Path(os.environ.get("VAPULA_COORD_STATE_DIR", str(Path.home() / ".local/state/vapula/presence")))
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -111,7 +139,7 @@ def begin(runtime, event):
         bridge.save_state(path, {
             "ownerPid": pid, "ownerBirth": birth, "runtime": runtime,
             "instanceId": f"{runtime}:{pid}:{hashlib.sha256(session.encode()).hexdigest()[:20]}",
-            "repository": repository(cwd), "model": model,
+            "repository": repository(cwd), "model": model, "beadsDatabase": beads_database(cwd),
         })
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "watch", str(path)],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -266,6 +294,7 @@ def watch(path):
                             "capabilities": {"supportsSafePause": False,
                                              "supportsPromptInjection": False,
                                              "supportsWorkspaceSwitch": False},
+                            **({"beadsDatabase": state["beadsDatabase"]} if state.get("beadsDatabase") else {}),
                         })
                         state.update(issued)
                         bridge.save_state(path, state)

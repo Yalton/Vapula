@@ -5,7 +5,7 @@ test("connected agents are separate from named contacts and follow the live rost
   let rows: ConnectedAgent[] = Array.from({ length: 8 }, (_, index) => ({
     sessionId: `cs-${index + 1}`, agentId: index < 3 ? "same-principal" : `agent-${index + 1}`,
     runtime: index % 2 ? "codex" : "opencode", model: { provider: index % 2 ? "openai" : "gemini", id: "model" },
-    repository: ["yalt/repo-a", "yalt/repo-b", "yalt/repo-c"][index % 3],
+    repository: ["yalt/repo-a", "yalt/repo-b", "yalt/repo-c", "yalt/repo-d"][index % 4],
     status: index === 0 ? "working" : "idle", beadId: index === 0 ? "vap-123" : null,
     currentWorkVerified: false, capabilities: index === 0 ? { runtimeVersion: "2.0.32", supportsSafePause: false } : {},
     lastHeartbeatAt: 1000, expiresAt: 1030,
@@ -17,6 +17,7 @@ test("connected agents are separate from named contacts and follow the live rost
       inProgress: [{ beadId: "repo-a-2", title: "Fix lexer", status: "in_progress", assignee: "alice", priority: 2 }] },
     { repository: "yalt/repo-b", state: "unavailable", ready: [], inProgress: [] },
     { repository: "yalt/repo-c", state: "not-enrolled", ready: [], inProgress: [] },
+    { repository: "yalt/repo-d", state: "conflict", ready: [], inProgress: [], databases: ["one", "two"] },
   ] } }));
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");
@@ -25,7 +26,7 @@ test("connected agents are separate from named contacts and follow the live rost
   await page.getByRole("button", { name: "Connected agents" }).click();
   await expect(page.getByRole("heading", { name: "Connected agents" })).toBeVisible();
   await expect(page.locator("article")).toHaveCount(8);
-  for (const repo of ["yalt/repo-a", "yalt/repo-b", "yalt/repo-c"]) {
+  for (const repo of ["yalt/repo-a", "yalt/repo-b", "yalt/repo-c", "yalt/repo-d"]) {
     await expect(page.getByRole("region", { name: repo })).toBeVisible();
   }
   await expect(page.getByText("same-principal", { exact: true })).toHaveCount(3);
@@ -36,6 +37,7 @@ test("connected agents are separate from named contacts and follow the live rost
   await expect(repoA.getByRole("listitem").filter({ hasText: "repo-a-1" })).toContainText("P1");
   await expect(page.getByRole("region", { name: "yalt/repo-b" })).toContainText("Could not read this repository's Beads.");
   await expect(page.getByRole("region", { name: "yalt/repo-c" })).toContainText("No shared Beads database");
+  await expect(page.getByRole("region", { name: "yalt/repo-d" })).toContainText("different Beads databases: one, two");
   await expect(page.getByText("Working on: vap-123")).toContainText("reported");
   await expect(page.getByText("opencode 2.0.32 · gemini · model")).toBeVisible();
   await expect(page.locator("article").first().getByText("Capabilities")).toContainText("adapter reported");

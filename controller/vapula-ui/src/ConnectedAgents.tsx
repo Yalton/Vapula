@@ -13,6 +13,7 @@ function BeadRow({ bead }: { bead: RepoBead }) {
 function RemainingBeads({ beads }: { beads: RepoBeads | undefined }) {
   if (!beads) return null;
   if (beads.state === "not-enrolled") return <p className="mt-3 text-xs text-slate-500">No shared Beads database for this repository.</p>;
+  if (beads.state === "conflict") return <p className="mt-3 text-xs text-amber-200">Sessions report different Beads databases: {(beads.databases ?? []).join(", ")}.</p>;
   if (beads.state !== "ok") return <p className="mt-3 text-xs text-amber-200">Could not read this repository's Beads.</p>;
   return <div className="mt-3 grid gap-3 text-xs text-slate-400 md:grid-cols-2" aria-label={`${beads.repository} beads`}>
     <div>

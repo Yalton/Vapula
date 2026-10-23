@@ -291,15 +291,27 @@ class App:
         """Ready and in-progress Beads for each repository a connected agent is in."""
         if not self.cfg.coordination.enabled:
             return self._json(404, {"error": "not found"})
-        repos = sorted({row["repo"] for row in self._coord_owner_live() if row["repo"]})
-        return self._json(200, {"repositories": [self._coord_repo_beads(repo) for repo in repos]})
+        reported = {}
+        for row in self._coord_owner_live():
+            if row["repo"]:
+                reported.setdefault(row["repo"], set()).update([row["beads_database"]] if row["beads_database"] else [])
+        return self._json(200, {"repositories": [self._coord_repo_beads(repo, reported[repo])
+                                                 for repo in sorted(reported)]})
 
-    def _coord_repo_beads(self, repo):
-        """One repository's remaining Beads; a read failure is reported, never an empty list."""
+    def _coord_repo_beads(self, repo, reported=()):
+        """One repository's remaining Beads; a read failure is reported, never an empty list.
+
+        The database is the fleet enrollment's, else the one the repository's
+        live sessions report, which must exist on the shared server. Sessions
+        that disagree are shown as a conflict, never resolved by a guess.
+        """
         view = {"repository": repo, "state": "ok", "ready": [], "inProgress": []}
         try:
             settings = self.engine.git.settings(repo)
             database = project.beads_database(settings) if isinstance(settings, dict) else None
+            if not database and len(reported) > 1:
+                return {**view, "state": "conflict", "databases": sorted(reported)}
+            database = database or next(iter(reported), None)
             if not database:
                 return {**view, "state": "not-enrolled"}
             ready = server_beads.run_existing_json(
@@ -423,12 +435,18 @@ class App:
             provider, model_id = model.get("provider", ""), model.get("id", "")
             if any(not isinstance(v, str) or len(v) > 128 or not v.isprintable() for v in (provider, model_id)):
                 return self._json(400, {"error": "invalid model"})
+            # Display only: the owner page reads it after checking it exists on the shared server.
+            beads_database = payload.get("beadsDatabase", "")
+            if beads_database != "" and not (isinstance(beads_database, str) and len(beads_database) <= 64
+                                             and project.BEADS_DATABASE.fullmatch(beads_database)):
+                return self._json(400, {"error": "invalid beadsDatabase"})
             repo, error = self._coord_repo(payload.get("repository"), principal)
             if error:
                 return error
             issued = self.store.coordination_register(principal.id, principal.token_sha256, instance_id,
                                                        runtime, provider, model_id, repo, capabilities,
-                                                       clock=self.coord_clock, lease=coordination.lease_seconds)
+                                                       clock=self.coord_clock, lease=coordination.lease_seconds,
+                                                       beads_database=beads_database if repo else "")
             return self._json(201, {"agentId": principal.id, **issued,
                                     "heartbeatIntervalSeconds": coordination.heartbeat_seconds,
                                     "leaseSeconds": coordination.lease_seconds,
