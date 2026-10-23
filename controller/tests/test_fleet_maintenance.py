@@ -37,6 +37,9 @@ class GiteaFixture:
             return {"default_branch": "main", "clone_url": "https://repo.example.test/mine/watchtower.git"}
         if path == "/repos/mine/watchtower/branches/main":
             return {"commit": {"id": self.commit}, "protected": self.protected}
+        if method == "PUT" and "/issues/" in path and path.endswith("/labels"):
+            self.issues[int(path.split("/")[-2]) - 1]["labels"] = payload["labels"]
+            return [row for row in self.labels if row["id"] in payload["labels"]]
         if "/labels" in path and method == "POST":
             row = {"id": len(self.labels) + 1, **payload}
             self.labels.append(row)
@@ -761,15 +764,48 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [rows[0]],
                                                       "secret", assessed), 0)
 
-    def test_open_assessment_gets_new_task_when_evidence_changes(self):
+    def test_open_assessment_is_refreshed_in_place_when_evidence_changes(self):
+        # vap-0dce: filing beside a still-open issue left two tasks per advisory.
         api = GiteaFixture()
         row = {"id": "GO-2099-0001", "component": "example.test/lib", "version": "v1",
                "kind": "dependency", "modified": "t1", "source": "https://osv.dev/vulnerability/GO-2099-0001"}
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [row], "secret", api), 1)
+        refreshed = []
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [{**row, "version": "v2"}],
-                                                      "secret", api), 1)
-        self.assertEqual(len(api.issues), 2)
-        self.assertIn("Reassess after #1", api.issues[1]["body"])
+                                                      "secret", api, limit=0,
+                                                      refreshed_rows=refreshed), 0)
+        self.assertEqual(len(api.issues), 1)
+        self.assertIn("at `v2`", api.issues[0]["body"])
+        self.assertNotIn("Reassess", api.issues[0]["body"])
+        self.assertEqual([issue["number"] for issue in refreshed], [1])
+        self.assertEqual(maintenance.publish_findings("mine/watchtower", [{**row, "version": "v2"}],
+                                                      "secret", api), 0)
+
+    def test_refresh_moves_an_assessment_that_became_unfixed_to_the_owner(self):
+        api = GiteaFixture()
+        row = {"id": "GO-X", "component": "example.test/lib", "version": "v1",
+               "kind": "dependency", "modified": "t1", "source": "https://osv.dev/vulnerability/GO-X"}
+        maintenance.publish_findings("mine/watchtower", [row], "secret", api)
+        api.labels.append({"id": 9, "name": "security"})
+        api.issues[0]["labels"] = [1, 9]  # agent, and one of the owner's
+        maintenance.publish_findings("mine/watchtower", [{**row, "fixed": False, "modified": "t2"}],
+                                     "secret", api)
+        self.assertEqual(len(api.issues), 1)
+        self.assertEqual(api.issues[0]["title"], "Decide on unfixed GO-X in example.test/lib")
+        self.assertEqual([label["name"] for label in api.issues[0]["labels"]],
+                         ["security", "maintenance-decision"])
+
+    def test_refresh_keeps_labels_the_owner_set_on_a_decision(self):
+        api = GiteaFixture()
+        row = {"id": "GO-X", "component": "example.test/lib", "version": "v1", "fixed": False,
+               "kind": "dependency", "modified": "t1", "source": "https://osv.dev/vulnerability/GO-X"}
+        maintenance.publish_findings("mine/watchtower", [row], "secret", api)
+        decision = api.issues[0]["labels"][0]
+        api.issues[0]["labels"] = [decision, 1]  # the owner asked the fleet to try
+        maintenance.publish_findings("mine/watchtower", [{**row, "modified": "t2"}], "secret", api)
+        self.assertEqual(api.issues[0]["labels"], [decision, 1])
+        self.assertIn("Source updated: t2", api.issues[0]["body"])
+        self.assertFalse(any(method == "PUT" for _, method, _ in api.calls))
 
     def test_application_source_change_gets_new_assessment(self):
         api = GiteaFixture()
@@ -778,8 +814,11 @@ class IntakeTests(unittest.TestCase):
                "source_commit": "a" * 40}
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [row], "secret", api), 1)
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [row], "secret", api), 0)
+        # The open issue is rewritten for the new source rather than duplicated.
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [
-            {**row, "source_commit": "b" * 40}], "secret", api), 1)
+            {**row, "source_commit": "b" * 40}], "secret", api), 0)
+        self.assertEqual(len(api.issues), 1)
+        self.assertIn("`" + "b" * 40 + "`", api.issues[0]["body"])
 
     def test_changed_commit_rescans_inside_daily_interval(self):
         api = GiteaFixture()
@@ -940,6 +979,17 @@ class UpkeepTests(unittest.TestCase):
         self.assertEqual(len(api.issues), 2)
         self.assertIn("Reassess after #1", api.issues[1]["body"])
         self.assertEqual(api.issues[1]["title"], "Move example.test/kiloton off retired v2.6.0")
+
+    def test_open_upkeep_issue_is_refreshed_when_its_version_changes(self):
+        api = GiteaFixture()
+        with tempfile.TemporaryDirectory() as directory:
+            self.scan(api, directory, self.NOW, [lambda context: [self.finding("end_of_support")]])
+            later = self.scan(api, directory, self.NOW + timedelta(days=7),
+                              [lambda context: [self.finding("end_of_support", "v2.6.0")]])
+        self.assertFalse(later["upkeep_created"])
+        self.assertEqual(len(api.issues), 1)
+        self.assertEqual(api.issues[0]["title"], "Move example.test/kiloton off retired v2.6.0")
+        self.assertEqual([issue["number"] for issue in later["refreshed_issues"]], [1])
 
     def test_producer_sees_the_pinned_repository(self):
         api, seen = GiteaFixture(), []

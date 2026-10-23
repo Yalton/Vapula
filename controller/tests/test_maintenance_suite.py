@@ -332,15 +332,22 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [changed], "secret", api), 0)
         self.assertEqual(len(api.issues), 2)
 
-    def test_open_assessment_gets_new_task_when_evidence_changes(self):
+    def test_open_assessment_is_refreshed_in_place_when_evidence_changes(self):
+        # vap-0dce: filing beside a still-open issue left two tasks per advisory.
         api = GiteaFixture()
         row = {"id": "GO-2099-0001", "component": "example.test/lib", "version": "v1",
                "kind": "dependency", "modified": "t1", "source": "https://osv.dev/vulnerability/GO-2099-0001"}
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [row], "secret", api), 1)
+        refreshed = []
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [{**row, "version": "v2"}],
-                                                      "secret", api), 1)
-        self.assertEqual(len(api.issues), 2)
-        self.assertIn("Reassess after #1", api.issues[1]["body"])
+                                                      "secret", api, limit=0,
+                                                      refreshed_rows=refreshed), 0)
+        self.assertEqual(len(api.issues), 1)
+        self.assertIn("at `v2`", api.issues[0]["body"])
+        self.assertNotIn("Reassess", api.issues[0]["body"])
+        self.assertEqual([issue["number"] for issue in refreshed], [1])
+        self.assertEqual(maintenance.publish_findings("mine/watchtower", [{**row, "version": "v2"}],
+                                                      "secret", api), 0)
 
     def test_application_source_change_gets_new_assessment(self):
         api = GiteaFixture()
@@ -349,8 +356,11 @@ class IntakeTests(unittest.TestCase):
                "source_commit": "a" * 40}
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [row], "secret", api), 1)
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [row], "secret", api), 0)
+        # The open issue is rewritten for the new source rather than duplicated.
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [
-            {**row, "source_commit": "b" * 40}], "secret", api), 1)
+            {**row, "source_commit": "b" * 40}], "secret", api), 0)
+        self.assertEqual(len(api.issues), 1)
+        self.assertIn("`" + "b" * 40 + "`", api.issues[0]["body"])
 
     def test_changed_commit_rescans_inside_daily_interval(self):
         api = GiteaFixture()

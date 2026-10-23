@@ -161,7 +161,8 @@ def scenario_enrollment(context):
 
 def _identity(repo, finding):
     # Version stays out of the identity: a later retirement of the same
-    # component reopens it as "Reassess after #N", as advisories do.
+    # component refreshes its open issue, or files "Reassess after #N" once
+    # that is closed, as advisories do.
     return maintenance._marker(repo, {"id": f"upkeep:{finding.kind}",
                                       "component": finding.component},
                                manifest=finding.ecosystem, prefix=MARKER_PREFIX)
@@ -288,8 +289,12 @@ def body(repo, finding):
 
 
 def publish_upkeep(repo, findings, token, gitea, *, dry_run=False,
-                   limit=maintenance.MAX_NEW_ISSUES, created_rows=None, deferred=None):
+                   limit=maintenance.MAX_NEW_ISSUES, created_rows=None, deferred=None,
+                   refreshed_rows=None):
     """File upkeep findings as Gitea issues; closed records are deduped too.
+
+    An open issue whose evidence changed is rewritten in place, outside
+    `limit`, and appended to `refreshed_rows` when it is given.
 
     Owner-decision issues carry the maintenance-decision label and never the
     agent label, so no worker picks one up before the owner answers. Findings
@@ -302,9 +307,16 @@ def publish_upkeep(repo, findings, token, gitea, *, dry_run=False,
     labels = {}
     created = 0
     for finding in findings:
-        text = maintenance._fresh_body(existing, _identity(repo, finding), _context(finding),
-                                       body(repo, finding))
+        prior, text = maintenance._fresh_body(existing, _identity(repo, finding),
+                                              _context(finding), body(repo, finding))
         if text is None:
+            continue
+        if prior:
+            # The identity holds the kind, so the issue stays in its queue.
+            if not dry_run:
+                issue = maintenance.refresh_issue(gitea, repo, token, prior, title(finding), text)
+                if refreshed_rows is not None:
+                    refreshed_rows.append(issue)
             continue
         if created >= limit:
             if deferred is not None:
@@ -392,11 +404,12 @@ def check(context, gitea, *, producers=None, dry_run=False, limit=maintenance.MA
     if out_of_time:
         gaps.append(spent + "; the rest is retried with backoff")
         incomplete = True
-    new_issues, deferred = [], []
+    new_issues, deferred, refreshed = [], [], []
     created = publish_upkeep(context.repo, found, context.token, gitea, dry_run=dry_run,
-                             limit=limit, created_rows=new_issues, deferred=deferred)
+                             limit=limit, created_rows=new_issues, deferred=deferred,
+                             refreshed_rows=refreshed)
     return {"created": created, "deferred": len(deferred), "gaps": gaps,
-            "incomplete": incomplete, "new_issues": new_issues}
+            "incomplete": incomplete, "new_issues": new_issues, "refreshed_issues": refreshed}
 
 
 def _go_major_successors(root, target, adapter):
