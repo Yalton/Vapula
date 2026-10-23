@@ -1102,7 +1102,7 @@ class MaintenanceControllerTests(unittest.TestCase):
                  "component": "docker-engine", "version": "29", "source": live.SOURCE,
                  "reason": "upkeep check"}
 
-        def publish(repo, findings, token, gitea, created_rows=None):
+        def publish(repo, findings, token, gitea, created_rows=None, refreshed_rows=None):
             created_rows.append(filed)
             return 1
         request = {"repo": "mine/a", "commit": "c", "policy": {}, "clone_url": "u",
