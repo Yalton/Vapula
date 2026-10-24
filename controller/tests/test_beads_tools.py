@@ -666,10 +666,27 @@ class InitTests(unittest.TestCase):
 
     def test_owner_repo_refuses_bd_init_arguments_and_a_bad_prefix(self):
         self.origin("git@gitea.example:yalt/Foo.git")
-        self.assertEqual(self.init("foo", "--stealth").returncode, 2)
-        self.assertEqual(self.init("Bad Prefix").returncode, 2)
-        self.assertEqual(self.init().returncode, 2)
+        for args in (("foo", "--stealth"), ("foo", "--database"), ("foo", "--database="),
+                     ("foo", "--database", "x", "--stealth"), ("Bad Prefix",), ("foo-",),
+                     ("1foo",), ()):
+            with self.subTest(args=args):
+                self.assertEqual(self.init(*args).returncode, 2)
         self.assertEqual(self.calls(), [])
+
+    def test_prefix_follows_the_enroll_rule_and_database_passes_through(self):
+        self.origin("git@gitea.example:yalt/Foo.git")
+        for args in (("Lads",), ("A_b-C9",), ("my-repo", "--database", "my_db"),
+                     ("my-repo", "--database=my_db")):
+            with self.subTest(args=args):
+                self.log.unlink(missing_ok=True)
+                result = self.init(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls(), [f"enroll {' '.join(args)} in {self.clone.resolve()}"])
+
+    def test_other_repos_take_a_mixed_case_prefix(self):
+        result = self.init("Lads-X", "--stealth")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), ["bd init --prefix Lads-X --stealth"])
 
     def test_owner_repo_ends_up_in_server_mode_through_the_real_enroll(self):
         """The documented path, beads-init in a fresh owner clone, against a fake bd and server."""

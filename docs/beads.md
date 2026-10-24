@@ -207,12 +207,12 @@ Claims and leases (verified with bd 1.3.0 against a scratch server, vap-ek2):
 
 Every repo whose origin is the owner's Gitea (`gitea.example`, owner `yalt`) keeps its beads on the shared server; other people's repos and GitHub repos never do. A plain `bd init` makes an embedded database instead, and the agents page then shows "No shared Beads database" for the repo. So start beads with `bin/beads-init PREFIX` rather than `bd init`, anywhere in the clone:
 
-- Origin `git@gitea.example:yalt/...`, `ssh://git@gitea.example/yalt/...` or `https://gitea.example/yalt/...`: it runs `beads-enroll PREFIX` from the clone root, so the workspace starts in server mode (`.beads/metadata.json` has `"dolt_mode": "server"`). Extra arguments are refused, because enrollment takes none.
+- Origin `git@gitea.example:yalt/...`, `ssh://git@gitea.example/yalt/...` or `https://gitea.example/yalt/...`: it runs `beads-enroll PREFIX` from the clone root, so the workspace starts in server mode (`.beads/metadata.json` has `"dolt_mode": "server"`). `--database NAME` is passed on to `beads-enroll`; any other argument is refused, because enrollment takes no `bd init` arguments.
 - Anything else, including no origin: it runs `bd init --prefix PREFIX` with any extra arguments (for example `--stealth`) and never contacts the server.
 
 `VAPULA_GITEA_HOST` and `BEADS_OWNER` change the host and owner it matches. It finds `beads-enroll` next to its own real path, so a symlink works: `ln -s /path/to/Vapula/bin/beads-init /path/to/Vapula/bin/beads-enroll ~/.local/bin/`. Agent instructions that say `bd init --stealth` should say `beads-init PREFIX --stealth`, which keeps the stealth mode for non-owner repos.
 
-The PREFIX is also the server database name, and an existing database with that name is attached, not replaced. Pick one no other repo uses.
+PREFIX follows the same rule as `beads-enroll`: `^[A-Za-z]([A-Za-z0-9_-]*[A-Za-z0-9_])?$`, kept as typed, so mixed case such as `Lads` works on both paths. In an owner repo the server database is `--database NAME` if given, else the prefix with `-` turned into `_`, and an existing database with that name is attached, not replaced. Pick one no other repo uses.
 
 Repos that already have an embedded workspace are flagged. The presence hook (`adapters/coordination-bridge/hook.py`) shows a warning at session start (Claude Code, Codex and Antigravity; Antigravity's agent relays it) when the checkout's origin is an owner repo and its `.beads/metadata.json` is not in server mode. It names the `beads-enroll` command to run; after that, bring the kept copy over with `beads-migrate` as in Step 4.
 

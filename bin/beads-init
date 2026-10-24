@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# beads-init PREFIX [BD_INIT_ARGS...]: start beads in this clone, on the shared
-# server when the clone is the owner's (vap-txqh). Use it in place of `bd init`.
+# beads-init PREFIX [BD_INIT_ARGS... | --database NAME]: start beads in this
+# clone, on the shared server when the clone is the owner's (vap-txqh). Use it in
+# place of `bd init`. PREFIX follows beads-enroll's rule.
 #
 # Owner repo (origin is the owner's Gitea: git@HOST:OWNER/..., ssh://git@HOST/
-# OWNER/... or https://HOST/OWNER/...): runs `beads-enroll PREFIX` from the
-# clone root, so the workspace starts in server mode on 192.168.1.154:3307.
+# OWNER/... or https://HOST/OWNER/...): runs `beads-enroll PREFIX [--database
+# NAME]` from the clone root, so the workspace starts in server mode on
+# 192.168.1.154:3307. Any other argument is refused there.
 # Anything else (GitHub, another person's Gitea repo, no origin): runs
 # `bd init --prefix PREFIX BD_INIT_ARGS...` and never touches the server.
 #
@@ -13,8 +15,9 @@
 # Portable to macOS: bash 3.2, BSD tools.
 set -euo pipefail
 prefix="${1:-}"
-if ! [[ "$prefix" =~ ^[a-z][a-z0-9_-]*$ ]]; then
-  echo "usage: beads-init PREFIX [BD_INIT_ARGS...] (prefix must match ^[a-z][a-z0-9_-]*\$)" >&2
+if ! [[ "$prefix" =~ ^[A-Za-z]([A-Za-z0-9_-]*[A-Za-z0-9_])?$ ]]; then
+  echo "usage: beads-init PREFIX [BD_INIT_ARGS... | --database NAME]" \
+       "(prefix must match ^[A-Za-z]([A-Za-z0-9_-]*[A-Za-z0-9_])?\$)" >&2
   exit 2
 fi
 shift
@@ -51,12 +54,14 @@ if [ -z "$owned" ]; then
   echo "beads-init: origin '${origin:-none}' is not $host/$owner; making a local workspace with bd init"
   exec "$bd" init --prefix "$prefix" "$@"
 fi
-if [ "$#" -gt 0 ]; then
-  echo "beads-init: $origin is an owner repo; it is enrolled on the shared server," \
-       "which takes no bd init arguments (got: $*)" >&2
-  exit 2
-fi
+case "$#:${1:-}" in
+  0:|2:--database|1:--database=?*) ;;
+  *)
+    echo "beads-init: $origin is an owner repo; it is enrolled on the shared server," \
+         "which takes only --database NAME (got: $*)" >&2
+    exit 2 ;;
+esac
 enroll="${BEADS_ENROLL:-$(real_dir "${BASH_SOURCE[0]}")/beads-enroll}"
 echo "beads-init: $origin is an owner repo; enrolling $prefix on the shared beads server"
 cd "$top"
-exec "$enroll" "$prefix"
+exec "$enroll" "$prefix" "$@"
