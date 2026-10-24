@@ -1,0 +1,369 @@
+"""vapula-mail MCP server against a fake coordinator that scopes mail like the real one."""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import bridge
+import hook
+import mail_mcp
+
+ME = "cs-aaaa1111aaaa1111aaaa1111"
+PEER = "cs-bbbb2222bbbb2222bbbb2222"
+PEER2 = "cs-cccc3333cccc3333cccc3333"
+FAR = "cs-dddd4444dddd4444dddd4444"
+
+
+class Coordinator:
+    """Sessions keyed by token; mail is repository-scoped as in controller/vapula/server.py."""
+
+    def __init__(self):
+        self.sessions = {
+            "tok-me": {"sessionId": ME, "agentId": "claude-code-local", "runtime": "claude-code",
+                       "repository": "yalt/Vapula", "status": "working", "beadId": "vap-1"},
+            "tok-peer": {"sessionId": PEER, "agentId": "codex-local", "runtime": "codex",
+                         "repository": "yalt/Vapula", "status": "idle", "beadId": None},
+            "tok-peer2": {"sessionId": PEER2, "agentId": "opencode", "runtime": "opencode",
+                          "repository": "yalt/Vapula", "status": "idle", "beadId": None},
+            "tok-far": {"sessionId": FAR, "agentId": "codex-local", "runtime": "codex",
+                        "repository": "yalt/watchtower", "status": "idle", "beadId": None},
+        }
+        self.mail, self.refs, self.calls = [], {}, []
+
+    def session(self, token):
+        return self.sessions.get(token)
+
+    def route(self, method, path, token, body):
+        self.calls.append((method, path, token, body))
+        me = self.session(token)
+        if me is None:
+            return 401, {"error": "a valid bearer token is required"}
+        if path == "/api/v1/coordination/agents":
+            return 200, [dict(s, model={"id": "m"}) for s in self.sessions.values() if s["repository"]]
+        if path == "/api/v1/coordination/messages" and method == "POST":
+            if not me["repository"]:
+                return 403, {"error": "messaging not allowed"}
+            target = next((s for s in self.sessions.values() if s["sessionId"] == body["to"].get("sessionId")
+                           and s["repository"] == me["repository"]), None)
+            if target is None:
+                return 404, {"error": "recipient unavailable"}
+            key = (me["agentId"], body["clientRef"])
+            if key in self.refs:
+                return 200, {"messageId": self.refs[key], "created": False}
+            message_id = f"cm-{len(self.mail) + 1:024x}"
+            self.refs[key] = message_id
+            self.mail.append({"messageId": message_id, "to": target["sessionId"], "state": "queued",
+                              "from": {"agentId": me["agentId"], "sessionId": me["sessionId"]},
+                              "repository": me["repository"], "body": body["body"],
+                              "priority": body["priority"], "createdAt": 1793000000.0})
+            return 201, {"messageId": message_id, "created": True}
+        if path == "/api/v1/coordination/inbox":
+            return 200, {"messages": [m for m in self.mail if m["to"] == me["sessionId"]
+                                      and m["state"] == "queued" and m["repository"] == me["repository"]]}
+        if path.endswith("/ack") and method == "POST":
+            message_id = path.split("/")[-2]
+            for m in self.mail:
+                if m["messageId"] == message_id and m["to"] == me["sessionId"]:
+                    m["state"] = body["state"]
+                    return 200, {"messageId": message_id, "state": body["state"]}
+            return 404, {"error": "message unavailable"}
+        return 404, {"error": "not found"}
+
+
+class MailTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.state_dir = Path(self.temp.name) / "presence"
+        self.state_dir.mkdir()
+        self.coordinator = coordinator = Coordinator()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def serve(self, method):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length)) if length else None
+                token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+                status, reply = coordinator.route(method, self.path, token, body)
+                payload = json.dumps(reply).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                self.serve("GET")
+
+            def do_POST(self):
+                self.serve("POST")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        env = patch.dict(os.environ, {"VAPULA_COORD_STATE_DIR": str(self.state_dir)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.pid = os.getpid()
+        self.birth = hook.process_record(self.pid)[1]
+        self.mail = self.make_mail()
+
+    def make_mail(self, wait=0.5):
+        mail = mail_mcp.Mail(url=f"http://127.0.0.1:{self.server.server_port}", wait=wait)
+        mail.harness = ("claude-code", self.pid, self.birth)
+        return mail
+
+    def write_state(self, token="tok-me", session=ME, digest="0" * 24, repository="yalt/Vapula", **extra):
+        path = self.state_dir / f"claude-code-{digest}-{self.pid}.json"
+        state = {"ownerPid": self.pid, "ownerBirth": self.birth, "runtime": "claude-code",
+                 "repository": repository, **extra}
+        if token:
+            state.update(sessionId=session, sessionToken=token)
+        bridge.save_state(path, state)
+        return path
+
+    def call(self, name, **arguments):
+        result = self.mail.call(name, arguments)
+        return result["isError"], result["content"][0]["text"], result.get("structuredContent")
+
+    # Identity ---------------------------------------------------------------
+
+    def test_nearest_harness_ancestor_wins(self):
+        table = {500: (400, "b5", "python3"), 400: (300, "b4", "codex"), 300: (1, "b3", "claude")}
+        with patch.object(os, "getppid", return_value=500), \
+                patch.object(hook, "process_record", side_effect=table.get):
+            self.assertEqual(mail_mcp.find_harness(), ("codex", 400, "b4"))
+            self.assertEqual(mail_mcp.find_harness("claude-code"), ("claude-code", 300, "b3"))
+        with patch.object(os, "getppid", return_value=500), \
+                patch.object(hook, "process_record", side_effect={500: (1, "b5", "bash")}.get):
+            self.assertIsNone(mail_mcp.find_harness())
+
+    def test_identity_is_the_newest_live_state_of_this_process(self):
+        old = self.write_state(token="tok-peer", session=PEER, digest="1" * 24)
+        os.utime(old, (time.time() - 60, time.time() - 60))
+        self.write_state(digest="2" * 24)
+        stopped = self.write_state(token="tok-far", session=FAR, digest="3" * 24)
+        stopped.with_suffix(".stop").touch()
+        reused = self.state_dir / f"claude-code-{'4' * 24}-{self.pid}.json"
+        bridge.save_state(reused, {"ownerPid": self.pid, "ownerBirth": "other", "sessionId": FAR,
+                                   "sessionToken": "tok-far"})
+        bridge.save_state(self.state_dir / f"codex-{'5' * 24}-{self.pid}.json",
+                          {"ownerPid": self.pid, "ownerBirth": self.birth, "sessionId": FAR, "sessionToken": "x"})
+        self.assertEqual(self.mail.identity()["sessionId"], ME)
+
+    def test_missing_state_file_is_a_clear_tool_error(self):
+        started = time.monotonic()
+        error, text, _ = self.call("list_agents")
+        self.assertTrue(error)
+        self.assertIn("no Vapula presence state", text)
+        self.assertIn("SessionStart", text)
+        self.assertGreaterEqual(time.monotonic() - started, 0.4)  # it waited for the watcher first
+
+    def test_state_without_a_credential_yet_says_not_connected(self):
+        self.write_state(token=None)
+        error, text, _ = self.call("inbox")
+        self.assertTrue(error)
+        self.assertIn("not connected to Vapula yet", text)
+
+    def test_state_written_while_waiting_is_used(self):
+        self.mail = self.make_mail(wait=3)
+        timer = threading.Timer(0.3, self.write_state)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        error, text, _ = self.call("list_agents")
+        self.assertFalse(error, text)
+
+    def test_no_harness_ancestor_is_a_tool_error(self):
+        self.mail.harness = None
+        with patch.object(mail_mcp, "find_harness", return_value=None):
+            error, text, _ = self.call("inbox")
+        self.assertTrue(error)
+        self.assertIn("not started by Codex, Claude Code or Antigravity", text)
+
+    def test_a_renewed_credential_is_picked_up_and_the_call_retried(self):
+        path = self.write_state(token="tok-gone")
+
+        def renew():
+            time.sleep(0.2)
+            self.write_state(token="tok-me")
+        self.mail = self.make_mail(wait=3)
+        thread = threading.Thread(target=renew)
+        thread.start()
+        error, text, _ = self.call("inbox")
+        thread.join()
+        self.assertFalse(error, text)
+        self.assertEqual([c[2] for c in self.coordinator.calls][-2:], ["tok-me", "tok-me"])
+        self.assertTrue(path.exists())
+
+    # Tools ------------------------------------------------------------------
+
+    def test_list_agents_gives_short_names_and_marks_this_session(self):
+        self.write_state()
+        error, text, data = self.call("list_agents")
+        self.assertFalse(error, text)
+        names = {a["sessionId"]: a["name"] for a in data["agents"]}
+        self.assertEqual(names, {ME: "claude-aaaa", PEER: "codex-bbbb", PEER2: "opencode-cccc", FAR: "codex-dddd"})
+        self.assertIn("claude-aaaa (you): claude-code in yalt/Vapula, working, on vap-1", text)
+        self.assertEqual([a["you"] for a in data["agents"]], [True, False, False, False])
+
+    def test_names_grow_until_unique(self):
+        agents = [{"sessionId": "cs-abcd1200", "runtime": "codex"}, {"sessionId": "cs-abcd3400", "runtime": "codex"}]
+        self.assertEqual(sorted(mail_mcp.name_agents(agents).values()), ["codex-abcd12", "codex-abcd34"])
+
+    def test_send_by_name_or_session_id_with_an_automatic_client_ref(self):
+        self.write_state()
+        error, text, data = self.call("send", to="codex-bbbb", body="Can you review?", priority="urgent")
+        self.assertFalse(error, text)
+        self.assertIn("Sent to codex-bbbb", text)
+        error, _, again = self.call("send", to=PEER, body="Second")
+        self.assertFalse(error)
+        posts = [c[3] for c in self.coordinator.calls if c[1].endswith("/messages")]
+        self.assertEqual([p["to"] for p in posts], [{"sessionId": PEER}] * 2)
+        self.assertEqual(posts[0]["priority"], "urgent")
+        self.assertNotEqual(posts[0]["clientRef"], posts[1]["clientRef"])
+        self.assertTrue(posts[0]["clientRef"].startswith("mail-"))
+        self.assertEqual(data["clientRef"], posts[0]["clientRef"])
+
+    def test_resending_a_client_ref_does_not_send_twice(self):
+        self.write_state()
+        self.call("send", to="codex-bbbb", body="Once", client_ref="ref-1")
+        error, text, _ = self.call("send", to="codex-bbbb", body="Once", client_ref="ref-1")
+        self.assertFalse(error)
+        self.assertIn("already sent", text)
+        self.assertEqual(len(self.coordinator.mail), 1)
+
+    def test_send_all_reaches_every_other_session_in_this_repository(self):
+        self.write_state()
+        error, text, data = self.call("send", to="all", body="Heads up", client_ref="b1")
+        self.assertFalse(error, text)
+        self.assertEqual(sorted(s["sessionId"] for s in data["sent"]), [PEER, PEER2])
+        refs = [c[3]["clientRef"] for c in self.coordinator.calls if c[1].endswith("/messages")]
+        self.assertEqual(sorted(refs), [f"b1:{PEER}", f"b1:{PEER2}"])
+        error, _, _ = self.call("send", to="yalt/Vapula", body="Heads up", client_ref="b1")
+        self.assertEqual(len(self.coordinator.mail), 2)  # the retry matched both earlier sends
+
+    def test_send_to_another_repository_explains_the_scope(self):
+        self.write_state()
+        error, text, _ = self.call("send", to="codex-dddd", body="hi")
+        self.assertTrue(error)
+        self.assertIn("same repository", text)
+        self.assertFalse([c for c in self.coordinator.calls if c[1].endswith("/messages")])
+
+    def test_send_without_a_repository_or_to_an_unknown_name_is_refused(self):
+        self.write_state(repository=None)
+        error, text, _ = self.call("send", to="codex-bbbb", body="hi")
+        self.assertTrue(error)
+        self.assertIn("no repository", text)
+        self.write_state()
+        error, text, _ = self.call("send", to="nobody", body="hi")
+        self.assertTrue(error)
+        self.assertIn("list_agents", text)
+        error, text, _ = self.call("send", to="codex-bbbb", body="  ")
+        self.assertTrue(error)
+
+    def test_inbox_names_the_sender_and_ack_marks_read(self):
+        self.write_state(token="tok-peer", session=PEER, digest="9" * 24)
+        self.call("send", to="claude-aaaa", body="Ping from codex")
+        for path in self.state_dir.glob("*.json"):
+            path.unlink()
+        self.write_state()
+        error, text, data = self.call("inbox")
+        self.assertFalse(error, text)
+        [message] = data["messages"]
+        self.assertEqual((message["from"], message["body"]), ("codex-bbbb", "Ping from codex"))
+        self.assertIn(f"[{message['messageId']}] from codex-bbbb at ", text)
+        error, text, data = self.call("ack", message_ids=[message["messageId"]])
+        self.assertFalse(error, text)
+        self.assertEqual(data["acked"], [message["messageId"]])
+        self.assertEqual(self.call("inbox")[1], "No unread messages.")
+        error, text, _ = self.call("ack", message_ids=["cm-ffff"])
+        self.assertTrue(error)
+        self.assertIn("message unavailable", text)
+        self.assertTrue(self.call("ack", message_ids=["not-an-id"])[0])
+
+    def test_inbox_from_a_disconnected_sender(self):
+        self.write_state()
+        self.coordinator.mail.append({"messageId": "cm-" + "e" * 24, "to": ME, "state": "queued",
+                                      "from": {"agentId": "codex-local", "sessionId": "cs-gone"},
+                                      "repository": "yalt/Vapula", "body": "bye", "priority": "normal",
+                                      "createdAt": 1793000000.0})
+        self.assertIn("codex-local cs-gone (disconnected)", self.call("inbox")[1])
+
+    # MCP framing ------------------------------------------------------------
+
+    def exchange(self, *messages):
+        stdin = io.StringIO("".join((m if isinstance(m, str) else json.dumps(m)) + "\n" for m in messages))
+        stdout = io.StringIO()
+        mail_mcp.serve(self.mail, stdin, stdout)
+        return [json.loads(line) for line in stdout.getvalue().splitlines()]
+
+    def test_initialize_list_and_call_over_stdio(self):
+        self.write_state()
+        replies = self.exchange(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": "c", "method": "tools/call",
+             "params": {"name": "list_agents", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "nope"}},
+            {"jsonrpc": "2.0", "id": 5, "method": "resources/list"},
+            {"jsonrpc": "2.0", "id": 6, "method": "ping"},
+            "{not json")
+        self.assertEqual([r["id"] for r in replies], [1, 2, "c", 4, 5, 6, None])
+        init = replies[0]["result"]
+        self.assertEqual(init["protocolVersion"], "2025-06-18")
+        self.assertEqual(init["serverInfo"]["name"], "vapula-mail")
+        self.assertIn("tools", init["capabilities"])
+        self.assertEqual([t["name"] for t in replies[1]["result"]["tools"]], ["list_agents", "send", "inbox", "ack"])
+        self.assertFalse(replies[2]["result"]["isError"])
+        self.assertEqual(len(replies[2]["result"]["structuredContent"]["agents"]), 4)
+        self.assertEqual(replies[3]["error"]["code"], mail_mcp.INVALID_PARAMS)
+        self.assertEqual(replies[4]["error"]["code"], mail_mcp.METHOD_NOT_FOUND)
+        self.assertEqual(replies[5]["result"], {})
+        self.assertEqual(replies[6]["error"]["code"], mail_mcp.PARSE_ERROR)
+
+    def test_unknown_protocol_version_gets_the_newest(self):
+        [reply] = self.exchange({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                 "params": {"protocolVersion": "1999-01-01"}})
+        self.assertEqual(reply["result"]["protocolVersion"], mail_mcp.PROTOCOL_VERSIONS[0])
+
+    def test_a_failing_tool_is_an_internal_error_not_a_dead_server(self):
+        with patch.object(mail_mcp.Mail, "inbox", side_effect=RuntimeError("boom")):
+            replies = self.exchange({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                     "params": {"name": "inbox", "arguments": {}}},
+                                    {"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        self.assertEqual(replies[0]["error"]["code"], mail_mcp.INTERNAL_ERROR)
+        self.assertEqual(replies[1]["result"], {})
+
+    def test_the_script_speaks_mcp_on_stdio(self):
+        """Run as a harness would. The test's state directory is empty, so a call is a tool error
+        whether or not a codex process happens to be an ancestor of the test run."""
+        child = subprocess.run(
+            [sys.executable, str(Path(mail_mcp.__file__)), "--runtime", "codex"], text=True, timeout=30,
+            capture_output=True, env={**os.environ, "VAPULA_URL": "http://127.0.0.1:9"},
+            input="\n".join(json.dumps(m) for m in (
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "inbox"}})) + "\n")
+        replies = [json.loads(line) for line in child.stdout.splitlines()]
+        self.assertEqual([r["id"] for r in replies], [1, 2], child.stderr)
+        self.assertTrue(replies[1]["result"]["isError"])
+        self.assertRegex(replies[1]["result"]["content"][0]["text"],
+                         "not started by Codex|no Vapula presence state")
+
+
+if __name__ == "__main__":
+    unittest.main()

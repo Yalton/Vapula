@@ -85,7 +85,7 @@ jobs:
         # real watcher processes against a local fake coordinator.
         working-directory: adapters/coordination-bridge
         timeout-minutes: 5
-        run: python -m pytest test_hook.py -q -p no:cacheprovider
+        run: python -m pytest test_hook.py test_mail_mcp.py -q -p no:cacheprovider
       - name: Run the OpenCode adapter tests
         if: steps.scope.outputs.adapters == 'true'
         # Node's built-in runner and node: modules only; the runner image ships Node.
