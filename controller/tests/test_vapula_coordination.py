@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import json
 import os
+import queue
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -34,6 +36,8 @@ PRINCIPAL_TOKEN = "principal-credential-for-test"
 OTHER_TOKEN = "another-principal-credential"
 PEER_TOKEN = "peer-principal-credential"
 JOB_TOKEN = "old-job-client-token"
+# Hang guard for one OpenCode server boot, which a loaded host stretches to tens of seconds.
+OPENCODE_STEP_GUARD = 60
 
 
 def digest(token):
@@ -523,10 +527,12 @@ class PresenceTests(unittest.TestCase):
         env = {**os.environ, **{
             f"XDG_{kind}_HOME": str(Path(self.tmp.name) / kind.lower())
             for kind in ("DATA", "CONFIG", "STATE", "CACHE")}}
+        # Each `opencode api --standalone` boots a private OpenCode server: about 2 s idle,
+        # 5-20 s on a loaded host. The timeouts below are only hang guards per boot.
         created = subprocess.run(["opencode", "api", "--standalone", "session.create", "--data",
                                   '{"title":"Vapula adapter integration"}'],
                                  cwd=Path(__file__).resolve().parents[2], env=env,
-                                 capture_output=True, text=True, check=True, timeout=30)
+                                 capture_output=True, text=True, check=True, timeout=OPENCODE_STEP_GUARD)
         open_code_id = json.loads(created.stdout)["data"]["id"]
         _, sender = self.register("integration-sender")
         _, target = self.register("integration-target")
@@ -540,9 +546,44 @@ class PresenceTests(unittest.TestCase):
             self.assertEqual(response.status, 201)
             sent = json.load(response)
         driver = Path(__file__).resolve().parents[2] / "adapters/opencode-vapula/mailbox.integration.mjs"
-        subprocess.run(["node", str(driver), base, target["sessionToken"], open_code_id,
-                        sent["messageId"]], cwd=driver.parent, env=env,
-                       capture_output=True, text=True, check=True, timeout=30)
+        self.run_with_progress_guard(["node", str(driver), base, target["sessionToken"], open_code_id,
+                                      sent["messageId"]], cwd=driver.parent, env=env)
+
+    def run_with_progress_guard(self, args, **kwargs):
+        """Run the driver, giving each step it reports on stdout its own hang guard.
+
+        The driver boots OpenCode three times in a row, so one budget for the whole run
+        grows with host load; a step that stops making progress still fails.
+        """
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              start_new_session=True, **kwargs) as process:
+            stderr, lines = [], queue.Queue()
+            drain = threading.Thread(target=lambda: stderr.extend(process.stderr), daemon=True)
+            drain.start()
+
+            def read():
+                for line in process.stdout:
+                    lines.put(line.strip())
+                lines.put(None)
+
+            threading.Thread(target=read, daemon=True).start()
+            steps = ["node start"]
+            while True:
+                try:
+                    line = lines.get(timeout=OPENCODE_STEP_GUARD)
+                except queue.Empty:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    drain.join(5)
+                    self.fail(f"driver made no progress for {OPENCODE_STEP_GUARD} s after "
+                              f"{steps[-1]!r}:\n" + "".join(stderr))
+                if line is None:
+                    break
+                steps.append(line)
+            process.wait(OPENCODE_STEP_GUARD)
+            drain.join(OPENCODE_STEP_GUARD)
+        self.assertEqual(process.returncode, 0, "".join(stderr))
+        self.assertEqual(steps[-1], "progress done", "".join(stderr))
 
 
 NO_COUNTS = {"inProgress": 0, "ready": 0, "readyByPriority": {}}
