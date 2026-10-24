@@ -851,6 +851,64 @@ class StreamTests(unittest.TestCase):
         self.assertLess(server.KEEPALIVE_SECONDS, 10)
 
 
+class ServeConnectionTests(unittest.TestCase):
+    """serve() answers every connection once, then closes it (vap-2d0d)."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        no_broker = patch.object(broker_client, "SOCKET", Path(self.dir.name) / "no-broker.sock")
+        no_broker.start()
+        self.addCleanup(no_broker.stop)
+        store = Store(Path(self.dir.name) / "m.db")
+        self.addCleanup(store.close)
+        cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),),
+                     ("o/r",), config.hash_password("pw"), 2)
+        self.app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None)
+
+    def test_a_full_accept_backlog_delays_requests_but_never_drops_one_unanswered(self):
+        # The accept loop is held until every client has tried to connect, so
+        # more connections arrive than the listen backlog holds. The kernel
+        # makes the extra clients retry their handshake; none of them sees
+        # the "disconnected without sending a response" a loaded host showed.
+        release, ready = threading.Event(), []
+
+        def hold(httpd):
+            ready.append(httpd)
+            release.wait(10)
+
+        threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", 0),
+                         kwargs={"on_ready": hold}, daemon=True).start()
+        while not ready:
+            time.sleep(.01)
+        self.addCleanup(ready[0].server_close)
+        self.addCleanup(ready[0].shutdown)
+        self.addCleanup(release.set)
+        count = ready[0].request_queue_size * 3
+        replies, started = [None] * count, threading.Barrier(count + 1)
+
+        def client(index):
+            started.wait(5)
+            with socket.create_connection(("127.0.0.1", ready[0].server_port), timeout=10) as sock:
+                sock.sendall(b"GET /api/v1/coordination/sessions HTTP/1.1\r\nHost: x\r\n\r\n")
+                reply = b""
+                while chunk := sock.recv(65536):  # ends only when the server closes
+                    reply += chunk
+                replies[index] = reply
+
+        clients = [threading.Thread(target=client, args=(i,), daemon=True) for i in range(count)]
+        for thread in clients:
+            thread.start()
+        started.wait(5)
+        time.sleep(.2)  # let the connects reach the full backlog
+        release.set()
+        for thread in clients:
+            thread.join(15)
+        # HTTP/1.0: one answered request per connection, then close, so no
+        # client can reuse a kept-alive connection the server dropped.
+        self.assertEqual([reply.split(b" ", 1)[0] for reply in replies], [b"HTTP/1.0"] * count)
+
+
 class WorkerServerTests(unittest.TestCase):
     def serve(self, routes):
         httpd = server.worker_server("127.0.0.1", 0, routes)

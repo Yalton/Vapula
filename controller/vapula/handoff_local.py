@@ -30,6 +30,26 @@ from vapula.store import Store
 
 # sun_path holds 108 bytes on Linux, one of them the terminating NUL.
 MAX_SOCKET_PATH = 107
+# Seconds to wait before each repeat of a coordination call whose connection
+# dropped without an answer (vap-2d0d); the last failure is raised.
+RETRY_DELAYS = (.5, 1, 2)
+
+
+def _post(api_url, path, *, headers, json):
+    """POST to Vapula, repeating a bounded number of times if the connection drops.
+
+    Only register and heartbeat come here. Both may repeat: a heartbeat only
+    refreshes the lease, and a register replaces this instance's earlier
+    session, so one whose answer was lost is fenced off by the next.
+    """
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            with httpx.Client(base_url=api_url, timeout=10) as http:
+                return http.post(path, headers=headers, json=json)
+        except (httpx.NetworkError, httpx.RemoteProtocolError):
+            if delay is None:
+                raise
+            time.sleep(delay)
 
 
 def _broker(runner, gate_id, directory):
@@ -109,13 +129,12 @@ def run(args, *, stop_event=None):
     broker = worker = None
     session = None
     try:
-        with httpx.Client(base_url=args.api_url, timeout=10) as http:
-            issued = http.post("/api/v1/coordination/sessions", headers={
-                "Authorization": "Bearer " + principal_token}, json={
-                "schemaVersion": 1, "instanceId": args.instance, "runtime": "opencode",
-                "repository": repo, "model": {"provider": "managed", "id": "strict-local"}})
-            issued.raise_for_status()
-            session = issued.json()
+        issued = _post(args.api_url, "/api/v1/coordination/sessions", headers={
+            "Authorization": "Bearer " + principal_token}, json={
+            "schemaVersion": 1, "instanceId": args.instance, "runtime": "opencode",
+            "repository": repo, "model": {"provider": "managed", "id": "strict-local"}})
+        issued.raise_for_status()
+        session = issued.json()
         gate_id = "sender-" + session["sessionId"]
         source_root = Path(settings["stateRoot"]).resolve().parent / "vapula-handoff-senders"
         workspace = source_root / session["sessionId"]
@@ -148,12 +167,11 @@ def run(args, *, stop_event=None):
         print(f"strict sender ready; receipt: {receipt_path}", flush=True)
         stop_event = stop_event or threading.Event()
         while not stop_event.wait(cfg.coordination.heartbeat_seconds):
-            with httpx.Client(base_url=args.api_url, timeout=10) as http:
-                heartbeat = http.post(
-                    f'/api/v1/coordination/sessions/{session["sessionId"]}/heartbeat',
-                    headers={"Authorization": "Bearer " + session["sessionToken"]},
-                    json={"status": "working", "beadId": args.bead})
-                heartbeat.raise_for_status()
+            heartbeat = _post(
+                args.api_url, f'/api/v1/coordination/sessions/{session["sessionId"]}/heartbeat',
+                headers={"Authorization": "Bearer " + session["sessionToken"]},
+                json={"status": "working", "beadId": args.bead})
+            heartbeat.raise_for_status()
     finally:
         if session:
             try:

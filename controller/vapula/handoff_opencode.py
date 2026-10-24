@@ -12,6 +12,11 @@ import httpx
 from fleet.opencode_docker import OpenCodeDockerWorker, start_opencode_worker
 from vapula.handoff_runner import HandoffRunner, RunnerError, _docker
 
+# Seconds to wait before each repeat of an OpenCode call whose connection
+# dropped without an answer (vap-2d0d); the last failure is raised.
+RETRY_DELAYS = (.5, 1, 2)
+DROPPED = (httpx.NetworkError, httpx.RemoteProtocolError)
+
 
 async def start_sender(runner: HandoffRunner, gate_id: str, workspace: str | Path,
                        image: str, broker_dir: str | Path, token: str,
@@ -36,24 +41,40 @@ async def start_sender(runner: HandoffRunner, gate_id: str, workspace: str | Pat
         raise
 
 
+async def _request(http: httpx.AsyncClient, method: str, url: str, **kwargs) -> httpx.Response:
+    """Send one OpenCode call, repeating it a bounded number of times if the connection drops.
+
+    A loaded host can drop the published port's connection before OpenCode
+    answers ("Server disconnected without sending a response"). Each call
+    here is a read, or a session create whose unanswered first try leaves at
+    most one unbound empty session in this worker's own container.
+    """
+    for delay in RETRY_DELAYS:
+        try:
+            return await http.request(method, url, **kwargs)
+        except DROPPED:
+            await asyncio.sleep(delay)
+    return await http.request(method, url, **kwargs)
+
+
 async def bind_worker(runner: HandoffRunner, gate_id: str, worker: OpenCodeDockerWorker):
     """Verify the reviewed plugin, then bind one real OpenCode session."""
     existing = runner.session(gate_id)
     async with httpx.AsyncClient(auth=("opencode", worker.password), timeout=15) as http:
         params = {"location[directory]": "/workspace"}
         if existing:
-            found = await http.get(worker.endpoint + "/api/session/" + existing, params=params)
+            found = await _request(http, "GET", worker.endpoint + "/api/session/" + existing, params=params)
             found.raise_for_status()
             session = found.json()["data"]
         else:
-            created = await http.post(worker.endpoint + "/api/session", params=params, json={})
+            created = await _request(http, "POST", worker.endpoint + "/api/session", params=params, json={})
             created.raise_for_status()
             session = created.json()["data"]
         if session.get("location", {}).get("directory") != "/workspace":
             raise RunnerError("OpenCode session is outside the isolated workspace")
         deadline = time.monotonic() + 10
         while True:
-            plugins = await http.get(worker.endpoint + "/api/plugin", params=params)
+            plugins = await _request(http, "GET", worker.endpoint + "/api/plugin", params=params)
             plugins.raise_for_status()
             matching = [row for row in plugins.json()["data"]
                         if row.get("id") == "vapula.coordination.server"]
