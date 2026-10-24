@@ -62,6 +62,8 @@ MAIL_CHECK_SECONDS = max(1.0, float(os.environ.get("VAPULA_MAIL_CHECK_SECONDS", 
                          if re.fullmatch(r"\d{1,4}(\.\d+)?", os.environ.get("VAPULA_MAIL_CHECK_SECONDS", "10"))
                          else 10.0)
 MAIL_RETRY_SECONDS = 60  # The wait after a refused or failed inbox read.
+MAIL_FALLBACK_SECONDS = 60  # Inbox polling when heartbeats carry no mail summary (an older coordinator).
+MAIL_SIGNAL_STALE_SECONDS = 90  # A heartbeat's mail summary older than this is no longer trusted.
 MAIL_TIMEOUT = 3  # Seconds for one coordinator call made for mail.
 HOOK_MAIL_BUDGET = 6  # Seconds a mail hook may spend on the network in all.
 MAIL_MAX_MESSAGES = 20  # Messages handed over at once; the rest wait for the next delivery.
@@ -803,9 +805,13 @@ def push_codex(target, text):
 class MailWatch:
     """The watcher's side of mail: keep the unread flag, and push to an idle session.
 
-    The coordinator offers no long-poll or event stream for the inbox, so it
-    reads GET /inbox (queued only, one page) every MAIL_CHECK_SECONDS and at
-    once when the session turns idle; failures back off to MAIL_RETRY_SECONDS.
+    The coordinator offers no long-poll or event stream for the inbox. Each
+    heartbeat reply carries a mail summary ({"unread", "latestSeq"}; see
+    heard()), and the watcher reads GET /inbox (queued only, one page) only
+    when that summary changes, or every MAIL_CHECK_SECONDS while it shows
+    unread mail. Without a recent summary (an older coordinator, or failing
+    heartbeats) it reads the inbox every MAIL_FALLBACK_SECONDS and at once
+    when the session turns idle. Failures back off to MAIL_RETRY_SECONDS.
     A session that is working is left to the mail hook, which runs after each
     tool call, so the two never race for the same turn. poll() runs each check
     on its own thread, so a slow coordinator or `codex queue` never delays a
@@ -818,6 +824,10 @@ class MailWatch:
         self.owner = state.get("ownerPid")
         self.log = log
         self.next_check = 0.0
+        self.hold_until = 0.0  # No check before this (a failure's back-off), even for a new summary.
+        self.signal = None  # (unread, latestSeq) from the last heartbeat that carried it.
+        self.signal_at = 0.0
+        self.checked = None  # The summary the last successful check answered.
         self.last_status = None
         self.token = None
         self.failing = None
@@ -836,6 +846,7 @@ class MailWatch:
             return
         self.last_status, self.token = status, token
         self.next_check = time.monotonic() + MAIL_CHECK_SECONDS
+        self.checked = self.live_signal()  # Before the read: a summary that changes during it reads again.
         self.thread = threading.Thread(target=self.run, args=(url, {"sessionToken": token}, status), daemon=True)
         self.thread.start()
 
@@ -849,23 +860,47 @@ class MailWatch:
         if self.thread is not None:
             self.thread.join(timeout)
 
+    def heard(self, reply):
+        """Take the mail summary from a heartbeat reply; a reply without one means an older coordinator."""
+        mail = reply.get("mail") if isinstance(reply, dict) else None
+        values = [mail.get(k) for k in ("unread", "latestSeq")] if isinstance(mail, dict) else []
+        if len(values) == 2 and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in values):
+            self.signal, self.signal_at = tuple(values), time.monotonic()
+        else:
+            self.signal = None
+
+    def live_signal(self):
+        if self.signal is None or time.monotonic() - self.signal_at > MAIL_SIGNAL_STALE_SECONDS:
+            return None
+        return self.signal
+
     def due(self, status, token):
         if self.runtime not in MAIL_RUNTIMES or not token:
             return False
         if token != self.token:
             return True  # A new lease: a back-off for the old credential no longer applies.
-        if status == "idle" and self.last_status not in (None, "idle"):
-            return True  # Just turned idle: push what the turn left unread.
-        return time.monotonic() >= self.next_check
+        now = time.monotonic()
+        if now < self.hold_until:
+            return False
+        turned_idle = status == "idle" and self.last_status not in (None, "idle")
+        signal = self.live_signal()
+        if signal is None:
+            return turned_idle or now >= self.next_check  # Just turned idle: push what the turn left unread.
+        if signal != self.checked:
+            return True  # Mail arrived, or was acked elsewhere: the flag and any push need a fresh read.
+        return signal[0] > 0 and (turned_idle or now >= self.next_check)
 
     def check(self, url, state, status):
         self.last_status = status
-        self.next_check = time.monotonic() + MAIL_CHECK_SECONDS
+        # With a live summary the next read waits for it to change (or MAIL_CHECK_SECONDS while mail is
+        # unread); without one, the slow fallback poll.
+        self.next_check = time.monotonic() + (MAIL_CHECK_SECONDS if self.live_signal() else MAIL_FALLBACK_SECONDS)
         self.token = token = state["sessionToken"]
         try:
             messages = fetch_inbox(url, token)
         except (bridge.BridgeError, OSError, ValueError) as exc:
-            self.next_check = time.monotonic() + MAIL_RETRY_SECONDS
+            self.next_check = self.hold_until = time.monotonic() + MAIL_RETRY_SECONDS
+            self.checked = None  # Read again once the back-off ends.
             if str(exc) != self.failing:
                 self.failing = str(exc)
                 self.log(f"mail check failed: {exc}")
@@ -873,7 +908,8 @@ class MailWatch:
         self.failing = None
         with DeliveryLock(self.path) as lock:
             if not lock.held:
-                self.next_check = time.monotonic() + 1  # A hook is delivering; look again soon.
+                self.next_check = self.hold_until = time.monotonic() + 1  # A hook is delivering; look again soon.
+                self.checked = None
                 return
             seen = load_seen(self.path)
             done = set(seen) | self.delivered
@@ -960,23 +996,26 @@ def deliver(runtime, event):
     print(json.dumps({"hookSpecificOutput": {"hookEventName": hook_event, "additionalContext": text}}))
 
 
-def heartbeat(url, state, body, repos):
+def heartbeat(url, state, body, repos, mail=None):
     """Renew the lease, carrying a newly found repository when there is one.
 
     Returns whether the state changed. A refused repository costs nothing:
-    the plain heartbeat follows and the session keeps its old value.
+    the plain heartbeat follows and the session keeps its old value. The
+    reply's mail summary goes to *mail* (a MailWatch).
     """
     target = f"/sessions/{state['sessionId']}/heartbeat"
     found = repos.candidate(state.get("repository"))
     if found:
         try:
-            bridge.request(url, target, state["sessionToken"], "POST", {**body, "repository": found[0]})
+            reply = bridge.request(url, target, state["sessionToken"], "POST", {**body, "repository": found[0]})
         except bridge.BridgeError as exc:
             if exc.status not in REPO_REFUSED + (503,):
                 raise
             if exc.status != 503:
                 repos.refuse(found[0], state.get("repository"), exc.status)
         else:
+            if mail is not None:
+                mail.heard(reply)
             state["repository"] = found[0]
             # The coordinator takes beadsDatabase only at registration, so a
             # new one re-registers this instanceId; that ends the old session.
@@ -985,7 +1024,9 @@ def heartbeat(url, state, body, repos):
                 state.pop("sessionId", None)
                 state.pop("sessionToken", None)
             return True
-    bridge.request(url, target, state["sessionToken"], "POST", body)
+    reply = bridge.request(url, target, state["sessionToken"], "POST", body)
+    if mail is not None:
+        mail.heard(reply)
     return False
 
 
@@ -1051,7 +1092,7 @@ def watch(path):
                     else:
                         # The server keeps a Bead until replaced, so an empty one clears it.
                         body = {"status": status, **({"beadId": bead} if bead or reported_bead else {})}
-                        if heartbeat(url, state, body, repos):
+                        if heartbeat(url, state, body, repos, mail):
                             bridge.save_state(path, state)
                         reported, reported_bead = status, bead
                     interval = state.get("heartbeatIntervalSeconds", 10)

@@ -257,9 +257,13 @@ session does not have to call `inbox` to learn it has mail. Codex and Claude
 Code only; Antigravity has no hook that can add context.
 
 **Watcher.** The coordinator has no long-poll or event stream for the inbox,
-so each watcher reads `GET /inbox` (queued messages only, one page of 50)
-every 10 seconds (`VAPULA_MAIL_CHECK_SECONDS`), and at once when its session
-turns idle or gets a new lease. Each call has a 3 s timeout; a failed or
+but each heartbeat reply carries a mail summary (queued count and latest event
+sequence). A watcher reads `GET /inbox` (queued messages only, one page of 50)
+when that summary changes, when it gets a new lease, and every 10 seconds
+(`VAPULA_MAIL_CHECK_SECONDS`) only while the summary shows unread mail or the
+session has just turned idle with mail waiting. Against an older coordinator
+whose heartbeats carry no summary, or after 90 s without one, it reads the
+inbox every 60 seconds and at once when its session turns idle. Each call has a 3 s timeout; a failed or
 refused read waits 60 s and is logged once to the `.log` file. Each check,
 push included, runs on its own thread, so it never delays a heartbeat, and a
 code reload waits until no delivery is in progress. It writes the

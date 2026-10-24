@@ -72,6 +72,7 @@ class MailTests(unittest.TestCase):
         self.calls = calls = []
         self.queued = queued = []
         self.fail_acks = fail = {"on": False}
+        self.legacy = legacy = {"on": False}  # An older coordinator: heartbeats carry no mail summary.
 
         class Coordinator(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -102,7 +103,9 @@ class MailTests(unittest.TestCase):
                     self.answer(201, {"sessionId": "cs-77", "sessionToken": "session-secret",
                                       "heartbeatIntervalSeconds": 2})
                 elif self.path.endswith("/heartbeat"):
-                    self.answer(200, {"ok": True})
+                    summary = {"unread": len(queued),
+                               "latestSeq": max((m["eventSeq"] for m in queued), default=0)}
+                    self.answer(200, {"ok": True, **({} if legacy["on"] else {"mail": summary})})
                 elif self.path.endswith("/ack"):
                     if fail["on"]:
                         return self.answer(500, {"error": "boom"})
@@ -214,6 +217,46 @@ class MailTests(unittest.TestCase):
         self.assertFalse(watch.due("working", "session-secret"))
         self.assertGreater(watch.next_check - time.monotonic(), hook.MAIL_CHECK_SECONDS)
         self.assertTrue(watch.due("working", "renewed-secret"))  # A new lease checks at once.
+
+    def test_watcher_reads_the_inbox_only_when_the_heartbeat_summary_changes(self):
+        path = self.session(token=False, status="working")
+        child = self.watcher(path)
+        inbox_reads = lambda: [c for c in self.calls if c[1].endswith("/inbox")]
+        beats = lambda: [c for c in self.calls if c[1].endswith("/heartbeat")]
+        self.until(lambda: len(beats()) >= 2)
+        time.sleep(1.5)  # The read that answers the first summary is done.
+        settled, before = len(inbox_reads()), len(beats())
+        time.sleep(3)  # VAPULA_MAIL_CHECK_SECONDS is 1, so the old watcher read three times here.
+        self.assertGreaterEqual(len(beats()) - before, 2, self.calls)
+        self.assertEqual(len(inbox_reads()), settled, self.calls)
+        self.queued.append(message("cm-01"))
+        self.until(lambda: self.unread(path) == 1)
+        path.with_suffix(".stop").touch()
+        self.assertEqual(child.wait(timeout=5), 0)
+
+    def test_summary_gates_reads_and_an_older_coordinator_falls_back_to_a_slow_poll(self):
+        path = self.session(status="working")
+        watch = hook.MailWatch(path, json.loads(path.read_text()), lambda _m: None)
+        token = "session-secret"
+        watch.heard({"ok": True, "mail": {"unread": 0, "latestSeq": 0}})
+        watch.poll(self.url, json.loads(path.read_text()), "working")
+        watch.join(5)
+        watch.next_check = 0  # The routine interval has passed.
+        self.assertFalse(watch.due("working", token))  # Nothing changed and nothing unread.
+        self.assertFalse(watch.due("idle", token))
+        watch.heard({"ok": True, "mail": {"unread": 1, "latestSeq": 7}})
+        self.assertTrue(watch.due("working", token))
+        watch.heard({"ok": True, "mail": {"unread": True, "latestSeq": 7}})  # Malformed: ignored as absent.
+        self.assertIsNone(watch.live_signal())
+        watch.heard({"ok": True})  # An older coordinator.
+        watch.check(self.url, json.loads(path.read_text()), "working")
+        self.assertGreater(watch.next_check - time.monotonic(), hook.MAIL_CHECK_SECONDS)
+        self.assertFalse(watch.due("working", token))
+        watch.last_status = "working"
+        self.assertTrue(watch.due("idle", token))  # Turning idle still reads at once.
+        watch.heard({"ok": True, "mail": {"unread": 0, "latestSeq": 0}})
+        watch.signal_at -= hook.MAIL_SIGNAL_STALE_SECONDS + 1  # Heartbeats stopped: the summary is stale.
+        self.assertIsNone(watch.live_signal())
 
     # The mail hook (working sessions) -------------------------------------------
 
