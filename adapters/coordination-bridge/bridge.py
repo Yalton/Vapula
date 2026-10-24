@@ -14,7 +14,9 @@ from pathlib import Path
 
 
 class BridgeError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status  # The HTTP status of a refused request, else None.
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -71,7 +73,8 @@ def request(base, path, token, method="GET", body=None):
             detail = json.load(exc)
         except (ValueError, OSError):
             detail = {}
-        raise BridgeError(f"HTTP {exc.code}: {detail.get('code') or detail.get('error') or exc.reason}") from exc
+        raise BridgeError(f"HTTP {exc.code}: {detail.get('code') or detail.get('error') or exc.reason}",
+                          exc.code) from exc
     except urllib.error.URLError as exc:
         raise BridgeError(f"coordinator unavailable: {exc.reason}") from exc
 

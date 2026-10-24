@@ -68,6 +68,20 @@ coordinator accepts `beadsDatabase` only at registration, so when one is found
 the watcher registers its instance again; that ends the old session instead of
 adding a second card, and the claimed Bead is re-sent on the next heartbeat.
 
+The hook records the session's working directory in its state. Every 30
+seconds the watcher re-reads that checkout's `origin` in a background thread
+(git keeps its 2 s timeout and never delays a heartbeat); a watcher whose
+state predates `cwd` and that started with no repository uses the owning
+process's working directory. When the
+origin maps to a different Gitea repository than the one reported, the next
+heartbeat carries it as `repository` and the session's card moves in place.
+If the coordinator refuses it (the principal may not report that repository,
+or it does not exist), the session keeps its old value, the refusal is logged
+once to the `.log` file, and that repository is not offered again until the
+origin changes. A failed or slow lookup changes nothing, so a removed origin
+leaves the old repository. When the new checkout also names a Beads server
+database, the watcher registers its instance again to report it, as above.
+
 Provision a separate `register`/`discover` principal for each runtime, with
 the repositories it may report. Place its credential in a private file named
 `~/.config/vapula/coordination-codex-token`,

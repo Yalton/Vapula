@@ -29,6 +29,7 @@ class HookTests(unittest.TestCase):
         self.token.write_text("principal-secret\n")
         self.events = []
         events = self.events
+        refused = self.refused_repos = set()
 
         class Coordinator(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -52,6 +53,8 @@ class HookTests(unittest.TestCase):
                 elif self.path == "/api/v1/coordination/sessions/cs-123/heartbeat":
                     self.assert_auth("session-secret")
                     events.append(("heartbeat", body))
+                    if body.get("repository") in refused:
+                        return self.answer(403, {"error": "repository not authorized"})
                     self.answer(200, {"status": body["status"]})
                 else:
                     self.answer(404, {"error": "not found"})
@@ -318,6 +321,91 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.events[0][1]["beadsDatabase"], "vap")
         path.with_suffix(".stop").touch()
         self.assertEqual(child.wait(timeout=4), 0)
+
+    def test_start_records_the_checkout_directory(self):
+        with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=(42, "birth")), \
+             patch.object(hook, "repository", return_value=None), patch.object(hook.subprocess, "Popen"):
+            hook.begin("claude-code", {"session_id": "with-cwd", "cwd": str(self.root)})
+            path = hook.state_path("claude-code", "with-cwd", 42)
+        self.assertEqual(json.loads(path.read_text())["cwd"], str(self.root))
+
+    def test_origin_added_after_start_is_reported_unless_the_coordinator_refuses_it(self):
+        checkout = self.root / "late-origin"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        git = lambda *args: subprocess.run(["git", "-C", str(checkout), *args], check=True)
+        with patch.dict(os.environ, self.env):
+            path = hook.state_path("claude-code", "late", os.getpid())
+        bridge.save_state(path, {
+            "ownerPid": os.getpid(), "ownerBirth": hook.process_record(os.getpid())[1],
+            "runtime": "claude-code", "instanceId": "claude-code:late", "repository": None,
+            "model": "claude-test", "beadsDatabase": None, "cwd": str(checkout)})
+        self.refused_repos.add("yalt/forbidden")
+        beats = lambda: [e[1] for e in self.events if e[0] == "heartbeat"]
+        registrations = lambda: [e[1] for e in self.events if e[0] == "register"]
+        log = path.with_suffix(".log")
+        env = {k: v for k, v in self.env.items() if k not in ("VAPULA_COORD_REPO", "VAPULA_GITEA_HOST")}
+        with patch.dict(os.environ, env, clear=True), patch.object(hook, "REPO_CHECK_SECONDS", .2):
+            watcher = threading.Thread(target=hook.watch, args=(path,))
+            watcher.start()
+            try:
+                self.until(lambda: beats())
+                self.assertNotIn("repository", beats()[0])
+                # Not allowed for this principal: the old value stays and one line is logged.
+                git("remote", "add", "origin", "git@gitea.example:yalt/forbidden.git")
+                self.until(lambda: [b for b in beats() if b.get("repository") == "yalt/forbidden"])
+                refused_at = len(beats())
+                self.until(lambda: len(beats()) >= refused_at + 3)
+                self.assertNotIn("repository", beats()[-1])
+                self.assertEqual(len([b for b in beats() if "repository" in b]), 1)
+                self.assertIsNone(json.loads(path.read_text())["repository"])
+                self.assertEqual(log.read_text().count("refused repository yalt/forbidden"), 1)
+                self.assertEqual(len(registrations()), 1)
+                # An allowed one is taken in place on the heartbeat.
+                git("remote", "set-url", "origin", "ssh://git@gitea.example/yalt/arc.git")
+                self.until(lambda: json.loads(path.read_text())["repository"] == "yalt/arc")
+                self.assertEqual(len(registrations()), 1)
+                self.assertEqual([b["repository"] for b in beats() if "repository" in b],
+                                 ["yalt/forbidden", "yalt/arc"])
+                # A Beads server database is taken only at registration, so it re-registers.
+                (checkout / ".beads").mkdir()
+                (checkout / ".beads" / "metadata.json").write_text(
+                    json.dumps({"dolt_mode": "server", "dolt_database": "arc"}))
+                git("remote", "set-url", "origin", "https://gitea.example/yalt/arc2.git")
+                self.until(lambda: len(registrations()) == 2)
+                self.assertEqual((registrations()[1]["repository"], registrations()[1]["beadsDatabase"]),
+                                 ("yalt/arc2", "arc"))
+            finally:
+                path.with_suffix(".stop").touch()
+                watcher.join(timeout=4)
+        self.assertFalse(watcher.is_alive())
+
+    def test_repository_lookup_never_blocks_and_a_failed_one_offers_nothing(self):
+        release = threading.Event()
+        found = iter(["yalt/arc", None])
+
+        def slow_repository(_directory):
+            release.wait(5)
+            return next(found, None)
+
+        with patch.object(hook, "REPO_CHECK_SECONDS", 0), patch.object(hook, "repository", slow_repository), \
+             patch.object(hook, "beads_database", return_value=None):
+            repos = hook.RepoWatch({"cwd": str(self.root)}, lambda _m: None)
+            started = time.monotonic()
+            self.assertIsNone(repos.candidate(None))
+            self.assertIsNone(repos.candidate(None))
+            self.assertLess(time.monotonic() - started, .5)
+            release.set()
+            repos.thread.join(timeout=2)
+            self.assertEqual(repos.candidate(None), ("yalt/arc", None))
+            repos.candidate("yalt/arc")  # starts the next lookup, which fails
+            repos.thread.join(timeout=2)
+            self.assertIsNone(repos.candidate("yalt/arc"))
+
+    def test_state_without_cwd_falls_back_to_the_owner_only_when_no_repository_was_found(self):
+        with patch.object(hook, "owner_directory", return_value="/owner"):
+            self.assertEqual(hook.RepoWatch({"repository": None}, print).directory, "/owner")
+            self.assertIsNone(hook.RepoWatch({"repository": "yalt/Vapula"}, print).directory)
+            self.assertEqual(hook.RepoWatch({"repository": "yalt/Vapula", "cwd": "/c"}, print).directory, "/c")
 
     def test_missing_model_uses_server_accepted_value(self):
         with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=(42, "birth")), \
