@@ -328,6 +328,142 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(completed, ["fleet-opencode-test"])
 
 
+class _FakeClock:
+    """Stands in for the module's time: Docker calls advance it, nothing sleeps."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class RemovalDeadlineTests(unittest.TestCase):
+    """_remove_container on a slow daemon: per-call hang guards inside one hard limit (vap-djry)."""
+
+    def setUp(self):
+        self.clock = _FakeClock()
+        self.calls = []  # (verb, timeout given, started at)
+        clock = patch.object(opencode_docker, "time", self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def docker(self, reply):
+        """A fake CLI; *reply(verb, n)* gives (seconds it takes, outcome). n counts that verb."""
+        counts = {}
+
+        def command(args, timeout, _env=None):
+            verb = args[0]
+            counts[verb] = counts.get(verb, 0) + 1
+            self.calls.append((verb, timeout, self.clock.now))
+            seconds, outcome = reply(verb, counts[verb])
+            if timeout <= 0 or seconds > timeout:
+                self.clock.now += max(timeout, 0)
+                raise subprocess.TimeoutExpired([isolation.DOCKER, verb], timeout)
+            self.clock.now += seconds
+            if outcome == "absent":
+                raise subprocess.CalledProcessError(1, args, stderr="Error: No such container: x")
+            return subprocess.CompletedProcess(args, 0, "[{}]" if verb == "inspect" else "", "")
+
+        return patch("fleet.opencode_docker._docker_command", side_effect=command)
+
+    def test_slow_daemon_that_answers_is_given_a_fresh_guard_per_call(self):
+        # The evidence host: rm took longer than the old 6 s and inspect longer than 2 s.
+        def reply(verb, n):
+            if verb == "rm":
+                return 10, "ok"
+            return 8, "present" if n == 1 else "absent"
+
+        with self.docker(reply):
+            _remove_container("fleet-opencode-slow")
+        self.assertEqual([c[0] for c in self.calls], ["rm", "inspect", "rm", "inspect"])
+        # Each call after a reply gets the whole step guard, not what a fixed total left.
+        self.assertEqual(self.calls[1][1], opencode_docker.REMOVE_STEP_GUARD)
+        self.assertLessEqual(self.clock.now - 1000, opencode_docker.REMOVE_LIMIT)
+
+    def test_rm_and_inspect_each_time_out_once_then_absence_is_proved(self):
+        def reply(verb, n):
+            if n == 1:
+                return 60, None  # hangs past its guard
+            return 1, "absent"
+
+        with self.docker(reply):
+            _remove_container("fleet-opencode-once")
+        self.assertEqual([c[0] for c in self.calls], ["rm", "inspect", "inspect"])
+        # A timed-out rm proves nothing, so it is not repeated until inspect sees the container.
+        self.assertEqual(self.calls[0][1], opencode_docker.REMOVE_STEP_GUARD)
+        self.assertEqual(self.calls[1][1], opencode_docker.REMOVE_STEP_GUARD)
+        self.assertLessEqual(self.clock.now - 1000, opencode_docker.REMOVE_LIMIT)
+
+    def test_container_still_landing_is_removed_again(self):
+        # The first rm answers before a slow create commits; inspect then finds it.
+        def reply(verb, n):
+            if verb == "inspect":
+                return .1, "present" if n == 1 else "absent"
+            return .1, "ok"
+
+        with self.docker(reply):
+            _remove_container("fleet-opencode-late")
+        self.assertEqual([c[0] for c in self.calls], ["rm", "inspect", "rm", "inspect"])
+
+    def test_hung_daemon_is_reported_unconfirmed_by_the_hard_limit(self):
+        with self.docker(lambda verb, n: (3600, None)):
+            with self.assertRaises(OpenCodeCleanupUnconfirmed) as caught:
+                _remove_container("fleet-opencode-hung")
+        self.assertIn("timed out", str(caught.exception))
+        self.assertTrue(all(c[1] <= opencode_docker.REMOVE_STEP_GUARD for c in self.calls))
+        self.assertLessEqual(self.clock.now - 1000, opencode_docker.REMOVE_LIMIT + 0.2)
+        self.assertIn("fleet-opencode-hung", json.loads(opencode_docker.unconfirmed_path().read_text()))
+
+    def test_container_that_never_goes_is_reported_by_the_hard_limit(self):
+        with self.docker(lambda verb, n: (.5, "present" if verb == "inspect" else "ok")):
+            with self.assertRaises(OpenCodeCleanupUnconfirmed) as caught:
+                _remove_container("fleet-opencode-stuck")
+        self.assertIn("still exists", str(caught.exception))
+        self.assertLessEqual(self.clock.now - 1000, opencode_docker.REMOVE_LIMIT + 0.2)
+        self.assertGreater(sum(c[0] == "rm" for c in self.calls), 1)
+
+    def test_definite_inspect_error_raises_at_once(self):
+        def command(args, _timeout, _env=None):
+            if args[0] == "inspect":
+                raise subprocess.CalledProcessError(1, args, stderr="permission denied")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch("fleet.opencode_docker._docker_command", side_effect=command):
+            with self.assertRaises(OpenCodeCleanupUnconfirmed) as caught:
+                _remove_container("fleet-opencode-denied")
+        self.assertIn("permission denied", str(caught.exception))
+        self.assertEqual(self.clock.now, 1000.0)
+
+
+class OpenCodeWorkerStopDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stop_succeeds_on_a_daemon_slower_than_the_old_fixed_deadline(self):
+        """The vap-djry failure: stop() raised once rm and inspect outlasted 6 s and 2 s."""
+        clock = _FakeClock()
+        inspections = []
+
+        def command(args, timeout, _env=None):
+            seconds = 9 if args[0] == "rm" else 4
+            self.assertGreaterEqual(timeout, seconds)
+            clock.now += seconds
+            if args[0] == "inspect":
+                inspections.append(args)
+                raise subprocess.CalledProcessError(1, args, stderr="No such container")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        worker = OpenCodeDockerWorker("fleet-opencode-loaded", "http://127.0.0.1:1", "secret")
+        with patch.object(opencode_docker, "time", clock), patch(
+                "fleet.opencode_docker._docker_command", side_effect=command):
+            await worker.stop()
+        self.assertEqual(len(inspections), 1)
+
+
 class ReconcileUnconfirmedTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
