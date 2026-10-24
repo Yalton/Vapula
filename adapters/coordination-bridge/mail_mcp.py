@@ -39,7 +39,6 @@ PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # 
 SERVER_INFO = {"name": "vapula-mail", "title": "Vapula mail", "version": "1.0.0"}
 IDENTITY_WAIT = 5.0  # seconds to wait for the presence watcher to write or renew its state
 POLL = 0.25
-SHORT_RUNTIME = {"claude-code": "claude", "antigravity": "agy"}
 SESSION_ID = re.compile(r"cs-[0-9a-f]+")
 MESSAGE_ID = re.compile(r"cm-[0-9a-f]+")
 
@@ -141,26 +140,9 @@ def load_identity(harness):
     return None, "this session is not connected to Vapula yet (the presence watcher has no lease; is the coordinator reachable?)"
 
 
-def short_name(runtime, session_id, length=4):
-    prefix = SHORT_RUNTIME.get(runtime) or re.sub(r"[^a-z0-9]+", "-", str(runtime).lower()).strip("-") or "agent"
-    return f"{prefix}-{session_id[3:3 + length]}"
-
-
-def name_agents(agents):
-    """Give each agent a short unique name: runtime plus the first hex digits of its session id."""
-    length = 4
-    while length < 24:
-        names = [short_name(a.get("runtime"), a["sessionId"], length) for a in agents]
-        if len(set(names)) == len(names):
-            break
-        length += 2
-    return {a["sessionId"]: short_name(a.get("runtime"), a["sessionId"], length) for a in agents}
-
-
-def local_time(epoch):
-    if not isinstance(epoch, (int, float)):
-        return str(epoch)
-    return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(epoch))
+short_name = hook.short_name
+name_agents = hook.name_agents
+local_time = hook.local_time
 
 
 class Mail:

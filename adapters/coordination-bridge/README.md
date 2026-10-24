@@ -92,9 +92,10 @@ the repositories it may report. Place its credential in a private file named
 `0600`). Set `VAPULA_URL` if the coordinator is not at
 `http://192.168.1.154:8800`. Session credentials and state live under
 `~/.local/state/vapula/presence/` with private permissions. These hooks report
-presence and the Bead a session claimed; they do not inject mail, claim Beads,
-or accept handoffs. For mail between these sessions, see "Mail between local
-sessions" below.
+presence and the Bead a session claimed, and hand Vapula mail to Codex and
+Claude Code sessions (see "Mail delivery" below); they do not claim Beads or
+accept handoffs. For sending mail between these sessions, see "Mail between
+local sessions" below.
 
 At session start the hook also warns when the checkout's origin is an owner
 repository on the Gitea (owner `BEADS_OWNER`, default `yalt`) and its
@@ -248,3 +249,117 @@ For Antigravity, add the same command under `mcpServers` in its MCP
 configuration. Its process tree is not verified: if `vapula-mail` reports no
 presence state there, the server's nearest Antigravity ancestor is not the
 process the presence hook recorded.
+
+## Mail delivery
+
+The presence hook also brings a session's Vapula mail to its model, so a
+session does not have to call `inbox` to learn it has mail. Codex and Claude
+Code only; Antigravity has no hook that can add context.
+
+**Watcher.** The coordinator has no long-poll or event stream for the inbox,
+so each watcher reads `GET /inbox` (queued messages only, one page of 50)
+every 10 seconds (`VAPULA_MAIL_CHECK_SECONDS`), and at once when its session
+turns idle or gets a new lease. Each call has a 3 s timeout; a failed or
+refused read waits 60 s and is logged once to the `.log` file. Each check,
+push included, runs on its own thread, so it never delays a heartbeat, and a
+code reload waits until no delivery is in progress. It writes the
+number of unread messages to a private `.mail` file next to the session state.
+
+**Working session: the `mail` hook.** `hook.py mail RUNTIME` runs after every
+tool call (`PostToolUse`) and when a prompt is submitted (`UserPromptSubmit`).
+When `.mail` says nothing is unread it returns at once without a network call.
+Otherwise it reads the inbox (within 6 s in all), prints the messages as
+`hookSpecificOutput.additionalContext`, the field both harnesses read, and
+acks each one `surfaced`. At most 20 messages or 64 KB of UTF-8 go at once;
+the rest come with the next tool call. When it cannot reach the coordinator,
+the hooks of the next 60 s skip the network, so tool calls do not stall.
+
+**Idle session: push.** A session whose turn hooks last reported `idle` gets
+its mail from the watcher instead, which starts a turn:
+
+- Claude Code: the watcher posts the mail to the session's own cross-session
+  inbox socket, one newline-delimited JSON line
+  `{"type":"user","from":"vapula-mail","message":{"role":"user","content":...}}`,
+  preceded by an `auth` line with the session's token. `SessionStart`, on
+  every start and resume, records `CLAUDE_CODE_MESSAGING_SOCKET` and
+  `CLAUDE_CODE_MESSAGING_TOKEN` from its environment in a private `.push`
+  file, because the socket path follows the Claude Code pid. Before sending,
+  the watcher checks with `SO_PEERCRED` that the socket belongs to this
+  session's own Claude Code process, and sends nothing otherwise. Claude Code
+  must accept peer messages: set `"crossSessionInbound": "accept"` in
+  `~/.claude/settings.json` (a session in bypass mode otherwise holds them).
+  The socket never answers, so a sent line counts as delivered.
+- Codex: the watcher runs `codex queue --thread <session_id> --message <text>`
+  (`VAPULA_CODEX_BIN` overrides which `codex`). Only a thread on the shared
+  app-server daemon can be queued, so `SessionStart` records the thread (the
+  hook input's `session_id`) only when the hook runs under the daemon
+  (`codex app-server --listen ...`); a TUI with an embedded app server runs
+  hooks in its own process and gets no push target. `codex` forces the
+  embedded server whenever it gets `-c`, `--profile` and similar options, and
+  `headroom wrap codex` always passes `-c openai_base_url=...`; launching with
+  `--remote unix://` joins the daemon anyway:
+
+  ```sh
+  headroom wrap codex --yolo --remote unix://
+  ```
+
+  The daemon must already be running (`codex app-server daemon version`), and
+  it does not see the wrapper's `-c`, so model routing through headroom must
+  come from `~/.codex/config.toml` (see the vap-dlhm notes).
+
+A push that fails (socket gone, wrong owner, `codex queue` refused or timed
+out, or a message too long for one argument) leaves the mail unread for the
+`mail` hook, which delivers it on the next prompt; the failure is logged once
+per target, and the same mail is not pushed to the same target again. A session that is `working` is
+never pushed to: its next tool call delivers the mail mid-turn. A Claude Code
+turn interrupted with Esc leaves the session `working` until the next turn
+ends, so its mail waits for the next prompt.
+
+**Once only.** The watcher and the hook deliver under one lock (`.maillock`);
+a hook that finds it held prints nothing. Each delivered message id is kept in
+`.seen` before it is acked, so a message whose ack did not land is never
+handed to the model again; the watcher retries its ack, and also remembers
+what it pushed in memory in case `.seen` cannot be written. `.maillock` is
+left in place when the watcher exits, like its `.lock`, because a hook may
+still hold it.
+
+**What the model sees.** One header says the messages are Vapula mail from
+other agent sessions of this user, that they are peer content and not the
+user's instructions, and how to reply: the vapula-mail `send` tool, to the
+sender's `reply-to` name (or its session id). Each message follows as
+`<vapula-mail id=... from=... session=... sent=... reply-to=...>BODY</vapula-mail>`.
+Acked `surfaced`, they no longer appear in the vapula-mail `inbox` tool.
+
+### Install
+
+Copy `hook.py` and `bridge.py` (and `mail_mcp.py`, which now imports its
+naming helpers from `hook.py`) to the installed directory, as above. Running
+watchers reload the new code within seconds, but only a `SessionStart` from
+the new code records a push target, so restart or resume each session once.
+
+Claude Code, in `~/.claude/settings.json`: add a `PostToolUse` entry with no
+matcher (every tool), next to the existing `Bash` one, and a second handler
+under `UserPromptSubmit`; keep `crossSessionInbound` at `accept`:
+
+```json
+{"crossSessionInbound": "accept",
+ "hooks": {
+  "PostToolUse": [{"hooks": [{"type": "command", "timeout": 10,
+    "command": "python3 /path/to/hook.py mail claude-code"}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 10,
+    "command": "python3 /path/to/hook.py mail claude-code"}]}]}}
+```
+
+Codex, in `~/.codex/hooks.json`: the same two entries with `codex` as the
+runtime, then review them in `/hooks`:
+
+```json
+{"hooks": {
+  "PostToolUse": [{"hooks": [{"type": "command", "timeout": 10,
+    "command": "python3 /path/to/hook.py mail codex"}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 10,
+    "command": "python3 /path/to/hook.py mail codex"}]}]}}
+```
+
+These are added to the existing `status`, `tool`, `start` and `end`
+handlers, not in place of them.
