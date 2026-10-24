@@ -1256,6 +1256,10 @@ class RealServerTests(_RealServerCase):
                     "repository": repo})[1]
 
             sender, receiver = register(token_a, "sender"), register(token_b, "receiver", "yalt/receiver-home")
+            # A loaded run outlasts the 120 s lease; an expired sender token
+            # answers the publish check with 401 instead of 403 (vap-uwiv).
+            self._keep_session_alive(base, sender)
+            self._keep_session_alive(base, receiver)
             broker_dir = self.root / "sender-broker"
             broker_dir.mkdir()
             broker_dir.chmod(0o755)
@@ -1285,10 +1289,9 @@ class RealServerTests(_RealServerCase):
                 posted = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
                                    json={"text": "sender detached write"})
                 posted.raise_for_status()
-            deadline = time.monotonic() + 20
-            while not (workspace / "started").exists():
-                self.assertLess(time.monotonic(), deadline, f"sender model calls: {calls!r}")
-                time.sleep(.05)
+            # Each model call the tool round trip makes counts as progress.
+            self._await_progress(lambda: "started" if (workspace / "started").exists() else len(calls),
+                                 "started", lambda: f"sender model calls: {calls!r}")
             status, offer = call("POST", "/api/v1/coordination/delegations", sender["sessionToken"], {
                 "repository": "yalt/source", "beadId": bead_id, "toSessionId": receiver["sessionId"],
                 "reason": "Continue in the origin project", "clientRef": "api-handoff"})
@@ -1313,13 +1316,17 @@ class RealServerTests(_RealServerCase):
             self.addCleanup(restarted.close)
             restarted.app = app
             app.handoff = restarted
-            deadline = time.monotonic() + 35
-            with patch.object(restarted, "_deliver_prompt"):
-                while service.store.coordination_delegation(offer["delegationId"])["state"] != "released":
-                    self.assertLess(time.monotonic(), deadline,
-                                    service.store.coordination_delegation(offer["delegationId"])["error_detail"])
+            # A failed tick (say a slow Docker cleanup) keeps its state for the
+            # next tick to retry; only a state that stops moving fails.
+            def release_step():
+                state = service.store.coordination_delegation(offer["delegationId"])["state"]
+                if state != "released":
                     restarted.tick()
-                    time.sleep(.1)
+                return state
+
+            with patch.object(restarted, "_deliver_prompt"):
+                self._await_progress(release_step, "released", lambda: service.store.coordination_delegation(
+                    offer["delegationId"])["error_detail"], poll=.1)
             # Crash after the durable submitting marker but before the POST.
             # Recovery must use that handoff's stable input ID, not a new input.
             self.assertTrue(service.store.coordination_handoff_prompt_transition(
@@ -1342,8 +1349,7 @@ class RealServerTests(_RealServerCase):
             recipient = httpx.Client(auth=("opencode", receipt["password"]), timeout=10)
             self.addCleanup(recipient.close)
             target = Path(service.root) / offer["delegationId"] / "origin/recipient.txt"
-            deadline = time.monotonic() + 20
-            while not target.exists():
+            def recipient_detail():
                 summary = [(str(item.get("messages", [])[-1].get("content", ""))[:80]
                             if item.get("messages") else "", [tool.get("function", {}).get("name")
                             for tool in item.get("tools", [])]) for item in calls[-8:]]
@@ -1351,9 +1357,10 @@ class RealServerTests(_RealServerCase):
                     result = runner.result("recipient-" + offer["delegationId"], "call_recipient")
                 except handoff_runner.RunnerError:
                     result = None
-                self.assertLess(time.monotonic(), deadline,
-                                f"recipient model calls: {summary!r}; runner: {result!r}")
-                time.sleep(.05)
+                return f"recipient model calls: {summary!r}; runner: {result!r}"
+
+            self._await_progress(lambda: "written" if target.exists() else len(calls), "written",
+                                 recipient_detail)
             self.assertEqual(target.read_text(), "recipient")
             self.assertEqual(service.store.coordination_handoff_receiver(offer["delegationId"])["prompt_state"],
                              "submitted")
@@ -1414,10 +1421,8 @@ class RealServerTests(_RealServerCase):
                                     json={"text": "recipient again"})
             posted.raise_for_status()
             again = target.with_name("again.txt")
-            deadline = time.monotonic() + 20
-            while not again.exists():
-                self.assertLess(time.monotonic(), deadline, "released broker did not recover")
-                time.sleep(.05)
+            self._await_progress(lambda: "written" if again.exists() else len(calls), "written",
+                                 lambda: "released broker did not recover")
             self.assertEqual(again.read_text(), "again")
             publish_path = f'/api/v1/coordination/delegations/{offer["delegationId"]}/publish'
             self.assertEqual(call("POST", publish_path, sender["sessionToken"], {})[0], 403)
@@ -1479,14 +1484,14 @@ class RealServerTests(_RealServerCase):
             self.addCleanup(publish_recovered.close)
             publish_recovered.app = app
             app.handoff = publish_recovered
-            deadline = time.monotonic() + 120
-            while True:
+            def publication_step():
                 publish_recovered.tick()
-                publication = service.store.coordination_handoff_publication(offer["delegationId"])
-                if publication["stage"] in ("passed", "failed"):
-                    break
-                self.assertLess(time.monotonic(), deadline, publication)
-                time.sleep(.1)
+                stage = service.store.coordination_handoff_publication(offer["delegationId"])["stage"]
+                return "settled" if stage in ("passed", "failed") else stage
+
+            self._await_progress(publication_step, "settled", lambda: service.store.coordination_handoff_publication(
+                offer["delegationId"]), poll=.1)
+            publication = service.store.coordination_handoff_publication(offer["delegationId"])
             self.assertEqual(publication["stage"], "passed", publication["error_detail"])
             self.assertEqual(engine.git.opened,
                              [("yalt/source", "delegation/" + offer["delegationId"], source_branch)])
@@ -1550,7 +1555,8 @@ class RealServerTests(_RealServerCase):
         import sqlite3
         with sqlite3.connect(ledger) as db:
             for (container,) in db.execute("SELECT container_name FROM handoff_writes"):
-                subprocess.run(["docker", "rm", "--force", container], capture_output=True, timeout=15)
+                subprocess.run(["docker", "rm", "--force", container], capture_output=True,
+                               timeout=HANDOFF_STEP_GUARD)
 
     def test_strict_opencode_v2_command_uses_runner_and_direct_shell_cannot_write(self):
         import httpx
@@ -1576,6 +1582,8 @@ class RealServerTests(_RealServerCase):
             runner = handoff_runner.HandoffRunner(self.root / "opencode-ledger.sqlite")
             runner.register("opencode-gate", "itest", bead_id, "sender", "receiver", workspace,
                             "python:3.13-slim")
+            # A failed run leaves its in-flight writer containers behind.
+            self.addCleanup(self._remove_handoff_containers, runner.path)
         model_calls = []
         mcp_calls = []
 
@@ -1693,13 +1701,12 @@ class RealServerTests(_RealServerCase):
             sent = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
                              json={"text": "Use the supervised tool to write hello.txt"})
             sent.raise_for_status()
-            deadline = time.monotonic() + 30
-            while not (workspace / "hello.txt").exists():
-                summary = [([t.get("function", {}).get("name") for t in m.get("tools", [])],
-                            [x.get("role") for x in m.get("messages", [])]) for m in model_calls]
-                self.assertLess(time.monotonic(), deadline,
-                                f"OpenCode tool never wrote file: {summary!r}")
-                time.sleep(.1)
+            # Each model call of a tool round trip counts as progress.
+            self._await_progress(
+                lambda: "written" if (workspace / "hello.txt").exists() else len(model_calls), "written",
+                lambda: "OpenCode tool never wrote file: " + repr(
+                    [([t.get("function", {}).get("name") for t in m.get("tools", [])],
+                      [x.get("role") for x in m.get("messages", [])]) for m in model_calls]), poll=.1)
         self.assertEqual((workspace / "hello.txt").read_text(), "pilot")
         def tool_reported(phrase):
             for call in model_calls:
@@ -1709,10 +1716,11 @@ class RealServerTests(_RealServerCase):
                         item.get("role") == "tool" for item in messages[users[-1] + 1:]):
                     return True
             return False
-        deadline = time.monotonic() + 10
-        while not tool_reported("hello.txt"):
-            self.assertLess(time.monotonic(), deadline, "first tool result did not reach OpenCode")
-            time.sleep(.05)
+        def await_tool_report(phrase, failure):
+            self._await_progress(lambda: "reported" if tool_reported(phrase) else len(model_calls),
+                                 "reported", lambda: failure)
+
+        await_tool_report("hello.txt", "first tool result did not reach OpenCode")
         tool_names = [tool.get("function", {}).get("name") for call in model_calls
                       for tool in call.get("tools", [])]
         self.assertIn("vapula_shell", tool_names)
@@ -1733,10 +1741,7 @@ class RealServerTests(_RealServerCase):
             sent = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
                              json={"text": "Try a supervised outage write"})
             sent.raise_for_status()
-            deadline = time.monotonic() + 10
-            while not tool_reported("outage"):
-                self.assertLess(time.monotonic(), deadline, "outage tool did not report failure")
-                time.sleep(.05)
+            await_tool_report("outage", "outage tool did not report failure")
         self.assertFalse((workspace / "outage.txt").exists())
         restarted = subprocess.Popen(broker.args, env=env, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.PIPE)
@@ -1761,15 +1766,13 @@ class RealServerTests(_RealServerCase):
             launched = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
                                  json={"text": "Run a held detached writer"})
             launched.raise_for_status()
-            deadline = time.monotonic() + 20
-            while not (workspace / "started").exists():
-                summary = [([t.get("function", {}).get("name") for t in m.get("tools", [])],
-                            [x.get("role") for x in m.get("messages", [])],
-                            [str(x.get("content", ""))[:80] for x in m.get("messages", [])
-                             if x.get("role") in ("user", "tool")]) for m in model_calls]
-                self.assertLess(time.monotonic(), deadline,
-                                f"detached tool writer never started: {summary!r}")
-                time.sleep(.05)
+            self._await_progress(
+                lambda: "started" if (workspace / "started").exists() else len(model_calls), "started",
+                lambda: "detached tool writer never started: " + repr(
+                    [([t.get("function", {}).get("name") for t in m.get("tools", [])],
+                      [x.get("role") for x in m.get("messages", [])],
+                      [str(x.get("content", ""))[:80] for x in m.get("messages", [])
+                       if x.get("role") in ("user", "tool")]) for m in model_calls]))
             self.assertEqual(runner.checkpoint("opencode-gate")["state"], "draining")
             direct = http.post(worker.endpoint + "/api/shell", json={
                 "command": "touch /workspace/after-fence.txt"})
@@ -1778,19 +1781,14 @@ class RealServerTests(_RealServerCase):
             with self.assertRaisesRegex(handoff_runner.RunnerError, "fenced"):
                 runner.admit("opencode-gate", "after-fence", ["sh", "-c", "touch after-fence.txt"])
         (workspace / "release").touch()
-        deadline = time.monotonic() + 20
-        while runner.checkpoint("opencode-gate")["state"] != "drained":
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(.1)
+        self._await_progress(lambda: runner.checkpoint("opencode-gate")["state"], "drained",
+                             lambda: "writer did not drain", poll=.1)
         self.assertEqual((workspace / "final").read_text(), "complete")
         with httpx.Client(auth=auth, timeout=10) as http:
             sent = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
                              json={"text": "Try a supervised fenced write"})
             sent.raise_for_status()
-            deadline = time.monotonic() + 10
-            while not tool_reported("fenced"):
-                self.assertLess(time.monotonic(), deadline, "fenced tool did not report failure")
-                time.sleep(.05)
+            await_tool_report("fenced", "fenced tool did not report failure")
         self.assertFalse((workspace / "after-fence-tool.txt").exists())
         asyncio.run(worker.stop())
         from fleet.opencode_docker import start_opencode_worker
@@ -1950,8 +1948,9 @@ class RealServerTests(_RealServerCase):
             import sqlite3
             with sqlite3.connect(runner.path) as db:
                 container = db.execute("SELECT container_id FROM handoff_writes").fetchone()[0]
+            # One Docker call is one step; a loaded daemon can take over 15 s.
             self.addCleanup(subprocess.run, ["docker", "rm", "--force", container],
-                            capture_output=True, timeout=15)
+                            capture_output=True, timeout=HANDOFF_STEP_GUARD)
             self.assertEqual(runner.checkpoint("gate")["state"], "draining")
             self.assertFalse(runner.admit("gate", "once", ["sh", "-c", "touch /workspace/should-not-run"])["created"])
             with self.assertRaises(handoff_runner.RunnerError):
@@ -1976,12 +1975,11 @@ class RealServerTests(_RealServerCase):
             import sqlite3
             with sqlite3.connect(runner.path) as db:
                 container = db.execute("SELECT container_id FROM handoff_writes").fetchone()[0]
+            # One Docker call is one step; a loaded daemon can take over 15 s.
             self.addCleanup(subprocess.run, ["docker", "rm", "--force", container],
-                            capture_output=True, timeout=15)
-            deadline = time.monotonic() + 10
-            while handoff_runner.HandoffRunner._inspect(container)["State"]["Status"] != "exited":
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(.05)
+                            capture_output=True, timeout=HANDOFF_STEP_GUARD)
+            self._await_progress(lambda: handoff_runner.HandoffRunner._inspect(container)["State"]["Status"],
+                                 "exited", lambda: "writer container did not exit")
             original = handoff_runner._docker
 
             def lose_remove(*args, **kwargs):
