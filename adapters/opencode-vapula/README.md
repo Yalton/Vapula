@@ -46,8 +46,12 @@ The record is kept per OpenCode session in
 `$VAPULA_COORD_STATE_DIR` (default `~/.local/state/vapula/presence`) as
 `opencode-<hash>.bead`, so parallel sessions never mix and a restarted TUI
 reports the same Bead. The TUI heartbeat sends a cleared Bead once as an empty
-`beadId`. The adapter does not claim or verify Beads; a claim made inside a
-subagent session is recorded for that child session, which is not reported.
+`beadId`. The adapter does not claim or verify Beads. Only root sessions are reported,
+so a claim made in a subagent session counts for its root: the TUI links each
+child session to its root (`opencode-<hash>.root`), the server records the
+child's shell calls against that root, and a later claim anywhere in the family
+replaces the root's Bead while a close or unclaim anywhere clears it. A claim a
+child made before the TUI linked it moves to the root at the next refresh.
 
 ## Strict sender handoff pilot
 
