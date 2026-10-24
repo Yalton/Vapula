@@ -215,6 +215,34 @@ class StubTests(ServerBeadsTestCase):
         self.assertEqual([c[-1] for c in fake.commands("sql")],
                          ["REPLACE INTO config (`key`, value) VALUES ('issue_prefix', 'vap')"])
 
+    def test_a_mixed_case_database_keeps_its_exact_name_in_path_and_metadata(self):
+        # beads-enroll names databases like AlephNought and Ancilla_Suite (vap-fz9t).
+        fake = self.bd(existing=True, answers={"count": "{}"})
+        for name in ("AlephNought", "Ancilla_Suite"):
+            with self.subTest(name=name):
+                path = server_beads.existing_stub(name)
+                self.assertEqual(path, Path(self.temp.name) / f"server-{name}")
+                metadata = json.loads((path / ".beads" / "metadata.json").read_text())
+                self.assertEqual(metadata["dolt_database"], name)
+        self.assertEqual(fake.commands("init"), [])
+
+    def test_a_stub_written_for_another_spelling_is_refused(self):
+        # On a case-insensitive filesystem server-alephnought is server-AlephNought;
+        # the stub's metadata must still name the database exactly.
+        self.bd(existing=True, answers={"count": "{}"})
+        server_beads.server_stub.write(server_beads.stub_path("AlephNought"), host=server_beads.HOST,
+                                       port=server_beads.PORT, user=server_beads.USER, database="alephnought")
+        with self.assertRaises(server_beads.NotEnrolled):
+            server_beads.existing_stub("AlephNought")
+
+    def test_existing_stub_refuses_names_outside_beads_database(self):
+        fake = self.bd(existing=True)
+        for name in ("Ancilla-Suite", "../vap", "a" * 65, "vap\n", "", None):
+            with self.subTest(name=name), self.assertRaises(server_beads.NotEnrolled):
+                server_beads.existing_stub(name)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(list(Path(self.temp.name).glob("server-*")), [])
+
 
 SECRET = "s3cr=t #not-a-comment"
 

@@ -57,6 +57,8 @@ TOOLS = [
          "all": {"type": "boolean", "description": "Let the fleet take every ready bead"},
          "verify": {"type": "string", "description": "The command that proves a change is good"},
          "prefix": {"type": "string", "description": "Bead prefix to enroll, if not the clone's own"},
+         "database": {"type": "string",
+                      "description": "Server database to enroll in, if not the prefix with - as _"},
          "confirm": {"type": "boolean", "description": "Make the changes (after the user saw the plan)"}}}},
 ]
 
@@ -96,7 +98,8 @@ def handoff_args(arguments):
 
     args = []
     for key, flag in (("agent", "--agent"), ("team", "--team"), ("lead", "--lead"), ("reviewer", "--reviewer"),
-                      ("final_reviewer", "--final-reviewer"), ("verify", "--verify"), ("prefix", "--prefix")):
+                      ("final_reviewer", "--final-reviewer"), ("verify", "--verify"), ("prefix", "--prefix"),
+                      ("database", "--database")):
         if text(key) is not None:
             args += [flag, text(key)]
     for key, flag in (("builders", "--builder"), ("beads", "--bead"), ("epics", "--epic")):

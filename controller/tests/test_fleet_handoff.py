@@ -229,6 +229,84 @@ class FleetHandoffTests(unittest.TestCase):
         self.assertIn('"database": "lab"', out)
         self.assertIn('"intake": "all"', out)
 
+    def test_an_unenrolled_clone_with_a_hyphenated_prefix_would_enroll_in_its_underscored_database(self):
+        shutil.rmtree(self.clone / ".beads")
+        (self.clone / ".beads").mkdir()
+        (self.clone / ".beads" / "config.yaml").write_text('issue-prefix: "Ancilla-Suite"\n')
+        code, out, err = self.handoff("--all", "--verify", "x", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("would enroll the clone as Ancilla-Suite in database Ancilla_Suite", out)
+        self.assertIn('"database": "Ancilla_Suite"', out)
+        code, out, err = self.handoff("--all", "--verify", "x", "--database", "Suite", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("in database Suite", out)
+        self.assertIn('"database": "Suite"', out)
+
+    def test_an_enrolled_clone_uses_its_metadata_database_not_its_prefix(self):
+        (self.clone / ".beads" / "metadata.json").write_text(json.dumps(
+            {"dolt_mode": "server", "dolt_server_host": "h", "dolt_database": "Ancilla_Suite"}))
+        (self.clone / ".beads" / "config.yaml").write_text("issue-prefix: Ancilla-Suite\n")
+        code, out, err = self.handoff("--all", "--verify", "x", "--prefix", "Ancilla-Suite", "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.pushed_config()["beads"], {"database": "Ancilla_Suite", "intake": "all"})
+        self.assertIn("hand beads (Ancilla_Suite)", self.git("log", "-1", "--format=%s"))
+        for args, said in ((("--prefix", "other"), "issue prefix is Ancilla-Suite, not other"),
+                           (("--database", "Other"), "enrolled in database Ancilla_Suite, not Other")):
+            with self.subTest(args=args):
+                code, _, err = self.handoff("--all", "--verify", "x", *args, "--dry-run")
+                self.assertEqual(code, 1)
+                self.assertIn(said, err)
+
+    def test_an_enrolled_database_fleet_json_would_reject_is_refused(self):
+        (self.clone / ".beads" / "metadata.json").write_text(json.dumps(
+            {"dolt_mode": "server", "dolt_server_host": "h", "dolt_database": "Mixed-Case"}))
+        code, _, err = self.handoff("--all", "--verify", "x", "--dry-run")
+        self.assertEqual(code, 1)
+        self.assertIn("Mixed-Case is not a name .fleet.json's beads.database accepts", err)
+
+    def test_enrolling_passes_the_prefix_and_the_database_separately(self):
+        # A copy of fleet-handoff beside a fake beads-enroll and beads-migrate.
+        bin_dir = Path(self.temp.name) / "bin"
+        bin_dir.mkdir()
+        shutil.copy(HANDOFF, bin_dir / "fleet-handoff")
+        calls = Path(self.temp.name) / "enroll-calls"
+        (bin_dir / "beads-enroll").write_text(textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            open({str(calls)!r}, "a").write(json.dumps(["beads-enroll", *sys.argv[1:]]) + "\\n")
+            args = sys.argv[1:]
+            database = args[args.index("--database") + 1] if "--database" in args else args[0].replace("-", "_")
+            json.dump({{"dolt_mode": "server", "dolt_server_host": "h", "dolt_database": database}},
+                      open(".beads/metadata.json", "w"))
+        """))
+        (bin_dir / "beads-migrate").write_text(textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            open({str(calls)!r}, "a").write(json.dumps(["beads-migrate", *sys.argv[1:]]) + "\\n")
+        """))
+        for name in ("beads-enroll", "beads-migrate"):
+            (bin_dir / name).chmod(0o755)
+        for extra, prefix, database in (((), "Ancilla-Suite", "Ancilla_Suite"),
+                                        (("--database", "Suite_DB"), "Ancilla-Suite", "Suite_DB"),
+                                        ((), "AlephNought", "AlephNought")):
+            with self.subTest(prefix=prefix, database=database):
+                shutil.rmtree(self.clone / ".beads")
+                (self.clone / ".beads").mkdir()
+                (self.clone / ".beads" / "config.yaml").write_text(f"issue-prefix: {prefix}\n")
+                calls.write_text("")
+                result = subprocess.run([sys.executable, str(bin_dir / "fleet-handoff"), "--all", "--verify", "x",
+                                         *extra, "--dry-run"], cwd=self.clone, text=True, capture_output=True,
+                                        env=self.env, stdin=subprocess.DEVNULL, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls.read_text(), "")  # a dry run enrolls nothing
+                result = subprocess.run([sys.executable, str(bin_dir / "fleet-handoff"), "--all", "--verify", "x",
+                                         *extra], cwd=self.clone, text=True, capture_output=True,
+                                        env=self.env, stdin=subprocess.DEVNULL, timeout=60)
+                self.assertIn('"database": "' + database + '"', result.stdout)
+                self.assertEqual([json.loads(line) for line in calls.read_text().splitlines()],
+                                 [["beads-enroll", prefix, *extra],
+                                  ["beads-migrate", "--compare", prefix, "--database", database]])
+
     def test_without_a_terminal_it_asks_for_yes(self):
         code, _, err = self.handoff("--agent", "forge", "--bead", "vap-2", "--verify", "x")
         self.assertEqual(code, 1)
@@ -254,7 +332,9 @@ class FleetHandoffTests(unittest.TestCase):
     def test_flag_mistakes_are_usage_errors(self):
         for args in (("--bead", "vap-1"), ("--agent", "forge"), (), ("--agent", "forge", "--team", "t", "--bead", "x"),
                      ("--lead", "nova", "--all"), ("--team", "Bad", "--bead", "x"),
-                     ("--team", "t", "--bead", "x", "--max-parallel", "9")):
+                     ("--team", "t", "--bead", "x", "--max-parallel", "9"),
+                     ("--all", "--prefix", "vap-"), ("--all", "--prefix", "9x"),
+                     ("--all", "--database", "Ancilla-Suite"), ("--all", "--database", "a;b")):
             with self.subTest(args=args):
                 self.assertEqual(self.handoff(*args)[0], 2)
 

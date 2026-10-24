@@ -237,8 +237,12 @@ class HookTests(unittest.TestCase):
         worktree = self.root / "linked"
         subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", str(worktree)], check=True)
         self.assertEqual(hook.beads_database(str(worktree)), "vap")
+        for name in ("AlephNought", "Ancilla_Suite", "my_repo-2"):  # beads-enroll's names, an older one
+            metadata.write_text(json.dumps({"dolt_mode": "server", "dolt_database": name}))
+            self.assertEqual(hook.beads_database(str(main)), name)
         for value in ({"dolt_mode": "embedded", "dolt_database": "vap"},
-                      {"dolt_mode": "server", "dolt_database": "Bad Name"}, ["vap"]):
+                      {"dolt_mode": "server", "dolt_database": "Bad Name"},
+                      {"dolt_mode": "server", "dolt_database": "Ancilla-Suite"}, ["vap"]):
             metadata.write_text(json.dumps(value))
             self.assertIsNone(hook.beads_database(str(main)))
         metadata.write_text("{not json")
