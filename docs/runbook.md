@@ -793,7 +793,9 @@ sweep; if one turns up, close its bead by hand or remove its `agent` label.
 
 The shared beads server intake is not covered: a repository enrolled for bead
 intake runs whatever ready beads its database holds, so write access to that
-database is the trust boundary there. Design and limits:
+database is the trust boundary there. The fleet only attaches to databases
+`beads-enroll` made: a `.fleet.json` naming one the server lacks is skipped and
+alerted each scan, never created (vap-uusz; see [beads.md](beads.md)). Design and limits:
 [design.md](design.md#who-may-start-work-trusted-labelers).
 
 The claim is the Gitea assignment. A second scan while agents are running skips

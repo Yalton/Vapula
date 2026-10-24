@@ -3,7 +3,9 @@
 Shared by fleet.server_beads (the scanner's stubs on devhost) and
 bin/beads-enroll (workstation clones, through the command line below),
 so both attach to the server the same way. Standard library only, and no
-package imports: beads-enroll runs this file directly.
+package imports: beads-enroll runs this file directly. Only beads-enroll
+calls ensure(), the one path that creates or repairs a database; the fleet
+attaches with write() and has_database() and never creates one (vap-uusz).
 
 When the database already exists, the workspace is written by hand and the
 server is only read. `bd init --server --external` against an existing

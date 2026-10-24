@@ -5043,12 +5043,13 @@ class BeadIntakeTests(unittest.TestCase):
 
     def intake(self, claims, *, settings=None, reachable=True, index=None, blocked=(),
                budget=2, missing=(), released=True, created=("fleet-9",), pinned=None, used=None, mark=None,
-               mark_by=None):
+               mark_by=None, stub=None):
         mark = mark or (("agent", pinned) if pinned else None)
         marks = {"side_effect": lambda database, bead_id: mark_by(bead_id)} if mark_by else {"return_value": mark}
         with patch.object(scan, "project_settings", return_value=settings or self.SETTINGS), \
                 patch.object(scan.server_beads, "handoff_mark", **marks), \
                 patch.object(scan.server_beads, "reachable", return_value=reachable), \
+                patch.object(scan.server_beads, "stub", side_effect=stub), \
                 patch.object(scan.server_beads, "claim", side_effect=claims) as claim, \
                 patch.object(scan.server_beads, "release", return_value=released) as release, \
                 patch.object(scan.server_beads, "waiting", return_value=[]), \
@@ -5097,6 +5098,27 @@ class BeadIntakeTests(unittest.TestCase):
         claim.assert_not_called()
         create.assert_not_called()
         self.assertEqual(sum("unreachable" in str(c) for c in printed.call_args_list), 1)
+
+    def test_a_database_the_server_lacks_is_skipped_and_alerted_never_created(self):
+        # vap-uusz: a .fleet.json typo once made bd init a junk database.
+        missing = scan.server_beads.NotFound("Beads database 'vap' is not enrolled; enroll it")
+        with patch.object(scan.view_registry, "record_alert") as alert:
+            count, claim, _, create, printed = self.intake([self.CLAIMED], stub=missing)
+        self.assertEqual(count, 0)
+        claim.assert_not_called()
+        create.assert_not_called()
+        (message,) = [c.args[0] for c in alert.call_args_list]
+        self.assertIn("o/r", message)
+        self.assertIn("not enrolled", message)
+        self.assertTrue(any("bead intake skipped" in str(c) for c in printed.call_args_list))
+
+    def test_an_attach_outage_is_left_to_the_claim_and_not_alerted_as_unenrolled(self):
+        outage = scan.server_beads.NotEnrolled("repository Beads enrollment cannot be verified")
+        with patch.object(scan.view_registry, "record_alert") as alert:
+            count, claim, _, _, _ = self.intake([self.CLAIMED, None], stub=outage)
+        self.assertEqual(count, 1)
+        claim.assert_called()
+        alert.assert_not_called()
 
     def test_a_bead_whose_tier_has_no_capacity_is_released(self):
         count, claim, release, create, _ = self.intake([self.CLAIMED, None], blocked=["tier:frontier"])
@@ -5245,6 +5267,7 @@ class CrossDatabaseBlockerTests(unittest.TestCase):
         self.notes = []
         with patch.object(scan, "project_settings", side_effect=lambda repo, _token: self.SETTINGS[repo]), \
                 patch.object(server, "reachable", return_value=True), \
+                patch.object(server, "stub"), \
                 patch.object(server, "claim", side_effect=claim), \
                 patch.object(server, "show", side_effect=show), \
                 patch.object(server, "waiting", side_effect=waiting), \

@@ -4005,6 +4005,29 @@ def advance_team_jobs(token, deferred_repos=()):
             print(f"  {repo} team {team}: team job step deferred ({one_line(exc, token)})", file=sys.stderr)
 
 
+def attached(repo, database, token):
+    """Whether *repo*'s .fleet.json beads database is enrolled on the server.
+
+    The fleet only attaches and never creates one (vap-uusz): a name the
+    server does not have, often a typo, is skipped and alerted to the owner
+    every scan until it is fixed or enrolled with bin/beads-enroll. Any other
+    failure is left to the claim, which reports it and retries next scan.
+    """
+    try:
+        server_beads.stub(database)
+    except server_beads.NotFound as exc:
+        detail = one_line(exc, token)
+        print(f"  {repo}: bead intake skipped ({detail})", file=sys.stderr)
+        try:
+            view_registry.record_alert(f"{repo}: .fleet.json beads database not enrolled ({detail})")
+        except Exception:  # alert visibility must not block intake
+            pass
+        return False
+    except Exception:  # noqa: BLE001 - the claim reports it
+        pass
+    return True
+
+
 def intake_repo_beads(repos, token, budget, used):
     """Claim ready repo beads from the shared server into the fleet queue.
 
@@ -4032,6 +4055,7 @@ def intake_repo_beads(repos, token, budget, used):
         print(f"beads server {server_beads.HOST}:{server_beads.PORT} unreachable; "
               "bead intake skipped this scan")
         return 0
+    enrolled = [entry for entry in enrolled if attached(*entry[:2], token)]
     databases = {database for _, database, _ in enrolled}
     wake_waiting_beads(databases)
     missing = set(tiers_without_agent())
