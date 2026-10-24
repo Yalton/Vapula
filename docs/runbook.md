@@ -851,6 +851,28 @@ ssh 192.168.1.112 'docker exec -u git gitea gitea admin user generate-access-tok
 
 Then remove `agent-stuck` from the bead. The next scan creates the fork.
 
+### Resuming a stuck bead
+
+A stuck bead stays `in_progress` with its candidate kept. Removing
+`agent-stuck` resumes it only for these holds (the bead's `publication_state`):
+
+- `repair-stuck`: the retained candidate gets a fresh in-place repair, or a
+  conflict repair goes back to waiting for CI.
+- `ci-wait-stuck`: after the workflow or runner is fixed, the candidate waits
+  for CI again with a fresh deadline.
+- `merge-conflict`: after the conflict is resolved on the branch, the
+  candidate waits for CI again. If it still conflicts it is marked again,
+  with a fresh budget of conflict repairs.
+- `test-tamper`: after the work is fixed or clarified, the refused
+  candidate is dropped and the bead is queued from the start.
+
+Every other hold ignores the label: failing at the top of the ladder,
+exhausted CI remediation (the attempt count is kept in pull request comments),
+and a closed pull request. Fix those by hand. A green, mergeable pull request
+from the bot still merges while its bead is stuck. An enrollment hold clears
+by itself once `.fleet.json` is fixed. The stall notice on the issue says
+which of these applies.
+
 ### Red default-branch CI
 
 Fleet merges are checked on the integration branch. The default branch's own
