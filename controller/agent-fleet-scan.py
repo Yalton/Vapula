@@ -5110,6 +5110,26 @@ def mark_test_tamper_stuck(bead, token, reason):
     print(f"  {work_name(metadata)}: not published, {reason}")
 
 
+# pip's "(from versions: ...)" list, or the tail of one whose start was cut off.
+PIP_VERSION_LIST = re.compile(r"(\(from versions: |\A)((?:[^,()\n]+, ){7,}[^,()\n]+)\)")
+
+
+def failure_excerpt(text, limit):
+    """The end of *text* within *limit* characters, with pip version lists shortened.
+
+    A failed install lists every version on the index before its one-line
+    cause, so a plain tail keeps the list and loses what went wrong.
+    """
+    def shorten(match):
+        versions = match.group(2).split(", ")
+        if not match.group(1):  # the list's start, and maybe its first version, was cut
+            return f"(from versions: ..., {', '.join(versions[-2:])})"
+        return (f"{match.group(1)}{', '.join(versions[:2])}, ..., {', '.join(versions[-2:])};"
+                f" {len(versions)} versions)")
+    text = PIP_VERSION_LIST.sub(shorten, text)
+    return text if len(text) <= limit else text[-limit:]
+
+
 def queue_retained_repair(bead, token, reason, **fields):
     """Count a failed candidate once and retain it for an in-place tiered repair."""
     metadata = bead.get("metadata") or {}
@@ -5121,10 +5141,11 @@ def queue_retained_repair(bead, token, reason, **fields):
     attempts = int(metadata.get(count_key) or 0)
     if metadata.get("retained_failure_for") != conversation:
         attempts += 1
-    set_phase(bead, "verification-failed", recovery_result=reason[-2000:],
+    reason = failure_excerpt(reason, 2000)
+    set_phase(bead, "verification-failed", recovery_result=reason,
               retained_failure_for=conversation, **{count_key: attempts}, **fields)
     updated = {**bead, "metadata": {**metadata, "phase": "verification-failed",
-                                      "recovery_result": reason[-2000:], count_key: attempts}}
+                                      "recovery_result": reason, count_key: attempts}}
     advance_retained_tier(updated, token)
 
 
@@ -5142,7 +5163,7 @@ def advance_retained_tier(bead, token):
         print(f"  {work_name(metadata)}: retained repair escalated {tier} -> {promoted}")
     else:
         reason = metadata.get("recovery_result") or "verification failed"
-        mark_repair_stuck(bead, token, f"{tier} exhausted after {attempts} attempts: {reason[-1000:]}")
+        mark_repair_stuck(bead, token, f"{tier} exhausted after {attempts} attempts: {failure_excerpt(reason, 1000)}")
     return True
 
 
