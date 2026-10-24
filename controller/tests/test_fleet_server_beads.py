@@ -960,8 +960,34 @@ class RealServerTests(_RealServerCase):
             args = SimpleNamespace(handoff_config=str(handoff_config), principal_token_file=str(principal_file),
                 receiver_principal="receiver", repo="yalt/source", branch=branch, bead=bead_id,
                 api_url=base, instance="cli-sender", receipt=str(receipt_path))
+            # The CLI thread is a daemon. When a failed test outlives its
+            # join, the CLI's own finally never stops its broker or OpenCode
+            # sender, so the test stops whichever the CLI started (vap-x27d).
+            brokers, senders_started = [], []
+            real_broker, real_start_sender = handoff_local._broker, handoff_opencode.start_sender
+
+            def tracked_broker(*broker_args):
+                process, broker_token = real_broker(*broker_args)
+                brokers.append(process)
+                return process, broker_token
+
+            async def tracked_start_sender(*sender_args, **sender_kwargs):
+                worker, opencode_session = await real_start_sender(*sender_args, **sender_kwargs)
+                senders_started.append(worker)
+                return worker, opencode_session
+
+            def stop_cli_children():
+                for process in brokers:
+                    process.terminate()
+                    process.wait(10)
+                for worker in senders_started:
+                    asyncio.run(worker.stop())
+
+            self.addCleanup(stop_cli_children)
             with (patch.object(handoff_local.config, "load", return_value=cfg),
                   patch.object(handoff_local.gitea, "Client", FakeGitea),
+                  patch.object(handoff_local, "_broker", tracked_broker),
+                  patch.object(handoff_opencode, "start_sender", tracked_start_sender),
                   patch.dict(os.environ, {"VAPULA_DB": str(store_path),
                                        "FLEET_GITEA_TOKEN_FILE": str(gitea_file)})):
                 thread = threading.Thread(target=lambda: self._run_local_cli(args, stop, failures), daemon=True)
