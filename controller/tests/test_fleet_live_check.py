@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -61,6 +62,7 @@ FAKE_DOCKER = textwrap.dedent("""\
             print("Error response from daemon: container is not running", file=sys.stderr)
             sys.exit(int(os.environ.get("FAKE_SCENARIO_EXIT", "1")))
         print("fleet-live-check: scenario started", flush=True)
+        open(os.path.join(state, "started"), "w").close()
         if os.environ.get("FAKE_HANG_AFTER_START"):
             time.sleep(10)
         print("scenario output")
@@ -236,9 +238,42 @@ class RunScenarioTests(unittest.TestCase):
         self.assertIn("timed out", result.log)
         self.assert_cleaned_up(self.calls())
 
+    def timed_from_the_start_marker(self):
+        """subprocess.run whose scenario timeout starts once the fake printed the marker.
+
+        A 1s timeout can otherwise run out while a loaded host is still
+        starting the fake's interpreter, before the marker: a timeout before
+        the start, which is rightly INFRASTRUCTURE and not the case under test.
+        Every other call is the real subprocess.run.
+        """
+        real_run = subprocess.run
+        started = self.state / "started"
+
+        def run(args, *, timeout=None, **kwargs):
+            if not any(live_check.STARTED in str(arg) for arg in args):
+                return real_run(args, timeout=timeout, **kwargs)
+            kwargs.pop("check", None)
+            if kwargs.pop("capture_output", False):
+                kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            started.unlink(missing_ok=True)
+            with subprocess.Popen(args, **kwargs) as process:
+                give_up = time.monotonic() + 60
+                while not started.exists() and process.poll() is None and time.monotonic() < give_up:
+                    time.sleep(0.01)
+                try:
+                    stdout, stderr = process.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    # As subprocess.run: the partial output rides on the exception.
+                    process.kill()
+                    process.wait()
+                    raise
+            return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+        return patch.object(subprocess, "run", run)
+
     def test_a_scenario_that_hangs_after_it_started_is_the_scenario_failing(self):
         # A host that breaks the program may make it wait forever: that is not ours.
-        with patch.object(live_check, "SCENARIO_TIMEOUT_SECONDS", 1):
+        with patch.object(live_check, "SCENARIO_TIMEOUT_SECONDS", 1), self.timed_from_the_start_marker():
             result = self.run_scenario(hang_after_start="1")
         self.assertEqual(result.reason, live_check.SCENARIO, result.log)
         self.assertTrue(result.host_breakage)
@@ -246,7 +281,7 @@ class RunScenarioTests(unittest.TestCase):
         self.assert_cleaned_up(self.calls())
         # The sandbox died with it: still ours.
         (self.state / "removed").unlink(missing_ok=True)
-        with patch.object(live_check, "SCENARIO_TIMEOUT_SECONDS", 1):
+        with patch.object(live_check, "SCENARIO_TIMEOUT_SECONDS", 1), self.timed_from_the_start_marker():
             result = self.run_scenario(hang_after_start="1", sandbox_state="false false")
         self.assertEqual(result.reason, live_check.INFRASTRUCTURE, result.log)
 

@@ -1191,8 +1191,13 @@ class DelegationOfferTests(unittest.TestCase):
                    for ref in ("race-1", "race-2")]
         for worker in workers:
             worker.start()
+        # Only a guard against a hang: the offers are serialised by BEGIN IMMEDIATE,
+        # and each commits with synchronous=FULL, an fsync that a loaded CI disk can
+        # stretch to seconds. The budget outlasts the Store's 30 s busy timeout, so a
+        # stuck lock fails as the Store's own error, not as a slow thread.
+        deadline = time.monotonic() + 60
         for worker in workers:
-            worker.join(3)
+            worker.join(max(0, deadline - time.monotonic()))
             self.assertFalse(worker.is_alive())
         self.assertEqual(sorted(status for status, _ in results), [201, 409])
         created = next(body for status, body in results if status == 201)
