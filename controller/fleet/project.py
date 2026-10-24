@@ -218,7 +218,7 @@ DEFAULTS = {
     # Claude and Codex tiers: vendor-reported tokens and wall-clock seconds.
     "broker_budget": 3_000_000,
     "broker_deadline_seconds": 7_200,
-    # Bead intake from the shared beads server (vap-y6j.6): {"database": "<prefix>"}
+    # Bead intake from the shared beads server (vap-y6j.6): {"database": "<name>"}
     # opts the repo in; None leaves its beads to local run-beads sessions only.
     # "intake": "marked" (vap-nwzg.3) takes only beads labelled fleet or
     # agent:<id>, or under one so labelled; "all", the default, takes every ready bead.
@@ -226,7 +226,13 @@ DEFAULTS = {
 }
 
 VERIFY_TIMEOUT_RANGE = (60, 3600)
-BEADS_DATABASE = re.compile(r"^[a-z][a-z0-9_-]*$")
+# A database on the shared beads server, as bin/beads-enroll names it (a letter,
+# then letters, digits and _; vap-fz9t), or an older all-lowercase name that may
+# hold -. At most 64 characters, Dolt's limit. The name becomes a path component
+# (fleet.server_beads.stub_path) and a bd --database argument, never SQL text.
+# Dolt may resolve database names without regard to case, but Vapula compares
+# them exactly, so write the server's own spelling (docs/beads.md).
+BEADS_DATABASE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9_]{0,63}|[a-z][a-z0-9_-]{0,63})$")
 BEADS_INTAKE = ("all", "marked")
 # Keys a .fleet.json may no longer set, each with where it lives now. Anyone who
 # can push a repository can edit its .fleet.json, so who may start work there

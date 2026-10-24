@@ -667,8 +667,19 @@ class SharedBeadsApiTests(unittest.TestCase):
                              ["state"], "ok")
         self.assertEqual({call.args[0] for call in read.call_args_list}, {"watchtower"})
 
+    def test_a_mixed_case_reported_database_is_read_by_its_exact_name(self):
+        # beads-enroll names databases such as AlephNought and Ancilla_Suite (vap-fz9t).
+        self.app.engine.git.settings.side_effect = lambda repo: {}
+        self.assertEqual(self.call("POST", "/api/v1/coordination/sessions", PRINCIPAL_TOKEN, {
+            "schemaVersion": 1, "instanceId": "a", "runtime": "claude-code", "repository": "yalt/watchtower",
+            "beadsDatabase": "Ancilla_Suite"})[0], 201)
+        with patch("vapula.server.server_beads.run_existing_json", return_value=[]) as read:
+            self.assertEqual(self.call("GET", "/api/coordination/beads", cookie=True)[1]["repositories"][0]
+                             ["state"], "ok")
+        self.assertEqual({call.args[0] for call in read.call_args_list}, {"Ancilla_Suite"})
+
     def test_a_malformed_reported_database_is_refused(self):
-        for value in ("has space", "x" * 200, 7, "../vap", None):
+        for value in ("has space", "x" * 200, "x" * 65, 7, "../vap", None, "Ancilla-Suite", "vap\n"):
             with self.subTest(value=value):
                 status, _ = self.call("POST", "/api/v1/coordination/sessions", PRINCIPAL_TOKEN, {
                     "schemaVersion": 1, "instanceId": "a", "runtime": "claude-code",

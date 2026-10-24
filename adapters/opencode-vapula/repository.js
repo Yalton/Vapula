@@ -2,8 +2,9 @@ import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 
-// fleet.project.BEADS_DATABASE, length-capped as the coordinator requires.
-const BEADS_DATABASE = /^[a-z][a-z0-9_-]{0,63}$/
+// fleet.project.BEADS_DATABASE: beads-enroll's names (AlephNought, Ancilla_Suite)
+// or an older lowercase one with -, at most 64 characters.
+const BEADS_DATABASE = /^(?:[A-Za-z][A-Za-z0-9_]{0,63}|[a-z][a-z0-9_-]{0,63})$/
 
 export function repositoryFromRemote(remote, allowedHost) {
   let host, path
