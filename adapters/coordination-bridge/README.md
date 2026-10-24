@@ -48,7 +48,10 @@ process exists. Codex and Claude Code also call it on `SessionEnd` to request
 prompt disconnect. Antigravity has no documented `SessionEnd`; its watcher
 disconnects after the owning process exits. A lost connection retries, and a
 crash falls back to Vapula's session lease. Existing sessions need a new start
-or resume event after installation.
+or resume event after installation. Claude Code leaves `model` out of
+`SessionStart` for a session resumed from the command line (`--resume`,
+`--continue`); the hook then reports the model of the last reply in the
+session's `transcript_path`, and `unknown` only when there is none.
 
 A running watcher checks every five seconds whether the installed `hook.py`
 or `bridge.py` changed. Once a change has stayed put for one more check and

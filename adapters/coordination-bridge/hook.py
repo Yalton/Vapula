@@ -172,6 +172,33 @@ def start_message(runtime, warning):
     return {"systemMessage": warning}
 
 
+def transcript_model(path, limit=1 << 20):
+    """The model of the last assistant reply in a Claude Code transcript, or None.
+
+    Claude Code leaves model out of SessionStart when a session is resumed
+    from the command line (--resume, --continue) or cleared; the transcript
+    it names still records the model each reply came from.
+    """
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - limit))
+            lines = stream.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        message = entry.get("message") if isinstance(entry, dict) and entry.get("type") == "assistant" else None
+        model = message.get("model") if isinstance(message, dict) else None
+        if isinstance(model, str) and model and not model.startswith("<") and len(model) <= 128:
+            return model
+    return None
+
+
 def begin(runtime, event):
     cwd = event.get("cwd") or next(iter(event.get("workspacePaths") or []), None)
     if warning := embedded_beads_warning(cwd):
@@ -185,7 +212,8 @@ def begin(runtime, event):
     stop = path.with_suffix(".stop")
     stop.unlink(missing_ok=True)
     if not path.exists():
-        model = event.get("modelName") or event.get("model") or "unknown"
+        model = event.get("modelName") or event.get("model") or transcript_model(event.get("transcript_path")) \
+            or "unknown"
         if not isinstance(model, str) or not model.isprintable():
             model = "unknown"
         bridge.save_state(path, {

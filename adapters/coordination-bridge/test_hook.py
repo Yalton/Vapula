@@ -414,6 +414,26 @@ class HookTests(unittest.TestCase):
             path = hook.state_path("codex", "missing-model", 42)
         self.assertEqual(json.loads(path.read_text())["model"], "unknown")
 
+    def test_resumed_claude_code_session_takes_its_model_from_the_transcript(self):
+        transcript = self.root / "session.jsonl"
+        transcript.write_text("\n".join(json.dumps(entry) for entry in (
+            {"type": "assistant", "message": {"model": "claude-old"}},
+            {"type": "assistant", "message": {"model": "claude-opus-test"}},
+            {"type": "user", "message": {"content": "hi"}},
+            {"type": "assistant", "message": {"model": "<synthetic>"}})) + "\n{torn")
+        self.assertEqual(hook.transcript_model(str(transcript)), "claude-opus-test")
+        self.assertIsNone(hook.transcript_model(str(self.root / "missing.jsonl")))
+        self.assertIsNone(hook.transcript_model(None))
+        with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=(42, "birth")), \
+             patch.object(hook, "repository", return_value=None), patch.object(hook.subprocess, "Popen"):
+            hook.begin("claude-code", {"session_id": "resumed", "cwd": str(self.root), "source": "resume",
+                                       "transcript_path": str(transcript)})
+            hook.begin("claude-code", {"session_id": "started", "cwd": str(self.root), "source": "startup",
+                                       "model": "claude-live", "transcript_path": str(transcript)})
+            models = [json.loads(hook.state_path("claude-code", s, 42).read_text())["model"]
+                      for s in ("resumed", "started")]
+        self.assertEqual(models, ["claude-opus-test", "claude-live"])
+
     def test_session_end_only_signals_its_own_process(self):
         with patch.dict(os.environ, self.env):
             first = hook.state_path("codex", "shared-session", 42)
