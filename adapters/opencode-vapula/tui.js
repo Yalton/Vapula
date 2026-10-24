@@ -55,6 +55,10 @@ export default Plugin.define({
           if (!ownership.visited.has(id)) continue
           const info = context.data.session.get(id)
           if (!info || info.parentID) continue
+          // Subagent sessions' claims are recorded against this root (bead-claim.js).
+          for (const child of context.data.session.family?.(id) ?? []) {
+            try { beads.link(typeof child === "string" ? child : child?.id, id) } catch { /* Next refresh retries. */ }
+          }
           const status = context.data.session.status(id) === "running" ? "working" : "idle"
           const model = route.type === "session" && route.sessionID === id
             ? selectedModel ?? info.model : info.model

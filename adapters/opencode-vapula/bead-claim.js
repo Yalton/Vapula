@@ -134,15 +134,52 @@ export function failed(event) {
   return ["exit", "exitCode"].some((key) => Number.isInteger(metadata[key]) && metadata[key] !== 0)
 }
 
-/** Per-OpenCode-session claimed Bead, shared by the server and TUI plugin processes. */
+/**
+ * Per-OpenCode-session claimed Bead, shared by the server and TUI plugin processes.
+ *
+ * Only root sessions are reported, so a claim made in a subagent (child)
+ * session is recorded against its root: a later claim anywhere in the family
+ * replaces it, and a close or unclaim anywhere clears it. The server process
+ * cannot look up a session's parent, so the TUI links each child to its root.
+ */
 export class BeadStore {
   constructor(directory = process.env.VAPULA_COORD_STATE_DIR ?? join(homedir(), ".local", "state", "vapula", "presence")) {
     this.directory = directory
   }
 
-  path(openCodeSessionID) {
+  path(openCodeSessionID, kind = "bead") {
     const digest = createHash("sha256").update(openCodeSessionID).digest("hex").slice(0, 24)
-    return join(this.directory, `opencode-${digest}.bead`)
+    return join(this.directory, `opencode-${digest}.${kind}`)
+  }
+
+  write(path, value) {
+    mkdirSync(this.directory, { recursive: true, mode: 0o700 })
+    const temporary = `${path}.${process.pid}.tmp`
+    writeFileSync(temporary, JSON.stringify(value), { mode: 0o600 })
+    renameSync(temporary, path)
+  }
+
+  /** The root session a child was linked to, or the session itself. */
+  rootOf(openCodeSessionID) {
+    try {
+      const root = JSON.parse(readFileSync(this.path(openCodeSessionID, "root"), "utf8")).rootId
+      if (typeof root === "string" && root) return root
+    } catch { /* Not a linked child. */ }
+    return openCodeSessionID
+  }
+
+  /**
+   * Record that *child* belongs to *root*. A claim the child recorded under
+   * its own ID before it was linked moves to the root.
+   */
+  link(child, root) {
+    if (!child || !root || child === root) return
+    if (this.rootOf(child) !== root) this.write(this.path(child, "root"), { rootId: root })
+    const early = this.get(child)
+    if (early) {
+      this.set(root, early)
+      this.set(child, "")
+    }
   }
 
   get(openCodeSessionID) {
@@ -160,22 +197,20 @@ export class BeadStore {
       try { unlinkSync(path) } catch { /* Already clear. */ }
       return
     }
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 })
-    const temporary = `${path}.${process.pid}.tmp`
-    writeFileSync(temporary, JSON.stringify({ beadId: bead }), { mode: 0o600 })
-    renameSync(temporary, path)
+    this.write(path, { beadId: bead })
   }
 
-  /** Apply one tool.execute.after event; returns the session's Bead afterwards. */
+  /** Apply one tool.execute.after event; returns the root session's Bead afterwards. */
   record(event) {
     const command = event?.input?.command
+    const session = event?.sessionID ? this.rootOf(event.sessionID) : ""
     if (!SHELL_TOOLS.has(event?.tool) || typeof command !== "string" || !command.includes("bd")
-        || !event.sessionID || failed(event)) {
-      return event?.sessionID ? this.get(event.sessionID) : ""
+        || !session || failed(event)) {
+      return session ? this.get(session) : ""
     }
-    const before = this.get(event.sessionID)
+    const before = this.get(session)
     const bead = claimedBead(before, command)
-    if (bead !== before) this.set(event.sessionID, bead)
+    if (bead !== before) this.set(session, bead)
     return bead
   }
 }

@@ -87,3 +87,30 @@ test("the store records per OpenCode session and clears with a matching close", 
                  result: { content: [], metadata: { exit: 0 } } })
   assert.equal(beads.get("one"), "vap-c")
 })
+
+test("a subagent's claim counts for its root session", (t) => {
+  const beads = store(t)
+  beads.link("child", "root")
+  assert.equal(beads.record(shell("child", "bd update vap-g7ff --claim")), "vap-g7ff")
+  assert.equal(beads.get("root"), "vap-g7ff")
+  assert.equal(beads.get("child"), "")
+  // A later claim anywhere in the family replaces it; a close anywhere clears it.
+  beads.link("other-child", "root")
+  beads.record(shell("other-child", "bd update vap-next --claim"))
+  assert.equal(beads.get("root"), "vap-next")
+  beads.record(shell("child", "bd close vap-next"))
+  assert.equal(beads.get("root"), "")
+})
+
+test("a claim made before the child was linked moves to the root", (t) => {
+  const beads = store(t)
+  beads.record(shell("child", "bd update vap-g7ff --claim"))
+  beads.set("root", "vap-old")
+  beads.link("child", "root")
+  assert.equal(beads.get("root"), "vap-g7ff")
+  assert.equal(beads.get("child"), "")
+  beads.link("child", "root")
+  assert.equal(beads.get("root"), "vap-g7ff")
+  beads.link("root", "root")
+  assert.equal(beads.rootOf("root"), "root")
+})
