@@ -6,7 +6,8 @@ import { execFileSync } from "node:child_process"
 import { createEffect, createRoot } from "solid-js"
 import { Presence } from "./presence.js"
 import { Mailbox } from "./mailbox.js"
-import { repositoryFromRemote } from "./repository.js"
+import { beadsDatabase, repositoryFromRemote } from "./repository.js"
+import { BeadStore } from "./bead-claim.js"
 import { SessionOwnership } from "./session-ownership.js"
 
 function repositoryFor(directory) {
@@ -27,8 +28,11 @@ export default Plugin.define({
     try { credential = readFileSync(path, "utf8").trim() } catch { return }
     if (!credential) return
     const baseURL = process.env.VAPULA_URL ?? "http://192.168.1.154:8800"
-    const presence = new Presence({ baseURL, credential, version: context.app.version, repository: repositoryFor(
-      context.location?.directory ?? context.data.location.default().directory) })
+    const directory = context.location?.directory ?? context.data.location.default().directory
+    const presence = new Presence({ baseURL, credential, version: context.app.version,
+      repository: repositoryFor(directory), beadsDatabase: beadsDatabase(directory) })
+    // The server entrypoint records each session's claimed Bead from its shell calls.
+    const beads = new BeadStore()
     const mailbox = new Mailbox({ presence, client: context.client,
       toast: (notice) => context.ui.toast.show(notice) })
     const ownership = new SessionOwnership()
@@ -55,7 +59,7 @@ export default Plugin.define({
           const model = route.type === "session" && route.sessionID === id
             ? selectedModel ?? info.model : info.model
           try {
-            const registered = await presence.sync(id, model, status)
+            const registered = await presence.sync(id, model, status, beads.get(id))
             await mailbox.poll(id, registered)
           }
           catch { /* The next heartbeat retries; this plugin never stops the agent. */ }
@@ -71,6 +75,12 @@ export default Plugin.define({
     const stopCreated = context.data.on("session.created", refresh)
     const stopStatus = context.data.on("session.status", refresh)
     const stopDeleted = context.data.on("session.deleted", refresh)
+    // A finished shell call may have claimed or closed a Bead; report it at once.
+    const stopTool = context.data.on("session.tool.success", () => {
+      for (const [id, session] of presence.sessions) {
+        if (session.reportedBead !== beads.get(id)) return refresh()
+      }
+    })
     const stopRoute = createRoot((dispose) => {
       createEffect(refresh)
       return dispose
@@ -83,6 +93,7 @@ export default Plugin.define({
       stopCreated()
       stopStatus()
       stopDeleted()
+      stopTool()
       await running
       await presence.close()
     }
