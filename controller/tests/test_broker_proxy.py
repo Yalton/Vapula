@@ -340,7 +340,9 @@ class ProxyTests(unittest.TestCase):
                       f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         sock.close()
-        deadline = time.monotonic() + 5
+        # The release lands when the handler notices the reset; on a loaded
+        # runner with 8 workers that took longer than 5 s (CI run 916).
+        deadline = time.monotonic() + 30
         grant = self.table.check(self.token)
         while time.monotonic() < deadline and (grant.requests == 0 or grant.active):
             time.sleep(0.02)
