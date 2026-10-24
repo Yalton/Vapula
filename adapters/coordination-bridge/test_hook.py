@@ -1,6 +1,7 @@
 """Real child-process lifecycle through the coordination HTTP protocol."""
 
 import fcntl
+import io
 import json
 import os
 import subprocess
@@ -10,6 +11,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -243,6 +245,42 @@ class HookTests(unittest.TestCase):
         self.assertIsNone(hook.beads_database(str(main)))
         self.assertIsNone(hook.beads_database(str(self.root)))
         self.assertIsNone(hook.beads_database(None))
+
+    def test_owner_repo_with_an_embedded_workspace_warns_at_claude_code_start(self):
+        repo = self.root / "owned"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / ".beads").mkdir()
+        metadata = repo / ".beads" / "metadata.json"
+        metadata.write_text(json.dumps({"dolt_mode": "embedded", "dolt_database": "lads"}))
+        for origin, warns in (("git@gitea.example:yalt/Lads.git", True),
+                              ("https://gitea.example/someone/Lads.git", False),
+                              ("git@github.com:yalt/Lads.git", False)):
+            subprocess.run(["git", "-C", str(repo), "remote", "remove", "origin"], capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", origin], check=True)
+            with patch.dict(os.environ, {"VAPULA_COORD_REPO": ""}):
+                warning = hook.embedded_beads_warning(str(repo))
+            self.assertEqual(bool(warning), warns, origin)
+        subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin",
+                        "git@gitea.example:yalt/Lads.git"], check=True)
+        with patch.dict(os.environ, {"VAPULA_COORD_REPO": ""}):
+            self.assertIn("beads-enroll lads", hook.embedded_beads_warning(str(repo)))
+            metadata.write_text(json.dumps({"dolt_mode": "server", "dolt_database": "lads"}))
+            self.assertIsNone(hook.embedded_beads_warning(str(repo)))
+            metadata.unlink()
+            self.assertIsNone(hook.embedded_beads_warning(str(repo)))
+        self.assertIsNone(hook.embedded_beads_warning(None))
+
+    def test_start_prints_the_embedded_warning_for_claude_code_only(self):
+        event = {"session_id": "s", "cwd": str(self.root)}
+        for runtime, expected in (("claude-code", 1), ("codex", 0)):
+            out = io.StringIO()
+            with patch.object(hook, "embedded_beads_warning", return_value="Beads: move it"), \
+                 patch.object(hook, "harness_process", return_value=None), redirect_stdout(out):
+                hook.begin(runtime, event)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), expected, runtime)
+            if expected:
+                self.assertEqual(json.loads(lines[0]), {"systemMessage": "Beads: move it"})
 
     def test_registration_sends_the_reported_beads_database(self):
         with patch.dict(os.environ, self.env):
