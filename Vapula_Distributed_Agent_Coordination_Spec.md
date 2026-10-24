@@ -603,6 +603,8 @@ YOUR AGENTS
 
 - Cards/table grouped by repository; show `session`, runtime, provider/model, current Bead, last activity, working/idle/blocked/waiting, capabilities, and contact action.
 - Active count driven by server leases, not historical registrations.
+- Each session is one compact line (agent, runtime/model, status, current Bead); capabilities and the session id open on click. An idle session holding a claim reads `idle · claimed <bead>`.
+- Each repository's remaining Beads sit behind a one-line summary (in progress, ready, ready per priority), collapsed until opened; the viewer's open groups are remembered in the browser. Open, it lists every in-progress Bead and the top 5 ready by priority, and **Show all** loads the full ready list with search and a priority filter. A Bead a live session reports working on is left out of Ready. Owner API: `GET /api/coordination/beads` returns per-repository `counts`, all `inProgress` and the top `?ready=N` (default 5) `ready`; `?repo=OWNER/NAME&all=1` returns one repository's full ready list.
 - Selecting a session opens its current activity/messages, reusing existing conversation UI primitives where appropriate.
 - Immediate removal on explicit disconnect; expiry removal on missed heartbeat. **No Offline list**.
 - No mandatory leadership UI; a group can optionally choose a local coordinating agent via ordinary messages/delegations.
