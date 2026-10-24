@@ -50,6 +50,24 @@ disconnects after the owning process exits. A lost connection retries, and a
 crash falls back to Vapula's session lease. Existing sessions need a new start
 or resume event after installation.
 
+A running watcher checks every five seconds whether the installed `hook.py`
+or `bridge.py` changed. Once a change has stayed put for one more check and
+the content differs, it imports the new code in a fresh interpreter; if that
+succeeds it re-executes itself with the same arguments. The pid, session
+state, lock and registration carry over, so the next heartbeat comes from the
+new code without registering again. New code that fails to import is skipped
+and logged once to the session's `.log` file next to its state; the watcher
+keeps running the old code until the file changes again. Watchers started by
+a hook older than this behaviour cannot reload: after installing it, restart
+or resume each running session once.
+
+A watcher whose state was written before the hook reported `beadsDatabase`
+looks it up when it starts, from the owning harness process's working
+directory, only if that checkout maps to the registered repository. The
+coordinator accepts `beadsDatabase` only at registration, so when one is found
+the watcher registers its instance again; that ends the old session instead of
+adding a second card, and the claimed Bead is re-sent on the next heartbeat.
+
 Provision a separate `register`/`discover` principal for each runtime, with
 the repositories it may report. Place its credential in a private file named
 `~/.config/vapula/coordination-codex-token`,
