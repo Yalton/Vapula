@@ -465,6 +465,8 @@ class OpenCodeWorkerStopDeadlineTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReconcileUnconfirmedTests(unittest.TestCase):
+    """reconcile_unconfirmed against a fake daemon on a fake clock: nothing sleeps."""
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -472,45 +474,113 @@ class ReconcileUnconfirmedTests(unittest.TestCase):
         env = patch.dict(os.environ, {"FLEET_OPENCODE_UNCONFIRMED": str(self.path)})
         env.start()
         self.addCleanup(env.stop)
+        self.clock = _FakeClock()
+        clock = patch.object(opencode_docker, "time", self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.settled_age = self.clock.now - opencode_docker.SETTLE_SECONDS - 1
 
-    def reconcile(self, noted, inspect_error):
+    def reconcile(self, noted, behaviour, **kwargs):
+        """*behaviour(name)* is "absent", "present", "hung" or a CalledProcessError."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(noted))
         removed = []
 
-        def command(args, _timeout):
-            if args[0] == "rm":
-                removed.append(args[-1])
+        def command(args, timeout, _env=None):
+            verb, name = args[0], args[-1]
+            if verb == "rm":
+                removed.append(name)
+            outcome = behaviour(name)
+            if outcome == "hung" or timeout <= 0:
+                self.clock.now += max(timeout, 0)
+                raise subprocess.TimeoutExpired(["docker", verb], timeout)
+            self.clock.now += .1
+            if verb == "rm":
                 return subprocess.CompletedProcess(args, 0, "", "")
-            raise inspect_error
+            if isinstance(outcome, subprocess.CalledProcessError):
+                raise outcome
+            if outcome == "absent":
+                raise subprocess.CalledProcessError(1, args, stderr="No such container")
+            return subprocess.CompletedProcess(args, 0, "[{}]", "")
 
+        started = self.clock.now
         with patch("fleet.opencode_docker._docker_command", side_effect=command), \
                 patch("builtins.print"):
-            settled = opencode_docker.reconcile_unconfirmed()
+            settled = opencode_docker.reconcile_unconfirmed(**kwargs)
+        self.elapsed = self.clock.now - started
         return settled, removed, json.loads(self.path.read_text())
 
     def test_absent_names_are_forgotten_only_after_creation_could_land(self):
         old, fresh = "fleet-opencode-old", "fleet-opencode-fresh"
         settled, removed, left = self.reconcile(
-            {old: time.time() - opencode_docker.SETTLE_SECONDS - 1, fresh: time.time()},
-            subprocess.CalledProcessError(1, ["docker", "inspect"], stderr="No such container"))
+            {old: self.settled_age, fresh: self.clock.now}, lambda name: "absent")
         self.assertEqual(settled, [old])
         self.assertEqual(sorted(removed), [fresh, old])
         self.assertEqual(list(left), [fresh])
 
     def test_names_wait_while_docker_is_unanswered(self):
         name = "fleet-opencode-stuck"
-        noted = time.time() - opencode_docker.SETTLE_SECONDS - 1
-        settled, removed, left = self.reconcile(
-            {name: noted}, subprocess.TimeoutExpired(["docker", "inspect"], 2))
+        settled, removed, left = self.reconcile({name: self.settled_age}, lambda name: "hung")
         self.assertEqual(settled, [])
         self.assertEqual(removed, [name])
-        self.assertEqual(left, {name: noted})
+        self.assertEqual(left, {name: self.settled_age})
+
+    def test_hung_daemon_stops_the_pass_after_one_removal(self):
+        """vap-0b71: N names on a hung daemon used to block the reap for N * REMOVE_LIMIT."""
+        noted = {f"fleet-opencode-n{i}": self.settled_age for i in range(10)}
+        settled, removed, left = self.reconcile(noted, lambda name: "hung")
+        self.assertEqual(settled, [])
+        self.assertEqual(removed, ["fleet-opencode-n0"])
+        self.assertLessEqual(self.elapsed, opencode_docker.REMOVE_LIMIT + 1)
+        self.assertEqual(left, noted)  # Every name is still noted for the next pass.
+
+    def test_daemon_that_hangs_midway_keeps_the_rest_noted(self):
+        names = [f"fleet-opencode-n{i}" for i in range(4)]
+        noted = {name: self.settled_age for name in names}
+        settled, removed, left = self.reconcile(
+            noted, lambda name: "absent" if name == names[0] else "hung")
+        self.assertEqual(settled, [names[0]])
+        self.assertEqual(removed, names[:2])
+        self.assertEqual(left, {name: self.settled_age for name in names[1:]})
+
+    def test_a_container_that_answers_but_stays_does_not_stop_the_pass(self):
+        # Docker replies, so the daemon is not hung: later names are still tried.
+        stuck, gone = "fleet-opencode-a-stuck", "fleet-opencode-b-gone"
+        settled, removed, left = self.reconcile(
+            {stuck: self.settled_age, gone: self.settled_age},
+            lambda name: "present" if name == stuck else "absent")
+        self.assertEqual(settled, [gone])
+        self.assertIn(gone, removed)
+        self.assertEqual(left, {stuck: self.settled_age})
+
+    def test_definite_inspect_error_does_not_stop_the_pass(self):
+        denied, gone = "fleet-opencode-a-denied", "fleet-opencode-b-gone"
+        error = subprocess.CalledProcessError(1, ["docker", "inspect"], stderr="permission denied")
+        settled, removed, left = self.reconcile(
+            {denied: self.settled_age, gone: self.settled_age},
+            lambda name: error if name == denied else "absent")
+        self.assertEqual(settled, [gone])
+        self.assertEqual(left, {denied: self.settled_age})
+
+    def test_total_budget_bounds_a_pass_of_slow_answered_removals(self):
+        # Each stuck container answers but holds out for REMOVE_LIMIT; the budget
+        # stops the pass instead of running REMOVE_LIMIT per name.
+        noted = {f"fleet-opencode-n{i}": self.settled_age for i in range(6)}
+        settled, removed, left = self.reconcile(noted, lambda name: "present")
+        self.assertEqual(settled, [])
+        self.assertLessEqual(self.elapsed, opencode_docker.RECONCILE_BUDGET + 1)
+        self.assertEqual(sorted(set(removed)), sorted(noted)[:2])
+        self.assertEqual(left, noted)
+
+    def test_budget_too_small_for_one_removal_touches_nothing(self):
+        noted = {"fleet-opencode-x": self.settled_age}
+        settled, removed, left = self.reconcile(noted, lambda name: "absent",
+                                                budget=opencode_docker.REMOVE_LIMIT - 1)
+        self.assertEqual((settled, removed, left), ([], [], noted))
 
     def test_foreign_names_are_dropped_without_touching_docker(self):
         settled, removed, left = self.reconcile(
-            {"postgres": 0, "fleet-opencode-x; rm": 0},
-            subprocess.CalledProcessError(1, ["docker", "inspect"], stderr="No such container"))
+            {"postgres": 0, "fleet-opencode-x; rm": 0}, lambda name: "absent")
         self.assertEqual((settled, removed, left), ([], [], {}))
 
     def test_no_file_means_no_docker_calls(self):

@@ -39,13 +39,20 @@ SETTLE_SECONDS = 600
 # REMOVE_STEP_GUARD; the whole removal, retries included, ends by REMOVE_LIMIT.
 REMOVE_STEP_GUARD = 15
 REMOVE_LIMIT = 45
+# One reconcile_unconfirmed pass starts another removal only while a whole
+# REMOVE_LIMIT still fits in this budget (vap-0b71): the scanner's reap and
+# Vapula's minute tick wait on the pass.
+RECONCILE_BUDGET = 2 * REMOVE_LIMIT
 
 
 class OpenCodeCleanupUnconfirmed(RuntimeError):
     """A Docker create may still complete; the named container needs reconciliation."""
 
-    def __init__(self, container: str, reason: str) -> None:
+    def __init__(self, container: str, reason: str, answered: bool = True) -> None:
         self.container = container
+        # False when Docker's last reply never came: the daemon is hung, not
+        # merely holding on to the container.
+        self.answered = answered
         super().__init__(f"OpenCode container {container} cleanup unconfirmed: {reason}")
 
 
@@ -85,22 +92,28 @@ def _unconfirmed_names():
             os.replace(temp, path)
 
 
-def _unconfirmed(name: str, reason: str) -> OpenCodeCleanupUnconfirmed:
+def _unconfirmed(name: str, reason: str, answered: bool = True) -> OpenCodeCleanupUnconfirmed:
     """Note *name* for reconcile_unconfirmed, then describe the failure."""
     try:
         with _unconfirmed_names() as names:
             names.setdefault(name, time.time())
     except OSError as exc:  # Never mask the cleanup failure being reported.
         print(f"opencode: could not record unconfirmed container {name} ({exc})", file=sys.stderr)
-    return OpenCodeCleanupUnconfirmed(name, reason)
+    return OpenCodeCleanupUnconfirmed(name, reason, answered)
 
 
-def reconcile_unconfirmed(settle_seconds: float = SETTLE_SECONDS) -> list[str]:
+def reconcile_unconfirmed(settle_seconds: float = SETTLE_SECONDS,
+                          budget: float = RECONCILE_BUDGET) -> list[str]:
     """Remove every noted container again; return the names now forgotten.
 
     A name is forgotten only once Docker proves it absent after SETTLE_SECONDS,
     when a timed-out create can no longer land. While Docker stays unanswered
     the names wait for the next reap pass.
+
+    Each removal may take REMOVE_LIMIT, so the pass is bounded (vap-0b71): it
+    stops at the first removal Docker left unanswered, since the names after
+    it would hang the same way, and starts no removal that could end past
+    *budget*. Names not reached stay noted for the next pass.
     """
     if not unconfirmed_path().exists():
         return []
@@ -110,11 +123,22 @@ def reconcile_unconfirmed(settle_seconds: float = SETTLE_SECONDS) -> list[str]:
                 del names[name]  # Never hand docker rm a name this module did not write.
         pending = dict(names)
     settled = []
-    for name, noted in sorted(pending.items()):
+    deadline = time.monotonic() + budget
+    queue = sorted(pending.items())
+    for index, (name, noted) in enumerate(queue):
+        if time.monotonic() + REMOVE_LIMIT > deadline:
+            print(f"opencode: reconcile budget spent; {len(queue) - index} noted container(s) "
+                  "wait for the next pass", file=sys.stderr)
+            break
         try:
             _remove_container(name)
         except OpenCodeCleanupUnconfirmed as exc:
             print(f"opencode: {exc}", file=sys.stderr)
+            if not exc.answered:
+                if index + 1 < len(queue):
+                    print(f"opencode: Docker unanswered; {len(queue) - index - 1} more noted "
+                          "container(s) wait for the next pass", file=sys.stderr)
+                break
             continue
         if time.time() - noted >= settle_seconds:
             settled.append(name)
@@ -173,6 +197,7 @@ def _remove_container(name: str, step_guard: float = REMOVE_STEP_GUARD,
     present = "container still exists after removal deadline"
     last_error = present
     seen = False  # Has an inspect shown the container still there?
+    answered = True  # Did the last inspect get a reply?
     remove = True
     while True:
         if remove:
@@ -181,20 +206,23 @@ def _remove_container(name: str, step_guard: float = REMOVE_STEP_GUARD,
                                 min(step_guard, deadline - time.monotonic()))
             except (OSError, subprocess.SubprocessError):
                 pass  # Inspect determines whether removal succeeded despite its reply.
+        guard = min(step_guard, deadline - time.monotonic())
         try:
-            _docker_command(["inspect", name], min(step_guard, deadline - time.monotonic()))
+            _docker_command(["inspect", name], guard)
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or "").lower()
             if "no such object" in detail or "no such container" in detail:
                 return
             raise _unconfirmed(name, detail[:200]) from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
-            last_error = f"{present}; last inspect: {exc}" if seen else str(exc)
+            if guard > 0 or not seen:  # An inspect given no time proves no hang.
+                last_error = f"{present}; last inspect: {exc}" if seen else str(exc)
+                answered = False
             remove = False  # No proof it exists; ask again before removing again.
         else:
-            last_error, seen, remove = present, True, True
+            last_error, seen, remove, answered = present, True, True, True
         if time.monotonic() >= deadline:
-            raise _unconfirmed(name, last_error)
+            raise _unconfirmed(name, last_error, answered)
         time.sleep(min(0.2, max(0, deadline - time.monotonic())))
 
 
