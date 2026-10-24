@@ -24,7 +24,30 @@ handling the queued input. Urgent mail also displays a toast; it never
 interrupts tools. A retry reuses the same OpenCode ID so a process restart
 does not duplicate the queued input.
 
-The plugin reports OpenCode's version, model and activity status as adapter metadata. The current Bead is not inferred, claimed or verified by this adapter. Pause and workspace switching are unavailable; queued synthetic input is the supported message delivery path.
+The plugin reports OpenCode's version, model and activity status as adapter metadata. Pause and workspace switching are unavailable; queued synthetic input is the supported message delivery path.
+
+At registration the plugin also sends `beadsDatabase`, read the way the
+Claude and Codex hook reads it: `.beads/metadata.json` at the checkout's top,
+or at the main checkout's for a linked worktree, names `dolt_database` when
+`dolt_mode` is `server`. Without such metadata it sends none.
+
+The plugin reports the Bead a session claimed as `beadId` on its heartbeats.
+The server entrypoint watches finished shell tool calls through OpenCode's
+`tool.execute.after` hook, with the same rules as the coordination bridge:
+
+- a plain `bd update <id> --claim` (or `bd update --claim <id>`) naming one
+  Bead records it, and a `bd close` or `bd unclaim` naming that Bead clears it;
+- a call that failed, timed out, was killed or is still running in the
+  background is ignored;
+- compound lines are split on `&&`, `||`, `;`, `|`, parentheses and newlines;
+  quoted text, `sudo bd …` and `bash -c '…'` are not plain bd calls.
+
+The record is kept per OpenCode session in
+`$VAPULA_COORD_STATE_DIR` (default `~/.local/state/vapula/presence`) as
+`opencode-<hash>.bead`, so parallel sessions never mix and a restarted TUI
+reports the same Bead. The TUI heartbeat sends a cleared Bead once as an empty
+`beadId`. The adapter does not claim or verify Beads; a claim made inside a
+subagent session is recorded for that child session, which is not reported.
 
 ## Strict sender handoff pilot
 

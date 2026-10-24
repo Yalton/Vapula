@@ -1,9 +1,10 @@
 /** Presence transport independent of OpenCode's UI API. */
 export class Presence {
-  constructor({ baseURL, credential, repository, version, fetcher = fetch }) {
+  constructor({ baseURL, credential, repository, beadsDatabase, version, fetcher = fetch }) {
     this.baseURL = baseURL.replace(/\/$/, "")
     this.credential = credential
     this.repository = repository || undefined
+    this.beadsDatabase = beadsDatabase || undefined
     this.version = version || undefined
     this.fetcher = fetcher
     this.sessions = new Map()
@@ -24,14 +25,20 @@ export class Presence {
     return response.status === 204 ? {} : response.json()
   }
 
-  async sync(openCodeSessionID, model, status) {
+  async heartbeat(session, status, bead) {
+    // The coordinator keeps a Bead until replaced, so an empty one clears it once.
+    await this.request(`/sessions/${session.sessionId}/heartbeat`, "POST", session.sessionToken,
+      { status, repository: this.repository ?? null, ...(bead || session.reportedBead ? { beadId: bead } : {}) })
+    session.reportedBead = bead
+  }
+
+  async sync(openCodeSessionID, model, status, bead = "") {
     const identity = { provider: model?.providerID ?? "", id: model?.id ?? model?.modelID ?? "" }
     const modelKey = JSON.stringify(identity)
     const known = this.sessions.get(openCodeSessionID)
     if (known && known.modelKey === modelKey) {
       try {
-        await this.request(`/sessions/${known.sessionId}/heartbeat`, "POST", known.sessionToken,
-          { status, repository: this.repository ?? null })
+        await this.heartbeat(known, status, bead)
         return known
       } catch (error) {
         if (error.status !== 401 && error.status !== 409) throw error
@@ -45,9 +52,12 @@ export class Presence {
       repository: this.repository,
       model: identity,
       capabilities: { runtimeVersion: this.version, supportsSafePause: false, supportsPromptInjection: false, supportsWorkspaceSwitch: false },
+      ...(this.beadsDatabase ? { beadsDatabase: this.beadsDatabase } : {}),
     })
-    const session = { ...registered, modelKey }
+    // A new session starts with no Bead; report a claimed one at once.
+    const session = { ...registered, modelKey, reportedBead: "" }
     this.sessions.set(openCodeSessionID, session)
+    if (bead) await this.heartbeat(session, status, bead)
     return session
   }
 

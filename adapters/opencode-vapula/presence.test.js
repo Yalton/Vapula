@@ -1,7 +1,41 @@
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import test from "node:test"
 import { Presence } from "./presence.js"
-import { repositoryFromRemote } from "./repository.js"
+import { beadsDatabase, repositoryFromRemote } from "./repository.js"
+
+function recorder() {
+  const calls = []
+  let next = 0
+  const fetcher = async (url, options) => {
+    calls.push({ url, method: options.method, token: options.headers.Authorization, body: options.body && JSON.parse(options.body) })
+    if (url.endsWith("/sessions") && options.method === "POST") {
+      const id = ++next
+      return { ok: true, status: 201, json: async () => ({ sessionId: `cs-${id}`, sessionToken: `vcs-${id}` }) }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) }
+  }
+  return { calls, fetcher }
+}
+
+function checkout(t, metadata) {
+  const root = mkdtempSync(join(tmpdir(), "vapula-beads-db-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const main = join(root, "main")
+  const git = (...args) => execFileSync("git", args, { cwd: main, stdio: "ignore" })
+  mkdirSync(main)
+  git("init", "-q", "-b", "master")
+  git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "init")
+  if (metadata !== undefined) {
+    mkdirSync(join(main, ".beads"))
+    writeFileSync(join(main, ".beads", "metadata.json"), JSON.stringify(metadata))
+  }
+  git("worktree", "add", "-q", join(root, "linked"), "-b", "linked")
+  return { main, linked: join(root, "linked"), root }
+}
 
 test("two OpenCode sessions register separately, heartbeat and disconnect", async () => {
   const calls = []
@@ -71,4 +105,76 @@ test("remote discovery accepts only the configured Gitea host and owner/name", (
   assert.equal(repositoryFromRemote("https://gitea.example/yalt/watchtower.git", "gitea.example"), "yalt/watchtower")
   assert.equal(repositoryFromRemote("https://github.com/yalt/watchtower.git", "gitea.example"), undefined)
   assert.equal(repositoryFromRemote("https://gitea.example/yalt/nested/name.git", "gitea.example"), undefined)
+})
+
+test("registration carries the beadsDatabase only when one is known", async () => {
+  const { calls, fetcher } = recorder()
+  await new Presence({ baseURL: "http://vapula", credential: "p", repository: "yalt/vapula",
+                       beadsDatabase: "vapula", fetcher }).sync("one", undefined, "idle")
+  await new Presence({ baseURL: "http://vapula", credential: "p", repository: "yalt/vapula", fetcher })
+    .sync("two", undefined, "idle")
+  assert.equal(calls[0].body.beadsDatabase, "vapula")
+  assert.equal("beadsDatabase" in calls[1].body, false)
+})
+
+test("beadsDatabase reads server-mode metadata, also from a linked worktree", (t) => {
+  const { main, linked } = checkout(t, { backend: "dolt", dolt_mode: "server", dolt_database: "vapula" })
+  assert.equal(beadsDatabase(main), "vapula")
+  assert.equal(beadsDatabase(linked), "vapula")
+  assert.equal(beadsDatabase(join(main, ".beads")), "vapula")
+})
+
+test("beadsDatabase is absent outside server mode, without metadata, or when invalid", (t) => {
+  assert.equal(beadsDatabase(checkout(t, { backend: "dolt", dolt_mode: "embedded", dolt_database: "vapula" }).main), undefined)
+  assert.equal(beadsDatabase(checkout(t, undefined).linked), undefined)
+  assert.equal(beadsDatabase(checkout(t, { dolt_mode: "server", dolt_database: "Bad Name" }).main), undefined)
+  assert.equal(beadsDatabase(checkout(t, ["server"]).main), undefined)
+  const outside = mkdtempSync(join(tmpdir(), "vapula-no-git-"))
+  t.after(() => rmSync(outside, { recursive: true, force: true }))
+  assert.equal(beadsDatabase(outside), undefined)
+  assert.equal(beadsDatabase(undefined), undefined)
+})
+
+test("a worktree's own metadata wins over the main checkout's", (t) => {
+  const { linked } = checkout(t, { dolt_mode: "server", dolt_database: "main_db" })
+  mkdirSync(join(linked, ".beads"))
+  writeFileSync(join(linked, ".beads", "metadata.json"), JSON.stringify({ dolt_mode: "server", dolt_database: "linked_db" }))
+  assert.equal(beadsDatabase(linked), "linked_db")
+})
+
+test("heartbeats carry the claimed Bead and send an empty one once when it clears", async () => {
+  const { calls, fetcher } = recorder()
+  const adapter = new Presence({ baseURL: "http://vapula", credential: "p", repository: "yalt/vapula", fetcher })
+  await adapter.sync("one", undefined, "idle")
+  await adapter.sync("one", undefined, "working")
+  assert.equal("beadId" in calls[1].body, false)
+  await adapter.sync("one", undefined, "working", "vap-g7ff")
+  assert.equal(calls[2].body.beadId, "vap-g7ff")
+  await adapter.sync("one", undefined, "idle", "")
+  assert.equal(calls[3].body.beadId, "")
+  await adapter.sync("one", undefined, "idle", "")
+  assert.equal("beadId" in calls[4].body, false)
+})
+
+test("a fresh registration reports an already claimed Bead at once", async () => {
+  const { calls, fetcher } = recorder()
+  const adapter = new Presence({ baseURL: "http://vapula", credential: "p", repository: "yalt/vapula", fetcher })
+  await adapter.sync("one", undefined, "working", "vap-g7ff")
+  assert.equal(calls[0].url.endsWith("/sessions"), true)
+  assert.deepEqual(calls[1].body, { status: "working", repository: "yalt/vapula", beadId: "vap-g7ff" })
+  assert.equal(calls[1].token, "Bearer vcs-1")
+})
+
+test("parallel sessions report their own Beads", async () => {
+  const { calls, fetcher } = recorder()
+  const adapter = new Presence({ baseURL: "http://vapula", credential: "p", repository: "yalt/vapula", fetcher })
+  await adapter.sync("one", undefined, "idle")
+  await adapter.sync("two", undefined, "idle")
+  await adapter.sync("one", undefined, "working", "vap-a")
+  await adapter.sync("two", undefined, "working", "vap-b")
+  await adapter.sync("one", undefined, "idle", "")
+  await adapter.sync("two", undefined, "working", "vap-b")
+  const beats = calls.filter((call) => call.url.endsWith("/heartbeat"))
+    .map((call) => [call.token, call.body.beadId])
+  assert.deepEqual(beats, [["Bearer vcs-1", "vap-a"], ["Bearer vcs-2", "vap-b"], ["Bearer vcs-1", ""], ["Bearer vcs-2", "vap-b"]])
 })
