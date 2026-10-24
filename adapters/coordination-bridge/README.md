@@ -68,11 +68,15 @@ watcher that can writes `.watcher` (`{"pid"}`) next to its state, so the next
 it: it looks for this user's process whose command line is exactly
 `PYTHON .../hook.py watch STATE` for that state file, at least 60 s old, and
 only once the installed code has been unchanged for 60 s (a watcher that can
-reload does so within about ten seconds). Holding `.maillock`, it pins the
-process with a pidfd, checks the command line again, sends SIGTERM and waits
-up to 3 s. No watcher handles SIGTERM, so the old one skips its cleanup: the
-state file and its lease stay, and the new watcher heartbeats on them without
-registering again.
+reload does so within about ten seconds). Pinning the process with a pidfd,
+it checks the command line again and, holding `.maillock` only for that,
+sends SIGTERM, then waits up to 3 s. No watcher handles SIGTERM, so the old
+one skips its cleanup: the state file and its lease stay, and the new watcher
+heartbeats on them without registering again. A watcher that outlives
+SIGTERM is recorded in `.stopfail` and not signalled again for 10 minutes.
+Without pidfd support nothing is stopped. Whenever no marked watcher is
+running, the `status` hook starts one; while an old one still holds the lock
+the new one exits at once, and a later hook tries again.
 
 A watcher whose state was written before the hook reported `beadsDatabase`
 looks it up when it starts, from the owning harness process's working
@@ -324,17 +328,23 @@ its mail from the watcher instead, which starts a turn:
   On the daemon, hooks run under the daemon process, so presence follows the
   daemon, not the TUI, and a thread stays loaded after its TUI disconnects
   (Codex 0.164.0 has no app-server call that says which client shows a
-  thread). The watcher therefore reads the socket table (`ss -xpH`) for the
-  Codex front ends connected to the daemon; `codex app-server proxy` counts
-  as its parent, `codex queue` as none. It queues mail only while a front end
-  shows the thread, by the thread id in its command line (`codex resume ID`)
-  or by working directory, and otherwise leaves the mail for the hook, since
-  a queued message on a thread nobody shows starts a turn nobody sees. When
-  no front end at all has been connected for 60 s and the thread is idle, the
-  watcher ends the session's presence. With other TUIs still connected an
-  orphaned thread stays present until its `SessionEnd` or the daemon exits.
-  A push target recorded before this check (no `daemonPid`) is queued as
-  before.
+  thread). The watcher therefore reads the socket table (`ss -xapH`, from
+  `PATH`, `/usr/sbin` or `/sbin`) for the processes connected to the
+  daemon's Unix socket. It queues mail only while one of them is a `codex`
+  front end naming the thread in its command line (`codex resume ID`;
+  `codex app-server proxy` counts as its parent, `codex queue` as none), and
+  otherwise leaves the mail for the hook, since a queued message on a thread
+  nobody shows starts a turn nobody sees. A TUI that started the thread
+  itself names no id, so its mail waits for the hook. Presence ends only when
+  `ss` positively shows no connection to the daemon for 60 s while the
+  thread is idle and the watcher queued nothing in the last 30 minutes (it is
+  not known whether a queued turn fires `UserPromptSubmit` and `Stop`).
+  Anything unsure (no `ss`, a line it cannot parse, a client it cannot name,
+  a daemon not on `unix://`) keeps presence; a missing or failing `ss` is
+  logged once and turns Codex push off. With other clients still connected
+  an orphaned thread stays present until its `SessionEnd` or the daemon
+  exits. A push target recorded before this check (no `daemonPid`) is queued
+  as before.
 
 A push that fails (socket gone, wrong owner, `codex queue` refused or timed
 out, or a message too long for one argument) leaves the mail unread for the

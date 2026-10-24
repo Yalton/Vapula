@@ -634,15 +634,16 @@ class HookTests(unittest.TestCase):
 
     # Watchers from before code reload -------------------------------------------
 
-    def fake_watcher(self, path, lock=True):
+    def fake_watcher(self, path, lock=True, ignore_term=False):
         """A process whose argv is `PYTHON .../hook.py watch PATH`, like a watcher from older code.
 
         It holds the session lock, as a real one does, and writes .ready once it does.
         """
         script = self.root / "old" / "hook.py"
         script.parent.mkdir(exist_ok=True)
-        script.write_text("import fcntl, sys, time\nfrom pathlib import Path\n"
+        script.write_text("import fcntl, signal, sys, time\nfrom pathlib import Path\n"
                           "state = Path(sys.argv[2])\n"
+                          + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
                           + ("held = state.with_suffix('.lock').open('a+')\nfcntl.flock(held, fcntl.LOCK_EX)\n"
                              if lock else "")
                           + "state.with_suffix('.ready').touch()\ntime.sleep(60)\n")
@@ -710,6 +711,58 @@ class HookTests(unittest.TestCase):
         self.assertEqual(young.wait(timeout=5), -15)
         self.assertEqual((other.poll(), sleeper.poll()), (None, None))
         self.assertTrue(path.exists())
+
+    def test_session_start_starts_a_watcher_even_when_replacement_fails(self):
+        owner = (os.getpid(), hook.process_record(os.getpid())[1])
+        with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=owner), \
+             patch.object(hook, "replace_old_watcher", side_effect=RuntimeError("boom")), \
+             patch.object(hook, "start_watcher") as start:
+            hook.begin("claude-code", {"session_id": "start-anyway", "cwd": str(self.root)})
+            start.assert_called_once()
+            # A status hook survives it too, and starts a watcher since none is marked.
+            hook.mark("claude-code", {"session_id": "start-anyway"}, "working")
+            self.assertEqual(start.call_count, 2)
+
+    def test_old_watcher_that_outlives_sigterm_is_left_for_a_later_hook(self):
+        path = self.owned_state("stubborn", beadsDatabase=None)
+        old = self.fake_watcher(path, ignore_term=True)
+        owner = (os.getpid(), hook.process_record(os.getpid())[1])
+        sent = []
+        real_send = hook.signal.pidfd_send_signal
+        with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=owner), \
+             patch.object(hook, "OLD_WATCHER_SECONDS", 0), patch.object(hook, "OLD_WATCHER_EXIT_WAIT", 0.3), \
+             patch.object(hook.signal, "pidfd_send_signal", lambda fd, sig: sent.append(sig) or real_send(fd, sig)), \
+             patch.object(hook, "start_watcher") as start:
+            hook.mark("claude-code", {"session_id": "stubborn"}, "working")
+            # Still running: a new watcher is started anyway (it finds the lock taken and exits).
+            self.assertEqual((old.poll(), len(sent), start.call_count), (None, 1, 1))
+            self.assertEqual(hook.read_json(path.with_suffix(".stopfail"))["pid"], old.pid)
+            hook.mark("claude-code", {"session_id": "stubborn"}, "idle")
+            self.assertEqual((len(sent), start.call_count), (1, 2))  # Not signalled again for a while...
+            failed = hook.read_json(path.with_suffix(".stopfail"))
+            bridge.save_state(path.with_suffix(".stopfail"),
+                              {**failed, "at": failed["at"] - hook.OLD_WATCHER_RETRY_SECONDS - 1})
+            hook.mark("claude-code", {"session_id": "stubborn"}, "idle")
+            self.assertEqual(len(sent), 2)  # ...then tried again.
+        # .maillock was released right after the signal, not held through the wait.
+        with path.with_suffix(".maillock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_without_pidfds_no_watcher_is_stopped_and_nothing_fails(self):
+        path = self.owned_state("no-pidfd", beadsDatabase=None)
+        old = self.fake_watcher(path)
+        owner = (os.getpid(), hook.process_record(os.getpid())[1])
+        saved = os.pidfd_open
+        del os.pidfd_open
+        try:
+            with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=owner), \
+                 patch.object(hook, "OLD_WATCHER_SECONDS", 0), patch.object(hook, "start_watcher") as start:
+                self.assertFalse(hook.replace_old_watcher(path))
+                hook.mark("claude-code", {"session_id": "no-pidfd"}, "working")
+                start.assert_called_once()
+        finally:
+            os.pidfd_open = saved
+        self.assertIsNone(old.poll())
 
     def test_code_settles_only_after_the_old_watcher_window(self):
         files = self.installed_copy()
