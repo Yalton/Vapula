@@ -14,6 +14,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from real_bd import init_workspace, native_bd
@@ -37,8 +38,24 @@ FAKE_BD = textwrap.dedent("""\
     esac
     case "$*" in *" config get issue_prefix --json")
       # FAKE_PREFIX empty is a database whose init was cut off before its prefix row.
-      printf '{"key": "issue_prefix", "schema_version": 1, "value": "%s"}\\n' "${FAKE_PREFIX-vap}"
+      prefix="${FAKE_PREFIX-vap}"
+      [ -f "$FAKE_LOG.prefix" ] && prefix=$(cat "$FAKE_LOG.prefix")
+      printf '{"key": "issue_prefix", "schema_version": 1, "value": "%s"}\\n' "$prefix"
       exit 0 ;;
+    esac
+    case "$*" in
+      *" sql --json SELECT COUNT(*) AS n FROM issues") printf '[{"n": %s}]\\n' "${FAKE_ISSUES:-0}"; exit 0 ;;
+      *" sql --json SELECT value FROM metadata WHERE "*"'_project_id'")
+        # FAKE_PROJECT_ID empty is a database with no project identity.
+        id="${FAKE_PROJECT_ID-0b5e7d9e-1c2a-4f00-8a00-000000000001}"
+        [ -f "$FAKE_LOG.project_id" ] && id=$(cat "$FAKE_LOG.project_id")
+        if [ -n "$id" ]; then printf '[{"value": "%s"}]\\n' "$id"; else echo '[]'; fi
+        exit 0 ;;
+      *" sql INSERT INTO config "*)
+        echo "$*" | sed -n "s/.*SELECT 'issue_prefix', '\\([^']*\\)'.*/\\1/p" > "$FAKE_LOG.prefix"; exit 0 ;;
+      *" sql INSERT INTO metadata "*)
+        [ -n "${FAKE_PROJECT_ID-x}" ] && exit 0  # the database already has one
+        echo "$*" | sed -n "s/.*SELECT '_project_id', '\\([^']*\\)'.*/\\1/p" > "$FAKE_LOG.project_id"; exit 0 ;;
     esac
     case "$*" in *init*)
       # bd 1.3.0 writes the port into metadata, where it is deprecated.
@@ -153,12 +170,15 @@ class EnrollTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.log.read_text().splitlines()
         self.assertFalse([c for c in calls if c.startswith("init") or " config set " in f" {c} "
-                          or " sql " in f" {c} "], calls)
+                          or (" sql " in f" {c} " and " sql --json SELECT " not in c)], calls)
         self.assertEqual(calls[-1], "dolt test")
         beads_dir = self.clone / ".beads"
+        # The database's _project_id, as bd init writes it: bd then refuses to
+        # open some other project's database through this clone.
         self.assertEqual(json.loads((beads_dir / "metadata.json").read_text()), {
             "database": "dolt", "backend": "dolt", "dolt_mode": "server",
-            "dolt_server_host": "127.0.0.1", "dolt_server_user": "beads", "dolt_database": "vap"})
+            "dolt_server_host": "127.0.0.1", "dolt_server_user": "beads", "dolt_database": "vap",
+            "project_id": "0b5e7d9e-1c2a-4f00-8a00-000000000001"})
         config = (beads_dir / "config.yaml").read_text().splitlines()
         self.assertIn("dolt.auto-start: false", config)
         self.assertIn("issue-prefix: vap", config)
@@ -175,19 +195,48 @@ class EnrollTests(unittest.TestCase):
         result = self.enroll(FAKE_PROBE="exists", FAKE_PREFIX="")
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.log.read_text().splitlines()
-        self.assertFalse([c for c in calls if c.startswith("init")], calls)
-        self.assertIn("-C . sql REPLACE INTO config (`key`, value) "
-                      "VALUES ('issue_prefix', 'vap')", calls)
+        self.assertFalse([c for c in calls if c.startswith("init") or "REPLACE" in c], calls)
+        self.assertEqual(Path(f"{self.log}.prefix").read_text(), "vap\n")
         self.assertIn("finished an interrupted init of vap", result.stdout)
         self.assertIn("enrolled: vap", result.stdout)
         ignored = subprocess.run(["git", "-C", str(self.clone), "check-ignore", "-q", ".beads/metadata.json"])
         self.assertEqual(ignored.returncode, 0)
 
+    def test_a_repaired_database_gets_a_project_id_that_its_stub_carries(self):
+        # A cut-off init also left no _project_id; bd init writes one and puts
+        # it in the clone's metadata.json.
+        result = self.enroll(FAKE_PROBE="exists", FAKE_PREFIX="", FAKE_PROJECT_ID="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        made = Path(f"{self.log}.project_id").read_text().strip()
+        self.assertEqual(str(uuid.UUID(made, version=4)), made)
+        meta = json.loads((self.clone / ".beads" / "metadata.json").read_text())
+        self.assertEqual(meta["project_id"], made)
+
+    def test_a_database_without_a_project_id_is_attached_without_one(self):
+        # Without project_id in metadata.json bd skips its identity check; a
+        # made-up one would be this clone's alone.
+        result = self.enroll(FAKE_PROBE="exists", FAKE_PROJECT_ID="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("project_id", json.loads((self.clone / ".beads" / "metadata.json").read_text()))
+        self.assertFalse([c for c in self.log.read_text().splitlines() if " sql INSERT" in c])
+
+    def test_a_database_with_issues_but_no_prefix_is_refused_and_left_alone(self):
+        # Its issues were written under some other prefix: storing this one
+        # would relabel them, and only a person can say which is right.
+        result = self.enroll(FAKE_PROBE="exists", FAKE_PREFIX="", FAKE_ISSUES="32")
+        self.assertNotEqual(result.returncode, 0)
+        calls = self.log.read_text().splitlines()
+        self.assertFalse([c for c in calls if " sql " in f" {c} " and " sql --json SELECT " not in c], calls)
+        self.assertIn("already holds 32 issues", result.stderr)
+        self.assertIn("changed nothing", result.stderr)
+        self.assertIn("finishing an interrupted init", result.stderr)
+        self.assertTrue((self.clone / ".beads" / "embeddeddolt").is_dir())
+        self.assertEqual(self.kept(), [])
+
     def test_a_repaired_database_gets_the_repository_prefix_not_its_database_name(self):
         result = self.enroll("Ancilla-Suite", FAKE_PROBE="exists", FAKE_PREFIX="")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("-C . sql REPLACE INTO config (`key`, value) VALUES ('issue_prefix', 'Ancilla-Suite')",
-                      self.log.read_text().splitlines())
+        self.assertEqual(Path(f"{self.log}.prefix").read_text(), "Ancilla-Suite\n")
 
     def test_an_attached_clone_is_hidden_from_git_and_has_a_role(self):
         subprocess.run(["git", "init", "-q", str(self.clone)], check=True)
@@ -441,6 +490,50 @@ class EnrollTests(unittest.TestCase):
                                          database="vap", timeout=60)
         self.assertEqual(outcome, "created")
         self.assertEqual(limits, {"count": 60, "init": server_stub.INIT_TIMEOUT, "config": 60})
+
+    def test_init_timeout_comes_from_beads_init_timeout(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from unittest.mock import patch
+        from fleet import server_stub
+        for value, expected in (("", max(60, server_stub.INIT_TIMEOUT)), ("900", 900), (" 45 ", 45)):
+            with patch.dict(os.environ, {"BEADS_INIT_TIMEOUT": value}):
+                self.assertEqual(server_stub.init_timeout(60), expected)
+        for value in ("0", "-5", "1.5", "abc", "\u00b2"):
+            with patch.dict(os.environ, {"BEADS_INIT_TIMEOUT": value}), self.assertRaises(ValueError):
+                server_stub.init_timeout(60)
+
+    def test_a_bad_beads_init_timeout_fails_before_anything_is_written(self):
+        self.write_credentials()
+        result = self.enroll(BEADS_INIT_TIMEOUT="soon")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reading BEADS_INIT_TIMEOUT", result.stderr)
+        self.assertIn("'soon'", result.stderr)
+        self.assertFalse(self.log.exists())  # not one bd call
+        self.assertTrue((self.clone / ".beads" / "embeddeddolt").is_dir())
+
+    def test_finish_init_never_overwrites_a_prefix_another_writer_stored(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from unittest.mock import patch
+        from fleet import server_stub
+        calls = []
+
+        def fake_run(args, *, cwd, timeout, env=None):
+            calls.append(args[3:])
+            if args[3:5] == ["sql", "--json"]:
+                return subprocess.CompletedProcess(args, 0, '[{"n": 0}]', "")
+            if args[3:5] == ["config", "get"]:  # a concurrent enroll stored its own first
+                return subprocess.CompletedProcess(args, 0, '{"value": "other"}', "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(server_stub, "run", fake_run), self.assertRaises(RuntimeError):
+            server_stub.finish_init("bd", self.temp.name, "vap", timeout=5)
+        writes = [c[1] for c in calls if c[:1] == ["sql"] and c[1] != "--json"]
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(writes[0].startswith("INSERT INTO config "), writes)
+        self.assertIn("NOT EXISTS (SELECT 1 FROM config WHERE `key` = 'issue_prefix')", writes[0])
+        self.assertIn("NOT EXISTS (SELECT 1 FROM issues)", writes[0])
 
     def test_finish_init_refuses_a_name_that_could_leave_its_sql_literal(self):
         import sys
@@ -965,6 +1058,50 @@ class RealSharedDatabaseTests(unittest.TestCase):
         subprocess.run(["bd", "-C", str(second), "create", "After repair", "-p", "1"], cwd=second,
                        env=self.env, check=True, capture_output=True)
         self.assertEqual(self.titles(first), ["After repair"])
+        self.assertEqual(self.project_id(second), self.project_id(first))
+
+    def sql(self, query):
+        return subprocess.run(
+            [DOLT, "--host", "127.0.0.1", "--port", str(self.port), "--no-tls", "-u", "root", "-p", "",
+             "--use-db", "vap", "sql", "-r", "csv", "-q", query],
+            env=self.dolt_env, check=True, capture_output=True, text=True).stdout.splitlines()
+
+    def project_id(self, clone):
+        return json.loads((clone / ".beads" / "metadata.json").read_text()).get("project_id")
+
+    def test_enroll_gives_a_database_cut_off_before_its_identity_a_project_id(self):
+        # What a cut-off init left on devhost (vap-prjq): neither issue_prefix
+        # nor _project_id, and no clone holding either.
+        first = self.clone("first")
+        self.enroll(first)
+        shutil.rmtree(first / ".beads")
+        self.sql("DELETE FROM config WHERE `key` = 'issue_prefix'; "
+                 "DELETE FROM metadata WHERE `key` = '_project_id'")
+        second = self.clone("second")
+        self.assertIn("finished an interrupted init of vap", self.enroll(second).stdout)
+        stored = self.sql("SELECT value FROM metadata WHERE `key` = '_project_id'")[-1]
+        self.assertEqual(str(uuid.UUID(stored, version=4)), stored)
+        self.assertEqual(self.project_id(second), stored)
+        subprocess.run(["bd", "-C", str(second), "create", "After repair", "-p", "1"], cwd=second,
+                       env=self.env, check=True, capture_output=True)
+        third = self.clone("third")
+        self.enroll(third)
+        self.assertEqual(self.project_id(third), stored)
+        self.assertEqual(self.titles(third), ["After repair"])
+
+    def test_enroll_refuses_a_database_with_issues_but_no_prefix(self):
+        first = self.clone("first")
+        self.enroll(first)
+        subprocess.run(["bd", "-C", str(first), "create", "Old bead", "-p", "1"], cwd=first, env=self.env,
+                       check=True, capture_output=True)
+        self.sql("DELETE FROM config WHERE `key` = 'issue_prefix'")
+        before = self.commits()
+        result = subprocess.run([str(BIN / "beads-enroll"), "vap"], cwd=self.clone("second"), env=self.env,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already holds 1 issues", result.stderr)
+        self.assertEqual(self.commits(), before)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM config WHERE `key` = 'issue_prefix'")[-1], "0")
 
     def test_stub_first_then_enroll_attaches_without_a_commit(self):
         server_beads = self.server_stub(self.root / "stubs")

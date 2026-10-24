@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import os
 import shutil
+import re
 import socket
 import subprocess
 import sys
@@ -56,9 +57,11 @@ class FakeBd:
     VERBS = ("init", "config", "sql", "count", "ready", "show", "note", "close", "unclaim", "label",
              "remember", "memories", "update", "heartbeat", "list", "create")
 
-    def __init__(self, answers=None, fail=(), existing=False, bare=False, prefix="vap"):
+    def __init__(self, answers=None, fail=(), existing=False, bare=False, prefix="vap", issues=0,
+                 project_id=None):
         self.calls, self.answers, self.fail = [], answers or {}, set(fail)
         self.existing, self.bare, self.prefix = existing, bare, prefix
+        self.issues, self.project_id = issues, project_id
 
     def __call__(self, command, **kwargs):
         self.calls.append((command, kwargs))
@@ -85,6 +88,19 @@ class FakeBd:
             raise subprocess.CalledProcessError(1, command, output="", stderr=(
                 f'Error: failed to open database: database "{database}" not found on Dolt '
                 "server at 192.168.1.154:3307\n"))
+        if verb == "sql" and "--json" in command:  # server_stub's reads
+            query = command[-1]
+            if "COUNT(*) AS n FROM issues" in query:
+                found = [{"n": self.issues}]
+            elif "'_project_id'" in query:
+                found = [{"value": self.project_id}] if self.project_id else []
+            else:
+                return subprocess.CompletedProcess(command, 0, stdout=self.answers.get(verb, ""), stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(found), stderr="")
+        if verb == "sql" and command[-1].startswith("INSERT INTO config "):
+            self.prefix = re.search(r"SELECT 'issue_prefix', '([^']*)'", command[-1]).group(1)
+        if verb == "sql" and command[-1].startswith("INSERT INTO metadata ") and not self.project_id:
+            self.project_id = re.search(r"SELECT '_project_id', '([^']*)'", command[-1]).group(1)
         if command[-4:] == ["config", "get", "issue_prefix", "--json"]:
             return subprocess.CompletedProcess(command, 0, stderr="", stdout=json.dumps(
                 {"key": "issue_prefix", "schema_version": 1, "value": self.prefix}))
@@ -153,7 +169,7 @@ class StubTests(ServerBeadsTestCase):
 
         self.assertEqual(fake.commands("init"), [])
         self.assertEqual([c for c in fake.commands("config") if "get" not in c], [])
-        self.assertEqual(fake.commands("sql"), [])
+        self.assertEqual([c for c in fake.commands("sql") if "--json" not in c], [])
         self.assertEqual(len(fake.commands("count")), 1)
         beads_dir = server_beads.stub_path("vap") / ".beads"
         self.assertEqual(json.loads((beads_dir / "metadata.json").read_text()), {
@@ -212,8 +228,26 @@ class StubTests(ServerBeadsTestCase):
         fake = self.bd(existing=True, prefix="", answers={"memories": "m\n"})
         server_beads.memories("vap")
         self.assertEqual(fake.commands("init"), [])
-        self.assertEqual([c[-1] for c in fake.commands("sql")],
-                         ["REPLACE INTO config (`key`, value) VALUES ('issue_prefix', 'vap')"])
+        writes = [c[-1] for c in fake.commands("sql") if "--json" not in c]
+        self.assertEqual([w.split(" SELECT ")[0] for w in writes],
+                         ["INSERT INTO config (`key`, value)", "INSERT INTO metadata (`key`, value)"])
+        self.assertEqual(fake.prefix, "vap")
+        meta = json.loads((server_beads.stub_path("vap") / ".beads" / "metadata.json").read_text())
+        self.assertEqual(meta["project_id"], fake.project_id)
+
+    def test_an_existing_database_gives_its_stub_its_project_id(self):
+        # bd then refuses to open another project's database through the stub.
+        self.bd(existing=True, project_id="0b5e7d9e-1c2a-4f00-8a00-000000000001")
+        server_beads.stub("vap")
+        meta = json.loads((server_beads.stub_path("vap") / ".beads" / "metadata.json").read_text())
+        self.assertEqual(meta["project_id"], "0b5e7d9e-1c2a-4f00-8a00-000000000001")
+
+    def test_a_database_with_issues_but_no_prefix_is_refused_and_leaves_no_stub(self):
+        fake = self.bd(existing=True, prefix="", issues=32)
+        with self.assertRaisesRegex(RuntimeError, "already holds 32 issues"):
+            server_beads.stub("vap")
+        self.assertEqual([c for c in fake.commands("sql") if "--json" not in c], [])
+        self.assertFalse((server_beads.stub_path("vap") / ".beads").exists())
 
     def test_a_mixed_case_database_keeps_its_exact_name_in_path_and_metadata(self):
         # beads-enroll names databases like AlephNought and Ancilla_Suite (vap-fz9t).
