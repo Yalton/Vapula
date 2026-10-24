@@ -102,6 +102,10 @@ and tools that try to write from the OpenCode container fail at the read-only
 mount, including before plugin activation. The broker has no endpoint for
 creating gates, binding sessions, or transferring Beads. Its token is scoped to
 the host-selected gate; only the host can call `bind-session` and `checkpoint`.
+Admission (`/run`) on a loaded host can take minutes, so the tool waits 90 s
+per request and, when a request times out or drops, asks again with the same
+tool call ID for up to 5 minutes. The runner returns the existing command for a
+repeated ID, so a retry never starts a second writer (`handoff-client.js`).
 
 For the local v2.0.32 pilot, build the strict image from the installed binary:
 

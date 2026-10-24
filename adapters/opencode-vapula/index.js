@@ -1,48 +1,8 @@
 // OpenCode loads the server entrypoint for a package plugin. Presence belongs to
 // each interactive CLI process, so the companion ./tui entrypoint owns it.
 import { Plugin } from "@opencode/plugin"
-import { request } from "node:http"
 import { BeadStore } from "./bead-claim.js"
-
-function broker(path, body, signal) {
-  return new Promise((resolve, reject) => {
-    const payload = JSON.stringify(body)
-    const call = request({ socketPath: process.env.VAPULA_HANDOFF_SOCKET,
-      path, method: "POST", timeout: 10000, signal,
-      headers: { Authorization: `Bearer ${process.env.VAPULA_HANDOFF_TOKEN}`,
-        "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) } }, response => {
-      let output = ""
-      response.setEncoding("utf8")
-      response.on("data", chunk => { output += chunk })
-      response.on("end", () => {
-        try {
-          const value = JSON.parse(output)
-          if (response.statusCode !== 200) reject(new Error(value.error ?? "broker refused command"))
-          else resolve(value)
-        } catch (error) { reject(error) }
-      })
-    })
-    call.on("timeout", () => call.destroy(new Error("handoff broker timed out")))
-    call.on("error", reject)
-    call.end(payload)
-  })
-}
-
-function pause(ms, signal) {
-  return new Promise((resolve, reject) => {
-    let timer
-    const aborted = () => {
-      clearTimeout(timer)
-      reject(new Error("tool cancelled; supervised command remains tracked"))
-    }
-    if (signal?.aborted) return aborted()
-    timer = setTimeout(() => {
-      signal?.removeEventListener("abort", aborted)
-      resolve()
-    }, ms)
-    signal?.addEventListener("abort", aborted, { once: true })
-  })
-}
+import { runCommand } from "./handoff-client.js"
 
 export default Plugin.define({
   id: "vapula.coordination.server",
@@ -67,16 +27,10 @@ export default Plugin.define({
           const sessionId = toolContext.sessionID
           const clientRef = toolContext.id
           if (!sessionId || !clientRef) throw new Error("OpenCode did not supply a session and tool call ID")
-          const base = { sessionId, clientRef }
-          await broker("/run", { ...base, command: input.command }, toolContext.signal)
-          for (;;) {
-            const result = await broker("/result", base, toolContext.signal)
-            if (result.state === "exited") {
-              return { content: `exit ${result.exitCode}\n${result.output}`, metadata: { exit: result.exitCode } }
-            }
-            if (result.state !== "running") throw new Error(`runner result is ${result.state}`)
-            await pause(250, toolContext.signal)
-          }
+          const result = await runCommand({ socketPath: process.env.VAPULA_HANDOFF_SOCKET,
+            token: process.env.VAPULA_HANDOFF_TOKEN, sessionId, clientRef,
+            command: input.command, signal: toolContext.signal })
+          return { content: `exit ${result.exitCode}\n${result.output}`, metadata: { exit: result.exitCode } }
         },
       })
     })
