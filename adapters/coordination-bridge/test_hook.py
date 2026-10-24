@@ -1,5 +1,6 @@
 """Real child-process lifecycle through the coordination HTTP protocol."""
 
+import fcntl
 import json
 import os
 import subprocess
@@ -297,6 +298,171 @@ class HookTests(unittest.TestCase):
         owner.wait(timeout=4)
         self.until(lambda: any(e[0] == "disconnect" for e in self.events))
         self.assertEqual(watcher.wait(timeout=4), 0)
+
+    def installed_copy(self):
+        """Copies of hook.py and bridge.py standing in for the installed code."""
+        install = self.root / "install"
+        install.mkdir()
+        for name in ("hook.py", "bridge.py"):
+            (install / name).write_text(Path(hook.__file__).with_name(name).read_text())
+        return install / "hook.py", install / "bridge.py"
+
+    def settle(self, watch, checks=2):
+        """Run the change checks a real watcher spreads over CODE_CHECK_SECONDS."""
+        results = []
+        for _ in range(checks):
+            watch.next_check = 0
+            results.append(watch.changed())
+        return results
+
+    def test_settled_code_change_that_imports_is_reported_once(self):
+        files = self.installed_copy()
+        log = []
+        with patch.object(hook, "code_files", return_value=files):
+            watch = hook.CodeWatch(log.append)
+            self.assertEqual(self.settle(watch), [False, False])
+            files[1].write_text(files[1].read_text() + "\nNEW_FIELD = 1\n")
+            # The first sighting waits for the copy to settle; the second execs.
+            self.assertEqual(self.settle(watch), [False, True])
+            self.assertEqual(self.settle(watch), [False, False])
+        self.assertEqual(log, [])
+
+    def test_touched_but_identical_code_does_not_reload(self):
+        files = self.installed_copy()
+        with patch.object(hook, "code_files", return_value=files), \
+             patch.object(hook, "code_loads") as loads:
+            watch = hook.CodeWatch(self.fail)
+            files[0].write_text(files[0].read_text())
+            os.utime(files[0], ns=(1, 1))
+            self.assertEqual(self.settle(watch, 3), [False, False, False])
+        loads.assert_not_called()
+
+    def test_code_that_fails_to_import_is_skipped_and_logged_once(self):
+        files = self.installed_copy()
+        log = []
+        with patch.object(hook, "code_files", return_value=files):
+            watch = hook.CodeWatch(log.append)
+            files[0].write_text("def broken(:\n")
+            self.assertEqual(self.settle(watch, 4), [False, False, False, False])
+            # The same broken file is not retried; touching it changes nothing.
+            os.utime(files[0], ns=(2, 2))
+            self.assertEqual(self.settle(watch, 3), [False, False, False])
+            self.assertEqual(len(log), 1)
+            # Code that cannot take over the held lock is refused too.
+            source = Path(hook.__file__).read_text().replace('LOCK_FD_ENV = "', 'OLD_LOCK = "')
+            files[0].write_text(source)
+            self.assertEqual(self.settle(watch), [False, False])
+            self.assertEqual(len(log), 2)
+            files[0].write_text(Path(hook.__file__).read_text() + "\n# fixed\n")
+            self.assertEqual(self.settle(watch), [False, True])
+
+    def owned_state(self, name, **extra):
+        with patch.dict(os.environ, self.env):
+            path = hook.state_path("claude-code", name, os.getpid())
+        bridge.save_state(path, {
+            "ownerPid": os.getpid(), "ownerBirth": hook.process_record(os.getpid())[1],
+            "runtime": "claude-code", "instanceId": f"claude-code:{name}", "repository": "yalt/Vapula",
+            "model": "claude-test", **extra})
+        return path
+
+    def test_watcher_reexecs_with_the_same_argv_and_hands_over_its_lock(self):
+        path = self.owned_state("reload", beadsDatabase=None)
+
+        class Exec(BaseException):
+            pass
+
+        handed = {}
+
+        def execv(executable, argv):
+            handed.update(executable=executable, argv=argv, fd=os.environ.get(hook.LOCK_FD_ENV))
+            handed["inheritable"] = os.get_inheritable(int(handed["fd"]))
+            handed["state"] = json.loads(path.read_text())
+            raise Exec
+
+        changes = iter([False, False, True])
+        with patch.dict(os.environ, self.env), patch.object(hook.CodeWatch, "changed",
+                                                            lambda _self: next(changes, False)), \
+             patch.object(hook.os, "execv", side_effect=execv), self.assertRaises(Exec):
+            hook.watch(path)
+        self.assertEqual(handed["executable"], sys.executable)
+        self.assertEqual(handed["argv"], [sys.executable, str(Path(hook.__file__).resolve()), "watch", str(path)])
+        self.assertTrue(handed["inheritable"])
+        # Registration is kept for the new code: it heartbeats instead of registering again.
+        self.assertEqual(handed["state"]["sessionId"], "cs-123")
+        self.assertEqual([e[0] for e in self.events], ["register", "heartbeat"])
+
+    def test_running_watcher_picks_up_installed_code_without_registering_again(self):
+        hook_copy, _bridge_copy = self.installed_copy()
+        path = self.owned_state("live-reload", beadsDatabase=None)
+        child = subprocess.Popen([sys.executable, str(hook_copy), "watch", str(path)],
+                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(child.kill)
+        self.addCleanup(child.wait)
+        beats = lambda: [e[1] for e in self.events if e[0] == "heartbeat"]
+        self.until(lambda: beats())
+        source = hook_copy.read_text()
+        marker = 'body = {"status": status, '
+        self.assertIn(marker, source)
+        hook_copy.write_text(source.replace(marker, marker + '"reloaded": True, '))
+        self.until(lambda: beats()[-1].get("reloaded"), deadline=4 * hook.CODE_CHECK_SECONDS)
+        self.assertIsNone(child.poll())
+        self.assertEqual([e[0] for e in self.events].count("register"), 1)
+        with path.with_suffix(".lock").open("a+") as other, self.assertRaises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path.with_suffix(".stop").touch()
+        self.assertEqual(child.wait(timeout=4), 0)
+        self.assertFalse(path.exists())
+        self.assertTrue(any(e[0] == "disconnect" for e in self.events))
+
+    def test_reexecuted_watcher_keeps_the_inherited_lock(self):
+        path = self.owned_state("inherit")
+        lock_path = path.with_suffix(".lock")
+        held = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with patch.dict(os.environ, self.env):
+            os.environ.pop(hook.LOCK_FD_ENV, None)
+            # A second watcher for the session still finds the lock taken.
+            hook.watch(path)
+            self.assertEqual(self.events, [])
+            os.set_inheritable(held, True)
+            os.environ[hook.LOCK_FD_ENV] = str(held)
+            reopened = hook.open_lock(lock_path)
+            self.addCleanup(reopened.close)
+            self.assertNotIn(hook.LOCK_FD_ENV, os.environ)
+        self.assertEqual(reopened.fileno(), held)
+        self.assertFalse(os.get_inheritable(held))
+        fcntl.flock(reopened, fcntl.LOCK_EX | fcntl.LOCK_NB)  # Same open file: no conflict.
+
+    def test_watcher_registered_by_older_code_reregisters_with_its_beads_database(self):
+        path = self.owned_state("old", sessionId="cs-123", sessionToken="session-secret", generation=1)
+        with patch.dict(os.environ, self.env), \
+             patch.object(hook, "owner_directory", return_value=str(self.root)), \
+             patch.object(hook, "repository", return_value="yalt/Vapula"), \
+             patch.object(hook, "beads_database", return_value="vap"):
+            watcher = threading.Thread(target=hook.watch, args=(path,))
+            watcher.start()
+            self.until(lambda: any(e[0] == "heartbeat" for e in self.events))
+            path.with_suffix(".stop").touch()
+            watcher.join(timeout=4)
+        self.assertEqual(self.events[0][0], "register")
+        self.assertEqual(self.events[0][1]["instanceId"], "claude-code:old")
+        self.assertEqual(self.events[0][1]["beadsDatabase"], "vap")
+        self.assertEqual([e[0] for e in self.events].count("register"), 1)
+
+    def test_backfill_only_trusts_the_owner_checkout_of_the_registered_repository(self):
+        old = {"ownerPid": 1, "repository": "yalt/Vapula", "sessionId": "cs-1", "sessionToken": "t"}
+        with patch.object(hook, "owner_directory", return_value="/elsewhere"), \
+             patch.object(hook, "repository", return_value="yalt/Other"), \
+             patch.object(hook, "beads_database", return_value="vap"):
+            state = dict(old)
+            self.assertTrue(hook.backfill_beads_database(state))
+        # No database found: the session is kept and the check is not repeated.
+        self.assertEqual(state, {**old, "beadsDatabase": None})
+        self.assertFalse(hook.backfill_beads_database(state))
+        with patch.object(hook, "owner_directory", return_value=None):
+            state = {**old, "repository": None}
+            hook.backfill_beads_database(state)
+            self.assertEqual(state["sessionToken"], "t")
 
 
 if __name__ == "__main__":

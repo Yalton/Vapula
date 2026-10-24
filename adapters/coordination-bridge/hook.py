@@ -36,6 +36,8 @@ BD_SWITCHES = {"--allow-empty-description", "--claim", "--ephemeral", "--force",
                "--history", "--no-history", "--persistent", "--stdin", "--global", "--ignore-schema-skew",
                "--json", "--no-color", "-q", "--quiet", "--readonly", "--sandbox", "-v", "--verbose",
                "--claim-next", "--continue", "--no-auto", "--suggest-next"}
+CODE_CHECK_SECONDS = 5  # How often a watcher looks for updated hook code.
+LOCK_FD_ENV = "VAPULA_COORD_WATCH_LOCK_FD"  # The held watcher lock, passed across exec.
 
 
 def process_record(pid):
@@ -261,9 +263,146 @@ def live(state):
     return record is not None and record[1] == state["ownerBirth"]
 
 
+def code_files():
+    return Path(__file__).resolve(), Path(bridge.__file__).resolve()
+
+
+def code_fingerprint():
+    """Cheap identity of the installed code: (inode, mtime, size) per file."""
+    marks = []
+    for file in code_files():
+        try:
+            info = file.stat()
+        except OSError:
+            marks.append(None)
+            continue
+        marks.append((info.st_ino, info.st_mtime_ns, info.st_size))
+    return tuple(marks)
+
+
+def code_digest():
+    digest = hashlib.sha256()
+    for file in code_files():
+        try:
+            digest.update(file.read_bytes())
+        except OSError:
+            return None
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def code_loads():
+    """Whether the installed hook.py and bridge.py import in a fresh interpreter."""
+    directory = str(code_files()[0].parent)
+    # LOCK_FD_ENV: code that cannot take over the held lock would exit at once.
+    probe = "import sys; sys.path.insert(0, sys.argv[1]); import hook; hook.main; hook.watch; hook.LOCK_FD_ENV"
+    try:
+        subprocess.run([sys.executable, "-I", "-c", probe, directory], cwd=directory, check=True, timeout=30,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+class CodeWatch:
+    """Notice a settled change to the installed code that is safe to exec."""
+
+    def __init__(self, log):
+        self.log = log
+        self.seen = code_fingerprint()
+        self.digest = code_digest()
+        self.pending = None
+        self.rejected = None
+        self.next_check = time.monotonic() + CODE_CHECK_SECONDS
+
+    def changed(self):
+        if time.monotonic() < self.next_check:
+            return False
+        self.next_check = time.monotonic() + CODE_CHECK_SECONDS
+        mark = code_fingerprint()
+        if mark == self.seen:
+            self.pending = None
+            return False
+        if mark != self.pending:
+            self.pending = mark  # Let an install that is still copying settle for one check.
+            return False
+        self.seen, self.pending = mark, None
+        digest = code_digest()
+        if digest is None or digest in (self.digest, self.rejected):
+            return False  # Touched but unchanged, unreadable, or already found broken.
+        if not code_loads():
+            self.rejected = digest
+            self.log("installed hook code does not import; still running the old code")
+            return False
+        return True
+
+
+def reexec(path, lock, state, log):
+    """Replace this watcher with the installed code, keeping its lock and session state.
+
+    exec keeps the pid; the lock descriptor is inherited and named in the
+    environment, so the new code holds the same flock without a gap.
+    """
+    try:
+        bridge.save_state(path, state)
+        os.set_inheritable(lock.fileno(), True)
+        os.environ[LOCK_FD_ENV] = str(lock.fileno())
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), "watch", str(path)])
+    except OSError as exc:
+        log(f"reload failed: {exc}")
+    os.environ.pop(LOCK_FD_ENV, None)
+    try:
+        os.set_inheritable(lock.fileno(), False)
+    except OSError:
+        pass
+
+
+def open_lock(lock_path):
+    """The watcher lock file, reusing the descriptor a re-exec handed over."""
+    inherited = os.environ.pop(LOCK_FD_ENV, None)
+    if inherited:
+        try:
+            fd = int(inherited)
+            held, named = os.fstat(fd), lock_path.stat()
+            if (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino):
+                os.set_inheritable(fd, False)
+                return os.fdopen(fd, "a+")
+        except (OSError, ValueError):
+            pass
+    return lock_path.open("a+")
+
+
+def owner_directory(state):
+    try:
+        return os.readlink(f"/proc/{state['ownerPid']}/cwd")
+    except (OSError, KeyError):
+        return None
+
+
+def backfill_beads_database(state):
+    """Fill beadsDatabase into state registered by a hook that predates it.
+
+    The coordinator accepts beadsDatabase only at registration, so a found
+    database drops the session credential: the next pass re-registers this
+    instanceId, which ends its old session rather than adding a second one.
+    Returns whether the state changed.
+    """
+    if "beadsDatabase" in state:
+        return False
+    directory = owner_directory(state)
+    database = None
+    if directory and state.get("repository") and repository(directory) == state["repository"]:
+        database = beads_database(directory)
+    state["beadsDatabase"] = database
+    if database:
+        state.pop("sessionId", None)
+        state.pop("sessionToken", None)
+    return True
+
+
 def watch(path):
     lock_path = path.with_suffix(".lock")
-    with lock_path.open("a+") as lock:
+    with open_lock(lock_path) as lock:
         os.chmod(lock_path, 0o600)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -275,10 +414,25 @@ def watch(path):
         stop = path.with_suffix(".stop")
         status_path = path.with_suffix(".status")
         bead_path = path.with_suffix(".bead")
+        log_path = path.with_suffix(".log")
+
+        def log(message):
+            try:
+                with log_path.open("a") as stream:
+                    os.chmod(log_path, 0o600)
+                    stream.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {message}\n")
+            except OSError:
+                pass
+
+        if backfill_beads_database(state):
+            bridge.save_state(path, state)
+        code = CodeWatch(log)
         reported = None
         reported_bead = ""
         try:
             while live(state) and not stop.exists():
+                if code.changed():
+                    reexec(path, lock, state, log)
                 status = current_status(status_path)
                 bead = current_bead(bead_path)
                 if time.monotonic() < next_heartbeat and status == reported and bead == reported_bead:
@@ -323,6 +477,7 @@ def watch(path):
             stop.unlink(missing_ok=True)
             status_path.unlink(missing_ok=True)
             bead_path.unlink(missing_ok=True)
+            log_path.unlink(missing_ok=True)
 
 
 def main(argv=None):
