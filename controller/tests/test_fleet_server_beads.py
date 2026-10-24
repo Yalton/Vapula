@@ -45,6 +45,9 @@ def _bd_has_claim_receipts(bd):
 
 CLAIM_RECEIPTS = _bd_has_claim_receipts(REAL_BD)
 NO_CLAIM_RECEIPTS = "this bd has no `ready --claim-request-id` for claim receipts"
+# Hang guard for one step of a local handoff: an OpenCode container boot or a
+# few bd calls against dolt. Each takes 1-3 s idle and far longer on a loaded host.
+HANDOFF_STEP_GUARD = 60
 
 
 class FakeBd:
@@ -965,10 +968,18 @@ class RealServerTests(_RealServerCase):
                 thread.start()
                 self.addCleanup(thread.join, 10)
                 self.addCleanup(stop.set)
-                deadline = time.monotonic() + 20
-                while not receipt_path.exists():
-                    self.assertLess(time.monotonic(), deadline, failures)
-                    time.sleep(.05)
+                # The CLI registers a session, clones a checkout, starts its
+                # broker, then boots OpenCode and writes the receipt.
+                senders = Path(settings["stateRoot"]).resolve().parent / "vapula-handoff-senders"
+                def sender_step():
+                    if receipt_path.exists():
+                        return "receipt"
+                    self.assertTrue(thread.is_alive(), failures)
+                    if any(senders.glob("*.broker/handoff.sock")):
+                        return "broker"
+                    return "checkout" if senders.is_dir() and any(senders.iterdir()) else "session"
+
+                self._await_progress(sender_step, "receipt", lambda: failures)
                 receipt = json.loads(receipt_path.read_text())
                 self.assertEqual(store.coordination_handoff_sender(receipt["coordinationSessionId"])["gate_id"],
                                  receipt["gateId"])
@@ -979,12 +990,16 @@ class RealServerTests(_RealServerCase):
                 status, accepted = call(f'/api/v1/coordination/delegations/{offer["delegationId"]}/accept',
                                         receiver["sessionToken"], {})
                 self.assertEqual((status, accepted["state"]), (202, "accepted"))
-                deadline = time.monotonic() + 30
-                while store.coordination_delegation(offer["delegationId"])["state"] != "released":
-                    self.assertLess(time.monotonic(), deadline,
-                                    store.coordination_delegation(offer["delegationId"])["error_detail"])
-                    service.tick()
-                    time.sleep(.1)
+                # Each tick drains the sender, prepares the checkout, transfers
+                # the claim, or boots the recipient; each moves the state on.
+                def delegation_step():
+                    state = store.coordination_delegation(offer["delegationId"])["state"]
+                    if state != "released":
+                        service.tick()
+                    return state
+
+                self._await_progress(delegation_step, "released", lambda: store.coordination_delegation(
+                    offer["delegationId"])["error_detail"], poll=.1)
                 self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "receiver")
                 self.assertEqual(store.coordination_handoff_receiver(offer["delegationId"])["prompt_state"],
                                  "submitted")
@@ -995,6 +1010,20 @@ class RealServerTests(_RealServerCase):
                 recipient = store.coordination_handoff_receiver(offer["delegationId"])
                 self.addCleanup(subprocess.run, ["docker", "rm", "--force", recipient["container_name"]],
                                 capture_output=True)
+
+    def _await_progress(self, step, goal, detail, poll=.05):
+        """Poll *step* until it returns *goal*, failing only when it stays put.
+
+        Every new step restarts a HANDOFF_STEP_GUARD hang guard, so a loaded
+        host may take longer in total while a stalled step still fails.
+        """
+        current, deadline = None, 0
+        while (seen := step()) != goal:
+            if seen != current:
+                current, deadline = seen, time.monotonic() + HANDOFF_STEP_GUARD
+            self.assertLess(time.monotonic(), deadline,
+                            f"no progress for {HANDOFF_STEP_GUARD} s at step {current!r}: {detail()}")
+            time.sleep(poll)
 
     @staticmethod
     def _run_local_cli(args, stop, failures):
