@@ -79,12 +79,10 @@ def repository(directory):
     return match.group(1) if match else None
 
 
-def beads_database(directory):
-    """The shared-server Beads database the checkout at *directory* uses, or None.
+def beads_metadata(directory):
+    """The checkout's .beads/metadata.json, as bd finds it, or None.
 
-    Read from .beads/metadata.json at the checkout's top, or at the main
-    checkout's for a linked worktree, as bd finds it. Vapula shows a
-    repository's Beads from it only after finding it on the shared server.
+    Read at the checkout's top, or at the main checkout's for a linked worktree.
     """
     if not isinstance(directory, str) or not directory:
         return None
@@ -99,11 +97,40 @@ def beads_database(directory):
             metadata = json.loads((root / ".beads" / "metadata.json").read_text())
         except (OSError, ValueError):
             continue
-        if not isinstance(metadata, dict) or metadata.get("dolt_mode") != "server":
-            return None
-        database = metadata.get("dolt_database")
-        return database if isinstance(database, str) and BEADS_DATABASE.fullmatch(database) else None
+        return metadata if isinstance(metadata, dict) else None
     return None
+
+
+def beads_database(directory):
+    """The shared-server Beads database the checkout at *directory* uses, or None.
+
+    Vapula shows a repository's Beads from it only after finding it on the
+    shared server.
+    """
+    metadata = beads_metadata(directory)
+    if metadata is None or metadata.get("dolt_mode") != "server":
+        return None
+    database = metadata.get("dolt_database")
+    return database if isinstance(database, str) and BEADS_DATABASE.fullmatch(database) else None
+
+
+def embedded_beads_warning(directory):
+    """A warning when an owner repository keeps its Beads in an embedded database.
+
+    Owner repositories (Gitea, owner BEADS_OWNER, default yalt) belong on the
+    shared server; anyone else's repository is left alone.
+    """
+    repo = repository(directory)
+    if not repo or repo.split("/", 1)[0] != os.environ.get("BEADS_OWNER", "yalt"):
+        return None
+    metadata = beads_metadata(directory)
+    if metadata is None or metadata.get("dolt_mode") == "server":
+        return None
+    database = metadata.get("dolt_database")
+    prefix = database if isinstance(database, str) and BEADS_DATABASE.fullmatch(database) else "PREFIX"
+    return (f"Beads: {repo} keeps its beads in a local embedded database, not the shared server. "
+            f"Run `beads-enroll {prefix}` in the clone, then beads-migrate for the kept copy "
+            "(Vapula docs/beads.md, Shared server).")
 
 
 def state_path(runtime, session, pid):
@@ -125,6 +152,9 @@ def token_file(runtime):
 
 
 def begin(runtime, event):
+    cwd = event.get("cwd") or next(iter(event.get("workspacePaths") or []), None)
+    if runtime == "claude-code" and (warning := embedded_beads_warning(cwd)):
+        print(json.dumps({"systemMessage": warning}))  # Shown to the user, not the model.
     session = session_id(runtime, event)
     owner = harness_process(runtime)
     if not session or not owner:
@@ -134,7 +164,6 @@ def begin(runtime, event):
     stop = path.with_suffix(".stop")
     stop.unlink(missing_ok=True)
     if not path.exists():
-        cwd = event.get("cwd") or next(iter(event.get("workspacePaths") or []), None)
         model = event.get("modelName") or event.get("model") or "unknown"
         if not isinstance(model, str) or not model.isprintable():
             model = "unknown"

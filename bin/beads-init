@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# beads-init PREFIX [BD_INIT_ARGS...]: start beads in this clone, on the shared
+# server when the clone is the owner's (vap-txqh). Use it in place of `bd init`.
+#
+# Owner repo (origin is the owner's Gitea: git@HOST:OWNER/..., ssh://git@HOST/
+# OWNER/... or https://HOST/OWNER/...): runs `beads-enroll PREFIX` from the
+# clone root, so the workspace starts in server mode on 192.168.1.154:3307.
+# Anything else (GitHub, another person's Gitea repo, no origin): runs
+# `bd init --prefix PREFIX BD_INIT_ARGS...` and never touches the server.
+#
+# VAPULA_GITEA_HOST (default gitea.example) and BEADS_OWNER (default yalt)
+# name the owner's Gitea; BEADS_ENROLL and BD_BIN override the two commands.
+# Portable to macOS: bash 3.2, BSD tools.
+set -euo pipefail
+prefix="${1:-}"
+if ! [[ "$prefix" =~ ^[a-z][a-z0-9_-]*$ ]]; then
+  echo "usage: beads-init PREFIX [BD_INIT_ARGS...] (prefix must match ^[a-z][a-z0-9_-]*\$)" >&2
+  exit 2
+fi
+shift
+bd="${BD_BIN:-bd}"
+host="${VAPULA_GITEA_HOST:-gitea.example}"
+owner="${BEADS_OWNER:-yalt}"
+
+# The directory of the real file behind $1, following symlinks by hand
+# (macOS readlink has no -f before 12.3). Same helper as beads-enroll.
+real_dir() {
+  local path="$1" link
+  while [ -L "$path" ]; do
+    link="$(readlink "$path")"
+    case "$link" in
+      /*) path="$link" ;;
+      *) path="$(dirname "$path")/$link" ;;
+    esac
+  done
+  (CDPATH= cd -P "$(dirname "$path")" && pwd)
+}
+
+top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+origin=""
+if [ -n "$top" ]; then
+  origin="$(git -C "$top" remote get-url origin 2>/dev/null || true)"
+fi
+
+owned=""
+for start in "git@$host:$owner/" "ssh://git@$host/$owner/" "https://$host/$owner/" "http://$host/$owner/"; do
+  case "$origin" in "$start"?*) owned=1 ;; esac
+done
+
+if [ -z "$owned" ]; then
+  echo "beads-init: origin '${origin:-none}' is not $host/$owner; making a local workspace with bd init"
+  exec "$bd" init --prefix "$prefix" "$@"
+fi
+if [ "$#" -gt 0 ]; then
+  echo "beads-init: $origin is an owner repo; it is enrolled on the shared server," \
+       "which takes no bd init arguments (got: $*)" >&2
+  exit 2
+fi
+enroll="${BEADS_ENROLL:-$(real_dir "${BASH_SOURCE[0]}")/beads-enroll}"
+echo "beads-init: $origin is an owner repo; enrolling $prefix on the shared beads server"
+cd "$top"
+exec "$enroll" "$prefix"

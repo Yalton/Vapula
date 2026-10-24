@@ -338,6 +338,86 @@ class EnrollTests(unittest.TestCase):
         self.assertIn("enrolled: vap", result.stdout)
 
 
+class InitTests(unittest.TestCase):
+    """beads-init: owner Gitea repos enroll on the server; anything else gets bd init."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        tmp = Path(temp.name)
+        self.clone, self.log = tmp / "clone", tmp / "log"
+        subprocess.run(["git", "init", "-q", str(self.clone)], check=True)
+        (self.clone / "sub").mkdir()
+        self.fake_bd = tmp / "bd"
+        self.fake_bd.write_text('#!/bin/sh\necho "bd $*" >> "$FAKE_LOG"\n')
+        self.fake_bd.chmod(0o755)
+        self.fake_enroll = tmp / "beads-enroll"
+        self.fake_enroll.write_text('#!/bin/sh\necho "enroll $* in $(pwd -P)" >> "$FAKE_LOG"\n')
+        self.fake_enroll.chmod(0o755)
+
+    def origin(self, url):
+        subprocess.run(["git", "-C", str(self.clone), "remote", "add", "origin", url], check=True)
+
+    def init(self, *args, **extra):
+        env = {**os.environ, "BD_BIN": str(self.fake_bd), "BEADS_ENROLL": str(self.fake_enroll),
+               "FAKE_LOG": str(self.log), **extra}
+        env.pop("VAPULA_GITEA_HOST", None)
+        env.pop("BEADS_OWNER", None)
+        return subprocess.run([str(BIN / "beads-init"), *args], cwd=self.clone / "sub", env=env,
+                              capture_output=True, text=True)
+
+    def calls(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_owner_gitea_repo_is_enrolled_from_the_clone_root(self):
+        for url in ("git@gitea.example:yalt/Foo.git", "ssh://git@gitea.example/yalt/Foo.git",
+                    "https://gitea.example/yalt/Foo"):
+            with self.subTest(url=url):
+                subprocess.run(["git", "-C", str(self.clone), "remote", "remove", "origin"],
+                               capture_output=True)
+                self.origin(url)
+                self.log.unlink(missing_ok=True)
+                result = self.init("foo")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls(), [f"enroll foo in {self.clone.resolve()}"])
+
+    def test_other_repos_get_a_plain_bd_init_and_never_the_server(self):
+        for url in ("git@github.com:yalt/Foo.git", "git@gitea.example:someone/Foo.git",
+                    "https://gitea.example/yaltx/Foo.git", None):
+            with self.subTest(url=url):
+                subprocess.run(["git", "-C", str(self.clone), "remote", "remove", "origin"],
+                               capture_output=True)
+                if url:
+                    self.origin(url)
+                self.log.unlink(missing_ok=True)
+                result = self.init("foo", "--stealth")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls(), ["bd init --prefix foo --stealth"])
+
+    def test_owner_repo_refuses_bd_init_arguments_and_a_bad_prefix(self):
+        self.origin("git@gitea.example:yalt/Foo.git")
+        self.assertEqual(self.init("foo", "--stealth").returncode, 2)
+        self.assertEqual(self.init("Bad Prefix").returncode, 2)
+        self.assertEqual(self.init().returncode, 2)
+        self.assertEqual(self.calls(), [])
+
+    def test_owner_repo_ends_up_in_server_mode_through_the_real_enroll(self):
+        """The documented path, beads-init in a fresh owner clone, against a fake bd and server."""
+        self.origin("git@gitea.example:yalt/Foo.git")
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        self.addCleanup(listener.close)
+        self.fake_bd.write_text(FAKE_BD)
+        result = self.init("vap", BEADS_ENROLL=str(BIN / "beads-enroll"),  # FAKE_BD's missing database
+                           BEADS_SERVER_HOST="127.0.0.1", BEADS_SERVER_PORT=str(listener.getsockname()[1]),
+                           BEADS_CREDENTIALS_FILE=str(self.clone / "no-credentials"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        meta = json.loads((self.clone / ".beads" / "metadata.json").read_text())
+        self.assertEqual(meta["dolt_mode"], "server")
+        self.assertIn("enrolled: vap", result.stdout)
+
+
 class DoctorTests(unittest.TestCase):
     """beads-doctor: what to send back from a machine where enroll fails."""
 

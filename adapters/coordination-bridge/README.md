@@ -78,6 +78,12 @@ the repositories it may report. Place its credential in a private file named
 presence and the Bead a session claimed; they do not inject mail, claim Beads,
 or accept handoffs.
 
+At Claude Code session start the hook also shows the user a warning (a
+`systemMessage`, not model context) when the checkout's origin is an owner
+repository on the Gitea (owner `BEADS_OWNER`, default `yalt`) and its
+`.beads/metadata.json` is not in server mode. See "Starting beads in a new
+repo" in `docs/beads.md`.
+
 For Codex, add command handlers to the user `~/.codex/hooks.json` under
 `SessionStart` (matcher `startup|resume|fork`) and `SessionEnd`:
 

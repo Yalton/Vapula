@@ -203,6 +203,19 @@ Claims and leases (verified with bd 1.3.0 against a scratch server, vap-ek2):
 - The fleet watchdog (every 5 minutes) heartbeats the server bead behind every open fleet mirror. A fleet lease is therefore at most about a minute stale, and a bare `bd reclaim` with the default grace never touches it. If a heartbeat fails, the ops issue names the bead: the fleet has lost that claim.
 - Never run `bd reclaim --older-than` below `6m` (the watchdog interval plus slack). To reap only your own dead workers, use `bd reclaim --assignee <you>`.
 
+### Starting beads in a new repo: `beads-init`
+
+Every repo whose origin is the owner's Gitea (`gitea.example`, owner `yalt`) keeps its beads on the shared server; other people's repos and GitHub repos never do. A plain `bd init` makes an embedded database instead, and the agents page then shows "No shared Beads database" for the repo. So start beads with `bin/beads-init PREFIX` rather than `bd init`, anywhere in the clone:
+
+- Origin `git@gitea.example:yalt/...`, `ssh://git@gitea.example/yalt/...` or `https://gitea.example/yalt/...`: it runs `beads-enroll PREFIX` from the clone root, so the workspace starts in server mode (`.beads/metadata.json` has `"dolt_mode": "server"`). Extra arguments are refused, because enrollment takes none.
+- Anything else, including no origin: it runs `bd init --prefix PREFIX` with any extra arguments (for example `--stealth`) and never contacts the server.
+
+`VAPULA_GITEA_HOST` and `BEADS_OWNER` change the host and owner it matches. It finds `beads-enroll` next to its own real path, so a symlink works: `ln -s /path/to/Vapula/bin/beads-init /path/to/Vapula/bin/beads-enroll ~/.local/bin/`. Agent instructions that say `bd init --stealth` should say `beads-init PREFIX --stealth`, which keeps the stealth mode for non-owner repos.
+
+The PREFIX is also the server database name, and an existing database with that name is attached, not replaced. Pick one no other repo uses.
+
+Repos that already have an embedded workspace are flagged. The presence hook (`adapters/coordination-bridge/hook.py`) shows a warning at Claude Code session start when the checkout's origin is an owner repo and its `.beads/metadata.json` is not in server mode. It names the `beads-enroll` command to run; after that, bring the kept copy over with `beads-migrate` as in Step 4.
+
 ### Step 1: suite and docs
 
 `cd controller && python3 -m unittest discover -q -s tests` must report OK.
