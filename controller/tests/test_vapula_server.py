@@ -908,6 +908,40 @@ class ServeConnectionTests(unittest.TestCase):
         # client can reuse a kept-alive connection the server dropped.
         self.assertEqual([reply.split(b" ", 1)[0] for reply in replies], [b"HTTP/1.0"] * count)
 
+    def test_a_burst_of_connections_is_answered_without_a_handshake_retry(self):
+        # A backlog of 5 left most of a 15-client burst waiting ~1 s for the
+        # kernel to retransmit their SYN (vap-hn6d); a larger backlog queues them.
+        ready = []
+        threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", 0),
+                         kwargs={"on_ready": ready.append}, daemon=True).start()
+        while not ready:
+            time.sleep(.01)
+        self.addCleanup(ready[0].server_close)
+        self.addCleanup(ready[0].shutdown)
+        self.assertGreaterEqual(ready[0].request_queue_size, 64)
+        count = 15
+        replies, elapsed = [None] * count, [None] * count
+        started = threading.Barrier(count)
+
+        def client(index):
+            started.wait(5)
+            begin = time.monotonic()
+            with socket.create_connection(("127.0.0.1", ready[0].server_port), timeout=10) as sock:
+                sock.sendall(b"GET /api/v1/coordination/sessions HTTP/1.1\r\nHost: x\r\n\r\n")
+                reply = b""
+                while chunk := sock.recv(65536):
+                    reply += chunk
+            elapsed[index], replies[index] = time.monotonic() - begin, reply
+
+        clients = [threading.Thread(target=client, args=(i,), daemon=True) for i in range(count)]
+        for thread in clients:
+            thread.start()
+        for thread in clients:
+            thread.join(15)
+        self.assertEqual([reply.split(b" ", 1)[0] for reply in replies], [b"HTTP/1.0"] * count)
+        # A SYN retransmit costs at least 1 s; a queued connection is answered well before.
+        self.assertLess(max(elapsed), .9, elapsed)
+
 
 class WorkerServerTests(unittest.TestCase):
     def serve(self, routes):
