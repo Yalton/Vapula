@@ -21,10 +21,14 @@ ME = "cs-aaaa1111aaaa1111aaaa1111"
 PEER = "cs-bbbb2222bbbb2222bbbb2222"
 PEER2 = "cs-cccc3333cccc3333cccc3333"
 FAR = "cs-dddd4444dddd4444dddd4444"
+NOWHERE = "cs-eeee5555eeee5555eeee5555"
+STRANGER = "cs-ffff6666ffff6666ffff6666"
+OWNER = {"claude-code-local", "codex-local"}  # principals with message:any-repo
 
 
 class Coordinator:
-    """Sessions keyed by token; mail is repository-scoped as in controller/vapula/server.py."""
+    """Sessions keyed by token, with controller/vapula/server.py's mail rules: the owner's sessions
+    (OWNER principals) mail each other in any repository or none; others only within one repository."""
 
     def __init__(self):
         self.sessions = {
@@ -36,6 +40,10 @@ class Coordinator:
                           "repository": "yalt/Vapula", "status": "idle", "beadId": None},
             "tok-far": {"sessionId": FAR, "agentId": "codex-local", "runtime": "codex",
                         "repository": "yalt/watchtower", "status": "idle", "beadId": None},
+            "tok-nowhere": {"sessionId": NOWHERE, "agentId": "codex-local", "runtime": "codex",
+                            "repository": None, "status": "idle", "beadId": None},
+            "tok-stranger": {"sessionId": STRANGER, "agentId": "laptop", "runtime": "opencode",
+                             "repository": "yalt/watchtower", "status": "idle", "beadId": None},
         }
         self.mail, self.refs, self.calls = [], {}, []
 
@@ -48,12 +56,15 @@ class Coordinator:
         if me is None:
             return 401, {"error": "a valid bearer token is required"}
         if path == "/api/v1/coordination/agents":
-            return 200, [dict(s, model={"id": "m"}) for s in self.sessions.values() if s["repository"]]
+            return 200, [dict(s, model={"id": "m"}, mailable=self.mailable(me, s)) for s in self.sessions.values()
+                         if s["repository"] or (me["agentId"] in OWNER and s["agentId"] in OWNER)]
         if path == "/api/v1/coordination/messages" and method == "POST":
-            if not me["repository"]:
+            if not me["repository"] and me["agentId"] not in OWNER:
                 return 403, {"error": "messaging not allowed"}
+            if "agentId" in body["to"] and not me["repository"]:
+                return 403, {"error": "a session with no repository cannot send repository-wide mail"}
             target = next((s for s in self.sessions.values() if s["sessionId"] == body["to"].get("sessionId")
-                           and s["repository"] == me["repository"]), None)
+                           and self.mailable(me, s)), None)
             if target is None:
                 return 404, {"error": "recipient unavailable"}
             key = (me["agentId"], body["clientRef"])
@@ -67,8 +78,8 @@ class Coordinator:
                               "priority": body["priority"], "createdAt": 1793000000.0})
             return 201, {"messageId": message_id, "created": True}
         if path == "/api/v1/coordination/inbox":
-            return 200, {"messages": [m for m in self.mail if m["to"] == me["sessionId"]
-                                      and m["state"] == "queued" and m["repository"] == me["repository"]]}
+            return 200, {"messages": [m for m in self.mail if m["to"] == me["sessionId"] and m["state"] == "queued"
+                                      and (me["agentId"] in OWNER or m["repository"] == me["repository"])]}
         if path.endswith("/ack") and method == "POST":
             message_id = path.split("/")[-2]
             for m in self.mail:
@@ -77,6 +88,12 @@ class Coordinator:
                     return 200, {"messageId": message_id, "state": body["state"]}
             return 404, {"error": "message unavailable"}
         return 404, {"error": "not found"}
+
+    @staticmethod
+    def mailable(me, other):
+        if me["agentId"] in OWNER and other["agentId"] in OWNER:
+            return True
+        return bool(me["repository"]) and other["repository"] == me["repository"]
 
 
 class MailTests(unittest.TestCase):
@@ -214,9 +231,12 @@ class MailTests(unittest.TestCase):
         error, text, data = self.call("list_agents")
         self.assertFalse(error, text)
         names = {a["sessionId"]: a["name"] for a in data["agents"]}
-        self.assertEqual(names, {ME: "claude-aaaa", PEER: "codex-bbbb", PEER2: "opencode-cccc", FAR: "codex-dddd"})
+        self.assertEqual(names, {ME: "claude-aaaa", PEER: "codex-bbbb", PEER2: "opencode-cccc", FAR: "codex-dddd",
+                                 NOWHERE: "codex-eeee"})  # not STRANGER: another repository, not the owner's
         self.assertIn("claude-aaaa (you): claude-code in yalt/Vapula, working, on vap-1", text)
-        self.assertEqual([a["you"] for a in data["agents"]], [True, False, False, False])
+        self.assertIn("codex-dddd: codex in yalt/watchtower, idle", text)
+        self.assertIn("codex-eeee: codex in no repository, idle", text)
+        self.assertEqual([a["you"] for a in data["agents"]], [True, False, False, False, False])
 
     def test_names_grow_until_unique(self):
         agents = [{"sessionId": "cs-abcd1200", "runtime": "codex"}, {"sessionId": "cs-abcd3400", "runtime": "codex"}]
@@ -254,18 +274,46 @@ class MailTests(unittest.TestCase):
         error, _, _ = self.call("send", to="yalt/Vapula", body="Heads up", client_ref="b1")
         self.assertEqual(len(self.coordinator.mail), 2)  # the retry matched both earlier sends
 
-    def test_send_to_another_repository_explains_the_scope(self):
+    def test_send_to_another_repository_or_to_a_session_without_one(self):
         self.write_state()
-        error, text, _ = self.call("send", to="codex-dddd", body="hi")
-        self.assertTrue(error)
-        self.assertIn("same repository", text)
-        self.assertFalse([c for c in self.coordinator.calls if c[1].endswith("/messages")])
+        for name, session in (("codex-dddd", FAR), ("codex-eeee", NOWHERE)):
+            error, text, data = self.call("send", to=name, body="hi")
+            self.assertFalse(error, text)
+            self.assertEqual(data["sent"][0]["sessionId"], session)
+        self.assertEqual([(m["to"], m["repository"]) for m in self.coordinator.mail],
+                         [(FAR, "yalt/Vapula"), (NOWHERE, "yalt/Vapula")])
 
-    def test_send_without_a_repository_or_to_an_unknown_name_is_refused(self):
-        self.write_state(repository=None)
-        error, text, _ = self.call("send", to="codex-bbbb", body="hi")
+    def test_a_session_without_a_repository_mails_by_name_but_not_all(self):
+        self.write_state(token="tok-nowhere", session=NOWHERE, repository=None)
+        error, text, data = self.call("list_agents")
+        self.assertFalse(error, text)
+        self.assertIn("codex-eeee (you): codex in no repository", text)
+        self.assertIn("send to all is not available", text)
+        self.assertNotIn(STRANGER, [a["sessionId"] for a in data["agents"]])
+        error, text, _ = self.call("send", to="claude-aaaa", body="from nowhere")
+        self.assertFalse(error, text)
+        error, text, _ = self.call("send", to="all", body="everyone")
         self.assertTrue(error)
         self.assertIn("no repository", text)
+        self.assertEqual(len(self.coordinator.mail), 1)
+        for path in self.state_dir.glob("*.json"):
+            path.unlink()
+        self.write_state()
+        error, text, data = self.call("inbox")
+        self.assertEqual([(m["from"], m["body"]) for m in data["messages"]], [("codex-eeee", "from nowhere")])
+        self.assertFalse(self.call("ack", message_ids=[data["messages"][0]["messageId"]])[0])
+
+    def test_a_refused_cross_repository_send_explains_who_can_be_reached(self):
+        self.write_state()
+        # As an older coordinator would list it, without the mailable flag.
+        self.mail.agents = lambda: (self.mail.identity(), [
+            {"name": "opencode-ffff", "sessionId": STRANGER, "runtime": "opencode",
+             "repository": "yalt/watchtower", "you": False}])
+        error, text, _ = self.call("send", to="opencode-ffff", body="hi")
+        self.assertTrue(error)
+        self.assertIn("message:any-repo", text)
+
+    def test_send_to_an_unknown_name_is_refused(self):
         self.write_state()
         error, text, _ = self.call("send", to="nobody", body="hi")
         self.assertTrue(error)
@@ -329,7 +377,7 @@ class MailTests(unittest.TestCase):
         self.assertIn("tools", init["capabilities"])
         self.assertEqual([t["name"] for t in replies[1]["result"]["tools"]], ["list_agents", "send", "inbox", "ack"])
         self.assertFalse(replies[2]["result"]["isError"])
-        self.assertEqual(len(replies[2]["result"]["structuredContent"]["agents"]), 4)
+        self.assertEqual(len(replies[2]["result"]["structuredContent"]["agents"]), 5)
         self.assertEqual(replies[3]["error"]["code"], mail_mcp.INVALID_PARAMS)
         self.assertEqual(replies[4]["error"]["code"], mail_mcp.METHOD_NOT_FOUND)
         self.assertEqual(replies[5]["result"], {})

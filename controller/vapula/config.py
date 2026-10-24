@@ -47,7 +47,10 @@ TEAM_LIMITS = {"pieces": 12, "lead_runs": 25, "invalid_batches": 2, "review_roun
 MAX_MESSAGE_CHARS = 16000
 TEAM_ALIASES = {"budget": "worker_budget"}  # the old name of a key, still accepted
 MAX_OPEN_JOBS = 10  # a client's default cap on jobs that are not done
-COORD_SCOPES = {"register", "discover", "message", "beads:claim", "delegate:offer", "delegate:accept", "spawn:request"}
+COORD_SCOPES = {"register", "discover", "message", "message:any-repo", "beads:claim", "delegate:offer",
+                "delegate:accept", "spawn:request"}
+# message:any-repo marks a principal as one of the owner's own runtimes: its sessions may mail, and be
+# mailed by, any other such session by session id whatever repository either is in (or with none).
 
 
 class ConfigError(ValueError):
@@ -283,6 +286,8 @@ def _coordination(raw) -> CoordinationConfig:
             raise ConfigError(f"coordination principal {pid}: invalid scopes")
         if len(set(scopes)) != len(scopes):
             raise ConfigError(f"coordination principal {pid}: duplicate scope")
+        if "message:any-repo" in scopes and "message" not in scopes:
+            raise ConfigError(f"coordination principal {pid}: message:any-repo needs the message scope")
         contacts = entry.get("contacts", [])
         if (not isinstance(contacts, list) or any(not isinstance(c, str) or not CLIENT_NAME.fullmatch(c)
                                                   for c in contacts) or len(set(contacts)) != len(contacts)
