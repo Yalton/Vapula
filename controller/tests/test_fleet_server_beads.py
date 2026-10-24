@@ -930,6 +930,9 @@ class RealServerTests(_RealServerCase):
             receiver = call("/api/v1/coordination/sessions", token_b, {
                 "schemaVersion": 1, "instanceId": "receiver", "runtime": "opencode",
                 "repository": "yalt/source"})[1]
+            # Release requires a live recipient; setup, sender boot and drain
+            # can outlast the 120 s lease on a loaded host (vap-vcf8).
+            self._keep_session_alive(base, receiver)
             principal_file = self.root / "principal-token"
             principal_file.write_text(token_a)
             gitea_file = self.root / "gitea-token"
@@ -1050,6 +1053,33 @@ class RealServerTests(_RealServerCase):
             self.assertLess(time.monotonic(), deadline,
                             f"no progress for {HANDOFF_STEP_GUARD} s at step {current!r}: {detail()}")
             time.sleep(poll)
+
+    def _keep_session_alive(self, base, session):
+        """Renew a coordination *session*'s lease until the test ends.
+
+        Like the OpenCode presence adapter, beat at half the interval the
+        server asked for, so a slow host cannot outlive the lease mid-test.
+        An ended session answers 409 and a busy server may drop a beat; the
+        next beat retries either way.
+        """
+        stop = threading.Event()
+
+        def beat():
+            while not stop.wait(session["heartbeatIntervalSeconds"] / 2):
+                request = urllib.request.Request(
+                    f'{base}/api/v1/coordination/sessions/{session["sessionId"]}/heartbeat',
+                    data=b"{}", method="POST", headers={
+                        "Authorization": "Bearer " + session["sessionToken"],
+                        "Content-Type": "application/json"})
+                try:
+                    urllib.request.urlopen(request, timeout=10).close()
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=beat, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 15)
+        self.addCleanup(stop.set)
 
     @staticmethod
     def _run_local_cli(args, stop, failures):
