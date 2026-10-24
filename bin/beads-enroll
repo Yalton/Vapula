@@ -13,6 +13,9 @@
 #
 # A database another clone or the fleet already made is attached without
 # writing to the server; only the first enroll of a prefix runs `bd init`.
+# BEADS_INIT_TIMEOUT (seconds, default 300) bounds that init. If it runs out,
+# rerun: a database it left without an issue_prefix, and with no issues, is
+# finished; one that already holds issues is refused and left unchanged.
 #
 # The embedded database is moved aside, never deleted, and only once the server
 # answers. To undo: rm -rf .beads && mv .beads.embedded-<ts> .beads
@@ -180,16 +183,18 @@ if [ -d .beads ]; then
 fi
 trap restore EXIT
 # Prints "attached" (the database existed; nothing was written to the server),
-# "repaired" (it existed, but a cut-off init never stored its issue_prefix,
-# which was added) or "created" (bd init made it). It removes its own .beads on failure, and
-# prints the failing step and bd's output to stderr.
+# "repaired" (it existed, but a cut-off init never stored its issue_prefix and
+# it held no issues, so the prefix and a project id were added) or "created"
+# (bd init made it). An attached or repaired .beads/metadata.json carries the
+# database's project_id. It removes its own .beads on failure, and prints the
+# failing step and bd's output to stderr.
 step="server stub ensure ($server_stub)"
 outcome="$(python3 "$server_stub" ensure --root . --bd "$bd" --host "$host" --port "$port" \
   --user "$user" --database "$database" --prefix "$prefix" \
   --init-arg=--stealth --init-arg=--skip-hooks --init-arg=--skip-agents)"
 case "$outcome" in
   attached|created) ;;
-  repaired) echo "finished an interrupted init of $prefix: stored its issue_prefix" ;;
+  repaired) echo "finished an interrupted init of $prefix: stored its issue_prefix and project id" ;;
   *) echo "server stub printed '$outcome', not attached, repaired or created" >&2; exit 1 ;;
 esac
 if [ "$outcome" != created ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then

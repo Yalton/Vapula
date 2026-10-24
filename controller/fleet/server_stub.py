@@ -11,7 +11,16 @@ database writes a dolt commit and rewrites its metadata, and in a git worktree
 of an enrolled clone (or with BEADS_DIR set) it aborts with "Found existing
 Dolt database". Only a database that does not exist yet, or holds no beads
 schema, is made with `bd init`. An existing database whose init was cut off
-before it stored issue_prefix is finished with one config row instead.
+before it stored issue_prefix, and that holds no issues yet, is finished with
+the issue_prefix and _project_id rows init would have written; one that holds
+issues is refused, since they were written under some other prefix.
+
+Every attach copies the database's _project_id into .beads/metadata.json as
+project_id, as `bd init` does. bd then refuses to open a different database
+under this workspace ("PROJECT IDENTITY MISMATCH"), so a stale port or a wrong
+server fails instead of reading or writing another project's issues. Without
+a project_id bd skips that check, and `bd doctor` warns that cross-project
+leakage cannot be detected.
 
 The password never reaches argv, logs or exceptions. bd 1.3.0 reads the
 credentials file for every command except `bd init --server`, which only takes
@@ -30,6 +39,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 # bd's errors for "no such database" and "a database with no beads schema".
@@ -37,6 +47,7 @@ _MISSING = 'database "{database}" not found on Dolt server'
 _NO_SCHEMA = "table not found: issues"
 # Init writes a schema, migrations and config, which can take minutes on a
 # busy server; a cut-off init leaves a database every later call trusts.
+# BEADS_INIT_TIMEOUT (whole seconds) overrides it.
 INIT_TIMEOUT = 300
 # The prefix goes into one SQL literal; nothing that could close it.
 _PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -69,6 +80,18 @@ def run(args, *, cwd, timeout, env=None):
     if proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, args, stdout, stderr)
     return subprocess.CompletedProcess(args, 0, stdout, stderr)
+
+
+def init_timeout(timeout):
+    """Seconds `bd init` may take: BEADS_INIT_TIMEOUT when set, else the
+    longer of *timeout* and INIT_TIMEOUT. Raises ValueError for a value that
+    is not a whole number of seconds above 0."""
+    value = os.environ.get("BEADS_INIT_TIMEOUT", "").strip()
+    if not value:
+        return max(timeout, INIT_TIMEOUT)
+    if not re.fullmatch(r"[0-9]+", value) or int(value) <= 0:
+        raise ValueError(f"BEADS_INIT_TIMEOUT must be a whole number of seconds above 0, not {value!r}")
+    return int(value)
 
 
 def credentials_path():
@@ -173,30 +196,98 @@ def issue_prefix(bd, root, *, timeout):
     return json.loads(shown).get("value") or ""
 
 
+def rows(bd, root, query, *, timeout):
+    """The rows a read-only query returns, as `bd sql --json` gives them: a
+    list of objects, such as [{"n": 32}]."""
+    out = run([bd, "-C", str(root), "sql", "--json", query], cwd=root, timeout=timeout).stdout.strip()
+    found = json.loads(out) if out else []
+    if not isinstance(found, list) or not all(isinstance(row, dict) for row in found):
+        raise ValueError(f"bd sql --json gave {out[:200]!r}, not a list of rows")
+    return found
+
+
+def project_id(bd, root, *, timeout):
+    """The database's metadata _project_id, or None when it has none."""
+    found = rows(bd, root, "SELECT value FROM metadata WHERE `key` = '_project_id'", timeout=timeout)
+    value = found[0].get("value") if len(found) == 1 else None
+    return value if isinstance(value, str) and value else None
+
+
+def issue_count(bd, root, *, timeout):
+    """How many rows the database's issues table holds."""
+    found = rows(bd, root, "SELECT COUNT(*) AS n FROM issues", timeout=timeout)
+    count = found[0].get("n") if len(found) == 1 else None
+    if isinstance(count, str) and count.isdigit():
+        count = int(count)
+    if not isinstance(count, int) or isinstance(count, bool):
+        raise ValueError(f"cannot read an issue count from {found!r}")
+    return count
+
+
 def finish_init(bd, root, prefix, *, timeout):
-    """Store the issue_prefix row a cut-off `bd init` never wrote.
+    """Store the issue_prefix and _project_id rows a cut-off `bd init` never
+    wrote, or refuse, changing nothing, if the database already holds issues:
+    those were written under some other prefix, and only a person can say
+    which.
 
     `bd config set` refuses issue_prefix and `bd rename-prefix` needs an old
     one, and re-running init against the existing database does not add it,
-    so the row is written with SQL: *prefix*, as init and the hand-written
-    config.yaml would have stored it.
+    so the rows are written with SQL: *prefix*, as init and the hand-written
+    config.yaml would have stored it, and a fresh uuid4 as init makes. Each is
+    an INSERT that only adds a missing row (and none once issues exist), never
+    a REPLACE, so a concurrent enroll's row is never overwritten.
     """
     if not _PREFIX.fullmatch(prefix):
         raise ValueError(f"issue prefix {prefix!r} cannot be stored")
+    count = issue_count(bd, root, timeout=timeout)
+    if count:
+        raise RuntimeError(
+            f"the database has no issue_prefix but already holds {count} issues, written under some "
+            "other prefix; changed nothing. Look at their ids (bd sql \"SELECT id FROM issues LIMIT 5\") "
+            "and store that prefix by hand: bd sql \"INSERT INTO config (`key`, value) VALUES "
+            "('issue_prefix', '<prefix>')\"")
     run([bd, "-C", str(root), "sql",
-         f"REPLACE INTO config (`key`, value) VALUES ('issue_prefix', '{prefix}')"],
+         "INSERT INTO config (`key`, value) "
+         f"SELECT 'issue_prefix', '{prefix}' FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM issues) "
+         "AND NOT EXISTS (SELECT 1 FROM config WHERE `key` = 'issue_prefix')"],
         cwd=root, timeout=timeout)
+    stored = issue_prefix(bd, root, timeout=timeout)
+    if stored != prefix:
+        # Issues arrived since the count, or another enroll stored its own prefix.
+        raise RuntimeError(f"the database's issue_prefix reads {stored!r} after storing {prefix!r}; "
+                           "another writer got there first. Rerun to attach to it as it is now.")
+    run([bd, "-C", str(root), "sql",
+         "INSERT INTO metadata (`key`, value) "
+         f"SELECT '_project_id', '{uuid.uuid4()}' FROM DUAL "
+         "WHERE NOT EXISTS (SELECT 1 FROM metadata WHERE `key` = '_project_id')"],
+        cwd=root, timeout=timeout)
+
+
+def set_project_id(beads_dir, value):
+    """Write *value* into beads_dir/metadata.json as project_id, atomically."""
+    meta_path = Path(beads_dir) / "metadata.json"
+    meta = json.loads(meta_path.read_text())
+    if meta.get("project_id") == value:
+        return
+    meta["project_id"] = value
+    staged = meta_path.with_name(meta_path.name + ".tmp")
+    staged.write_text(json.dumps(meta, indent=2) + "\n")
+    shutil.copymode(meta_path, staged)
+    os.replace(staged, meta_path)
 
 
 def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps=None, prefix=None):
     """Make root/.beads a server-mode workspace for *database*.
 
     Returns "attached" when the database already existed (hand-written, the
-    server untouched), "repaired" when it existed but its init had been cut
-    off before storing issue_prefix (the row is added), or "created" when
-    `bd init` made it. root/.beads must not exist yet. On any failure
-    root/.beads is removed again. *prefix* is the issue prefix a new or
-    repaired database gets (default: the database name).
+    server only read), "repaired" when it existed but its init had been cut
+    off before storing issue_prefix (finish_init adds the rows; a database
+    that holds issues is refused instead), or "created" when `bd init` made
+    it. An attached or repaired stub gets the database's _project_id as its
+    project_id; a database without one is attached without it. root/.beads
+    must not exist yet. On any failure root/.beads is removed again. *prefix*
+    is the issue prefix a new or repaired database gets (default: the
+    database name).
 
     *steps*, if a list, gets each step's name appended as it starts, so the
     caller can say where a failure happened.
@@ -207,6 +298,8 @@ def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps
 
     root = Path(root)
     beads_dir = root / ".beads"
+    step("reading BEADS_INIT_TIMEOUT")
+    init_limit = init_timeout(timeout)  # a bad value fails before anything is written
     step("reading the credentials file")
     secret = password(host, port)  # a bad credentials file fails before any bd call
     step("writing the server-mode .beads")
@@ -216,17 +309,23 @@ def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps
         if has_database(bd, root, database, timeout=timeout):
             step("checking the database's issue_prefix (bd config get)")
             if issue_prefix(bd, root, timeout=timeout):
-                return "attached"
-            step("finishing an interrupted init: storing issue_prefix (bd sql)")
-            finish_init(bd, root, prefix or database, timeout=timeout)
-            return "repaired"
+                outcome = "attached"
+            else:
+                step("finishing an interrupted init: storing issue_prefix and _project_id (bd sql)")
+                finish_init(bd, root, prefix or database, timeout=timeout)
+                outcome = "repaired"
+            step("copying the database's _project_id into .beads/metadata.json (bd sql)")
+            found = project_id(bd, root, timeout=timeout)
+            if found is not None:
+                set_project_id(beads_dir, found)
+            return outcome
         shutil.rmtree(beads_dir)
         env = None if secret is None else {**os.environ, "BEADS_DOLT_PASSWORD": secret}
         step("creating the database (bd init)")
         run([bd, "init", "--server", "--external", "--server-host", host, "--server-port", str(port),
              "--server-user", user, "--prefix", prefix or database, "--database", database,
              "--non-interactive", *init_args],
-            cwd=root, env=env, timeout=max(timeout, INIT_TIMEOUT))
+            cwd=root, env=env, timeout=init_limit)
         step("moving the port into .beads/dolt-server.port")
         move_port_to_port_file(beads_dir)
         step("turning off dolt auto-start (bd config set)")
