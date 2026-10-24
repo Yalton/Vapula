@@ -1,6 +1,9 @@
 name: ci
 on:
   # PR branches are tested by pull_request; push covers master after a merge.
+  # No paths filter: a workflow that never starts leaves a required status
+  # pending, so the job always runs and its scope step skips the test steps a
+  # change does not need (.gitea/ci_scope.py).
   push:
     branches: [master]
   pull_request:
@@ -11,7 +14,17 @@ jobs:
     runs-on: ci-box
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The scope step diffs against the merge base, so it needs history.
+          fetch-depth: 0
+      - name: Choose the tests this change needs
+        id: scope
+        # Any doubt (no base, a commit git cannot find) runs everything.
+        run: python3 .gitea/ci_scope.py "$BASE" "$GITHUB_SHA"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - name: Install test dependencies
+        if: steps.scope.outputs.controller != 'none' || steps.scope.outputs.adapters == 'true'
         # The runner image (Ubuntu 24.04) ships Python 3.12; setup-python fails on it.
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -24,6 +37,7 @@ jobs:
           git config --global user.name "Vapula CI"
           git config --global user.email "ci@localhost"
       - name: Run the test suite
+        if: steps.scope.outputs.controller != 'none'
         # Real-bd and real-dolt tests skip themselves when those tools are absent.
         working-directory: controller
         # Real verifier runs need the fleet worker image and a Docker host that
@@ -31,10 +45,15 @@ jobs:
         # exists makes them skip here.
         env:
           FLEET_AGENT_IMAGE: ci-has-no-fleet-worker-image
-        # One worker per test module (loadfile), so module-level setup and
-        # patches stay in one process.
-        run: python -m pytest tests -n 4 --dist loadfile -q -p no:cacheprovider --durations=10
+          TESTS: ${{ steps.scope.outputs.controller == 'some' && steps.scope.outputs.controller_tests || 'tests' }}
+        # loadgroup keeps each module on one worker (module-level setup and
+        # patches stay in one process) except the few conftest.py lets split.
+        # ci-box has 16 cores shared with other runners and runs two Vapula
+        # jobs at once; workers mostly wait on subprocesses, and locally 8
+        # beat 4 even at a load of 45 while 12 gained nothing (vap-p69s).
+        run: python -m pytest $TESTS -n 8 --dist loadgroup -q -p no:cacheprovider --durations=10
       - name: Run the local presence hook tests
+        if: steps.scope.outputs.adapters == 'true'
         # Standard-library hooks installed outside the controller; they spawn
         # real watcher processes against a local fake coordinator.
         working-directory: adapters/coordination-bridge
