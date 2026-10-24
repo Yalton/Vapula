@@ -30,7 +30,8 @@ FAKE_BD = textwrap.dedent("""\
       case "${FAKE_PROBE:-missing}" in
         exists) echo '{"count": 0}'; exit 0 ;;
         broken) echo "Error: Access denied for user 'beads'" >&2; exit 1 ;;
-        *) echo 'Error: failed to open database: database "vap" not found on Dolt server at h:1' >&2
+        *) db=$(sed -n 's/.*"dolt_database": "\\(.*\\)".*/\\1/p' .beads/metadata.json)
+           echo 'Error: failed to open database: database "'"$db"'" not found on Dolt server at h:1' >&2
            exit 1 ;;
       esac ;;
     esac
@@ -86,13 +87,13 @@ class EnrollTests(unittest.TestCase):
         self.assertEqual(meta["dolt_mode"], "server")
         self.assertEqual((self.clone / ".beads" / "dolt-server.port").read_text(), f"{self.port}\n")
 
-    def enroll(self, prefix="vap", **extra):
+    def enroll(self, prefix="vap", *args, **extra):
         # Never read the real ~/.config/beads/credentials in a test.
         env = {key: value for key, value in os.environ.items() if key != "BEADS_DOLT_PASSWORD"}
         env.update({"BD_BIN": str(self.fake), "FAKE_LOG": str(self.log),
                     "BEADS_CREDENTIALS_FILE": str(self.credentials),
                     "BEADS_SERVER_HOST": "127.0.0.1", "BEADS_SERVER_PORT": str(self.port), **extra})
-        return subprocess.run([str(BIN / "beads-enroll"), prefix], cwd=self.clone, env=env,
+        return subprocess.run([str(BIN / "beads-enroll"), prefix, *args], cwd=self.clone, env=env,
                               capture_output=True, text=True)
 
     def kept(self):
@@ -188,6 +189,88 @@ class EnrollTests(unittest.TestCase):
         result = subprocess.run([str(BIN / "beads-enroll"), "Bad Prefix"], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("prefix", result.stderr)
+
+    # vap-fz9t: repos whose existing issue IDs carry capitals or hyphens keep
+    # them; only the server database name is sanitized.
+
+    def init_call(self):
+        return next(c for c in self.log.read_text().splitlines() if c.startswith("init "))
+
+    def test_a_hyphenated_prefix_keeps_its_ids_in_an_underscored_database(self):
+        result = self.enroll("Ancilla-Suite")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--prefix Ancilla-Suite --database Ancilla_Suite", self.init_call())
+        self.assertIn("enrolled: Ancilla-Suite (database Ancilla_Suite)", result.stdout)
+        # The default database needs no --database for beads-migrate.
+        self.assertIn(f"beads-migrate --compare Ancilla-Suite --local {self.kept()[0]} --dry-run",
+                      result.stdout)
+        self.assertNotIn("note:", result.stdout)
+
+    def test_a_hyphenated_prefix_attaches_to_its_existing_database(self):
+        result = self.enroll("Ancilla-Suite", FAKE_PROBE="exists")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        beads_dir = self.clone / ".beads"
+        self.assertEqual(json.loads((beads_dir / "metadata.json").read_text())["dolt_database"],
+                         "Ancilla_Suite")
+        self.assertIn("issue-prefix: Ancilla-Suite", (beads_dir / "config.yaml").read_text().splitlines())
+        self.assertFalse([c for c in self.log.read_text().splitlines() if c.startswith("init")])
+
+    def test_a_capitalised_prefix_is_its_own_database(self):
+        result = self.enroll("AlephNought")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--prefix AlephNought --database AlephNought", self.init_call())
+        self.assertIn("enrolled: AlephNought on", result.stdout)
+
+    def test_database_can_be_named_outright(self):
+        for args in (("--database", "Other_db"), ("--database=Other_db",)):
+            with self.subTest(args=args):
+                shutil.rmtree(self.clone)
+                (self.clone / ".beads" / "embeddeddolt").mkdir(parents=True)
+                self.log.unlink(missing_ok=True)
+                result = self.enroll("Ancilla-Suite", *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("--prefix Ancilla-Suite --database Other_db", self.init_call())
+                self.assertIn("beads-migrate --compare Ancilla-Suite --database Other_db --local",
+                              result.stdout)
+
+    def test_an_embedded_database_name_is_reported_not_reused_unasked(self):
+        (self.clone / ".beads" / "metadata.json").write_text(json.dumps(
+            {"dolt_mode": "embedded", "dolt_database": "lads"}))
+        result = self.enroll()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--prefix vap --database vap", self.init_call())
+        self.assertIn("--database lads", result.stdout)
+
+    def test_an_embedded_database_name_can_be_reused(self):
+        (self.clone / ".beads" / "metadata.json").write_text(json.dumps(
+            {"dolt_mode": "embedded", "dolt_database": "Ancilla_Suite"}))
+        result = self.enroll("Ancilla-Suite")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--prefix Ancilla-Suite --database Ancilla_Suite", self.init_call())
+        self.assertNotIn("note:", result.stdout)
+
+    def test_rerun_of_a_hyphenated_prefix_is_idempotent(self):
+        for database, args in (("Ancilla_Suite", ()), ("Other_db", ()), ("Other_db", ("--database", "Other_db"))):
+            with self.subTest(database=database, args=args):
+                (self.clone / ".beads" / "metadata.json").write_text(json.dumps(
+                    {"dolt_mode": "server", "dolt_server_host": "127.0.0.1", "dolt_database": database}))
+                (self.clone / ".beads" / "dolt-server.port").write_text(f"{self.port}\n")
+                result = self.enroll("Ancilla-Suite", *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"already enrolled: Ancilla-Suite (database {database})", result.stdout)
+                self.assertEqual(self.kept(), [])
+                self.assertFalse(self.log.exists())
+
+    def test_enroll_refuses_bad_prefixes_and_database_names(self):
+        for args in (["Bad Prefix"], ["-x"], ["9lives"], ["trailing-"], [], ["a", "b"],
+                     ["Ancilla-Suite", "--database", "Bad-Name"], ["vap", "--database"],
+                     ["vap", "--database="]):
+            with self.subTest(args=args):
+                result = subprocess.run([str(BIN / "beads-enroll"), *args], cwd=self.clone,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("usage: beads-enroll PREFIX", result.stderr)
+        self.assertTrue((self.clone / ".beads" / "embeddeddolt").is_dir())
 
     def test_unreachable_server_changes_nothing(self):
         self.listener.close()
@@ -553,6 +636,42 @@ class MigrateTests(unittest.TestCase):
         self.assertNotIn("dolt_server_port", meta)  # deprecated: bd warns on every call
         self.assertEqual((stub / ".beads" / "dolt-server.port").read_text().strip(), "4321")
         self.assertFalse(log.exists())
+
+
+class MigrateDatabaseNameTests(unittest.TestCase):
+    """vap-fz9t: beads-migrate picks the database beads-enroll picks."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.migrate = load_migrate()
+        self.migrate.HOST, self.migrate.PORT = "h.example", "4321"
+
+    def test_default_database_turns_hyphens_into_underscores(self):
+        self.assertEqual(self.migrate.default_database("Ancilla-Suite"), "Ancilla_Suite")
+        self.assertEqual(self.migrate.default_database("AlephNought"), "AlephNought")
+        self.assertEqual(self.migrate.default_database("vap"), "vap")
+
+    def test_compare_stubs_the_default_or_named_database(self):
+        seen = []
+
+        def fake_stub(database, root, prefix=None):
+            seen.append((database, prefix))
+            raise SystemExit(0)
+
+        self.migrate.server_stub = fake_stub
+        for argv, expected in ((["--compare", "Ancilla-Suite"], ("Ancilla_Suite", "Ancilla-Suite")),
+                               (["--compare", "Ancilla-Suite", "--database", "Other_db"],
+                                ("Other_db", "Ancilla-Suite"))):
+            with self.assertRaises(SystemExit):
+                self.migrate.main([*argv, "--dry-run"])
+            self.assertEqual(seen.pop(), expected)
+
+    def test_server_stub_keeps_the_issue_prefix_apart_from_the_database(self):
+        stub = self.migrate.server_stub("Ancilla_Suite", Path(self.temp.name, "stub"), prefix="Ancilla-Suite")
+        meta = json.loads((stub / ".beads" / "metadata.json").read_text())
+        self.assertEqual(meta["dolt_database"], "Ancilla_Suite")
+        self.assertIn("issue-prefix: Ancilla-Suite", (stub / ".beads" / "config.yaml").read_text().splitlines())
 
 
 DOLT = shutil.which("dolt")

@@ -9,6 +9,10 @@ that holds one. A --local that is itself on the server is refused.
     beads-migrate --compare vap --local .beads.embedded-20261006 --dry-run
     beads-migrate --compare vap --local . --select vap-1,some-key
     beads-migrate --compare vap --local . # interactive
+    beads-migrate --compare Ancilla-Suite --local . --dry-run # database Ancilla_Suite
+
+PREFIX is the issue prefix; the server database defaults to it with hyphens
+turned into underscores, as beads-enroll does. --database names it outright.
 
 The server is only read until you select something to import.
 """
@@ -67,13 +71,19 @@ def _server_stub_module():
     return module
 
 
-def server_stub(prefix, root):
+def default_database(prefix):
+    """The server database beads-enroll picks for *prefix*: Ancilla-Suite -> Ancilla_Suite."""
+    return prefix.replace("-", "_")
+
+
+def server_stub(database, root, prefix=None):
     """A workspace that reads the server database without writing to it.
 
     `bd init --external` against an existing database rewrites its config and
     metadata and makes a commit, so the workspace files are written by hand.
     """
-    return _server_stub_module().write(root, host=HOST, port=PORT, user=USER, database=prefix)
+    return _server_stub_module().write(root, host=HOST, port=PORT, user=USER, database=database,
+                                       prefix=prefix)
 
 
 def is_server_mode(workspace):
@@ -118,6 +128,7 @@ def describe(kind, name, line):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--compare", metavar="PREFIX", required=True)
+    parser.add_argument("--database", help="the server database (default: PREFIX with - as _)")
     parser.add_argument("--local", default=".", help="clone holding the local copy (default: .)")
     parser.add_argument("--server-dir", help="an existing workspace for the server database")
     parser.add_argument("--dry-run", action="store_true", help="print the plan, write nothing")
@@ -135,7 +146,9 @@ def main(argv=None):
 
 def run(args):
     with tempfile.TemporaryDirectory() as tmp:
-        server_dir = Path(args.server_dir) if args.server_dir else server_stub(args.compare, Path(tmp) / "server")
+        database = args.database or default_database(args.compare)
+        server_dir = (Path(args.server_dir) if args.server_dir
+                      else server_stub(database, Path(tmp) / "server", prefix=args.compare))
         local_dir = local_workspace(args.local, tmp)
         local, server = export(local_dir), export(server_dir)
         ids, keys = missing(local, server)

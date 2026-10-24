@@ -56,8 +56,13 @@ def password(host, port):
     return parser.get(f"{host}:{port}", "password", fallback=None)
 
 
-def write(root, *, host, port, user, database):
+def write(root, *, host, port, user, database, prefix=None):
     """Write root/.beads for *database* by hand. Touches no server.
+
+    *prefix* is the issue prefix (default: the database name). The two differ
+    for a repo whose issue IDs carry capitals or hyphens, such as prefix
+    Ancilla-Suite in database Ancilla_Suite. For a database that exists, bd
+    takes the prefix from the database, so this only matters to `bd init`.
 
     Built beside the target and renamed into place, so a concurrent reader
     never sees half a workspace. Raises FileExistsError if root/.beads exists.
@@ -73,7 +78,7 @@ def write(root, *, host, port, user, database):
         # The port lives in the port file: in metadata bd warns on every call.
         (staged / "dolt-server.port").write_text(f"{port}\n")
         # Never fork the database: a down server must fail, not start a private one.
-        (staged / "config.yaml").write_text(f"dolt.auto-start: false\nissue-prefix: {database}\n")
+        (staged / "config.yaml").write_text(f"dolt.auto-start: false\nissue-prefix: {prefix or database}\n")
         try:
             os.rename(staged, root / ".beads")
         except OSError:
@@ -121,12 +126,13 @@ def has_database(bd, root, database, *, timeout):
     return True
 
 
-def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps=None):
+def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps=None, prefix=None):
     """Make root/.beads a server-mode workspace for *database*.
 
     Returns "attached" when the database already existed (hand-written, the
     server untouched) or "created" when `bd init` made it. root/.beads must
-    not exist yet. On any failure root/.beads is removed again.
+    not exist yet. On any failure root/.beads is removed again. *prefix* is
+    the issue prefix a new database gets (default: the database name).
 
     *steps*, if a list, gets each step's name appended as it starts, so the
     caller can say where a failure happened.
@@ -140,7 +146,7 @@ def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps
     step("reading the credentials file")
     secret = password(host, port)  # a bad credentials file fails before any bd call
     step("writing the server-mode .beads")
-    write(root, host=host, port=port, user=user, database=database)
+    write(root, host=host, port=port, user=user, database=database, prefix=prefix)
     try:
         step("asking the server whether the database exists (bd count)")
         if has_database(bd, root, database, timeout=timeout):
@@ -150,7 +156,7 @@ def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps
         step("creating the database (bd init)")
         subprocess.run(
             [bd, "init", "--server", "--external", "--server-host", host, "--server-port", str(port),
-             "--server-user", user, "--prefix", database, "--database", database,
+             "--server-user", user, "--prefix", prefix or database, "--database", database,
              "--non-interactive", *init_args],
             cwd=root, env=env, capture_output=True, text=True, check=True, timeout=timeout)
         step("moving the port into .beads/dolt-server.port")
@@ -194,6 +200,7 @@ def main(argv=None):
     parser.add_argument("--port")
     parser.add_argument("--user")
     parser.add_argument("--database")
+    parser.add_argument("--prefix", help="issue prefix (default: the database name)")
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--init-arg", action="append", default=[], dest="init_args")
     args = parser.parse_args(argv)
@@ -205,7 +212,7 @@ def main(argv=None):
             return 0
         print(ensure(args.root, bd=args.bd, host=args.host, port=args.port, user=args.user,
                      database=args.database, timeout=args.timeout, init_args=args.init_args,
-                     steps=steps))
+                     steps=steps, prefix=args.prefix))
     except Exception as error:  # every cause is reported, never a bare traceback
         where = steps[-1] if steps else "starting"
         print(f"server_stub {args.command} failed while {where}:\n{describe(error)}", file=sys.stderr)
