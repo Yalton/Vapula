@@ -1057,27 +1057,62 @@ class Store:
     def coordination_mail_inbox(self, session, recipient_keys, *, clock, limit=50, after=None,
                                 any_repo=False):
         """Queued (or, with *after*, replayed) mail for these keys. Without *any_repo* only mail sent
-        from the session's current repository is shown; the owner's sessions see all of theirs."""
+        from the session's current repository is shown; the owner's sessions see all of theirs.
+
+        A read takes the write lock only when some message has expired and needs pruning first, so
+        watchers polling an inbox with nothing to prune do not queue behind writers or each other."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            at = clock()
+            if not self._coordination_mail_live(db, session, at):
+                return None
+            if not self._coordination_mail_prunable(db, at):
+                return self._coordination_mail_rows(db, session, recipient_keys, limit, after, any_repo)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             at = clock()
-            live = db.execute("SELECT id FROM coordination_sessions WHERE id = ? AND credential_hash = ? "
-                              "AND repo = ? AND ended_at IS NULL AND expires_at > ?",
-                              (session["id"], session["credential_hash"], session["repo"], at)).fetchone()
-            if live is None:
+            if not self._coordination_mail_live(db, session, at):
                 return None
             self._coordination_mail_prune(db, at)
-            placeholders = ",".join("?" for _ in recipient_keys)
-            rows = db.execute(
-                "SELECT r.event_seq, r.recipient_key, r.state, m.id, m.sender_session, "
-                "m.sender_principal, m.repo, m.body, m.priority, m.thread_id, m.created_at, m.expires_at "
-                "FROM coordination_mail_recipients r JOIN coordination_mail m ON m.id = r.message_id "
-                f"WHERE r.recipient_key IN ({placeholders}) AND (? OR m.repo = ?) AND "
-                + ("r.state = 'queued' " if after is None else "r.event_seq > ? AND r.state != 'expired' ")
-                + "ORDER BY r.event_seq LIMIT ?",
-                (*recipient_keys, bool(any_repo), session["repo"], *((after,) if after is not None else ()),
-                 limit)).fetchall()
-            return [dict(row) for row in rows]
+            return self._coordination_mail_rows(db, session, recipient_keys, limit, after, any_repo)
+
+    def coordination_mail_summary(self, recipient_keys, repo, *, any_repo=False):
+        """{"unread": queued messages for these keys, "latestSeq": the highest of their event_seq, or 0},
+        with the inbox's repository filter: a cheap read that changes whenever mail arrives or is acked."""
+        placeholders = ",".join("?" for _ in recipient_keys)
+        row = self._rows(
+            "SELECT COUNT(*) AS unread, COALESCE(MAX(r.event_seq), 0) AS latest "
+            "FROM coordination_mail_recipients r JOIN coordination_mail m ON m.id = r.message_id "
+            f"WHERE r.recipient_key IN ({placeholders}) AND r.state = 'queued' AND m.body IS NOT NULL "
+            "AND (? OR m.repo = ?)", (*recipient_keys, bool(any_repo), repo or ""))[0]
+        return {"unread": row["unread"], "latestSeq": row["latest"]}
+
+    @staticmethod
+    def _coordination_mail_live(db, session, at):
+        return db.execute("SELECT id FROM coordination_sessions WHERE id = ? AND credential_hash = ? "
+                          "AND repo = ? AND ended_at IS NULL AND expires_at > ?",
+                          (session["id"], session["credential_hash"], session["repo"], at)).fetchone() is not None
+
+    @staticmethod
+    def _coordination_mail_prunable(db, at):
+        """Whether _coordination_mail_prune would change anything: it marks recipients expired only
+        for bodies it clears in the same transaction, so an expired body still present is the test."""
+        return db.execute("SELECT 1 FROM coordination_mail WHERE expires_at <= ? AND body IS NOT NULL "
+                          "LIMIT 1", (at,)).fetchone() is not None
+
+    @staticmethod
+    def _coordination_mail_rows(db, session, recipient_keys, limit, after, any_repo):
+        placeholders = ",".join("?" for _ in recipient_keys)
+        rows = db.execute(
+            "SELECT r.event_seq, r.recipient_key, r.state, m.id, m.sender_session, "
+            "m.sender_principal, m.repo, m.body, m.priority, m.thread_id, m.created_at, m.expires_at "
+            "FROM coordination_mail_recipients r JOIN coordination_mail m ON m.id = r.message_id "
+            f"WHERE r.recipient_key IN ({placeholders}) AND (? OR m.repo = ?) AND "
+            + ("r.state = 'queued' " if after is None else "r.event_seq > ? AND r.state != 'expired' ")
+            + "ORDER BY r.event_seq LIMIT ?",
+            (*recipient_keys, bool(any_repo), session["repo"], *((after,) if after is not None else ()),
+             limit)).fetchall()
+        return [dict(row) for row in rows]
 
     @staticmethod
     def _coordination_mail_prune(db, at):

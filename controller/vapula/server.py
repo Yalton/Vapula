@@ -999,7 +999,16 @@ class App:
             ok = self.store.coordination_heartbeat(session["id"], hashlib.sha256(token.encode()).hexdigest(),
                                                    session["generation"], status, repo, bead_id,
                                                    clock=self.coord_clock, lease=coordination.lease_seconds)
-            return self._json(200 if ok else 409, {"ok": ok} if ok else {"error": "session expired"})
+            if not ok:
+                return self._json(409, {"error": "session expired"})
+            reply = {"ok": True}
+            if principal.allows("message"):
+                # What GET /inbox would now return, in brief: a watcher reads the inbox only when it changes.
+                current = {**session, "repo": session["repo"] if repo is None else repo}
+                reply["mail"] = self.store.coordination_mail_summary(
+                    (f"s:{session['id']}", f"p:{principal.id}:{current['repo']}"), current["repo"],
+                    any_repo=bool(self._coord_any_repo([current])))
+            return self._json(200, reply)
         match = re.fullmatch(r"/api/v1/coordination/sessions/(cs-[0-9a-f]+)", path)
         if method == "DELETE" and match:
             if match.group(1) != session["id"]:

@@ -18,7 +18,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from io import StringIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -459,6 +459,48 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/v1/coordination/messages",
                                    sender["sessionToken"], payload)[0], 401)
         self.assertEqual(self.call("POST", ack, sender["sessionToken"], {"state": "read"})[0], 401)
+
+    def test_heartbeat_reports_queued_mail_and_the_inbox_reads_without_the_write_lock(self):
+        _, sender = self.register("signal-sender", token=PEER_TOKEN)
+        _, target = self.register("signal-target", token=PEER_TOKEN)
+        _, mute = self.register("signal-mute")  # No `message` permission: no mail field.
+        beat = lambda issued, body=None: self.call(
+            "POST", f'/api/v1/coordination/sessions/{issued["sessionId"]}/heartbeat',
+            issued["sessionToken"], body or {"status": "idle"})
+        self.assertEqual(beat(mute), (200, {"ok": True}))
+        self.assertEqual(beat(target), (200, {"ok": True, "mail": {"unread": 0, "latestSeq": 0}}))
+        sent = [self.call("POST", "/api/v1/coordination/messages", sender["sessionToken"], {
+            "to": {"sessionId": target["sessionId"]}, "body": f"note {n}", "clientRef": f"signal-{n}"})[1]
+            for n in (1, 2)]
+        inbox = self.call("GET", "/api/v1/coordination/inbox", target["sessionToken"])[1]
+        self.assertEqual(beat(target)[1]["mail"], {"unread": 2, "latestSeq": inbox["nextCursor"]})
+        self.assertEqual(self.call("POST", f'/api/v1/coordination/messages/{sent[1]["messageId"]}/ack',
+                                   target["sessionToken"], {"state": "surfaced"})[0], 200)
+        self.assertEqual(beat(target)[1]["mail"], {"unread": 1, "latestSeq": inbox["messages"][0]["eventSeq"]})
+        # Moving to a repository the mail was not sent from hides it, as GET /inbox does.
+        self.assertEqual(beat(target, {"repository": "yalt/elsewhere"})[1]["mail"], {"unread": 0, "latestSeq": 0})
+        beat(target, {"repository": "yalt/watchtower"})
+
+        blocker = sqlite3.connect(self.store.path)
+        blocker.execute("BEGIN IMMEDIATE")  # Another writer holds the lock.
+        result = []
+        reader = threading.Thread(target=lambda: result.append(
+            self.call("GET", "/api/v1/coordination/inbox", target["sessionToken"])))
+        reader.start()
+        reader.join(5)
+        answered_while_locked = list(result)
+        blocker.rollback()
+        reader.join(5)
+        blocker.close()
+        self.assertEqual([(s, [m["body"] for m in r["messages"]]) for s, r in answered_while_locked],
+                         [(200, ["note 1"])])
+
+        self.now[0] += 30 * 86400 + 1  # Expired mail still gets pruned on read.
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute("UPDATE coordination_sessions SET expires_at = ?", (self.now[0] + 30,))
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox", target["sessionToken"])[1]["messages"], [])
+        self.assertEqual(self.store._rows("SELECT COUNT(*) AS n FROM coordination_mail WHERE body IS NOT NULL"),
+                         [{"n": 0}])
 
     def test_owner_sessions_mail_across_repositories_and_without_one(self):
         codex, claude, handoff = "codex-principal-credential", "claude-principal-credential", "handoff-credential"
