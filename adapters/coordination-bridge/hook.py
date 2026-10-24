@@ -5,7 +5,9 @@ SessionStart launches a private watcher. The watcher renews its Vapula lease
 while the harness process exists; SessionEnd asks it to disconnect promptly.
 Antigravity has no SessionEnd hook, so process exit is its cleanup signal.
 Turn hooks record working or idle, and a PostToolUse hook records the Bead
-this session claimed; the watcher reports either change at once.
+this session claimed; the watcher reports either change at once. It also
+re-reads the checkout's origin now and then, so a remote added after start
+shows up as the session's repository.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -37,6 +40,10 @@ BD_SWITCHES = {"--allow-empty-description", "--claim", "--ephemeral", "--force",
                "--json", "--no-color", "-q", "--quiet", "--readonly", "--sandbox", "-v", "--verbose",
                "--claim-next", "--continue", "--no-auto", "--suggest-next"}
 CODE_CHECK_SECONDS = 5  # How often a watcher looks for updated hook code.
+REPO_CHECK_SECONDS = 30  # How often a watcher re-reads the checkout's origin.
+# A heartbeat naming a repository the coordinator will not take: bad name,
+# principal not allowed, or no such repository. 503 (resolver down) is retried.
+REPO_REFUSED = (400, 403, 404)
 LOCK_FD_ENV = "VAPULA_COORD_WATCH_LOCK_FD"  # The held watcher lock, passed across exec.
 
 
@@ -165,6 +172,33 @@ def start_message(runtime, warning):
     return {"systemMessage": warning}
 
 
+def transcript_model(path, limit=1 << 20):
+    """The model of the last assistant reply in a Claude Code transcript, or None.
+
+    Claude Code leaves model out of SessionStart when a session is resumed
+    from the command line (--resume, --continue) or cleared; the transcript
+    it names still records the model each reply came from.
+    """
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - limit))
+            lines = stream.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        message = entry.get("message") if isinstance(entry, dict) and entry.get("type") == "assistant" else None
+        model = message.get("model") if isinstance(message, dict) else None
+        if isinstance(model, str) and model and not model.startswith("<") and len(model) <= 128:
+            return model
+    return None
+
+
 def begin(runtime, event):
     cwd = event.get("cwd") or next(iter(event.get("workspacePaths") or []), None)
     if warning := embedded_beads_warning(cwd):
@@ -178,13 +212,15 @@ def begin(runtime, event):
     stop = path.with_suffix(".stop")
     stop.unlink(missing_ok=True)
     if not path.exists():
-        model = event.get("modelName") or event.get("model") or "unknown"
+        model = event.get("modelName") or event.get("model") or transcript_model(event.get("transcript_path")) \
+            or "unknown"
         if not isinstance(model, str) or not model.isprintable():
             model = "unknown"
         bridge.save_state(path, {
             "ownerPid": pid, "ownerBirth": birth, "runtime": runtime,
             "instanceId": f"{runtime}:{pid}:{hashlib.sha256(session.encode()).hexdigest()[:20]}",
             "repository": repository(cwd), "model": model, "beadsDatabase": beads_database(cwd),
+            **({"cwd": cwd} if isinstance(cwd, str) and cwd else {}),
         })
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "watch", str(path)],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -443,6 +479,78 @@ def backfill_beads_database(state):
     return True
 
 
+class RepoWatch:
+    """Re-read the checkout's origin in a background thread every REPO_CHECK_SECONDS.
+
+    git runs off the heartbeat path with its 2 s timeout. Only a found
+    repository that differs from the reported one is offered; a lookup that
+    fails or times out offers nothing, so it never clears the repository.
+    """
+
+    def __init__(self, state, log):
+        # State written before cwd was kept: trust the owning process's
+        # directory only for a session that started with no repository.
+        self.directory = state.get("cwd") or (None if state.get("repository") else owner_directory(state))
+        self.log = log
+        self.next_check = time.monotonic() + REPO_CHECK_SECONDS
+        self.thread = None
+        self.found = None
+        self.refused = None
+
+    def lookup(self):
+        repo = repository(self.directory)
+        self.found = (repo, beads_database(self.directory) if repo else None)
+
+    def candidate(self, current):
+        """(repository, beadsDatabase) to report, or None; starts the next lookup when due."""
+        if self.thread is not None:
+            if self.thread.is_alive():
+                return None
+            self.thread, found, self.found = None, self.found, None
+            if found and found[0] and found[0] != current and found[0] != self.refused:
+                return found
+        if self.directory and time.monotonic() >= self.next_check:
+            self.next_check = time.monotonic() + REPO_CHECK_SECONDS
+            self.thread = threading.Thread(target=self.lookup, daemon=True)
+            self.thread.start()
+        return None
+
+    def refuse(self, repo, current, status):
+        """Keep the old repository; say so once per refused value."""
+        if repo != self.refused:
+            self.refused = repo
+            self.log(f"coordinator refused repository {repo} (HTTP {status}); still reporting {current or 'none'}")
+
+
+def heartbeat(url, state, body, repos):
+    """Renew the lease, carrying a newly found repository when there is one.
+
+    Returns whether the state changed. A refused repository costs nothing:
+    the plain heartbeat follows and the session keeps its old value.
+    """
+    target = f"/sessions/{state['sessionId']}/heartbeat"
+    found = repos.candidate(state.get("repository"))
+    if found:
+        try:
+            bridge.request(url, target, state["sessionToken"], "POST", {**body, "repository": found[0]})
+        except bridge.BridgeError as exc:
+            if exc.status not in REPO_REFUSED + (503,):
+                raise
+            if exc.status != 503:
+                repos.refuse(found[0], state.get("repository"), exc.status)
+        else:
+            state["repository"] = found[0]
+            # The coordinator takes beadsDatabase only at registration, so a
+            # new one re-registers this instanceId; that ends the old session.
+            if found[1] and found[1] != state.get("beadsDatabase"):
+                state["beadsDatabase"] = found[1]
+                state.pop("sessionId", None)
+                state.pop("sessionToken", None)
+            return True
+    bridge.request(url, target, state["sessionToken"], "POST", body)
+    return False
+
+
 def watch(path):
     lock_path = path.with_suffix(".lock")
     with open_lock(lock_path) as lock:
@@ -470,6 +578,7 @@ def watch(path):
         if backfill_beads_database(state):
             bridge.save_state(path, state)
         code = CodeWatch(log)
+        repos = RepoWatch(state, log)
         reported = None
         reported_bead = ""
         try:
@@ -499,8 +608,8 @@ def watch(path):
                     else:
                         # The server keeps a Bead until replaced, so an empty one clears it.
                         body = {"status": status, **({"beadId": bead} if bead or reported_bead else {})}
-                        bridge.request(url, f"/sessions/{state['sessionId']}/heartbeat",
-                                       state["sessionToken"], "POST", body)
+                        if heartbeat(url, state, body, repos):
+                            bridge.save_state(path, state)
                         reported, reported_bead = status, bead
                     interval = state.get("heartbeatIntervalSeconds", 10)
                     next_heartbeat = time.monotonic() + max(1, min(float(interval) / 2, 30))
