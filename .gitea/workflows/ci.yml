@@ -23,24 +23,36 @@ jobs:
         run: python3 .gitea/ci_scope.py "$BASE" "$GITHUB_SHA"
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-      - name: Restore the pip download cache
+      - name: Name the test environment
+        id: env
+        if: steps.scope.outputs.controller != 'none' || steps.scope.outputs.adapters == 'true'
+        # A venv is tied to its interpreter, so the cache key carries the exact
+        # Python the runner image ships.
+        run: echo "python=$(python3 -c 'import sys; print(sys.version.split()[0])')" >> "$GITHUB_OUTPUT"
+      - name: Restore the test environment
         if: steps.scope.outputs.controller != 'none' || steps.scope.outputs.adapters == 'true'
         # The runner's cache server is on ci-box (vapula-ci-01.yaml cache.host,
-        # proxy port 8092). A miss or an unreachable cache only costs the
-        # download; pip installs from the index as before (vap-v81m).
+        # proxy port 8092). Caching downloaded wheels alone saved nothing: the
+        # time goes to building the venv, so the built venv is cached. No
+        # restore-keys: a venv for other requirements would carry stale
+        # packages. A miss or an unreachable cache builds it as before (vap-v81m).
         uses: actions/cache@v4
         with:
-          path: ~/.cache/pip
-          key: pip-${{ runner.os }}-${{ hashFiles('controller/*requirements.txt') }}
-          restore-keys: pip-${{ runner.os }}-
+          path: ~/.cache/vapula-ci-venv
+          key: venv-${{ runner.os }}-py${{ steps.env.outputs.python }}-${{ hashFiles('controller/*requirements.txt') }}
       - name: Install test dependencies
         if: steps.scope.outputs.controller != 'none' || steps.scope.outputs.adapters == 'true'
         # The runner image (Ubuntu 24.04) ships Python 3.12; setup-python fails on it.
+        # A restored venv that cannot run is rebuilt rather than trusted.
         run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet -r controller/vapula-requirements.txt \
-            -r controller/ci-requirements.txt
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          venv="$HOME/.cache/vapula-ci-venv"
+          if ! "$venv/bin/python" -c "import pytest, xdist" 2>/dev/null; then
+            rm -rf "$venv"
+            python3 -m venv "$venv"
+            "$venv/bin/pip" install --quiet -r controller/vapula-requirements.txt \
+              -r controller/ci-requirements.txt
+          fi
+          echo "$venv/bin" >> "$GITHUB_PATH"
       - name: Give git an identity
         # Tests make real commits; a fresh runner has no user.name/email.
         run: |
