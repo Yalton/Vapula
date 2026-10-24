@@ -45,6 +45,11 @@ jobs:
         # exists makes them skip here.
         env:
           FLEET_AGENT_IMAGE: ci-has-no-fleet-worker-image
+          # The vapula-ci runner mounts a 4 GB tmpfs at /tmp in job containers
+          # because ci-box's disk is slow; without TMPDIR, conftest.py would put
+          # the run under disk-backed /var/tmp instead (vap-k4c8). A full -n 8
+          # run peaks near 125 MB, and the container goes with the job.
+          TMPDIR: /tmp
           TESTS: ${{ steps.scope.outputs.controller == 'some' && steps.scope.outputs.controller_tests || 'tests' }}
         # loadgroup keeps each module on one worker (module-level setup and
         # patches stay in one process) except the few conftest.py lets split.
