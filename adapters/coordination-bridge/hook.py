@@ -25,8 +25,10 @@ import hashlib
 import json
 import os
 import re
+import select
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -75,6 +77,13 @@ CODEX_QUEUE_TIMEOUT = 10
 CODEX_BIN_ENV = "VAPULA_CODEX_BIN"  # The codex executable for `codex queue`; default from PATH.
 THREAD_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z_.:-]{0,127}")
 SHORT_RUNTIME = {"claude-code": "claude", "antigravity": "agy"}
+# A watcher without a .watcher marker runs code from before reload; hooks replace it once it
+# has run this long and the installed code has been in place this long (a watcher that can
+# reload does so within about 2 * CODE_CHECK_SECONDS).
+OLD_WATCHER_SECONDS = 60
+OLD_WATCHER_EXIT_WAIT = 3  # Seconds to wait for a stopped old watcher to exit.
+DAEMON_CHECK_SECONDS = 15  # How often a Codex daemon thread's watcher looks for connected front ends.
+DAEMON_ORPHAN_SECONDS = 60  # No front end on the daemon this long, while idle: presence ends.
 
 
 def process_record(pid):
@@ -258,6 +267,11 @@ def begin(runtime, event):
         bridge.save_state(path.with_suffix(".push"), target)
     else:
         path.with_suffix(".push").unlink(missing_ok=True)
+    replace_old_watcher(path)  # Otherwise it keeps the lock and the new watcher exits at once.
+    start_watcher(path)
+
+
+def start_watcher(path):
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "watch", str(path)],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True, close_fds=True)
@@ -291,7 +305,9 @@ def push_target(runtime, event, pid):
     if runtime == "codex":
         thread = event.get("session_id")
         if isinstance(thread, str) and THREAD_ID.fullmatch(thread) and codex_daemon(pid):
-            return {"codexThread": thread}
+            cwd = event.get("cwd")
+            return {"codexThread": thread, "daemonPid": pid,
+                    **({"cwd": cwd} if isinstance(cwd, str) and os.path.isabs(cwd) else {})}
     return {}
 
 
@@ -318,6 +334,8 @@ def end(runtime, event):
 def mark(runtime, event, status):
     if path := own_state(runtime, event):
         bridge.save_state(path.with_suffix(".status"), {"status": status})
+        if replace_old_watcher(path):
+            start_watcher(path)
 
 
 def bd_commands(command):
@@ -519,6 +537,108 @@ def open_lock(lock_path):
     return lock_path.open("a+")
 
 
+# Old watchers ---------------------------------------------------------------
+#
+# A watcher started by a hook from before CodeWatch never reloads, so it never
+# reads mail. Every watcher since this code writes .watcher ({"pid"}) next to
+# the state; a hook that finds a watcher for its state file without one stops
+# it and starts a new one.
+
+
+def process_argv(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+    except OSError:
+        return None
+
+
+def watcher_command(pid, path):
+    """Whether *pid* is this user's `PYTHON .../hook.py watch PATH` for the state file *path*."""
+    try:
+        if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+            return False
+    except OSError:
+        return False
+    argv = process_argv(pid)
+    return (argv is not None and len(argv) == 4 and Path(os.fsdecode(argv[1])).name == "hook.py"
+            and argv[2] == b"watch" and os.fsdecode(argv[3]) == str(path))
+
+
+def process_age(pid):
+    """Seconds since *pid* started, or None."""
+    record = process_record(pid)
+    try:
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        return uptime - int(record[1]) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
+
+
+def code_settled():
+    """Whether the installed code has stayed unchanged for OLD_WATCHER_SECONDS."""
+    try:
+        changed = max(file.stat().st_mtime for file in code_files())
+    except OSError:
+        return False
+    return time.time() - changed >= OLD_WATCHER_SECONDS
+
+
+def old_watchers(path):
+    """Pids of watchers for *path* that run code from before the .watcher marker."""
+    pid = read_json(path.with_suffix(".watcher")).get("pid")
+    if isinstance(pid, int) and watcher_command(pid, path):
+        return []  # The current watcher can reload itself.
+    found = []
+    for entry in os.listdir("/proc"):
+        if entry.isdigit() and int(entry) != os.getpid() and watcher_command(int(entry), path):
+            age = process_age(int(entry))
+            if age is not None and age >= OLD_WATCHER_SECONDS:
+                found.append(int(entry))
+    return found
+
+
+def stop_watcher(pid, path):
+    """SIGTERM *pid* if it is still the watcher for *path*; return whether it exited.
+
+    The pidfd pins the process, so the check and the signal cannot reach a
+    reused pid. No watcher ever handled SIGTERM, so it ends without its
+    cleanup: the state file and its lease stay for the replacement.
+    """
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return False
+    try:
+        if not watcher_command(pid, path):
+            return False
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        exited = select.poll()
+        exited.register(fd, select.POLLIN)
+        return bool(exited.poll(OLD_WATCHER_EXIT_WAIT * 1000))
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def replace_old_watcher(path):
+    """Stop an old watcher for *path*; return whether one exited, so a new one can start.
+
+    Waits until the installed code has settled, since a watcher that can
+    reload picks it up on its own; and holds .maillock, so no delivery is cut
+    short.
+    """
+    if not path.exists() or not code_settled():
+        return False
+    pids = old_watchers(path)
+    if not pids:
+        return False
+    with DeliveryLock(path) as lock:
+        if not lock.held:
+            return False
+        return any([stop_watcher(pid, path) for pid in pids])
+
+
 def owner_directory(state):
     try:
         return os.readlink(f"/proc/{state['ownerPid']}/cwd")
@@ -615,7 +735,7 @@ def local_time(epoch):
 # Mail ---------------------------------------------------------------------
 #
 # Files next to the state, all private:
-#   .push      written by SessionStart: {"socket", "token"} or {"codexThread"}
+#   .push      written by SessionStart: {"socket", "token"} or {"codexThread", "daemonPid", "cwd"}
 #   .mail      the unread flag: {"unread": N}; no file or 0 means no network call
 #   .seen      ids already handed to the model, so neither path repeats one
 #   .maillock  held by whichever of the watcher or a hook is delivering
@@ -786,13 +906,133 @@ def codex_bin():
     return os.environ.get(CODEX_BIN_ENV) or shutil.which("codex") or "codex"
 
 
+def unix_socket_table():
+    """`ss -xpH`: this user's Unix sockets with the processes holding them, or None."""
+    try:
+        return subprocess.run([shutil.which("ss") or "ss", "-xpH"], text=True, capture_output=True, check=True,
+                              timeout=3, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def front_end(pid):
+    """(pid, argv, cwd) of the Codex front end behind a daemon connection from *pid*, or None.
+
+    `codex app-server proxy` stands for its parent; `codex queue --thread`
+    (this watcher's own push), helpers and other servers are no front end.
+    """
+    for _hop in range(2):
+        record = process_record(pid)
+        argv = process_argv(pid)
+        if record is None or argv is None or record[2] != "codex":
+            return None
+        words = argv[1:]
+        if b"app-server" in words[:2] and b"proxy" in words:
+            pid = record[0]
+            continue
+        if b"app-server" in words[:2] or b"exec-server" in words[:2] or (b"queue" in words and b"--thread" in words):
+            return None
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = None
+        return pid, argv, cwd
+    return None
+
+
+def daemon_clients(daemon_pid):
+    """The Codex front ends connected to the app-server daemon *daemon_pid*, or None if unknown.
+
+    The app-server protocol has no way to ask who is attached to a thread:
+    a thread stays loaded after its last client disconnects or unsubscribes
+    (Codex 0.164.0). So this reads the socket table: the daemon's accepted
+    connections carry the listening path, and their peers belong to clients.
+    """
+    if not isinstance(daemon_pid, int):
+        return None
+    table = unix_socket_table()
+    if table is None:
+        return None
+    rows = []
+    for line in table.splitlines():
+        fields = line.split(None, 8)  # netid state recv-q send-q local inode peer peer-inode users
+        if len(fields) == 9 and fields[1] == "ESTAB":
+            rows.append((fields[4], fields[5], fields[7], {int(p) for p in re.findall(r"pid=(\d+),", fields[8])}))
+    peers = {peer for local, _inode, peer, pids in rows if local != "*" and daemon_pid in pids}
+    clients = {}
+    for _local, inode, _peer, pids in rows:
+        if inode in peers:
+            for pid in pids - {daemon_pid}:
+                if found := front_end(pid):
+                    clients[found[0]] = found
+    return list(clients.values())
+
+
+def codex_client_attached(target):
+    """Whether a front end on the daemon shows this target's thread: its id in argv, or its directory.
+
+    A target recorded before daemonPid existed is assumed attached, as before.
+    """
+    if "daemonPid" not in target:
+        return True
+    clients = daemon_clients(target["daemonPid"])
+    if not clients:
+        return False
+    thread = target["codexThread"].encode()
+    cwd = target.get("cwd")
+    cwd = os.path.realpath(cwd) if isinstance(cwd, str) and cwd else None
+    return any(thread in argv or (cwd and directory == cwd) for _pid, argv, directory in clients)
+
+
+class DaemonPresence:
+    """End a Codex daemon thread's presence once no front end is connected to the daemon.
+
+    Hooks for a daemon thread run under the daemon, so the owner pid the
+    watcher follows is the daemon's and outlives every TUI. Which thread a
+    connected TUI shows cannot be told, so presence ends only when none is
+    connected for DAEMON_ORPHAN_SECONDS while the thread is idle (a turn
+    started by `codex queue` runs with no TUI and is still the session at work).
+    """
+
+    def __init__(self, state, log):
+        owner = state.get("ownerPid")
+        self.pid = owner if state.get("runtime") == "codex" and isinstance(owner, int) and codex_daemon(owner) \
+            else None
+        self.log = log
+        self.next_check = time.monotonic() + DAEMON_CHECK_SECONDS
+        self.empty_since = None
+
+    def orphaned(self, status):
+        if self.pid is None or time.monotonic() < self.next_check:
+            return False
+        self.next_check = time.monotonic() + DAEMON_CHECK_SECONDS
+        clients = daemon_clients(self.pid)
+        if clients is None or clients or status != "idle":
+            self.empty_since = None
+            return False
+        now = time.monotonic()
+        if self.empty_since is None:
+            self.empty_since = now
+        if now - self.empty_since < DAEMON_ORPHAN_SECONDS:
+            return False
+        self.log("no Codex front end has been connected to the app-server daemon for "
+                 f"{DAEMON_ORPHAN_SECONDS} s; ending presence")
+        return True
+
+
 def push_codex(target, text):
-    """Queue *text* on a Codex daemon thread: it starts a turn if the thread is idle."""
+    """Queue *text* on a Codex daemon thread: it starts a turn if the thread is idle.
+
+    Only while a front end shows the thread: on a thread nobody is attached to,
+    the queued message would start a turn no one sees.
+    """
     thread = target.get("codexThread")
     if not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
         return False
     if len(text.encode("utf-8", "replace")) > CODEX_ARG_MAX:
         return False  # Would fail with E2BIG; the hook delivers it instead.
+    if not codex_client_attached(target):
+        return False
     try:
         done = subprocess.run([codex_bin(), "queue", "--thread", thread, "--message", text],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -1059,16 +1299,20 @@ def watch(path):
         code = CodeWatch(log)
         repos = RepoWatch(state, log)
         mail = MailWatch(path, state, log)
+        daemon = DaemonPresence(state, log)
         reload = False
         reported = None
         reported_bead = ""
         try:
+            bridge.save_state(path.with_suffix(".watcher"), {"pid": os.getpid()})  # Code that can reload.
             while live(state) and not stop.exists():
                 reload = code.changed() or reload
                 if reload and not mail.busy():  # Never exec in the middle of a delivery.
                     reexec(path, lock, state, log)
                     reload = False
                 status = current_status(status_path)
+                if daemon.orphaned(status):
+                    break
                 bead = current_bead(bead_path)
                 mail.poll(url, state, status)  # Off this thread: never delays a heartbeat.
                 if time.monotonic() < next_heartbeat and status == reported and bead == reported_bead:
@@ -1117,7 +1361,7 @@ def watch(path):
             log_path.unlink(missing_ok=True)
             # .maillock stays, like .lock: a hook may still hold it, and a new
             # file would let a second delivery start beside that one.
-            for suffix in (".push", ".mail", ".seen"):
+            for suffix in (".push", ".mail", ".seen", ".watcher"):
                 path.with_suffix(suffix).unlink(missing_ok=True)
 
 

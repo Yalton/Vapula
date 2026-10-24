@@ -632,5 +632,93 @@ class HookTests(unittest.TestCase):
             self.assertEqual(state["sessionToken"], "t")
 
 
+    # Watchers from before code reload -------------------------------------------
+
+    def fake_watcher(self, path, lock=True):
+        """A process whose argv is `PYTHON .../hook.py watch PATH`, like a watcher from older code.
+
+        It holds the session lock, as a real one does, and writes .ready once it does.
+        """
+        script = self.root / "old" / "hook.py"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text("import fcntl, sys, time\nfrom pathlib import Path\n"
+                          "state = Path(sys.argv[2])\n"
+                          + ("held = state.with_suffix('.lock').open('a+')\nfcntl.flock(held, fcntl.LOCK_EX)\n"
+                             if lock else "")
+                          + "state.with_suffix('.ready').touch()\ntime.sleep(60)\n")
+        child = subprocess.Popen([sys.executable, str(script), "watch", str(path)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.until(lambda: path.with_suffix(".ready").exists())
+        path.with_suffix(".ready").unlink()
+        return child
+
+    def test_hook_replaces_a_watcher_from_before_reload_and_keeps_its_lease(self):
+        path = self.owned_state("old-code", sessionId="cs-123", sessionToken="session-secret", beadsDatabase=None)
+        old = self.fake_watcher(path)
+        owner = (os.getpid(), hook.process_record(os.getpid())[1])
+        marker = path.with_suffix(".watcher")
+        self.addCleanup(lambda: path.with_suffix(".stop").touch() if path.exists() else None)
+        with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=owner), \
+             patch.object(hook, "OLD_WATCHER_SECONDS", 0):
+            hook.mark("claude-code", {"session_id": "old-code"}, "working")
+            self.assertEqual(old.wait(timeout=5), -15)  # SIGTERM: no cleanup, so the state stays.
+            self.until(lambda: [e[1].get("status") for e in self.events if e[0] == "heartbeat"][-1:] == ["working"])
+            # The new watcher heartbeats on the old lease and marks itself.
+            self.assertNotIn("register", [e[0] for e in self.events])
+            self.until(marker.exists)
+            current = json.loads(marker.read_text())["pid"]
+            self.assertNotEqual(current, old.pid)
+            hook.mark("claude-code", {"session_id": "old-code"}, "idle")
+            self.assertFalse(hook.replace_old_watcher(path))
+            self.assertEqual(json.loads(marker.read_text())["pid"], current)
+            path.with_suffix(".stop").touch()
+            self.until(lambda: not path.exists())
+        self.assertFalse(marker.exists())
+
+    def test_old_watcher_replacement_never_touches_other_processes(self):
+        path = self.owned_state("others", beadsDatabase=None)
+        with patch.dict(os.environ, self.env):
+            other_path = hook.state_path("claude-code", "someone-else", os.getpid())
+        bridge.save_state(other_path, {"ownerPid": 1})
+        other = self.fake_watcher(other_path)  # Same command, another state file.
+        sleeper = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        with patch.object(hook, "OLD_WATCHER_SECONDS", 0):
+            self.assertFalse(hook.replace_old_watcher(path))
+        young = self.fake_watcher(path)
+        # Too young to be from old code (it may be a watcher that has not marked itself yet).
+        with patch.object(hook, "code_settled", return_value=True):
+            self.assertFalse(hook.replace_old_watcher(path))
+        with patch.object(hook, "OLD_WATCHER_SECONDS", 0):
+            # A marked watcher can reload itself, so it is left alone.
+            bridge.save_state(path.with_suffix(".watcher"), {"pid": young.pid})
+            self.assertFalse(hook.replace_old_watcher(path))
+            path.with_suffix(".watcher").unlink()
+            # Installed code that just changed: a watcher that can reload is about to.
+            with patch.object(hook, "code_settled", return_value=False):
+                self.assertFalse(hook.replace_old_watcher(path))
+            # A delivery in progress is never cut short.
+            with path.with_suffix(".maillock").open("a+") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                self.assertFalse(hook.replace_old_watcher(path))
+        self.assertEqual((other.poll(), sleeper.poll(), young.poll()), (None, None, None))
+        with patch.object(hook, "OLD_WATCHER_SECONDS", 0):
+            self.assertTrue(hook.replace_old_watcher(path))
+        self.assertEqual(young.wait(timeout=5), -15)
+        self.assertEqual((other.poll(), sleeper.poll()), (None, None))
+        self.assertTrue(path.exists())
+
+    def test_code_settles_only_after_the_old_watcher_window(self):
+        files = self.installed_copy()
+        with patch.object(hook, "code_files", return_value=files):
+            self.assertFalse(hook.code_settled())
+            for file in files:
+                os.utime(file, (time.time() - hook.OLD_WATCHER_SECONDS - 1,) * 2)
+            self.assertTrue(hook.code_settled())
+
+
 if __name__ == "__main__":
     unittest.main()
