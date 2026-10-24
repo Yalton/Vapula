@@ -11,13 +11,14 @@ test("connected agents are separate from named contacts and follow the live rost
     lastHeartbeatAt: 1000, expiresAt: 1030,
   }));
   await page.route("**/api/coordination/agents", (route) => route.fulfill({ json: rows }));
+  const none = { inProgress: 0, ready: 0, readyByPriority: {} };
   await page.route("**/api/coordination/beads", (route) => route.fulfill({ json: { repositories: [
-    { repository: "yalt/repo-a", state: "ok",
+    { repository: "yalt/repo-a", state: "ok", counts: { inProgress: 1, ready: 1, readyByPriority: { P1: 1 } },
       ready: [{ beadId: "repo-a-1", title: "Parse headers", status: "open", assignee: null, priority: 1 }],
       inProgress: [{ beadId: "repo-a-2", title: "Fix lexer", status: "in_progress", assignee: "alice", priority: 2 }] },
-    { repository: "yalt/repo-b", state: "unavailable", ready: [], inProgress: [] },
-    { repository: "yalt/repo-c", state: "not-enrolled", ready: [], inProgress: [] },
-    { repository: "yalt/repo-d", state: "conflict", ready: [], inProgress: [], databases: ["one", "two"] },
+    { repository: "yalt/repo-b", state: "unavailable", counts: none, ready: [], inProgress: [] },
+    { repository: "yalt/repo-c", state: "not-enrolled", counts: none, ready: [], inProgress: [] },
+    { repository: "yalt/repo-d", state: "conflict", counts: none, ready: [], inProgress: [], databases: ["one", "two"] },
   ] } }));
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");
@@ -31,6 +32,9 @@ test("connected agents are separate from named contacts and follow the live rost
   }
   await expect(page.getByText("same-principal", { exact: true })).toHaveCount(3);
   const repoA = page.getByRole("region", { name: "yalt/repo-a" });
+  await expect(repoA.getByRole("button", { name: /In progress 1 · Ready 1/ })).toContainText("P1 1");
+  await expect(repoA.getByText("Ready (1)")).toHaveCount(0);
+  await repoA.getByRole("button", { name: /In progress 1 · Ready 1/ }).click();
   await expect(repoA.getByText("Ready (1)")).toBeVisible();
   await expect(repoA.getByText("In progress (1)")).toBeVisible();
   await expect(repoA.getByRole("listitem").filter({ hasText: "repo-a-2" })).toContainText("alice");
@@ -40,6 +44,8 @@ test("connected agents are separate from named contacts and follow the live rost
   await expect(page.getByRole("region", { name: "yalt/repo-d" })).toContainText("different Beads databases: one, two");
   await expect(page.getByText("Working on: vap-123")).toContainText("reported");
   await expect(page.getByText("opencode 2.0.32 · gemini · model")).toBeVisible();
+  await expect(page.locator("article").first().getByText("Capabilities")).toBeHidden();
+  await page.locator("article").first().locator("summary").click();
   await expect(page.locator("article").first().getByText("Capabilities")).toContainText("adapter reported");
   await expect(page.getByRole("navigation", { name: "Agents" }).getByRole("button", { name: /Forge/ })).toBeVisible();
   rows = rows.filter((row) => row.sessionId !== "cs-1");
@@ -52,4 +58,53 @@ test("connected agents are separate from named contacts and follow the live rost
   expect(roster).not.toBeNull();
   expect(roster!.x).toBeGreaterThan(navigation!.x);
   expect(roster!.y).toBeLessThan(navigation!.y + navigation!.height);
+});
+
+test("a busy repository shows a summary, the top ready beads and a searchable full list", async ({ page }) => {
+  const bead = (n: number, priority: number | null) => ({ beadId: `big-${n}`, title: `Task number ${n}`, status: "open", assignee: null, priority });
+  const ready = Array.from({ length: 60 }, (_, n) => bead(n, n % 3));
+  ready.sort((a, b) => (a.priority ?? 9) - (b.priority ?? 9));
+  let claimed: string | null = null;
+  await page.route("**/api/coordination/agents", (route) => route.fulfill({ json: [{
+    sessionId: "cs-1", agentId: "worker", runtime: "claude-code", model: { provider: "anthropic", id: "opus" },
+    repository: "yalt/big", status: "idle", beadId: claimed, currentWorkVerified: false,
+    capabilities: { supportsSafePause: true }, lastHeartbeatAt: 1000, expiresAt: 1030 }] }));
+  await page.route("**/api/coordination/beads**", (route) => {
+    const url = new URL(route.request().url());
+    const all = url.searchParams.get("all") === "1" && url.searchParams.get("repo") === "yalt/big";
+    return route.fulfill({ json: { repositories: [{ repository: "yalt/big", state: "ok",
+      counts: { inProgress: 1, ready: 60, readyByPriority: { P0: 20, P1: 20, P2: 20 } },
+      ready: all ? ready : ready.slice(0, 5),
+      inProgress: [{ beadId: "big-ip", title: "Under way", status: "in_progress", assignee: "bob", priority: 1 }] }] } });
+  });
+  await page.goto("/");
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Connected agents" }).click();
+  const repo = page.getByRole("region", { name: "yalt/big" });
+  const summary = repo.getByRole("button", { name: /In progress 1 · Ready 60/ });
+  await expect(summary).toContainText("P0 20 · P1 20 · P2 20");
+  await expect(summary).toHaveAttribute("aria-expanded", "false");
+  await expect(repo.getByRole("listitem")).toHaveCount(0);
+  await summary.click();
+  await expect(repo.getByRole("listitem")).toHaveCount(6);
+  await expect(repo.getByRole("listitem").first()).toContainText("big-ip");
+  // The expanded group is remembered for this viewer.
+  await page.reload();
+  await page.getByRole("button", { name: "Connected agents" }).click();
+  await expect(repo.getByRole("listitem")).toHaveCount(6);
+  // A bead a session claims leaves Ready as soon as the roster says so, before the next Beads poll.
+  claimed = "big-0";
+  await expect(repo.locator("article")).toContainText("idle · claimed big-0", { timeout: 8000 });
+  await expect(repo.getByRole("listitem").filter({ hasText: "big-0" })).toHaveCount(0);
+  await expect(repo.getByRole("button", { name: /In progress 1 · Ready 59/ })).toContainText("P0 19");
+  await repo.getByRole("button", { name: "Show all (59)" }).click();
+  const list = repo.getByRole("list", { name: "yalt/big all ready beads" });
+  await expect(list.getByRole("listitem")).toHaveCount(59);
+  await repo.getByLabel("Filter yalt/big ready beads by priority").selectOption("P1");
+  await expect(list.getByRole("listitem")).toHaveCount(20);
+  await repo.getByLabel("Search yalt/big ready beads").fill("number 4");
+  await expect(list.getByRole("listitem")).toHaveCount(5);
+  await repo.getByLabel("Search yalt/big ready beads").fill("big-55");
+  await expect(list.getByRole("listitem")).toHaveCount(1);
 });

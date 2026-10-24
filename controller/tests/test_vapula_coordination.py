@@ -545,6 +545,9 @@ class PresenceTests(unittest.TestCase):
                        capture_output=True, text=True, check=True, timeout=30)
 
 
+NO_COUNTS = {"inProgress": 0, "ready": 0, "readyByPriority": {}}
+
+
 class SharedBeadsApiTests(unittest.TestCase):
     call = PresenceTests.call
     register = PresenceTests.register
@@ -577,8 +580,9 @@ class SharedBeadsApiTests(unittest.TestCase):
             status, body = self.call("GET", "/api/coordination/beads", cookie=True)
         self.assertEqual(status, 200)
         self.assertEqual(body["repositories"], [
-            {"repository": "yalt/other", "state": "not-enrolled", "ready": [], "inProgress": []},
+            {"repository": "yalt/other", "state": "not-enrolled", "counts": NO_COUNTS, "ready": [], "inProgress": []},
             {"repository": "yalt/watchtower", "state": "ok",
+             "counts": {"inProgress": 1, "ready": 1, "readyByPriority": {"P1": 1}},
              "ready": [{"beadId": "watchtower-1", "title": "Parser", "status": "open",
                         "assignee": None, "priority": 1}],
              "inProgress": [{"beadId": "watchtower-2", "title": "Lexer", "status": "in_progress",
@@ -593,8 +597,8 @@ class SharedBeadsApiTests(unittest.TestCase):
                                (server.server_beads.NotEnrolled, "not-enrolled")):
             with patch("vapula.server.server_beads.run_existing_json", side_effect=failure):
                 self.assertEqual(self.call("GET", "/api/coordination/beads", cookie=True)[1]["repositories"],
-                                 [{"repository": "yalt/watchtower", "state": state, "ready": [],
-                                   "inProgress": []}])
+                                 [{"repository": "yalt/watchtower", "state": state, "counts": NO_COUNTS,
+                                   "ready": [], "inProgress": []}])
         with patch("vapula.server.server_beads.run_existing_json", return_value=[{"title": "no id"}]):
             self.assertEqual(self.call("GET", "/api/coordination/beads", cookie=True)[1]
                              ["repositories"][0]["state"], "unavailable")
@@ -610,7 +614,8 @@ class SharedBeadsApiTests(unittest.TestCase):
                                        body(instance, database))[0], 201)
         with patch("vapula.server.server_beads.run_existing_json", return_value=[]) as read:
             repos = self.call("GET", "/api/coordination/beads", cookie=True)[1]["repositories"]
-        self.assertEqual(repos, [{"repository": "yalt/watchtower", "state": "ok", "ready": [], "inProgress": []}])
+        self.assertEqual(repos, [{"repository": "yalt/watchtower", "state": "ok", "counts": NO_COUNTS,
+                                  "ready": [], "inProgress": []}])
         self.assertEqual({call.args[0] for call in read.call_args_list}, {"watchtower"})
         # A reported database that does not exist on the shared server is not trusted.
         with patch("vapula.server.server_beads.run_existing_json", side_effect=server.server_beads.NotEnrolled):
@@ -621,8 +626,37 @@ class SharedBeadsApiTests(unittest.TestCase):
         with patch("vapula.server.server_beads.run_existing_json") as read:
             repos = self.call("GET", "/api/coordination/beads", cookie=True)[1]["repositories"]
         read.assert_not_called()
-        self.assertEqual(repos, [{"repository": "yalt/watchtower", "state": "conflict", "ready": [],
+        self.assertEqual(repos, [{"repository": "yalt/watchtower", "state": "conflict", "counts": NO_COUNTS, "ready": [],
                                   "inProgress": [], "databases": ["other", "watchtower"]}])
+
+    def test_owner_beads_send_counts_and_top_ready_and_one_repository_in_full(self):
+        _, owner = self.register("owner")
+        self.call("POST", f'/api/v1/coordination/sessions/{owner["sessionId"]}/heartbeat', owner["sessionToken"],
+                  {"status": "idle", "beadId": "w-claimed"})
+        ready = [{"id": f"w-{n}", "title": f"Task {n}", "status": "open", "priority": n % 4} for n in range(12)]
+        ready += [{"id": "w-claimed", "title": "Taken", "status": "open", "priority": 0},
+                  {"id": "w-none", "title": "Unranked", "status": "open"}]
+        working = [{"id": f"w-ip{n}", "title": "Busy", "status": "in_progress", "priority": 2} for n in range(7)]
+        bd = lambda database, args: ready if args[0] == "ready" else working
+        with patch("vapula.server.server_beads.run_existing_json", side_effect=bd):
+            repo = self.call("GET", "/api/coordination/beads", cookie=True)[1]["repositories"][0]
+            self.assertEqual(repo["counts"], {"inProgress": 7, "ready": 13,
+                                              "readyByPriority": {"P0": 3, "P1": 3, "P2": 3, "P3": 3, "none": 1}})
+            self.assertEqual([b["beadId"] for b in repo["ready"]], ["w-0", "w-4", "w-8", "w-1", "w-5"])
+            self.assertEqual(len(repo["inProgress"]), 7)
+            self.assertEqual(len(self.call("GET", "/api/coordination/beads?ready=2", cookie=True)[1]
+                                 ["repositories"][0]["ready"]), 2)
+            # all=1 needs a repository: the page asks for one list in full, never every list.
+            self.assertEqual(len(self.call("GET", "/api/coordination/beads?all=1", cookie=True)[1]
+                                 ["repositories"][0]["ready"]), 5)
+            status, body = self.call("GET", "/api/coordination/beads?repo=yalt/watchtower&all=1", cookie=True)
+            self.assertEqual(status, 200)
+            self.assertEqual([b["beadId"] for b in body["repositories"][0]["ready"]][-1], "w-none")
+            self.assertEqual(len(body["repositories"]), 1)
+            self.assertEqual(len(body["repositories"][0]["ready"]), 13)
+            self.assertEqual(self.call("GET", "/api/coordination/beads?repo=yalt/other&all=1", cookie=True)[0], 404)
+            for bad in ("x", "-1", "101"):
+                self.assertEqual(self.call("GET", f"/api/coordination/beads?ready={bad}", cookie=True)[0], 400)
 
     def test_fleet_enrollment_wins_over_a_reported_database(self):
         self.call("POST", "/api/v1/coordination/sessions", PRINCIPAL_TOKEN, {

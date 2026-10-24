@@ -46,6 +46,8 @@ WORKER_CONNECTIONS = 32  # worker connections served at once; more are answered 
 WORKER_LINGER = 2  # seconds a closing worker connection's unread input is drained
 WORKER_REFUSALS = 16  # 503 refusals draining at once; more are closed outright
 JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refused again
+COORD_READY_DEFAULT = 5  # ready Beads per repository on the Connected agents page; ?repo=&all=1 lists the rest
+COORD_READY_MAX = 100
 JOB_LIST_LIMIT = 100
 LIVE_STATES = {"starting", "planning", "running"}
 # States in which some worker is busy on the thread, team states included.
@@ -288,24 +290,38 @@ class App:
         return self._json(200, [self._coord_public(row) for row in self._coord_owner_live()])
 
     def _coord_owner_beads(self, payload=None, query=None):
-        """Ready and in-progress Beads for each repository a connected agent is in."""
+        """Bead counts, all in-progress and the top ?ready=N (default 5) ready Beads per connected repository.
+
+        ?repo=OWNER/NAME limits it to that repository and &all=1 returns its whole ready list. A Bead a
+        live session reports working on is left out of Ready, as the card already shows it.
+        """
         if not self.cfg.coordination.enabled:
             return self._json(404, {"error": "not found"})
-        reported = {}
+        query = query or {}
+        limit, only = (query.get("ready") or [str(COORD_READY_DEFAULT)])[0], (query.get("repo") or [""])[0]
+        if not limit.isdigit() or int(limit) > COORD_READY_MAX:
+            return self._json(400, {"error": f"ready must be 0-{COORD_READY_MAX}"})
+        limit = None if (query.get("all") or [""])[0] in ("1", "true") and only else int(limit)
+        reported, claimed = {}, {}
         for row in self._coord_owner_live():
             if row["repo"]:
                 reported.setdefault(row["repo"], set()).update([row["beads_database"]] if row["beads_database"] else [])
-        return self._json(200, {"repositories": [self._coord_repo_beads(repo, reported[repo])
-                                                 for repo in sorted(reported)]})
+                claimed.setdefault(row["repo"], set()).update([row["bead_id"]] if row["bead_id"] else [])
+        if only and only not in reported:
+            return self._json(404, {"error": "no connected session in that repository"})
+        return self._json(200, {"repositories": [self._coord_repo_beads(repo, reported[repo], limit, claimed[repo])
+                                                 for repo in sorted(reported) if not only or repo == only]})
 
-    def _coord_repo_beads(self, repo, reported=()):
+    def _coord_repo_beads(self, repo, reported=(), limit=COORD_READY_DEFAULT, claimed=()):
         """One repository's remaining Beads; a read failure is reported, never an empty list.
 
         The database is the fleet enrollment's, else the one the repository's
         live sessions report, which must exist on the shared server. Sessions
         that disagree are shown as a conflict, never resolved by a guess.
+        Ready is sorted by priority and cut to limit (None for all); counts cover the whole list.
         """
-        view = {"repository": repo, "state": "ok", "ready": [], "inProgress": []}
+        view = {"repository": repo, "state": "ok", "counts": {"inProgress": 0, "ready": 0, "readyByPriority": {}},
+                "ready": [], "inProgress": []}
         try:
             settings = self.engine.git.settings(repo)
             database = project.beads_database(settings) if isinstance(settings, dict) else None
@@ -326,7 +342,14 @@ class App:
                                                  for row in rows) for rows in (ready, working)):
             return {**view, "state": "unavailable"}
         bead = lambda row: {**self._coord_bead_view(row), "priority": row.get("priority")}
-        return {**view, "ready": [bead(row) for row in ready], "inProgress": [bead(row) for row in working]}
+        rank = lambda row: (not isinstance(row.get("priority"), int), row.get("priority") or 0)
+        ready = sorted((row for row in ready if row["id"] not in claimed), key=rank)
+        by_priority = {}
+        for row in ready:
+            key = f"P{row['priority']}" if isinstance(row.get("priority"), int) else "none"
+            by_priority[key] = by_priority.get(key, 0) + 1
+        return {**view, "counts": {"inProgress": len(working), "ready": len(ready), "readyByPriority": by_priority},
+                "ready": [bead(row) for row in ready[:limit]], "inProgress": [bead(row) for row in working]}
 
     @staticmethod
     def _coord_bearer(headers):
