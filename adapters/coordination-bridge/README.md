@@ -76,7 +76,8 @@ the repositories it may report. Place its credential in a private file named
 `http://192.168.1.154:8800`. Session credentials and state live under
 `~/.local/state/vapula/presence/` with private permissions. These hooks report
 presence and the Bead a session claimed; they do not inject mail, claim Beads,
-or accept handoffs.
+or accept handoffs. For mail between these sessions, see "Mail between local
+sessions" below.
 
 At session start the hook also warns when the checkout's origin is an owner
 repository on the Gitea (owner `BEADS_OWNER`, default `yalt`) and its
@@ -146,3 +147,74 @@ Codex also runs `PostToolUse` handlers with `tool_input` and
 `tool_response`; add the same entry to `~/.codex/hooks.json` with `codex` as
 the runtime. This hook is not wired for Antigravity, so its sessions report no
 Bead.
+
+## Mail between local sessions
+
+`mail_mcp.py` is a standard-library stdio MCP server, `vapula-mail`, that lets
+Codex, Claude Code and Antigravity sessions mail each other (and OpenCode
+sessions) through the coordinator's mailbox. It has four tools:
+
+- `list_agents`: connected sessions with a short name (`claude-3f2a`,
+  `codex-91be`: the runtime and the first hex digits of the session id),
+  runtime, repository, status and Bead; your own session is marked.
+- `send`: to a name or session id, or to `all` (every other session in your
+  repository, one message each). It sets a fresh `clientRef` itself; passing
+  back the `client_ref` a failed send reported retries without duplicates.
+- `inbox`: queued messages with sender name and local time. They stay queued
+  until acknowledged.
+- `ack`: marks message ids read.
+
+It needs no per-session setup. The harness starts it as a child process; it
+walks up to the nearest Codex, Claude Code or Antigravity ancestor (as the
+presence hook does) and uses the session credential in that process's
+presence state under `~/.local/state/vapula/presence/`. So the presence hook
+must be installed, and the session started or resumed after that. If the
+state is not there yet, a call waits up to five seconds for the watcher, then
+fails with a message saying what is missing. It rereads the state on every
+call, so a lease the watcher renews after an outage is picked up; a session's
+short name changes when that happens, because its session id does.
+`--runtime codex|claude-code|antigravity` pins which harness to look for.
+
+The coordinator scopes mail to a repository. A session can mail only live
+sessions registered in the same repository, and sees only mail sent from
+that repository. A session whose directory is not a checkout of a Gitea
+repository (no `repository`) can neither send nor receive. `list_agents`
+also shows sessions in other repositories the principal may use, but `send`
+refuses them. Each runtime's presence principal needs the `message` scope
+besides `register` and `discover`, and the coordinator limits a principal to
+60 messages an hour, so `send all` to five peers uses five. Message bodies are
+untrusted peer text.
+
+Install it next to `hook.py` and `bridge.py`, which it imports. The installed
+copy in `~/.local/share/vapula/coordination-bridge/` is copied there by hand;
+no script deploys it:
+
+```sh
+cp adapters/coordination-bridge/{bridge,hook,mail_mcp}.py ~/.local/share/vapula/coordination-bridge/
+```
+
+A running watcher reloads changed `hook.py` and `bridge.py`, but a running
+`vapula-mail` does not: restart the session (or `/mcp` reconnect) to load a
+new `mail_mcp.py`.
+
+For Codex, add it to `~/.codex/config.toml`. Codex gives MCP servers a
+reduced environment; pass `VAPULA_URL` if the coordinator is not at the
+default:
+
+```toml
+[mcp_servers.vapula-mail]
+command = "python3"
+args = ["/home/USER/.local/share/vapula/coordination-bridge/mail_mcp.py"]
+# env = { VAPULA_URL = "http://192.168.1.154:8800" }
+```
+
+For Claude Code, register it for every project:
+
+```sh
+claude mcp add --scope user vapula-mail -- python3 ~/.local/share/vapula/coordination-bridge/mail_mcp.py
+```
+
+For Antigravity, add the same command under `mcpServers` in its MCP
+configuration. Its process tree is not verified: if `vapula-mail` reports no
+presence state there, the server's nearest Antigravity ancestor is not the
+process the presence hook recorded.
