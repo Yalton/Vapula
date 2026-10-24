@@ -151,10 +151,24 @@ def token_file(runtime):
     return os.environ.get("VAPULA_COORD_TOKEN_FILE", str(default))
 
 
+def start_message(runtime, warning):
+    """SessionStart output that puts *warning* in front of the user.
+
+    Claude Code and Codex show a top-level systemMessage to the user, not the
+    model. Antigravity has no field the user sees: an injected systemMessage
+    step reaches only the agent (as a SYSTEM_MESSAGE in its transcript), so
+    the step asks the agent to pass the warning on.
+    """
+    if runtime == "antigravity":
+        text = f"Before anything else, tell the user this warning: {warning}"
+        return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+    return {"systemMessage": warning}
+
+
 def begin(runtime, event):
     cwd = event.get("cwd") or next(iter(event.get("workspacePaths") or []), None)
-    if runtime == "claude-code" and (warning := embedded_beads_warning(cwd)):
-        print(json.dumps({"systemMessage": warning}))  # Shown to the user, not the model.
+    if warning := embedded_beads_warning(cwd):
+        print(json.dumps(start_message(runtime, warning)))
     session = session_id(runtime, event)
     owner = harness_process(runtime)
     if not session or not owner:

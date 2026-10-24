@@ -78,11 +78,13 @@ the repositories it may report. Place its credential in a private file named
 presence and the Bead a session claimed; they do not inject mail, claim Beads,
 or accept handoffs.
 
-At Claude Code session start the hook also shows the user a warning (a
-`systemMessage`, not model context) when the checkout's origin is an owner
+At session start the hook also warns when the checkout's origin is an owner
 repository on the Gitea (owner `BEADS_OWNER`, default `yalt`) and its
-`.beads/metadata.json` is not in server mode. See "Starting beads in a new
-repo" in `docs/beads.md`.
+`.beads/metadata.json` is not in server mode. Claude Code and Codex show the
+user the warning (a top-level `systemMessage`, not model context).
+Antigravity's SessionStart output has no field the user sees, so the hook
+injects a system message step asking the agent to pass the warning on. See
+"Starting beads in a new repo" in `docs/beads.md`.
 
 For Codex, add command handlers to the user `~/.codex/hooks.json` under
 `SessionStart` (matcher `startup|resume|fork`) and `SessionEnd`:

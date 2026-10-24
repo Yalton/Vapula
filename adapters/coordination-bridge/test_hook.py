@@ -270,17 +270,34 @@ class HookTests(unittest.TestCase):
             self.assertIsNone(hook.embedded_beads_warning(str(repo)))
         self.assertIsNone(hook.embedded_beads_warning(None))
 
-    def test_start_prints_the_embedded_warning_for_claude_code_only(self):
-        event = {"session_id": "s", "cwd": str(self.root)}
-        for runtime, expected in (("claude-code", 1), ("codex", 0)):
+    def test_start_prints_the_embedded_warning_in_each_harness_format(self):
+        # Claude Code and Codex show a top-level systemMessage to the user.
+        # Antigravity only takes injected steps, which reach the agent.
+        relay = "Before anything else, tell the user this warning: Beads: move it"
+        expected = {
+            "claude-code": {"systemMessage": "Beads: move it"},
+            "codex": {"systemMessage": "Beads: move it"},
+            "antigravity": {"injectSteps": [{"systemMessage": {"systemMessage": relay}}]},
+        }
+        for runtime, output in expected.items():
+            event = ({"conversationId": "s", "workspacePaths": [str(self.root)]} if runtime == "antigravity"
+                     else {"session_id": "s", "cwd": str(self.root)})
             out = io.StringIO()
-            with patch.object(hook, "embedded_beads_warning", return_value="Beads: move it"), \
+            with patch.object(hook, "embedded_beads_warning", return_value="Beads: move it") as warn, \
                  patch.object(hook, "harness_process", return_value=None), redirect_stdout(out):
                 hook.begin(runtime, event)
+            warn.assert_called_once_with(str(self.root))
             lines = out.getvalue().splitlines()
-            self.assertEqual(len(lines), expected, runtime)
-            if expected:
-                self.assertEqual(json.loads(lines[0]), {"systemMessage": "Beads: move it"})
+            self.assertEqual(len(lines), 1, runtime)
+            self.assertEqual(json.loads(lines[0]), output, runtime)
+
+    def test_start_prints_nothing_without_a_warning(self):
+        for runtime in hook.RUNTIMES:
+            out = io.StringIO()
+            with patch.object(hook, "embedded_beads_warning", return_value=None), \
+                 patch.object(hook, "harness_process", return_value=None), redirect_stdout(out):
+                hook.begin(runtime, {"session_id": "s", "cwd": str(self.root)})
+            self.assertEqual(out.getvalue(), "", runtime)
 
     def test_registration_sends_the_reported_beads_database(self):
         with patch.dict(os.environ, self.env):

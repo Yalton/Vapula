@@ -214,7 +214,7 @@ Every repo whose origin is the owner's Gitea (`gitea.example`, owner `yalt`) kee
 
 The PREFIX is also the server database name, and an existing database with that name is attached, not replaced. Pick one no other repo uses.
 
-Repos that already have an embedded workspace are flagged. The presence hook (`adapters/coordination-bridge/hook.py`) shows a warning at Claude Code session start when the checkout's origin is an owner repo and its `.beads/metadata.json` is not in server mode. It names the `beads-enroll` command to run; after that, bring the kept copy over with `beads-migrate` as in Step 4.
+Repos that already have an embedded workspace are flagged. The presence hook (`adapters/coordination-bridge/hook.py`) shows a warning at session start (Claude Code, Codex and Antigravity; Antigravity's agent relays it) when the checkout's origin is an owner repo and its `.beads/metadata.json` is not in server mode. It names the `beads-enroll` command to run; after that, bring the kept copy over with `beads-migrate` as in Step 4.
 
 ### Step 1: suite and docs
 
