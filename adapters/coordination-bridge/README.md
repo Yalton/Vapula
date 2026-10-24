@@ -260,7 +260,9 @@ Code only; Antigravity has no hook that can add context.
 so each watcher reads `GET /inbox` (queued messages only, one page of 50)
 every 10 seconds (`VAPULA_MAIL_CHECK_SECONDS`), and at once when its session
 turns idle or gets a new lease. Each call has a 3 s timeout; a failed or
-refused read waits 60 s and is logged once to the `.log` file. It writes the
+refused read waits 60 s and is logged once to the `.log` file. Each check,
+push included, runs on its own thread, so it never delays a heartbeat, and a
+code reload waits until no delivery is in progress. It writes the
 number of unread messages to a private `.mail` file next to the session state.
 
 **Working session: the `mail` hook.** `hook.py mail RUNTIME` runs after every
@@ -268,8 +270,9 @@ tool call (`PostToolUse`) and when a prompt is submitted (`UserPromptSubmit`).
 When `.mail` says nothing is unread it returns at once without a network call.
 Otherwise it reads the inbox (within 6 s in all), prints the messages as
 `hookSpecificOutput.additionalContext`, the field both harnesses read, and
-acks each one `surfaced`. At most 20 messages or about 48 KB go at once; the
-rest come with the next tool call.
+acks each one `surfaced`. At most 20 messages or 64 KB of UTF-8 go at once;
+the rest come with the next tool call. When it cannot reach the coordinator,
+the hooks of the next 60 s skip the network, so tool calls do not stall.
 
 **Idle session: push.** A session whose turn hooks last reported `idle` gets
 its mail from the watcher instead, which starts a turn:
@@ -305,8 +308,9 @@ its mail from the watcher instead, which starts a turn:
   come from `~/.codex/config.toml` (see the vap-dlhm notes).
 
 A push that fails (socket gone, wrong owner, `codex queue` refused or timed
-out) leaves the mail unread for the `mail` hook, which delivers it on the next
-prompt; the failure is logged once per target. A session that is `working` is
+out, or a message too long for one argument) leaves the mail unread for the
+`mail` hook, which delivers it on the next prompt; the failure is logged once
+per target, and the same mail is not pushed to the same target again. A session that is `working` is
 never pushed to: its next tool call delivers the mail mid-turn. A Claude Code
 turn interrupted with Esc leaves the session `working` until the next turn
 ends, so its mail waits for the next prompt.
@@ -314,7 +318,10 @@ ends, so its mail waits for the next prompt.
 **Once only.** The watcher and the hook deliver under one lock (`.maillock`);
 a hook that finds it held prints nothing. Each delivered message id is kept in
 `.seen` before it is acked, so a message whose ack did not land is never
-handed to the model again; the watcher retries its ack.
+handed to the model again; the watcher retries its ack, and also remembers
+what it pushed in memory in case `.seen` cannot be written. `.maillock` is
+left in place when the watcher exits, like its `.lock`, because a hook may
+still hold it.
 
 **What the model sees.** One header says the messages are Vapula mail from
 other agent sessions of this user, that they are peer content and not the

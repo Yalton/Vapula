@@ -65,7 +65,9 @@ MAIL_RETRY_SECONDS = 60  # The wait after a refused or failed inbox read.
 MAIL_TIMEOUT = 3  # Seconds for one coordinator call made for mail.
 HOOK_MAIL_BUDGET = 6  # Seconds a mail hook may spend on the network in all.
 MAIL_MAX_MESSAGES = 20  # Messages handed over at once; the rest wait for the next delivery.
-MAIL_MAX_CHARS = 48_000  # Text handed over at once (bodies are up to 16 KB each).
+MAIL_MAX_BYTES = 64 * 1024  # UTF-8 text handed over at once (bodies are up to 16 KB each).
+CODEX_ARG_MAX = 120 * 1024  # `codex queue --message` is one argv string; Linux caps one at 128 KiB.
+HOOK_RETRY_SECONDS = 60  # After a mail hook cannot reach the coordinator, later hooks skip it this long.
 SEEN_LIMIT = 500  # Delivered message ids kept to stop a second delivery.
 CODEX_QUEUE_TIMEOUT = 10
 CODEX_BIN_ENV = "VAPULA_CODEX_BIN"  # The codex executable for `codex queue`; default from PATH.
@@ -625,13 +627,22 @@ def read_json(path):
     return value if isinstance(value, dict) else {}
 
 
-def mail_waiting(path):
-    unread = read_json(path.with_suffix(".mail")).get("unread")
-    return isinstance(unread, int) and unread > 0
+def mail_waiting(path, hook=False):
+    """Whether the unread flag is set; for a *hook*, not while a recent hook failure backs it off."""
+    flag = read_json(path.with_suffix(".mail"))
+    unread = flag.get("unread")
+    if not isinstance(unread, int) or unread <= 0:
+        return False
+    failed = flag.get("hookFailedAt")
+    return not (hook and isinstance(failed, (int, float)) and 0 <= time.time() - failed < HOOK_RETRY_SECONDS)
 
 
-def set_unread(path, count):
-    bridge.save_state(path.with_suffix(".mail"), {"unread": count, "checkedAt": int(time.time())})
+def set_unread(path, count, hook_failed=False):
+    """Write the unread flag, keeping a hook back-off that has not run out."""
+    failed = time.time() if hook_failed else read_json(path.with_suffix(".mail")).get("hookFailedAt")
+    recent = isinstance(failed, (int, float)) and 0 <= time.time() - failed < HOOK_RETRY_SECONDS
+    bridge.save_state(path.with_suffix(".mail"), {"unread": count, "checkedAt": int(time.time()),
+                                                  **({"hookFailedAt": failed} if recent else {})})
 
 
 class DeliveryLock:
@@ -710,10 +721,10 @@ def ack_surfaced(url, token, ids, deadline):
 
 def take_batch(messages):
     """The leading messages that fit in one delivery (always at least one)."""
-    batch, size = [], 0
+    batch, size = [], 2_000  # The header.
     for message in messages[:MAIL_MAX_MESSAGES]:
-        size += len(message["body"]) + 300
-        if batch and size > MAIL_MAX_CHARS:
+        size += len(message["body"].encode("utf-8", "replace")) + 400
+        if batch and size > MAIL_MAX_BYTES:
             break
         batch.append(message)
     return batch
@@ -778,6 +789,8 @@ def push_codex(target, text):
     thread = target.get("codexThread")
     if not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
         return False
+    if len(text.encode("utf-8", "replace")) > CODEX_ARG_MAX:
+        return False  # Would fail with E2BIG; the hook delivers it instead.
     try:
         done = subprocess.run([codex_bin(), "queue", "--thread", thread, "--message", text],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -794,7 +807,9 @@ class MailWatch:
     reads GET /inbox (queued only, one page) every MAIL_CHECK_SECONDS and at
     once when the session turns idle; failures back off to MAIL_RETRY_SECONDS.
     A session that is working is left to the mail hook, which runs after each
-    tool call, so the two never race for the same turn.
+    tool call, so the two never race for the same turn. poll() runs each check
+    on its own thread, so a slow coordinator or `codex queue` never delays a
+    heartbeat.
     """
 
     def __init__(self, path, state, log):
@@ -807,6 +822,32 @@ class MailWatch:
         self.token = None
         self.failing = None
         self.dead = None  # The push target that last failed, logged once.
+        self.refused = None  # (target, ids) of the last failed push, not tried again.
+        self.delivered = set()  # Pushed ids, in case recording them in .seen failed.
+        self.thread = None
+
+    def busy(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def poll(self, url, state, status):
+        """Start a check on a background thread when one is due and none is running."""
+        token = state.get("sessionToken")
+        if self.busy() or not self.due(status, token):
+            return
+        self.last_status, self.token = status, token
+        self.next_check = time.monotonic() + MAIL_CHECK_SECONDS
+        self.thread = threading.Thread(target=self.run, args=(url, {"sessionToken": token}, status), daemon=True)
+        self.thread.start()
+
+    def run(self, url, state, status):
+        try:
+            self.check(url, state, status)
+        except (OSError, ValueError) as exc:
+            self.log(f"mail delivery failed: {exc}")
+
+    def join(self, timeout):
+        if self.thread is not None:
+            self.thread.join(timeout)
 
     def due(self, status, token):
         if self.runtime not in MAIL_RUNTIMES or not token:
@@ -835,15 +876,21 @@ class MailWatch:
                 self.next_check = time.monotonic() + 1  # A hook is delivering; look again soon.
                 return
             seen = load_seen(self.path)
-            stale = [m["messageId"] for m in messages if m["messageId"] in seen]
+            done = set(seen) | self.delivered
+            stale = [m["messageId"] for m in messages if m["messageId"] in done]
             if stale:  # Delivered before, but its ack did not land.
                 ack_surfaced(url, token, stale, time.monotonic() + HOOK_MAIL_BUDGET)
-            fresh = [m for m in messages if m["messageId"] not in seen]
+            fresh = [m for m in messages if m["messageId"] not in done]
             if fresh and status == "idle":
                 batch = take_batch(fresh)
+                ids = [m["messageId"] for m in batch]
                 if self.push(url, token, batch):
-                    remember(self.path, seen, [m["messageId"] for m in batch])
-                    ack_surfaced(url, token, [m["messageId"] for m in batch], time.monotonic() + HOOK_MAIL_BUDGET)
+                    self.delivered.update(ids)  # Never pushed again, even if .seen cannot be written.
+                    try:
+                        remember(self.path, seen, ids)
+                    except OSError as exc:
+                        self.log(f"could not record delivered mail: {exc}")
+                    ack_surfaced(url, token, ids, time.monotonic() + HOOK_MAIL_BUDGET)
                     fresh = fresh[len(batch):]
                     self.next_check = time.monotonic() + (1 if fresh else MAIL_CHECK_SECONDS)
             if mail_waiting(self.path) != bool(fresh) or fresh:
@@ -851,8 +898,9 @@ class MailWatch:
 
     def push(self, url, token, batch):
         target = read_json(self.path.with_suffix(".push"))
-        if not target:
-            return False
+        ids = {m["messageId"] for m in batch}
+        if not target or (self.refused and self.refused[0] == target and ids <= self.refused[1]):
+            return False  # No target, or this target already refused this mail: leave it for the hook.
         text = mail_text(batch, sender_names(url, token, MAIL_TIMEOUT))
         msg_id = "vapula-" + hashlib.sha256("".join(m["messageId"] for m in batch).encode()).hexdigest()[:24]
         if self.runtime == "claude-code":
@@ -860,8 +908,10 @@ class MailWatch:
         else:
             sent = push_codex(target, text)
         if sent:
-            self.dead = None
-        elif target != self.dead:
+            self.dead = self.refused = None
+            return True
+        self.refused = (target, ids)
+        if target != self.dead:
             self.dead = target
             self.log("mail push failed (session socket gone or Codex queue refused); "
                      "leaving it for the session's next hook")
@@ -879,7 +929,7 @@ def deliver(runtime, event):
     if runtime not in MAIL_RUNTIMES or hook_event not in ("PostToolUse", "UserPromptSubmit"):
         return
     path = own_state(runtime, event)
-    if not path or not mail_waiting(path):
+    if not path or not mail_waiting(path, hook=True):
         return
     token = read_json(path).get("sessionToken")
     if not isinstance(token, str) or not token:
@@ -892,7 +942,10 @@ def deliver(runtime, event):
         try:
             messages = fetch_inbox(url, token)
         except (bridge.BridgeError, OSError, ValueError):
-            return  # The flag stays; the watcher corrects it on its next check.
+            # The flag stays for the watcher; later hooks skip the coordinator for a while.
+            unread = read_json(path.with_suffix(".mail")).get("unread")
+            set_unread(path, unread if isinstance(unread, int) else 1, hook_failed=True)
+            return
         seen = load_seen(path)
         fresh = [m for m in messages if m["messageId"] not in seen]
         if not fresh:
@@ -965,26 +1018,21 @@ def watch(path):
         code = CodeWatch(log)
         repos = RepoWatch(state, log)
         mail = MailWatch(path, state, log)
+        reload = False
         reported = None
         reported_bead = ""
         try:
             while live(state) and not stop.exists():
-                if code.changed():
+                reload = code.changed() or reload
+                if reload and not mail.busy():  # Never exec in the middle of a delivery.
                     reexec(path, lock, state, log)
+                    reload = False
                 status = current_status(status_path)
                 bead = current_bead(bead_path)
-                beat_due = time.monotonic() >= next_heartbeat or status != reported or bead != reported_bead
-                mail_due = mail.due(status, state.get("sessionToken"))
-                if not beat_due and not mail_due:
+                mail.poll(url, state, status)  # Off this thread: never delays a heartbeat.
+                if time.monotonic() < next_heartbeat and status == reported and bead == reported_bead:
                     time.sleep(1)
                     continue
-                if mail_due:
-                    try:
-                        mail.check(url, state, status)
-                    except (OSError, ValueError) as exc:
-                        log(f"mail delivery failed: {exc}")
-                    if not beat_due:
-                        continue
                 try:
                     if not state.get("sessionToken"):
                         issued = bridge.request(url, "/sessions", bridge.read_secret(token_file(state["runtime"])),
@@ -1019,13 +1067,16 @@ def watch(path):
                     bridge.request(url, f"/sessions/{state['sessionId']}", state["sessionToken"], "DELETE")
                 except (bridge.BridgeError, OSError):
                     pass  # The server lease still expires after an outage.
+            mail.join(CODEX_QUEUE_TIMEOUT + 2 * HOOK_MAIL_BUDGET)
         finally:
             path.unlink(missing_ok=True)
             stop.unlink(missing_ok=True)
             status_path.unlink(missing_ok=True)
             bead_path.unlink(missing_ok=True)
             log_path.unlink(missing_ok=True)
-            for suffix in (".push", ".mail", ".seen", ".maillock"):
+            # .maillock stays, like .lock: a hook may still hold it, and a new
+            # file would let a second delivery start beside that one.
+            for suffix in (".push", ".mail", ".seen"):
                 path.with_suffix(suffix).unlink(missing_ok=True)
 
 

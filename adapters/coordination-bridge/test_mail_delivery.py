@@ -176,12 +176,13 @@ class MailTests(unittest.TestCase):
         self.addCleanup(child.kill)
         return child
 
-    def fake_codex(self, code=0):
+    def fake_codex(self, code=0, sleep=0):
         log = self.root / "codex-calls.jsonl"
         script = self.root / "bin" / "codex"
         script.parent.mkdir(exist_ok=True)
         script.write_text("#!" + sys.executable + "\nimport json, sys\n"
                           f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                          f"import time; time.sleep({sleep})\n"
                           f"sys.exit({code})\n")
         script.chmod(0o755)
         os.environ[hook.CODEX_BIN_ENV] = str(script)
@@ -200,8 +201,10 @@ class MailTests(unittest.TestCase):
         self.until(lambda: self.unread(path) == 0)  # The next check clears it.
         path.with_suffix(".stop").touch()
         self.assertEqual(child.wait(timeout=5), 0)
-        for suffix in (".mail", ".seen", ".maillock", ".push"):
+        for suffix in (".mail", ".seen", ".push"):
             self.assertFalse(path.with_suffix(suffix).exists(), suffix)
+        # The lock stays: a hook may still hold this inode, and a fresh file would not exclude it.
+        self.assertTrue(path.with_suffix(".maillock").exists())
 
     def test_inbox_failure_backs_off(self):
         path = self.session(status="working")
@@ -263,7 +266,7 @@ class MailTests(unittest.TestCase):
         path = self.session()
         hook.set_unread(path, 5)
         first = json.loads(self.run_hook())["hookSpecificOutput"]["additionalContext"]
-        self.assertLessEqual(len(first), hook.MAIL_MAX_CHARS + 2_000)
+        self.assertLessEqual(len(first.encode()), hook.MAIL_MAX_BYTES + 2_000)
         self.assertGreater(self.unread(path), 0)
         while self.unread(path):
             self.run_hook()
@@ -432,6 +435,79 @@ class MailTests(unittest.TestCase):
             self.url, json.loads(path.read_text()), "idle")
         self.assertEqual((len(calls()), self.acks(), self.unread(path)), (1, [], 1))
         self.assertIn("cm-01", self.run_hook("codex"))
+
+    # Review fixes ---------------------------------------------------------------
+
+    def test_hook_backs_off_after_the_coordinator_is_unreachable(self):
+        path = self.session()
+        hook.set_unread(path, 1)
+        with patch.dict(os.environ, {"VAPULA_URL": "http://127.0.0.1:9"}):
+            self.assertEqual(self.run_hook(), "")  # One failed fetch...
+        self.assertEqual(self.unread(path), 1)
+        self.queued.append(message("cm-01"))
+        with patch.object(bridge, "request", side_effect=AssertionError("network call")):
+            self.assertEqual(self.run_hook(), "")  # ...then no call for HOOK_RETRY_SECONDS,
+            hook.set_unread(path, 1)  # even after the watcher rewrites the flag.
+            self.assertEqual(self.run_hook(), "")
+        flag = hook.read_json(path.with_suffix(".mail"))
+        bridge.save_state(path.with_suffix(".mail"),
+                          {**flag, "hookFailedAt": flag["hookFailedAt"] - hook.HOOK_RETRY_SECONDS - 1})
+        self.assertIn("cm-01", self.run_hook())  # Back-off over: delivered.
+
+    def test_slow_codex_queue_never_delays_a_heartbeat(self):
+        calls = self.fake_codex(sleep=6)
+        self.queued.append(message("cm-01"))
+        path = self.session(runtime="codex", token=False, status="idle", push={"codexThread": "thread-1"})
+        child = subprocess.Popen([sys.executable, str(Path(hook.__file__)), "watch", str(path)],
+                                 env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.until(calls)  # codex queue is running (it sleeps 6 s).
+        started = time.monotonic()
+        beats = lambda: [c for c in self.calls if c[1].endswith("/heartbeat")]
+        before = len(beats())
+        time.sleep(4)
+        self.assertLess(time.monotonic() - started, 6)
+        # Interval 2 s, so a heartbeat about every second while the queue call is still running.
+        self.assertGreaterEqual(len(beats()) - before, 3, self.calls)
+        self.until(lambda: self.acks() == [("cm-01", "surfaced")], deadline=10)
+        path.with_suffix(".stop").touch()
+        self.assertEqual(child.wait(timeout=10), 0)
+
+    def test_a_pushed_batch_is_not_pushed_again_when_recording_it_fails(self):
+        listener = self.inbox()
+        self.queued.append(message("cm-01"))
+        path = self.session(push={"socket": listener.path})
+        logged = []
+        watch = hook.MailWatch(path, json.loads(path.read_text()), logged.append)
+        self.fail_acks["on"] = True  # So the message stays queued upstream.
+        with patch.object(hook, "remember", side_effect=OSError("disk full")):
+            watch.check(self.url, json.loads(path.read_text()), "idle")
+            self.until(lambda: listener.lines)
+            watch.check(self.url, json.loads(path.read_text()), "idle")
+        time.sleep(0.3)
+        self.assertEqual(len(listener.lines), 1)
+        self.assertTrue(any("could not record" in m for m in logged))
+
+    def test_batches_are_capped_in_utf8_bytes_and_an_oversized_codex_message_is_not_retried(self):
+        wide = [message(f"cm-{i:02x}", body="\u4e2d" * 5_000) for i in range(10)]  # 15 KB each in UTF-8
+        batch = hook.take_batch(wide)
+        self.assertLess(len(batch), 10)
+        self.assertLessEqual(len(hook.mail_text(batch, {}).encode()), hook.CODEX_ARG_MAX)
+        calls = self.fake_codex()
+        self.assertFalse(hook.push_codex({"codexThread": "t"}, "x" * (hook.CODEX_ARG_MAX + 1)))
+        self.assertEqual(calls(), [])  # Never handed to exec, so no E2BIG.
+        # A refused push of the same mail to the same target is not tried again.
+        calls = self.fake_codex(code=1)
+        self.queued.append(message("cm-01"))
+        path = self.session(runtime="codex", push={"codexThread": "thread-1"})
+        watch = hook.MailWatch(path, json.loads(path.read_text()), lambda _m: None)
+        watch.check(self.url, json.loads(path.read_text()), "idle")
+        watch.check(self.url, json.loads(path.read_text()), "idle")
+        self.assertEqual(len(calls()), 1)
+        self.queued.append(message("cm-02"))  # New mail is tried again.
+        watch.check(self.url, json.loads(path.read_text()), "idle")
+        self.assertEqual(len(calls()), 2)
 
     def test_antigravity_has_no_mail_hook(self):
         path = self.session(runtime="antigravity")
