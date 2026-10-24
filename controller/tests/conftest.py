@@ -16,6 +16,13 @@ with truncated tar files (vap-8lfs). /var/tmp is disk-backed there and on
 ci-box and devhost, and short enough for the AF_UNIX socket paths tests make.
 TMPDIR is exported, so deploy.sh, git and xdist workers use the same root,
 and the root goes when the run ends, with anything a test leaked into it.
+
+Under `--dist loadgroup` each module is one group, so it runs on one worker as
+`--dist loadfile` would, except the modules in SPLIT_MODULES: their tests go
+to whichever worker is free. test_deploy.py alone takes most of a loadfile
+run's wall time on one worker while the others sit idle (vap-p69s). A module
+belongs here only if its tests share no module- or class-level state: no
+setUpModule, setUpClass or module-level patch.
 """
 
 import functools
@@ -30,6 +37,19 @@ import git_quiet  # noqa: F401  (importing turns off git auto-maintenance, see g
 from vapula.store import Store
 
 _RUN_TMP = None
+
+# Module file names whose tests --dist loadgroup may spread across workers.
+SPLIT_MODULES = frozenset({"test_deploy.py"})
+
+
+@pytest.hookimpl(tryfirst=True)  # before xdist reads the marks to name the groups
+def pytest_collection_modifyitems(config, items):
+    # On an xdist worker --dist reads "no"; xdist keeps the choice here.
+    if not getattr(config.option, "loadgroup", False):
+        return
+    for item in items:
+        if item.path.name not in SPLIT_MODULES and not any(item.iter_markers("xdist_group")):
+            item.add_marker(pytest.mark.xdist_group(item.nodeid.split("::", 1)[0]))
 
 
 def pytest_configure(config):
