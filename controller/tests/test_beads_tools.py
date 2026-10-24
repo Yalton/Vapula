@@ -732,6 +732,37 @@ class MigrateTests(unittest.TestCase):
         self.assertFalse(log.exists())
 
 
+class MigrateFailureTests(unittest.TestCase):
+    """vap-4iy3: bd import --json fails with its error on stdout and nothing on stderr."""
+
+    def failed(self, script):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        fake = Path(temp.name, "bd")
+        fake.write_text(f"#!/bin/sh\n{script}\n")
+        fake.chmod(0o755)
+        local = Path(temp.name, "local", ".beads")
+        local.mkdir(parents=True)  # an embedded copy: no dolt_mode server in metadata
+        migrate = load_migrate()
+        migrate.BD = str(fake)
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = migrate.main(["--compare", "vap", "--local", str(local.parent), "--server-dir", temp.name])
+        self.assertEqual(code, 1)
+        return err.getvalue()
+
+    def test_a_json_error_on_stdout_is_reported(self):
+        said = self.failed("echo '{\"error\": \"database not initialized: issue_prefix config is missing\"}'; exit 1")
+        self.assertIn("): database not initialized: issue_prefix config is missing", said)
+
+    def test_plain_stdout_and_stderr_are_both_reported(self):
+        said = self.failed("echo 'on stdout'; echo 'on stderr' >&2; exit 1")
+        self.assertIn("): on stderr; on stdout", said)
+
+    def test_a_silent_failure_still_says_how_bd_exited(self):
+        self.assertIn("): exit 3 with no output", self.failed("exit 3"))
+
+
 class MigrateDatabaseNameTests(unittest.TestCase):
     """vap-fz9t: beads-migrate picks the database beads-enroll picks."""
 

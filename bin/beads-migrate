@@ -125,6 +125,21 @@ def describe(kind, name, line):
     return f"{kind:6} {name}  {(text or '')[:70]}"
 
 
+def failure(error):
+    """Why bd failed. With --json, bd writes its error as JSON on stdout and
+    leaves stderr empty, so stdout is read too."""
+    said = []
+    for text in (error.stderr, error.stdout):
+        text = (text or "").strip()
+        try:
+            text = json.loads(text).get("error") or text
+        except (ValueError, AttributeError):
+            pass
+        if text:
+            said.append(text)
+    return "; ".join(said) or f"exit {error.returncode} with no output"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--compare", metavar="PREFIX", required=True)
@@ -138,7 +153,7 @@ def main(argv=None):
     try:
         return run(args)
     except subprocess.CalledProcessError as error:
-        print(f"bd failed ({' '.join(map(str, error.cmd))}): {error.stderr.strip()}", file=sys.stderr)
+        print(f"bd failed ({' '.join(map(str, error.cmd))}): {failure(error)}", file=sys.stderr)
     except subprocess.TimeoutExpired as error:
         print(f"bd timed out: {' '.join(map(str, error.cmd))}", file=sys.stderr)
     return 1
