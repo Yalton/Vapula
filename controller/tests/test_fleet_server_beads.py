@@ -53,12 +53,12 @@ class FakeBd:
     *existing*, so a stub is created with init by default.
     """
 
-    VERBS = ("init", "config", "count", "ready", "show", "note", "close", "unclaim", "label",
+    VERBS = ("init", "config", "sql", "count", "ready", "show", "note", "close", "unclaim", "label",
              "remember", "memories", "update", "heartbeat", "list", "create")
 
-    def __init__(self, answers=None, fail=(), existing=False, bare=False):
+    def __init__(self, answers=None, fail=(), existing=False, bare=False, prefix="vap"):
         self.calls, self.answers, self.fail = [], answers or {}, set(fail)
-        self.existing, self.bare = existing, bare
+        self.existing, self.bare, self.prefix = existing, bare, prefix
 
     def __call__(self, command, **kwargs):
         self.calls.append((command, kwargs))
@@ -85,6 +85,9 @@ class FakeBd:
             raise subprocess.CalledProcessError(1, command, output="", stderr=(
                 f'Error: failed to open database: database "{database}" not found on Dolt '
                 "server at 192.168.1.154:3307\n"))
+        if command[-4:] == ["config", "get", "issue_prefix", "--json"]:
+            return subprocess.CompletedProcess(command, 0, stderr="", stdout=json.dumps(
+                {"key": "issue_prefix", "schema_version": 1, "value": self.prefix}))
         return subprocess.CompletedProcess(command, 0, stdout=self.answers.get(verb, ""), stderr="")
 
     def commands(self, verb):
@@ -115,6 +118,11 @@ class ServerBeadsTestCase(unittest.TestCase):
         patcher = patch.object(server_beads.subprocess, "run", side_effect=fake)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # server_stub runs bd through Popen to kill its process group on timeout.
+        stub_run = patch.object(server_beads.server_stub, "run", side_effect=lambda args, *, cwd, timeout, env=None: fake(
+            args, cwd=cwd, env=env, capture_output=True, text=True, check=True, timeout=timeout))
+        stub_run.start()
+        self.addCleanup(stub_run.stop)
         return fake
 
 
@@ -144,7 +152,8 @@ class StubTests(ServerBeadsTestCase):
         server_beads.memories("vap")
 
         self.assertEqual(fake.commands("init"), [])
-        self.assertEqual(fake.commands("config"), [])
+        self.assertEqual([c for c in fake.commands("config") if "get" not in c], [])
+        self.assertEqual(fake.commands("sql"), [])
         self.assertEqual(len(fake.commands("count")), 1)
         beads_dir = server_beads.stub_path("vap") / ".beads"
         self.assertEqual(json.loads((beads_dir / "metadata.json").read_text()), {
@@ -191,8 +200,20 @@ class StubTests(ServerBeadsTestCase):
     def test_every_call_is_bounded(self):
         fake = self.bd(answers={"memories": ""})
         server_beads.memories("vap")
-        self.assertTrue(all(kwargs.get("timeout") == beads.TIMEOUT_SECONDS
-                            for _, kwargs in fake.calls))
+        limits = {("init" if "init" in command else "other"): kwargs.get("timeout")
+                  for command, kwargs in fake.calls}
+        # Init alone may run longer: a cut-off init leaves a half-made database.
+        self.assertEqual(limits, {"init": max(beads.TIMEOUT_SECONDS, server_beads.server_stub.INIT_TIMEOUT),
+                                  "other": beads.TIMEOUT_SECONDS})
+
+    def test_an_existing_database_without_its_issue_prefix_is_finished(self):
+        # vap-prjq: an init cut off by its timeout left gpusched without an
+        # issue_prefix row; bd then refuses every write and import.
+        fake = self.bd(existing=True, prefix="", answers={"memories": "m\n"})
+        server_beads.memories("vap")
+        self.assertEqual(fake.commands("init"), [])
+        self.assertEqual([c[-1] for c in fake.commands("sql")],
+                         ["REPLACE INTO config (`key`, value) VALUES ('issue_prefix', 'vap')"])
 
 
 SECRET = "s3cr=t #not-a-comment"

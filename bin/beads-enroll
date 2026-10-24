@@ -179,8 +179,9 @@ if [ -d .beads ]; then
   echo "kept the embedded database at $kept"
 fi
 trap restore EXIT
-# Prints "attached" (the database existed; nothing was written to the server)
-# or "created" (bd init made it). It removes its own .beads on failure, and
+# Prints "attached" (the database existed; nothing was written to the server),
+# "repaired" (it existed, but a cut-off init never stored its issue_prefix,
+# which was added) or "created" (bd init made it). It removes its own .beads on failure, and
 # prints the failing step and bd's output to stderr.
 step="server stub ensure ($server_stub)"
 outcome="$(python3 "$server_stub" ensure --root . --bd "$bd" --host "$host" --port "$port" \
@@ -188,9 +189,10 @@ outcome="$(python3 "$server_stub" ensure --root . --bd "$bd" --host "$host" --po
   --init-arg=--stealth --init-arg=--skip-hooks --init-arg=--skip-agents)"
 case "$outcome" in
   attached|created) ;;
-  *) echo "server stub printed '$outcome', not attached or created" >&2; exit 1 ;;
+  repaired) echo "finished an interrupted init of $prefix: stored its issue_prefix" ;;
+  *) echo "server stub printed '$outcome', not attached, repaired or created" >&2; exit 1 ;;
 esac
-if [ "$outcome" = attached ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if [ "$outcome" != created ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   # What `bd init --stealth` would have done for this clone: keep .beads out
   # of git, and set the role bd otherwise warns about on every call.
   step="hiding .beads from git (info/exclude)"

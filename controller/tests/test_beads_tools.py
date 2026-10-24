@@ -35,6 +35,11 @@ FAKE_BD = textwrap.dedent("""\
            exit 1 ;;
       esac ;;
     esac
+    case "$*" in *" config get issue_prefix --json")
+      # FAKE_PREFIX empty is a database whose init was cut off before its prefix row.
+      printf '{"key": "issue_prefix", "schema_version": 1, "value": "%s"}\\n' "${FAKE_PREFIX-vap}"
+      exit 0 ;;
+    esac
     case "$*" in *init*)
       # bd 1.3.0 writes the port into metadata, where it is deprecated.
       port=$(echo "$*" | sed -n 's/.*--server-port \\([0-9]*\\).*/\\1/p')
@@ -147,7 +152,8 @@ class EnrollTests(unittest.TestCase):
         result = self.enroll(FAKE_PROBE="exists")
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.log.read_text().splitlines()
-        self.assertFalse([c for c in calls if c.startswith("init") or " config " in f" {c} "], calls)
+        self.assertFalse([c for c in calls if c.startswith("init") or " config set " in f" {c} "
+                          or " sql " in f" {c} "], calls)
         self.assertEqual(calls[-1], "dolt test")
         beads_dir = self.clone / ".beads"
         self.assertEqual(json.loads((beads_dir / "metadata.json").read_text()), {
@@ -161,6 +167,27 @@ class EnrollTests(unittest.TestCase):
         self.assertIn("enrolled: vap", result.stdout)
         self.assertNotIn(SECRET, self.log.read_text() + result.stdout + result.stderr)
         self.assertEqual({password for _, password in self.passwords()}, {"<unset>"})
+
+    def test_an_existing_database_missing_its_issue_prefix_is_finished_not_trusted(self):
+        # vap-prjq: a timed-out init left gpusched without its issue_prefix
+        # row; enroll attached to it and every bd import then failed.
+        subprocess.run(["git", "init", "-q", str(self.clone)], check=True)
+        result = self.enroll(FAKE_PROBE="exists", FAKE_PREFIX="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log.read_text().splitlines()
+        self.assertFalse([c for c in calls if c.startswith("init")], calls)
+        self.assertIn("-C . sql REPLACE INTO config (`key`, value) "
+                      "VALUES ('issue_prefix', 'vap')", calls)
+        self.assertIn("finished an interrupted init of vap", result.stdout)
+        self.assertIn("enrolled: vap", result.stdout)
+        ignored = subprocess.run(["git", "-C", str(self.clone), "check-ignore", "-q", ".beads/metadata.json"])
+        self.assertEqual(ignored.returncode, 0)
+
+    def test_a_repaired_database_gets_the_repository_prefix_not_its_database_name(self):
+        result = self.enroll("Ancilla-Suite", FAKE_PROBE="exists", FAKE_PREFIX="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("-C . sql REPLACE INTO config (`key`, value) VALUES ('issue_prefix', 'Ancilla-Suite')",
+                      self.log.read_text().splitlines())
 
     def test_an_attached_clone_is_hidden_from_git_and_has_a_role(self):
         subprocess.run(["git", "init", "-q", str(self.clone)], check=True)
@@ -354,6 +381,59 @@ class EnrollTests(unittest.TestCase):
         self.assertIn("JSONDecodeError", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("enrollment failed at: server stub ensure", result.stderr)
+
+    def test_a_timed_out_bd_is_killed_with_every_process_it_started(self):
+        # vap-prjq: killing only bd left init's child running to finish a
+        # half-made database after enroll had already given up.
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from fleet import server_stub
+        pidfile = Path(self.temp.name, "child.pid")
+        script = f"sleep 30 & echo $! > {pidfile}; wait"
+        with self.assertRaises(subprocess.TimeoutExpired):
+            server_stub.run(["sh", "-c", script], cwd=self.temp.name, timeout=1)
+        child = int(pidfile.read_text())
+        for _ in range(50):
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(child, 9)
+            self.fail("bd's child outlived the timeout")
+
+    def test_init_gets_a_longer_limit_than_other_bd_calls(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from unittest.mock import patch
+        from fleet import server_stub
+        self.write_credentials()
+        limits = {}
+
+        def fake_run(args, *, cwd, timeout, env=None):
+            limits[args[1] if args[1] != "-C" else args[3]] = timeout
+            if args[3:4] == ["count"]:
+                raise subprocess.CalledProcessError(1, args, "", 'database "vap" not found on Dolt server')
+            if args[1] == "init":
+                Path(cwd, ".beads").mkdir()
+                Path(cwd, ".beads", "metadata.json").write_text("{}")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        root = Path(self.temp.name, "stub")
+        with patch.object(server_stub, "run", fake_run), \
+                patch.dict(os.environ, {"BEADS_CREDENTIALS_FILE": str(self.credentials)}):
+            outcome = server_stub.ensure(root, bd="bd", host="127.0.0.1", port=self.port, user="beads",
+                                         database="vap", timeout=60)
+        self.assertEqual(outcome, "created")
+        self.assertEqual(limits, {"count": 60, "init": server_stub.INIT_TIMEOUT, "config": 60})
+
+    def test_finish_init_refuses_a_name_that_could_leave_its_sql_literal(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from fleet import server_stub
+        with self.assertRaises(ValueError):
+            server_stub.finish_init("bd", self.temp.name, "vap') OR ('1", timeout=5)
 
     def test_a_failed_dolt_test_names_its_step(self):
         self.fake.write_text(FAKE_BD.replace("exit 0", 'case "$*" in "dolt test") exit 1 ;; esac\nexit 0'))
@@ -825,6 +905,21 @@ class RealSharedDatabaseTests(unittest.TestCase):
         server_beads = self.server_stub(self.root / "stubs")
         self.assertIn("Shared bead", server_beads.run("vap", ["list"]))
         self.assertEqual(self.commits(), before)
+
+    def test_enroll_finishes_a_database_whose_init_never_stored_its_prefix(self):
+        first = self.clone("first")
+        self.enroll(first)
+        # What a cut-off `bd init` left behind on devhost (vap-prjq).
+        subprocess.run(
+            [DOLT, "--host", "127.0.0.1", "--port", str(self.port), "--no-tls", "-u", "root", "-p", "",
+             "--use-db", "vap", "sql", "-q", "DELETE FROM config WHERE `key` = 'issue_prefix'"],
+            env=self.dolt_env, check=True, capture_output=True)
+        second = self.clone("second")
+        result = self.enroll(second)
+        self.assertIn("finished an interrupted init of vap", result.stdout)
+        subprocess.run(["bd", "-C", str(second), "create", "After repair", "-p", "1"], cwd=second,
+                       env=self.env, check=True, capture_output=True)
+        self.assertEqual(self.titles(first), ["After repair"])
 
     def test_stub_first_then_enroll_attaches_without_a_commit(self):
         server_beads = self.server_stub(self.root / "stubs")

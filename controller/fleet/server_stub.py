@@ -10,7 +10,8 @@ server is only read. `bd init --server --external` against an existing
 database writes a dolt commit and rewrites its metadata, and in a git worktree
 of an enrolled clone (or with BEADS_DIR set) it aborts with "Found existing
 Dolt database". Only a database that does not exist yet, or holds no beads
-schema, is made with `bd init`.
+schema, is made with `bd init`. An existing database whose init was cut off
+before it stored issue_prefix is finished with one config row instead.
 
 The password never reaches argv, logs or exceptions. bd 1.3.0 reads the
 credentials file for every command except `bd init --server`, which only takes
@@ -23,7 +24,9 @@ import argparse
 import configparser
 import json
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -32,6 +35,40 @@ from pathlib import Path
 # bd's errors for "no such database" and "a database with no beads schema".
 _MISSING = 'database "{database}" not found on Dolt server'
 _NO_SCHEMA = "table not found: issues"
+# Init writes a schema, migrations and config, which can take minutes on a
+# busy server; a cut-off init leaves a database every later call trusts.
+INIT_TIMEOUT = 300
+# The prefix goes into one SQL literal; nothing that could close it.
+_PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def run(args, *, cwd, timeout, env=None):
+    """subprocess.run(check=True, capture_output=True, text=True), except
+    that a timeout kills bd's whole process group.
+
+    Killing only bd left a child of `bd init` running after the first
+    GpuScheduler enroll timed out: it held .beads.gate.lock and went on to
+    create the database without its issue_prefix row (vap-prjq). Output goes
+    through files, so a surviving child holding a pipe cannot block the wait.
+    """
+    with tempfile.TemporaryFile(mode="w+t") as out, tempfile.TemporaryFile(mode="w+t") as err:
+        proc = subprocess.Popen(args, cwd=cwd, env=env, stdout=out, stderr=err, text=True,
+                                start_new_session=True)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise subprocess.TimeoutExpired(args, timeout) from None
+        out.seek(0)
+        err.seek(0)
+        stdout, stderr = out.read(), err.read()
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, args, stdout, stderr)
+    return subprocess.CompletedProcess(args, 0, stdout, stderr)
 
 
 def credentials_path():
@@ -116,8 +153,7 @@ def has_database(bd, root, database, *, timeout):
     raises CalledProcessError: neither attaching nor init would work.
     """
     try:
-        subprocess.run([bd, "-C", str(root), "count", "--json"], cwd=root, capture_output=True,
-                       text=True, check=True, timeout=timeout)
+        run([bd, "-C", str(root), "count", "--json"], cwd=root, timeout=timeout)
     except subprocess.CalledProcessError as error:
         said = f"{error.stdout or ''}\n{error.stderr or ''}"
         if _MISSING.format(database=database) in said or _NO_SCHEMA in said:
@@ -126,13 +162,41 @@ def has_database(bd, root, database, *, timeout):
     return True
 
 
+def issue_prefix(bd, root, *, timeout):
+    """The database's issue_prefix config row, or "" when it is missing.
+
+    bd counts and lists a database without one but refuses every write and
+    import ("issue_prefix config is missing").
+    """
+    shown = run([bd, "-C", str(root), "config", "get", "issue_prefix", "--json"], cwd=root,
+                timeout=timeout).stdout
+    return json.loads(shown).get("value") or ""
+
+
+def finish_init(bd, root, prefix, *, timeout):
+    """Store the issue_prefix row a cut-off `bd init` never wrote.
+
+    `bd config set` refuses issue_prefix and `bd rename-prefix` needs an old
+    one, and re-running init against the existing database does not add it,
+    so the row is written with SQL: *prefix*, as init and the hand-written
+    config.yaml would have stored it.
+    """
+    if not _PREFIX.fullmatch(prefix):
+        raise ValueError(f"issue prefix {prefix!r} cannot be stored")
+    run([bd, "-C", str(root), "sql",
+         f"REPLACE INTO config (`key`, value) VALUES ('issue_prefix', '{prefix}')"],
+        cwd=root, timeout=timeout)
+
+
 def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps=None, prefix=None):
     """Make root/.beads a server-mode workspace for *database*.
 
     Returns "attached" when the database already existed (hand-written, the
-    server untouched) or "created" when `bd init` made it. root/.beads must
-    not exist yet. On any failure root/.beads is removed again. *prefix* is
-    the issue prefix a new database gets (default: the database name).
+    server untouched), "repaired" when it existed but its init had been cut
+    off before storing issue_prefix (the row is added), or "created" when
+    `bd init` made it. root/.beads must not exist yet. On any failure
+    root/.beads is removed again. *prefix* is the issue prefix a new or
+    repaired database gets (default: the database name).
 
     *steps*, if a list, gets each step's name appended as it starts, so the
     caller can say where a failure happened.
@@ -150,20 +214,24 @@ def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps
     try:
         step("asking the server whether the database exists (bd count)")
         if has_database(bd, root, database, timeout=timeout):
-            return "attached"
+            step("checking the database's issue_prefix (bd config get)")
+            if issue_prefix(bd, root, timeout=timeout):
+                return "attached"
+            step("finishing an interrupted init: storing issue_prefix (bd sql)")
+            finish_init(bd, root, prefix or database, timeout=timeout)
+            return "repaired"
         shutil.rmtree(beads_dir)
         env = None if secret is None else {**os.environ, "BEADS_DOLT_PASSWORD": secret}
         step("creating the database (bd init)")
-        subprocess.run(
-            [bd, "init", "--server", "--external", "--server-host", host, "--server-port", str(port),
+        run([bd, "init", "--server", "--external", "--server-host", host, "--server-port", str(port),
              "--server-user", user, "--prefix", prefix or database, "--database", database,
              "--non-interactive", *init_args],
-            cwd=root, env=env, capture_output=True, text=True, check=True, timeout=timeout)
+            cwd=root, env=env, timeout=max(timeout, INIT_TIMEOUT))
         step("moving the port into .beads/dolt-server.port")
         move_port_to_port_file(beads_dir)
         step("turning off dolt auto-start (bd config set)")
-        subprocess.run([bd, "-C", str(root), "config", "set", "dolt.auto-start", "false"],
-                       cwd=root, capture_output=True, text=True, check=True, timeout=timeout)
+        run([bd, "-C", str(root), "config", "set", "dolt.auto-start", "false"], cwd=root,
+            timeout=timeout)
     except BaseException:
         # A half-made .beads is one later calls would trust.
         shutil.rmtree(beads_dir, ignore_errors=True)
@@ -187,7 +255,7 @@ def describe(error):
 
 
 def main(argv=None):
-    """beads-enroll's entry point: prints "attached" or "created".
+    """beads-enroll's entry point: prints "attached", "repaired" or "created".
 
     Any failure prints the step that failed and its cause to stderr and
     returns 1; nothing fails silently or as a bare traceback.
