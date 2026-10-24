@@ -13,7 +13,7 @@ import threading
 from fleet.harness_contract import HarnessPrompt, TurnOutcome, TurnSettlement
 from fleet import settings as fleet_settings
 from fleet.opencode_config import local_model_config
-from fleet.opencode_docker import OpenCodeDockerWorker, start_opencode_worker
+from fleet.opencode_docker import REMOVE_LIMIT, OpenCodeDockerWorker, start_opencode_worker
 from fleet.opencode_harness import OpenCodeHarness, reconcile_transcript
 from fleet.opencode_identifier import OpenCodeIdentifier
 from fleet import isolation
@@ -105,7 +105,9 @@ class OpenCodeRuntime:
         *model* and *base_url* are the agent's settings; this runtime's defaults otherwise.
         *team_token* is a team worker's /team-mcp token for its configuration.
         """
-        return self._call(self._launch(workspace, name, model, base_url, team_token, agent_id), timeout=75)
+        # The 45 s health budget, then a failed launch's bounded container removal.
+        return self._call(self._launch(workspace, name, model, base_url, team_token, agent_id),
+                          timeout=45 + REMOVE_LIMIT + 15)
 
     async def _launch(self, workspace: str, name: str, model=None, base_url=None, team_token=None,
                       agent_id=None) -> RuntimeWorker:
@@ -628,7 +630,8 @@ class OpenCodeRuntime:
         return True
 
     def stop(self, attempt) -> None:
-        self._call(self._stop(attempt), timeout=45)
+        # 10 s to stop execution, then the bounded container removal.
+        self._call(self._stop(attempt), timeout=15 + REMOVE_LIMIT)
 
     async def _stop(self, attempt) -> None:
         name = attempt["container"]

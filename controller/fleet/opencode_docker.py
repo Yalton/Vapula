@@ -34,6 +34,11 @@ SERVE_COMMAND = ("umask 0007; git config --global --add safe.directory /workspac
 # A timed-out `docker run` may still be committed by the daemon afterwards, so
 # one proof of absence is not enough until this long after the name was noted.
 SETTLE_SECONDS = 600
+# Removal bounds (vap-djry). A loaded daemon took longer than the former fixed
+# 12 s (6 s rm, 2 s per inspect). One Docker call may go unanswered for
+# REMOVE_STEP_GUARD; the whole removal, retries included, ends by REMOVE_LIMIT.
+REMOVE_STEP_GUARD = 15
+REMOVE_LIMIT = 45
 
 
 class OpenCodeCleanupUnconfirmed(RuntimeError):
@@ -153,29 +158,44 @@ def _docker_command(args: list[str], timeout: float,
         return result
 
 
-def _remove_container(name: str, timeout: float = 12) -> None:
-    """Try removal and verify absence within one cleanup deadline."""
-    deadline = time.monotonic() + timeout
-    last_inspect_error = "container still exists after removal deadline"
-    try:
-        _docker_command(["rm", "--force", "--volumes", name], min(6, deadline - time.monotonic()))
-    except (OSError, subprocess.SubprocessError):
-        pass  # Inspect determines whether removal succeeded despite its reply.
-    while time.monotonic() < deadline:
+def _remove_container(name: str, step_guard: float = REMOVE_STEP_GUARD,
+                      limit: float = REMOVE_LIMIT) -> None:
+    """Remove *name* and prove it absent, retrying while Docker is slow.
+
+    Each Docker call gets its own *step_guard* hang guard, so the window
+    restarts whenever Docker replies; *limit* bounds the whole removal so a
+    handoff tick or worker stop cannot hang (vap-djry). A slow or unreachable
+    daemon is retried until *limit* (vap-xeky); a definite inspect error
+    raises at once. While the container still exists, `docker rm` is repeated:
+    a timed-out rm, or a create still landing, can leave it behind.
+    """
+    deadline = time.monotonic() + limit
+    present = "container still exists after removal deadline"
+    last_error = present
+    seen = False  # Has an inspect shown the container still there?
+    remove = True
+    while True:
+        if remove:
+            try:
+                _docker_command(["rm", "--force", "--volumes", name],
+                                min(step_guard, deadline - time.monotonic()))
+            except (OSError, subprocess.SubprocessError):
+                pass  # Inspect determines whether removal succeeded despite its reply.
         try:
-            _docker_command(["inspect", name], min(2, deadline - time.monotonic()))
+            _docker_command(["inspect", name], min(step_guard, deadline - time.monotonic()))
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or "").lower()
             if "no such object" in detail or "no such container" in detail:
                 return
             raise _unconfirmed(name, detail[:200]) from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
-            # Intended (vap-xeky): a slow or unreachable daemon is retried until the same
-            # 12 s cleanup deadline, so transient Docker latency is not reported as an
-            # unconfirmed cleanup; a definite inspect error above still raises at once.
-            last_inspect_error = str(exc)
+            last_error = f"{present}; last inspect: {exc}" if seen else str(exc)
+            remove = False  # No proof it exists; ask again before removing again.
+        else:
+            last_error, seen, remove = present, True, True
+        if time.monotonic() >= deadline:
+            raise _unconfirmed(name, last_error)
         time.sleep(min(0.2, max(0, deadline - time.monotonic())))
-    raise _unconfirmed(name, last_inspect_error)
 
 
 @dataclass(frozen=True)
