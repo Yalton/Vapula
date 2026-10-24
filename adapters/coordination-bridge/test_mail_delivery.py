@@ -451,7 +451,8 @@ class MailTests(unittest.TestCase):
             self.assertTrue(hook.codex_daemon(daemon))
             self.assertFalse(hook.codex_daemon(tui))
             thread = "019a2b3c-4d5e-7f80-9a1b-2c3d4e5f6a7b"
-            self.assertEqual(hook.push_target("codex", {"session_id": thread}, daemon), {"codexThread": thread})
+            self.assertEqual(hook.push_target("codex", {"session_id": thread}, daemon),
+                             {"codexThread": thread, "daemonPid": daemon})
             self.assertEqual(hook.push_target("codex", {"session_id": thread}, tui), {})
             self.assertEqual(hook.push_target("codex", {"session_id": "--yolo"}, daemon), {})
         calls = self.fake_codex()
@@ -478,6 +479,147 @@ class MailTests(unittest.TestCase):
             self.url, json.loads(path.read_text()), "idle")
         self.assertEqual((len(calls()), self.acks(), self.unread(path)), (1, [], 1))
         self.assertIn("cm-01", self.run_hook("codex"))
+
+    # Codex daemon front ends ------------------------------------------------------
+
+    DAEMON = 500
+    THREAD = "019a2b3c-4d5e-7f80-9a1b-2c3d4e5f6a7b"
+    DAEMON_ARGV = [b"codex", b"app-server", b"--listen", b"unix://", b"--managed-daemon"]
+
+    def socket_table(self, *clients, listen=True):
+        """`ss -xapH` lines: the daemon's accepted connections and each client's end.
+
+        *clients* are pids, or None for a client ss cannot name; the daemon also
+        has a socketpair and a connection out to another server, neither a client.
+        """
+        path = "/tmp/codex-daemon-1000/3d19d46e"
+        users = lambda pid, name="codex": f'users:(("{name}",pid={pid},fd=9))'
+        lines = ([f"u_str LISTEN 0 4096 {path} 100 * 0 {users(self.DAEMON)}"] if listen else []) + [
+            f"u_str ESTAB 0 0 * 101 * 102 {users(self.DAEMON)}",
+            f"u_str ESTAB 0 0 * 102 * 101 {users(self.DAEMON)}",
+            f"u_str ESTAB 0 0 * 103 /run/other.sock 104 {users(self.DAEMON)}",
+            f"u_str ESTAB 0 0 /run/other.sock 104 * 103 {users(900, 'other')}",
+            "u_str ESTAB 0 0 * 105 * 106"]  # Another user's socket: no process shown.
+        for n, pid in enumerate(clients):
+            lines += [f"u_str ESTAB 0 0 {path} {200 + n} * {300 + n} {users(self.DAEMON)}",
+                      f"u_str ESTAB 0 0 * {300 + n} {path} {200 + n}" + (f" {users(pid)}" if pid else "")]
+        return "\n".join(lines) + "\n"
+
+    def processes(self, table):
+        """Patch the process lookups from {pid: (parent, comm, argv)}; the daemon is added."""
+        table = {self.DAEMON: (1, "codex", self.DAEMON_ARGV), **table}
+        record = lambda pid: (table[pid][0], "1", table[pid][1]) if pid in table else None
+        argv = lambda pid: table[pid][2] if pid in table else None
+        return patch.object(hook, "process_record", record), patch.object(hook, "process_argv", argv)
+
+    def test_daemon_connections_come_from_the_socket_table_and_fail_open(self):
+        lookups = self.processes({})
+        with lookups[0], lookups[1]:
+            for text, expected in [(self.socket_table(600, 601), [600, 601]),
+                                   (self.socket_table(), []),
+                                   (None, None),  # ss missing or failing.
+                                   (self.socket_table(600, None), None),  # A client ss cannot name.
+                                   (self.socket_table(listen=False), None),  # The daemon's socket not shown.
+                                   (self.socket_table() + "u_str ESTAB 0\n", None)]:  # Unparseable.
+                with patch.object(hook, "unix_socket_table", return_value=text):
+                    self.assertEqual(hook.daemon_connections(self.DAEMON), expected, text)
+        # A daemon listening on ws:// is invisible to ss -x.
+        tcp = self.processes({self.DAEMON: (1, "codex", [b"codex", b"app-server", b"--listen", b"ws://127.0.0.1:1"])})
+        with tcp[0], tcp[1], patch.object(hook, "unix_socket_table", return_value=self.socket_table()):
+            self.assertIsNone(hook.daemon_connections(self.DAEMON))
+
+    def test_ss_is_found_in_sbin_and_its_failure_is_logged_once(self):
+        with patch.object(hook.shutil, "which", return_value=None), \
+             patch.object(hook.os, "access", lambda path, _mode: path == "/usr/sbin/ss"):
+            self.assertEqual(hook.ss_bin(), "/usr/sbin/ss")
+        logged = []
+        with patch.object(hook, "SS_LOGGED", []), patch.object(hook, "ss_bin", return_value=None):
+            self.assertIsNone(hook.unix_socket_table(logged.append))
+            self.assertIsNone(hook.unix_socket_table(logged.append))
+        self.assertEqual(len(logged), 1)
+        self.assertIn("push is off", logged[0])
+
+    def test_codex_queue_needs_a_front_end_naming_the_thread(self):
+        calls = self.fake_codex()
+        target = {"codexThread": self.THREAD, "daemonPid": self.DAEMON}
+        table = {600: (1, "codex", [b"codex", b"--remote", b"unix://"]),  # Started its own thread.
+                 601: (602, "codex", [b"codex", b"app-server", b"proxy"]),
+                 602: (1, "codex", [b"codex", b"resume", self.THREAD.encode()]),
+                 603: (1, "codex", [b"codex", b"queue", b"--thread", self.THREAD.encode(), b"--message", b"hi"]),
+                 604: (1, "python3", [b"python3", b"probe.py", self.THREAD.encode()])}
+        lookups = self.processes(table)
+        cases = [(self.socket_table(600), False),  # Same directory or not: no thread id, no push.
+                 (self.socket_table(603, 604), False),  # A queue call and a non-Codex process are no front end.
+                 (self.socket_table(600, 601), True),  # The proxy stands for its parent `codex resume ID`.
+                 (None, False)]
+        with lookups[0], lookups[1]:
+            for text, attached in cases:
+                with patch.object(hook, "unix_socket_table", return_value=text):
+                    self.assertEqual(hook.codex_client_attached(target), attached, text)
+                    self.assertEqual(hook.push_codex(target, "mail"), attached, text)
+        self.assertEqual(len(calls()), 1)
+        # A target recorded by older code (no daemonPid) is pushed as before.
+        with patch.object(hook, "daemon_connections", side_effect=AssertionError("checked")):
+            self.assertTrue(hook.codex_client_attached({"codexThread": self.THREAD}))
+
+    def test_the_socket_table_is_read_before_the_delivery_lock_and_only_for_new_idle_mail(self):
+        calls = self.fake_codex()
+        self.queued.append(message("cm-01"))
+        path = self.session(runtime="codex", push={"codexThread": self.THREAD, "daemonPid": self.DAEMON})
+        watch = hook.MailWatch(path, json.loads(path.read_text()), lambda _m: None)
+        held = []
+
+        def lookup(_target, _log=None):
+            with hook.DeliveryLock(path) as lock:
+                held.append(lock.held)
+            return True
+
+        with patch.object(hook, "codex_client_attached", side_effect=lookup):
+            watch.check(self.url, json.loads(path.read_text()), "working")
+            self.assertEqual(held, [])  # Working: no lookup.
+            watch.check(self.url, json.loads(path.read_text()), "idle")
+        self.assertEqual(held, [True])  # Looked up while .maillock was free.
+        self.assertEqual(len(calls()), 1)
+        self.assertTrue(path.with_suffix(".queued").exists())
+        with patch.object(hook, "codex_client_attached", side_effect=AssertionError("looked up")):
+            watch.check(self.url, json.loads(path.read_text()), "idle")  # Nothing new.
+
+    def test_daemon_thread_presence_ends_only_on_a_sure_empty_daemon(self):
+        path = self.session(runtime="codex", name="presence")
+        state = {"runtime": "codex", "ownerPid": self.DAEMON}
+        logged = []
+        with patch.object(hook, "codex_daemon", return_value=True), \
+             patch.object(hook, "DAEMON_CHECK_SECONDS", 0), patch.object(hook, "DAEMON_ORPHAN_SECONDS", 0.2):
+            presence = hook.DaemonPresence(state, logged.append, path)
+            for connections in ([600], None):  # Connected, or unsure: presence stays.
+                with patch.object(hook, "daemon_connections", return_value=connections):
+                    self.assertFalse(presence.orphaned("idle"))
+            with patch.object(hook, "daemon_connections", side_effect=AssertionError("looked up")):
+                self.assertFalse(presence.orphaned("working"))  # Working: no lookup at all.
+                bridge.save_state(path.with_suffix(".queued"), {"at": time.time()})
+                self.assertFalse(presence.orphaned("idle"))  # A queued turn may run with no status hooks.
+            path.with_suffix(".queued").unlink()
+            with patch.object(hook, "daemon_connections", return_value=[]):
+                self.assertFalse(presence.orphaned("idle"))  # The grace period starts.
+                time.sleep(0.25)
+                self.assertTrue(presence.orphaned("idle"))
+        self.assertEqual(len(logged), 1)
+        # Not on the daemon (an embedded TUI, or another runtime): never checked.
+        with patch.object(hook, "codex_daemon", return_value=False), \
+             patch.object(hook, "daemon_connections", side_effect=AssertionError("checked")):
+            self.assertFalse(hook.DaemonPresence(state, self.fail).orphaned("idle"))
+
+    def test_watcher_for_an_orphaned_daemon_thread_disconnects(self):
+        path = self.session(runtime="codex", name="orphan", token=False)
+        with patch.object(hook, "codex_daemon", return_value=True), \
+             patch.object(hook, "daemon_connections", return_value=[]), \
+             patch.object(hook, "DAEMON_CHECK_SECONDS", 0), patch.object(hook, "DAEMON_ORPHAN_SECONDS", 0.5):
+            watcher = threading.Thread(target=hook.watch, args=(path,))
+            watcher.start()
+            self.until(lambda: any(c[0] == "DELETE" for c in self.calls))
+            watcher.join(timeout=5)
+        self.assertFalse(watcher.is_alive())
+        self.assertFalse(path.exists())
 
     # Review fixes ---------------------------------------------------------------
 
