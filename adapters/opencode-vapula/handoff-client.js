@@ -10,7 +10,9 @@
 // writer the model never hears about. The runner deduplicates /run on
 // (gate, clientRef) under the ledger's write lock, so the client instead asks
 // again with the same clientRef: it returns the existing command, never a
-// second writer. /result is read-only and is retried the same way.
+// second writer. /result is read-only and is retried the same way. A 503 means
+// the broker's ledger stayed locked past its busy timeout before any writer
+// started, so it is retried too; every other non-200 answer is a refusal.
 import { request } from "node:http"
 
 export const REQUEST_TIMEOUT_MS = 90_000
@@ -42,7 +44,8 @@ export function post({ socketPath, token, timeoutMs = REQUEST_TIMEOUT_MS }, path
       response.on("end", () => {
         let value
         try { value = JSON.parse(output) } catch (error) { return reject(error) }
-        if (response.statusCode !== 200) reject(new Error(value.error ?? "broker refused command"))
+        if (response.statusCode === 503) reject(new TransientError(value.error ?? "handoff broker is busy"))
+        else if (response.statusCode !== 200) reject(new Error(value.error ?? "broker refused command"))
         else resolve(value)
       })
     })

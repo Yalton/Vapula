@@ -151,3 +151,26 @@ test("a connection dropped mid-request is retried with the same clientRef", asyn
   assert.ok(dropped)
   assert.equal(broker.calls["/run"], 1)
 })
+
+test("a busy ledger (503) is retried with the same clientRef", async t => {
+  const broker = await fakeBroker(t)
+  let busy = 2
+  const original = broker.server.listeners("request")[0]
+  broker.server.removeAllListeners("request")
+  broker.server.on("request", (request, response) => {
+    if (request.url === "/run" && busy > 0) {
+      busy--
+      request.resume()
+      request.on("end", () => {
+        response.writeHead(503, { "Content-Type": "application/json" })
+        response.end(JSON.stringify({ error: "runner ledger is busy; retry with the same clientRef" }))
+      })
+      return
+    }
+    original(request, response)
+  })
+  const result = await call(broker)
+  assert.equal(result.exitCode, 0)
+  assert.equal(busy, 0)
+  assert.deepEqual([...broker.writers], [["call_1", "make test"]])
+})
