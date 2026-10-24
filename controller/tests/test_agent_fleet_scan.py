@@ -3522,6 +3522,103 @@ class RepairStuckResumeTests(unittest.TestCase):
         start.assert_not_called()
 
 
+class StuckResumeTests(unittest.TestCase):
+    """Every stuck kind whose notice says removing agent-stuck resumes it does
+    resume (vap-540u); the others are not touched by a removed label."""
+
+    def _bead(self, labels, publication_state, **metadata):
+        return {"id": "fleet-7", "status": "in_progress", "labels": labels, "metadata": {
+            "repo": "o/r", "issue": 58, "phase": scan.PHASE_STUCK,
+            "publication_state": publication_state, "stuck_reason": "held",
+            "candidate_commit": "published-sha", "candidate_branch": "fix/issue-58",
+            "issue_title": "Resume me", **metadata}}
+
+    def _scan(self, bead):
+        def persist(_bead_id, **fields):
+            bead["metadata"].update(fields)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.beads, "set_metadata", side_effect=persist) as set_metadata, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan, "gitea") as api, \
+                patch.object(scan, "start_isolated") as start, \
+                patch("builtins.print"):
+            scan.recover_ci_candidates("token")
+        api.assert_not_called()
+        start.assert_not_called()
+        set_labels.assert_not_called()
+        return set_metadata, reopen
+
+    def test_a_ci_wait_stuck_candidate_waits_for_ci_again(self):
+        bead = self._bead(["tier:local"], "ci-wait-stuck",
+                          stuck_reason="pull request #9 has no CI result after 7 hour(s) (checks pending)")
+        _, reopen = self._scan(bead)
+        metadata = bead["metadata"]
+        self.assertEqual(metadata["phase"], scan.PHASE_AWAITING_CI)
+        self.assertEqual(metadata["publication_state"], "pr-created")
+        self.assertEqual(metadata["candidate_commit"], "published-sha")
+        self.assertEqual(metadata["stuck_reason"], "")
+        reopen.assert_not_called()
+        # The phase write moves updated_at, which ci_wait_stuck_reason times from.
+        pull = {"number": 9, "head": {"sha": "published-sha"}}
+        fresh = {**bead, "updated_at": datetime.now(timezone.utc).isoformat()}
+        self.assertIsNone(scan.ci_wait_stuck_reason(fresh, pull, "pending", "token"))
+
+    def test_a_merge_conflict_resolved_by_hand_waits_for_ci_with_fresh_repairs(self):
+        bead = self._bead(["tier:local"], "merge-conflict",
+                          stuck_reason="pull request #9 conflicts with integration",
+                          merge_conflict_sha="conflicting-sha",
+                          conflict_attempts=scan.MAX_CONFLICT_REPAIRS)
+        _, reopen = self._scan(bead)
+        metadata = bead["metadata"]
+        self.assertEqual(metadata["phase"], scan.PHASE_AWAITING_CI)
+        self.assertEqual(metadata["publication_state"], "pr-created")
+        self.assertEqual(metadata["candidate_commit"], "published-sha")
+        self.assertEqual(metadata["merge_conflict_sha"], "")
+        self.assertEqual(metadata["conflict_attempts"], 0)
+        self.assertEqual(metadata["stuck_reason"], "")
+        reopen.assert_not_called()
+
+    def test_a_test_tamper_candidate_is_dropped_and_the_work_queued_again(self):
+        bead = self._bead(["tier:frontier"], "test-tamper", verification_result="tampered",
+                          stuck_reason="the tests replace the stdlib module they check",
+                          attempts_frontier=1, attempts_local=2)
+        _, reopen = self._scan(bead)
+        metadata = bead["metadata"]
+        self.assertEqual(metadata["phase"], "queued")
+        self.assertEqual(metadata["verification_result"], "")
+        self.assertEqual(metadata["candidate_commit"], "")
+        self.assertEqual(metadata["publication_state"], "")
+        self.assertEqual(metadata["stuck_reason"], "")
+        self.assertEqual((metadata["attempts_frontier"], metadata["attempts_local"]), (0, 0))
+        reopen.assert_called_once_with("fleet-7")
+
+    def test_a_still_labelled_bead_of_any_resumable_kind_stays_stuck(self):
+        for state in ("ci-wait-stuck", "merge-conflict", "test-tamper"):
+            bead = self._bead(["tier:local", scan.STUCK_LABEL], state)
+            set_metadata, reopen = self._scan(bead)
+            set_metadata.assert_not_called()
+            reopen.assert_not_called()
+            self.assertEqual(bead["metadata"]["phase"], scan.PHASE_STUCK, state)
+
+    def test_a_given_up_mirror_of_any_resumable_kind_is_left_to_its_owner(self):
+        for state in ("ci-wait-stuck", "merge-conflict", "test-tamper"):
+            bead = self._bead(["tier:local"], state, source_bead="vap-1", source_database="vap",
+                              bead_give_up="handed back")
+            set_metadata, reopen = self._scan(bead)
+            set_metadata.assert_not_called()
+            reopen.assert_not_called()
+
+    def test_a_stuck_kind_without_a_resume_path_ignores_the_removed_label(self):
+        # CI remediation exhausted: its attempt count lives in Gitea comments,
+        # so there is nothing a resume could reset.
+        bead = self._bead(["tier:local"], "pr-created", stuck_reason="CI remediation exhausted",
+                          ci_attempts=scan.MAX_CI_FIXES)
+        set_metadata, reopen = self._scan(bead)
+        set_metadata.assert_not_called()
+        reopen.assert_not_called()
+
+
 class CiFixAttemptPagingTests(unittest.TestCase):
     """Gitea ignores ?page for issue comments -- page 99 returns page 1. The
     old loop only stopped on an empty page, so one marker comment made it spin
@@ -4594,6 +4691,27 @@ class EnrollmentPreflightTests(unittest.TestCase):
         self.assertIn("the top of the ladder", body)
         self.assertNotIn("bounded repair", body)
         self.assertIn("needs a human", body)
+
+    def _notice(self, **metadata):
+        bead = {"id": "fleet-1", "metadata": {"phase": scan.PHASE_STUCK,
+                                              "stuck_reason": "held", **metadata}}
+        with patch.object(scan, "gitea", side_effect=[[], {"id": 9}]) as api, \
+             patch.object(scan.beads, "set_metadata"):
+            scan.project_stall_notice("o/r", 5, bead, "token")
+        return api.call_args.args[3]["body"]
+
+    def test_stall_notice_promises_a_resume_only_where_one_exists(self):
+        for state in scan.RESUMABLE_STUCK:
+            self.assertIn("to resume", self._notice(publication_state=state), state)
+        for state in ("", "pr-created"):  # ladder top, CI remediation exhausted
+            body = self._notice(publication_state=state)
+            self.assertNotIn("to resume", body, state)
+            self.assertIn("does not resume it", body, state)
+
+    def test_stall_notice_for_a_preflight_hold_points_at_the_configuration(self):
+        body = self._notice(preflight_blocked="no .fleet.json", stuck_reason="no .fleet.json")
+        self.assertIn("enrollment configuration", body)
+        self.assertNotIn(scan.STUCK_LABEL, body)
 
     def test_stall_notice_without_a_stuck_phase_keeps_the_repair_promise(self):
         bead = {"id": "fleet-1", "metadata": {"phase": "worker-failed"}}

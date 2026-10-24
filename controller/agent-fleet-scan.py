@@ -4269,9 +4269,15 @@ def project_stall_notice(repo, number, bead, token):
     action = ("Do not restart this ticket until its tool processes are proven "
               "drained or fenced; inspect the retained candidate before release."
               if phase == PHASE_QUIESCENCE_BLOCKED else
+              "Fix the repository's enrollment configuration; the hold clears on the next scan."
+              if phase == PHASE_STUCK and metadata.get("preflight_blocked") else
               # Every path that sets the stuck phase has stopped for good.
               f"This needs a human: the controller will not retry it. Fix the cause, "
               f"then remove the `{STUCK_LABEL}` label from the bead to resume."
+              if phase == PHASE_STUCK and metadata.get("publication_state") in RESUMABLE_STUCK else
+              f"This needs a human: the controller will not retry it, and removing the "
+              f"`{STUCK_LABEL}` label does not resume it. Fix it by hand; a green, "
+              "mergeable pull request still merges."
               if phase == PHASE_STUCK else
               "Controller will attempt bounded repair; intervene if that repair is exhausted.")
     body = (f"{marker}\nFleet status: **stalled** — {reason}.{since}\n"
@@ -5726,9 +5732,9 @@ def recover_ci_candidates(token, deferred_repos=()):
             repair_retained_candidate(bead, token)
             continue
         if (metadata.get("phase") == PHASE_STUCK
-                and metadata.get("publication_state") == "repair-stuck"
+                and metadata.get("publication_state") in RESUMABLE_STUCK
                 and STUCK_LABEL not in (bead.get("labels") or [])):
-            resume_repair_stuck(bead)
+            RESUMABLE_STUCK[metadata["publication_state"]](bead)
             continue
         finalize_terminal_candidate(bead, token)
 
@@ -5763,6 +5769,65 @@ def resume_repair_stuck(bead):
         return False
     print(f"  {work_name(metadata)}: agent-stuck removed; retained repair resumed")
     return True
+
+
+def resume_ci_wait_stuck(bead):
+    """Honour removal of agent-stuck from a candidate whose CI never reported.
+
+    The owner was told to fix the workflow or the runner. The candidate goes
+    back to awaiting CI on the same commit, and the phase write restarts the
+    CI deadline, so a PR that still gets no verdict is marked again later.
+    """
+    metadata = bead.get("metadata") or {}
+    if metadata.get("bead_give_up"):
+        return False
+    set_phase(bead, PHASE_AWAITING_CI, publication_state="pr-created", stuck_reason="")
+    print(f"  {work_name(metadata)}: agent-stuck removed; waiting for CI again")
+    return True
+
+
+def resume_merge_conflict(bead):
+    """Honour removal of agent-stuck from a candidate stopped on a merge conflict.
+
+    The owner was told to resolve the conflict on the branch. The candidate
+    goes back to awaiting CI on its published commit, as _stale_conflict_proof
+    does for a PR that moved (the merge gate re-verifies a moved maintenance
+    head). A PR that still conflicts is marked merge-conflict again by
+    handle_unmergeable_pull, with a fresh budget of conflict repairs.
+    """
+    metadata = bead.get("metadata") or {}
+    if metadata.get("bead_give_up"):
+        return False
+    set_phase(bead, PHASE_AWAITING_CI, publication_state="pr-created", stuck_reason="",
+              merge_conflict_sha="", conflict_attempts=0, conflict_wait_reason="")
+    print(f"  {work_name(metadata)}: agent-stuck removed; merge conflict resume, waiting for CI")
+    return True
+
+
+def resume_test_tamper(bead):
+    """Honour removal of agent-stuck from a candidate refused for test tampering.
+
+    The owner was told to fix or clarify the work. The tampered candidate is
+    never published, so the work starts again from the queue with fresh
+    attempts, as a refreshed issue does; its workspace stops being retained.
+    """
+    metadata = bead.get("metadata") or {}
+    if metadata.get("bead_give_up"):
+        return False
+    set_phase(bead, "queued", verification_result="", **FRESH_ATTEMPT_FIELDS)
+    beads.reopen(bead["id"])
+    print(f"  {work_name(metadata)}: agent-stuck removed; test-tamper candidate dropped, queued again")
+    return True
+
+
+# Stuck holds a human ends by removing agent-stuck, by publication_state.
+# Every other stuck hold has no resume path, and project_stall_notice says so.
+RESUMABLE_STUCK = {
+    "repair-stuck": resume_repair_stuck,
+    "ci-wait-stuck": resume_ci_wait_stuck,
+    "merge-conflict": resume_merge_conflict,
+    "test-tamper": resume_test_tamper,
+}
 
 
 def repair_retained_candidate(bead, token):
