@@ -969,9 +969,9 @@ class ServerReadOnlyTests(unittest.TestCase):
 
 @unittest.skipUnless(DOLT and REAL_BD and shutil.which("git"), "dolt, bd and git required")
 class RealSharedDatabaseTests(unittest.TestCase):
-    """The rollout order: the first enroll or stub creates the database, and
-    every later enroll and stub, in any directory, attaches to it without
-    writing to the server."""
+    """The rollout order: the first enroll creates the database, and every
+    later enroll and fleet stub, in any directory, attaches to it without
+    writing to the server. A fleet stub never creates one (vap-uusz)."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -1120,15 +1120,21 @@ class RealSharedDatabaseTests(unittest.TestCase):
         self.assertEqual(self.commits(), before)
         self.assertEqual(self.sql("SELECT COUNT(*) FROM config WHERE `key` = 'issue_prefix'")[-1], "0")
 
-    def test_stub_first_then_enroll_attaches_without_a_commit(self):
+    def test_a_stub_never_creates_the_database_and_attaches_once_enrolled(self):
+        # vap-uusz: the fleet only attaches; beads-enroll alone creates.
         server_beads = self.server_stub(self.root / "stubs")
-        server_beads.run("vap", ["create", "Made by the fleet", "-p", "1"])
-        before = self.commits()
+        with self.assertRaisesRegex(server_beads.NotFound, "beads-enroll"):
+            server_beads.run("vap", ["create", "Made by the fleet", "-p", "1"])
+        databases = subprocess.run(
+            [DOLT, "--host", "127.0.0.1", "--port", str(self.port), "--no-tls", "-u", "root", "-p", "",
+             "sql", "-r", "csv", "-q", "SHOW DATABASES"],
+            env=self.dolt_env, check=True, capture_output=True, text=True).stdout.split()
+        self.assertNotIn("vap", databases)
         clone = self.clone("clone")
         self.enroll(clone)
-        self.assertEqual(self.titles(clone), ["Made by the fleet"])
+        before = self.commits()
+        server_beads.run("vap", ["list"])
         self.assertEqual(self.commits(), before)
-
 
 def lan_address():
     """This host's outbound IPv4 address, or None. Sends nothing."""

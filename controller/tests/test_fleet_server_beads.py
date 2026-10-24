@@ -50,14 +50,14 @@ NO_CLAIM_RECEIPTS = "this bd has no `ready --claim-request-id` for claim receipt
 class FakeBd:
     """Records bd commands; answers by subcommand; can refuse some.
 
-    The existence probe (`count`) reports the database missing unless
-    *existing*, so a stub is created with init by default.
+    The existence probe (`count`) finds the database unless *existing* is
+    False; the fleet only attaches to databases that exist (vap-uusz).
     """
 
     VERBS = ("init", "config", "sql", "count", "ready", "show", "note", "close", "unclaim", "label",
              "remember", "memories", "update", "heartbeat", "list", "create")
 
-    def __init__(self, answers=None, fail=(), existing=False, bare=False, prefix="vap", issues=0,
+    def __init__(self, answers=None, fail=(), existing=True, bare=False, prefix="vap", issues=0,
                  project_id=None):
         self.calls, self.answers, self.fail = [], answers or {}, set(fail)
         self.existing, self.bare, self.prefix = existing, bare, prefix
@@ -143,22 +143,42 @@ class ServerBeadsTestCase(unittest.TestCase):
 
 
 class StubTests(ServerBeadsTestCase):
-    def test_stub_is_initialised_once_in_external_server_mode(self):
-        fake = self.bd(answers={"memories": "m\n"})
-        server_beads.memories("vap")
-        server_beads.memories("vap")
+    """The fleet attaches to enrolled databases and never creates one (vap-uusz)."""
 
-        init = fake.commands("init")
-        self.assertEqual(len(init), 1)
-        args = init[0]
-        for flag, value in (("--server-host", server_beads.HOST), ("--server-port", "3307"),
-                            ("--server-user", "beads"), ("--prefix", "vap"), ("--database", "vap")):
-            self.assertEqual(args[args.index(flag) + 1], value)
-        self.assertIn("--server", args)
-        self.assertIn("--external", args)
-        self.assertEqual(server_beads.stub_path("vap"), Path(self.temp.name) / "server-vap")
-        # A stub must never auto-start a private Dolt server when devhost's is down.
-        self.assertEqual(fake.commands("config")[0][-3:], ["set", "dolt.auto-start", "false"])
+    def assert_nothing_created(self, fake, database="vap"):
+        self.assertEqual(fake.commands("init"), [])
+        self.assertEqual([c for c in fake.commands("sql") if "--json" not in c], [])
+        self.assertEqual([c for c in fake.commands("config") if "get" not in c], [])
+        self.assertFalse((server_beads.stub_path(database) / ".beads").exists())
+
+    def test_a_missing_database_is_refused_never_created(self):
+        fake = self.bd(existing=False, answers={"memories": "m\n"})
+        for _ in range(2):  # and nothing is left behind for a later call to trust
+            with self.assertRaisesRegex(server_beads.NotFound, "beads-enroll"):
+                server_beads.memories("vap")
+        verbs = [next(w for w in command if w in FakeBd.VERBS) for command, _ in fake.calls]
+        self.assertEqual(verbs, ["count", "count"])
+        self.assert_nothing_created(fake)
+
+    def test_a_typo_in_fleet_json_creates_no_database(self):
+        # Ancilla_Suite is enrolled; a .fleet.json naming Ancilla_Suit must not bd init it.
+        fake = self.bd(existing=False)
+        with self.assertRaisesRegex(server_beads.NotFound, "'Ancilla_Suit' is not enrolled"):
+            server_beads.claim("Ancilla_Suit")
+        self.assert_nothing_created(fake, "Ancilla_Suit")
+
+    def test_a_database_without_beads_tables_is_refused_never_initialised(self):
+        fake = self.bd(bare=True)
+        with self.assertRaises(server_beads.NotFound):
+            server_beads.stub("vap")
+        self.assert_nothing_created(fake)
+
+    def test_a_name_beads_enroll_could_not_make_is_refused_without_bd(self):
+        fake = self.bd(existing=True)
+        for name in ("../vap", "a" * 65, "vap\n", ""):
+            with self.subTest(name=name), self.assertRaises(server_beads.NotFound):
+                server_beads.stub(name)
+        self.assertEqual(fake.calls, [])
 
     def test_an_existing_database_gets_a_hand_written_stub_and_no_init(self):
         # bd init against a database another clone made writes a commit and
@@ -182,29 +202,34 @@ class StubTests(ServerBeadsTestCase):
         self.assertIn("issue-prefix: vap", config)
         self.assertEqual(beads_dir.stat().st_mode & 0o777, 0o700)
 
-    def test_a_missing_database_is_probed_then_created_by_init(self):
-        fake = self.bd()
-        server_beads.stub("vap")
-        verbs = [next(w for w in command if w in FakeBd.VERBS) for command, _ in fake.calls]
-        self.assertEqual(verbs, ["count", "init", "config"])
-
-    def test_a_database_without_beads_tables_is_created_by_init(self):
-        fake = self.bd(bare=True)
-        server_beads.stub("vap")
-        self.assertEqual(len(fake.commands("init")), 1)
+    def test_attaching_never_needs_the_password(self):
+        # Only bd init takes BEADS_DOLT_PASSWORD, and the fleet never inits.
+        self.credentials.write_text(f"[{server_beads.HOST}:{server_beads.PORT}]\npassword = pw\n")
+        fake = self.bd(existing=True, answers={"memories": ""})
+        server_beads.memories("vap")
+        self.assertTrue(all("BEADS_DOLT_PASSWORD" not in (kwargs.get("env") or {})
+                            for _, kwargs in fake.calls))
 
     def test_a_failed_probe_inits_nothing_and_leaves_no_stub(self):
         fake = self.bd(fail=("count",))
+        with self.assertRaises(server_beads.NotEnrolled) as caught:
+            server_beads.stub("vap")
+        # An outage is not "not enrolled": the scanner retries instead of alerting.
+        self.assertNotIsInstance(caught.exception, server_beads.NotFound)
+        self.assert_nothing_created(fake)
+
+    def test_a_failed_project_id_read_leaves_no_stub(self):
+        fake = self.bd(existing=True, fail=("sql",))
         with self.assertRaises(subprocess.CalledProcessError):
             server_beads.stub("vap")
-        self.assertEqual(fake.commands("init"), [])
-        self.assertFalse((server_beads.stub_path("vap") / ".beads").exists())
+        self.assert_nothing_created(fake)
 
-    def test_a_failed_init_leaves_no_half_made_stub(self):
-        self.bd(fail=("init",))
-        with self.assertRaises(subprocess.CalledProcessError):
-            server_beads.memories("vap")
-        self.assertFalse((server_beads.stub_path("vap") / ".beads").exists())
+    def test_a_half_made_stub_is_replaced_not_trusted(self):
+        (server_beads.stub_path("vap") / ".beads" / "dolt").mkdir(parents=True)
+        self.bd(existing=True)
+        path = server_beads.stub("vap")
+        self.assertTrue((path / ".beads" / "metadata.json").is_file())
+        self.assertFalse((path / ".beads" / "dolt").exists())
 
     def test_an_unreachable_server_runs_no_bd_at_all(self):
         fake = self.bd()
@@ -214,26 +239,20 @@ class StubTests(ServerBeadsTestCase):
         self.assertEqual(fake.calls, [])
 
     def test_every_call_is_bounded(self):
-        fake = self.bd(answers={"memories": ""})
+        fake = self.bd(existing=True, answers={"memories": ""})
         server_beads.memories("vap")
-        limits = {("init" if "init" in command else "other"): kwargs.get("timeout")
-                  for command, kwargs in fake.calls}
-        # Init alone may run longer: a cut-off init leaves a half-made database.
-        self.assertEqual(limits, {"init": max(beads.TIMEOUT_SECONDS, server_beads.server_stub.INIT_TIMEOUT),
-                                  "other": beads.TIMEOUT_SECONDS})
+        self.assertEqual({kwargs.get("timeout") for _, kwargs in fake.calls}, {beads.TIMEOUT_SECONDS})
 
-    def test_an_existing_database_without_its_issue_prefix_is_finished(self):
-        # vap-prjq: an init cut off by its timeout left gpusched without an
-        # issue_prefix row; bd then refuses every write and import.
-        fake = self.bd(existing=True, prefix="", answers={"memories": "m\n"})
-        server_beads.memories("vap")
-        self.assertEqual(fake.commands("init"), [])
-        writes = [c[-1] for c in fake.commands("sql") if "--json" not in c]
-        self.assertEqual([w.split(" SELECT ")[0] for w in writes],
-                         ["INSERT INTO config (`key`, value)", "INSERT INTO metadata (`key`, value)"])
-        self.assertEqual(fake.prefix, "vap")
-        meta = json.loads((server_beads.stub_path("vap") / ".beads" / "metadata.json").read_text())
-        self.assertEqual(meta["project_id"], fake.project_id)
+    def test_a_database_whose_init_was_cut_off_is_refused_not_repaired(self):
+        # vap-prjq: a cut-off init left gpusched without an issue_prefix row.
+        # Repairing it writes to the server; that is beads-enroll's job.
+        for issues in (0, 32):
+            with self.subTest(issues=issues):
+                fake = self.bd(existing=True, prefix="", issues=issues)
+                with self.assertRaisesRegex(server_beads.NotFound, "issue_prefix.*beads-enroll"):
+                    server_beads.stub("vap")
+                self.assert_nothing_created(fake)
+                self.assertEqual(fake.prefix, "")
 
     def test_an_existing_database_gives_its_stub_its_project_id(self):
         # bd then refuses to open another project's database through the stub.
@@ -241,13 +260,6 @@ class StubTests(ServerBeadsTestCase):
         server_beads.stub("vap")
         meta = json.loads((server_beads.stub_path("vap") / ".beads" / "metadata.json").read_text())
         self.assertEqual(meta["project_id"], "0b5e7d9e-1c2a-4f00-8a00-000000000001")
-
-    def test_a_database_with_issues_but_no_prefix_is_refused_and_leaves_no_stub(self):
-        fake = self.bd(existing=True, prefix="", issues=32)
-        with self.assertRaisesRegex(RuntimeError, "already holds 32 issues"):
-            server_beads.stub("vap")
-        self.assertEqual([c for c in fake.commands("sql") if "--json" not in c], [])
-        self.assertFalse((server_beads.stub_path("vap") / ".beads").exists())
 
     def test_a_mixed_case_database_keeps_its_exact_name_in_path_and_metadata(self):
         # beads-enroll names databases like AlephNought and Ancilla_Suite (vap-fz9t).
@@ -282,7 +294,14 @@ SECRET = "s3cr=t #not-a-comment"
 
 
 class PasswordTests(ServerBeadsTestCase):
-    """bd init ignores the credentials file, so the stub hands it the password."""
+    """bd init ignores the credentials file, so enrollment (server_stub.ensure,
+    as bin/beads-enroll runs it) hands init the password. The fleet's stub()
+    never inits, so it never needs one."""
+
+    def enroll(self):
+        return server_beads.server_stub.ensure(
+            server_beads.stub_path("vap"), bd=beads.BD_BIN, host=server_beads.HOST, port=server_beads.PORT,
+            user=server_beads.USER, database="vap", timeout=beads.TIMEOUT_SECONDS)
 
     def write_credentials(self):
         self.credentials.write_text(
@@ -296,38 +315,38 @@ class PasswordTests(ServerBeadsTestCase):
 
     def test_init_alone_gets_the_password_from_the_credentials_file(self):
         self.write_credentials()
-        fake = self.bd(answers={"memories": ""})
-        server_beads.memories("vap")
+        fake = self.bd(existing=False)
+        self.enroll()
         self.assertEqual(self.password_seen_by(fake, "init"), SECRET)
-        for verb in ("count", "config", "memories"):
+        for verb in ("count", "config"):
             self.assertIsNone(self.password_seen_by(fake, verb))
         self.assertFalse(any(SECRET in " ".join(command) for command, _ in fake.calls))
 
     def test_a_password_already_in_the_environment_wins(self):
         self.write_credentials()
-        fake = self.bd()
+        fake = self.bd(existing=False)
         with patch.dict(os.environ, {"BEADS_DOLT_PASSWORD": "from-env"}):
-            server_beads.stub("vap")
+            self.enroll()
         self.assertEqual(self.password_seen_by(fake, "init"), "from-env")
 
     def test_no_credentials_file_inits_without_a_password(self):
-        fake = self.bd()
-        server_beads.stub("vap")
+        fake = self.bd(existing=False)
+        self.enroll()
         self.assertIsNone(self.password_seen_by(fake, "init"))
 
     def test_a_failed_init_never_carries_the_password(self):
         self.write_credentials()
-        self.bd(fail=("init",))
+        self.bd(existing=False, fail=("init",))
         with self.assertRaises(subprocess.CalledProcessError) as caught:
-            server_beads.stub("vap")
+            self.enroll()
         self.assertNotIn(SECRET, " ".join(caught.exception.cmd))
         self.assertNotIn(SECRET, str(caught.exception))
 
     def test_an_unparseable_credentials_file_is_reported_without_its_contents(self):
         self.credentials.write_text(f"password = {SECRET}\n")  # no section header
-        fake = self.bd()
+        fake = self.bd(existing=False)
         with self.assertRaises(RuntimeError) as caught:
-            server_beads.stub("vap")
+            self.enroll()
         self.assertNotIn(SECRET, str(caught.exception))
         self.assertIsNone(caught.exception.__cause__)
         self.assertTrue(caught.exception.__suppress_context__)
@@ -344,7 +363,7 @@ class PortFileTests(ServerBeadsTestCase):
         self.assertEqual((path / ".beads" / "dolt-server.port").read_text(), "3307\n")
 
     def test_a_new_stub_keeps_its_port_in_the_port_file(self):
-        self.bd()
+        self.bd(existing=True)
         self.assert_port_file_shape(server_beads.stub("vap"))
 
     def test_an_old_stub_is_migrated_on_next_use_without_a_new_init(self):
@@ -751,6 +770,23 @@ class _RealServerCase(unittest.TestCase):
         patcher = patch.object(server_beads, "STUB_ROOT", self.roots[0])
         patcher.start()
         self.addCleanup(patcher.stop)
+        if self.ENROLL:
+            self.enroll("itest")
+
+    # The fleet never creates a database (vap-uusz): itest is enrolled first,
+    # as bin/beads-enroll would, through server_stub.ensure.
+    ENROLL = True
+
+    def enroll(self, database):
+        with patch.dict(os.environ, {"BEADS_CREDENTIALS_FILE": str(self.root / "no-credentials")}):
+            os.environ.pop("BEADS_DOLT_PASSWORD", None)
+            return self._ensure(database)
+
+    def _ensure(self, database):
+        return server_beads.server_stub.ensure(
+            self.root / "enroll" / database, bd=beads.BD_BIN, host=server_beads.HOST, port=server_beads.PORT,
+            user=server_beads.USER, database=database, timeout=beads.TIMEOUT_SECONDS,
+            init_args=("--skip-hooks", "--skip-agents", "--quiet"))
 
     def as_stub(self, index):
         return patch.object(server_beads, "STUB_ROOT", self.roots[index])
@@ -1912,6 +1948,18 @@ class RealServerTests(_RealServerCase):
             task = server_beads.run("itest", ["create", "Already enrolled", "--silent"]).strip()
             self.assertEqual(server_beads.run_existing_json("itest", ["show", task])[0]["id"], task)
 
+    def test_scanner_calls_never_create_a_missing_database(self):
+        # vap-uusz: a .fleet.json typo used to bd init a junk database.
+        with self.as_stub(0):
+            for _ in range(2):
+                with self.assertRaisesRegex(server_beads.NotFound, "beads-enroll"):
+                    server_beads.claim("Itest_typo")
+            self.assertFalse((server_beads.stub_path("Itest_typo") / ".beads").exists())
+        shown = subprocess.run(["dolt", "--host", "127.0.0.1", "--port", str(self.port), "--no-tls", "-u", "root",
+                                "-p", "", "sql", "-q", "SHOW DATABASES", "-r", "csv"],
+                               env=self.env, check=True, capture_output=True, text=True).stdout
+        self.assertNotIn("itest_typo", shown.lower())
+
     def test_guarded_live_transfer_has_one_winner_and_fences_scanner(self):
         """Real Beads 1.3 server: dependencies, scanner claim, two writers, stale guard."""
         with self.as_stub(0):
@@ -2203,8 +2251,9 @@ class RealPasswordServerTests(_RealServerCase):
     loopback stub's port file itself, so the warning needs a real address."""
 
     LISTEN, HOST = "0.0.0.0", _lan_address()
+    ENROLL = False  # enrolled by the password user below
 
-    def test_a_password_user_inits_through_the_credentials_file_with_no_warning(self):
+    def test_a_password_user_enrolls_through_the_credentials_file_and_attaches_with_no_warning(self):
         subprocess.run(["dolt", "--host", "127.0.0.1", "--port", str(self.port), "--no-tls", "-u", "root",
                         "-p", "", "sql", "-q",
                         "CREATE USER 'beads'@'%' IDENTIFIED BY 'pw-1'; GRANT ALL ON *.* TO 'beads'@'%';"],
@@ -2216,6 +2265,7 @@ class RealPasswordServerTests(_RealServerCase):
         environ["BEADS_CREDENTIALS_FILE"] = str(credentials)
         with patch.dict(os.environ, environ, clear=True), patch.object(server_beads, "USER", "beads"), \
                 self.as_stub(0):
+            self.assertEqual(self._ensure("itest"), "created")
             server_beads.run("itest", ["create", "Through the credentials file", "-p", "1"])
             stub = server_beads.stub_path("itest")
             for _ in range(2):

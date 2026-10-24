@@ -4,7 +4,8 @@ One Dolt SQL server on devhost holds every enrolled repository's beads, one
 database per repository prefix. Workstations and this scanner all talk to it
 in bd's external-server mode, so a claim is atomic everywhere and nothing is
 ever synced. The scanner reaches each database through a small server-mode
-.beads stub on the host (fleet.server_stub, shared with beads-enroll); workers
+.beads stub on the host (fleet.server_stub, shared with beads-enroll); it only
+attaches to databases bin/beads-enroll made and never creates one; workers
 never see a stub or the password, which bd reads from the host's credentials
 file (BEADS_CREDENTIALS_FILE overrides it).
 
@@ -63,6 +64,11 @@ class NotEnrolled(RuntimeError):
     """A delegation target has no existing, trusted Beads database."""
 
 
+class NotFound(NotEnrolled):
+    """The server answered: no such enrolled Beads database. Unlike a bare
+    NotEnrolled, never an outage; the owner must run bin/beads-enroll."""
+
+
 class MarkConflict(ValueError):
     """One bead names both a team and an agent: no guess at which was meant."""
 
@@ -82,28 +88,43 @@ def stub_path(database):
 
 
 def stub(database):
-    """The server-mode workspace for *database*, created on first use.
+    """The server-mode workspace for *database*, attached on first use.
 
-    An existing database gets a hand-written stub and is only read; `bd init`
-    runs only when the database does not exist yet (fleet.server_stub).
+    Attach only: the fleet never creates a database (vap-uusz). Every name it
+    reaches comes from a repository's .fleet.json or a bead's
+    fleet_blocked_by, so a typo would otherwise `bd init` a junk database and
+    the fleet would work from it. A database that is missing, holds no beads
+    schema, or lost its issue_prefix to a cut-off init raises NotEnrolled;
+    bin/beads-enroll (fleet.server_stub.ensure) is the one path that creates
+    or repairs one. A new stub copies the database's _project_id, so bd
+    refuses to open another project's database through it.
     """
     path = stub_path(database)
-    if (path / ".beads" / "metadata.json").is_file():
-        server_stub.move_port_to_port_file(path / ".beads")
+    beads_dir = path / ".beads"
+    if (beads_dir / "metadata.json").is_file():
+        server_stub.move_port_to_port_file(beads_dir)
         return path
-    path.mkdir(parents=True, exist_ok=True)
     # A failed earlier attempt can leave a half-made .beads that later calls would trust.
-    shutil.rmtree(path / ".beads", ignore_errors=True)
-    server_stub.ensure(path, bd=beads.BD_BIN, host=HOST, port=PORT, user=USER, database=database,
-                       timeout=beads.TIMEOUT_SECONDS,
-                       init_args=("--skip-hooks", "--skip-agents", "--quiet"))
+    shutil.rmtree(beads_dir, ignore_errors=True)
+    existing_stub(database)
+    try:
+        if not server_stub.issue_prefix(beads.BD_BIN, path, timeout=beads.TIMEOUT_SECONDS):
+            raise NotFound(f"Beads database {database!r} has no issue_prefix (an interrupted "
+                           "enrollment); rerun bin/beads-enroll for its repository")
+        found = server_stub.project_id(beads.BD_BIN, path, timeout=beads.TIMEOUT_SECONDS)
+        if found is not None:
+            server_stub.set_project_id(beads_dir, found)
+    except BaseException:
+        # Unchecked, the stub would be trusted by every later call.
+        shutil.rmtree(beads_dir, ignore_errors=True)
+        raise
     return path
 
 
 def existing_stub(database):
     """Attach to an enrolled database without ever invoking `bd init`."""
     if not isinstance(database, str) or not project.BEADS_DATABASE.fullmatch(database):
-        raise NotEnrolled("invalid Beads database name")
+        raise NotFound("invalid Beads database name")
     if not reachable():
         raise Unreachable(f"beads server {HOST}:{PORT} is unreachable")
     path = stub_path(database)
@@ -124,7 +145,8 @@ def existing_stub(database):
                 or "dolt.auto-start: false" not in (path / ".beads" / "config.yaml").read_text()):
             raise NotEnrolled("Beads stub does not match the enrolled server")
         if not server_stub.has_database(beads.BD_BIN, path, database, timeout=beads.TIMEOUT_SECONDS):
-            raise NotEnrolled("repository Beads database is not enrolled")
+            raise NotFound(f"Beads database {database!r} is not enrolled on {HOST}:{PORT}; "
+                           "enroll its repository with bin/beads-enroll")
         verified = True
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         raise NotEnrolled("repository Beads enrollment cannot be verified") from exc
@@ -484,7 +506,7 @@ def parse_blockers(metadata):
 
 def open_blockers(blockers, databases):
     """The *blockers* not closed. A database outside *databases* is never
-    queried (stub() would bd-init it) and a bead bd cannot show is missing:
+    queried (it may not be enrolled at all) and a bead bd cannot show is missing:
     both count as open, so a parked bead fails closed."""
     return [(database, bead_id) for database, bead_id in blockers
             if database not in databases or (show(database, bead_id) or {}).get("status") != "closed"]
