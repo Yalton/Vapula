@@ -5725,7 +5725,44 @@ def recover_ci_candidates(token, deferred_repos=()):
         if metadata.get("phase") == "verification-failed":
             repair_retained_candidate(bead, token)
             continue
+        if (metadata.get("phase") == PHASE_STUCK
+                and metadata.get("publication_state") == "repair-stuck"
+                and STUCK_LABEL not in (bead.get("labels") or [])):
+            resume_repair_stuck(bead)
+            continue
         finalize_terminal_candidate(bead, token)
+
+
+def resume_repair_stuck(bead):
+    """Honour a human's removal of agent-stuck from a repair-stuck bead.
+
+    mark_repair_stuck leaves the bead in_progress, so dispatch never sees it
+    and reconcile defers to this pass; the stall notice promises that removing
+    the label resumes it. A retained candidate goes back to
+    verification-failed with its tier's attempts reset, so the next scan
+    launches a fresh in-place repair. A conflict repair goes back to awaiting
+    CI on the PR head it answered, as _stale_conflict_proof does: a PR that
+    still conflicts is marked merge-conflict stuck again and gets a new
+    bounded repair. A given-up mirror is its owner's, not resumed here.
+    """
+    metadata = bead.get("metadata") or {}
+    if metadata.get("bead_give_up"):
+        return False
+    origin = (metadata.get("repair_origin_kind") if metadata.get("attempt_kind") == "repair"
+              else metadata.get("attempt_kind"))
+    if origin == "conflict" and metadata.get("conflict_head_sha"):
+        set_phase(bead, PHASE_AWAITING_CI, candidate_commit=metadata["conflict_head_sha"],
+                  publication_state="pr-created", conflict_attempts=0, merge_conflict_sha="",
+                  conflict_trusted_workspace="", repair_stuck_reason="", **LIVE_PROOF_CLEARED)
+    elif origin in {"normal", "ci"} and metadata.get("candidate_workspace"):
+        set_phase(bead, "verification-failed", publication_state="", repair_stuck_reason="",
+                  **{attempts_key(current_tier(bead)): 0}, **LIVE_PROOF_CLEARED)
+    else:
+        print(f"  {work_name(metadata)}: agent-stuck removed, but this repair-stuck bead "
+              "has no candidate or conflict to resume", file=sys.stderr)
+        return False
+    print(f"  {work_name(metadata)}: agent-stuck removed; retained repair resumed")
+    return True
 
 
 def repair_retained_candidate(bead, token):

@@ -3439,6 +3439,89 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
         order.stop_worker.assert_called_once_with("fleet-worker-0123456789abcdef")
 
 
+class RepairStuckResumeTests(unittest.TestCase):
+    """The stall notice for a stuck bead says removing agent-stuck resumes it
+    (vap-klgs). A repair-stuck bead stays in_progress, so only
+    recover_ci_candidates can see that the label is gone."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.workspace = Path(self.tempdir.name) / "candidate"
+        self.workspace.mkdir()
+
+    def _bead(self, labels, **metadata):
+        return {"id": "fleet-6zw", "status": "in_progress", "labels": labels, "metadata": {
+            "repo": "o/r", "issue": 56, "phase": scan.PHASE_STUCK,
+            "publication_state": "repair-stuck", "attempt_kind": "repair",
+            "repair_origin_kind": "normal", "repair_tier": "frontier",
+            "repair_stuck_reason": "frontier exhausted after 2 attempts: tests failed",
+            "recovery_result": "tests failed", "attempts_frontier": scan.MAX_ATTEMPTS_PER_TIER,
+            **worker_metadata(conversation="worker-1"), "repair_conversation_id": "repair-2",
+            "candidate_workspace": str(self.workspace), "candidate_branch": "fix/issue-56",
+            "starting_sha": "base", "issue_title": "Repair me", **metadata}}
+
+    def _scan(self, bead):
+        def persist(_bead_id, **fields):
+            bead["metadata"].update(fields)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.beads, "set_metadata", side_effect=persist) as set_metadata, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan, "gitea", return_value={"title": "Repair me", "body": ""}), \
+                patch.object(scan, "project_settings", return_value={
+                    "ladder": ["local", "frontier"], "verify_command": "python -m pytest"}), \
+                patch.object(scan, "provider_usage", return_value={}), \
+                patch.object(scan, "launch_tier", return_value="claude"), \
+                patch.object(scan, "parked_turn_taken", return_value=False), \
+                patch.object(scan, "wait_for_ticket_agent", return_value=False), \
+                patch.object(scan, "start_isolated", return_value=worker("repair-3")) as start, \
+                patch("builtins.print"):
+            scan.recover_ci_candidates("token")
+        return set_metadata, set_labels, start
+
+    def test_removing_the_label_resumes_an_exhausted_retained_repair(self):
+        bead = self._bead(["tier:frontier"])
+        self._scan(bead)
+        metadata = bead["metadata"]
+        self.assertEqual(metadata["phase"], "verification-failed")
+        self.assertEqual(metadata["attempts_frontier"], 0)
+        self.assertEqual(metadata["repair_stuck_reason"], "")
+        self.assertEqual(metadata["recovery_result"], "tests failed")
+
+        _, _, start = self._scan(bead)  # the next scan launches the repair
+        start.assert_called_once()
+        self.assertEqual(bead["metadata"]["repair_conversation_id"], "repair-3")
+
+    def test_a_still_labelled_repair_stuck_bead_stays_stuck(self):
+        bead = self._bead(["tier:frontier", scan.STUCK_LABEL])
+        set_metadata, _, start = self._scan(bead)
+        set_metadata.assert_not_called()
+        start.assert_not_called()
+
+    def test_a_given_up_mirror_is_left_to_its_owner(self):
+        bead = self._bead(["tier:frontier"], source_bead="vap-1", source_database="vap",
+                          bead_give_up="Retained-candidate repair stopped")
+        set_metadata, _, start = self._scan(bead)
+        set_metadata.assert_not_called()
+        start.assert_not_called()
+
+    def test_removing_the_label_returns_a_stuck_conflict_repair_to_ci(self):
+        bead = self._bead(["tier:frontier"], attempt_kind="conflict", repair_origin_kind="",
+                          conflict_pr=57, conflict_head_sha="head-sha", conflict_base_sha="base-sha",
+                          conflict_attempts=1, merge_conflict_sha="head-sha",
+                          conflict_trusted_workspace="/x",
+                          repair_stuck_reason="conflict resolution failed verification")
+        _, _, start = self._scan(bead)
+        metadata = bead["metadata"]
+        self.assertEqual(metadata["phase"], scan.PHASE_AWAITING_CI)
+        self.assertEqual(metadata["candidate_commit"], "head-sha")
+        self.assertEqual(metadata["conflict_attempts"], 0)
+        self.assertEqual(metadata["merge_conflict_sha"], "")
+        self.assertEqual(metadata["conflict_trusted_workspace"], "")
+        self.assertEqual(metadata["repair_stuck_reason"], "")
+        start.assert_not_called()
+
+
 class CiFixAttemptPagingTests(unittest.TestCase):
     """Gitea ignores ?page for issue comments -- page 99 returns page 1. The
     old loop only stopped on an empty page, so one marker comment made it spin
