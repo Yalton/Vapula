@@ -393,10 +393,24 @@ class EnrollTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             server_stub.run(["sh", "-c", script], cwd=self.temp.name, timeout=1)
         child = int(pidfile.read_text())
-        for _ in range(50):
+
+        def running():
+            # A killed child is reparented; where nothing reaps it (a CI
+            # container's PID 1) it stays a zombie, which signal 0 still finds.
             try:
-                os.kill(child, 0)
-            except ProcessLookupError:
+                stat = Path(f"/proc/{child}/stat").read_text()
+            except FileNotFoundError:
+                return False
+            except OSError:
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    return False
+                return True
+            return stat.rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+
+        for _ in range(50):
+            if not running():
                 break
             time.sleep(0.1)
         else:
