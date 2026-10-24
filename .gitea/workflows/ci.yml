@@ -23,6 +23,16 @@ jobs:
         run: python3 .gitea/ci_scope.py "$BASE" "$GITHUB_SHA"
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      - name: Restore the pip download cache
+        if: steps.scope.outputs.controller != 'none' || steps.scope.outputs.adapters == 'true'
+        # The runner's cache server is on ci-box (vapula-ci-01.yaml cache.host,
+        # proxy port 8092). A miss or an unreachable cache only costs the
+        # download; pip installs from the index as before (vap-v81m).
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('controller/*requirements.txt') }}
+          restore-keys: pip-${{ runner.os }}-
       - name: Install test dependencies
         if: steps.scope.outputs.controller != 'none' || steps.scope.outputs.adapters == 'true'
         # The runner image (Ubuntu 24.04) ships Python 3.12; setup-python fails on it.
