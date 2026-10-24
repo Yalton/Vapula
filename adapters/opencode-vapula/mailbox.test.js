@@ -40,3 +40,31 @@ test("OpenCode refusal leaves the message queued for replay", async () => {
   await assert.rejects(mailbox.poll("ses-abc", { sessionToken: "token" }))
   assert.deepEqual(calls, ["/inbox"])
 })
+
+function mailFixture(repository, messageRepository) {
+  const calls = []
+  const presence = { repository,
+    async request(path) {
+      calls.push(path)
+      return path === "/inbox" ? { messages: [{ messageId: "cm-dd", from: { agentId: "peer", sessionId: "cs-1" },
+        repository: messageRepository, body: "Hi", priority: "normal" }] } : {}
+    } }
+  const texts = []
+  const client = { session: { async synthetic(input) { texts.push(input.text); return {} } } }
+  return { calls, texts, mailbox: new Mailbox({ presence, client }) }
+}
+
+test("a session with no repository still polls its inbox", async () => {
+  const { calls, mailbox } = mailFixture(undefined, "yalt/project")
+  await mailbox.poll("ses-abc", { sessionToken: "t" })
+  assert.deepEqual(calls, ["/inbox", "/messages/cm-dd/ack"])
+})
+
+test("null or empty message repository renders as no repository", async () => {
+  for (const repo of [null, "", undefined]) {
+    const { texts, mailbox } = mailFixture(undefined, repo)
+    await mailbox.poll("ses-abc", { sessionToken: "t" })
+    assert.match(texts[0], /in no repository\./)
+    assert.doesNotMatch(texts[0], /null|undefined/)
+  }
+})
