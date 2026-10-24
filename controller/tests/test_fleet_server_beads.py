@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 import urllib.error
 import urllib.request
@@ -1086,7 +1087,8 @@ class RealServerTests(_RealServerCase):
         try:
             handoff_local.run(args, stop_event=stop)
         except Exception as exc:
-            failures.append(f"{type(exc).__name__}: {exc}")
+            # The whole traceback names the failing call and endpoint, not just the message.
+            failures.append("".join(traceback.format_exception(exc)))
 
     def test_local_delegation_accept_drains_sender_and_starts_origin_recipient(self):
         import httpx

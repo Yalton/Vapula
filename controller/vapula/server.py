@@ -45,6 +45,7 @@ WORKER_TIMEOUT = 30  # seconds an idle worker connection is kept
 WORKER_CONNECTIONS = 32  # worker connections served at once; more are answered 503
 WORKER_LINGER = 2  # seconds a closing worker connection's unread input is drained
 WORKER_REFUSALS = 16  # 503 refusals draining at once; more are closed outright
+SERVE_BACKLOG = 64  # pending connections serve() queues; Python's default 5 makes bursts wait ~1 s on SYN retransmit
 JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refused again
 COORD_READY_DEFAULT = 5  # ready Beads per repository on the Connected agents page; ?repo=&all=1 lists the rest
 COORD_READY_MAX = 100
@@ -2058,7 +2059,10 @@ def serve(app, host, port, on_ready=None):
         def log_message(self, fmt, *args):
             pass  # requests carry cookies; keep them out of the journal
 
-    httpd = ThreadingHTTPServer((host, port), Handler)
+    class Server(ThreadingHTTPServer):
+        request_queue_size = SERVE_BACKLOG
+
+    httpd = Server((host, port), Handler)
     if on_ready:
         on_ready(httpd)  # lets a caller shut the server down
     httpd.serve_forever()
