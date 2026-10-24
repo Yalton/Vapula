@@ -62,6 +62,11 @@ def _docker(*args, check=True):
 
 
 class HandoffRunner:
+    # Seconds a ledger connection waits for another writer's lock. Nothing slow
+    # (bd, Docker) runs while the lock is held, so this is never reached in
+    # normal operation; the broker answers 503 if it is.
+    BUSY_TIMEOUT = 30
+
     def __init__(self, ledger: str | Path):
         self.path = Path(ledger).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -69,7 +74,7 @@ class HandoffRunner:
             db.executescript(SCHEMA)
 
     def _db(self):
-        db = sqlite3.connect(self.path, timeout=30)
+        db = sqlite3.connect(self.path, timeout=self.BUSY_TIMEOUT)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA journal_mode=WAL")
@@ -168,36 +173,62 @@ class HandoffRunner:
             if db.execute("SELECT 1 FROM handoff_sessions WHERE gate_id = ?", (gate_id,)).fetchone():
                 raise RunnerError("gate already has an OpenCode session")
 
+    @staticmethod
+    def _existing_write(db, gate_id, client_ref, command):
+        old = db.execute("SELECT * FROM handoff_writes WHERE gate_id = ? AND client_ref = ?",
+                         (gate_id, client_ref)).fetchone()
+        if old is None:
+            return None
+        if json.loads(old["command_json"]) != command:
+            raise RunnerError("clientRef already used for another command")
+        return {"clientRef": client_ref, "state": old["state"], "created": False}
+
+    @staticmethod
+    def _verify_origin(gate):
+        try:
+            rows = server_beads.run_existing_json(gate["database_name"], ["show", gate["bead_id"]])
+        except Exception as exc:
+            raise RunnerError("origin Bead cannot be verified for write") from exc
+        bead = rows[0] if isinstance(rows, list) and len(rows) == 1 else None
+        dependencies = bead.get("dependencies", []) if isinstance(bead, dict) else None
+        if (not isinstance(bead, dict) or bead.get("id") != gate["bead_id"] or
+                bead.get("status") != "in_progress" or bead.get("assignee") != gate["sender"] or
+                not isinstance(dependencies, list) or any(
+                    not isinstance(dep, dict) or
+                    (dep.get("dependency_type") == "blocks" and dep.get("status") != "closed")
+                    for dep in dependencies)):
+            raise RunnerError("origin Bead is not ready for this writer")
+
     def admit(self, gate_id, client_ref, command):
         if (not isinstance(command, list) or not command or
                 any(not isinstance(part, str) or not part for part in command)):
             raise RunnerError("command must be a nonempty argv list")
         if not client_ref or len(client_ref) > 128:
             raise RunnerError("invalid clientRef")
+        # bd may take FLEET_BD_TIMEOUT (60 s), longer than another writer's
+        # 30 s wait for the ledger lock, so the Bead is verified before the
+        # lock is taken. Only the ledger state is rechecked under it: the gate
+        # identity (database, Bead, sender) never changes after register, and
+        # holding the SQLite lock never fenced the Bead in Dolt anyway.
+        with closing(self._db()) as db:
+            gate = self._gate(db, gate_id)
+            existing = self._existing_write(db, gate_id, client_ref, command)
+        if existing:
+            return existing
+        if gate["state"] != "open":
+            raise RunnerError("runner is fenced; new writes refused")
+        self._verify_origin(gate)
         with closing(self._db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            # A retry with this clientRef may have reserved while bd ran, and
+            # checkpoint or hold may have closed the gate: decide again here,
+            # atomically with the insert.
             gate = self._gate(db, gate_id)
-            old = db.execute("SELECT * FROM handoff_writes WHERE gate_id = ? AND client_ref = ?",
-                             (gate_id, client_ref)).fetchone()
-            if old:
-                if json.loads(old["command_json"]) != command:
-                    raise RunnerError("clientRef already used for another command")
-                return {"clientRef": client_ref, "state": old["state"], "created": False}
+            existing = self._existing_write(db, gate_id, client_ref, command)
+            if existing:
+                return existing
             if gate["state"] != "open":
                 raise RunnerError("runner is fenced; new writes refused")
-            try:
-                rows = server_beads.run_existing_json(gate["database_name"], ["show", gate["bead_id"]])
-            except Exception as exc:
-                raise RunnerError("origin Bead cannot be verified for write") from exc
-            bead = rows[0] if isinstance(rows, list) and len(rows) == 1 else None
-            dependencies = bead.get("dependencies", []) if isinstance(bead, dict) else None
-            if (not isinstance(bead, dict) or bead.get("id") != gate["bead_id"] or
-                    bead.get("status") != "in_progress" or bead.get("assignee") != gate["sender"] or
-                    not isinstance(dependencies, list) or any(
-                        not isinstance(dep, dict) or
-                        (dep.get("dependency_type") == "blocks" and dep.get("status") != "closed")
-                        for dep in dependencies)):
-                raise RunnerError("origin Bead is not ready for this writer")
             name = "vapula-handoff-" + secrets.token_hex(16)
             db.execute("INSERT INTO handoff_writes (gate_id, client_ref, container_name, command_json, "
                        "state, created_at) VALUES (?, ?, ?, ?, 'reserved', ?)",

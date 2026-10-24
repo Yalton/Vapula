@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import socket
 import socketserver
+import sqlite3
 import stat
 
 from vapula.handoff_runner import HandoffRunner, RunnerError
@@ -64,6 +65,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._reply(200, value)
         except (RunnerError, ValueError, OSError) as exc:
             self._reply(409, {"error": str(exc)})
+        except sqlite3.Error as exc:
+            # Another ledger writer outlasted the 30 s busy timeout. A request
+            # that hits it never reached docker start: its reservation either
+            # rolled back or stays, and /run deduplicates on clientRef. So 503
+            # tells the client to ask again; 409 would end the tool call.
+            busy = isinstance(exc, sqlite3.OperationalError) and (
+                "locked" in str(exc) or "busy" in str(exc))
+            if busy:
+                self._reply(503, {"error": "runner ledger is busy; retry with the same clientRef"})
+            else:
+                self._reply(500, {"error": f"runner ledger failed: {exc}"})
 
     def do_POST(self):
         self._request()

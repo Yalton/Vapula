@@ -4,16 +4,22 @@ The OpenCode adapter asks the handoff broker again with the same clientRef when
 an admission outlasts its request timeout. These tests drive the real broker
 (vapula.handoff_broker) and HandoffRunner over a Unix socket, with bd and
 Docker replaced, so a slow admission is deterministic.
+
+bd runs before the ledger's write lock is taken (vap-cl1i), so a slow bd never
+makes another ledger writer wait, and a locked ledger is answered with 503.
 """
 
 from __future__ import annotations
 
 import json
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,8 +39,12 @@ class FakeHost:
         self.hold.set()
         self.in_bd = threading.Event()
         self.started = threading.Event()
+        self.lock = threading.Lock()
+        self.bd_entered = 0
 
     def bd(self, _database, _args, **_kwargs):
+        with self.lock:
+            self.bd_entered += 1
         self.in_bd.set()
         if not self.hold.wait(10):
             raise RuntimeError("test never released bd")
@@ -69,7 +79,8 @@ class RepeatedRunTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         self.host = FakeHost()
-        for patcher in (patch.object(handoff_runner.server_beads, "run_existing_json",
+        for patcher in (patch.object(handoff_runner.HandoffRunner, "BUSY_TIMEOUT", 1),
+                        patch.object(handoff_runner.server_beads, "run_existing_json",
                                      side_effect=self.host.bd),
                         patch.object(handoff_runner, "_docker", side_effect=self.host.docker)):
             patcher.start()
@@ -80,6 +91,8 @@ class RepeatedRunTests(unittest.TestCase):
                         "python:3.13-slim")
         runner.bind_session("gate", "ses_1")
         self.host.in_bd.clear()  # register asked bd too; count only admissions.
+        self.host.bd_entered = 0
+        self.ledger = root / "ledger.sqlite"
         self.runner = runner
         self.socket_path = str(root / "handoff.sock")
         server = handoff_broker._Server(self.socket_path, handoff_broker._Handler)
@@ -129,19 +142,63 @@ class RepeatedRunTests(unittest.TestCase):
         status, value = self.answer(self.send("/result", {"sessionId": "ses_1", "clientRef": "call_1"}))
         self.assertEqual((status, value["state"]), (200, "running"))
 
-    def test_a_retry_during_a_slow_admission_waits_and_creates_no_second_writer(self):
+    def wait_for_bd(self, count):
+        deadline = time.monotonic() + 10
+        while self.host.bd_entered < count:
+            self.assertLess(time.monotonic(), deadline, "admissions never reached bd")
+            time.sleep(.01)
+
+    def test_a_retry_during_a_slow_admission_creates_exactly_one_writer(self):
+        # Both requests verify the Bead outside the lock; the reservation is
+        # decided again under it, so only one of them creates the writer.
         self.host.hold.clear()
         first = self.run_ref()
-        self.assertTrue(self.host.in_bd.wait(10))
-        second = self.run_ref()  # Blocks on the ledger's write lock behind the first.
+        second = self.run_ref()
+        self.wait_for_bd(2)
         self.host.hold.set()
-        first_status, first_value = self.answer(first)
-        second_status, second_value = self.answer(second)
-        self.assertEqual((first_status, first_value["created"]), (200, True))
-        self.assertEqual((second_status, second_value["created"]), (200, False))
-        self.assertIn(second_value["state"], ("reserved", "created", "start_issued"))
+        answers = [self.answer(first), self.answer(second)]
+        self.assertEqual([status for status, _ in answers], [200, 200])
+        self.assertEqual(sorted(value["created"] for _, value in answers), [False, True])
+        for _, value in answers:
+            self.assertIn(value["state"], ("reserved", "created", "start_issued"))
         self.assertEqual(self.host.calls.count("create"), 1)
         self.assertEqual(self.host.calls.count("start"), 1)
+
+    def test_a_slow_bd_does_not_hold_the_ledger_lock(self):
+        # The busy timeout is 1 s here; bd is held far longer. Before vap-cl1i
+        # these writes raised sqlite3.OperationalError: database is locked.
+        self.host.hold.clear()
+        first = self.run_ref()
+        self.wait_for_bd(1)
+        self.assertEqual(self.runner.bind_session("gate", "ses_1")["sessionId"], "ses_1")
+        self.runner.hold("gate")
+        self.runner.activate("gate")
+        self.host.hold.set()
+        status, value = self.answer(first)
+        self.assertEqual((status, value["created"]), (200, True))
+        self.assertEqual(self.host.calls.count("start"), 1)
+
+    def test_a_fence_while_bd_runs_refuses_the_write(self):
+        self.host.hold.clear()
+        first = self.run_ref()
+        self.wait_for_bd(1)
+        self.assertEqual(self.runner.checkpoint("gate")["state"], "drained")
+        self.host.hold.set()
+        status, value = self.answer(first)
+        self.assertEqual((status, value["error"]), (409, "runner is fenced; new writes refused"))
+        self.assertNotIn("create", self.host.calls)
+
+    def test_a_locked_ledger_answers_503_and_a_retry_admits_once(self):
+        with closing(sqlite3.connect(self.ledger, timeout=0)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            status, value = self.answer(self.run_ref())
+            other.rollback()
+        self.assertEqual((status, value["error"]),
+                         (503, "runner ledger is busy; retry with the same clientRef"))
+        self.assertNotIn("create", self.host.calls)
+        status, value = self.answer(self.run_ref())
+        self.assertEqual((status, value["created"]), (200, True))
+        self.assertEqual(self.host.calls.count("create"), 1)
 
     def test_the_same_clientref_with_another_command_is_refused(self):
         self.assertEqual(self.answer(self.run_ref())[0], 200)
