@@ -844,6 +844,15 @@ class Store:
                            "gate_id, opencode_session, workspace, source_branch, starting_sha, created_at) "
                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (session["id"], *identity, at))
 
+    def coordination_handoff_bound(self, session_ids):
+        """The subset of *session_ids* bound as OpenCode handoff senders (container sessions)."""
+        ids = list(dict.fromkeys(session_ids))
+        if not ids:
+            return set()
+        placeholders = ",".join("?" for _ in ids)
+        return {row["session_id"] for row in self._rows(
+            f"SELECT session_id FROM coordination_handoff_senders WHERE session_id IN ({placeholders})", ids)}
+
     def coordination_handoff_sender(self, session_id):
         rows = self._rows("SELECT * FROM coordination_handoff_senders WHERE session_id = ?", (session_id,))
         return rows[0] if rows else None
@@ -988,8 +997,13 @@ class Store:
             return True
 
     def coordination_mail_send(self, sender, recipient_key, body, priority, client_ref, thread_id, *,
-                               clock, recipient_session=None):
-        """Commit a message and its recipient event together; retrying client_ref is safe."""
+                               clock, recipient_session=None, recipient_repo=None):
+        """Commit a message and its recipient event together; retrying client_ref is safe.
+
+        The message keeps the sender's repository ('' for a session with none). An exact-session
+        recipient must still be live and, unless *recipient_repo* is None (mail between the owner's
+        sessions, any repository), registered in *recipient_repo*.
+        """
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             at = clock()
@@ -1009,9 +1023,9 @@ class Store:
                     return "conflict", None
                 return "existing", old["id"]
             if recipient_session is not None:
-                target = db.execute("SELECT id FROM coordination_sessions WHERE id = ? AND repo = ? "
-                                    "AND ended_at IS NULL AND expires_at > ?",
-                                    (recipient_session, sender["repo"], at)).fetchone()
+                target = db.execute("SELECT id FROM coordination_sessions WHERE id = ? "
+                                    "AND (? IS NULL OR repo = ?) AND ended_at IS NULL AND expires_at > ?",
+                                    (recipient_session, recipient_repo, recipient_repo, at)).fetchone()
                 if target is None:
                     return "unavailable", None
             recent = db.execute("SELECT COUNT(*) FROM coordination_mail WHERE sender_principal = ? "
@@ -1040,7 +1054,10 @@ class Store:
                           (principal_id, client_ref))
         return rows[0]["id"] if rows else None
 
-    def coordination_mail_inbox(self, session, recipient_keys, *, clock, limit=50, after=None):
+    def coordination_mail_inbox(self, session, recipient_keys, *, clock, limit=50, after=None,
+                                any_repo=False):
+        """Queued (or, with *after*, replayed) mail for these keys. Without *any_repo* only mail sent
+        from the session's current repository is shown; the owner's sessions see all of theirs."""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             at = clock()
@@ -1055,10 +1072,11 @@ class Store:
                 "SELECT r.event_seq, r.recipient_key, r.state, m.id, m.sender_session, "
                 "m.sender_principal, m.repo, m.body, m.priority, m.thread_id, m.created_at, m.expires_at "
                 "FROM coordination_mail_recipients r JOIN coordination_mail m ON m.id = r.message_id "
-                f"WHERE r.recipient_key IN ({placeholders}) AND m.repo = ? AND "
+                f"WHERE r.recipient_key IN ({placeholders}) AND (? OR m.repo = ?) AND "
                 + ("r.state = 'queued' " if after is None else "r.event_seq > ? AND r.state != 'expired' ")
                 + "ORDER BY r.event_seq LIMIT ?",
-                (*recipient_keys, session["repo"], *((after,) if after is not None else ()), limit)).fetchall()
+                (*recipient_keys, bool(any_repo), session["repo"], *((after,) if after is not None else ()),
+                 limit)).fetchall()
             return [dict(row) for row in rows]
 
     @staticmethod
@@ -1072,7 +1090,7 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             self._coordination_mail_prune(db, clock())
 
-    def coordination_mail_ack(self, session, recipient_keys, message_id, state, *, clock):
+    def coordination_mail_ack(self, session, recipient_keys, message_id, state, *, clock, any_repo=False):
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             at = clock()
@@ -1084,8 +1102,9 @@ class Store:
             placeholders = ",".join("?" for _ in recipient_keys)
             row = db.execute("SELECT r.event_seq, r.recipient_key, r.state "
                              "FROM coordination_mail_recipients r JOIN coordination_mail m ON m.id = r.message_id "
-                             f"WHERE r.message_id = ? AND r.recipient_key IN ({placeholders}) AND m.repo = ?",
-                             (message_id, *recipient_keys, session["repo"])).fetchone()
+                             f"WHERE r.message_id = ? AND r.recipient_key IN ({placeholders}) "
+                             "AND (? OR m.repo = ?)",
+                             (message_id, *recipient_keys, bool(any_repo), session["repo"])).fetchone()
             if row is None:
                 return None
             if state == "surfaced" and row["state"] == "queued":

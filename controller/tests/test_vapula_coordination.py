@@ -460,6 +460,91 @@ class PresenceTests(unittest.TestCase):
                                    sender["sessionToken"], payload)[0], 401)
         self.assertEqual(self.call("POST", ack, sender["sessionToken"], {"state": "read"})[0], 401)
 
+    def test_owner_sessions_mail_across_repositories_and_without_one(self):
+        codex, claude, handoff = "codex-principal-credential", "claude-principal-credential", "handoff-credential"
+        owner = ("register", "discover", "message", "message:any-repo")
+        self.cfg = Config((), (), "x:y", 2, api_clients=(
+            config.ApiClient("job", digest(JOB_TOKEN), (), ("yalt/*",)),),
+            coordination=CoordinationConfig(True, 10, 30, (
+                CoordinationPrincipal("codex", digest(codex), ("yalt/*",), owner),
+                CoordinationPrincipal("claude-code", digest(claude), ("yalt/*",), owner),
+                CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",), ("register", "discover", "message")),
+                CoordinationPrincipal("opencode", digest(handoff), ("yalt/*",), owner),
+            )))
+        self.app.cfg = self.cfg
+        _, a = self.register("a", token=codex, repo="yalt/watchtower")
+        _, b = self.register("b", token=claude, repo="yalt/vapula")
+        _, c = self.register("c", token=claude, repo=None)
+        _, peer = self.register("p", token=PEER_TOKEN, repo="yalt/vapula")
+        _, h = self.register("h", token=handoff, repo="yalt/vapula")
+        live = {row["id"]: row for row in self.store.coordination_live(at=self.now[0])}
+        self.store.coordination_handoff_bind(live[h["sessionId"]], bead_id="vap-1", database="vapula",
+                                             gate_id="sender-x", opencode_session="ses_x", workspace="/w",
+                                             clock=lambda: self.now[0])
+        path, refs = "/api/v1/coordination/messages", iter(range(100))
+
+        def send(sender, to, body="hello"):
+            return self.call("POST", path, sender["sessionToken"],
+                             {"to": to, "body": body, "clientRef": f"ref-{next(refs)}"})[0]
+
+        def inbox(session):
+            return [(m["body"], m["repository"], m["from"]["sessionId"]) for m in
+                    self.call("GET", "/api/v1/coordination/inbox", session["sessionToken"])[1]["messages"]]
+
+        # Direct mail between the owner's sessions crosses repositories and reaches a session with none.
+        self.assertEqual(send(a, {"sessionId": b["sessionId"]}, "a to b"), 201)
+        self.assertEqual(send(c, {"sessionId": a["sessionId"]}, "c to a"), 201)
+        self.assertEqual(send(a, {"sessionId": c["sessionId"]}, "a to c"), 201)
+        self.assertEqual(inbox(b), [("a to b", "yalt/watchtower", a["sessionId"])])
+        self.assertEqual(inbox(a), [("c to a", None, c["sessionId"])])
+        self.assertEqual(inbox(c), [("a to c", "yalt/watchtower", a["sessionId"])])
+        for session in (a, b, c):
+            message_id = self.call("GET", "/api/v1/coordination/inbox", session["sessionToken"])[1][
+                "messages"][0]["messageId"]
+            self.assertEqual(self.call("POST", f"{path}/{message_id}/ack", session["sessionToken"],
+                                       {"state": "read"})[1]["state"], "read")
+            self.assertEqual(inbox(session), [])
+        # Repository-wide mail stays in the sender's repository; a session with none cannot send it.
+        self.assertEqual(send(c, {"agentId": "codex"}), 403)
+        self.assertEqual(send(a, {"agentId": "claude-code"}, "watchtower only"), 201)
+        self.assertEqual((inbox(b), inbox(c)), ([], []))
+        # A principal without message:any-repo, and an OpenCode handoff container session, stay repo-scoped.
+        for outsider in (peer, h):
+            self.assertEqual(send(outsider, {"sessionId": a["sessionId"]}), 404)
+            self.assertEqual(send(outsider, {"sessionId": c["sessionId"]}), 404)
+            self.assertEqual(send(a, {"sessionId": outsider["sessionId"]}), 404)
+            self.assertEqual(send(c, {"sessionId": outsider["sessionId"]}), 404)
+            self.assertEqual(send(outsider, {"sessionId": b["sessionId"]}, "same repo"), 201)
+        self.assertEqual(send(b, {"sessionId": peer["sessionId"]}, "b to peer"), 201)
+        self.assertEqual(inbox(peer), [("b to peer", "yalt/vapula", b["sessionId"])])
+        self.assertEqual(self.call("POST", path, JOB_TOKEN, {"to": {"sessionId": a["sessionId"]}, "body": "x",
+                                                             "clientRef": "job"})[0], 401)
+
+        def roster(session):
+            return {row["sessionId"]: row["repository"] for row in
+                    self.call("GET", "/api/v1/coordination/agents", session["sessionToken"])[1]}
+
+        everyone = {a["sessionId"]: "yalt/watchtower", b["sessionId"]: "yalt/vapula", c["sessionId"]: None,
+                    peer["sessionId"]: "yalt/vapula", h["sessionId"]: "yalt/vapula"}
+        self.assertEqual(roster(a), everyone)
+        self.assertEqual(roster(c), everyone)
+        self.assertEqual(roster(peer), {k: v for k, v in everyone.items() if v})
+        self.assertNotIn(c["sessionId"], roster(h))
+
+        def mailable(session):
+            return {row["sessionId"] for row in self.call("GET", "/api/v1/coordination/agents",
+                                                          session["sessionToken"])[1] if row["mailable"]}
+
+        self.assertEqual(mailable(a), {a["sessionId"], b["sessionId"], c["sessionId"]})
+        self.assertEqual(mailable(c), {a["sessionId"], b["sessionId"], c["sessionId"]})
+        self.assertEqual(mailable(peer), {b["sessionId"], peer["sessionId"], h["sessionId"]})
+        self.assertEqual(mailable(h), {b["sessionId"], peer["sessionId"], h["sessionId"]})
+
+    def test_message_any_repo_scope_needs_message(self):
+        with self.assertRaisesRegex(config.ConfigError, "needs the message scope"):
+            config._coordination({"principals": [{"id": "codex", "token_sha256": "a" * 64, "repos": ["yalt/*"],
+                                                  "scopes": ["register", "message:any-repo"]}]})
+
     def test_mailbox_through_http_listener(self):
         self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),

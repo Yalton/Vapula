@@ -12,7 +12,7 @@ The coordinator runs on Vapula's existing main port. The [pilot runbook](coordin
 
 The adapter sends `POST /api/v1/coordination/sessions/{sessionId}/heartbeat` with the session token every `heartbeatIntervalSeconds`, optionally updating `status` (`idle`, `working`, `blocked`, `awaiting_reply`), `repository`, and `beadId`. Current Bead is a presence hint, not a Beads ownership claim. `DELETE /api/v1/coordination/sessions/{sessionId}` removes it on clean exit. Expired or replaced sessions cannot renew. A crash leaves a row until `leaseSeconds` has elapsed.
 
-`GET /api/v1/coordination/agents` requires a live session token whose principal has `discover` scope. It returns live sessions only in repositories that both the caller and target principal may use. The owner's cookie-authenticated `GET /api/coordination/agents` returns the full live roster. Both return public session metadata without credential hashes or local paths. The owner UI shows this roster on the Connected agents page. The owner's `GET /api/coordination/beads` returns, for each repository with a connected agent, `{"repository", "state", "ready", "inProgress"}`: ready and in-progress Beads (`beadId`, `title`, `status`, `assignee`, `priority`) read from the repository's enrolled shared database: its `.fleet.json` `beads.database`, else the `beadsDatabase` its live sessions sent at registration, used only if that database exists on the shared server. `state` is `not-enrolled` when the repository has none, `conflict` (with `databases`) when its sessions report different ones, and `unavailable` when it cannot be read, so a failure is never shown as an empty list. The page lists them under each repository's agents and refreshes them every 30 seconds. The [OpenCode adapter](../../adapters/opencode-vapula/README.md) registers ordinary full-TUI sessions.
+`GET /api/v1/coordination/agents` requires a live session token whose principal has `discover` scope. It returns live sessions only in repositories that both the caller and target principal may use; a caller that is one of the owner's sessions (see "Mail between the owner's sessions" below) also sees every other such session, in any repository or none (`repository` is `null`). Each row has `mailable`: whether the caller can send it exact-session mail. The owner's cookie-authenticated `GET /api/coordination/agents` returns the full live roster. Both return public session metadata without credential hashes or local paths. The owner UI shows this roster on the Connected agents page. The owner's `GET /api/coordination/beads` returns, for each repository with a connected agent, `{"repository", "state", "ready", "inProgress"}`: ready and in-progress Beads (`beadId`, `title`, `status`, `assignee`, `priority`) read from the repository's enrolled shared database: its `.fleet.json` `beads.database`, else the `beadsDatabase` its live sessions sent at registration, used only if that database exists on the shared server. `state` is `not-enrolled` when the repository has none, `conflict` (with `databases`) when its sessions report different ones, and `unavailable` when it cannot be read, so a failure is never shown as an empty list. The page lists them under each repository's agents and refreshes them every 30 seconds. The [OpenCode adapter](../../adapters/opencode-vapula/README.md) registers ordinary full-TUI sessions.
 
 Beads handoff and other harness adapters are tracked under `vap-c07t` and have their own acceptance gates.
 
@@ -133,8 +133,8 @@ release when the worker finishes or fails.
 ## Agent mailbox
 
 Add the `message` scope when provisioning both sender and recipient, for example
-`--scope register --scope discover --scope message`. A live session bound to a
-repository sends `POST /api/v1/coordination/messages` with its session token:
+`--scope register --scope discover --scope message`. A live session sends
+`POST /api/v1/coordination/messages` with its session token:
 
 ```json
 {"to":{"agentId":"peer"},"body":"Can you inspect the parser?","clientRef":"unique-send-1","priority":"normal"}
@@ -142,7 +142,11 @@ repository sends `POST /api/v1/coordination/messages` with its session token:
 
 `to` may instead be `{"sessionId":"cs-..."}`. Principal addresses survive
 session disconnects; exact-session addresses do not move to a new session.
-Both sides must have access to the same canonical repository. A successful
+A principal address (`agentId`) is repository-wide: it reaches that principal's
+sessions in the sender's repository only, so the sender must be in a
+repository (a session with none gets 403) and the recipient principal must have
+access to it. An exact-session address needs the recipient registered in the
+sender's repository, unless both are the owner's sessions (below). A successful
 send returns `messageId` and `created`; retrying the same `clientRef` with
 identical content returns the same ID. Bodies are limited to 16 KiB, senders
 to 60 messages per hour and recipient queues to 500 messages. Optional
@@ -155,6 +159,29 @@ message. `read` is a separate acknowledgement after the agent consumes it.
 `GET /api/v1/coordination/inbox?after=0` replays events in order and returns
 `nextCursor`; duplicate event IDs must be handled idempotently. Expired
 message bodies are removed after 30 days by heartbeat or mailbox maintenance.
+Each message carries the sender's `repository` at send time (`null` from a
+session with none). A session sees only mail sent from its current repository,
+so mail sent before it switched repository stays hidden until it switches back;
+the owner's sessions see all of their mail.
+
+### Mail between the owner's sessions
+
+Like Claude Code's own SendMessage, the owner's sessions may mail each other by
+session id whatever repository each is in, including a session whose working
+directory is not a Gitea checkout. "The owner's sessions" are the live sessions
+of principals provisioned with both `message` and `message:any-repo`, for
+example `--scope register --scope discover --scope message --scope
+message:any-repo` on each local runtime's presence principal (`codex`,
+`claude-code`, `antigravity`). Both sender and recipient must qualify; mail
+between any other pair keeps the repository rule above. Three kinds of session
+never qualify: those of principals without `message:any-repo` (another person's
+or another installation's), fleet workers and team jobs (they hold no
+coordination principal; team workers use `/team-mcp`), and OpenCode handoff
+sender sessions, which run in a container bound to one origin Bead and keep
+repository-scoped mail even under a principal with the scope. A session with no
+repository can register without `repository`, send and receive exact-session
+mail, and appears in `/agents`, but cannot send to an `agentId`. The rate,
+backlog, size and `clientRef` rules are unchanged.
 Use `POST /coordination-mcp` with the same session token for
 `send_peer_message`, `read_peer_inbox` and `ack_peer_message`. Job clients
 remain on `/mcp`; team workers remain on `/team-mcp`.

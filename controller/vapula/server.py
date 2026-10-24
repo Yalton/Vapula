@@ -369,6 +369,24 @@ class App:
             return None, None
         return row, principal
 
+    def _coord_any_repo(self, rows):
+        """Ids of the sessions among *rows* that are the owner's own: mail between two of them is not
+        limited to one repository.
+
+        That is a live session of a principal the owner gave `message` and `message:any-repo` (the
+        presence principals for the owner's local runtimes), on its current credential and in a
+        repository it may use or none. A session bound as an OpenCode handoff sender runs in a
+        container and keeps repository-scoped mail even under such a principal. Fleet workers have no
+        coordination principal at all.
+        """
+        coordination = self.cfg.coordination
+        candidates = [row for row in rows if (p := coordination.principal(row["principal_id"])) is not None
+                      and p.allows("message") and p.allows("message:any-repo")
+                      and hmac.compare_digest(p.token_sha256, row["credential_hash"])
+                      and (not row["repo"] or p.may_use_repo(row["repo"]))]
+        bound = self.store.coordination_handoff_bound(row["id"] for row in candidates)
+        return {row["id"] for row in candidates if row["id"] not in bound}
+
     def _coord_repo(self, repo, principal):
         if repo is None or repo == "":
             return "", None
@@ -832,7 +850,8 @@ class App:
                                   {"created": outcome == "created", "reservationId": reservation["id"],
                                    "job": self._job(self.store.thread(thread_id))})
         if path == "/api/v1/coordination/messages" and method == "POST":
-            if not principal.allows("message") or not session["repo"]:
+            sender_any_repo = bool(self._coord_any_repo([session]))
+            if not principal.allows("message") or not (session["repo"] or sender_any_repo):
                 return self._json(403, {"error": "messaging not allowed"})
             try:
                 payload = json.loads(body or b"null")
@@ -856,8 +875,10 @@ class App:
                     or not isinstance(client_ref, str) or not 1 <= len(client_ref) <= 128
                     or not client_ref.isprintable()):
                 return self._json(400, {"error": "invalid message"})
-            recipient_session = None
+            recipient_session, recipient_repo = None, session["repo"]
             if "agentId" in target:
+                if not session["repo"]:
+                    return self._json(403, {"error": "a session with no repository cannot send repository-wide mail"})
                 agent_id = target["agentId"]
                 other = coordination.principal(agent_id) if isinstance(agent_id, str) else None
                 if other is None or not other.allows("message") or not other.may_use_repo(session["repo"]):
@@ -868,16 +889,21 @@ class App:
                 if not isinstance(recipient_session, str) or not re.fullmatch(r"cs-[0-9a-f]+", recipient_session):
                     return self._json(400, {"error": "invalid message"})
                 visible = next((row for row in self.store.coordination_live(at=self.coord_clock())
-                                if row["id"] == recipient_session and row["repo"] == session["repo"]), None)
+                                if row["id"] == recipient_session), None)
+                if visible is not None and sender_any_repo and self._coord_any_repo([visible]):
+                    recipient_repo = None  # between the owner's own sessions: any repository, or none
+                elif visible is not None and (not session["repo"] or visible["repo"] != session["repo"]):
+                    visible = None
                 other = coordination.principal(visible["principal_id"]) if visible else None
-                if (other is None or not other.allows("message") or not other.may_use_repo(session["repo"])
+                if (other is None or not other.allows("message")
+                        or not (recipient_repo is None or other.may_use_repo(session["repo"]))
                         or not hmac.compare_digest(other.token_sha256, visible["credential_hash"])):
                     if self.store.coordination_mail_existing(principal.id, client_ref) is None:
                         return self._json(404, {"error": "recipient unavailable"})
                 recipient_key = f"s:{recipient_session}"
             outcome, message_id = self.store.coordination_mail_send(
                 session, recipient_key, message, priority, client_ref, thread_id, clock=self.coord_clock,
-                recipient_session=recipient_session)
+                recipient_session=recipient_session, recipient_repo=recipient_repo)
             if outcome in ("expired", "unavailable"):
                 return self._json(409 if outcome == "expired" else 404,
                                   {"error": "session expired" if outcome == "expired" else "recipient unavailable"})
@@ -897,13 +923,14 @@ class App:
                     return self._json(400, {"error": "invalid cursor"})
                 after = int(raw_after)
             keys = (f"s:{session['id']}", f"p:{principal.id}:{session['repo']}")
-            rows = self.store.coordination_mail_inbox(session, keys, clock=self.coord_clock, after=after)
+            rows = self.store.coordination_mail_inbox(session, keys, clock=self.coord_clock, after=after,
+                                                      any_repo=bool(self._coord_any_repo([session])))
             if rows is None:
                 return self._json(409, {"error": "session expired"})
             messages = [
                 {"messageId": row["id"], "eventSeq": row["event_seq"], "from": {
                     "agentId": row["sender_principal"], "sessionId": row["sender_session"]},
-                 "repository": row["repo"], "body": row["body"], "priority": row["priority"],
+                 "repository": row["repo"] or None, "body": row["body"], "priority": row["priority"],
                  "threadId": row["thread_id"] or None,
                  "state": row["state"], "createdAt": row["created_at"], "expiresAt": row["expires_at"]}
                 for row in rows if row["body"] is not None]
@@ -921,7 +948,8 @@ class App:
                 return self._json(400, {"error": "state must be surfaced or read"})
             keys = (f"s:{session['id']}", f"p:{principal.id}:{session['repo']}")
             result = self.store.coordination_mail_ack(session, keys, match.group(1), payload["state"],
-                                                      clock=self.coord_clock)
+                                                      clock=self.coord_clock,
+                                                      any_repo=bool(self._coord_any_repo([session])))
             if result == "expired":
                 return self._json(409, {"error": "session expired"})
             return self._json(200, result) if result else self._json(404, {"error": "message unavailable"})
@@ -929,11 +957,19 @@ class App:
             if not principal.allows("discover"):
                 return self._json(403, {"error": "discovery not allowed"})
             rows = self.store.coordination_live(at=self.coord_clock())
-            visible = [row for row in rows if row["repo"] and principal.may_use_repo(row["repo"])
+            # The owner's own sessions also see each other in every repository, or with none.
+            any_repo = self._coord_any_repo(rows) if session["id"] in self._coord_any_repo([session]) else set()
+            visible = [row for row in rows if row["id"] in any_repo or (
+                       row["repo"] and principal.may_use_repo(row["repo"])
                        and (other := coordination.principal(row["principal_id"])) is not None
                        and other.may_use_repo(row["repo"])
-                       and hmac.compare_digest(other.token_sha256, row["credential_hash"])]
-            return self._json(200, [self._coord_public(row) for row in visible])
+                       and hmac.compare_digest(other.token_sha256, row["credential_hash"]))]
+
+            def mailable(row):  # what POST /messages would accept as an exact-session recipient
+                other = coordination.principal(row["principal_id"])
+                return principal.allows("message") and (row["id"] in any_repo or bool(
+                    session["repo"] and row["repo"] == session["repo"] and other.allows("message")))
+            return self._json(200, [{**self._coord_public(row), "mailable": mailable(row)} for row in visible])
         match = re.fullmatch(r"/api/v1/coordination/sessions/(cs-[0-9a-f]+)/heartbeat", path)
         if method == "POST" and match:
             if match.group(1) != session["id"]:

@@ -154,11 +154,12 @@ Bead.
 Codex, Claude Code and Antigravity sessions mail each other (and OpenCode
 sessions) through the coordinator's mailbox. It has four tools:
 
-- `list_agents`: connected sessions with a short name (`claude-3f2a`,
-  `codex-91be`: the runtime and the first hex digits of the session id),
-  runtime, repository, status and Bead; your own session is marked.
-- `send`: to a name or session id, or to `all` (every other session in your
-  repository, one message each). It sets a fresh `clientRef` itself; passing
+- `list_agents`: the connected sessions you can mail, with a short name
+  (`claude-3f2a`, `codex-91be`: the runtime and the first hex digits of the
+  session id), runtime, repository (or none), status and Bead; your own
+  session is marked.
+- `send`: to a name or session id in any repository `list_agents` shows, or
+  to `all` (every other session in your repository, one message each). It sets a fresh `clientRef` itself; passing
   back the `client_ref` a failed send reported retries without duplicates.
 - `inbox`: queued messages with sender name and local time. They stay queued
   until acknowledged.
@@ -175,13 +176,25 @@ call, so a lease the watcher renews after an outage is picked up; a session's
 short name changes when that happens, because its session id does.
 `--runtime codex|claude-code|antigravity` pins which harness to look for.
 
-The coordinator scopes mail to a repository. A session can mail only live
-sessions registered in the same repository, and sees only mail sent from
-that repository. A session whose directory is not a checkout of a Gitea
-repository (no `repository`) can neither send nor receive. `list_agents`
-also shows sessions in other repositories the principal may use, but `send`
-refuses them. Each runtime's presence principal needs the `message` scope
-besides `register` and `discover`, and the coordinator limits a principal to
+The owner's sessions mail each other by name whatever repository each is in,
+as Claude Code's own SendMessage does, including a session whose directory is
+not a checkout of a Gitea repository (shown as in no repository). The
+coordinator counts a session as the owner's when its principal has the
+`message:any-repo` scope, so give each runtime's presence principal
+`register`, `discover`, `message` and `message:any-repo`:
+
+```sh
+python3 -m vapula.coordtoken claude-code --scope register --scope discover \
+  --scope message --scope message:any-repo
+```
+
+(this rotates the credential; replace the token file afterwards). Other
+sessions, such as an OpenCode TUI under a principal without that scope or an
+OpenCode handoff container, are mailed only from their own repository, and
+`list_agents` leaves out sessions you cannot mail. `all` stays inside your
+repository, so a session with no repository cannot use it. A session sees
+mail from any repository only while it is one of the owner's; otherwise only
+mail sent from its current repository. The coordinator limits a principal to
 60 messages an hour, so `send all` to five peers uses five. Message bodies are
 untrusted peer text.
 
