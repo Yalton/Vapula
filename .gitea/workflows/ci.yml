@@ -59,3 +59,9 @@ jobs:
         working-directory: adapters/coordination-bridge
         timeout-minutes: 5
         run: python -m pytest test_hook.py -q -p no:cacheprovider
+      - name: Run the OpenCode adapter tests
+        if: steps.scope.outputs.adapters == 'true'
+        # Node's built-in runner and node: modules only; the runner image ships Node.
+        working-directory: adapters/opencode-vapula
+        timeout-minutes: 5
+        run: node --test
