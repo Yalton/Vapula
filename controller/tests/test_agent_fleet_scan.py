@@ -2531,8 +2531,10 @@ class BotAccessGrantTests(unittest.TestCase):
                        patch("sys.stderr", new_callable=io.StringIO)):
             active.start()
             self.addCleanup(active.stop)
-        self.alert = patch.object(scan.view_registry, "record_alert").start()
-        self.addCleanup(patch.stopall)
+        alert = patch.object(scan.view_registry, "record_alert")
+        self.alert = alert.start()
+        # Not patch.stopall: that would also end the module-level patches.
+        self.addCleanup(alert.stop)
 
     def grant(self, fake, dry_run=False, settings=None):
         with patch.object(scan, "owner_gitea", side_effect=fake), \
