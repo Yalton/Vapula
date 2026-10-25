@@ -256,6 +256,29 @@ class ValidationTests(unittest.TestCase):
                          {"yalt/Vapula": ["purple-bot", "ancilla"], "acme/tools": []})
         self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
 
+    def test_bot_grant_skip_defaults_until_the_file_sets_it(self):
+        raw = sample()
+        fleet = fleet_settings.validate(raw).fleet
+        self.assertEqual(fleet.grant_skip(), {"yalt/vapula", "yalt/3d_models"})
+        self.assertNotIn("bot_grant_skip", fleet_settings.validate(raw).to_json()["fleet"])
+        raw["fleet"]["bot_grant_skip"] = []
+        settings = fleet_settings.validate(raw)
+        self.assertEqual(settings.fleet.grant_skip(), frozenset())
+        self.assertEqual(settings.to_json()["fleet"]["bot_grant_skip"], [])
+        raw["fleet"]["bot_grant_skip"] = ["yalt/Vapula", "YALT/vapula", "acme/tools"]
+        settings = fleet_settings.validate(raw)
+        self.assertEqual(settings.fleet.bot_grant_skip, ("yalt/Vapula", "acme/tools"))
+        self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
+
+    def test_invalid_bot_grant_skip_is_refused_at_its_field(self):
+        field = "fleet.bot_grant_skip"
+        for value, where in (("yalt/r", field), (["no-slash"], f"{field}.0"),
+                             (["o/r", 3], f"{field}.1"), ([f"o/r{i}" for i in range(201)], field)):
+            raw = sample()
+            raw["fleet"]["bot_grant_skip"] = value
+            with self.subTest(value=value):
+                self.assertEqual(field_of(raw), where)
+
     def test_repo_trusted_labelers_match_the_repo_in_any_case(self):
         raw = sample()
         raw["fleet"]["repo_trusted_labelers"] = {"yalt/Vapula": ["ancilla"]}

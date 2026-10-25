@@ -301,7 +301,15 @@ def scan_deadline_restored():
             _set_alarm(remaining)
 
 
-def _request(url, token, method="GET", payload=None, header="Authorization"):
+class GiteaHTTPError(RuntimeError):
+    """A Gitea reply with an error status; still a RuntimeError, with the same message."""
+
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
+def _request(url, token, method="GET", payload=None, header="Authorization", timeout=60):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Content-Type", "application/json")
@@ -310,12 +318,12 @@ def _request(url, token, method="GET", payload=None, header="Authorization"):
     else:
         req.add_header(header, token)
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode()
             return json.loads(body) if body else None
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode()[:300]
-        raise RuntimeError(f"{method} {url} -> {exc.code}: {detail}") from exc
+        raise GiteaHTTPError(f"{method} {url} -> {exc.code}: {detail}", exc.code) from exc
 
 
 def beads_workspace(repo):
@@ -507,6 +515,147 @@ def tracked_repos(token):
             break
         page += 1
     return repos
+
+
+# The owner's own token, used for one thing: adding the bot as a write
+# collaborator on the owner's new repositories (grant_bot_access). Gitea
+# personal repositories share only through per-repo collaborators, and the
+# bot cannot add itself. The owner creates it; docs/runbook.md says how.
+OWNER_TOKEN_FILE = Path.home() / ".config" / "agent-fleet" / "owner-gitea-token"
+OWNER_TOKEN_DISPLAY = "~/.config/agent-fleet/owner-gitea-token"
+GRANT_ALERT_FILE = "owner-grant-alert"  # in STATE_DIR: the last problem alerted
+GRANT_CALL_TIMEOUT = 15  # seconds, each Gitea call
+GRANT_BUDGET_SECONDS = 45  # the whole step, checked between calls; a scan takes ~7 of its 10 minutes
+MAX_GRANT_PAGES = 20
+MAX_GRANTS_PER_SCAN = 10
+
+
+class OwnerTokenProblem(Exception):
+    """The owner token is missing, empty or refused; the message says which."""
+
+
+def owner_gitea(path, token, method="GET", payload=None):
+    return _request(f"{GITEA}/api/v1{path}", token, method, payload, timeout=GRANT_CALL_TIMEOUT)
+
+
+def _grant_alert(problem):
+    """Alert *problem* once, until it changes; None clears it after a good pass."""
+    marker = STATE_DIR / GRANT_ALERT_FILE
+    try:
+        last = marker.read_text().strip()
+    except OSError:
+        last = ""
+    if (problem or "") == last:
+        return
+    try:
+        if problem:
+            view_registry.record_alert(f"Bot access grants skipped: {problem}")
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            marker.write_text(problem + "\n")
+        else:
+            marker.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 - alert visibility must not stop the scan
+        print(f"  bot access: could not record the alert ({exc})", file=sys.stderr)
+
+
+def _owner_token():
+    try:
+        token = OWNER_TOKEN_FILE.read_text().strip()
+    except FileNotFoundError:
+        raise OwnerTokenProblem(f"no owner Gitea token at {OWNER_TOKEN_DISPLAY}") from None
+    except OSError as exc:
+        raise OwnerTokenProblem(f"owner Gitea token at {OWNER_TOKEN_DISPLAY} unreadable "
+                                f"({exc.strerror or type(exc).__name__})") from None
+    if not token:
+        raise OwnerTokenProblem(f"owner Gitea token at {OWNER_TOKEN_DISPLAY} is empty")
+    return token
+
+
+def _refused(exc):
+    return isinstance(exc, GiteaHTTPError) and exc.status in (401, 403)
+
+
+def _bot_has_access(repo, bot, token):
+    """True when *bot* is already a collaborator on *repo* with any permission."""
+    path = f"/repos/{repo}/collaborators/{urllib.parse.quote(bot, safe='')}"
+    try:
+        owner_gitea(path, token)
+        return True  # 204: a collaborator, whatever its permission
+    except GiteaHTTPError as exc:
+        if exc.status == 404:
+            return False
+        if _refused(exc):
+            raise
+    # Not decisive: ask for the permission itself, and grant only on "none".
+    permission = (owner_gitea(f"{path}/permission", token) or {}).get("permission")
+    return permission not in ("none", "")
+
+
+def grant_bot_access(bot, dry_run=False, settings=None):
+    """Add *bot* as a write collaborator on each of the owner's repositories it cannot see.
+
+    Runs before tracked_repos so a repository granted here is worked this scan.
+    Never changes a permission already set: a repository where the bot is any
+    kind of collaborator (yalt/Vapula and yalt/3D_Models are deliberately read)
+    is left alone, as are archived and empty ones and fleet.bot_grant_skip.
+    A missing or refused owner token alerts once and returns; nothing here
+    fails the scan. Returns the repositories granted (or, dry, that would be).
+    """
+    fleet = settings or FLEET_SETTINGS
+    skip = fleet.fleet.grant_skip() if fleet else frozenset(
+        name.lower() for name in fleet_settings.DEFAULT_BOT_GRANT_SKIP)
+    deadline = time.monotonic() + GRANT_BUDGET_SECONDS
+    granted, token = [], ""
+    try:
+        token = _owner_token()
+        owner = owner_gitea("/user", token)["login"]
+        candidates, page = [], 1
+        while page <= MAX_GRANT_PAGES and time.monotonic() <= deadline:
+            batch = owner_gitea(f"/user/repos?limit=50&page={page}", token) or []
+            for item in batch:
+                full = item.get("full_name") or ""
+                if ((item.get("owner") or {}).get("login") or "").lower() != owner.lower():
+                    continue  # another owner's or an organisation's repository
+                if item.get("archived") or item.get("empty") or full.lower() in skip:
+                    continue
+                candidates.append(full)
+            if len(batch) < 50:
+                break
+            page += 1
+        for repo in candidates:
+            if len(granted) >= MAX_GRANTS_PER_SCAN or time.monotonic() > deadline:
+                print("  bot access: stopped at the per-scan limit; the next scan continues")
+                break
+            try:
+                if _bot_has_access(repo, bot, token):
+                    continue
+                if dry_run:
+                    print(f"  bot access: would grant {bot} write on {repo}")
+                else:
+                    owner_gitea(f"/repos/{repo}/collaborators/{urllib.parse.quote(bot, safe='')}",
+                                token, "PUT", {"permission": "write"})
+                    print(f"  bot access: granted {bot} write on {repo}")
+                granted.append(repo)
+            except GiteaHTTPError as exc:
+                if _refused(exc):
+                    raise OwnerTokenProblem(f"the owner Gitea token at {OWNER_TOKEN_DISPLAY} may not "
+                                            f"add collaborators ({exc.status}); it needs "
+                                            "write:repository") from None
+                print(f"  {repo}: bot access not granted ({one_line(exc, token)})", file=sys.stderr)
+            except Exception as exc:  # noqa: BLE001 - one repository must not stop the rest
+                print(f"  {repo}: bot access not granted ({one_line(exc, token)})", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - nothing here may fail the scan
+        if _refused(exc):
+            exc = OwnerTokenProblem(f"the owner Gitea token at {OWNER_TOKEN_DISPLAY} was refused "
+                                    f"({exc.status}); it needs read:user and write:repository")
+        if isinstance(exc, OwnerTokenProblem):
+            print(f"  bot access: {exc}; grants skipped", file=sys.stderr)
+            _grant_alert(str(exc))
+        else:  # Gitea trouble, not the token's: tried again next scan
+            print(f"  bot access: grants skipped ({one_line(exc, token)})", file=sys.stderr)
+        return granted
+    _grant_alert(None)
+    return granted
 
 
 def normalized_terms(text):
@@ -7432,6 +7581,9 @@ def _main():
         raise RuntimeError("Gitea token was empty")
     phase("bot-login")
     bot = bot_login(token)
+    # Before tracked-repos, so a repository granted now is tracked this scan.
+    phase("bot-access")
+    grant_bot_access(bot, args.dry_run)
     phase("tracked-repos")
     repos = tracked_repos(token)
     print(f"bot {bot} tracks {len(repos)} repo(s): {', '.join(repos)}")

@@ -717,6 +717,9 @@ drift apart. Removing the collaborator stops the tracking.
 Issues are only picked up when labelled `agent`, so a repository being tracked
 does not mean every issue in it gets worked.
 
+The owner's own new repositories get that collaborator automatically each
+scan; see [Bot access on the owner's new repositories](#bot-access-on-the-owners-new-repositories).
+
 **Issue text is untrusted input to the worker**, which has a shell, so the
 label only counts when a trusted user added it. The scanner reads the issue
 timeline and takes the user who most recently added `agent`. Trusted users are
@@ -807,6 +810,72 @@ The spawn cap is 1 per scan (`--max-spawn 1`; it was 2 under Canvas), and that
 is a hardware limit rather than caution: mlbox has one RTX 4090, `qwen3-coder:30b` fills 20.7 GiB of its 24 GiB, and ollama
 serialises everything else. More agents produce a queue, not throughput. An
 API-backed fleet has no such ceiling.
+
+### Bot access on the owner's new repositories
+
+Each scan adds the bot as a write collaborator on the owner's new
+repositories, so a new repository is tracked without granting by hand. It runs
+in the `bot-access` phase, after the bot's login is read and before the scan
+lists tracked repositories, so a repository granted there is tracked by the
+same scan. Gitea personal repositories share only through per-repository
+collaborators and the bot cannot add itself, so this step uses a separate
+**owner token** at `~/.config/agent-fleet/owner-gitea-token` on devhost. It
+does nothing else.
+
+What it does:
+
+- Reads the owner's login (`GET /user`) with the owner token and the bot's
+  login from the bot token. Neither is hard-coded.
+- Lists the owner's repositories (`GET /user/repos`, every page, at most 20)
+  and keeps those the owner owns that are not archived, not empty and not in
+  `fleet.bot_grant_skip`.
+- Grants only where the bot has no collaborator access at all:
+  `GET /repos/{owner}/{repo}/collaborators/{bot}` returns 404, or, when that
+  check is not decisive, `.../permission` says `none`. Then it sends
+  `PUT /repos/{owner}/{repo}/collaborators/{bot}` with `{"permission": "write"}`.
+  **It never changes an existing permission.** `yalt/Vapula` and
+  `yalt/3D_Models` are deliberately read-only, and stay that way even when
+  taken off the skip list.
+- Logs each grant as `bot access: granted vapula-bot write on yalt/<repo>`. A
+  dry run logs `would grant` and writes nothing.
+- Has limits: at most 10 grants per scan, a 15 s timeout on each call, and a
+  45 s budget for the whole step, checked between calls. Anything left over
+  is picked up by the next scan.
+
+A missing, empty or unreadable token, or one Gitea refuses (401/403, which
+includes a token without `write:repository`), alerts once in Vapula's alerts
+(`Bot access grants skipped: ...`) and the scan carries on. The last problem
+is kept in the state directory as `owner-grant-alert`. A changed problem
+alerts again, and a pass that works clears the marker. Other Gitea errors
+only go to the scan log and are retried next scan. This step never fails a
+scan.
+
+The skip list is `fleet.bot_grant_skip` in
+`~/.config/agent-fleet/fleet-settings.json`, a list of `owner/repo` names
+matched without case. When it is absent, the default is
+`["yalt/Vapula", "yalt/3D_Models"]`. A list in the file replaces the default,
+so keep those two in it, and `[]` skips nothing. The settings page does not
+edit it; edit the file, and a later save from the page keeps it:
+
+```json
+"fleet": {"max_direct_workers": 2, "usage_threshold": 70,
+          "local_endpoint": "http://192.168.1.174:8080/v1",
+          "bot_grant_skip": ["yalt/Vapula", "yalt/3D_Models", "yalt/private-notes"]}
+```
+
+**Creating the owner token.** The owner does this once; `deploy.sh` never
+creates it. Signed in to Gitea as the owner, open Settings → Applications.
+Generate a token with the scopes `write:repository` and `read:user`, then save
+it on devhost:
+
+```sh
+ssh yalt@192.168.1.154 'umask 077; mkdir -p ~/.config/agent-fleet; \
+    cat > ~/.config/agent-fleet/owner-gitea-token; chmod 600 ~/.config/agent-fleet/owner-gitea-token'
+# paste the token, then Ctrl-D
+```
+
+The next scan uses it. Delete the file to turn the grants off; the scan then
+alerts once and carries on.
 
 ### Owner decisions and the fork token
 

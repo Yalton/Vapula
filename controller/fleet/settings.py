@@ -68,7 +68,7 @@ TIER_COST = {"local": 1, "codex": 2, "claude": 2, "frontier": 3}
 AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
 FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint"}
 # Optional fleet keys: a settings file written before them stays valid.
-FLEET_OPTIONAL_KEYS = {"trusted_labelers", "repo_trusted_labelers"}
+FLEET_OPTIONAL_KEYS = {"trusted_labelers", "repo_trusted_labelers", "bot_grant_skip"}
 # Gitea logins, beyond each repo's owner and the bot, whose `agent` label the
 # scanner accepts on any tracked repository (agent-fleet-scan.py).
 LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
@@ -78,6 +78,11 @@ MAX_TRUSTED_LABELERS = 50
 # .fleet.json, which anyone who can push the repository could edit (vap-7nvb).
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_TRUSTED_REPOS = 100
+# fleet.bot_grant_skip is ["owner/repo", ...]: the owner's repositories the scan
+# never grants the bot write access on (agent-fleet-scan.py grant_bot_access).
+# Absent means this default; an empty list skips nothing.
+DEFAULT_BOT_GRANT_SKIP = ("yalt/Vapula", "yalt/3D_Models")
+MAX_GRANT_SKIP = 200
 
 
 class SettingsError(ValueError):
@@ -158,6 +163,13 @@ class Fleet:
     trusted_labelers: tuple[str, ...] = ()
     # (repository, logins) pairs in file order; repository names keep their case.
     repo_trusted_labelers: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # None when the file does not set it: the default applies and is not written back.
+    bot_grant_skip: tuple[str, ...] | None = None
+
+    def grant_skip(self):
+        """The owner/repo names the scan never grants the bot access on, lower-cased."""
+        names = DEFAULT_BOT_GRANT_SKIP if self.bot_grant_skip is None else self.bot_grant_skip
+        return frozenset(name.lower() for name in names)
 
     def labelers_for(self, repo):
         """The logins fleet.repo_trusted_labelers trusts on *repo*, whose name matches in any case."""
@@ -175,6 +187,8 @@ class Fleet:
             data["trusted_labelers"] = list(self.trusted_labelers)
         if self.repo_trusted_labelers:
             data["repo_trusted_labelers"] = {repo: list(names) for repo, names in self.repo_trusted_labelers}
+        if self.bot_grant_skip is not None:
+            data["bot_grant_skip"] = list(self.bot_grant_skip)
         return data
 
 
@@ -317,6 +331,17 @@ def _repo_labelers(value, field):
     return tuple(pairs)
 
 
+def _repo_list(value, field):
+    if not isinstance(value, list) or len(value) > MAX_GRANT_SKIP:
+        raise SettingsError(f"must be a list of at most {MAX_GRANT_SKIP} owner/repo names", field)
+    unique = {}
+    for index, repo in enumerate(value):
+        if not isinstance(repo, str) or not REPO.fullmatch(repo):
+            raise SettingsError("must be owner/repo", f"{field}.{index}")
+        unique.setdefault(repo.lower(), repo)
+    return tuple(unique.values())
+
+
 def _endpoint(value, field):
     message = "must be an http(s) URL with a host"
     if (not isinstance(value, str) or not value or len(value) > ENDPOINT_LIMIT or not value.isprintable()
@@ -409,7 +434,9 @@ def validate(raw) -> Settings:
                   _int(fleet_raw["usage_threshold"], 1, 100, "fleet.usage_threshold"),
                   _endpoint(fleet_raw["local_endpoint"], "fleet.local_endpoint"),
                   _labelers(fleet_raw.get("trusted_labelers", []), "fleet.trusted_labelers"),
-                  _repo_labelers(fleet_raw.get("repo_trusted_labelers", {}), "fleet.repo_trusted_labelers"))
+                  _repo_labelers(fleet_raw.get("repo_trusted_labelers", {}), "fleet.repo_trusted_labelers"),
+                  (_repo_list(fleet_raw["bot_grant_skip"], "fleet.bot_grant_skip")
+                   if "bot_grant_skip" in fleet_raw else None))
     # Archived agents stay valid team names so archiving never makes a save fail; use-time checks are elsewhere.
     team = _team(raw["team"], ids)
     return Settings(version, tuple(agents), fleet, team)

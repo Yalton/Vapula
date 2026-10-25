@@ -118,6 +118,8 @@ export type FleetLimits = {
   trusted_labelers?: string[];
   /** Extra logins trusted on one repository, keyed "owner/repo"; edited in the file, kept by a UI save. */
   repo_trusted_labelers?: Record<string, string[]>;
+  /** "owner/repo" names the scan never grants the bot write on; edited in the file, kept by a UI save. */
+  bot_grant_skip?: string[];
 };
 /** The settings document; its version rides inside and is also sent at the top level of a save. */
 export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits; team: Team | null };
