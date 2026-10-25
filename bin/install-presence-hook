@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""install-presence-hook: install the local presence hook and OpenCode plugin.
+
+    install-presence-hook [--target DIR] [--opencode-target DIR]
+                          [--from REV] [--dry-run]
+
+Installs adapters/coordination-bridge/{bridge,hook,mail_mcp}.py into --target
+(default ~/.local/share/vapula/coordination-bridge) and adapters/opencode-vapula's
+*.js (not *.test.js) plus package.json into --opencode-target (default
+~/.local/share/vapula/opencode-vapula, only if that directory already exists).
+Sources come from the working tree, or from git revision REV with --from.
+
+Running watchers reload the installed code the moment it changes, so a
+half-written or empty file would break live sessions. Hence, in order:
+
+1. every changed file is staged as a temp file inside its target directory;
+2. if any source is empty, a .py file does not compile, or a .js file fails
+   `node --check`, nothing is touched and the exit status is 1;
+3. only then the current files are copied to <target>.bak-YYYYMMDDHHMMSS
+   (the newest 5 backups are kept) and each staged file is os.replace()d into
+   place, so a watcher sees one settled change.
+
+Unchanged files are left alone and reported as unchanged. --dry-run validates
+and reports but writes nothing in the targets.
+"""
+import argparse
+import datetime
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+BRIDGE_DIR = "adapters/coordination-bridge"
+BRIDGE_FILES = ["bridge.py", "hook.py", "mail_mcp.py"]
+OPENCODE_DIR = "adapters/opencode-vapula"
+KEEP_BACKUPS = 5
+MODE = 0o644
+
+
+class Refused(Exception):
+    pass
+
+
+def git(*args):
+    r = subprocess.run(["git", "-C", str(REPO), *args], capture_output=True)
+    if r.returncode:
+        raise Refused(f"git {' '.join(args)} failed: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout
+
+
+def read_sources(rev, directory, names):
+    """Return {name: bytes} for names (or all matching, if names is None)."""
+    out = {}
+    if rev:
+        if names is None:
+            listing = git("ls-tree", "--name-only", rev, f"{directory}/").decode().split("\n")
+            names = [Path(p).name for p in listing if p]
+            names = [n for n in names if is_opencode_file(n)]
+        for n in names:
+            out[n] = git("show", f"{rev}:{directory}/{n}")
+    else:
+        base = REPO / directory
+        if names is None:
+            names = sorted(p.name for p in base.iterdir() if p.is_file() and is_opencode_file(p.name))
+        for n in names:
+            try:
+                out[n] = (base / n).read_bytes()
+            except OSError as e:
+                raise Refused(f"cannot read {base / n}: {e}")
+    return out
+
+
+def is_opencode_file(name):
+    return name == "package.json" or (name.endswith(".js") and not name.endswith(".test.js"))
+
+
+def check_file(name, data, staged):
+    if not data:
+        raise Refused(f"{name}: source is empty")
+    if name.endswith(".py"):
+        try:
+            compile(data, name, "exec")
+        except (SyntaxError, ValueError) as e:
+            raise Refused(f"{name}: does not compile: {e}")
+    elif name.endswith(".js"):
+        r = subprocess.run(["node", "--check", str(staged)], capture_output=True, text=True)
+        if r.returncode:
+            raise Refused(f"{name}: node --check failed: {r.stderr.strip()}")
+
+
+def plan(target, sources, scratch, trail):
+    """Stage changed files in scratch; return [(name, staged_path, status)]."""
+    items = []
+    for name, data in sources.items():
+        current = target / name
+        suffix = ".js" if name.endswith(".js") else ".tmp"
+        fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=suffix, dir=scratch)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        trail.append(Path(tmp))
+        os.chmod(tmp, MODE)
+        check_file(name, data, tmp)
+        if current.is_file():
+            status = "unchanged" if current.read_bytes() == data else "updated"
+        else:
+            status = "new"
+        items.append((name, Path(tmp), status))
+    return items
+
+
+def backup(target, names):
+    stamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    dest = target.with_name(f"{target.name}.bak-{stamp}")
+    existing = [n for n in names if (target / n).is_file()]
+    if not existing:
+        return None
+    dest.mkdir(parents=True)  # a same-second second backup refuses, changing nothing yet
+    for n in existing:
+        shutil.copy2(target / n, dest / n)
+    return dest
+
+
+def prune(target):
+    olds = sorted(p for p in target.parent.glob(f"{target.name}.bak-*") if p.is_dir())
+    removed = olds[:-KEEP_BACKUPS] if len(olds) > KEEP_BACKUPS else []
+    for p in removed:
+        shutil.rmtree(p)
+    return removed
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Install the local presence hook safely.")
+    home = Path.home() / ".local/share/vapula"
+    ap.add_argument("--target", type=Path, default=home / "coordination-bridge")
+    ap.add_argument("--opencode-target", type=Path, default=home / "opencode-vapula")
+    ap.add_argument("--from", dest="rev", metavar="REV", help="git revision to install (default: working tree)")
+    ap.add_argument("--dry-run", action="store_true", help="validate and report, change nothing")
+    args = ap.parse_args()
+
+    jobs = [(args.target, read_sources(args.rev, BRIDGE_DIR, BRIDGE_FILES), True)]
+    if args.opencode_target.is_dir():
+        oc = read_sources(args.rev, OPENCODE_DIR, None)
+        if "package.json" not in oc:
+            raise Refused("opencode-vapula/package.json is missing")
+        jobs.append((args.opencode_target, oc, False))
+    else:
+        print(f"skip {args.opencode_target}: does not exist")
+
+    scratches = []
+    created = []
+    trail = []
+    try:
+        staged = []
+        for target, sources, _ in jobs:
+            if args.dry_run:
+                scratch = Path(tempfile.mkdtemp(prefix="install-presence-hook."))
+            else:
+                if not target.exists():
+                    created.append(target)
+                target.mkdir(parents=True, exist_ok=True)
+                scratch = target
+            scratches.append((scratch, scratch is not target))
+            staged.append((target, plan(target, sources, scratch, trail)))
+        created.clear()  # all staged files passed
+
+        for target, items in staged:
+            changed = [i for i in items if i[2] != "unchanged"]
+            for name, _, status in items:
+                print(f"{'would be ' if args.dry_run and status != 'unchanged' else ''}{status}: {target / name}")
+            if args.dry_run or not changed:
+                continue
+            bak = backup(target, [n for n, _, _ in changed])
+            if bak:
+                print(f"backup: {bak}")
+            for name, tmp, _ in changed:
+                os.replace(tmp, target / name)
+            for p in prune(target):
+                print(f"pruned: {p}")
+        return 0
+    finally:
+        for tmp in trail:
+            tmp.unlink(missing_ok=True)
+        for scratch, is_tmp in scratches:
+            if is_tmp:
+                shutil.rmtree(scratch, ignore_errors=True)
+        for d in created:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Refused as e:
+        print(f"refused: {e}", file=sys.stderr)
+        sys.exit(1)
