@@ -48,7 +48,7 @@ KEYS = {
     "FLEET_OPS_REPO": ("vapula-bot/agent-fleet-ops", "owner/name the watchdog files fleet incidents in"),
     "FLEET_SKILLS_REPO": ("git@gitea.example:yalt/fleet-skills.git",
                           "git URL of the shared worker skills; empty for none"),
-    "FLEET_EYESOL8_REPO": ("git@gitea.example:yalt/Eyesol8.git", "git URL of Eyesol8 for the worker image"),
+    "FLEET_EYESOL8_REPO": ("https://github.com/Yalton/Eyesol8.git", "git URL of Eyesol8 for the worker image"),
     "BEADS_BACKUP_GIT_URL": ("git@gitea.example:yalt/beads-backup.git",
                              "git URL the shared beads server backs up to"),
     "FLEET_DOCKER_HOST_IP": ("172.17.0.1", "docker0's address: the broker, catalog, search and Vapula's "

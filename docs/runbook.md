@@ -332,7 +332,7 @@ curl -s 'http://172.17.0.1:8792/search?q=godot' | jq '.[].repo'
 ### GUI programs and games (Eyesol8)
 
 Writing workers on every tier get the Eyesol8 MCP server
-(`git@gitea.example:yalt/Eyesol8.git`), which runs a program in a private
+(`https://github.com/Yalton/Eyesol8`), which runs a program in a private
 headless display and lets the agent screenshot it and send keyboard and mouse
 input (`display_start`, `display_screenshot`, `display_input`, `display_stop`,
 and so on). devhost's key cannot read that repository, so `deploy.sh` clones it

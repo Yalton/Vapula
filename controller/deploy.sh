@@ -249,8 +249,8 @@ ssh "$HOST" "sudo install -m 0755 -o root -g root '$remote_stage/vapula-firewall
 icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.network.bridge.enable_icc\"}}' fleet-workers")"
 [ "$icc" = false ] || { echo "fleet-workers allows inter-container traffic; remove it when no workers run" >&2; exit 1; }
 
-# Eyesol8, the MCP server that runs GUI programs in a headless display, is a
-# private repository that devhost's key cannot read, so it is fetched here at a
+# Eyesol8, the MCP server that runs GUI programs in a headless display, is
+# fetched here (public, https://github.com/Yalton/Eyesol8 by default) at a
 # pinned commit and shipped inside the image's build context. A failed fetch
 # stops the deploy: the image smoke would fail without it anyway.
 EYESOL8_REPO="$FLEET_EYESOL8_REPO"
