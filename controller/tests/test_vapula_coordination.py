@@ -185,6 +185,68 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual(self.register("x")[0], 404)
         self.assertEqual(self.call("GET", "/api/coordination/agents", cookie=True)[0], 404)
 
+    def test_heartbeat_repository_change_shows_in_agents_and_owner_view(self):
+        lookups = []
+        self.app.resolve_coord_repo = lambda repo: lookups.append(repo) or repo
+        _, a = self.register("a")
+        _, peer = self.register("peer-view")
+        path = f'/api/v1/coordination/sessions/{a["sessionId"]}/heartbeat'
+        lookups.clear()
+        self.assertEqual(self.call("POST", path, a["sessionToken"], {"repository": "yalt/other"})[0], 200)
+        self.assertEqual(lookups, ["yalt/other"])
+        agents = self.call("GET", "/api/v1/coordination/agents", peer["sessionToken"])[1]
+        owner = self.call("GET", "/api/coordination/agents", cookie=True)[1]
+        self.assertEqual({r["sessionId"]: r["repository"] for r in agents}[a["sessionId"]], "yalt/other")
+        self.assertEqual({r["sessionId"]: r["repository"] for r in owner}[a["sessionId"]], "yalt/other")
+
+    def test_heartbeat_repository_refusals_keep_the_old_repository(self):
+        lookups = []
+
+        def resolve(repo):
+            lookups.append(repo)
+            if repo == "yalt/gone":
+                raise gitea.GiteaError(404, "not found")
+            return repo
+        self.app.resolve_coord_repo = resolve
+        _, a = self.register("a")
+        path = f'/api/v1/coordination/sessions/{a["sessionId"]}/heartbeat'
+        lookups.clear()
+
+        def repository():
+            return self.call("GET", "/api/coordination/agents", cookie=True)[1][0]["repository"]
+        status, body = self.call("POST", path, a["sessionToken"], {"repository": "other/private"})
+        self.assertEqual((status, body["error"]), (403, "repository not authorized"))
+        self.assertEqual(lookups, [])
+        self.assertEqual(repository(), "yalt/watchtower")
+        self.assertEqual(self.call("POST", path, a["sessionToken"], {"repository": "yalt/gone"})[0], 404)
+        self.assertEqual(lookups, ["yalt/gone"])
+        self.assertEqual(repository(), "yalt/watchtower")
+        self.assertEqual(self.call("POST", path, a["sessionToken"], {"repository": "not a repo"})[0], 400)
+        self.assertEqual(repository(), "yalt/watchtower")
+
+    def test_heartbeat_same_repository_makes_no_gitea_lookup(self):
+        _, a = self.register("a")
+
+        def fail(repo):
+            raise AssertionError("no lookup expected")
+        self.app.resolve_coord_repo = fail
+        path = f'/api/v1/coordination/sessions/{a["sessionId"]}/heartbeat'
+        self.assertEqual(self.call("POST", path, a["sessionToken"],
+                                   {"repository": "yalt/watchtower", "status": "working"})[0], 200)
+        row = self.call("GET", "/api/coordination/agents", cookie=True)[1][0]
+        self.assertEqual((row["repository"], row["status"]), ("yalt/watchtower", "working"))
+
+    def test_heartbeat_empty_repository_clears_it_and_omitting_keeps_it(self):
+        _, a = self.register("a")
+        path = f'/api/v1/coordination/sessions/{a["sessionId"]}/heartbeat'
+
+        def repository():
+            return self.call("GET", "/api/coordination/agents", cookie=True)[1][0]["repository"]
+        self.assertEqual(self.call("POST", path, a["sessionToken"], {"status": "idle"})[0], 200)
+        self.assertEqual(repository(), "yalt/watchtower")
+        self.assertEqual(self.call("POST", path, a["sessionToken"], {"repository": ""})[0], 200)
+        self.assertIsNone(repository())  # stored as "", the view shows no repository
+
     def test_heartbeat_cannot_revive_a_lease_expired_while_waiting_for_write_lock(self):
         _, issued = self.register("contended")
         path = f'/api/v1/coordination/sessions/{issued["sessionId"]}/heartbeat'
