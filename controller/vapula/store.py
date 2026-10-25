@@ -637,16 +637,23 @@ class Store:
                           "AND expires_at > ?", (token_hash, at))
         return rows[0] if rows else None
 
-    def coordination_heartbeat(self, session_id, token_hash, generation, status, repo, bead_id, *, clock, lease):
-        """An expired, replaced or disconnected session cannot become live again."""
+    def coordination_heartbeat(self, session_id, token_hash, generation, status, repo, bead_id, *, clock, lease,
+                               model=None):
+        """An expired, replaced or disconnected session cannot become live again.
+
+        *model* is a (provider, id) pair that replaces the registered one, or None to keep it.
+        """
+        provider, model_id = model or (None, None)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             at = clock()
             changed = db.execute("UPDATE coordination_sessions SET status = COALESCE(?, status), "
                                  "repo = COALESCE(?, repo), bead_id = COALESCE(?, bead_id), "
+                                 "model_provider = COALESCE(?, model_provider), model_id = COALESCE(?, model_id), "
                                  "last_heartbeat_at = ?, expires_at = ? WHERE id = ? AND token_hash = ? "
                                  "AND generation = ? AND ended_at IS NULL AND expires_at > ?",
-                                 (status, repo, bead_id, at, at + lease, session_id, token_hash, generation, at))
+                                 (status, repo, bead_id, provider, model_id, at, at + lease, session_id,
+                                  token_hash, generation, at))
             self._coordination_mail_prune(db, at)
             return changed.rowcount == 1
 

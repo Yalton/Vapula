@@ -113,6 +113,33 @@ class PresenceTests(unittest.TestCase):
                          [("working", "vap-123", False)])
         self.assertEqual(self.call("POST", path, a["sessionToken"], {"status": []})[0], 400)
 
+    def test_heartbeat_updates_the_model_and_rejects_a_bad_one(self):
+        _, a = self.register("a")
+        _, peer = self.register("peer-view")
+        path = f'/api/v1/coordination/sessions/{a["sessionId"]}/heartbeat'
+
+        def models():
+            owner = {r["sessionId"]: r["model"] for r in self.call("GET", "/api/coordination/agents", cookie=True)[1]}
+            agents = {r["sessionId"]: r["model"]
+                      for r in self.call("GET", "/api/v1/coordination/agents", peer["sessionToken"])[1]}
+            self.assertEqual(owner, agents)
+            return owner[a["sessionId"]]
+
+        self.assertEqual(self.call("POST", path, a["sessionToken"], {"status": "idle"})[0], 200)
+        self.assertEqual(models(), {"provider": "gemini", "id": "example-model"})
+        self.assertEqual(self.call("POST", path, a["sessionToken"],
+                                   {"model": {"provider": "anthropic", "id": "claude-new"}})[0], 200)
+        self.assertEqual(models(), {"provider": "anthropic", "id": "claude-new"})
+        for bad in (None, "claude", {"provider": "anthropic", "id": "x" * 129},
+                    {"provider": 1, "id": "claude"}, {"provider": "anthropic", "id": "bad\nid"}):
+            self.assertEqual(self.call("POST", path, a["sessionToken"], {"status": "working", "model": bad}),
+                             (400, {"error": "invalid model"}), bad)
+        # A refused heartbeat changes nothing; a later one without model keeps the new model.
+        self.assertEqual(self.call("POST", path, a["sessionToken"], {"status": "idle"})[0], 200)
+        rows = self.call("GET", "/api/coordination/agents", cookie=True)[1]
+        self.assertEqual([r["status"] for r in rows], ["idle", "idle"])
+        self.assertEqual(models(), {"provider": "anthropic", "id": "claude-new"})
+
     def test_old_tokens_revocation_and_repo_scope(self):
         for token in (None, JOB_TOKEN):
             self.assertEqual(self.register("x", token=token)[0], 401)

@@ -53,6 +53,20 @@ or resume event after installation. Claude Code leaves `model` out of
 `--continue`); the hook then reports the model of the last reply in the
 session's `transcript_path`, and `unknown` only when there is none.
 
+The model can change mid-session (Claude Code's `/model`, Codex's model
+picker). Each `status` hook (and a `start` for a session that already has
+state, such as a resume) learns the current model and, when it differs from
+the one reported, writes it to a private `.model` file next to the state; the
+watcher sends it once as `model` on its next heartbeat, within a second, and
+the coordinator updates the session's card. Codex names `model` in every turn
+hook's input. Claude Code names it only at `SessionStart`, so its `status`
+hook reads the last 256 KB of `transcript_path` for the model of the last
+main-thread reply (subagent replies and `<synthetic>` do not count). A switch
+therefore shows once the new model's first reply ends (`Stop`), or at the next
+prompt. Antigravity sessions keep their registered model unless a turn hook's
+input names one (`modelName` or `model`). An older coordinator ignores the
+field, so its cards keep the registered model.
+
 A running watcher checks every five seconds whether the installed `hook.py`
 or `bridge.py` changed. Once a change has stayed put for one more check and
 the content differs, it imports the new code in a fresh interpreter; if that

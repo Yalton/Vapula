@@ -168,6 +168,54 @@ class HookTests(unittest.TestCase):
         self.assertEqual(child.wait(timeout=4), 0)
         self.assertFalse(path.with_suffix(".bead").exists())
 
+    def test_a_model_switch_mid_session_is_sent_on_one_heartbeat(self):
+        with patch.dict(os.environ, self.env):
+            path = hook.state_path("claude-code", "switch", os.getpid())
+        owner = (os.getpid(), hook.process_record(os.getpid())[1])
+        bridge.save_state(path, {
+            "ownerPid": owner[0], "ownerBirth": owner[1], "runtime": "claude-code",
+            "instanceId": "claude-code:switch", "repository": None, "model": "claude-old",
+        })
+        transcript = self.root / "switch.jsonl"
+        lines = [{"type": "assistant", "message": {"model": "claude-old"}}]
+        write = lambda: transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        write()
+        stop = {"session_id": "switch", "hook_event_name": "Stop", "transcript_path": str(transcript)}
+        child = subprocess.Popen([sys.executable, str(Path(hook.__file__)), "watch", str(path)],
+                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(child.kill)
+        self.addCleanup(child.wait)
+        beats = lambda: [e[1] for e in self.events if e[0] == "heartbeat"]
+        self.until(lambda: beats())
+        with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=owner):
+            hook.mark("claude-code", stop, "idle")  # Same model: nothing to send.
+            self.assertFalse(path.with_suffix(".model").exists())
+            # /model, then a reply from the new model (and a subagent's, which does not count).
+            lines += [{"type": "assistant", "message": {"model": "claude-new"}},
+                      {"type": "assistant", "isSidechain": True, "message": {"model": "claude-haiku"}}]
+            write()
+            hook.mark("claude-code", stop, "idle")
+            self.until(lambda: any("model" in beat for beat in beats()), deadline=1.8)
+            sent = len(beats())
+            self.until(lambda: len(beats()) >= sent + 2)
+            hook.mark("claude-code", stop, "idle")
+            hook.end("claude-code", {"session_id": "switch"})
+        self.assertEqual(child.wait(timeout=4), 0)
+        self.assertEqual([beat["model"] for beat in beats() if "model" in beat],
+                         [{"provider": "anthropic", "id": "claude-new"}])
+
+    def test_turn_hooks_record_the_model_codex_names(self):
+        with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=(42, "birth")):
+            path = hook.state_path("codex", "turns", 42)
+            bridge.save_state(path, {"ownerBirth": "birth", "model": "gpt-old"})
+            with patch.object(hook, "ensure_watcher"):
+                hook.mark("codex", {"session_id": "turns", "model": "gpt-old"}, "working")
+                self.assertFalse(path.with_suffix(".model").exists())
+                hook.mark("codex", {"session_id": "turns", "model": "bad\nmodel"}, "working")
+                self.assertFalse(path.with_suffix(".model").exists())
+                hook.mark("codex", {"session_id": "turns", "model": "gpt-new"}, "idle")
+        self.assertEqual(hook.current_model(path.with_suffix(".model")), "gpt-new")
+
     def test_claim_detection_is_conservative(self):
         with patch.dict(os.environ, self.env):
             path = hook.state_path("codex", "beads", 42)
