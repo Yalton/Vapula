@@ -1,3 +1,13 @@
+/** The coordinator's rule for model fields: short printable strings. */
+const validModelField = (value) => typeof value === "string" && value.length <= 128 && /^(?:[^\p{C}\p{Z}]| )*$/u.test(value)
+
+/** {provider, id} for an OpenCode model, or undefined when absent or one the server would reject. */
+function modelIdentity(model) {
+  if (!model) return undefined
+  const identity = { provider: model.providerID ?? "", id: model.id ?? model.modelID ?? "" }
+  return validModelField(identity.provider) && validModelField(identity.id) ? identity : undefined
+}
+
 /** Presence transport independent of OpenCode's UI API. */
 export class Presence {
   constructor({ baseURL, credential, repository, beadsDatabase, version, fetcher = fetch }) {
@@ -25,26 +35,30 @@ export class Presence {
     return response.status === 204 ? {} : response.json()
   }
 
-  async heartbeat(session, status, bead) {
+  async heartbeat(session, status, bead, model) {
     // The coordinator keeps a Bead until replaced, so an empty one clears it once.
     await this.request(`/sessions/${session.sessionId}/heartbeat`, "POST", session.sessionToken,
-      { status, repository: this.repository ?? null, ...(bead || session.reportedBead ? { beadId: bead } : {}) })
+      { status, repository: this.repository ?? null, ...(bead || session.reportedBead ? { beadId: bead } : {}),
+        ...(model ? { model } : {}) })
     session.reportedBead = bead
+    if (model) session.identity = model
   }
 
   async sync(openCodeSessionID, model, status, bead = "") {
-    const identity = { provider: model?.providerID ?? "", id: model?.id ?? model?.modelID ?? "" }
-    const modelKey = JSON.stringify(identity)
+    // Unknown or invalid models are never sent (the server answers 400); the last good one stands.
+    const reported = modelIdentity(model)
     const known = this.sessions.get(openCodeSessionID)
-    if (known && known.modelKey === modelKey) {
+    if (known) {
+      const changed = reported && (reported.provider !== known.identity.provider || reported.id !== known.identity.id)
       try {
-        await this.heartbeat(known, status, bead)
+        await this.heartbeat(known, status, bead, changed ? reported : undefined)
         return known
       } catch (error) {
         if (error.status !== 401 && error.status !== 409) throw error
         this.sessions.delete(openCodeSessionID)
       }
     }
+    const identity = reported ?? known?.identity ?? { provider: "", id: "" }
     const registered = await this.request("/sessions", "POST", this.credential, {
       schemaVersion: 1,
       instanceId: `opencode:${process.pid}:${openCodeSessionID}`,
@@ -55,7 +69,7 @@ export class Presence {
       ...(this.beadsDatabase ? { beadsDatabase: this.beadsDatabase } : {}),
     })
     // A new session starts with no Bead; report a claimed one at once.
-    const session = { ...registered, modelKey, reportedBead: "" }
+    const session = { ...registered, identity, reportedBead: "" }
     this.sessions.set(openCodeSessionID, session)
     if (bead) await this.heartbeat(session, status, bead)
     return session

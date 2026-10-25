@@ -24,7 +24,7 @@ handling the queued input. Urgent mail also displays a toast; it never
 interrupts tools. A retry reuses the same OpenCode ID so a process restart
 does not duplicate the queued input.
 
-The plugin reports OpenCode's version, model and activity status as adapter metadata. Pause and workspace switching are unavailable; queued synthetic input is the supported message delivery path.
+The plugin reports OpenCode's version, model and activity status as adapter metadata. The model is sent at registration and again on a heartbeat only when it changes (invalid values are never sent). Pause and workspace switching are unavailable; queued synthetic input is the supported message delivery path.
 
 At registration the plugin also sends `beadsDatabase`, read the way the
 Claude and Codex hook reads it: `.beads/metadata.json` at the checkout's top,

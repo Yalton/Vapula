@@ -66,22 +66,48 @@ test("two OpenCode sessions register separately, heartbeat and disconnect", asyn
   assert.equal(adapter.sessions.size, 0)
 })
 
-test("model switch replaces the session and publishes the new model", async () => {
-  const registrations = []
-  const fetcher = async (url, options) => {
-    if (url.endsWith("/sessions") && options.method === "POST") {
-      registrations.push(JSON.parse(options.body))
-      const number = registrations.length
-      return { ok: true, status: 201, json: async () => ({ sessionId: `cs-${number}`, sessionToken: `vcs-${number}` }) }
-    }
-    return { ok: true, status: 200, json: async () => ({}) }
-  }
+test("a changed model is sent once on the next heartbeat, not by re-registering", async () => {
+  const { calls, fetcher } = recorder()
   const adapter = new Presence({ baseURL: "http://vapula", credential: "principal", fetcher })
+  await adapter.sync("one", { providerID: "openai", id: "a" }, "idle")
+  await adapter.sync("one", { providerID: "openai", id: "b" }, "idle")
+  await adapter.sync("one", { providerID: "openai", id: "b" }, "idle")
+  assert.equal(calls.filter((c) => c.url.endsWith("/sessions")).length, 1)
+  assert.deepEqual(calls[1].body.model, { provider: "openai", id: "b" })
+  assert.equal("model" in calls[2].body, false)
+})
+
+test("an unchanged or unknown model is not sent on heartbeat", async () => {
+  const { calls, fetcher } = recorder()
+  const adapter = new Presence({ baseURL: "http://vapula", credential: "principal", fetcher })
+  await adapter.sync("one", { providerID: "openai", id: "a" }, "idle")
+  await adapter.sync("one", { providerID: "openai", id: "a" }, "working")
+  await adapter.sync("one", undefined, "working")
+  assert.equal(calls.slice(1).some((c) => "model" in c.body), false)
+})
+
+test("an invalid model is never sent", async () => {
+  const { calls, fetcher } = recorder()
+  const adapter = new Presence({ baseURL: "http://vapula", credential: "principal", fetcher })
+  await adapter.sync("one", { providerID: "openai", id: "a" }, "idle")
+  for (const bad of [{ providerID: "x".repeat(129), id: "a" }, { providerID: "openai", id: "a\nb" }, { providerID: 5, id: "a" }]) {
+    await adapter.sync("one", bad, "idle")
+  }
+  assert.equal(calls.slice(1).some((c) => "model" in c.body), false)
+  await new Presence({ baseURL: "http://vapula", credential: "p", fetcher }).sync("two", { providerID: "o", id: "a\u0000" }, "idle")
+  assert.deepEqual(calls.at(-1).body.model, { provider: "", id: "" })
+})
+
+test("re-registration after an expired token uses the latest model", async () => {
+  const { calls, fetcher } = recorder()
+  let expire = false
+  const wrapped = async (url, options) => (expire && url.includes("/heartbeat") ? { ok: false, status: 401 } : fetcher(url, options))
+  const adapter = new Presence({ baseURL: "http://vapula", credential: "principal", fetcher: wrapped })
+  await adapter.sync("one", { providerID: "openai", id: "a" }, "idle")
+  await adapter.sync("one", { providerID: "openai", id: "b" }, "idle")
+  expire = true
   await adapter.sync("one", undefined, "idle")
-  await adapter.sync("one", { providerID: "openai", id: "model-b" }, "idle")
-  assert.equal(registrations.length, 2)
-  assert.deepEqual(registrations[1].model, { provider: "openai", id: "model-b" })
-  assert.equal(adapter.sessions.get("one").sessionId, "cs-2")
+  assert.deepEqual(calls.at(-1).body.model, { provider: "openai", id: "b" })
 })
 
 test("an expired session token triggers fresh registration", async () => {
