@@ -64,6 +64,7 @@ MAIL_CHECK_SECONDS = max(1.0, float(os.environ.get("VAPULA_MAIL_CHECK_SECONDS", 
                          if re.fullmatch(r"\d{1,4}(\.\d+)?", os.environ.get("VAPULA_MAIL_CHECK_SECONDS", "10"))
                          else 10.0)
 MAIL_RETRY_SECONDS = 60  # The wait after a refused or failed inbox read.
+MODEL_TAIL = 256 << 10  # Bytes of a Claude Code transcript a turn hook reads for the current model.
 MAIL_FALLBACK_SECONDS = 60  # Inbox polling when heartbeats carry no mail summary (an older coordinator).
 MAIL_SIGNAL_STALE_SECONDS = 90  # A heartbeat's mail summary older than this is no longer trusted.
 MAIL_TIMEOUT = 3  # Seconds for one coordinator call made for mail.
@@ -236,11 +237,44 @@ def transcript_model(path, limit=1 << 20):
             entry = json.loads(line)
         except ValueError:
             continue
-        message = entry.get("message") if isinstance(entry, dict) and entry.get("type") == "assistant" else None
+        message = entry.get("message") if isinstance(entry, dict) and entry.get("type") == "assistant" \
+            and not entry.get("isSidechain") else None
         model = message.get("model") if isinstance(message, dict) else None
-        if isinstance(model, str) and model and not model.startswith("<") and len(model) <= 128:
+        if valid_model(model):
             return model
     return None
+
+
+def valid_model(model):
+    """Whether *model* is an id the coordinator takes (printable, at most 128) and not a placeholder like <synthetic>."""
+    return isinstance(model, str) and 0 < len(model) <= 128 and model.isprintable() and not model.startswith("<")
+
+
+def event_model(runtime, event):
+    """The model a turn hook's input reports, or None.
+
+    Codex names it in every turn hook (UserPromptSubmit, Stop); Claude Code
+    names it only at SessionStart, so after a /model switch it comes from the
+    last reply in the transcript, read from its last MODEL_TAIL bytes.
+    """
+    model = event.get("modelName") or event.get("model")
+    if model is None and runtime == "claude-code":
+        model = transcript_model(event.get("transcript_path"), MODEL_TAIL)
+    return model if valid_model(model) else None
+
+
+def current_model(path):
+    """The model a hook last recorded in a session's .model file, or ""."""
+    model = read_json(path).get("model")
+    return model if valid_model(model) else ""
+
+
+def note_model(path, runtime, event):
+    """Record a model that differs from the one reported, for the watcher's next heartbeat."""
+    model = event_model(runtime, event)
+    side = path.with_suffix(".model")
+    if model and model != (current_model(side) or read_json(path).get("model")):
+        bridge.save_state(side, {"model": model})
 
 
 def begin(runtime, event):
@@ -266,6 +300,8 @@ def begin(runtime, event):
             "repository": repository(cwd), "model": model, "beadsDatabase": beads_database(cwd),
             **({"cwd": cwd} if isinstance(cwd, str) and cwd else {}),
         })
+    else:
+        note_model(path, runtime, event)  # A resume or /clear may come with another model.
     # Every start, resume included: Claude Code's socket path follows its pid.
     target = push_target(runtime, event, pid)
     if target:
@@ -339,6 +375,7 @@ def end(runtime, event):
 
 def mark(runtime, event, status):
     if path := own_state(runtime, event):
+        note_model(path, runtime, event)
         bridge.save_state(path.with_suffix(".status"), {"status": status})
         ensure_watcher(path)
 
@@ -1373,6 +1410,7 @@ def watch(path):
         stop = path.with_suffix(".stop")
         status_path = path.with_suffix(".status")
         bead_path = path.with_suffix(".bead")
+        model_path = path.with_suffix(".model")
         log_path = path.with_suffix(".log")
 
         def log(message):
@@ -1403,8 +1441,10 @@ def watch(path):
                 if daemon.orphaned(status):
                     break
                 bead = current_bead(bead_path)
+                model = current_model(model_path) or state["model"]
                 mail.poll(url, state, status)  # Off this thread: never delays a heartbeat.
-                if time.monotonic() < next_heartbeat and status == reported and bead == reported_bead:
+                if time.monotonic() < next_heartbeat and status == reported and bead == reported_bead \
+                        and model == state["model"]:
                     time.sleep(1)
                     continue
                 try:
@@ -1413,19 +1453,25 @@ def watch(path):
                                                 "POST", {
                             "schemaVersion": 1, "instanceId": state["instanceId"],
                             "runtime": state["runtime"], "repository": state["repository"],
-                            "model": {"provider": PROVIDERS[state["runtime"]], "id": state["model"]},
+                            "model": {"provider": PROVIDERS[state["runtime"]], "id": model},
                             "capabilities": {"supportsSafePause": False,
                                              "supportsPromptInjection": False,
                                              "supportsWorkspaceSwitch": False},
                             **({"beadsDatabase": state["beadsDatabase"]} if state.get("beadsDatabase") else {}),
                         })
-                        state.update(issued)
+                        state.update(issued, model=model)
                         bridge.save_state(path, state)
                         reported_bead = ""  # A new session starts with no Bead.
                     else:
                         # The server keeps a Bead until replaced, so an empty one clears it.
                         body = {"status": status, **({"beadId": bead} if bead or reported_bead else {})}
-                        if heartbeat(url, state, body, repos, mail):
+                        if model != state["model"]:  # Sent once: the session row keeps it.
+                            body["model"] = {"provider": PROVIDERS[state["runtime"]], "id": model}
+                        changed = heartbeat(url, state, body, repos, mail)
+                        if model != state["model"]:
+                            state["model"] = model
+                            changed = True
+                        if changed:
                             bridge.save_state(path, state)
                         reported, reported_bead = status, bead
                     interval = state.get("heartbeatIntervalSeconds", 10)
@@ -1450,7 +1496,7 @@ def watch(path):
             log_path.unlink(missing_ok=True)
             # .maillock stays, like .lock: a hook may still hold it, and a new
             # file would let a second delivery start beside that one.
-            for suffix in (".push", ".mail", ".seen", ".watcher", ".queued", ".stopfail"):
+            for suffix in (".push", ".mail", ".seen", ".watcher", ".queued", ".stopfail", ".model"):
                 path.with_suffix(suffix).unlink(missing_ok=True)
 
 

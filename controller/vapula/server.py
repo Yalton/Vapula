@@ -271,6 +271,14 @@ class App:
         return self._json(404, {"error": "not found"})
 
     @staticmethod
+    def _coord_model(model):
+        """(provider, id) from a {provider, id} object, or None when either is not a short printable string."""
+        provider, model_id = model.get("provider", ""), model.get("id", "")
+        if any(not isinstance(v, str) or len(v) > 128 or not v.isprintable() for v in (provider, model_id)):
+            return None
+        return provider, model_id
+
+    @staticmethod
     def _coord_public(row):
         return {"sessionId": row["id"], "agentId": row["principal_id"], "runtime": row["runtime"],
                 "model": {"provider": row["model_provider"], "id": row["model_id"]},
@@ -474,9 +482,9 @@ class App:
             model, capabilities = payload.get("model") or {}, payload.get("capabilities") or {}
             if not isinstance(model, dict) or not isinstance(capabilities, dict) or len(json.dumps(capabilities)) > 4096:
                 return self._json(400, {"error": "invalid model or capabilities"})
-            provider, model_id = model.get("provider", ""), model.get("id", "")
-            if any(not isinstance(v, str) or len(v) > 128 or not v.isprintable() for v in (provider, model_id)):
+            if (identity := self._coord_model(model)) is None:
                 return self._json(400, {"error": "invalid model"})
+            provider, model_id = identity
             # Display only: the owner page reads it after checking it exists on the shared server.
             beads_database = payload.get("beadsDatabase", "")
             if beads_database != "" and not (isinstance(beads_database, str) and len(beads_database) <= 64
@@ -987,6 +995,11 @@ class App:
                                                 or not bead_id.isprintable())
             if bad_status or bad_bead:
                 return self._json(400, {"error": "invalid status or beadId"})
+            model = None  # Optional: a session whose model changed mid-session (Claude Code /model) reports it.
+            if "model" in payload:
+                model = self._coord_model(payload["model"]) if isinstance(payload["model"], dict) else None
+                if model is None:
+                    return self._json(400, {"error": "invalid model"})
             repo = None
             if "repository" in payload:
                 requested_repo = payload["repository"]
@@ -998,7 +1011,8 @@ class App:
                         return error
             ok = self.store.coordination_heartbeat(session["id"], hashlib.sha256(token.encode()).hexdigest(),
                                                    session["generation"], status, repo, bead_id,
-                                                   clock=self.coord_clock, lease=coordination.lease_seconds)
+                                                   clock=self.coord_clock, lease=coordination.lease_seconds,
+                                                   model=model)
             if not ok:
                 return self._json(409, {"error": "session expired"})
             reply = {"ok": True}
