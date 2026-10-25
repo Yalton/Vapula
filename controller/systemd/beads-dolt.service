@@ -4,10 +4,14 @@ Documentation=file:///data/projects/Projects/Tech/Homelab/LocalAIDevStack/docs/s
 
 [Service]
 Type=simple
+Environment=BEADS_SERVER_HOST=192.168.1.154
+# The install configuration (fleet/install_config.py, written by deploy.sh)
+# overrides the devhost defaults above.
+EnvironmentFile=-%h/.config/agent-fleet/install.env
 # The firewall comes first: without it a fleet worker could reach the server.
 ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/beads-firewall
 # LAN address only. Credentials live in the Dolt data, never here.
-ExecStart=/usr/local/bin/dolt sql-server --data-dir %h/beads-server --host 192.168.1.154 --port 3307 --remotesapi-port 50051 --loglevel warning
+ExecStart=/usr/local/bin/dolt sql-server --data-dir %h/beads-server --host ${BEADS_SERVER_HOST} --port 3307 --remotesapi-port 50051 --loglevel warning
 Restart=on-failure
 RestartSec=5
 

@@ -10,6 +10,8 @@ from vapula import config
 
 def main() -> None:
     path = config.default_path()
+    if not path.exists():
+        raise SystemExit(f"{path} does not exist yet; create it with: python3 -m vapula.bootstrap")
     data = json.loads(path.read_text())
     first = getpass.getpass("New Vapula password: ")
     if not first or first != getpass.getpass("Repeat: "):

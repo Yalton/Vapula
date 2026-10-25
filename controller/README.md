@@ -23,7 +23,7 @@ this directory. The running instance, its commands and gotchas are in
 | `search/` | SearXNG behind an MCP server, for worker web search |
 | `worker-image/Dockerfile` | `python:3.13-slim-trixie` + Node 22 + `opencode-ai` + `@anthropic-ai/claude-code` |
 | `systemd/` | Host units and systemd drop-ins that `deploy.sh` installs |
-| `scripts/` | Host scripts that `deploy.sh` installs: the Vapula and beads firewalls, the beads backup |
+| `scripts/` | Host scripts that `deploy.sh` installs or runs: the Vapula and beads firewalls, the beads backup, the fleet Beads seed |
 | `tests/` | The test suite, its fixtures and `conftest.py` |
 
 ## Testing and deploying
@@ -40,7 +40,35 @@ CI (`.gitea/workflows/ci.yml`) runs the pytest suite here with four workers.
 The Vapula UI builds with `npm ci && npm run build` in `vapula-ui/`.
 
 Deploy only after review and tests: `bash controller/deploy.sh`. It ships the
-git-tracked modules only, so commit first.
+git-tracked modules only, so commit first. It refuses a host whose deploy stamp
+(`~/agent-fleet/controller/DEPLOYED.json`) names a commit this checkout lacks,
+or a host that has a controller but no stamp. A host nothing has been deployed
+to takes `bash controller/deploy.sh --first-install`, which creates the
+directories and an empty fleet Beads database (`scripts/fleet-beads-seed.sh`)
+as the deploying account.
+
+The host, Gitea, model endpoint, beads server address, Docker bridge address
+and optional services come from one install configuration: copy
+`install.env.example` to `install.env` here (git ignores it), or point
+`FLEET_INSTALL_CONFIG` at a copy. A key set in the deploying shell overrides
+the file. `fleet/install_config.py` validates it before anything on the host
+changes, `deploy.sh` ships the rendered values to
+`~/.config/agent-fleet/install.env`, and every unit loads that file over its
+own defaults. On the host, the deploy then checks that the Docker bridge
+address is docker0's, and that the beads address belongs to the host. Keys
+left out keep devhost's values; `--first-install` requires the file.
+
+After the first deploy, create Vapula's configuration and the Gitea token
+files on the host, then start it:
+
+```bash
+ssh -t HOST 'cd ~/agent-fleet/controller && python3 -m vapula.bootstrap --start'
+```
+
+It prompts for the fleet bot's Gitea token (checked against `GITEA_URL`) and
+the owner password, or reads them from `--bot-token-file` and
+`--password-file`. Files that already exist are kept; `vapula.passwd` changes
+the password later.
 
 ## History
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Deploy the fleet controller (scanner, watchdog, broker, Vapula) to devhost.
+# Deploy the fleet controller (scanner, watchdog, broker, Vapula) to its host,
+# devhost unless the install configuration names another.
 set -euo pipefail
 
-HOST="${FLEET_HOST:-yalt@192.168.1.154}"
 DEST='$HOME/agent-fleet/controller'
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -17,12 +17,36 @@ if ! git -C "$SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 fi
 
 force=no
+first_install=no
 for arg in "$@"; do
   case "$arg" in
     --force) force=yes ;;
-    *) echo "usage: deploy.sh [--force]" >&2; exit 2 ;;
+    --first-install) first_install=yes ;;
+    *) echo "usage: deploy.sh [--force | --first-install]" >&2; exit 2 ;;
   esac
 done
+if [ "$force" = yes ] && [ "$first_install" = yes ]; then
+  echo "usage: deploy.sh [--force | --first-install]" >&2
+  exit 2
+fi
+
+# The install configuration (fleet/install_config.py): install.env here, or
+# the file FLEET_INSTALL_CONFIG names, under any of its keys set in this
+# shell. Without one the values are devhost's; a first install must choose its
+# own. Validated before anything on the host is touched.
+install_config="${FLEET_INSTALL_CONFIG:-$SRC/install.env}"
+required=()
+# A first install, or a file named outright, must set every key: a missing
+# file or key would otherwise run on devhost's values.
+if [ "$first_install" = yes ] || [ -n "${FLEET_INSTALL_CONFIG:-}" ]; then required=(--required); fi
+if ! install_shell="$(PYTHONPATH="$SRC" python3 -m fleet.install_config shell "$install_config" "${required[@]}")" \
+    || ! install_env="$(PYTHONPATH="$SRC" python3 -m fleet.install_config render "$install_config" "${required[@]}")"; then
+  echo "refusing to deploy: fix the install configuration (${install_config})" >&2
+  exit 1
+fi
+eval "$install_shell"
+HOST="$FLEET_HOST"
+DOCKER_IP="$FLEET_DOCKER_HOST_IP"
 
 # Never replace a controller this checkout does not contain. devhost records the
 # commit each deploy shipped (DEPLOYED.json, written below); a deploy from a
@@ -33,14 +57,30 @@ branch="$(git -C "$SRC" rev-parse --abbrev-ref HEAD)"
 local_dirty=false
 [ -z "$(git -C "$SRC" status --porcelain -- .)" ] || local_dirty=true
 stamp="$(ssh "$HOST" "cat ${DEST}/DEPLOYED.json 2>/dev/null || true")"
-refusal="$(STAMP="$stamp" HEAD_SHA="$head" LOCAL_DIRTY="$local_dirty" SRC="$SRC" python3 - <<'PY'
+# --first-install is for a host no deploy has touched: no stamp and no
+# controller. One with either keeps the guard below.
+installed=no
+if [ "$first_install" = yes ] && [ -z "$stamp" ]; then
+  installed="$(ssh "$HOST" "if [ -e ${DEST} ]; then echo yes; else echo no; fi")"
+fi
+refusal="$(STAMP="$stamp" HEAD_SHA="$head" LOCAL_DIRTY="$local_dirty" SRC="$SRC" \
+  FIRST_INSTALL="$first_install" INSTALLED="$installed" python3 - <<'PY'
 import json, os, subprocess
 stamp, head, src = os.environ["STAMP"].strip(), os.environ["HEAD_SHA"], os.environ["SRC"]
+first = os.environ["FIRST_INSTALL"] == "yes"
 if os.environ["LOCAL_DIRTY"] == "true":
     print(f"uncommitted changes in {src}; commit them first so devhost runs a known commit")
+elif first and stamp:
+    print("devhost has a deploy stamp, so this is not a first install; rerun without --first-install")
+elif first and os.environ["INSTALLED"] != "no":
+    print("devhost already has a controller directory but no deploy stamp, so this is not a first "
+          "install; compare its files with this commit, then rerun with --force")
+elif first:
+    pass
 elif not stamp:
     print("devhost has no deploy stamp, so what it runs is unknown; compare its files with this "
-          "commit, then rerun with --force to deploy and write the first stamp")
+          "commit, then rerun with --force to deploy and write the first stamp (a host with "
+          "nothing installed takes --first-install instead)")
 else:
     try:
         deployed = json.loads(stamp)
@@ -78,7 +118,8 @@ broker_files=""
 for f in "${files[@]}"; do
   case "$f" in broker/*|fleet/__init__.py|fleet/subscription.py) broker_files="${broker_files} ${DEST}/${f}" ;; esac
 done
-broker_unit='$HOME/.config/systemd/user/fleet-broker.service'
+# The install configuration carries the broker's listen and upstream addresses.
+broker_unit='$HOME/.config/systemd/user/fleet-broker.service $HOME/.config/agent-fleet/install.env'
 broker_fingerprint() {
   ssh "$HOST" "sudo sha256sum ${broker_files} ${broker_unit} 2>&1 | sha256sum | cut -d' ' -f1"
 }
@@ -126,19 +167,37 @@ cleanup_stage() {
 trap cleanup_stage EXIT
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > '$remote_stage/controller.tar'"
 
+# A new account has none of the directories the units and scripts install
+# into. ~/agent-fleet is made before any sudo mkdir under it, so it belongs to
+# the account and not to root.
+ssh "$HOST" "mkdir -p ${DEST} \$HOME/.config/systemd/user \$HOME/.local/bin \$HOME/.local/state"
+
 ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/vapula \
 && sudo tar -C ${DEST} -xf '$remote_stage/controller.tar' \
 && rm -f '$remote_stage/controller.tar' \
-&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/vapula \
+&& sudo chown -R \$(id -u):\$(id -g) ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/vapula \
 && sudo chmod 755 ${DEST}/agent-fleet-scan.py"
 
-# Seed host-owned Beads state once.  The legacy ~/.openhands copy is retained
-# unchanged for rollback; every later deploy preserves controller-generated state.
-ssh "$HOST" "if [ ! -d \$HOME/agent-fleet/beads/fleet/.beads ]; then \
-  sudo mkdir -p \$HOME/agent-fleet/beads && \
-  sudo cp -a \$HOME/.openhands/beads/fleet \$HOME/agent-fleet/beads/fleet && \
-  sudo chown -R \$(id -u):\$(id -g) \$HOME/agent-fleet/beads/fleet; \
-fi"
+# The install configuration every unit loads. Shipped on each deploy, so the
+# host always runs what this checkout's configuration says. It is checked
+# against the host itself before it replaces the live file: the scan and
+# watchdog timers read that file on every tick, so a wrong docker0 or beads
+# address must never reach it. install_changed tells the long-running
+# services below whether to restart for it.
+printf '%s\n' "$install_env" | ssh "$HOST" "umask 077 && mkdir -p \$HOME/.config/agent-fleet \
+  && cat > \$HOME/.config/agent-fleet/install.env.tmp"
+if ! ssh "$HOST" "PYTHONPATH=${DEST} python3 -m fleet.install_config check-host \$HOME/.config/agent-fleet/install.env.tmp"; then
+  ssh "$HOST" "rm -f \$HOME/.config/agent-fleet/install.env.tmp" || true
+  echo "deploy FAILED: the install configuration does not match ${HOST}" >&2
+  exit 1
+fi
+install_changed="$(ssh "$HOST" "cd \$HOME/.config/agent-fleet \
+  && if cmp -s install.env.tmp install.env; then rm -f install.env.tmp; echo no; \
+     else mv install.env.tmp install.env && echo yes; fi")"
+
+# The scanner's Beads database, created or copied once (scripts/fleet-beads-seed.sh).
+scp "$SRC/scripts/fleet-beads-seed.sh" "$HOST:$remote_stage/"
+ssh "$HOST" "bash '$remote_stage/fleet-beads-seed.sh'"
 
 echo "verifying checksums"
 failed=0
@@ -194,7 +253,7 @@ icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.net
 # private repository that devhost's key cannot read, so it is fetched here at a
 # pinned commit and shipped inside the image's build context. A failed fetch
 # stops the deploy: the image smoke would fail without it anyway.
-EYESOL8_REPO="${FLEET_EYESOL8_REPO:-git@gitea.example:yalt/Eyesol8.git}"
+EYESOL8_REPO="$FLEET_EYESOL8_REPO"
 EYESOL8_REV="${FLEET_EYESOL8_REV:-754bcd009d31246b67d80f99b6e6d7119b4feb15}"
 stage="$(mktemp -d)"
 cp -R "$SRC/worker-image" "$stage/"
@@ -244,7 +303,8 @@ if ! ssh "$HOST" "PYTHONPATH=${DEST} python3 -m fleet.pinned_images"; then
 fi
 
 # Web search for OpenCode workers: an HTTP MCP server (search/compose.yml) in
-# front of the homelab SearXNG on webbox. --remove-orphans drops the local
+# front of the SearXNG the install configuration names (FLEET_SEARXNG_URL;
+# none, and search is stopped). --remove-orphans drops the local
 # SearXNG this project used to run, and its old secret goes with it.
 # search.env hands the MCP URL to the scanner and Vapula only once the
 # server is up, so a failed start leaves workers without search rather than
@@ -252,8 +312,12 @@ fi
 tar -C "$SRC" -cf - search | ssh "$HOST" "mkdir -p \$HOME/agent-fleet && rm -rf \$HOME/agent-fleet/search \
   && tar -C \$HOME/agent-fleet -xf - \
   && umask 077 && mkdir -p \$HOME/.config/agent-fleet && rm -f \$HOME/.config/agent-fleet/searxng.env \
-  && if docker compose -p fleet-search -f \$HOME/agent-fleet/search/compose.yml up -d --wait --remove-orphans; then \
-       echo FLEET_SEARXNG_MCP_URL=http://172.17.0.1:8791/mcp > \$HOME/.config/agent-fleet/search.env \
+  && if [ -z '${FLEET_SEARXNG_URL}' ]; then \
+       docker compose -p fleet-search -f \$HOME/agent-fleet/search/compose.yml down --remove-orphans >/dev/null 2>&1; \
+       rm -f \$HOME/.config/agent-fleet/search.env; echo 'search: no FLEET_SEARXNG_URL; workers run without web search'; \
+     elif FLEET_SEARXNG_URL=${FLEET_SEARXNG_URL} FLEET_DOCKER_HOST_IP=${DOCKER_IP} \
+       docker compose -p fleet-search -f \$HOME/agent-fleet/search/compose.yml up -d --wait --remove-orphans; then \
+       echo FLEET_SEARXNG_MCP_URL=http://${DOCKER_IP}:8791/mcp > \$HOME/.config/agent-fleet/search.env \
        && echo 'search: up'; \
      else rm -f \$HOME/.config/agent-fleet/search.env; \
        echo 'search: FAILED to start; workers run without web search' >&2; fi"
@@ -268,9 +332,9 @@ ssh "$HOST" "install -m 0644 /tmp/fleet-catalog.service \$HOME/.config/systemd/u
   && systemctl --user daemon-reload \
   && systemctl --user enable fleet-catalog.service \
   && systemctl --user restart fleet-catalog.service \
-  && for i in \$(seq 15); do curl -sf -m 2 http://172.17.0.1:8792/health >/dev/null && break; sleep 1; done; \
-  if curl -sf -m 2 http://172.17.0.1:8792/health >/dev/null; then \
-    echo FLEET_CATALOG_URL=http://172.17.0.1:8792 > \$HOME/.config/agent-fleet/catalog.env && echo 'catalog: up'; \
+  && for i in \$(seq 15); do curl -sf -m 2 http://${DOCKER_IP}:8792/health >/dev/null && break; sleep 1; done; \
+  if curl -sf -m 2 http://${DOCKER_IP}:8792/health >/dev/null; then \
+    echo FLEET_CATALOG_URL=http://${DOCKER_IP}:8792 > \$HOME/.config/agent-fleet/catalog.env && echo 'catalog: up'; \
   else rm -f \$HOME/.config/agent-fleet/catalog.env; \
     echo 'catalog: FAILED to start; workers run without the Gitea catalog' >&2; fi"
 
@@ -315,9 +379,10 @@ fi
 # never the bot token: a repository the bot can see becomes a tracked fleet
 # repo. A repository that cannot be reached leaves the current checkout (or
 # none) in place and only warns; workers then start without fleet skills.
-SKILLS_REPO="${FLEET_SKILLS_REPO:-git@gitea.example:yalt/fleet-skills.git}"
+SKILLS_REPO="$FLEET_SKILLS_REPO"
 ssh "$HOST" "dir=\$HOME/agent-fleet/skills; \
-  if [ -d \$dir/.git ]; then \
+  if [ -z '${SKILLS_REPO}' ]; then echo 'skills: no FLEET_SKILLS_REPO; workers start without fleet skills'; \
+  elif [ -d \$dir/.git ]; then \
     if git -C \$dir pull --ff-only --quiet; then echo \"skills: \$(git -C \$dir rev-parse --short HEAD)\"; \
     else echo 'skills: pull FAILED; keeping the current checkout' >&2; fi; \
   elif [ -e \$dir ]; then echo \"skills: \$dir is not a git checkout; workers start without fleet skills\" >&2; \
@@ -349,6 +414,8 @@ scp "$SRC/scripts/beads-firewall.sh" "$SRC/scripts/beads-backup.sh" "$SRC/system
 beads_state="$(ssh "$HOST" "changed=; for u in beads-dolt.service beads-backup.timer; do \
     systemctl --user is-active --quiet \$u && ! cmp -s '$remote_stage/'\$u \$HOME/.config/systemd/user/\$u \
       && changed=\"\$changed \$u\"; done; \
+  if [ '${install_changed}' = yes ] && systemctl --user is-active --quiet beads-dolt.service; then \
+    case \" \$changed \" in *' beads-dolt.service '*) ;; *) changed=\"\$changed beads-dolt.service\" ;; esac; fi; \
   sudo install -m 0755 -o root -g root '$remote_stage/beads-firewall.sh' /usr/local/sbin/beads-firewall \
   && sudo /usr/local/sbin/beads-firewall \
   && install -m 0755 '$remote_stage/beads-backup.sh' \$HOME/.local/bin/beads-backup \
@@ -399,6 +466,17 @@ ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/system
   && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer /tmp/agent-fleet-beelze-tunnel.service \
   && systemctl --user daemon-reload \
   && ${scan_timer_restore}"
+# The Beelze tunnel is enabled by hand (docs/remote-mcps.md). With no host
+# configured it is stopped, since ssh with no destination would restart-loop;
+# a running one restarts when the configuration changed.
+if [ -z "$FLEET_BEELZE_TUNNEL_HOST" ]; then
+  ssh "$HOST" "if systemctl --user is-enabled --quiet agent-fleet-beelze-tunnel.service \
+      || systemctl --user is-active --quiet agent-fleet-beelze-tunnel.service; then \
+    systemctl --user disable --now agent-fleet-beelze-tunnel.service && echo 'beelze tunnel: no host; stopped'; fi"
+elif [ "$install_changed" = yes ]; then
+  ssh "$HOST" "if systemctl --user is-active --quiet agent-fleet-beelze-tunnel.service; then \
+    systemctl --user restart agent-fleet-beelze-tunnel.service && echo 'beelze tunnel: restarted'; fi"
+fi
 if [ "$scan_timer_state" != new ] && [ "${scan_timer_state#* }" = inactive ]; then
   echo "scan timer was stopped before this deploy; left stopped" >&2
 fi
@@ -413,7 +491,8 @@ ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
 
 # Vapula. The UI is built here, never on the host, and only dist/ is
 # shipped. The unit starts only once ~/.config/vapula/config.json
-# exists: contacts and password hashes are the owner's to create. Unfinished
+# exists: contacts and password hashes are the owner's to create, with
+# python3 -m vapula.bootstrap on the host (vapula/bootstrap.py). Unfinished
 # Recorded OpenCode turns with durable session IDs can be reattached after a
 # restart. Other direct workers still defer it, as does an uncertain listing.
 # Agent pictures live in ~/agent-fleet/avatars, outside the UI directory that
@@ -436,7 +515,8 @@ vapula_state="$(ssh "$HOST" "install -d -m 0755 \$HOME/agent-fleet/avatars \
   && if [ -f \$HOME/.config/systemd/user/fleet-messenger.service ]; then echo 'vapula: migrate'; \
      elif [ -f \$HOME/.config/vapula/config.json ]; then systemctl --user enable vapula.service \
        && echo 'vapula: enabled'; \
-     else echo 'vapula: no ~/.config/vapula/config.json; not started'; fi")"
+     else echo 'vapula: no ~/.config/vapula/config.json; not started. Create it on the host with:'; \
+       echo '  cd ~/agent-fleet/controller && python3 -m vapula.bootstrap --start'; fi")"
 echo "$vapula_state"
 vapula_restarted=no
 if [[ "$vapula_state" == *"vapula: enabled"* || "$vapula_state" == *"vapula: migrate"* ]]; then
@@ -528,8 +608,8 @@ ports="$(ssh "$HOST" "lan=\$(ip -4 route get 1.1.1.1 | grep -o 'src [0-9.]*' | c
     for a in \"\$@\"; do curl -s -m 3 -o /dev/null http://\$a:8800/; rc=\$?; \
       case \$rc in 0) echo \$a:8800 open ;; 7|28) echo \$a:8800 blocked ;; *) echo \$a:8800 error \$rc ;; esac; \
     done; \
-    for i in \$(seq ${tries}); do curl -s -m 3 -o /dev/null http://172.17.0.1:8801/ && { echo 8801 open; exit 0; }; \
-      sleep 2; done; echo 8801 closed' probe 172.17.0.1 \"\$gateway\" \"\$lan\"")" || ports=""
+    for i in \$(seq ${tries}); do curl -s -m 3 -o /dev/null http://${DOCKER_IP}:8801/ && { echo 8801 open; exit 0; }; \
+      sleep 2; done; echo 8801 closed' probe ${DOCKER_IP} \"\$gateway\" \"\$lan\"")" || ports=""
 blocked="$(grep -cE '^[0-9.]+:8800 blocked$' <<<"$ports" || true)"
 open="$(grep -cE '^[0-9.]+:8800 open$' <<<"$ports" || true)"
 if [ "$((blocked + open))" -ne 3 ]; then
@@ -545,10 +625,10 @@ if [ "$open" -gt 0 ]; then
 fi
 if [[ "$ports" != *"8801 open"* ]]; then
   if [ "$vapula_restarted" = yes ]; then
-    echo "fleet workers cannot reach Vapula's worker listener on 172.17.0.1:8801" >&2
+    echo "fleet workers cannot reach Vapula's worker listener on ${DOCKER_IP}:8801" >&2
     exit 1
   fi
-  echo "worker listener 172.17.0.1:8801 is not up yet; it starts with Vapula's next restart" >&2
+  echo "worker listener ${DOCKER_IP}:8801 is not up yet; it starts with Vapula's next restart" >&2
 fi
 echo "worker ports: $(tr '\n' ' ' <<<"$ports")"
 
