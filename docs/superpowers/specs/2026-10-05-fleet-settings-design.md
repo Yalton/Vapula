@@ -102,6 +102,10 @@ Rules, enforced by `fleet/settings.py` validation on every load and save:
   for an agent with no threads (Messenger checks its store before removing).
 - `fleet.max_direct_workers`: integer 1-16. `fleet.usage_threshold`: integer
   1-100. `fleet.local_endpoint`: http(s) URL.
+- `fleet.bot_grant_skip` (optional, added later): list of `owner/repo` names
+  the scanner never grants the bot write access on. When absent the default
+  is `yalt/Vapula`, `yalt/3D_Models`. See docs/runbook.md, "Bot access on the
+  owner's new repositories".
 - No secrets in this file. The owner password and API clients stay in
   `messenger.json`; credentials stay with the broker.
 

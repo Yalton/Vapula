@@ -66,6 +66,10 @@ def setUpModule():
     root = patch.object(scan.server_beads, "STUB_ROOT", Path(stubs.name))
     root.start()
     unittest.addModuleCleanup(root.stop)
+    # Nor may a scan read the host's owner token and grant on the real Gitea.
+    owner = patch.object(scan, "OWNER_TOKEN_FILE", Path("/nonexistent/fleet-scan-unit-tests-owner-token"))
+    owner.start()
+    unittest.addModuleCleanup(owner.stop)
 
 
 def empty_precheck(test):
@@ -2466,6 +2470,200 @@ class TrackedReposTests(unittest.TestCase):
 
     def test_the_org_name_follows_the_environment_default(self):
         self.assertEqual(scan.VAPULA_ORG, os.environ.get("VAPULA_ORG", "fleet"))
+
+
+class FakeOwnerGitea:
+    """The owner's Gitea for grant_bot_access: repos, collaborators, and the calls made."""
+
+    def __init__(self, repos, collaborators=None, login="yalt", user_status=None, put_status=None):
+        self.repos, self.collaborators = repos, dict(collaborators or {})
+        self.login, self.user_status, self.put_status = login, user_status, put_status
+        self.calls = []
+
+    def fail(self, method, path, status):
+        raise scan.GiteaHTTPError(f"{method} {path} -> {status}: no", status)
+
+    def __call__(self, path, token, method="GET", payload=None):
+        self.calls.append((method, path, payload))
+        if path == "/user":
+            if self.user_status:
+                self.fail(method, path, self.user_status)
+            return {"login": self.login}
+        if path.startswith("/user/repos?"):
+            query = dict(item.split("=") for item in path.split("?", 1)[1].split("&"))
+            page, limit = int(query["page"]), int(query["limit"])
+            return self.repos[(page - 1) * limit:page * limit]
+        match = re.fullmatch(r"/repos/([^/]+/[^/]+)/collaborators/([^/]+)(/permission)?", path)
+        if match:
+            repo, user, permission = match.groups()
+            if method == "PUT":
+                if self.put_status:
+                    self.fail(method, path, self.put_status)
+                self.collaborators[repo] = payload["permission"]
+                return None
+            if permission:
+                return {"permission": self.collaborators.get(repo, "none")}
+            if repo not in self.collaborators:
+                self.fail(method, path, 404)
+            return None
+        raise AssertionError(f"unexpected Gitea call {method} {path}")
+
+    def puts(self):
+        return [(path, payload) for method, path, payload in self.calls if method == "PUT"]
+
+
+def owner_repo(name, owner="yalt", **fields):
+    return {"full_name": f"{owner}/{name}", "owner": {"login": owner}, "archived": False,
+            "empty": False, **fields}
+
+
+class BotAccessGrantTests(unittest.TestCase):
+    """vap-ub99: each scan adds the bot as a write collaborator on the owner's new repos."""
+
+    def setUp(self):
+        state = tempfile.mkdtemp(prefix="fleet-grant-test-")
+        self.addCleanup(shutil.rmtree, state, True)
+        self.state = Path(state)
+        self.token_file = self.state / "owner-gitea-token"
+        self.token_file.write_text("owner-secret\n")
+        for active in (patch.object(scan, "STATE_DIR", self.state),
+                       patch.object(scan, "OWNER_TOKEN_FILE", self.token_file),
+                       patch("sys.stderr", new_callable=io.StringIO)):
+            active.start()
+            self.addCleanup(active.stop)
+        alert = patch.object(scan.view_registry, "record_alert")
+        self.alert = alert.start()
+        # Not patch.stopall: that would also end the module-level patches.
+        self.addCleanup(alert.stop)
+
+    def grant(self, fake, dry_run=False, settings=None):
+        with patch.object(scan, "owner_gitea", side_effect=fake), \
+                patch("builtins.print") as printed:
+            granted = scan.grant_bot_access("vapula-bot", dry_run, settings)
+        return granted, " ".join(str(c.args[0]) for c in printed.call_args_list)
+
+    def test_grants_write_on_a_repo_the_bot_cannot_see_and_logs_it(self):
+        fake = FakeOwnerGitea([owner_repo("new-game")])
+        granted, log = self.grant(fake)
+        self.assertEqual(granted, ["yalt/new-game"])
+        self.assertEqual(fake.puts(), [("/repos/yalt/new-game/collaborators/vapula-bot",
+                                        {"permission": "write"})])
+        self.assertIn("granted vapula-bot write on yalt/new-game", log)
+        self.alert.assert_not_called()
+
+    def test_skips_archived_empty_skip_listed_and_other_owners_repos(self):
+        fake = FakeOwnerGitea([owner_repo("old", archived=True), owner_repo("blank", empty=True),
+                               owner_repo("Vapula"), owner_repo("3D_Models"),
+                               owner_repo("shared", owner="someone"), owner_repo("ok")])
+        granted, _ = self.grant(fake)
+        self.assertEqual(granted, ["yalt/ok"])
+        self.assertEqual([path for path, _ in fake.puts()], ["/repos/yalt/ok/collaborators/vapula-bot"])
+
+    def test_the_skip_list_comes_from_fleet_settings(self):
+        raw = settings_fixture.sample()
+        raw["fleet"]["bot_grant_skip"] = ["YALT/private"]
+        settings = scan.fleet_settings.validate(raw)
+        fake = FakeOwnerGitea([owner_repo("private"), owner_repo("Vapula")])
+        granted, _ = self.grant(fake, settings=settings)
+        self.assertEqual(granted, ["yalt/Vapula"])  # a list in the file replaces the default
+
+    def test_never_touches_an_existing_read_permission(self):
+        fake = FakeOwnerGitea([owner_repo("library"), owner_repo("tool")],
+                              collaborators={"yalt/library": "read", "yalt/tool": "admin"})
+        granted, _ = self.grant(fake)
+        self.assertEqual((granted, fake.puts()), ([], []))
+        self.assertEqual(fake.collaborators, {"yalt/library": "read", "yalt/tool": "admin"})
+
+    def test_an_indecisive_collaborator_check_grants_only_on_permission_none(self):
+        fake = FakeOwnerGitea([owner_repo("a"), owner_repo("b")], collaborators={"yalt/b": "read"})
+        real = fake.__call__
+
+        def flaky(path, token, method="GET", payload=None):
+            if method == "GET" and path.endswith("/collaborators/vapula-bot"):
+                fake.fail(method, path, 500)
+            return real(path, token, method, payload)
+
+        granted, _ = self.grant(flaky)
+        self.assertEqual(granted, ["yalt/a"])
+        self.assertEqual(fake.collaborators["yalt/b"], "read")
+
+    def test_follows_every_page_of_the_owner_listing(self):
+        repos = [owner_repo(f"r{i}") for i in range(120)]
+        fake = FakeOwnerGitea(repos, collaborators={f"yalt/r{i}": "write" for i in range(119)})
+        granted, _ = self.grant(fake)
+        self.assertEqual(granted, ["yalt/r119"])
+        pages = [path for method, path, _ in fake.calls if path.startswith("/user/repos")]
+        self.assertEqual(pages, [f"/user/repos?limit=50&page={n}" for n in (1, 2, 3)])
+
+    def test_grants_are_bounded_per_scan(self):
+        fake = FakeOwnerGitea([owner_repo(f"r{i}") for i in range(scan.MAX_GRANTS_PER_SCAN + 3)])
+        granted, log = self.grant(fake)
+        self.assertEqual(len(granted), scan.MAX_GRANTS_PER_SCAN)
+        self.assertIn("per-scan limit", log)
+
+    def test_each_call_has_a_timeout(self):
+        with patch.object(scan.urllib.request, "urlopen", side_effect=OSError("down")) as opened:
+            with self.assertRaises(OSError):
+                scan.owner_gitea("/user", "t")
+        self.assertEqual(opened.call_args.kwargs["timeout"], scan.GRANT_CALL_TIMEOUT)
+
+    def test_dry_run_grants_nothing(self):
+        fake = FakeOwnerGitea([owner_repo("new-game")])
+        granted, log = self.grant(fake, dry_run=True)
+        self.assertEqual((granted, fake.puts()), (["yalt/new-game"], []))
+        self.assertIn("would grant", log)
+
+    def test_a_missing_token_alerts_once_and_calls_nothing(self):
+        self.token_file.unlink()
+        fake = FakeOwnerGitea([owner_repo("new-game")])
+        self.assertEqual(self.grant(fake)[0], [])
+        self.assertEqual(self.grant(fake)[0], [])
+        self.assertEqual(fake.calls, [])
+        self.alert.assert_called_once()
+        self.assertIn("owner-gitea-token", self.alert.call_args.args[0])
+        self.assertNotIn("owner-secret", self.alert.call_args.args[0])
+
+    def test_an_unauthorized_token_alerts_once_and_again_after_it_worked(self):
+        self.grant(FakeOwnerGitea([], user_status=401))
+        self.grant(FakeOwnerGitea([], user_status=401))
+        self.assertEqual(self.alert.call_count, 1)
+        self.assertIn("refused (401)", self.alert.call_args.args[0])
+        self.grant(FakeOwnerGitea([]))  # fixed: the marker clears
+        self.grant(FakeOwnerGitea([], user_status=401))
+        self.assertEqual(self.alert.call_count, 2)
+
+    def test_a_token_without_write_scope_alerts(self):
+        granted, _ = self.grant(FakeOwnerGitea([owner_repo("a"), owner_repo("b")], put_status=403))
+        self.assertEqual(granted, [])
+        self.alert.assert_called_once()
+        self.assertIn("write:repository", self.alert.call_args.args[0])
+
+    def test_the_scan_continues_and_tracks_a_repo_granted_before_listing(self):
+        """A missing owner token never fails the scan; a grant comes before tracked-repos."""
+        self.token_file.unlink()
+        order = []
+        real = scan.grant_bot_access
+
+        def grant(bot, dry_run):
+            order.append("grant")
+            return real(bot, dry_run)
+
+        def tracked(token):
+            order.append("tracked")
+            raise RuntimeError("stop here")
+
+        with patch("sys.argv", ["agent-fleet-scan.py", "--dry-run"]), \
+                patch.dict(os.environ, {"GITEA_TOKEN": "token"}), \
+                patch.object(scan, "arm_watchdog"), patch.object(scan, "phase"), \
+                patch.object(scan, "load_fleet_settings"), \
+                patch.object(scan, "bot_login", return_value="vapula-bot"), \
+                patch.object(scan, "grant_bot_access", side_effect=grant), \
+                patch.object(scan, "tracked_repos", side_effect=tracked), \
+                patch("builtins.print"):
+            with self.assertRaisesRegex(RuntimeError, "stop here"):
+                scan._main()
+        self.assertEqual(order, ["grant", "tracked"])
+        self.alert.assert_called_once()
 
 
 class UnclaimableDiagnosticTests(unittest.TestCase):
