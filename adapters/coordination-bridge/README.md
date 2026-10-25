@@ -230,13 +230,8 @@ mail sent from its current repository. The coordinator limits a principal to
 60 messages an hour, so `send all` to five peers uses five. Message bodies are
 untrusted peer text.
 
-Install it next to `hook.py` and `bridge.py`, which it imports. The installed
-copy in `~/.local/share/vapula/coordination-bridge/` is copied there by hand;
-no script deploys it:
-
-```sh
-cp adapters/coordination-bridge/{bridge,hook,mail_mcp}.py ~/.local/share/vapula/coordination-bridge/
-```
+Install it next to `hook.py` and `bridge.py`, which it imports, with
+`bin/install-presence-hook` (see Install below); do not copy files by hand.
 
 A running watcher reloads changed `hook.py` and `bridge.py`, but a running
 `vapula-mail` does not: restart the session (or `/mcp` reconnect) to load a
@@ -371,8 +366,18 @@ Acked `surfaced`, they no longer appear in the vapula-mail `inbox` tool.
 
 ### Install
 
-Copy `hook.py` and `bridge.py` (and `mail_mcp.py`, which now imports its
-naming helpers from `hook.py`) to the installed directory, as above. Running
+Run `bin/install-presence-hook` from the repository root. It installs
+`bridge.py`, `hook.py` and `mail_mcp.py` into
+`~/.local/share/vapula/coordination-bridge` (`--target DIR` to change it) and,
+only if `~/.local/share/vapula/opencode-vapula` already exists
+(`--opencode-target DIR`), the OpenCode plugin's `*.js` (not tests) and
+`package.json`. It installs the working tree, or `--from REV` for a git
+revision. It stages every file first and refuses, changing nothing, if a
+source is empty, a `.py` file does not compile or a `.js` file fails
+`node --check`. Otherwise it copies the current files to
+`<target>.bak-YYYYMMDDHHMMSS` (newest 5 kept), then `os.replace`s each file so
+running watchers see one settled change. Unchanged files are reported and
+skipped; `--dry-run` shows what would change. Running
 watchers reload the new code within seconds, but only a `SessionStart` from
 the new code records a push target, so restart or resume each session once.
 
