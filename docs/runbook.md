@@ -643,7 +643,7 @@ message into one at position 0.
 `yalt/agent-testbed` on <https://gitea.example>, private, seeded with a small
 Python package and three issues labelled `agent`.
 
-The agent authenticates as **`openhands-bot`**, a dedicated Gitea account added
+The agent authenticates as **`vapula-bot`**, a dedicated Gitea account added
 as a collaborator on that one repository. Its token lives on devhost at
 `~/.config/agent-fleet/gitea-token`; workers never receive it, and the
 controller pushes and opens pull requests itself.
@@ -710,7 +710,7 @@ a `.gitignore` existed, and a second scan run immediately afterwards claimed
 nothing. Note what changed between this and the first failed attempt: compression
 off, and the condenser triggering on tokens.
 
-**To track another repository, add `openhands-bot` as a collaborator on it.**
+**To track another repository, add `vapula-bot` as a collaborator on it.**
 There is no list to edit. Access and ownership are the same fact, so they cannot
 drift apart. Removing the collaborator stops the tracking.
 
@@ -721,7 +721,7 @@ does not mean every issue in it gets worked.
 label only counts when a trusted user added it. The scanner reads the issue
 timeline and takes the user who most recently added `agent`. Trusted users are
 the repository owner when it is a user (an organisation repository has no
-default human labeler), `openhands-bot` (which labels its own discoveries), anyone
+default human labeler), `vapula-bot` (which labels its own discoveries), anyone
 in `fleet.trusted_labelers` in `~/.config/agent-fleet/fleet-settings.json`, and
 for one repository, anyone listed under that repository in
 `fleet.repo_trusted_labelers` in the same file (the `owner/repo` key matches
