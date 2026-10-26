@@ -329,7 +329,8 @@ tar -C "$SRC" -cf - search | ssh "$HOST" "mkdir -p \$HOME/agent-fleet && rm -rf 
   && tar -C \$HOME/agent-fleet -xf - \
   && umask 077 && mkdir -p \$HOME/.config/agent-fleet && rm -f \$HOME/.config/agent-fleet/searxng.env \
   && if [ -z '${FLEET_SEARXNG_URL}' ]; then \
-       docker compose -p fleet-search -f \$HOME/agent-fleet/search/compose.yml down --remove-orphans >/dev/null 2>&1; \
+       FLEET_SEARXNG_URL=http://127.0.0.1 FLEET_DOCKER_HOST_IP=${DOCKER_IP} \
+         docker compose -p fleet-search -f \$HOME/agent-fleet/search/compose.yml down --remove-orphans >/dev/null || exit 1; \
        rm -f \$HOME/.config/agent-fleet/search.env; echo 'search: no FLEET_SEARXNG_URL; workers run without web search'; \
      elif FLEET_SEARXNG_URL=${FLEET_SEARXNG_URL} FLEET_DOCKER_HOST_IP=${DOCKER_IP} \
        docker compose -p fleet-search -f \$HOME/agent-fleet/search/compose.yml up -d --wait --remove-orphans; then \
