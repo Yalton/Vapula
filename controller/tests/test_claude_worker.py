@@ -80,6 +80,7 @@ class LaunchTests(unittest.TestCase):
         named = {args[i + 1] for i, arg in enumerate(args) if arg == "--env"}
         self.assertEqual(named, set(envs))
         self.assertEqual(envs["ANTHROPIC_AUTH_TOKEN"], "tok")
+        self.assertEqual(envs["PYTHONDONTWRITEBYTECODE"], "1")
         self.assertEqual(envs["ANTHROPIC_BASE_URL"], "http://172.17.0.1:8790")
         self.assertEqual((envs["FLEET_PROMPT"], envs["FLEET_SESSION"]), ("fix it", "sess"))
         self.assertIn("--cap-drop", args)

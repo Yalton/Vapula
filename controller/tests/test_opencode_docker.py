@@ -175,6 +175,8 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
                     await start_opencode_worker(workspace, '{"model": "m"}', health_timeout=5)
         args, env = runs[0]
         self.assertEqual(env["OPENCODE_CONFIG_CONTENT"], '{"model": "m"}')
+        self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
+        self.assertIn("PYTHONDONTWRITEBYTECODE", args)
         self.assertTrue(env["OPENCODE_SERVER_PASSWORD"])
         self.assertNotIn(env["OPENCODE_SERVER_PASSWORD"], " ".join(args))
         self.assertNotIn('{"model": "m"}', args)

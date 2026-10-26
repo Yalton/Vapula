@@ -296,7 +296,8 @@ async def start_opencode_worker(
     password = password or secrets.token_urlsafe(32)
     if len(password) < 32:
         raise ValueError("worker password is too short")
-    values = {"OPENCODE_SERVER_PASSWORD": password, "OPENCODE_CONFIG_CONTENT": config_content,
+    values = {**isolation.WORKER_PYTHON_ENV,
+              "OPENCODE_SERVER_PASSWORD": password, "OPENCODE_CONFIG_CONTENT": config_content,
               **isolation.catalog_env()}
     if strict:
         values.update({"VAPULA_HANDOFF_SOCKET": "/run/vapula/handoff.sock",
