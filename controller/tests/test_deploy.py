@@ -44,7 +44,8 @@ FAKE_SSH = textwrap.dedent("""\
     if command == "mktemp -d /tmp/fleet-deploy.XXXXXXXXXX":
         print("/tmp/fleet-deploy.ABCDEFGHIJ")
         sys.exit(0)
-    if "is-enabled" in command and "agent-fleet-scan.timer" in command:
+    if "is-enabled" in command and ("agent-fleet-scan.timer" in command or
+                                    "agent-fleet-watchdog.timer" in command):
         print(os.environ.get("FAKE_TIMER", "enabled active"))
         sys.exit(0)
     if "beads-dolt.service" in command and "FAKE_BEADS_HOME" in os.environ:
@@ -874,6 +875,13 @@ class DeployTests(unittest.TestCase):
         watchdog = log[self.index(log, "install -m 0644 /tmp/agent-fleet-watchdog.timer")]
         self.assertIn("if [ -s $HOME/.config/agent-fleet/gitea-token ]; then systemctl --user enable --now "
                       "agent-fleet-watchdog.timer", watchdog)
+
+    def test_a_paused_watchdog_stays_paused_on_redeploy_with_a_bot_token(self):
+        _, log = self.deploy(timer="disabled inactive")
+        install = log[self.index(log, "install -m 0644 /tmp/agent-fleet-watchdog.timer")]
+        self.assertTrue(install.endswith("&& true"), install)
+        self.assertLess(self.index(log, "unit=agent-fleet-watchdog.timer"),
+                        self.index(log, "/controller.tar"))
 
     def test_a_paused_scan_timer_stays_paused(self):
         result, log = self.deploy(timer="disabled inactive")

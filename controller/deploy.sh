@@ -149,6 +149,23 @@ case "$scan_timer_state" in
   *) echo "could not read agent-fleet-scan.timer state: ${scan_timer_state}" >&2; exit 1 ;;
 esac
 
+# The watchdog also stays paused when an operator disabled it. In particular,
+# a clean-host smoke test may have a bot token while its fleet intake remains
+# intentionally off; redeploying code must not start posting ops issues.
+watchdog_timer_state="$(ssh "$HOST" "unit=agent-fleet-watchdog.timer; \
+  if [ ! -f \$HOME/.config/systemd/user/\$unit ]; then echo new; exit 0; fi; \
+  e=disabled; systemctl --user is-enabled --quiet \$unit && e=enabled; \
+  a=inactive; systemctl --user is-active --quiet \$unit && a=active; \
+  echo \$e \$a")"
+case "$watchdog_timer_state" in
+  new) watchdog_timer_restore="if ${token_gate}; then systemctl --user enable --now agent-fleet-watchdog.timer; else ${no_token}; fi" ;;
+  "enabled active") watchdog_timer_restore="systemctl --user enable --now agent-fleet-watchdog.timer" ;;
+  "enabled inactive") watchdog_timer_restore="systemctl --user enable agent-fleet-watchdog.timer" ;;
+  "disabled active") watchdog_timer_restore="systemctl --user start agent-fleet-watchdog.timer" ;;
+  "disabled inactive") watchdog_timer_restore="true" ;;
+  *) echo "could not read agent-fleet-watchdog.timer state: ${watchdog_timer_state}" >&2; exit 1 ;;
+esac
+
 # Tools the steps below run on the host. Checked here, before anything on it
 # changes, so a clean host missing one is refused rather than left half done.
 host_tools="$(ssh "$HOST" 'missing=; for tool in uv jq docker git curl python3; do \
@@ -508,8 +525,7 @@ ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
  && install -m 0644 /tmp/agent-fleet-watchdog.timer \$HOME/.config/systemd/user/agent-fleet-watchdog.timer \
  && rm -f /tmp/agent-fleet-watchdog.service /tmp/agent-fleet-watchdog.timer \
  && systemctl --user daemon-reload \
- && if ${token_gate}; then systemctl --user enable --now agent-fleet-watchdog.timer; \
-    elif ! systemctl --user is-enabled --quiet agent-fleet-watchdog.timer; then ${no_token}; fi"
+ && ${watchdog_timer_restore}"
 
 # Vapula. The UI is built here, never on the host, and only dist/ is
 # shipped. The unit starts only once ~/.config/vapula/config.json
