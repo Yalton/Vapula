@@ -79,6 +79,12 @@ jobs:
         # jobs at once; workers mostly wait on subprocesses, and locally 8
         # beat 4 even at a load of 45 while 12 gained nothing (vap-p69s).
         run: python -m pytest $TESTS -n 8 --dist loadgroup -q -p no:cacheprovider --durations=10
+      - name: Build the Vapula UI
+        if: steps.scope.outputs.controller != 'none'
+        working-directory: controller/vapula-ui
+        run: |
+          npm ci
+          npm run build
       - name: Run the local presence hook tests
         if: steps.scope.outputs.adapters == 'true'
         # Standard-library hooks installed outside the controller; they spawn

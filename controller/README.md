@@ -36,8 +36,20 @@ python3 -m pytest tests -q -p no:cacheprovider -n auto
 ```
 
 The parallel pytest command needs `pytest-xdist` from `ci-requirements.txt`.
-CI (`.gitea/workflows/ci.yml`) runs the pytest suite here with four workers.
+CI (`.gitea/workflows/ci.yml`) runs the pytest suite here with eight workers.
 The Vapula UI builds with `npm ci && npm run build` in `vapula-ui/`.
+
+For an API-to-worker check, run the real local-worker test on a host whose Docker
+daemon can mount the test's temporary workspace. Set `FLEET_TEST_OPENCODE_IMAGE`
+to a built worker image, `FLEET_TEST_OLLAMA_URL` to an accessible local
+OpenAI-compatible model endpoint, and `FLEET_TEST_OLLAMA_MODEL` to its model ID;
+then run
+`python3 -m pytest tests/test_vapula_opencode_runtime.py::OpenCodeRuntimeTests::test_api_quota_checkpoint_restarts_with_real_local_worker -q -p no:cacheprovider`
+from this directory. The test submits through Vapula's HTTP handler, launches
+an actual OpenCode worker, checks the changed `calc.py`, and checks the
+persisted attempt and thread state. It reports a skip when the image or model
+endpoint is unset. The regular CI job runs in a container without Docker access,
+so it cannot count a skipped run as live-worker proof.
 
 Deploy only after review and tests: `bash controller/deploy.sh`. It ships the
 git-tracked modules only, so commit first. It refuses a host whose deploy stamp
