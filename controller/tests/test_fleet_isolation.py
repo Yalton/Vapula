@@ -346,6 +346,14 @@ class IsolationTests(unittest.TestCase):
                 args = isolation.skills_mount("/dst/skills")
         self.assertEqual(args, ["--mount", f"type=bind,src={Path(skills).resolve()},dst=/dst/skills,readonly"])
 
+    def test_disabling_shared_skills_keeps_checkout_off_new_workers(self):
+        from fleet import claude_worker
+        with tempfile.TemporaryDirectory() as skills:
+            with patch.dict(os.environ, {"FLEET_SKILLS_DIR": skills, "FLEET_SKILLS_REPO": ""}):
+                args, _ = claude_worker.launch_args("fleet-worker-test", Path("/w"), "p", "tok", "sess")
+        self.assertNotIn(skills, " ".join(args))
+        self.assertNotIn("--add-dir", args[-1])
+
     def test_missing_skills_checkout_mounts_nothing_and_warns(self):
         with tempfile.TemporaryDirectory() as directory:
             missing = str(Path(directory) / "fleet-skills")

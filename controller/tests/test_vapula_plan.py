@@ -175,8 +175,12 @@ class PromptTests(unittest.TestCase):
     def test_planning_prompt(self):
         text = prompts.planning_prompt(repo="fleet/x", instruction="Make a calculator", follow_ups=[],
                                        existing_work=False)
-        for needle in (plan.PLAN_FILE, "as many small", "do not\nchange any project file", "acceptance",
-                       "Never ask", "do not run commands or tests", "cannot edit project files"):
+        for needle in (plan.PLAN_FILE, "fewest cohesive", "simple file addition is one bead",
+                       "Do not make separate beads just to inspect, test, verify, or wait",
+                       "The controller verifies each change, commits it, and pushes it",
+                       "the controller opens the pull request after the final bead",
+                       "do not\nchange any project file", "acceptance", "Never ask",
+                       "do not run commands or tests", "cannot edit project files"):
             self.assertIn(needle, text)
         self.assertNotIn("1 to 8", text)
 
@@ -190,7 +194,8 @@ class PromptTests(unittest.TestCase):
         self.assertNotIn('"tier"', local)
         self.assertNotIn("small coding model", frontier)
         self.assertIn("small coding model", local)
-        for needle in (plan.PLAN_FILE, "as many small", "acceptance", "Never ask", "cannot edit project files"):
+        for needle in (plan.PLAN_FILE, "fewest cohesive", "acceptance", "Never ask",
+                       "cannot edit project files"):
             self.assertIn(needle, frontier)
         self.assertTrue(frontier.endswith('"acceptance": "what must be true or tested when it is done"}]}\n'))
 
@@ -200,7 +205,8 @@ class PromptTests(unittest.TestCase):
                                    new_repo=True, follow_ups=["also sqrt"], previous_failure="")
         for needle in ("bead 2 of 3", "Step 2", "test 2", "Step 1", "also sqrt", plan.BEAD_FILE,
                        "python -m unittest discover -s tests -v", "tests/test_*.py", "Never ask",
-                       ".fleet-assumptions.md", "trailing whitespace"):
+                       ".fleet-assumptions.md", "trailing whitespace",
+                       "Do not commit, push, open or merge a pull request"):
             self.assertIn(needle, text)
         self.assertNotIn("Build the project from scratch", text)
 

@@ -38,10 +38,14 @@ FAKE_SSH = textwrap.dedent("""\
     if "DEPLOYED.json" in command and command.lstrip().startswith("cat "):
         print(os.environ.get("FAKE_STAMP", ""))
         sys.exit(0)
+    if command.startswith("if [ -e ") and "/controller ]" in command:
+        print(os.environ.get("FAKE_INSTALLED", "no"))
+        sys.exit(0)
     if command == "mktemp -d /tmp/fleet-deploy.XXXXXXXXXX":
         print("/tmp/fleet-deploy.ABCDEFGHIJ")
         sys.exit(0)
-    if "is-enabled" in command and "agent-fleet-scan.timer" in command:
+    if "is-enabled" in command and ("agent-fleet-scan.timer" in command or
+                                    "agent-fleet-watchdog.timer" in command):
         print(os.environ.get("FAKE_TIMER", "enabled active"))
         sys.exit(0)
     if "beads-dolt.service" in command and "FAKE_BEADS_HOME" in os.environ:
@@ -85,6 +89,8 @@ FAKE_SSH = textwrap.dedent("""\
         relative = command.split()[2].split("/controller/", 1)[1]
         digest = hashlib.sha256((Path(os.environ["FAKE_SRC"]) / relative).read_bytes()).hexdigest()
         print(f"{digest}  {relative}")
+    elif "for tool in uv jq" in command:
+        print(os.environ.get("FAKE_HOST_TOOLS", "tools:"))
     elif "bd --version" in command:
         print(os.environ.get("FAKE_BD_VERSION", "bd version 1.3.0 (f45b249ce)"))
     elif "-m fleet.pin_worker_image" in command:
@@ -243,9 +249,15 @@ class DeployTests(unittest.TestCase):
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
                pin_fails=False, pinned_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None,
-               args=("--force",), stamp=None, migrate_home=None, sysbox_state=None, sysbox_rc=0):
+               args=("--force",), stamp=None, migrate_home=None, sysbox_state=None, sysbox_rc=0,
+               installed="no", install_config=None, host_tools="tools:"):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
+            # The snapshot never holds the developer's own controller/install.env
+            # (it is ignored), so no file means devhost's defaults.
+            config_path = Path(tmp) / "install.env"
+            if install_config is not None:
+                config_path.write_text(install_config)
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
             for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("npm", FAKE_NPM),
@@ -293,15 +305,18 @@ class DeployTests(unittest.TestCase):
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
                    "FAKE_ICC": icc, "FAKE_TIMER": timer,
                    "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
-                   "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version,
+                   "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version, "FAKE_HOST_TOOLS": host_tools,
                    "FAKE_PIN_FAIL": "yes" if pin_fails else "no", "FAKE_PORTS": ports,
                    "FAKE_PINNED_FAIL": "yes" if pinned_fails else "no",
                    "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev,
                    **({} if stamp is None else {"FAKE_STAMP": stamp}),
                    **({} if sysbox_state is None else {"FAKE_SYSBOX_STATE": sysbox_state}),
-                   "FAKE_SYSBOX_RC": str(sysbox_rc),
+                   "FAKE_SYSBOX_RC": str(sysbox_rc), "FAKE_INSTALLED": installed,
+                   **({} if install_config is None else {"FLEET_INSTALL_CONFIG": str(config_path)}),
                    **migrate_env,
                    **beads_env, **io_env}
+            if install_config is None:
+                env.pop("FLEET_INSTALL_CONFIG", None)  # never the developer's own
             result = subprocess.run(["bash", str(script or snapshot_source() / "deploy.sh"), *args], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
             log_path = Path(tmp) / "log"
@@ -326,6 +341,20 @@ class DeployTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("bd must be 1.3.0 or newer", result.stderr)
         self.assertFalse([line for line in log if "fleet-deploy.tar" in line])
+
+    def test_a_host_missing_a_tool_is_refused_before_anything_changes(self):
+        result, log = self.deploy(host_tools="tools: uv jq", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lacks: uv jq; install them first", result.stderr)
+        self.assertFalse([line for line in log if "fleet-deploy" in line or "sudo mkdir" in line
+                          or "sudo install" in line])
+
+    def test_the_catalog_waits_for_a_gitea_token(self):
+        _, log = self.deploy()
+        catalog = log[self.index(log, "install -m 0644 /tmp/fleet-catalog.service")]
+        gate = catalog.index("if ! [ -s $HOME/.config/agent-fleet/catalog-token ] && ! [ -s $HOME/.config/agent-fleet/gitea-token ]")
+        self.assertLess(gate, catalog.index("systemctl --user enable fleet-catalog.service"))
+        self.assertIn("disable --now fleet-catalog.service", catalog)
 
     def test_bd_versions_at_or_above_1_3_deploy(self):
         for version in ("bd version 1.3.0 (x)", "bd version 1.10.2 (x)", "bd version 2.0.0 (x)"):
@@ -373,7 +402,8 @@ class DeployTests(unittest.TestCase):
         values = self.unit_values("beads-dolt.service")
         self.assertEqual(values["ExecStartPre"], ["/usr/bin/sudo -n /usr/local/sbin/beads-firewall"])
         start = values["ExecStart"][0]
-        for part in ("sql-server", "--data-dir %h/beads-server", "--host 192.168.1.154",
+        self.assertEqual(values["Environment"], ["BEADS_SERVER_HOST=192.168.1.154"])
+        for part in ("sql-server", "--data-dir %h/beads-server", "--host ${BEADS_SERVER_HOST}",
                      "--port 3307", "--remotesapi-port 50051"):
             self.assertIn(part, start)
         self.assertNotIn("0.0.0.0", start)
@@ -691,7 +721,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("worker-image/Dockerfile", self.build_context)
         self.assertIn("worker-image/eyesol8/pyproject.toml", self.build_context)
         deploy = (SRC / "deploy.sh").read_text()
-        self.assertIn("git@gitea.example:yalt/Eyesol8.git", deploy)
+        self.assertIn('EYESOL8_REPO="$FLEET_EYESOL8_REPO"', deploy)  # fleet/install_config.py
         self.assertRegex(deploy, r"FLEET_EYESOL8_REV:-[0-9a-f]{40}\}")
 
     def test_an_unfetchable_eyesol8_stops_the_deploy_before_the_image_build(self):
@@ -823,7 +853,9 @@ class DeployTests(unittest.TestCase):
         self.assertIn("not started", start)
 
     def test_scan_timer_keeps_its_pre_deploy_state(self):
-        cases = {"new": "systemctl --user enable --now agent-fleet-scan.timer",
+        cases = {"new": "then systemctl --user enable --now agent-fleet-scan.timer; else echo 'no "
+                        "~/.config/agent-fleet/gitea-token; scanner and watchdog left off until "
+                        "python3 -m vapula.bootstrap --start'; fi",
                  "enabled active": "systemctl --user enable --now agent-fleet-scan.timer",
                  "enabled inactive": "systemctl --user enable agent-fleet-scan.timer",
                  "disabled active": "systemctl --user start agent-fleet-scan.timer"}
@@ -834,6 +866,22 @@ class DeployTests(unittest.TestCase):
                 self.assertTrue(log[install].endswith(expected), log[install])
                 self.assertLess(self.index(log, "is-enabled --quiet $unit"),
                                 self.index(log, "/controller.tar"))
+
+    def test_a_new_host_without_a_bot_token_keeps_the_fleet_timers_off(self):
+        _, log = self.deploy(timer="new")
+        scan = log[self.index(log, "install -m 0644 /tmp/agent-fleet-scan.timer")]
+        self.assertIn("if [ -s $HOME/.config/agent-fleet/gitea-token ]; then systemctl --user enable --now "
+                      "agent-fleet-scan.timer", scan)
+        watchdog = log[self.index(log, "install -m 0644 /tmp/agent-fleet-watchdog.timer")]
+        self.assertIn("if [ -s $HOME/.config/agent-fleet/gitea-token ]; then systemctl --user enable --now "
+                      "agent-fleet-watchdog.timer", watchdog)
+
+    def test_a_paused_watchdog_stays_paused_on_redeploy_with_a_bot_token(self):
+        _, log = self.deploy(timer="disabled inactive")
+        install = log[self.index(log, "install -m 0644 /tmp/agent-fleet-watchdog.timer")]
+        self.assertTrue(install.endswith("&& true"), install)
+        self.assertLess(self.index(log, "unit=agent-fleet-watchdog.timer"),
+                        self.index(log, "/controller.tar"))
 
     def test_a_paused_scan_timer_stays_paused(self):
         result, log = self.deploy(timer="disabled inactive")
@@ -1006,7 +1054,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("mkdir -p -m 0700 $HOME/agent-fleet/broker", log[broker])
         watchdog = self.index(log, "install -m 0644 /tmp/agent-fleet-watchdog.service")
         self.assertIn("mkdir -p $HOME/.local/state/agent-fleet", log[watchdog])
-        self.assertLess(self.index(log, "agent-fleet/beads/fleet/.beads"), watchdog)
+        self.assertLess(self.index(log, "fleet-beads-seed.sh'"), watchdog)
 
     def old_home(self, root):
         """A devhost home as it was before vap-oek8.3: Vapula as fleet-messenger."""
@@ -1094,7 +1142,7 @@ class DeployTests(unittest.TestCase):
         _, log = self.deploy()
         start = self.index(log, "restart fleet-catalog.service")
         self.assertLess(log[start].index("restart fleet-catalog.service"), log[start].index("/health"))
-        self.assertLess(log[start].index("/health"), log[start].index("catalog.env"))
+        self.assertLess(log[start].index("/health"), log[start].index("echo FLEET_CATALOG_URL="))
         self.assertLess(start, self.index(log, "enable --now agent-fleet-scan.timer"))
         self.assertLess(start, self.index(log, "enable vapula.service"))
         self.assertIn("'catalog/*.py'", (SRC / "deploy.sh").read_text())
@@ -1103,11 +1151,11 @@ class DeployTests(unittest.TestCase):
                 self.assertIn("EnvironmentFile=-%h/.config/agent-fleet/catalog.env",
                               (UNITS / unit).read_text())
 
-    def test_search_uses_the_webbox_searxng_and_mcp_listens_only_where_workers_reach_it(self):
+    def test_search_uses_the_configured_searxng_and_mcp_listens_only_where_workers_reach_it(self):
         compose = (SRC / "search/compose.yml").read_text()
-        self.assertIn("SEARXNG_URL=${FLEET_SEARXNG_URL:-http://192.168.1.112:7070}", compose)
+        self.assertIn("SEARXNG_URL=${FLEET_SEARXNG_URL:?", compose)
         self.assertNotIn("searxng/searxng", compose)  # no local SearXNG (vap-z8ug)
-        self.assertIn('"172.17.0.1:8791:8080"', compose)
+        self.assertIn('"${FLEET_DOCKER_HOST_IP:-172.17.0.1}:8791:8080"', compose)
         self.assertNotIn("0.0.0.0:", compose.replace("MCP_HTTP_HOST=0.0.0.0", ""))
 
     def test_vapula_unit_is_a_plain_lan_service_without_test_overrides(self):
@@ -1145,7 +1193,7 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(len(installs), 3)
         for line in installs:
             self.assertIn("-m 0644 -o root -g root", line)
-        self.assertIn("reboot devhost for them to take effect", result.stdout)
+        self.assertIn("reboot 192.168.1.154 for them to take effect", result.stdout)
         self.assertIn("dest=/etc/systemd/", log[self.index(log, "io-accounting:")])
 
     def test_deploy_rewrites_only_io_drop_ins_whose_content_differs(self):
@@ -1161,7 +1209,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("user.conf.d/io-accounting.conf", installs[0])
         self.assertEqual(self.io_files["user.conf.d/io-accounting.conf"][0],
                          current["user.conf.d/io-accounting.conf"])
-        self.assertIn("reboot devhost", result.stdout)
+        self.assertIn("reboot 192.168.1.154", result.stdout)
 
     def test_io_drop_ins_never_reload_or_reboot_and_a_failed_install_stops_the_deploy(self):
         _, log = self.deploy(io_state="io-accounting: /etc/systemd/user.conf.d/io-accounting.conf")
@@ -1203,6 +1251,102 @@ if __name__ == "__main__":
     unittest.main()
 
 
+# A host that is not devhost: another account, Gitea, model endpoint, beads
+# address and Docker bridge, with search and the Beelze tunnel off.
+NEW_HOST_CONFIG = """\
+FLEET_HOST=ops@fleet.example.net
+GITEA_URL=https://gitea.example.net
+FLEET_CATALOG_OWNERS=acme
+FLEET_OPS_REPO=acme-bot/fleet-ops
+FLEET_SKILLS_REPO=
+FLEET_EYESOL8_REPO=https://gitea.example.net/acme/Eyesol8.git
+BEADS_BACKUP_GIT_URL=git@gitea.example.net:acme/beads-backup.git
+FLEET_DOCKER_HOST_IP=172.31.0.1
+FLEET_BROKER_UPSTREAM=
+FLEET_OPENCODE_BASE_URL=http://10.0.0.20:11434/v1
+FLEET_OPENCODE_MODEL=qwen3-coder:30b
+FLEET_SEARXNG_URL=
+BEADS_SERVER_HOST=10.0.0.5
+FLEET_BEELZE_TUNNEL_HOST=
+"""
+
+
+class DeployInstallConfigTests(unittest.TestCase):
+    deploy = DeployTests.deploy
+
+    def test_a_new_host_gets_its_own_values_everywhere(self):
+        # The fake Eyesol8 repository stands in for the configured one.
+        config = "\n".join(line for line in NEW_HOST_CONFIG.splitlines() if "EYESOL8" not in line)
+        result, log = self.deploy(install_config=config)
+        shipped = next(line for line in log if "install.env.tmp" in line)
+        self.assertIn("cat > $HOME/.config/agent-fleet/install.env.tmp", shipped)
+        check = next(line for line in log if "check-host" in line)
+        self.assertIn("install.env.tmp", check)  # checked before it replaces the live file
+        self.assertTrue(any("mv install.env.tmp install.env" in line for line in log), log)
+        catalog = next(line for line in log if "restart fleet-catalog.service" in line)
+        self.assertIn("http://172.31.0.1:8792/health", catalog)
+        self.assertIn("FLEET_CATALOG_URL=http://172.31.0.1:8792", catalog)
+        self.assertNotIn("172.17.0.1", catalog)
+        probe = next(line for line in log if "--network fleet-workers" in line)
+        self.assertIn("http://172.31.0.1:8801/", probe)
+        self.assertIn("probe 172.31.0.1 ", probe)
+        search = next(line for line in log if "docker compose -p fleet-search" in line)
+        self.assertIn("no FLEET_SEARXNG_URL", search)
+        skills = next(line for line in log if "agent-fleet/skills" in line)
+        self.assertIn("no FLEET_SKILLS_REPO", skills)
+        self.assertFalse(any("gitea.example" in line or "192.168.1." in line for line in log), log)
+
+    def test_the_host_check_runs_before_any_service_restarts(self):
+        _, log = self.deploy()
+        check = next(i for i, line in enumerate(log) if "fleet.install_config check-host" in line)
+        shipped = next(i for i, line in enumerate(log) if "install.env.tmp" in line)
+        live = next(i for i, line in enumerate(log) if "mv install.env.tmp install.env" in line)
+        self.assertLess(shipped, check)
+        self.assertLess(check, live)
+        self.assertLess(check, next(i for i, line in enumerate(log) if "docker build" in line))
+        self.assertLess(check, next(i for i, line in enumerate(log) if "fleet-broker.service" in line
+                                    and "install -m 0644" in line))
+
+    def test_a_named_configuration_must_set_every_key(self):
+        result, log = self.deploy(ok=False, install_config="GITEA_URL=https://gitea.example.net\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FLEET_HOST is not set", result.stderr)
+        self.assertEqual(log, [])
+
+    def test_a_changed_configuration_restarts_the_broker_and_beads_server(self):
+        deploy = (SRC / "deploy.sh").read_text()
+        self.assertIn("broker_unit='$HOME/.config/systemd/user/fleet-broker.service "
+                      "$HOME/.config/agent-fleet/install.env'", deploy)
+        self.assertIn("if [ '${install_changed}' = yes ] && systemctl --user is-active --quiet beads-dolt.service",
+                      deploy)
+
+    def test_no_beelze_host_stops_the_tunnel(self):
+        _, log = self.deploy(install_config=NEW_HOST_CONFIG.replace(
+            "FLEET_EYESOL8_REPO=https://gitea.example.net/acme/Eyesol8.git\n", ""))
+        self.assertTrue(any("disable --now agent-fleet-beelze-tunnel.service" in line for line in log), log)
+
+    def test_without_a_configuration_devbox_keeps_its_values(self):
+        _, log = self.deploy()
+        catalog = next(line for line in log if "restart fleet-catalog.service" in line)
+        self.assertIn("http://172.17.0.1:8792/health", catalog)
+        search = next(line for line in log if "docker compose -p fleet-search" in line)
+        self.assertIn("FLEET_SEARXNG_URL=http://192.168.1.112:7070", search)
+
+    def test_every_host_unit_loads_the_install_configuration(self):
+        for unit in ("agent-fleet-scan.service", "agent-fleet-watchdog.service", "fleet-broker.service",
+                     "fleet-catalog.service", "vapula.service", "beads-dolt.service", "beads-backup.service",
+                     "agent-fleet-beelze-tunnel.service"):
+            with self.subTest(unit):
+                text = (UNITS / unit).read_text()
+                self.assertIn("EnvironmentFile=-%h/.config/agent-fleet/install.env", text)
+                # Loaded after the unit's own defaults, which it must override.
+                environment = [i for i, line in enumerate(text.splitlines()) if line.startswith("Environment=")]
+                loaded = text.splitlines().index("EnvironmentFile=-%h/.config/agent-fleet/install.env")
+                self.assertTrue(all(i < loaded for i in environment), unit)
+        self.assertIn("--host ${BEADS_SERVER_HOST}", (UNITS / "beads-dolt.service").read_text())
+        self.assertIn(" ${FLEET_BEELZE_TUNNEL_HOST}", (UNITS / "agent-fleet-beelze-tunnel.service").read_text())
+
+
 class DeployGuardTests(unittest.TestCase):
     """deploy.sh must not replace a devhost controller it cannot prove it contains."""
 
@@ -1215,6 +1359,9 @@ class DeployGuardTests(unittest.TestCase):
         (self.repo / "controller").mkdir(parents=True)
         self.git("init", "-q", "-b", "master")
         (self.repo / "controller" / "deploy.sh").write_text((SRC / "deploy.sh").read_text())
+        (self.repo / "controller" / "fleet").mkdir()
+        for module in ("__init__.py", "install_config.py"):
+            (self.repo / "controller" / "fleet" / module).write_text((SRC / "fleet" / module).read_text())
         self.commit("deployed")
         self.deployed = self.rev("HEAD")
         self.git("switch", "-q", "-c", "side")
@@ -1238,7 +1385,8 @@ class DeployGuardTests(unittest.TestCase):
 
     def guarded(self, stamp, args=()):
         return self.deploy(script=self.script, ok=False, args=args,
-                           stamp="" if stamp is None else json.dumps(stamp))
+                           stamp="" if stamp is None else json.dumps(stamp),
+                           install_config=NEW_HOST_CONFIG if "--first-install" in args else None)
 
     def assert_refused(self, result, log, text):
         self.assertNotEqual(result.returncode, 0)
@@ -1283,6 +1431,72 @@ class DeployGuardTests(unittest.TestCase):
     def test_unknown_arguments_are_refused(self):
         result, log = self.guarded(None, args=("--frce",))
         self.assert_refused(result, log, "usage")
+
+    def test_no_stamp_refusal_names_first_install(self):
+        result, _ = self.guarded(None)
+        self.assertIn("--first-install", result.stderr)
+
+    def test_first_install_deploys_an_untouched_host_without_force(self):
+        result, log = self.deploy(args=("--first-install",), stamp="",
+                                  install_config=NEW_HOST_CONFIG)
+        self.assertNotIn("refusing", result.stderr)
+        self.assertNotIn("WARNING", result.stderr)
+        self.assertTrue(any("is-active --quiet fleet-broker" in line for line in log), log)
+
+    def test_first_install_owns_files_as_the_deploying_account(self):
+        _, log = self.deploy(args=("--first-install",), stamp="",
+                                  install_config=NEW_HOST_CONFIG)
+        self.assertFalse(any("yalt:yalt" in line for line in log), log)
+        chown = next(line for line in log if "sudo chown -R" in line)
+        self.assertIn("$(id -u):$(id -g)", chown)
+        # ~/agent-fleet and the unit directory exist, owned by the account,
+        # before anything is extracted or installed with sudo.
+        made = self.index_of(log, "mkdir -p $HOME/agent-fleet/controller $HOME/.config/systemd/user")
+        self.assertLess(made, self.index_of(log, "sudo mkdir -p"))
+
+    def test_first_install_seeds_beads_with_the_shipped_script(self):
+        _, log = self.deploy(args=("--first-install",), stamp="",
+                                  install_config=NEW_HOST_CONFIG)
+        self.assertTrue(any("bash '/tmp/fleet-deploy.ABCDEFGHIJ/fleet-beads-seed.sh'" in line
+                            for line in log), log)
+        self.assertFalse(any(".openhands/beads" in line for line in log), log)
+
+    def test_first_install_refuses_a_stamped_host(self):
+        result, log = self.guarded({"commit": self.deployed, "branch": "master", "dirty": False},
+                                   args=("--first-install",))
+        self.assert_refused(result, log, "not a first install")
+
+    def test_first_install_refuses_an_unstamped_controller(self):
+        result, log = self.deploy(script=self.script, ok=False, args=("--first-install",), stamp="",
+                                  installed="yes", install_config=NEW_HOST_CONFIG)
+        self.assert_refused(result, log, "already has a controller directory")
+        self.assertIn("--force", result.stderr)
+
+    def test_first_install_refuses_a_dirty_checkout(self):
+        (self.repo / "controller" / "marker.txt").write_text("edited")
+        result, log = self.guarded(None, args=("--first-install",))
+        self.assert_refused(result, log, "uncommitted changes in")
+
+    def test_first_install_needs_an_install_configuration(self):
+        result, log = self.deploy(script=self.script, ok=False, args=("--first-install",), stamp="")
+        self.assert_refused(result, log, "install.env.example")
+        self.assertFalse(any("DEPLOYED.json" in line for line in log), log)
+
+    def test_an_invalid_install_configuration_is_refused_before_the_host_is_touched(self):
+        result, log = self.deploy(script=self.script, ok=False, stamp="",
+                                  install_config="GITEA_URL=gitea.example\nFLEET_DOCKER_HOST_IP=8.8.8.8\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GITEA_URL=gitea.example: must be an http(s) URL", result.stderr)
+        self.assertIn("FLEET_DOCKER_HOST_IP=8.8.8.8", result.stderr)
+        self.assertEqual(log, [])
+
+    def test_first_install_and_force_together_are_refused(self):
+        result, log = self.guarded(None, args=("--first-install", "--force"))
+        self.assert_refused(result, log, "usage")
+
+    @staticmethod
+    def index_of(log, needle):
+        return next(i for i, line in enumerate(log) if needle in line)
 
 
 class DeployStampTests(unittest.TestCase):

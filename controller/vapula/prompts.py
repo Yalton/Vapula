@@ -83,9 +83,14 @@ PLANNING_PROMPT = """You are planning work on the repository {repo}, checked out
 Task from the owner:
 {instruction}
 {follow_ups}
-Break the task into as many small, ordered steps ("beads") as it needs. Do not split work
-arbitrarily. Each bead must be doable by {builder} in one short session, must leave
-the project working, and must be checkable.
+Plan the fewest cohesive repository changes ("beads") needed. Each bead must be doable by
+{builder} in one short session, leave the project working, and include its own inspection,
+implementation, and verification. A simple file addition is one bead; put its checks in that
+bead's acceptance criteria. Do not make separate beads just to inspect, test, verify, or wait.
+The controller verifies each change, commits it, and pushes it. For an existing repository,
+the controller opens the pull request after the final bead. Do not plan beads for staging,
+committing, pushing, opening or merging a pull request, or leaving one open. If the owner asks
+for those outcomes, plan the repository change that the controller will publish.
 Read the repository first with the read, glob and grep tools. You are only planning: do not
 change any project file, do not run commands or tests, and do not start on the work. This session
 cannot edit project files or run a shell; the plan file is the only file you can write.
@@ -106,7 +111,8 @@ Done when: {acceptance}
 Rules:
 1. Do only this bead. Never ask the owner a question and never wait for an answer. When something is
    ambiguous, choose the most reasonable option and add one line about it to `.fleet-assumptions.md`.
-2. cd /workspace. Write only inside it. Do not commit, push, or use credentials.
+2. cd /workspace. Write only inside it. Do not commit, push, open or merge a pull request, or
+   use credentials. The controller verifies and publishes the change after you finish.
 3. Keep earlier work working. Put tests in a top-level `tests/` directory as `tests/test_*.py`, and as
    your last step run exactly: {verify_command}
    Do not leave trailing whitespace or whitespace-only lines.

@@ -18,6 +18,9 @@ Environment=FLEET_TEAM_MCP_URL=http://172.17.0.1:8801/team-mcp
 Environment=VAPULA_BEADS_DIR=%h/agent-fleet/beads/messenger
 Environment=BD_BIN=%h/.local/bin/bd
 Environment=FLEET_GITEA_TOKEN_FILE=%h/.config/vapula/gitea-token
+# The install configuration (fleet/install_config.py, written by deploy.sh)
+# overrides the devhost defaults above.
+EnvironmentFile=-%h/.config/agent-fleet/install.env
 EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 # Written by deploy.sh once the web search stack answers (search/compose.yml).
 EnvironmentFile=-%h/.config/agent-fleet/search.env

@@ -5,4 +5,7 @@ Requires=beads-dolt.service
 
 [Service]
 Type=oneshot
+# The install configuration (fleet/install_config.py, written by deploy.sh):
+# the backup URL and the server address.
+EnvironmentFile=-%h/.config/agent-fleet/install.env
 ExecStart=%h/.local/bin/beads-backup

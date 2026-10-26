@@ -249,6 +249,8 @@ def skills_mount(destination: str) -> list[str]:
     A host without the checkout (before the repository is first cloned) gets
     no mount and one warning, so a worker still starts without fleet skills.
     """
+    if os.environ.get("FLEET_SKILLS_REPO") == "":
+        return []
     from fleet import settings
     source = settings.skills_dir()
     if not source.is_dir():
