@@ -517,6 +517,19 @@ class BeadFixture:
         return git(self.repo, "log", "--format=%s").splitlines()
 
 class BeadTests(BeadFixture, unittest.TestCase):
+    def test_one_file_change_reaches_controller_publication(self):
+        self.store.set_plan(self.tid, 0, [CORE], "local")
+        attempt = self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        committed = git(self.repo, "rev-parse", "HEAD")
+        self.assertNotEqual(committed, self.initial)
+        self.assertEqual((attempt["stage"], self.thread()["state"]), ("committed", "publishing"))
+        self.assertEqual(self.store.plan(self.tid, 0)[0]["state"], "done")
+        self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
+        with patch("fleet.recovery.push") as push:
+            self.step()
+        push.assert_called_once_with(self.repo, self.branch, token="T")
+        self.assertEqual((self.thread()["state"], self.thread()["pr_number"]), ("awaiting-ci", 7))
+
     def test_thread_git_disables_detached_maintenance(self):
         with patch.dict(os.environ, {"GIT_CONFIG_VALUE_0": "true"}):
             self.assertEqual(engine._git(self.repo, "config", "--get", "maintenance.auto"),
