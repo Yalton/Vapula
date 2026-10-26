@@ -105,10 +105,13 @@ export type AgentMessageResult = { ok: true; messages: { id: number; to: string;
 /** The local engine: the llama.cpp server at fleet.local_endpoint. */
 export type LocalProvider = "local";
 export type EngineSettings = {
-  runtime: "opencode" | "claude-code" | "auto"; provider: LocalProvider | "claude" | "codex" | "frontier";
+  runtime: string; provider: string;
   model?: string; models?: { claude: string; codex: string };
   fallback_model?: string;
 };
+/** Choices and defaults come from fleet/settings.py in the owner-only settings reply. */
+export type EngineOption = { value: string; runtime: string; provider: string; model_field: "model" | "models"; label: string };
+export type EngineOptions = { engines: EngineOption[]; default_models: Record<string, string> };
 export type AgentSettings = {
   id: string; name: string; handle: string; avatar: string; engine: EngineSettings; modes: string[]; archived: boolean;
 };
@@ -127,7 +130,8 @@ export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: F
 export type TeamLimits = { repos: number; builders: number; max_parallel: number; instruction_length: number };
 /** Used until GET /api/settings answers, or when it carries no limits (a server from before they were sent). */
 export const DEFAULT_TEAM_LIMITS: TeamLimits = { repos: 5, builders: 8, max_parallel: 8, instruction_length: 20000 };
-type SettingsReply = { settings: FleetSettings; version: number; limits?: { team?: Partial<TeamLimits> } };
+type SettingsReply = { settings: FleetSettings; version: number; limits?: { team?: Partial<TeamLimits> };
+  engine_options?: EngineOptions };
 export type ModelOption = { id: string; name: string };
 export type ModelsReply = { models: ModelOption[]; error: string };
 export type AvatarReply = { avatar: string; version: number };
@@ -193,6 +197,7 @@ export const api = {
   stop: (id: string) => call<Thread>(`/api/threads/${id}/stop`, { method: "POST", body: "{}" }),
   deleteThread: (id: string) => call<{ ok: true }>(`/api/threads/${id}`, { method: "DELETE" }),
   settings: () => settingsReply().then((reply) => reply.settings),
+  settingsDetail: () => settingsReply(),
   // warnings: models the credential broker would refuse; the save went through regardless.
   saveSettings: (settings: FleetSettings) =>
     call<{ settings: FleetSettings; version: number; warnings?: { field: string; message: string }[] }>("/api/settings",

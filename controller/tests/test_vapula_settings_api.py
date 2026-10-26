@@ -79,6 +79,24 @@ class ReadAndSaveTests(SettingsApiCase):
         self.assertEqual(status, 200)
         self.assertEqual((body["settings"], body["version"]), (sample(), 1))
 
+    def test_engine_options_follow_backend_validation_and_model_defaults(self):
+        with patch.dict(os.environ, {"FLEET_OPENCODE_MODEL": "new-local", "FLEET_CLAUDE_MODEL": "new-claude"}):
+            options = self.call("GET", "/api/settings")[1]["engine_options"]
+        self.assertEqual([entry["value"] for entry in options["engines"]],
+                         [f"{runtime}/{provider}" for runtime, provider in fleet_settings.ENGINES])
+        self.assertEqual([entry["model_field"] for entry in options["engines"]],
+                         list(fleet_settings.ENGINES.values()))
+        self.assertEqual(options["default_models"]["local"], "new-local")
+        self.assertEqual(options["default_models"]["claude"], "new-claude")
+        with patch.dict(fleet_settings.ENGINES, {("opencode", "example"): "model"}):
+            values = [entry["value"] for entry in self.call("GET", "/api/settings")[1]["engine_options"]["engines"]]
+        self.assertIn("opencode/example", values)
+
+        raw = self.settings()
+        raw["agents"][0]["engine"] = {"runtime": "unsupported", "provider": "local", "model": "x"}
+        status, body = self.put(raw)
+        self.assertEqual((status, body["field"]), (400, "agents.0.engine"))
+
     def test_get_carries_the_team_limits_the_server_enforces(self):
         # The UI reads these instead of keeping its own copies.
         limits = self.call("GET", "/api/settings")[1]["limits"]

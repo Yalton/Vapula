@@ -23,6 +23,41 @@ async function editAnvil(page: Page) {
 
 const nav = (page: Page) => page.getByRole("navigation", { name: "Agents" });
 
+test("engine choices and model defaults follow the backend response", async ({ page }) => {
+  await page.route((url) => url.pathname === "/api/settings", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const response = await route.fetch();
+    const body = await response.json();
+    body.engine_options.engines = body.engine_options.engines.filter(
+      (choice: { value: string }) => choice.value !== "opencode/codex");
+    body.engine_options.engines.find((choice: { value: string }) => choice.value === "claude-code/claude").label = "Backend Claude";
+    body.engine_options.default_models.claude = "backend-claude-model";
+    body.settings.agents = body.settings.agents.filter((agent: { engine: { provider: string } }) => agent.engine.provider !== "claude");
+    await route.fulfill({ response, json: body });
+  });
+  await openSettings(page);
+  await page.getByRole("main").getByRole("button", { name: /Forge[^@]* avatar/ }).click();
+  const engine = page.getByLabel("Engine");
+  await expect(engine.locator("option[value='opencode/codex']")).toHaveCount(0);
+  await expect(engine.locator("option[value='claude-code/claude']")).toHaveText("Backend Claude");
+  await engine.selectOption("claude-code/claude");
+  await expect(page.getByLabel("Custom model ID")).toHaveValue("backend-claude-model");
+});
+
+test("agent editing waits for the backend engine contract", async ({ page }) => {
+  await page.route((url) => url.pathname === "/api/settings", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const response = await route.fetch();
+    const body = await response.json();
+    delete body.engine_options;
+    await route.fulfill({ response, json: body });
+  });
+  await openSettings(page);
+  await expect(page.getByRole("alert")).toContainText("Engine choices unavailable");
+  await expect(page.getByRole("button", { name: "Add agent" })).toBeDisabled();
+  await expect(page.getByRole("main").getByRole("button", { name: /Forge[^@]* avatar/ })).toBeDisabled();
+});
+
 // Under --repeat-each the backend keeps each earlier run's archived Anvil: count them, and
 // rename them out of the way so the /Anvil/ lookups below find only this run's.
 const archivedLabel = () => `Archived (${test.info().repeatEachIndex + 1})`;

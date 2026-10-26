@@ -30,7 +30,6 @@ PROVIDERS = ("local", "claude", "codex", "frontier")
 LOCAL_PROVIDERS = usage.LOCAL_TIERS
 # The one table of allowed engines: (runtime, provider) -> the model field it takes.
 # A new engine type is added here (and taught to fleet/launch.py), nowhere else.
-# vapula-ui/src/Settings.tsx copies this list as ENGINES.
 ENGINES = {("opencode", "local"): "model", ("opencode", "codex"): "model", ("claude-code", "claude"): "model", ("auto", "frontier"): "models"}
 AUTO_PROVIDERS = ("claude", "codex")
 RUNTIME_LABELS = {"opencode": "OpenCode", "claude-code": "Claude Code", "auto": "Auto"}
@@ -487,6 +486,15 @@ def default_models():
     return {"local": os.environ.get("FLEET_OPENCODE_MODEL") or DEFAULT_LOCAL_MODEL,
             "claude": os.environ.get("FLEET_CLAUDE_MODEL") or DEFAULT_CLAUDE_MODEL,
             "codex": CODEX_MODEL}
+
+
+def ui_engine_options():
+    """The engine choices and model defaults enforced by this backend."""
+    return {"engines": [{"value": f"{runtime}/{provider}", "runtime": runtime,
+                         "provider": provider, "model_field": kind,
+                         "label": f"{RUNTIME_LABELS.get(runtime, runtime)} · {provider}"}
+                        for (runtime, provider), kind in ENGINES.items()],
+            "default_models": default_models()}
 
 
 def default_endpoint():

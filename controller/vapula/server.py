@@ -1362,7 +1362,8 @@ class App:
     # -- fleet settings (owner only: cookie session; job-API bearer tokens never reach these)
     def _settings(self, payload=None, query=None):
         current = fleet_settings.current(self.settings_path)
-        return self._json(200, {"settings": current.to_json(), "version": current.version, "limits": LIMITS})
+        return self._json(200, {"settings": current.to_json(), "version": current.version, "limits": LIMITS,
+                                "engine_options": fleet_settings.ui_engine_options()})
 
     def _conflict(self, version):
         return self._json(409, {"error": CONFLICT, "version": version})
