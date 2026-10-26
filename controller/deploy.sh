@@ -149,12 +149,23 @@ case "$scan_timer_state" in
   *) echo "could not read agent-fleet-scan.timer state: ${scan_timer_state}" >&2; exit 1 ;;
 esac
 
+# Tools the steps below run on the host. Checked here, before anything on it
+# changes, so a clean host missing one is refused rather than left half done.
+host_tools="$(ssh "$HOST" 'missing=; for tool in uv jq docker git curl python3; do \
+  command -v $tool >/dev/null || missing="$missing $tool"; done; echo "tools:$missing"')" || host_tools=""
+case "$host_tools" in
+  "tools:") ;;
+  "tools: "*) echo "${HOST} lacks:${host_tools#tools:}; install them first (uv: https://docs.astral.sh/uv/)" >&2
+     exit 1 ;;
+  *) echo "could not check the tools on ${HOST}" >&2; exit 1 ;;
+esac
+
 # Workstations share repo beads with the scanner through one Dolt server on
 # bd 1.3 (vap-y6j.6). An older bd here would talk to it with another schema.
 bd_version="$(ssh "$HOST" "\$HOME/.local/bin/bd --version")" || bd_version=""
 case "$bd_version" in
   "bd version 1."[3-9]*|"bd version 1."[1-9][0-9]*|"bd version "[2-9]*) ;;
-  *) echo "devhost bd must be 1.3.0 or newer (found: ${bd_version:-none}); upgrade ~/.local/bin/bd first" >&2
+  *) echo "${HOST} bd must be 1.3.0 or newer (found: ${bd_version:-none}); upgrade ~/.local/bin/bd first" >&2
      exit 1 ;;
 esac
 
@@ -328,14 +339,18 @@ tar -C "$SRC" -cf - search | ssh "$HOST" "mkdir -p \$HOME/agent-fleet && rm -rf 
        echo 'search: FAILED to start; workers run without web search' >&2; fi"
 
 # The read-only Gitea catalog for the search-first skill (catalog/server.py).
-# It holds no state, so it is restarted on every deploy. catalog.env hands its
+# It holds no state, so it is restarted on every deploy, once the host has a
+# Gitea token for it (a first install has none until vapula.bootstrap). catalog.env hands its
 # URL to the scanner and Vapula only once it answers, so a failed start
 # leaves workers without the catalog rather than with a dead URL.
 scp "$SRC/systemd/fleet-catalog.service" "$HOST:/tmp/fleet-catalog.service"
 ssh "$HOST" "install -m 0644 /tmp/fleet-catalog.service \$HOME/.config/systemd/user/fleet-catalog.service \
   && rm -f /tmp/fleet-catalog.service \
-  && systemctl --user daemon-reload \
-  && systemctl --user enable fleet-catalog.service \
+  && systemctl --user daemon-reload; \
+  if ! [ -s \$HOME/.config/agent-fleet/catalog-token ] && ! ${token_gate}; then \
+    systemctl --user disable --now fleet-catalog.service 2>/dev/null; rm -f \$HOME/.config/agent-fleet/catalog.env; \
+    echo 'catalog: no Gitea token yet; deploy again after python3 -m vapula.bootstrap'; exit 0; fi; \
+  systemctl --user enable fleet-catalog.service \
   && systemctl --user restart fleet-catalog.service \
   && for i in \$(seq 15); do curl -sf -m 2 http://${DOCKER_IP}:8792/health >/dev/null && break; sleep 1; done; \
   if curl -sf -m 2 http://${DOCKER_IP}:8792/health >/dev/null; then \
@@ -448,7 +463,7 @@ io_state="$(ssh "$HOST" "changed=; for pair in system.conf.d/io-accounting.conf:
 case "$io_state" in
   "io-accounting: unchanged") ;;
   "io-accounting: /"*)
-    echo "IO accounting drop-ins changed (${io_state#io-accounting: }); reboot devhost for them to take effect" ;;
+    echo "IO accounting drop-ins changed (${io_state#io-accounting: }); reboot ${HOST#*@} for them to take effect" ;;
   *) echo "could not install the IO accounting drop-ins: ${io_state:-no output}" >&2; exit 1 ;;
 esac
 

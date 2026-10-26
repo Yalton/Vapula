@@ -88,6 +88,8 @@ FAKE_SSH = textwrap.dedent("""\
         relative = command.split()[2].split("/controller/", 1)[1]
         digest = hashlib.sha256((Path(os.environ["FAKE_SRC"]) / relative).read_bytes()).hexdigest()
         print(f"{digest}  {relative}")
+    elif "for tool in uv jq" in command:
+        print(os.environ.get("FAKE_HOST_TOOLS", "tools:"))
     elif "bd --version" in command:
         print(os.environ.get("FAKE_BD_VERSION", "bd version 1.3.0 (f45b249ce)"))
     elif "-m fleet.pin_worker_image" in command:
@@ -247,7 +249,7 @@ class DeployTests(unittest.TestCase):
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
                pin_fails=False, pinned_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None,
                args=("--force",), stamp=None, migrate_home=None, sysbox_state=None, sysbox_rc=0,
-               installed="no", install_config=None):
+               installed="no", install_config=None, host_tools="tools:"):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             # The snapshot never holds the developer's own controller/install.env
@@ -302,7 +304,7 @@ class DeployTests(unittest.TestCase):
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
                    "FAKE_ICC": icc, "FAKE_TIMER": timer,
                    "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
-                   "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version,
+                   "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version, "FAKE_HOST_TOOLS": host_tools,
                    "FAKE_PIN_FAIL": "yes" if pin_fails else "no", "FAKE_PORTS": ports,
                    "FAKE_PINNED_FAIL": "yes" if pinned_fails else "no",
                    "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev,
@@ -338,6 +340,20 @@ class DeployTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("bd must be 1.3.0 or newer", result.stderr)
         self.assertFalse([line for line in log if "fleet-deploy.tar" in line])
+
+    def test_a_host_missing_a_tool_is_refused_before_anything_changes(self):
+        result, log = self.deploy(host_tools="tools: uv jq", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lacks: uv jq; install them first", result.stderr)
+        self.assertFalse([line for line in log if "fleet-deploy" in line or "sudo mkdir" in line
+                          or "sudo install" in line])
+
+    def test_the_catalog_waits_for_a_gitea_token(self):
+        _, log = self.deploy()
+        catalog = log[self.index(log, "install -m 0644 /tmp/fleet-catalog.service")]
+        gate = catalog.index("if ! [ -s $HOME/.config/agent-fleet/catalog-token ] && ! [ -s $HOME/.config/agent-fleet/gitea-token ]")
+        self.assertLess(gate, catalog.index("systemctl --user enable fleet-catalog.service"))
+        self.assertIn("disable --now fleet-catalog.service", catalog)
 
     def test_bd_versions_at_or_above_1_3_deploy(self):
         for version in ("bd version 1.3.0 (x)", "bd version 1.10.2 (x)", "bd version 2.0.0 (x)"):
@@ -1118,7 +1134,7 @@ class DeployTests(unittest.TestCase):
         _, log = self.deploy()
         start = self.index(log, "restart fleet-catalog.service")
         self.assertLess(log[start].index("restart fleet-catalog.service"), log[start].index("/health"))
-        self.assertLess(log[start].index("/health"), log[start].index("catalog.env"))
+        self.assertLess(log[start].index("/health"), log[start].index("echo FLEET_CATALOG_URL="))
         self.assertLess(start, self.index(log, "enable --now agent-fleet-scan.timer"))
         self.assertLess(start, self.index(log, "enable vapula.service"))
         self.assertIn("'catalog/*.py'", (SRC / "deploy.sh").read_text())
@@ -1169,7 +1185,7 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(len(installs), 3)
         for line in installs:
             self.assertIn("-m 0644 -o root -g root", line)
-        self.assertIn("reboot devhost for them to take effect", result.stdout)
+        self.assertIn("reboot 192.168.1.154 for them to take effect", result.stdout)
         self.assertIn("dest=/etc/systemd/", log[self.index(log, "io-accounting:")])
 
     def test_deploy_rewrites_only_io_drop_ins_whose_content_differs(self):
@@ -1185,7 +1201,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("user.conf.d/io-accounting.conf", installs[0])
         self.assertEqual(self.io_files["user.conf.d/io-accounting.conf"][0],
                          current["user.conf.d/io-accounting.conf"])
-        self.assertIn("reboot devhost", result.stdout)
+        self.assertIn("reboot 192.168.1.154", result.stdout)
 
     def test_io_drop_ins_never_reload_or_reboot_and_a_failed_install_stops_the_deploy(self):
         _, log = self.deploy(io_state="io-accounting: /etc/systemd/user.conf.d/io-accounting.conf")
