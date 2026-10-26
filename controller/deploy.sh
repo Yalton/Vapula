@@ -386,6 +386,7 @@ ssh "$HOST" "mkdir -p -m 0700 \$HOME/agent-fleet/broker \
   && systemctl --user daemon-reload \
   && systemctl --user enable --now fleet-broker.service"
 broker_after="$(broker_fingerprint)"
+pending_restarts=()
 if [ "$broker_was_active" = no ]; then
   echo "broker started"
 elif [ "$broker_before" = "$broker_after" ]; then
@@ -406,6 +407,7 @@ else
     restarted) echo "broker changed; restarted" ;;
     failed) echo "broker changed; restart FAILED" >&2; exit 1 ;;
     *)
+      pending_restarts+=(fleet-broker.service)
       echo "broker changed; restart pending: fleet workers or a scan may hold grants." >&2
       echo "  once none run: ssh ${HOST} systemctl --user restart fleet-broker.service" >&2
       ;;
@@ -610,6 +612,7 @@ if [[ "$vapula_state" == *"vapula: enabled"* || "$vapula_state" == *"vapula: mig
     # still imports from it lazily.
     ssh "$HOST" "sudo rm -rf ${DEST}/messenger ${DEST}/fleet/messenger_client.py"
   else
+    pending_restarts+=(vapula.service)
     echo "vapula restart pending: direct workers cannot all be reattached." >&2
     # Name each blocker and say whether Vapula's store knows it. Vapula
     # reaps only containers it recorded (Docker is shared), so an unrecorded
@@ -682,4 +685,8 @@ case "$sysbox_state" in
   "sysbox: skipped: "*) echo "${sysbox_state}; live checks cannot run until it is installed" >&2 ;;
   *) echo "could not install the Sysbox runtime: ${sysbox_state:-no output}" >&2; exit 1 ;;
 esac
+if [ "${#pending_restarts[@]}" -gt 0 ]; then
+  echo "deploy PARTIAL: restart pending for ${pending_restarts[*]}" >&2
+  exit 3
+fi
 echo "deploy OK"
