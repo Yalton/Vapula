@@ -47,3 +47,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+`src/openhands/icons/angle-up-solid.svg` and
+`src/openhands/icons/angle-down-solid.svg` include Font Awesome Free 6.7.1
+icons, carried over with the OpenHands UI code. Copyright 2024 Fonticons,
+Inc. The SVG icons are licensed under
+[Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/);
+see the [Font Awesome Free license](https://fontawesome.com/license/free).
+Vapula has not changed the included SVG paths since importing them.

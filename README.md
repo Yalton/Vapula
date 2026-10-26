@@ -87,3 +87,13 @@ The controller began as an OpenHands deployment. Historical model and context
 experiments remain in [the runbook](docs/runbook.md) and
 [Headroom notes](docs/headroom.md); they describe measurements, not today's
 agent roster or system architecture.
+
+## License and community
+
+Vapula is available under the [MIT License](LICENSE). See
+[CONTRIBUTING.md](CONTRIBUTING.md) for changes and
+[SECURITY.md](SECURITY.md) for private vulnerability reports. Copied and
+adapted UI code and assets keep their separate
+[third-party notices](controller/vapula-ui/THIRD_PARTY_NOTICES.md).
+The four bundled agent portraits in `controller/vapula-ui/public/avatars/`
+are included under the project license with the owner's confirmed permission.
