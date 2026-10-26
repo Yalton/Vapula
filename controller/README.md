@@ -68,7 +68,9 @@ ssh -t HOST 'cd ~/agent-fleet/controller && python3 -m vapula.bootstrap --start'
 It prompts for the fleet bot's Gitea token (checked against `GITEA_URL`) and
 the owner password, or reads them from `--bot-token-file` and
 `--password-file`. Files that already exist are kept; `vapula.passwd` changes
-the password later.
+the password later. A first install leaves the scanner and watchdog timers off
+until the bot token exists, so a new host never claims issues or posts to the
+ops repository before this step; `--start` turns them on with Vapula.
 
 ## History
 

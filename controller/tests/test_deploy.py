@@ -836,7 +836,9 @@ class DeployTests(unittest.TestCase):
         self.assertIn("not started", start)
 
     def test_scan_timer_keeps_its_pre_deploy_state(self):
-        cases = {"new": "systemctl --user enable --now agent-fleet-scan.timer",
+        cases = {"new": "then systemctl --user enable --now agent-fleet-scan.timer; else echo 'no "
+                        "~/.config/agent-fleet/gitea-token; scanner and watchdog left off until "
+                        "python3 -m vapula.bootstrap --start'; fi",
                  "enabled active": "systemctl --user enable --now agent-fleet-scan.timer",
                  "enabled inactive": "systemctl --user enable agent-fleet-scan.timer",
                  "disabled active": "systemctl --user start agent-fleet-scan.timer"}
@@ -847,6 +849,15 @@ class DeployTests(unittest.TestCase):
                 self.assertTrue(log[install].endswith(expected), log[install])
                 self.assertLess(self.index(log, "is-enabled --quiet $unit"),
                                 self.index(log, "/controller.tar"))
+
+    def test_a_new_host_without_a_bot_token_keeps_the_fleet_timers_off(self):
+        _, log = self.deploy(timer="new")
+        scan = log[self.index(log, "install -m 0644 /tmp/agent-fleet-scan.timer")]
+        self.assertIn("if [ -s $HOME/.config/agent-fleet/gitea-token ]; then systemctl --user enable --now "
+                      "agent-fleet-scan.timer", scan)
+        watchdog = log[self.index(log, "install -m 0644 /tmp/agent-fleet-watchdog.timer")]
+        self.assertIn("if [ -s $HOME/.config/agent-fleet/gitea-token ]; then systemctl --user enable --now "
+                      "agent-fleet-watchdog.timer", watchdog)
 
     def test_a_paused_scan_timer_stays_paused(self):
         result, log = self.deploy(timer="disabled inactive")

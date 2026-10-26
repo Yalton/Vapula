@@ -130,14 +130,19 @@ if ssh "$HOST" "systemctl --user is-active --quiet fleet-broker.service"; then
 fi
 
 # A deploy keeps the scan timer as it found it: an operator who paused the
-# fleet must not have it resumed by a redeploy. Only a first install enables it.
+# fleet must not have it resumed by a redeploy. Only a first install enables
+# it, and only once the host has the bot's Gitea token: a new host stays idle
+# until python3 -m vapula.bootstrap --start, never claiming work by surprise.
+token_gate='[ -s $HOME/.config/agent-fleet/gitea-token ]'
+no_token="echo 'no ~/.config/agent-fleet/gitea-token; scanner and watchdog left off until python3 -m vapula.bootstrap --start'"
 scan_timer_state="$(ssh "$HOST" "unit=agent-fleet-scan.timer; \
   if [ ! -f \$HOME/.config/systemd/user/\$unit ]; then echo new; exit 0; fi; \
   e=disabled; systemctl --user is-enabled --quiet \$unit && e=enabled; \
   a=inactive; systemctl --user is-active --quiet \$unit && a=active; \
   echo \$e \$a")"
 case "$scan_timer_state" in
-  new|"enabled active") scan_timer_restore="systemctl --user enable --now agent-fleet-scan.timer" ;;
+  new) scan_timer_restore="if ${token_gate}; then systemctl --user enable --now agent-fleet-scan.timer; else ${no_token}; fi" ;;
+  "enabled active") scan_timer_restore="systemctl --user enable --now agent-fleet-scan.timer" ;;
   "enabled inactive") scan_timer_restore="systemctl --user enable agent-fleet-scan.timer" ;;
   "disabled active") scan_timer_restore="systemctl --user start agent-fleet-scan.timer" ;;
   "disabled inactive") scan_timer_restore="true" ;;
@@ -487,7 +492,8 @@ ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
  && install -m 0644 /tmp/agent-fleet-watchdog.timer \$HOME/.config/systemd/user/agent-fleet-watchdog.timer \
  && rm -f /tmp/agent-fleet-watchdog.service /tmp/agent-fleet-watchdog.timer \
  && systemctl --user daemon-reload \
- && systemctl --user enable --now agent-fleet-watchdog.timer"
+ && if ${token_gate}; then systemctl --user enable --now agent-fleet-watchdog.timer; \
+    elif ! systemctl --user is-enabled --quiet agent-fleet-watchdog.timer; then ${no_token}; fi"
 
 # Vapula. The UI is built here, never on the host, and only dist/ is
 # shipped. The unit starts only once ~/.config/vapula/config.json

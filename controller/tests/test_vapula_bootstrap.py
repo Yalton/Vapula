@@ -130,7 +130,9 @@ class BootstrapTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0)
         seen = []
         self.assertEqual(self.bootstrap("--start", opener=gitea(seen=seen), run=run), 0)
-        self.assertEqual(calls, [["systemctl", "--user", "enable", "--now", "vapula.service"]])
+        self.assertEqual(calls, [["systemctl", "--user", "enable", "--now", "vapula.service"],
+                                 ["systemctl", "--user", "enable", "--now",
+                                  "agent-fleet-scan.timer", "agent-fleet-watchdog.timer"]])
         self.assertIn(("http://127.0.0.1:8800/", None), seen)
 
     def test_a_service_that_will_not_start_names_the_journal(self):

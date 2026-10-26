@@ -13,7 +13,8 @@ what is missing; an existing file is never changed:
 
 The bot token is checked against GITEA_URL (from the install configuration
 deploy.sh ships) unless --offline. With --start, Vapula is enabled and
-started and the command waits until it answers. Secrets are read from files
+started, and so are the scanner and watchdog timers, which a first install
+leaves off until the token exists; the command waits until Vapula answers. Secrets are read from files
 or prompted for, never taken on the command line, and never printed.
 """
 
@@ -147,7 +148,7 @@ def main(argv=None, *, home=None, opener=urllib.request.urlopen, run=subprocess.
     parser.add_argument("--password-file", help="file holding the owner's Vapula password (else prompted)")
     parser.add_argument("--repo", action="append", default=[], help="owner/name Vapula offers for jobs (repeatable)")
     parser.add_argument("--offline", action="store_true", help="skip checking the bot token against Gitea")
-    parser.add_argument("--start", action="store_true", help="enable and start vapula.service, then wait for it")
+    parser.add_argument("--start", action="store_true", help="start Vapula and the scanner and watchdog timers, then wait for Vapula")
     args = parser.parse_args(argv)
     for repo in args.repo:
         if not REPO.fullmatch(repo):
@@ -201,9 +202,13 @@ def main(argv=None, *, home=None, opener=urllib.request.urlopen, run=subprocess.
     port = install.get("VAPULA_PORT", "8800")
     if args.start:
         started = run(["systemctl", "--user", "enable", "--now", "vapula.service"])
+        if not started.returncode:
+            # A first install leaves these off until the bot token exists (deploy.sh).
+            started = run(["systemctl", "--user", "enable", "--now",
+                           "agent-fleet-scan.timer", "agent-fleet-watchdog.timer"])
         if started.returncode:
-            raise SystemExit("bootstrap: vapula.service did not start; run deploy.sh first, then see "
-                             "journalctl --user -u vapula.service")
+            raise SystemExit("bootstrap: Vapula or the fleet timers did not start; run deploy.sh first, "
+                             "then see journalctl --user -u vapula.service")
         if not wait_ready(port, opener=opener):
             raise SystemExit(f"bootstrap: Vapula did not answer on port {port} within a minute; "
                              "see journalctl --user -u vapula.service")
