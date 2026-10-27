@@ -577,7 +577,7 @@ class DeployTests(unittest.TestCase):
                 and "vapula-firewall network" not in l]
 
     def test_a_deferred_messenger_restart_leaves_the_port_rules_alone(self):
-        _, log = self.deploy(direct="abc123", ports=self.PORTS_OPEN_8800)
+        _, log = self.deploy(direct="abc123", ports=self.PORTS_OPEN_8800, ok=False)
         self.assertEqual(self.firewall_runs(log), [])
 
     def test_the_messenger_unit_runs_the_firewall_first_and_names_the_worker_listener(self):
@@ -646,11 +646,12 @@ class DeployTests(unittest.TestCase):
         self.assertIn("cannot reach Vapula's worker listener on 172.17.0.1:8801", result.stderr)
 
     def test_a_pending_messenger_restart_only_reports_the_ports(self):
-        result, log = self.deploy(direct="abc123", ports=self.PORTS_OPEN_8800)
+        result, log = self.deploy(direct="abc123", ports=self.PORTS_OPEN_8800, ok=False)
         self.assertIn("$(seq 1);", log[self.index(log, "--network fleet-workers")])
         self.assertIn("applies at Vapula's next start", result.stderr)
         self.assertIn("8801 is not up yet", result.stderr)
-        self.assertIn("deploy OK", result.stdout)
+        self.assertIn("deploy PARTIAL: restart pending for vapula.service", result.stderr)
+        self.assertNotIn("deploy OK", result.stdout)
 
     def test_firewall_drops_container_traffic_to_both_ports_on_input(self):
         inserted = [line for line in self.run_firewall(1) if line.startswith("-I ")]
@@ -744,9 +745,10 @@ class DeployTests(unittest.TestCase):
         result, log = self.deploy(before="a", after="b", workers="")
         self.assertIn(self.RESTARTED, log)
         self.assertIn("broker changed; restarted", result.stdout)
-        result, log = self.deploy(before="a", after="b", workers="abc123")
+        result, log = self.deploy(before="a", after="b", workers="abc123", ok=False)
         self.assertNotIn(self.RESTARTED, log)
         self.assertIn("restart pending", result.stderr)
+        self.assertIn("deploy PARTIAL: restart pending for fleet-broker.service", result.stderr)
 
     def test_broker_restart_guard_covers_scanner_and_direct_workers(self):
         _, log = self.deploy(before="a", after="b")
@@ -757,12 +759,12 @@ class DeployTests(unittest.TestCase):
         self.assertIn("systemctl --user restart fleet-broker.service", guard)
 
     def test_broker_is_not_restarted_when_docker_cannot_be_asked(self):
-        result, log = self.deploy(before="a", after="b", docker_fails=True)
+        result, log = self.deploy(before="a", after="b", docker_fails=True, ok=False)
         self.assertNotIn(self.RESTARTED, log)
         self.assertIn("restart pending", result.stderr)
 
     def test_broker_is_not_restarted_while_a_scan_runs(self):
-        result, log = self.deploy(before="a", after="b", scanning="yes")
+        result, log = self.deploy(before="a", after="b", scanning="yes", ok=False)
         self.assertIn("EXEC systemctl --user is-active --quiet agent-fleet-scan.service", log)
         self.assertNotIn(self.RESTARTED, log)
         self.assertIn("restart pending", result.stderr)
@@ -919,7 +921,7 @@ class DeployTests(unittest.TestCase):
         self.assertLess(self.index(log, "enable vapula.service"),
                         self.index(log, "systemctl --user restart vapula.service"))
         self.assertIn("vapula restarted", result.stdout)
-        result, log = self.deploy(direct="abc123")
+        result, log = self.deploy(direct="abc123", ok=False)
         self.assertFalse([line for line in log if "restart vapula.service" in line])
         self.assertIn("vapula restart pending", result.stderr)
 
@@ -947,7 +949,7 @@ class DeployTests(unittest.TestCase):
             store.update_attempt(attempt, container="fleet-direct-live", endpoint="http://host:4096",
                                  key="secret", conversation="ses-test", opencode_user_id="msg-test")
             with unittest.mock.patch.dict(os.environ, {"VAPULA_DB": str(db)}):
-                result, log = self.deploy(direct="fleet-direct-live\nfleet-direct-unknown")
+                result, log = self.deploy(direct="fleet-direct-live\nfleet-direct-unknown", ok=False)
         self.assertIn("vapula restart pending", result.stderr)
         self.assertFalse(any("restart vapula.service" in line for line in log))
 
@@ -960,7 +962,7 @@ class DeployTests(unittest.TestCase):
             attempt = store.new_attempt(thread, "main", "/w", "local")
             store.update_attempt(attempt, container="fleet-direct-live")
             with unittest.mock.patch.dict(os.environ, {"VAPULA_DB": str(db)}):
-                result, log = self.deploy(direct="fleet-direct-live\nfleet-direct-legacy")
+                result, log = self.deploy(direct="fleet-direct-live\nfleet-direct-legacy", ok=False)
         self.assertFalse([line for line in log if "restart vapula.service" in line])
         self.assertIn("fleet-direct-live\tlive", result.stderr)
         self.assertIn("fleet-direct-legacy\tunrecorded", result.stderr)
@@ -973,7 +975,7 @@ class DeployTests(unittest.TestCase):
         # A failing report (here: the store path is a directory) falls back to names.
         with tempfile.TemporaryDirectory() as not_a_db, \
                 unittest.mock.patch.dict(os.environ, {"VAPULA_DB": not_a_db}):
-            result, _ = self.deploy(direct="fleet-direct-a")
+            result, _ = self.deploy(direct="fleet-direct-a", ok=False)
         self.assertIn("  fleet-direct-a\n", result.stderr)
         self.assertNotIn("unrecorded", result.stderr)
         self.assertIn("vapula restart pending", result.stderr)
@@ -1098,7 +1100,7 @@ class DeployTests(unittest.TestCase):
     def test_the_move_waits_for_running_direct_workers(self):
         with tempfile.TemporaryDirectory() as root:
             home = self.old_home(root)
-            result, log = self.deploy(migrate_home=home, direct="fleet-direct-abc")
+            result, log = self.deploy(migrate_home=home, direct="fleet-direct-abc", ok=False)
             self.assertTrue((home / ".local/state/fleet-messenger/messenger.db").exists())
         self.assertFalse([line for line in log if "fleet-messenger.service" in line and "disable" in line])
         self.assertFalse([line for line in log if "restart vapula.service" in line])
@@ -1510,6 +1512,30 @@ class DeployStampTests(unittest.TestCase):
         self.assertIn(head, log[stamp])
         self.assertGreater(stamp, self.index(log, "sudo sha256sum"))
         self.assertLess(stamp, self.index(log, "py_compile"))
+        final_stamp = [line for line in log if "DEPLOYED.json.tmp" in line][-1]
+        self.assertIn('"status": "active"', final_stamp)
+
+    def test_a_partial_deploy_records_active_and_staged_provenance(self):
+        result, log = self.deploy(before="a", after="b", workers="abc123", ok=False,
+                                  stamp=json.dumps({"commit": "old123456789", "branch": "master"}))
+        self.assertIn("deploy PARTIAL: restart pending for fleet-broker.service", result.stderr)
+        final_stamp = [line for line in log if "DEPLOYED.json.tmp" in line][-1]
+        self.assertIn('"status": "partial"', final_stamp)
+        self.assertIn('"commit": "old123456789"', final_stamp)
+        self.assertIn('"fleet-broker.service"', final_stamp)
+
+    def test_a_partial_deploy_refuses_subsequent_deploy_without_force(self):
+        partial_stamp = json.dumps({
+            "commit": "old123456789",
+            "branch": "master",
+            "status": "partial",
+            "staged": {"commit": "staged123456"},
+            "pending_restarts": ["fleet-broker.service"]
+        })
+        result, _ = self.deploy(stamp=partial_stamp, ok=False, args=())
+        self.assertIn("has a partial deploy pending restart for fleet-broker.service", result.stderr)
+        self.assertIn("running old12345678", result.stderr)
+        self.assertIn("staged staged1234", result.stderr)
 
 
 SYSBOX_FAKE_DOCKER = textwrap.dedent("""\

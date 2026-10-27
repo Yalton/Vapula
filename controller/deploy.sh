@@ -86,10 +86,16 @@ else:
         deployed = json.loads(stamp)
         commit, branch = str(deployed["commit"]), str(deployed.get("branch", "?"))
         dirty = deployed.get("dirty") is True
+        status = deployed.get("status")
+        staged_commit = deployed.get("staged", {}).get("commit")
+        pending = deployed.get("pending_restarts", [])
     except (ValueError, KeyError, TypeError):
         print("devhost's deploy stamp is unreadable; check what it runs, then rerun with --force")
     else:
-        if dirty:
+        if status == "partial" and pending:
+            print(f"devhost has a partial deploy pending restart for {', '.join(pending)} "
+                  f"(running {commit[:12]}, staged {str(staged_commit)[:12]}); finish the restart or rerun with --force")
+        elif dirty:
             print(f"devhost runs {commit[:12]} ({branch}) with uncommitted changes; land them, "
                   "then rerun with --force")
         elif subprocess.run(["git", "-C", src, "merge-base", "--is-ancestor", commit, head],
@@ -246,12 +252,29 @@ for f in "${files[@]}"; do
 done
 [ "$failed" -eq 0 ] || { echo "deploy FAILED" >&2; exit 1; }
 
-# The code is in place now, so the stamp says so even if a later step fails.
-stamp_cmd="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" python3 - <<'PY'
+# The code is in place now, so the stamp records staged files. If an earlier
+# deploy is running, preserve its commit in the active field until restarts finish.
+stamp_cmd="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" STAMP="$stamp" python3 - <<'PY'
 import json, os, shlex, time
+stamp_str = os.environ.get("STAMP", "").strip()
+prior = {}
+if stamp_str:
+    try:
+        prior = json.loads(stamp_str)
+    except Exception:
+        prior = {}
+prior_commit = prior.get("active", {}).get("commit") or prior.get("commit")
+prior_branch = prior.get("active", {}).get("branch") or prior.get("branch")
+now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 body = json.dumps({"commit": os.environ["HEAD_SHA"], "branch": os.environ["BRANCH"],
                    "dirty": os.environ["LOCAL_DIRTY"] == "true",
-                   "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+                   "deployed_at": now,
+                   "status": "staged",
+                   "staged": {"commit": os.environ["HEAD_SHA"], "branch": os.environ["BRANCH"],
+                              "dirty": os.environ["LOCAL_DIRTY"] == "true", "staged_at": now},
+                   "active": {"commit": prior_commit, "branch": prior_branch,
+                              "status": "running" if prior_commit else "none"},
+                   "pending_restarts": []})
 dest = os.environ["DEST"]
 print(f"printf '%s\\n' {shlex.quote(body)} | sudo tee {dest}/DEPLOYED.json.tmp >/dev/null"
       f" && sudo mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
@@ -386,6 +409,7 @@ ssh "$HOST" "mkdir -p -m 0700 \$HOME/agent-fleet/broker \
   && systemctl --user daemon-reload \
   && systemctl --user enable --now fleet-broker.service"
 broker_after="$(broker_fingerprint)"
+pending_restarts=()
 if [ "$broker_was_active" = no ]; then
   echo "broker started"
 elif [ "$broker_before" = "$broker_after" ]; then
@@ -406,6 +430,7 @@ else
     restarted) echo "broker changed; restarted" ;;
     failed) echo "broker changed; restart FAILED" >&2; exit 1 ;;
     *)
+      pending_restarts+=(fleet-broker.service)
       echo "broker changed; restart pending: fleet workers or a scan may hold grants." >&2
       echo "  once none run: ssh ${HOST} systemctl --user restart fleet-broker.service" >&2
       ;;
@@ -610,6 +635,7 @@ if [[ "$vapula_state" == *"vapula: enabled"* || "$vapula_state" == *"vapula: mig
     # still imports from it lazily.
     ssh "$HOST" "sudo rm -rf ${DEST}/messenger ${DEST}/fleet/messenger_client.py"
   else
+    pending_restarts+=(vapula.service)
     echo "vapula restart pending: direct workers cannot all be reattached." >&2
     # Name each blocker and say whether Vapula's store knows it. Vapula
     # reaps only containers it recorded (Docker is shared), so an unrecorded
@@ -682,4 +708,77 @@ case "$sysbox_state" in
   "sysbox: skipped: "*) echo "${sysbox_state}; live checks cannot run until it is installed" >&2 ;;
   *) echo "could not install the Sysbox runtime: ${sysbox_state:-no output}" >&2; exit 1 ;;
 esac
+if [ "${#pending_restarts[@]}" -gt 0 ]; then
+  partial_stamp="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" STAMP="$stamp" PENDING="${pending_restarts[*]}" python3 - <<'PY'
+import json, os, shlex, time
+stamp_str = os.environ.get("STAMP", "").strip()
+prior = {}
+if stamp_str:
+    try:
+        prior = json.loads(stamp_str)
+    except Exception:
+        prior = {}
+prior_commit = prior.get("active", {}).get("commit") or prior.get("commit")
+prior_branch = prior.get("active", {}).get("branch") or prior.get("branch")
+now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+pending = os.environ.get("PENDING", "").split()
+body = json.dumps({
+    "commit": prior_commit or os.environ["HEAD_SHA"],
+    "branch": prior_branch or os.environ["BRANCH"],
+    "dirty": os.environ["LOCAL_DIRTY"] == "true",
+    "deployed_at": now,
+    "status": "partial",
+    "staged": {
+        "commit": os.environ["HEAD_SHA"],
+        "branch": os.environ["BRANCH"],
+        "dirty": os.environ["LOCAL_DIRTY"] == "true",
+        "staged_at": now,
+    },
+    "active": {
+        "commit": prior_commit,
+        "branch": prior_branch,
+        "status": "running" if prior_commit else "none",
+    },
+    "pending_restarts": pending,
+})
+dest = os.environ["DEST"]
+print(f"printf '%s\\n' {shlex.quote(body)} | sudo tee {dest}/DEPLOYED.json.tmp >/dev/null"
+      f" && sudo mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
+PY
+)"
+  ssh "$HOST" "$partial_stamp"
+  echo "deploy PARTIAL: restart pending for ${pending_restarts[*]}" >&2
+  exit 3
+fi
+
+active_stamp="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" python3 - <<'PY'
+import json, os, shlex, time
+now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+body = json.dumps({
+    "commit": os.environ["HEAD_SHA"],
+    "branch": os.environ["BRANCH"],
+    "dirty": os.environ["LOCAL_DIRTY"] == "true",
+    "deployed_at": now,
+    "status": "active",
+    "staged": {
+        "commit": os.environ["HEAD_SHA"],
+        "branch": os.environ["BRANCH"],
+        "dirty": os.environ["LOCAL_DIRTY"] == "true",
+        "deployed_at": now,
+    },
+    "active": {
+        "commit": os.environ["HEAD_SHA"],
+        "branch": os.environ["BRANCH"],
+        "dirty": os.environ["LOCAL_DIRTY"] == "true",
+        "status": "running",
+        "verified_at": now,
+    },
+    "pending_restarts": [],
+})
+dest = os.environ["DEST"]
+print(f"printf '%s\\n' {shlex.quote(body)} | sudo tee {dest}/DEPLOYED.json.tmp >/dev/null"
+      f" && sudo mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
+PY
+)"
+ssh "$HOST" "$active_stamp"
 echo "deploy OK"
