@@ -350,111 +350,13 @@ def gitea(path, token, method="GET", payload=None):
     return _request(f"{GITEA}/api/v1{path}", token, method, payload)
 
 
-DISCOVERY_MARKER = "<!-- fleet-discovery:"
-MAINTENANCE_DISCOVERY_RULE = (
-    f"Do not write {DISCOVERIES_FILE} for maintenance work: report your finding "
-    "only in the outcome file, and the controller records it on this issue.")
-
-
-def discovery_refusal(bead):
-    """Why this bead's worker may not file discoveries, or None if it may.
-
-    Discoveries become dispatched `agent` issues. Two sources turned that into
-    an unbounded chain (vap-unyb): a maintenance worker restating its verdict
-    as a discovery, and a discovery-born issue whose worker, with nothing to
-    change, filed its own conclusion as yet another discovery. Maintenance
-    reports through its outcome file instead, and discoveries are one level
-    deep: an issue that was itself a discovery files none.
-    """
-    metadata = bead.get("metadata") or {}
-    body = bead.get("description") or ""
-    if metadata.get("maintenance_issue") == "yes" or maintenance.is_maintenance_issue(body):
-        return "maintenance work reports through its outcome file"
-    if DISCOVERY_MARKER in body:
-        return "this issue was itself filed as a discovery"
-    return None
+from fleet.scanner_discovery import (DISCOVERY_MARKER, MAINTENANCE_DISCOVERY_RULE,
+                                     discovery_refusal)
+from fleet import scanner_discovery
 
 
 def ingest_discoveries(workspace, repo, token, source=None, refuse=None):
-    """File a worker's credential-free JSON file as labeled Gitea issues, or,
-    for a run of a repo bead (*source* is (database, bead id)), as child beads
-    of that bead on the beads server.
-
-    With *refuse* (a reason), the file is discarded unread: it must neither
-    reach Gitea nor be left in the candidate where it could be committed.
-    """
-    path = Path(workspace) / DISCOVERIES_FILE
-    if refuse:
-        if path.is_symlink() or path.exists():
-            # unlink removes a symlink itself, never the file it points at.
-            path.unlink()
-            print(f"  {repo}: discarded worker discoveries ({refuse})")
-        return []
-    if path.is_symlink():
-        # The worker owns this path; following it would let the controller
-        # read an arbitrary host file into a Gitea issue.
-        raise RuntimeError(f"invalid {DISCOVERIES_FILE}: symlink")
-    if not path.is_file():
-        return []
-    try:
-        # O_NOFOLLOW also refuses a link swapped in after the check above.
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8") as handle:
-            if os.fstat(handle.fileno()).st_size > 32_768:
-                raise RuntimeError(f"invalid {DISCOVERIES_FILE}: file too large")
-            rows = json.loads(handle.read())
-    except (OSError, ValueError) as exc:
-        raise RuntimeError(f"invalid {DISCOVERIES_FILE}: {exc.__class__.__name__}") from None
-    if not isinstance(rows, list) or len(rows) > 20:
-        raise RuntimeError(f"invalid {DISCOVERIES_FILE}: expected a list")
-    normalized = []
-    for row in rows:
-        if set(row) - {"title", "body", "tier"} or not isinstance(row.get("title"), str):
-            raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
-        title, body = row["title"].strip(), row.get("body", "")
-        tier = row.get("tier", "frontier")
-        if tier == project.RETIRED_TIER:
-            # A worker prompted before the local-small tier was retired may
-            # still name it; its work runs on local, like a tier:local-small label.
-            tier = "local"
-        if not title or len(title) > 120 or not isinstance(body, str) or len(body) > 4000 or tier not in project.TIERS:
-            raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
-        normalized.append({"title": title, "body": body.strip(), "tier": tier})
-    if source:
-        created = []
-        for row in normalized:
-            ref = "fleet-discovery:" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
-            child = server_beads.file_child(*source, row["title"], row["body"],
-                                            labels=[f"tier:{row['tier']}"], ref=ref)
-            if child:
-                created.append(child)
-        path.unlink()
-        return created
-    labels = {label.get("name"): label.get("id") for label in (gitea(f"/repos/{repo}/labels?limit=100", token) or [])}
-    existing = []
-    # A controller retry after an ambiguous issue POST is safe only if it sees
-    # every earlier marker, not merely the first page of an active repository.
-    for page in range(1, 101):
-        found = gitea(f"/repos/{repo}/issues?state=open&labels={LABEL}&limit=50&page={page}", token) or []
-        existing.extend(found)
-        if len(found) < 50:
-            break
-    else:
-        raise RuntimeError(f"{repo} discovery lookup exceeded 100 pages")
-    created = []
-    for row in normalized:
-        tier = row["tier"]
-        ids = [labels.get(LABEL), labels.get(f"tier:{tier}")]
-        if not all(ids):
-            raise RuntimeError(f"{repo} is missing discovery labels")
-        marker = DISCOVERY_MARKER + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest() + " -->"
-        if any(marker in (issue.get("body") or "") for issue in existing):
-            continue
-        issue = gitea(f"/repos/{repo}/issues", token, "POST", {"title": row["title"], "body": row["body"] + "\n\n" + marker, "labels": ids})
-        created.append(issue)
-        # Duplicate rows in one worker file must not become duplicate issues.
-        existing.append({"body": row["body"] + "\n\n" + marker})
-    path.unlink()
-    return created
+    return scanner_discovery.ingest_discoveries(workspace, repo, token, source, refuse, gitea=gitea)
 
 
 def repository_memories(repo, database=None):
@@ -823,64 +725,16 @@ def owner_is_user(repo, token):
                for user in found.get("data") or [])
 
 
-def agent_labeler(events):
-    """(login, event id) of whoever last added the fleet label, or None.
-
-    Gitea records a label change as a "label" event whose body is "1" for an
-    add and "" for a removal; labels set when an issue is created are recorded
-    the same way, as added by its poster. Event ids only grow, so the highest
-    add is the most recent one.
-    """
-    latest = agent_label_event(events)
-    login = ((latest or {}).get("user") or {}).get("login")
-    return (login, latest.get("id")) if login else None
-
-
-def agent_label_event(events):
-    """The timeline event that last added the fleet label, or None."""
-    adds = [event for event in events
-            if event.get("type") == "label" and event.get("body") == "1"
-            and (event.get("label") or {}).get("name") == LABEL]
-    return max(adds, key=lambda event: event.get("id") or 0) if adds else None
-
-
-# Adding a label moves an issue's updated_at to the label event's created_at,
-# to the second (Gitea 1.27, checked live 2026-10-13 on yalt/agent-testbed).
-# So do a body edit, a title edit, a comment and any other label change; a
-# comment edit does not. Body edits leave no timeline event, so updated_at is
-# the only trace of them.
-LABEL_TOUCH_TOLERANCE = timedelta(seconds=2)
+from fleet import scanner_trust
+from fleet.scanner_trust import agent_labeler, agent_label_event
 
 
 def unchanged_since_label(issue, event):
-    """Whether nothing has touched *issue* since label *event*.
-
-    Over-strict by design: a comment or another label change after the label
-    counts as a change too, since Gitea cannot tell those from a body edit.
-    An unreadable timestamp answers False.
-    """
-    updated = _instant((issue or {}).get("updated_at") or "")
-    labelled = _instant((event or {}).get("created_at") or "")
-    return updated is not None and labelled is not None \
-        and updated <= labelled + LABEL_TOUCH_TOLERANCE
+    return scanner_trust.unchanged_since_label(issue, event, parse_instant=_instant)
 
 
 def trusted_labelers(repo, bot, user_owner=True):
-    """Logins whose agent label starts work on *repo*, lowercased.
-
-    The bot always qualifies: it labels the issues it files itself
-    (discoveries). So does the owner when the owner is a user (*user_owner*);
-    an organisation repository has no default human labeler.
-    fleet.trusted_labelers adds users fleet-wide, and
-    fleet.repo_trusted_labelers adds users for one repository; neither can
-    remove the defaults. Both live in devhost's fleet-settings.json: a
-    repository's own .fleet.json is ignored here, since anyone who can push
-    the repository could add themselves to it (vap-7nvb).
-    """
-    fleet = FLEET_SETTINGS.fleet if FLEET_SETTINGS else None
-    extra = (*fleet.trusted_labelers, *fleet.labelers_for(repo)) if fleet else ()
-    owner = (repo.split("/", 1)[0],) if user_owner else ()
-    return {name.lower() for name in (*owner, bot, *extra)}
+    return scanner_trust.trusted_labelers(repo, bot, user_owner, fleet_settings=FLEET_SETTINGS)
 
 
 def recent_notice(repo, number, bot, token, now=None):
@@ -5032,128 +4886,8 @@ def repo_has_ci_workflows(repo, ref, token):
     return False
 
 
-def workflow_problem(text):
-    """Why *text* cannot be an Actions workflow, or None.
-
-    Structural only: whether its jobs can succeed is CI's business. PyYAML is
-    used when installed; otherwise top-level ``on:`` and ``jobs:`` lines must
-    exist, which still catches a file whose newlines are literal ``\\n``.
-    """
-    if not text.strip():
-        return "is empty"
-    if "\\n" in text and text.count("\n") <= 1:
-        return "contains literal \\n sequences instead of line breaks"
-    try:
-        import yaml
-    except ImportError:
-        yaml = None
-    if yaml is None:
-        if not re.search(r"^jobs\s*:", text, re.MULTILINE):
-            return "has no top-level `jobs:`"
-        if not re.search(r"""^(on|"on"|'on')\s*:""", text, re.MULTILINE):
-            return "has no top-level `on:` trigger"
-        return None
-    try:
-        document = yaml.safe_load(text)
-    except yaml.YAMLError:
-        return "is not valid YAML"
-    if not isinstance(document, dict):
-        return "is not a YAML mapping"
-    if True not in document and "on" not in document:  # YAML 1.1 reads `on` as true
-        return "has no top-level `on:` trigger"
-    if not isinstance(document.get("jobs"), dict) or not document["jobs"]:
-        return "has no top-level `jobs:`"
-    return None
-
-
-# Test-dependency preflight (vap-oad). Deliberately narrow: a job is flagged
-# only when every step before its pytest call is known not to install
-# anything. Any unrecognised command, action, container or runner label is
-# given the benefit of the doubt, because it may install pytest.
-INERT_ACTIONS = ("actions/checkout", "actions/setup-python", "actions/setup-node",
-                 "actions/setup-go", "actions/cache", "actions/upload-artifact",
-                 "actions/download-artifact")
-INERT_COMMANDS = {"echo", "printf", "cd", "ls", "pwd", "git", "export", "mkdir", "cat",
-                  "env", "printenv", "which", "true", "date", "uname", "whoami", "id",
-                  "nproc", "df", "free", "hostname", "sleep", "set"}
-STOCK_RUNNER = re.compile(r"ubuntu-(latest|\d+\.\d+)")
-PYTEST_DECLARATIONS = re.compile(
-    r"(requirements[^/]*\.txt|pyproject\.toml|setup\.cfg|setup\.py|Pipfile|tox\.ini|noxfile\.py)")
-
-
-def _shell_commands(script):
-    """Simple commands of a run script; None when it has shell syntax we do not model."""
-    script = re.sub(r"\\\n", " ", script)
-    commands = []
-    for line in script.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if re.search(r"[`$(){}<>]|\|\|", line):
-            return None  # substitutions, subshells, redirections, conditionals
-        for part in re.split(r"&&|;|\|", line):
-            words = part.split()
-            while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", words[0]):
-                words = words[1:]  # FOO=bar pytest
-            if words:
-                commands.append(words)
-    return commands
-
-
-def _runs_pytest(words):
-    if words[0] in {"pytest", "py.test"}:
-        return True
-    return (words[0] in {"python", "python3"} and len(words) > 2
-            and words[1] == "-m" and words[2] == "pytest")
-
-
-def _is_inert(words):
-    if words[0] in INERT_COMMANDS:
-        return True
-    return words[0] in {"python", "python3"} and words[1:] in (["--version"], ["-V"])
-
-
-def job_runs_uninstalled_pytest(job):
-    """Whether *job* (a parsed workflow job) calls pytest before anything could install it."""
-    if not isinstance(job, dict) or "container" in job or not isinstance(job.get("steps"), list):
-        return False
-    runs_on = job.get("runs-on")
-    labels = [runs_on] if isinstance(runs_on, str) else runs_on
-    if not isinstance(labels, list) or not labels or not all(
-            isinstance(label, str) and STOCK_RUNNER.fullmatch(label) for label in labels):
-        return False  # a self-hosted or custom image may ship pytest
-    for step in job["steps"]:
-        if not isinstance(step, dict):
-            return False
-        if "uses" in step:
-            action = str(step["uses"]).split("@", 1)[0].lower()
-            if action in INERT_ACTIONS:
-                continue
-            return False
-        if not isinstance(step.get("run"), str) or step.get("shell", "bash") not in {"bash", "sh"}:
-            return False
-        commands = _shell_commands(step["run"])
-        if commands is None:
-            return False
-        for words in commands:
-            if _runs_pytest(words):
-                return True
-            if not _is_inert(words):
-                return False
-    return False
-
-
-def uninstalled_pytest_jobs(text):
-    """Names of jobs in workflow *text* that run pytest without ever installing it."""
-    try:
-        import yaml
-        document = yaml.safe_load(text)
-    except Exception:  # noqa: BLE001 - no PyYAML or unparseable: not checked here
-        return []
-    jobs = document.get("jobs") if isinstance(document, dict) else None
-    if not isinstance(jobs, dict):
-        return []
-    return [str(name) for name, job in jobs.items() if job_runs_uninstalled_pytest(job)]
+from fleet.scanner_ci import (PYTEST_DECLARATIONS, job_runs_uninstalled_pytest,
+                             uninstalled_pytest_jobs, workflow_problem)
 
 
 def repo_declares_pytest(repo, ref, token):
@@ -7031,128 +6765,16 @@ def requeue_refreshed_issues(repo, issues, token):
         print(f"  {repo}#{issue['number']}: refreshed in place; bead {bead['id']} queued again")
 
 
+from fleet import scanner_maintenance
+
+
 def run_maintenance_discovery(repos, token, dry_run, live_detections=None):
-    """Scan tracked repos independently and update Vapula maintenance state.
-
-    Live-check detections a repository has due are appended to
-    `live_detections` for the live phase; none runs here.
-    """
-    maintenance_failed = False
-    try:
-        known_maintained = maintenance_view.list_repos()
-    except Exception:
-        known_maintained = {}
-    enable_pulls = {}
-    if not dry_run:
-        try:
-            enable_pulls = open_enable_pulls(repos, token)
-        except ScanTimeout:
-            raise
-        except Exception as exc:  # noqa: BLE001 - enrollment PRs show up next scan
-            print(f"  maintenance enrollment PR search failed ({one_line(exc, token)})",
-                  file=sys.stderr)
-    for repo in repos:
-        try:
-            view_row = known_maintained.get(repo) or {}
-            if view_row.get("suppressed") is True:
-                raw = fetch_file_for_preflight(repo, project.CONFIG_PATH, token)
-                if project.maintenance_policy(raw) is None:
-                    if not dry_run:
-                        maintenance_view.not_enrolled(repo)
-                elif view_row.get("status") in {"pending", "unenrolled", "setup-closed"}:
-                    pass  # verify branch protection and pinned policy before resuming work
-                else:
-                    number = view_row.get("unenroll_pr_number")
-                    pull = gitea(f"/repos/{repo}/pulls/{number}", token) if number else {}
-                    if pull.get("state") == "closed" and not (pull.get("merged") or pull.get("merged_at")):
-                        if not dry_run:
-                            maintenance_view.resume_after_closed_unenroll(repo)
-                    else:
-                        print(f"  {repo}: maintenance suppressed pending owner unenrollment")
-                        continue
-            result = maintenance.scan_repo(
-                repo, token, gitea, fetch_file_for_preflight,
-                STATE_DIR / "maintenance", dry_run=dry_run)
-            if live_detections is not None and (result.get("live_detection") or {}).get("repo"):
-                live_detections.append(result["live_detection"])
-            if not dry_run and result["status"] in {"scanned", "current"}:
-                try:
-                    if view_row.get("suppressed") is True and view_row.get("status") in {
-                            "pending", "unenrolled", "setup-closed"}:
-                        maintenance_view.activated(repo)
-                    maintenance_view.scan(repo, result)
-                except Exception as exc:  # UI projection does not change scan success
-                    detail = one_line(exc, token)
-                    print(f"  {repo}: maintenance view unavailable ({detail})", file=sys.stderr)
-                    try:
-                        view_registry.record_alert(f"{repo}: maintenance view unavailable ({detail})")
-                    except Exception:
-                        pass
-            if not dry_run and result["status"] == "not-enrolled" and repo in known_maintained:
-                row = known_maintained[repo]
-                setup_closed = False
-                if row.get("status") == "pending" and row.get("pr_number"):
-                    pull = gitea(f"/repos/{repo}/pulls/{row['pr_number']}", token) or {}
-                    setup_closed = pull.get("state") == "closed" and not (pull.get("merged") or pull.get("merged_at"))
-                maintenance_view.not_enrolled(repo, setup_closed=setup_closed)
-            if not dry_run and result["status"] == "not-enrolled" and enable_pulls.get(repo):
-                # Only while the default branch has not opted in: an active
-                # policy is never shown as pending again.
-                pulls = enable_pulls[repo]
-                row = maintenance_view.list_repos().get(repo) or {}
-                if not (row.get("status") == "pending" and
-                        any(pull["number"] == row.get("pr_number") for pull in pulls)):
-                    maintenance_view.pending(repo, max(pulls, key=lambda pull: pull["number"]))
-            if not dry_run and result.get("refreshed_issues"):
-                requeue_refreshed_issues(repo, result["refreshed_issues"], token)
-            if not dry_run and result["status"] == "scanned" and result.get("new_issues"):
-                try:
-                    queued = queue_decision_assessments(repo, result["new_issues"], token)
-                    if queued:
-                        print(f"  {repo}: queued {len(queued)} owner-decision assessment(s)")
-                except ScanTimeout:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - the issue stands; alert for a human
-                    detail = one_line(exc, token)
-                    print(f"  {repo}: owner-decision assessment not queued ({detail})",
-                          file=sys.stderr)
-                    try:
-                        view_registry.record_alert(
-                            f"{repo}: owner-decision assessment not queued ({detail})")
-                    except Exception:
-                        pass
-            if result["status"] == "scanned":
-                print(f"  {repo}: maintenance inventory {len(result['inventory']['modules'])} "
-                      f"module(s), {result['created']} candidate(s), "
-                      f"{result['deferred']} deferred")
-            if result["status"] in {"scanned", "current"}:
-                for gap in result.get("upkeep_gaps") or ():
-                    print(f"  {repo}: upkeep check gap ({one_line(gap, token)})", file=sys.stderr)
-                ci = result.get("default_ci") or {}
-                if ci.get("gap"):
-                    print(f"  {repo}: default-branch CI not read ({one_line(ci['gap'], token)})",
-                          file=sys.stderr)
-                elif ci.get("failing") and not dry_run:
-                    # Repeated every scan while red; the alert list counts repeats.
-                    issue = f" (issue #{ci['issue']})" if ci.get("issue") else ""
-                    view_registry.record_alert(f"{repo}: default branch {ci['branch']} CI "
-                                               f"failing at {ci['commit'][:7]}{issue}")
-        except Exception as exc:  # one repository must not halt the others
-            maintenance_failed = True
-            detail = one_line(exc, token)
-            print(f"  {repo}: maintenance scan incomplete ({detail})", file=sys.stderr)
-            if not dry_run:
-                try:
-                    view_registry.record_alert(f"{repo}: maintenance scan incomplete ({detail})")
-                except Exception:
-                    pass
-                try:
-                    if repo in maintenance_view.list_repos():
-                        maintenance_view.scan(repo, {}, error=detail)
-                except Exception:
-                    pass
-
-    return maintenance_failed
+    return scanner_maintenance.run_maintenance_discovery(
+        repos, token, dry_run, live_detections, state_dir=STATE_DIR, gitea=gitea,
+        open_enable_pulls=open_enable_pulls, fetch_file_for_preflight=fetch_file_for_preflight,
+        requeue_refreshed_issues=requeue_refreshed_issues,
+        queue_decision_assessments=queue_decision_assessments, one_line=one_line,
+        scan_timeout=ScanTimeout)
 
 
 # The live phase: live checks (Docker-in-Sysbox scenario runs, up to

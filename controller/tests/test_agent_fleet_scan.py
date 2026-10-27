@@ -8609,5 +8609,105 @@ class SurfacedRefusalTests(unittest.TestCase):
         self.assertIn(why, note.call_args.args[2])
 
 
+@unittest.skipUnless(REAL_BD, "real bd required for scanner lifecycle proof")
+class ScannerLifecycleProofTests(unittest.TestCase):
+    def test_discovered_issue_runs_verifies_and_reconciles(self):
+        """Exercise scanner phase functions and a real isolated Beads queue together."""
+        from real_bd import init_workspace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            database = init_workspace(str(Path(tmp) / "beads"))
+            workspace = Path(tmp) / "worker"
+            workspace.mkdir()
+            (workspace / scan.DISCOVERIES_FILE).write_text(json.dumps([
+                {"title": "Add a fixture", "body": "Create fixed.txt", "tier": "local"}]))
+            issue = None
+            pulls = []
+            merged = []
+            labels = [{"name": "agent", "id": 1}, {"name": "tier:local", "id": 2}]
+            instant = "2026-10-27T12:00:00Z"
+
+            def gitea(path, token, method="GET", payload=None):
+                nonlocal issue
+                if path.endswith("/labels?limit=100"):
+                    return labels
+                if path.startswith("/repos/o/r/issues?state=open&labels="):
+                    return []
+                if path == "/repos/o/r/issues" and method == "POST":
+                    issue = {"number": 1, "title": payload["title"], "body": payload["body"],
+                             "labels": labels, "state": "open", "updated_at": instant}
+                    return issue
+                if path == "/users/search?q=o&limit=50":
+                    return {"data": []}
+                if path.startswith("/repos/o/r/issues/1/timeline"):
+                    return [{"id": 10, "type": "label", "body": "1", "label": {"name": "agent"},
+                             "user": {"login": "bot"}, "created_at": instant}]
+                if path == "/repos/o/r/issues/1":
+                    if method == "PATCH":
+                        issue["state"] = payload["state"]
+                    return issue
+                if path == "/repos/o/r/pulls?state=open&limit=50":
+                    return pulls
+                if path == "/repos/o/r/pulls" and method == "POST":
+                    pull = {"number": 7, "user": {"login": "bot"},
+                            "head": {"ref": payload["head"], "sha": "candidate123"},
+                            "base": {"ref": payload["base"]}, "body": payload["body"]}
+                    pulls.append(pull)
+                    return pull
+                if path == "/repos/o/r/commits/candidate123/status":
+                    return {"statuses": [{"status": "success"}]}
+                if path == "/repos/o/r/pulls/7/merge" and method == "POST":
+                    merged.append(payload)
+                    return {}
+                raise AssertionError((path, method))
+
+            def spawn(_repo, _issue, _bot, _token, _dry_run, **options):
+                (workspace / "fixed.txt").write_text("verified fixture\n")
+                options["on_worker"]("fleet-test-worker")
+                return worker("fixture-conversation"), str(workspace), "base123"
+
+            def verify_locally(path, command, **_options):
+                result = subprocess.run(command, shell=True, cwd=path, capture_output=True, text=True)
+                return result.returncode == 0, result.stdout + result.stderr
+
+            settings = {"integration_branch": "integration", "verify_command": "test -f fixed.txt",
+                        "ladder": ["local", "frontier"]}
+            with patch.object(scan.beads, "BD_BIN", REAL_BD), \
+                    patch.object(scan.beads, "DB_DIR", database), \
+                    patch.object(scan, "gitea", side_effect=gitea), \
+                    patch.object(scan, "refuse_unmergeable_work"), \
+                    patch.object(scan, "prepare_choice_forks"), \
+                    patch.object(scan, "project_settings", return_value=settings), \
+                    patch.object(scan, "spawn", side_effect=spawn), \
+                    patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan.isolation, "reclaim_candidate"), \
+                    patch.object(scan.isolation, "verify", side_effect=verify_locally), \
+                    patch.object(scan.recovery, "import_candidate", return_value=scan.recovery.Candidate(
+                        workspace, "base123", True, "candidate changes found")), \
+                    patch.object(scan.recovery, "commit", return_value="candidate123"), \
+                    patch.object(scan.recovery, "push"), \
+                    patch.object(scan.tamper, "candidate_findings", return_value=[]), \
+                    patch.object(scan, "note_view_result"):
+                created = scan.ingest_discoveries(workspace, "o/r", "token")
+                self.assertEqual(len(created), 1)
+                accepted = scan.trusted_new_issues("o/r", created, {}, "bot", "token")
+                ids = scan.sync.sync_repo("o/r", accepted, {}, default_tier="local")
+                bead_id = ids["gitea-o/r#1"]
+                self.assertEqual(scan.dispatch("token", "bot", 1, False, used={}), 1)
+                running = scan.beads.index_by_external_ref()["gitea-o/r#1"]
+                self.assertEqual(running["metadata"]["phase"], scan.PHASE_RUNNING)
+                self.assertTrue(scan.finalize_terminal_candidate(running, "token"))
+                published = scan.beads.index_by_external_ref()["gitea-o/r#1"]
+                self.assertEqual(published["metadata"]["phase"], scan.PHASE_AWAITING_CI)
+                self.assertEqual(published["metadata"]["verification_result"], "passed")
+                self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "bot", "token"), 1)
+                closed = scan.beads.index_by_external_ref()["gitea-o/r#1"]
+                self.assertEqual(closed["id"], bead_id)
+                self.assertEqual(closed["status"], "closed")
+                self.assertEqual(issue["state"], "closed")
+                self.assertEqual(merged, [{"Do": "merge"}])
+
+
 if __name__ == "__main__":
     unittest.main()
