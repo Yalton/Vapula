@@ -51,6 +51,47 @@ fi
 eval "$install_shell"
 HOST="$FLEET_HOST"
 DOCKER_IP="$FLEET_DOCKER_HOST_IP"
+ui_managed=no
+ui_source=none
+ui_sha=-
+
+# A Settings-page edit makes the host's validated install.env authoritative for
+# later deploys. FLEET_HOST remains the deploy machine's destination choice.
+if [ "$first_install" = no ]; then
+  ui_managed="$(ssh "$HOST" "if test -f \$HOME/.config/agent-fleet/install-ui-managed; then echo yes; else echo no; fi")"
+  if [ "$ui_managed" = yes ]; then
+    ui_source="$(ssh "$HOST" "if test -f \$HOME/.config/agent-fleet/install.env.pending; then echo pending; else echo active; fi")"
+    if [ "$ui_source" = pending ]; then
+      host_install="$(ssh "$HOST" "cat \$HOME/.config/agent-fleet/install.env.pending")"
+    else
+      host_install="$(ssh "$HOST" "cat \$HOME/.config/agent-fleet/install.env")"
+    fi
+    ui_sha="$(printf '%s\n' "$host_install" | sha256sum | cut -d' ' -f1)"
+    ui_install_file="$(mktemp)"
+    trap 'rm -f "$ui_install_file"' EXIT
+    HOST_INSTALL="$host_install" TARGET_HOST="$HOST" PYTHONPATH="$SRC" python3 - >"$ui_install_file" <<'PY'
+import os
+from fleet import install_config
+
+values = {}
+for line in os.environ["HOST_INSTALL"].splitlines():
+    key, sep, value = line.partition("=")
+    if sep and key in install_config.KEYS and key not in install_config.DEPLOY_ONLY:
+        if key in values:
+            raise SystemExit(f"duplicate UI-managed install key: {key}")
+        values[key] = value
+values["FLEET_HOST"] = os.environ["TARGET_HOST"]
+print(install_config.render(values), end="")
+PY
+    install_shell="$(env -u FLEET_EYESOL8_REPO -u FLEET_SKILLS_REPO \
+      PYTHONPATH="$SRC" python3 -m fleet.install_config shell "$ui_install_file" --required)"
+    install_env="$(env -u FLEET_EYESOL8_REPO -u FLEET_SKILLS_REPO \
+      PYTHONPATH="$SRC" python3 -m fleet.install_config render "$ui_install_file" --required)"
+    eval "$install_shell"
+    DOCKER_IP="$FLEET_DOCKER_HOST_IP"
+    echo "using UI-managed host install values"
+  fi
+fi
 
 # Never replace a controller this checkout does not contain. devhost records the
 # commit each deploy shipped (DEPLOYED.json, written below); a deploy from a
@@ -129,11 +170,15 @@ for f in "${files[@]}"; do
   case "$f" in broker/*|fleet/__init__.py|fleet/subscription.py) broker_files="${broker_files} ${DEST}/${f}" ;; esac
 done
 # The install configuration carries the broker's listen and upstream addresses.
-broker_unit='$HOME/.config/systemd/user/fleet-broker.service $HOME/.config/agent-fleet/install.env'
+broker_unit='$HOME/.config/systemd/user/fleet-broker.service'
 broker_fingerprint() {
-  ssh "$HOST" "sudo sha256sum ${broker_files} ${broker_unit} 2>&1 | sha256sum | cut -d' ' -f1"
+  ssh "$HOST" "env_file=\$HOME/.config/agent-fleet/install.env; \
+    if [ '$1' = before ] && test -f \$HOME/.config/agent-fleet/install.env.applied; then \
+      env_file=\$HOME/.config/agent-fleet/install.env.applied; fi; \
+    { sudo sha256sum ${broker_files} ${broker_unit} 2>&1; \
+      sudo sha256sum \$env_file 2>&1 | cut -d' ' -f1; } | sha256sum | cut -d' ' -f1"
 }
-broker_before="$(broker_fingerprint)"
+broker_before="$(broker_fingerprint before)"
 broker_was_active=no
 if ssh "$HOST" "systemctl --user is-active --quiet fleet-broker.service"; then
   broker_was_active=yes
@@ -234,9 +279,12 @@ if ! ssh "$HOST" "PYTHONPATH=${DEST} python3 -m fleet.install_config check-host 
   echo "deploy FAILED: the install configuration does not match ${HOST}" >&2
   exit 1
 fi
-install_changed="$(ssh "$HOST" "cd \$HOME/.config/agent-fleet \
-  && if cmp -s install.env.tmp install.env; then rm -f install.env.tmp; echo no; \
-     else mv install.env.tmp install.env && echo yes; fi")"
+install_changed="$(ssh "$HOST" "PYTHONPATH=${DEST} python3 -m vapula.operator_install promote \
+  \$HOME/.config/agent-fleet/install.env ${ui_managed} ${ui_source} ${ui_sha} \
+  \$HOME/.config/agent-fleet/install.env.tmp")" || {
+  echo "deploy FAILED: host settings changed during deploy; retry with current values" >&2
+  exit 1
+}
 
 # The scanner's Beads database, created or copied once (scripts/fleet-beads-seed.sh).
 scp "$SRC/scripts/fleet-beads-seed.sh" "$HOST:$remote_stage/"
@@ -412,7 +460,7 @@ ssh "$HOST" "mkdir -p -m 0700 \$HOME/agent-fleet/broker \
   && rm -f /tmp/fleet-broker.service \
   && systemctl --user daemon-reload \
   && systemctl --user enable --now fleet-broker.service"
-broker_after="$(broker_fingerprint)"
+broker_after="$(broker_fingerprint after)"
 pending_restarts=()
 if [ "$broker_was_active" = no ]; then
   echo "broker started"
@@ -785,4 +833,6 @@ print(f"printf '%s\\n' {shlex.quote(body)} | sudo tee {dest}/DEPLOYED.json.tmp >
 PY
 )"
 ssh "$HOST" "$active_stamp"
+ssh "$HOST" "PYTHONPATH=${DEST} python3 -m vapula.operator_install finalize \
+  \$HOME/.config/agent-fleet/install.env ${ui_managed} ${ui_source} ${ui_sha}"
 echo "deploy OK"

@@ -278,12 +278,85 @@ test("settings explains which changes save now and which need a deploy or restar
   await expect(page.getByText("Later worker launches and capacity decisions", { exact: false })).toBeVisible();
   await page.getByRole("tab", { name: "Other configuration" }).click();
   const other = page.getByRole("region", { name: "Other configuration" });
-  await expect(other.getByText("controller/install.env", { exact: true })).toBeVisible();
-  await expect(other.getByText("Status: loaded by services at startup.", { exact: false })).toBeVisible();
+  await expect(other.getByLabel("GITEA_URL")).toBeVisible();
+  await expect(other.getByRole("button", { name: "Save host settings" })).toBeVisible();
   await expect(other.getByText("~/.config/vapula/config.json", { exact: true })).toBeVisible();
-  await expect(other.getByText("Status: read when Vapula starts.", { exact: false })).toBeVisible();
-  await expect(other.getByText("trusted_labelers", { exact: true })).toBeVisible();
-  await expect(other.getByRole("button", { name: /save/i })).toHaveCount(0);
+  await expect(other.getByText("These values are active.", { exact: false })).toBeVisible();
+  await expect(other.getByLabel("Trusted labelers")).toBeVisible();
+  await expect(other.getByRole("button", { name: "Save scanner trust rules" })).toBeVisible();
+});
+
+test("host settings save from the page and report that deploy is still needed", async ({ page }) => {
+  await openSettings(page);
+  await page.getByRole("tab", { name: "Other configuration" }).click();
+  const original = await page.evaluate(async () => await (await fetch("/api/operator-install")).json());
+  await page.getByLabel("GITEA_URL").fill("https://new-gitea.example.test");
+  await page.getByRole("button", { name: "Save host settings" }).click();
+  await expect(page.getByRole("status")).toHaveText("Saved host settings; run a guarded deploy to apply");
+  const saved = await page.evaluate(async () => await (await fetch("/api/operator-install")).json());
+  expect(saved.values.GITEA_URL).toBe("https://new-gitea.example.test");
+  expect(saved.pending_deploy).toBe(true);
+  await page.evaluate(async (values) => {
+    const current = await (await fetch("/api/operator-install")).json();
+    const response = await fetch("/api/operator-install", { method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version: current.version, values }) });
+    if (!response.ok) throw new Error(`restore failed: ${response.status}`);
+  }, original.values);
+});
+
+test("owner repository settings save with a clear pending restart state", async ({ page }) => {
+  await openSettings(page);
+  await page.getByRole("tab", { name: "Other configuration" }).click();
+  const original = await page.evaluate(async () => await (await fetch("/api/operator-config")).json());
+  const repos = page.getByLabel("Repositories offered for jobs");
+  await repos.fill([...original.config.repos, "yalt/another-scratch"].join("\n"));
+  await page.getByRole("button", { name: "Save owner settings" }).click();
+  await expect(page.getByRole("status")).toHaveText("Saved owner settings; restart Vapula to apply");
+  await expect(page.getByText("Saved on the host; restart Vapula", { exact: false })).toBeVisible();
+  const saved = await page.evaluate(async () => await (await fetch("/api/operator-config")).json());
+  expect(saved.pending_restart).toBe(true);
+  expect(saved.config.repos).toContain("yalt/another-scratch");
+  await page.evaluate(async (config) => {
+    const current = await (await fetch("/api/operator-config")).json();
+    const response = await fetch("/api/operator-config", { method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version: current.version, config }) });
+    if (!response.ok) throw new Error(`restore failed: ${response.status}`);
+  }, original.config);
+});
+
+test("scanner trust rules save through the Settings API without replacing built-in exclusions", async ({ page }) => {
+  await openSettings(page);
+  const original = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);
+  await page.getByRole("tab", { name: "Other configuration" }).click();
+  const labelers = page.getByLabel("Trusted labelers");
+  await labelers.fill("reviewer-one\nreviewer-two");
+  await page.getByLabel("Repository labelers").fill("owner/repo = repo-reviewer");
+  await page.getByRole("button", { name: "Save scanner trust rules" }).click();
+  await expect(page.getByRole("status")).toHaveText("Saved scanner trust rules");
+  const saved = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);
+  expect(saved.trusted_labelers).toEqual(["reviewer-one", "reviewer-two"]);
+  expect(saved.repo_trusted_labelers).toEqual({ "owner/repo": ["repo-reviewer"] });
+  expect(saved.bot_grant_skip).toEqual(original.bot_grant_skip);
+  await page.evaluate(async (fleet) => {
+    const current = await (await fetch("/api/settings")).json();
+    const response = await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version: current.version, settings: { ...current.settings, fleet } }) });
+    if (!response.ok) throw new Error(`restore failed: ${response.status}`);
+  }, original);
+});
+
+test("the owner can rotate a password through the local Settings page without reading it back", async ({ page }) => {
+  await openSettings(page);
+  await page.getByRole("tab", { name: "Other configuration" }).click();
+  await page.getByLabel("Current password").fill("pw");
+  await page.getByLabel("New password").fill("new-owner-secret");
+  await page.getByRole("button", { name: "Change password" }).click();
+  await expect(page.getByText("Password saved; restart Vapula to apply")).toBeVisible();
+  await expect(page.getByLabel("Current password")).toBeEmpty();
+  await expect(page.getByLabel("New password")).toBeEmpty();
+  const response = await page.evaluate(async () => await (await fetch("/api/operator-config")).text());
+  expect(response).not.toContain("new-owner-secret");
+  expect(response).not.toContain("password_scrypt");
 });
 
 test("the ticket hint names both ticket tiers", async ({ page }) => {

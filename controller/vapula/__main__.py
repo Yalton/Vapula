@@ -168,7 +168,14 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
                      can_write=can_write_override(client), gitea_url=gitea_url,
                      model_list=models.ModelList(), resolve_coord_repo=client.canonical_repo,
                      handoff=handoff, exposure=os.environ.get("VAPULA_EXPOSURE", "local"),
-                     public_origin=os.environ.get("VAPULA_PUBLIC_ORIGIN", ""))
+                     public_origin=os.environ.get("VAPULA_PUBLIC_ORIGIN", ""),
+                     operator_config_path=config.default_path(),
+                     operator_install_path=(os.environ.get("VAPULA_INSTALL_ENV") or
+                                            Path.home() / ".config/agent-fleet/install.env"),
+                     operator_token_paths={"fleet": Path.home() / ".config/agent-fleet/gitea-token",
+                                           "vapula": Path(os.environ.get("FLEET_GITEA_TOKEN_FILE") or
+                                                          Path.home() / ".config/vapula/gitea-token")},
+                     browser_bind_host=os.environ.get("VAPULA_HOST", "127.0.0.1"))
     if handoff is not None:
         threading.Thread(target=_loop, args=("handoff", 2, wake, handoff.tick), daemon=True).start()
     server.serve(app, os.environ.get("VAPULA_HOST", "127.0.0.1"),

@@ -1,8 +1,12 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
-import { AgentSettings, ApiError, api, Contact, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply, Team } from "./api";
+import { AgentSettings, ApiError, api, Contact, CredentialStatus, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply, OperatorConfigReply, OperatorInstallReply, OwnerConfig, Team } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
+import { ScannerTrustSettings } from "./ScannerTrustSettings";
+import { OwnerConfigSettings } from "./OwnerConfigSettings";
+import { InstallSettings } from "./InstallSettings";
+import { CredentialSettings } from "./CredentialSettings";
 import { defaultTeam, TeamForm, useTeamLimits } from "./TeamForm";
 
 const LOCAL_PROVIDERS: string[] = ["local"];
@@ -120,6 +124,9 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const [fleet, setFleet] = useState<FleetLimits | null>(null);
   const [draft, setDraft] = useState<AgentSettings | null>(null);
   const [team, setTeam] = useState<Team | null>(null);
+  const [ownerConfig, setOwnerConfig] = useState<OperatorConfigReply | null>(null);
+  const [hostConfig, setHostConfig] = useState<OperatorInstallReply | null>(null);
+  const [credentialStatus, setCredentialStatus] = useState<CredentialStatus | null>(null);
   const [tab, setTab] = useState<keyof typeof TABS>("agents");
   // Each local engine's own server lists its models, fetched once per page.
   const [models, setModels] = useState<Partial<Record<ModelProvider, ModelsReply>>>({});
@@ -150,6 +157,20 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   };
 
   useEffect(() => { load(null); }, []);
+  const reloadOther = () => {
+    begin();
+    Promise.all([api.operatorConfig(), api.operatorInstall(), api.credentialStatus()])
+      .then(([owner, host, credentials]) => {
+        setOwnerConfig(owner); setHostConfig(host); setCredentialStatus(credentials);
+        setNotice("Reloaded other configuration");
+      }).catch(fail).finally(() => setBusy(false));
+  };
+  useEffect(() => {
+    if (tab !== "other") return;
+    if (!ownerConfig) api.operatorConfig().then(setOwnerConfig).catch(fail);
+    if (!hostConfig) api.operatorInstall().then(setHostConfig).catch(fail);
+    if (!credentialStatus) api.credentialStatus().then(setCredentialStatus).catch(fail);
+  }, [tab]);
   const limits = useTeamLimits();  // after the settings read above, so it reuses that reply
 
   const draftLocal: LocalProvider | null = draft && isLocal(draft.engine.provider) ? draft.engine.provider : null;
@@ -212,11 +233,11 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
     (same?.getAttribute("aria-disabled") === "true" ? moveButtons.current[`${target.id}:${other}`] : same)?.focus();
   }, [settings, busy]);
 
-  const saveFleet = () => {
+  const saveFleet = (chosen?: FleetLimits, message = "Saved fleet settings") => {
     if (!settings || !fleet) return;
     begin();
-    api.saveSettings({ ...settings, fleet })
-      .then((reply) => accept(reply, draft?.id || null, "Saved fleet settings"))
+    api.saveSettings({ ...settings, fleet: chosen ?? fleet })
+      .then((reply) => accept(reply, draft?.id || null, message))
       .catch(fail).finally(() => setBusy(false));
   };
 
@@ -225,6 +246,22 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
     begin();
     api.saveSettings({ ...settings, team: chosen })
       .then((reply) => accept(reply, draft?.id || null, "Saved default team"))
+      .catch(fail).finally(() => setBusy(false));
+  };
+
+  const saveOwnerConfig = (chosen: OwnerConfig) => {
+    if (!ownerConfig) return;
+    begin();
+    api.saveOperatorConfig(chosen, ownerConfig.version)
+      .then((saved) => { setOwnerConfig(saved); setNotice("Saved owner settings; restart Vapula to apply"); })
+      .catch(fail).finally(() => setBusy(false));
+  };
+
+  const saveHostConfig = (chosen: Record<string, string>) => {
+    if (!hostConfig) return;
+    begin();
+    api.saveOperatorInstall(chosen, hostConfig.version)
+      .then((saved) => { setHostConfig(saved); setNotice("Saved host settings; run a guarded deploy to apply"); })
       .catch(fail).finally(() => setBusy(false));
   };
 
@@ -422,25 +459,20 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       <button onClick={() => saveTeam(shownTeam)} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save default team</button>
     </section> : tab === "other" ? <section aria-label="Other configuration" className="max-w-3xl space-y-5 p-5 text-sm text-slate-300">
-      <p>These settings cannot be changed on this page. Their source and apply step are shown below; saving another tab does not update them.</p>
-      <div className="space-y-2 rounded-2xl border border-white/10 p-4">
-        <h2 className="font-semibold text-white">Host and service settings</h2>
-        <p>Source: <code>controller/install.env</code> on the deploying machine (or <code>FLEET_INSTALL_CONFIG</code>).</p>
-        <p>Includes Gitea URL, broker upstream, Beads server and backup, search, worker network, browser exposure, shared skills and model defaults. Status: loaded by services at startup. Edit the file and run <code>controller/deploy.sh</code> to apply and verify it.</p>
-        <p><code>FLEET_OPENCODE_BASE_URL</code> and <code>FLEET_OPENCODE_MODEL</code> seed the first fleet settings file. After bootstrap, change the local endpoint on the Fleet tab and each agent’s model on the Agents tab for new jobs. Redeploy when the host service defaults also need to change.</p>
-      </div>
-      <div className="space-y-2 rounded-2xl border border-white/10 p-4">
-        <h2 className="font-semibold text-white">Owner access and job policy</h2>
-        <p>Source: <code>~/.config/vapula/config.json</code> on the host.</p>
-        <p>Includes owner password hash, repository list and new-repository owner, API clients, coordination, team job limits and MCP origins. Status: read when Vapula starts. Edit the file or use <code>python3 -m vapula.passwd</code> and <code>python3 -m vapula.apitoken</code> for credentials, then restart <code>vapula.service</code>.</p>
-        <p>Legacy <code>contacts</code> and <code>max_direct_workers</code> in this file only seed the first fleet settings file. Change agents and the direct worker limit in the UI after bootstrap.</p>
-      </div>
-      <div className="space-y-2 rounded-2xl border border-white/10 p-4">
-        <h2 className="font-semibold text-white">Scanner trust rules</h2>
-        <p>Source: <code>~/.config/agent-fleet/fleet-settings.json</code> on the host, under <code>fleet</code>.</p>
-        <p><code>trusted_labelers</code>, <code>repo_trusted_labelers</code> and <code>bot_grant_skip</code> are file-only settings. Status: read by the next scanner run. Edit the file with Vapula stopped to avoid overwriting a concurrent UI save, then restart Vapula and run the scanner.</p>
-      </div>
-      <p className="text-xs text-slate-400">For the full key list and install steps, see <code>controller/README.md</code> in the deployment checkout. Gitea tokens live in private host files; API client token hashes and callback secrets live in <code>config.json</code>. Keep secrets out of <code>install.env</code> and this page.</p>
+      <p>Save the values below here. The page shows which changes need a restart or deploy before they become active.</p>
+      <button type="button" onClick={reloadOther} disabled={busy}
+        className="rounded-xl border border-white/20 px-3 py-2 text-xs font-semibold text-white hover:border-violet-300/50 disabled:opacity-50">
+        Reload other configuration
+      </button>
+      {hostConfig ? <InstallSettings key={hostConfig.version} reply={hostConfig} busy={busy}
+        onSave={saveHostConfig} /> : <p role="status">Loading host settings…</p>}
+      {ownerConfig ? <OwnerConfigSettings key={ownerConfig.version} reply={ownerConfig} busy={busy}
+        onSave={saveOwnerConfig} /> : <p role="status">Loading owner settings…</p>}
+      <ScannerTrustSettings key={settings.version} fleet={fleet} busy={busy}
+        onSave={(updated) => saveFleet(updated, "Saved scanner trust rules")} />
+      {ownerConfig && credentialStatus && <CredentialSettings owner={ownerConfig} status={credentialStatus}
+        onSettings={setOwnerConfig} onStatus={setCredentialStatus} onError={fail} />}
+      <p className="text-xs text-slate-400">For the full key list and install steps, see <code>controller/README.md</code> in the deployment checkout. Keep secrets out of <code>install.env</code>.</p>
     </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
       <p className="text-sm text-slate-400">These values are saved in <code>fleet-settings.json</code> without a restart. Later worker launches and capacity decisions can use them in existing jobs too.</p>
       <div>
@@ -461,7 +493,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           onChange={(e) => setFleet({ ...fleet, local_endpoint: e.target.value })} />
         <FieldMessage error={error} field="fleet.local_endpoint" name="local_endpoint" />
       </div>
-      <button onClick={saveFleet} disabled={busy}
+      <button onClick={() => saveFleet()} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save fleet settings</button>
     </section>}
   </main>;
