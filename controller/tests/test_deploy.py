@@ -1512,6 +1512,30 @@ class DeployStampTests(unittest.TestCase):
         self.assertIn(head, log[stamp])
         self.assertGreater(stamp, self.index(log, "sudo sha256sum"))
         self.assertLess(stamp, self.index(log, "py_compile"))
+        final_stamp = [line for line in log if "DEPLOYED.json.tmp" in line][-1]
+        self.assertIn('"status": "active"', final_stamp)
+
+    def test_a_partial_deploy_records_active_and_staged_provenance(self):
+        result, log = self.deploy(before="a", after="b", workers="abc123", ok=False,
+                                  stamp=json.dumps({"commit": "old123456789", "branch": "master"}))
+        self.assertIn("deploy PARTIAL: restart pending for fleet-broker.service", result.stderr)
+        final_stamp = [line for line in log if "DEPLOYED.json.tmp" in line][-1]
+        self.assertIn('"status": "partial"', final_stamp)
+        self.assertIn('"commit": "old123456789"', final_stamp)
+        self.assertIn('"fleet-broker.service"', final_stamp)
+
+    def test_a_partial_deploy_refuses_subsequent_deploy_without_force(self):
+        partial_stamp = json.dumps({
+            "commit": "old123456789",
+            "branch": "master",
+            "status": "partial",
+            "staged": {"commit": "staged123456"},
+            "pending_restarts": ["fleet-broker.service"]
+        })
+        result, _ = self.deploy(stamp=partial_stamp, ok=False, args=())
+        self.assertIn("has a partial deploy pending restart for fleet-broker.service", result.stderr)
+        self.assertIn("running old12345678", result.stderr)
+        self.assertIn("staged staged1234", result.stderr)
 
 
 SYSBOX_FAKE_DOCKER = textwrap.dedent("""\
