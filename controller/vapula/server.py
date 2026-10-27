@@ -166,7 +166,29 @@ def _after(query):
 class App:
     def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None,
                  gitea_url="", settings_path=None, model_list=None, avatars_dir=None,
-                 frontier_models=None, resolve_coord_repo=None, coord_clock=time.time, handoff=None):
+                 frontier_models=None, resolve_coord_repo=None, coord_clock=time.time, handoff=None,
+                 exposure="local", public_origin=""):
+        if exposure not in ("local", "proxy", "legacy-lan"):
+            raise ValueError("invalid Vapula browser exposure")
+        origin = urlsplit(public_origin)
+        try:
+            origin.port  # raises for an invalid port
+        except ValueError:
+            raise ValueError("proxy exposure requires a valid HTTPS origin") from None
+        if exposure == "proxy" and (origin.scheme != "https" or not origin.netloc
+                                     or origin.path not in ("", "/") or origin.query or origin.fragment
+                                     or origin.username or origin.password):
+            raise ValueError("proxy exposure requires an HTTPS public origin")
+        if exposure != "proxy" and public_origin:
+            raise ValueError("public origin is only for proxy exposure")
+        self.exposure = exposure
+        if exposure == "proxy":
+            hostname = origin.hostname
+            host = f"[{hostname}]" if ":" in hostname else hostname
+            port = f":{origin.port}" if origin.port not in (None, 443) else ""
+            self.public_origin = f"https://{host}{port}"
+        else:
+            self.public_origin = ""
         self.cfg, self.store, self.engine, self.wake = cfg, store, engine, wake
         self.gitea_url = gitea_url
         self.settings_path = settings_path  # None: fleet_settings.default_path()
@@ -204,6 +226,9 @@ class App:
     def handle(self, method, path, headers, body):
         url = urlsplit(path)
         query = parse_qs(url.query)
+        refused = self.browser_proxy_refusal(url.path, headers)
+        if refused:
+            return refused
         if url.path == mcp.PATH:
             return self.mcp.handle(method, headers, body)
         if url.path == mcp.CoordinationServer.PATH:
@@ -269,6 +294,16 @@ class App:
                 except BadInput as exc:
                     return self._json(400, {"error": exc.message, "field": exc.field})
         return self._json(404, {"error": "not found"})
+
+    def browser_proxy_refusal(self, path, headers):
+        """Only browser routes use the reverse proxy's HTTPS assertion."""
+        if self.exposure != "proxy" or path.startswith("/api/v1/") or path in (
+                mcp.PATH, mcp.CoordinationServer.PATH):
+            return None
+        h = {k.lower(): v for k, v in headers.items()}
+        if h.get("host") != urlsplit(self.public_origin).netloc or h.get("x-forwarded-proto") != "https":
+            return self._json(403, {"error": "HTTPS proxy required"})
+        return None
 
     @staticmethod
     def _coord_model(model):
@@ -1054,7 +1089,8 @@ class App:
         """Reject cross-site simple POSTs: JSON content type and same-origin."""
         h = {k.lower(): v for k, v in headers.items()}
         origin = h.get("origin")
-        if origin and urlsplit(origin).netloc != (h.get("host") or ""):
+        expected = self.public_origin if self.exposure == "proxy" else f"http://{h.get('host') or ''}"
+        if origin and origin != expected:
             return self._json(403, {"error": "cross-origin request refused"})
         if not login and not (h.get("content-type") or "").lower().startswith("application/json"):
             return self._json(415, {"error": "Content-Type must be application/json"})
@@ -1076,7 +1112,8 @@ class App:
         token = secrets.token_urlsafe(32)
         self.sessions.add(token)
         return self._json(200, {"ok": True}, {
-            "Set-Cookie": f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/"})
+            "Set-Cookie": f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/"
+                          + ("; Secure" if self.exposure == "proxy" else "")})
 
     def _contacts(self, payload=None, query=None):
         self.frontier_models.warm()  # labels read the cache only; this fills it for the next call
@@ -2028,11 +2065,17 @@ def _user_text(event):
 
 
 def serve(app, host, port, on_ready=None):
+    if app.exposure != "legacy-lan" and host not in ("127.0.0.1", "::1", "localhost"):
+        raise ValueError("local and proxy browser profiles must bind loopback")
+
     class Handler(BaseHTTPRequestHandler):
         def _respond(self, method):
             url = urlsplit(self.path)
             match = re.fullmatch(r"/api/threads/([A-Za-z0-9_.-]+)/stream", url.path)
             if method == "GET" and match:
+                refused = app.browser_proxy_refusal(url.path, dict(self.headers))
+                if refused:
+                    return self._send(*refused)
                 return self._stream(match.group(1), url)
             try:
                 refused = app.precheck(method, self.path, dict(self.headers))

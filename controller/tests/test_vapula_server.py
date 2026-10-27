@@ -62,6 +62,47 @@ class ServerTests(unittest.TestCase):
         _, headers, _ = self.call("POST", "/login", {"password": "pw"}, auth=False)
         self.assertIn("HttpOnly", headers["Set-Cookie"])
         self.assertIn("SameSite=Strict", headers["Set-Cookie"])
+        self.assertNotIn("Secure", headers["Set-Cookie"])
+
+    def test_https_proxy_requires_expected_host_and_scheme_and_sets_secure_cookie(self):
+        app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=None,
+                         exposure="proxy", public_origin="https://vapula.example.test")
+        body = json.dumps({"password": "pw"}).encode()
+        good = {"Host": "vapula.example.test", "X-Forwarded-Proto": "https",
+                "Origin": "https://vapula.example.test"}
+        status, headers, _ = app.handle("POST", "/login", good, body)
+        self.assertEqual(status, 200)
+        self.assertIn("; Secure", headers["Set-Cookie"])
+        for change in ({"Host": "evil.example.test"}, {"X-Forwarded-Proto": "http"},
+                       {"Origin": "http://vapula.example.test"},
+                       {"Origin": "https://vapula.example.test:443"}):
+            with self.subTest(change=change):
+                status, _, _ = app.handle("POST", "/login", {**good, **change}, body)
+                self.assertEqual(status, 403)
+
+    def test_proxy_origin_uses_browser_normalized_host_and_default_port(self):
+        body = json.dumps({"password": "pw"}).encode()
+        headers = {"Host": "vapula.example.test", "X-Forwarded-Proto": "https",
+                   "Origin": "https://vapula.example.test"}
+        for configured in ("https://Vapula.Example.Test", "https://vapula.example.test:443"):
+            with self.subTest(configured=configured):
+                app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=None,
+                                 exposure="proxy", public_origin=configured)
+                self.assertEqual(app.handle("POST", "/login", headers, body)[0], 200)
+
+    def test_local_origin_requires_http_scheme(self):
+        body = json.dumps({"password": "pw"}).encode()
+        status, _, _ = self.app.handle("POST", "/login",
+                                       {"Host": "localhost:8800", "Origin": "https://localhost:8800"}, body)
+        self.assertEqual(status, 403)
+
+    def test_local_and_proxy_profiles_refuse_non_loopback_bind(self):
+        for exposure, origin in (("local", ""), ("proxy", "https://vapula.example.test")):
+            with self.subTest(exposure=exposure):
+                app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=None,
+                                 exposure=exposure, public_origin=origin)
+                with self.assertRaisesRegex(ValueError, "bind loopback"):
+                    server.serve(app, "0.0.0.0", 0)
 
     def test_header_names_are_case_insensitive(self):
         # Playwright's page.request and HTTP/2 proxies send lowercase header names.
@@ -865,6 +906,31 @@ class ServeConnectionTests(unittest.TestCase):
         cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),),
                      ("o/r",), config.hash_password("pw"), 2)
         self.app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None)
+
+    def test_proxy_http_listener_sets_secure_cookie_and_guards_stream(self):
+        self.app.exposure = "proxy"
+        self.app.public_origin = "https://vapula.example.test"
+        ready = []
+        threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", 0),
+                         kwargs={"on_ready": ready.append}, daemon=True).start()
+        while not ready:
+            time.sleep(.01)
+        self.addCleanup(ready[0].server_close)
+        self.addCleanup(ready[0].shutdown)
+        port = ready[0].server_port
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/login", json.dumps({"password": "pw"}),
+                     {"Host": "vapula.example.test", "X-Forwarded-Proto": "https",
+                      "Origin": "https://vapula.example.test"})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertIn("; Secure", response.getheader("Set-Cookie"))
+        response.read()
+        conn.request("GET", "/api/threads/x/stream", headers={"Host": "vapula.example.test"})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 403)
+        response.read()
+        conn.close()
 
     def test_a_full_accept_backlog_delays_requests_but_never_drops_one_unanswered(self):
         # The accept loop is held until every client has tried to connect, so

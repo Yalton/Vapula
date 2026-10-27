@@ -167,10 +167,11 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
     app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("VAPULA_UI"),
                      can_write=can_write_override(client), gitea_url=gitea_url,
                      model_list=models.ModelList(), resolve_coord_repo=client.canonical_repo,
-                     handoff=handoff)
+                     handoff=handoff, exposure=os.environ.get("VAPULA_EXPOSURE", "local"),
+                     public_origin=os.environ.get("VAPULA_PUBLIC_ORIGIN", ""))
     if handoff is not None:
         threading.Thread(target=_loop, args=("handoff", 2, wake, handoff.tick), daemon=True).start()
-    server.serve(app, os.environ.get("VAPULA_HOST", "0.0.0.0"),
+    server.serve(app, os.environ.get("VAPULA_HOST", "127.0.0.1"),
                  int(os.environ.get("VAPULA_PORT", "8800")))
 
 

@@ -84,6 +84,39 @@ the password later. A first install leaves the scanner and watchdog timers off
 until the bot token exists, so a new host never claims issues or posts to the
 ops repository before this step; `--start` turns them on with Vapula.
 
+## Browser access
+
+For a new install, set `VAPULA_EXPOSURE=local` and leave
+`VAPULA_PUBLIC_ORIGIN=` empty to use the UI on `http://127.0.0.1:8800`
+through a local browser or SSH tunnel. Vapula binds loopback in this mode.
+
+For access from other machines, set `VAPULA_EXPOSURE=proxy` and
+`VAPULA_PUBLIC_ORIGIN=https://vapula.example.net` in `install.env`, with a
+hostname and certificate you control. Run a TLS reverse proxy **on the same
+host** and forward only to `127.0.0.1:8800`. For example, a Caddy site block is:
+
+```caddyfile
+vapula.example.net {
+    reverse_proxy 127.0.0.1:8800 {
+        header_up Host {host}
+        header_up X-Forwarded-Proto https
+    }
+}
+```
+
+Vapula accepts browser requests in this profile only when `Host` matches
+`VAPULA_PUBLIC_ORIGIN` and `X-Forwarded-Proto` is `https`; state-changing
+requests with an `Origin` header must name that exact HTTPS origin. Login
+cookies have `HttpOnly`, `SameSite=Strict`, and `Secure`. The proxy must
+overwrite the forwarded protocol header, and the backend must stay on
+loopback so only local processes can send that header. Configure the proxy to
+reject unknown hostnames. The bearer-token job API has its own authentication
+and is not restricted by the browser origin check.
+
+`legacy-lan` keeps the existing devhost HTTP listener on all interfaces while
+it is migrated. It cannot be selected for a first install. Existing installs
+should move to `proxy` before exposing the UI outside their trusted LAN.
+
 ## History
 
 This code began as the staging area for OpenHands Agent Canvas, deployed to

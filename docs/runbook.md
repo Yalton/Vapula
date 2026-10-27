@@ -183,7 +183,8 @@ longer apply; the scanner reads its Gitea token on stdin from
 
 ## Security
 
-Vapula listens on `0.0.0.0:8800` across the LAN behind a password
+The existing devhost Vapula installation uses the `legacy-lan` profile and
+listens on `0.0.0.0:8800` across the LAN behind a password
 (`python3 -m vapula.passwd`). Workers never hold a subscription credential:
 the broker issues each frontier worker a grant that is revoked when it stops.
 Workers see only their own checkout and cannot reach each other.
