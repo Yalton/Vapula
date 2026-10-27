@@ -271,6 +271,21 @@ test("the fleet tab edits the one local endpoint and shows its error", async ({ 
   await expect(page.getByTestId("error-local_endpoint")).toHaveText("must be an http(s) URL with a host");
 });
 
+test("settings explains which changes save now and which need a deploy or restart", async ({ page }) => {
+  await openSettings(page);
+  await expect(page.getByText("Agent, fleet and default team changes save here for later work.", { exact: false })).toBeVisible();
+  await page.getByRole("tab", { name: "Fleet" }).click();
+  await expect(page.getByText("Later worker launches and capacity decisions", { exact: false })).toBeVisible();
+  await page.getByRole("tab", { name: "Other configuration" }).click();
+  const other = page.getByRole("region", { name: "Other configuration" });
+  await expect(other.getByText("controller/install.env", { exact: true })).toBeVisible();
+  await expect(other.getByText("Status: loaded by services at startup.", { exact: false })).toBeVisible();
+  await expect(other.getByText("~/.config/vapula/config.json", { exact: true })).toBeVisible();
+  await expect(other.getByText("Status: read when Vapula starts.", { exact: false })).toBeVisible();
+  await expect(other.getByText("trusted_labelers", { exact: true })).toBeVisible();
+  await expect(other.getByRole("button", { name: /save/i })).toHaveCount(0);
+});
+
 test("the ticket hint names both ticket tiers", async ({ page }) => {
   await editAnvil(page);
   await page.getByLabel("Engine").selectOption("claude-code/claude");

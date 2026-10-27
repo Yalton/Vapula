@@ -12,7 +12,7 @@ const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models
   "engine.fallback_model", "modes", "archived"];
 const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.usage_threshold", "fleet.local_endpoint"];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
-const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team" } as const;
+const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", other: "Other configuration" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
 const AVATAR_SIZE = 256;
 const input = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
@@ -301,6 +301,9 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             {TABS[name]}</button>)}
       </div>
     </header>
+    <p className="border-b border-white/8 px-5 py-3 text-xs text-slate-400">
+      Agent, fleet and default team changes save here for later work. They can also affect pending work in existing jobs. Host services, access and credentials are managed separately under Other configuration.
+    </p>
     {conflict && <div role="alert" className="flex items-center gap-3 border-b border-amber-300/20 bg-amber-300/10 px-5 py-3 text-sm text-amber-200">
       <span className="flex-1">{CONFLICT}</span>
       <button onClick={() => load(draft?.id || null)} className={button}>Reload</button>
@@ -418,7 +421,28 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       <TeamForm agents={contacts} value={shownTeam} onChange={setTeam} error={error} limits={limits} />
       <button onClick={() => saveTeam(shownTeam)} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save default team</button>
+    </section> : tab === "other" ? <section aria-label="Other configuration" className="max-w-3xl space-y-5 p-5 text-sm text-slate-300">
+      <p>These settings cannot be changed on this page. Their source and apply step are shown below; saving another tab does not update them.</p>
+      <div className="space-y-2 rounded-2xl border border-white/10 p-4">
+        <h2 className="font-semibold text-white">Host and service settings</h2>
+        <p>Source: <code>controller/install.env</code> on the deploying machine (or <code>FLEET_INSTALL_CONFIG</code>).</p>
+        <p>Includes Gitea URL, broker upstream, Beads server and backup, search, worker network, browser exposure, shared skills and model defaults. Status: loaded by services at startup. Edit the file and run <code>controller/deploy.sh</code> to apply and verify it.</p>
+        <p><code>FLEET_OPENCODE_BASE_URL</code> and <code>FLEET_OPENCODE_MODEL</code> seed the first fleet settings file. After bootstrap, change the local endpoint on the Fleet tab and each agent’s model on the Agents tab for new jobs. Redeploy when the host service defaults also need to change.</p>
+      </div>
+      <div className="space-y-2 rounded-2xl border border-white/10 p-4">
+        <h2 className="font-semibold text-white">Owner access and job policy</h2>
+        <p>Source: <code>~/.config/vapula/config.json</code> on the host.</p>
+        <p>Includes owner password hash, repository list and new-repository owner, API clients, coordination, team job limits and MCP origins. Status: read when Vapula starts. Edit the file or use <code>python3 -m vapula.passwd</code> and <code>python3 -m vapula.apitoken</code> for credentials, then restart <code>vapula.service</code>.</p>
+        <p>Legacy <code>contacts</code> and <code>max_direct_workers</code> in this file only seed the first fleet settings file. Change agents and the direct worker limit in the UI after bootstrap.</p>
+      </div>
+      <div className="space-y-2 rounded-2xl border border-white/10 p-4">
+        <h2 className="font-semibold text-white">Scanner trust rules</h2>
+        <p>Source: <code>~/.config/agent-fleet/fleet-settings.json</code> on the host, under <code>fleet</code>.</p>
+        <p><code>trusted_labelers</code>, <code>repo_trusted_labelers</code> and <code>bot_grant_skip</code> are file-only settings. Status: read by the next scanner run. Edit the file with Vapula stopped to avoid overwriting a concurrent UI save, then restart Vapula and run the scanner.</p>
+      </div>
+      <p className="text-xs text-slate-400">For the full key list and install steps, see <code>controller/README.md</code> in the deployment checkout. Gitea tokens live in private host files; API client token hashes and callback secrets live in <code>config.json</code>. Keep secrets out of <code>install.env</code> and this page.</p>
     </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
+      <p className="text-sm text-slate-400">These values are saved in <code>fleet-settings.json</code> without a restart. Later worker launches and capacity decisions can use them in existing jobs too.</p>
       <div>
         <label htmlFor="fleet-workers" className={label}>Direct worker limit</label>
         <input id="fleet-workers" type="number" min={1} max={16} className={input} value={fleet.max_direct_workers}

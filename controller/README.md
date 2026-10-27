@@ -148,9 +148,11 @@ later when the bot's repository access is ready.
 On the host, `systemctl --user status vapula fleet-broker` should show both
 services active, and `systemctl --user list-timers` should show the scanner
 and watchdog when enabled. Open the URL for the chosen profile and sign in.
-The Settings page should show a local OpenCode contact using the endpoint and
-model from `install.env`. If the endpoint is wrong, fix the install file and
-redeploy; the host also needs network access to it from `fleet-workers`.
+The Settings page should show a local OpenCode contact initially seeded with
+the endpoint and model from `install.env`. After bootstrap, change the endpoint
+on its Fleet tab and the model on its Agents tab for new jobs. The host also
+needs network access to that endpoint from `fleet-workers`. Change the install
+file and redeploy when the service defaults need to change too.
 
 Prepare a small scratch Gitea repository that the bot can write. Give it a
 passing test, a `.gitignore` for generated files, and a working CI check.
@@ -182,6 +184,35 @@ journal and issue/PR. The timer runs every 15 minutes; on the host, an
 operator can start `agent-fleet-scan.service` once to test immediately. Check
 `journalctl --user -u agent-fleet-scan.service -n 100 --no-pager` and the
 issue timeline. Do not use a production issue for this smoke.
+
+### Where to change settings after bootstrap
+
+The Settings page edits agent identities, engines and models, the default team,
+the direct worker limit, usage threshold and local endpoint. Vapula validates
+these changes and saves them in
+`~/.config/agent-fleet/fleet-settings.json`; later worker launches and capacity
+decisions use them without a restart, including within an existing team job.
+Already launched worker attempts keep their launch configuration. The page's Other
+configuration tab shows the file and apply step for settings outside the UI.
+
+| Setting | Source of truth after bootstrap | Apply step |
+| --- | --- | --- |
+| Agents, models, default team, direct worker limit, usage threshold, local endpoint | Settings page → `fleet-settings.json` | Save in UI; later worker launches and capacity decisions use the new values. |
+| Scanner `trusted_labelers`, `repo_trusted_labelers`, `bot_grant_skip` | `fleet-settings.json` under `fleet` (file-only) | Stop Vapula before editing to avoid a concurrent UI save; restart Vapula, then run the scanner. |
+| Deploy target, Gitea URL, catalog owners, operations repository, shared skills and Eyesol8 repositories | `controller/install.env` on the deploying machine, or `FLEET_INSTALL_CONFIG` | Redeploy with `controller/deploy.sh`; check the changed services. `FLEET_HOST` is used only by deploy. |
+| Broker upstream, model service defaults, search URL, Beads host and backup repository, Beelze tunnel, Docker bridge IP | Same install file | Redeploy; verify the affected service. `FLEET_OPENCODE_BASE_URL` and `FLEET_OPENCODE_MODEL` seed the first fleet settings file; later edits do not replace UI-saved agent values. |
+| Browser exposure and public HTTPS origin | Same install file (`VAPULA_EXPOSURE`, `VAPULA_PUBLIC_ORIGIN`) | Redeploy and check the [browser access profile](#browser-access). |
+| Repository list, new-repository owner, API client policy, coordination, team job limits, MCP origins and `public_url` | `~/.config/vapula/config.json` on the host | Edit the file and restart `vapula.service`. |
+| Owner password | `password_scrypt` in `config.json` | Run `python3 -m vapula.passwd` on the host, then restart `vapula.service`. |
+| Job API tokens and callback signing secrets | API client entries in `config.json`; the token is shown only when minted | Run `python3 -m vapula.apitoken` on the host, then restart `vapula.service`. |
+| Fleet scanner and watchdog Gitea token | `~/.config/agent-fleet/gitea-token` (private file) | Rotate that credential in Gitea and this file, then restart the affected services. |
+| Vapula Gitea token | `~/.config/vapula/gitea-token` (private file) | Rotate that credential in Gitea and this file, then restart `vapula.service`. Bootstrap can use a separate Vapula token; update both files only if they intentionally share one. |
+
+`contacts` and `max_direct_workers` in `config.json` are bootstrap inputs only;
+once `fleet-settings.json` exists, use the UI. Values in the install file are
+service defaults or deployment inputs, so the local endpoint and model have
+one active source for a new Vapula job: the saved fleet settings. Keep tokens
+out of `install.env` and the Settings page.
 
 ### Optional services and profiles
 
