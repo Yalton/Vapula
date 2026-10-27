@@ -38,6 +38,22 @@ FAKE_SSH = textwrap.dedent("""\
     if "DEPLOYED.json" in command and command.lstrip().startswith("cat "):
         print(os.environ.get("FAKE_STAMP", ""))
         sys.exit(0)
+    if "install-ui-managed" in command:
+        print("yes" if os.environ.get("FAKE_UI_INSTALL") else "no")
+        sys.exit(0)
+    if "install.env.pending" in command and "then echo pending" in command:
+        print("pending" if os.environ.get("FAKE_UI_INSTALL") else "active")
+        sys.exit(0)
+    if command.strip() == "cat $HOME/.config/agent-fleet/install.env.pending":
+        print(os.environ.get("FAKE_UI_INSTALL", ""))
+        sys.exit(0)
+    if command.strip() == "cat $HOME/.config/agent-fleet/install.env":
+        print(os.environ.get("FAKE_UI_INSTALL", ""))
+        sys.exit(0)
+    if "-m vapula.operator_install promote" in command:
+        print("yes" if os.environ.get("FAKE_UI_INSTALL") and
+              os.environ["FAKE_BEFORE"] != os.environ["FAKE_AFTER"] else "no")
+        sys.exit(0)
     if command.startswith("if [ -e ") and "/controller ]" in command:
         print(os.environ.get("FAKE_INSTALLED", "no"))
         sys.exit(0)
@@ -250,7 +266,7 @@ class DeployTests(unittest.TestCase):
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
                pin_fails=False, pinned_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None,
                args=("--force",), stamp=None, migrate_home=None, sysbox_state=None, sysbox_rc=0,
-               installed="no", install_config=None, host_tools="tools:"):
+               installed="no", install_config=None, host_tools="tools:", ui_install=None):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             # The snapshot never holds the developer's own controller/install.env
@@ -312,6 +328,8 @@ class DeployTests(unittest.TestCase):
                    **({} if stamp is None else {"FAKE_STAMP": stamp}),
                    **({} if sysbox_state is None else {"FAKE_SYSBOX_STATE": sysbox_state}),
                    "FAKE_SYSBOX_RC": str(sysbox_rc), "FAKE_INSTALLED": installed,
+                   **({} if ui_install is None else {"FAKE_UI_INSTALL": ui_install.replace(
+                       "https://gitea.example.net/acme/Eyesol8.git", eyesol8_url)}),
                    **({} if install_config is None else {"FLEET_INSTALL_CONFIG": str(config_path)}),
                    **migrate_env,
                    **beads_env, **io_env}
@@ -780,15 +798,17 @@ class DeployTests(unittest.TestCase):
         prints = [i for i, line in enumerate(log) if "| sha256sum" in line]
         self.assertEqual(len(prints), 2)
         command = log[prints[0]]
-        self.assertEqual(command, log[prints[1]])
-        self.assertTrue(command.startswith("sudo sha256sum "))
+        self.assertEqual(command.replace("'before'", "'phase'"),
+                         log[prints[1]].replace("'after'", "'phase'"))
+        self.assertIn("sudo sha256sum ", command)
         for path in ("/controller/broker/service.py", "/controller/fleet/subscription.py",
                      "/controller/fleet/__init__.py", "$HOME/.config/systemd/user/fleet-broker.service"):
             self.assertIn(path, command)
         self.assertNotIn("/controller/vapula/", command)
         self.assertNotIn("/controller/fleet/isolation.py", command)
         # A missing file must change the digest, not vanish from it.
-        self.assertIn("2>&1 | sha256sum", command)
+        self.assertIn("2>&1;", command)
+        self.assertIn("} | sha256sum", command)
         self.assertLess(prints[0], self.index(log, "/controller.tar"))
         self.assertGreater(prints[1], self.index(log, "enable --now fleet-broker.service"))
 
@@ -1278,6 +1298,26 @@ FLEET_BEELZE_TUNNEL_HOST=
 class DeployInstallConfigTests(unittest.TestCase):
     deploy = DeployTests.deploy
 
+    def test_ui_managed_host_values_survive_a_later_deploy(self):
+        ui_values = (NEW_HOST_CONFIG.replace("GITEA_URL=https://gitea.example.net",
+                                             "GITEA_URL=https://ui-gitea.example.net")
+                     .replace("FLEET_DOCKER_HOST_IP=172.31.0.1", "FLEET_DOCKER_HOST_IP=172.29.0.1"))
+        result, log = self.deploy(install_config=NEW_HOST_CONFIG, ui_install=ui_values)
+        self.assertIn("using UI-managed host install values", result.stdout)
+        catalog = next(line for line in log if "restart fleet-catalog.service" in line)
+        self.assertIn("172.29.0.1:8792", catalog)
+        self.assertNotIn("172.31.0.1", catalog)
+        self.assertIn("broker changed; restarted", result.stdout)
+        self.assertTrue(any("-m vapula.operator_install finalize" in line for line in log))
+
+    def test_unchanged_ui_managed_values_leave_broker_running(self):
+        result, log = self.deploy(install_config=NEW_HOST_CONFIG, ui_install=NEW_HOST_CONFIG,
+                                  before="same", after="same")
+        self.assertIn("broker unchanged; not restarted", result.stdout)
+        self.assertFalse(any("restart fleet-broker.service" in line and "docker ps" in line for line in log))
+        fingerprint = (SRC / "deploy.sh").read_text()
+        self.assertIn("sudo sha256sum \\$env_file 2>&1 | cut -d' ' -f1", fingerprint)
+
     def test_a_new_host_gets_its_own_values_everywhere(self):
         # The fake Eyesol8 repository stands in for the configured one.
         config = "\n".join(line for line in NEW_HOST_CONFIG.splitlines() if "EYESOL8" not in line)
@@ -1286,7 +1326,7 @@ class DeployInstallConfigTests(unittest.TestCase):
         self.assertIn("cat > $HOME/.config/agent-fleet/install.env.tmp", shipped)
         check = next(line for line in log if "check-host" in line)
         self.assertIn("install.env.tmp", check)  # checked before it replaces the live file
-        self.assertTrue(any("mv install.env.tmp install.env" in line for line in log), log)
+        self.assertTrue(any("-m vapula.operator_install promote" in line for line in log), log)
         catalog = next(line for line in log if "restart fleet-catalog.service" in line)
         self.assertIn("http://172.31.0.1:8792/health", catalog)
         self.assertIn("FLEET_CATALOG_URL=http://172.31.0.1:8792", catalog)
@@ -1304,7 +1344,7 @@ class DeployInstallConfigTests(unittest.TestCase):
         _, log = self.deploy()
         check = next(i for i, line in enumerate(log) if "fleet.install_config check-host" in line)
         shipped = next(i for i, line in enumerate(log) if "install.env.tmp" in line)
-        live = next(i for i, line in enumerate(log) if "mv install.env.tmp install.env" in line)
+        live = next(i for i, line in enumerate(log) if "-m vapula.operator_install promote" in line)
         self.assertLess(shipped, check)
         self.assertLess(check, live)
         self.assertLess(check, next(i for i, line in enumerate(log) if "docker build" in line))
@@ -1319,8 +1359,8 @@ class DeployInstallConfigTests(unittest.TestCase):
 
     def test_a_changed_configuration_restarts_the_broker_and_beads_server(self):
         deploy = (SRC / "deploy.sh").read_text()
-        self.assertIn("broker_unit='$HOME/.config/systemd/user/fleet-broker.service "
-                      "$HOME/.config/agent-fleet/install.env'", deploy)
+        self.assertIn("broker_unit='$HOME/.config/systemd/user/fleet-broker.service'", deploy)
+        self.assertIn("install.env.applied", deploy)
         self.assertIn("if [ '${install_changed}' = yes ] && systemctl --user is-active --quiet beads-dolt.service",
                       deploy)
 

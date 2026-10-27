@@ -15,8 +15,8 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import broker_client
-from fleet import settings as fleet_settings
-from vapula import agents, config, models, server
+from fleet import install_config, settings as fleet_settings
+from vapula import agents, config, models, operator_config, operator_install, operator_tokens, server
 from vapula.config import ApiClient
 from vapula.store import Store
 from settings_fixture import sample, write_settings
@@ -74,6 +74,191 @@ class SettingsApiCase(unittest.TestCase):
 
 
 class ReadAndSaveTests(SettingsApiCase):
+    def test_password_rotation_is_secure_validated_and_never_returned(self):
+        path = Path(self.dir.name) / "config.json"
+        path.write_text(json.dumps({"repos": ["o/r"], "password_scrypt": config.hash_password("pw")}))
+        self.app.operator_config_path = path
+        self.app.operator_config_loaded_version = operator_config.view(path)["version"]
+        first = self.call("GET", "/api/operator-config")[1]
+        self.app.exposure = "legacy-lan"
+        status, body = self.call("POST", "/api/operator-credentials", {
+            "kind": "password", "version": first["version"], "current_password": "pw",
+            "new_password": "better-secret"})
+        self.assertEqual((status, body["error"]),
+                         (403, "secret changes require the HTTPS proxy or loopback-only mode"))
+        self.app.exposure = "local"
+        status, body = self.call("POST", "/api/operator-credentials", {
+            "kind": "password", "version": first["version"], "current_password": "wrong",
+            "new_password": "better-secret"})
+        self.assertEqual(status, 400)
+        self.assertTrue(config.check_password(json.loads(path.read_text())["password_scrypt"], "pw"))
+        status, body = self.call("POST", "/api/operator-credentials", {
+            "kind": "password", "version": first["version"], "current_password": "pw",
+            "new_password": "better-secret"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["settings"]["pending_restart"])
+        self.assertNotIn("better-secret", json.dumps(body))
+        self.assertTrue(config.check_password(json.loads(path.read_text())["password_scrypt"], "better-secret"))
+
+    def test_api_client_mint_returns_token_once_and_preserves_secret_hash(self):
+        path = Path(self.dir.name) / "config.json"
+        path.write_text(json.dumps({"repos": ["o/r"], "password_scrypt": config.hash_password("pw")}))
+        self.app.operator_config_path = path
+        first = operator_config.view(path)
+        status, body = self.call("POST", "/api/operator-credentials", {
+            "kind": "api-client", "version": first["version"],
+            "spec": {"name": "new-client", "contacts": ["codex"], "repos": ["o/*"]}})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["token"].startswith("vap_"))
+        self.assertTrue(body["callback_secret"])
+        stored = json.loads(path.read_text())["api_clients"][0]
+        self.assertEqual(stored["token_sha256"], hashlib.sha256(body["token"].encode()).hexdigest())
+        self.assertNotIn(body["token"], json.dumps(body["settings"]))
+        self.assertNotIn("callback_secret", json.dumps(body["settings"]))
+        status, stale = self.call("POST", "/api/operator-credentials", {
+            "kind": "api-client", "version": first["version"], "spec": {"name": "new-client"}})
+        self.assertEqual(status, 409)
+
+    def test_gitea_token_rotation_validates_before_atomic_replace(self):
+        path = Path(self.dir.name) / "bot-token"
+        path.write_text("old-token\n")
+        self.app.operator_token_paths = {"fleet": path}
+        self.app.gitea_url = "https://gitea.example.test"
+        version = operator_tokens.version(path)
+        with patch.object(operator_tokens.bootstrap, "check_gitea", return_value="bot") as checked:
+            status, body = self.call("POST", "/api/operator-credentials", {
+                "kind": "fleet", "version": version, "token": "new-token"})
+        self.assertEqual(status, 200)
+        checked.assert_called_once_with("https://gitea.example.test", "new-token")
+        self.assertEqual(path.read_text(), "new-token\n")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("new-token", json.dumps(body))
+
+    def test_gitea_token_error_does_not_reflect_supplied_secret(self):
+        path = Path(self.dir.name) / "bot-token"
+        path.write_text("old-token\n")
+        self.app.operator_token_paths = {"fleet": path}
+        token = "secret-token\nheader-injection"
+        status, body = self.call("POST", "/api/operator-credentials", {
+            "kind": "fleet", "version": operator_tokens.version(path), "token": token})
+        self.assertEqual(status, 400)
+        self.assertNotIn("secret-token", json.dumps(body))
+        self.assertEqual(path.read_text(), "old-token\n")
+        with patch.object(operator_tokens.bootstrap, "check_gitea",
+                          side_effect=SystemExit("Authorization: token secret-token")):
+            status, body = self.call("POST", "/api/operator-credentials", {
+                "kind": "fleet", "version": operator_tokens.version(path), "token": "secret-token"})
+        self.assertEqual(status, 400)
+        self.assertNotIn("secret-token", json.dumps(body))
+
+    def test_host_install_save_validates_and_remains_the_next_deploy_source(self):
+        path = Path(self.dir.name) / "install.env"
+        path.write_text(install_config.render(install_config.host_env(install_config.resolve({}))))
+        self.app.operator_install_path = path
+        status, body = self.call("GET", "/api/operator-install")
+        self.assertEqual(status, 200)
+        changed = {**body["values"], "GITEA_URL": "https://new.example.test"}
+        status, saved = self.call("PUT", "/api/operator-install",
+                                  {"version": body["version"], "values": changed})
+        self.assertEqual(status, 200)
+        self.assertTrue(operator_install.marker(path).exists())
+        self.assertEqual(saved["values"]["GITEA_URL"], "https://new.example.test")
+        self.assertTrue(saved["pending_deploy"])
+        self.assertNotIn("GITEA_URL=https://new.example.test", path.read_text())
+        self.assertIn("GITEA_URL=https://new.example.test", operator_install.pending(path).read_text())
+        status, _ = self.call("PUT", "/api/operator-install",
+                              {"version": body["version"], "values": changed})
+        self.assertEqual(status, 409)
+        invalid = {**saved["values"], "GITEA_URL": "ftp://wrong.example.test"}
+        status, refused = self.call("PUT", "/api/operator-install",
+                                    {"version": saved["version"], "values": invalid})
+        self.assertEqual(status, 400)
+        self.assertIn("GITEA_URL", refused["error"])
+        self.assertIn("GITEA_URL=https://new.example.test", operator_install.pending(path).read_text())
+
+        candidate = Path(self.dir.name) / "install.env.tmp"
+        candidate.write_bytes(operator_install.pending(path).read_bytes())
+        with self.assertRaises(operator_install.OperatorInstallConflict):
+            operator_install.promote(path, "yes", "pending", body["version"], candidate)
+        self.assertTrue(candidate.exists())
+        newer = operator_install.save(path, {**saved["values"], "GITEA_URL": "https://later.example.test"},
+                                      saved["version"])
+        with self.assertRaises(operator_install.OperatorInstallConflict):
+            operator_install.promote(path, "yes", "pending", saved["version"], candidate)
+        self.assertIn("GITEA_URL=https://later.example.test", operator_install.pending(path).read_text())
+        candidate.write_bytes(operator_install.pending(path).read_bytes())
+        self.assertEqual(operator_install.promote(path, "yes", "pending", newer["version"], candidate), "yes")
+        self.assertTrue(operator_install.applied(path).exists())
+        self.assertTrue(operator_install.pending(path).exists())
+        operator_install.finalize(path, "yes", "pending", newer["version"])
+        self.assertFalse(operator_install.pending(path).exists())
+        self.assertEqual(operator_install.applied(path).read_bytes(), path.read_bytes())
+
+    def test_owner_client_permission_removal_uses_config_defaults(self):
+        path = Path(self.dir.name) / "config.json"
+        token = "a" * 64
+        path.write_text(json.dumps({"repos": ["o/r"], "password_scrypt": config.hash_password("pw"),
+                                    "api_clients": [{"name": "client", "token_sha256": token,
+                                                     "may_merge_review": True, "may_create_repo": True,
+                                                     "callback_hosts": ["allowed.example"],
+                                                     "contacts": ["codex"], "repos": ["o/*"]}]}))
+        self.app.operator_config_path = path
+        first = operator_config.view(path)
+        clients = [{"name": "client", "contacts": ["codex"], "repos": ["o/*"]}]
+        document = {**first["config"], "api_clients": clients}
+        status, _ = self.call("PUT", "/api/operator-config", {
+            "version": first["version"], "config": document})
+        self.assertEqual(status, 200)
+        stored = json.loads(path.read_text())["api_clients"][0]
+        self.assertEqual(stored["token_sha256"], token)
+        for key in ("may_merge_review", "may_create_repo", "callback_hosts"):
+            self.assertNotIn(key, stored)
+
+    def test_browser_save_after_deploy_promotion_remains_pending(self):
+        path = Path(self.dir.name) / "install.env"
+        path.write_text(install_config.render(install_config.host_env(install_config.resolve({}))))
+        first = operator_install.view(path)
+        changed = operator_install.save(path, {**first["values"], "GITEA_URL": "https://one.example.test"},
+                                        first["version"])
+        candidate = Path(self.dir.name) / "install.env.tmp"
+        candidate.write_bytes(operator_install.pending(path).read_bytes())
+        operator_install.promote(path, "yes", "pending", changed["version"], candidate)
+        newer = operator_install.save(path, {**changed["values"], "GITEA_URL": "https://two.example.test"},
+                                      changed["version"])
+        operator_install.finalize(path, "yes", "pending", changed["version"])
+        self.assertEqual(operator_install.view(path)["version"], newer["version"])
+        self.assertTrue(operator_install.view(path)["pending_deploy"])
+        self.assertIn("GITEA_URL=https://one.example.test", operator_install.applied(path).read_text())
+        self.assertIn("GITEA_URL=https://two.example.test", operator_install.pending(path).read_text())
+
+    def test_owner_configuration_save_is_validated_versioned_and_pending_restart(self):
+        path = Path(self.dir.name) / "config.json"
+        secret = config.hash_password("pw")
+        path.write_text(json.dumps({"repos": ["o/r"], "password_scrypt": secret,
+                                    "api_clients": [], "new_repo_org": "o"}))
+        self.app.operator_config_path = path
+        self.app.operator_config_loaded_version = operator_config.view(path)["version"]
+        status, body = self.call("GET", "/api/operator-config")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["config"]["repos"], ["o/r"])
+        self.assertNotIn("password_scrypt", json.dumps(body))
+        edited = {**body["config"], "repos": ["o/r", "o/new"]}
+        status, saved = self.call("PUT", "/api/operator-config",
+                                  {"version": body["version"], "config": edited})
+        self.assertEqual(status, 200)
+        self.assertTrue(saved["pending_restart"])
+        self.assertEqual(json.loads(path.read_text())["password_scrypt"], secret)
+        self.assertEqual(saved["config"]["repos"], ["o/r", "o/new"])
+        status, stale = self.call("PUT", "/api/operator-config",
+                                  {"version": body["version"], "config": edited})
+        self.assertEqual(status, 409)
+        invalid = {**saved["config"], "repos": ["not-a-repo"]}
+        status, refused = self.call("PUT", "/api/operator-config",
+                                    {"version": saved["version"], "config": invalid})
+        self.assertEqual(status, 400)
+        self.assertIn("repos", refused["error"])
+        self.assertEqual(json.loads(path.read_text())["repos"], ["o/r", "o/new"])
+
     def test_get_returns_the_settings(self):
         status, body = self.call("GET", "/api/settings")
         self.assertEqual(status, 200)

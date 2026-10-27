@@ -15,6 +15,9 @@ root, port = resolve(os.environ, here)                 # default: /tmp/claude-<u
 root.mkdir(parents=True, exist_ok=True)
 sys.path.insert(0, str(devhost))
 from vapula import config  # noqa: E402
+from fleet import install_config  # noqa: E402
+
+(root / "install.env").write_text(install_config.render(install_config.host_env(install_config.resolve({}))))
 
 (root / "config.json").write_text(json.dumps({
     "contacts": [
@@ -419,6 +422,7 @@ fake_docker.chmod(0o755)
 
 os.environ.update({
     "VAPULA_CONFIG": str(root / "config.json"),
+    "VAPULA_INSTALL_ENV": str(root / "install.env"),
     "VAPULA_DB": str(root / "vapula.db"),
     "FLEET_GITEA_TOKEN_FILE": str(root / "token"),
     "FLEET_WORKSPACE_ROOT": str(root / "ws"),

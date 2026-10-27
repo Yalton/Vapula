@@ -126,6 +126,18 @@ export type FleetLimits = {
 };
 /** The settings document; its version rides inside and is also sent at the top level of a save. */
 export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits; team: Team | null };
+export type OwnerConfig = { repos: string[]; new_repo_org: string; public_url: string;
+  team: Record<string, number>; mcp_origins: string[]; api_clients: Record<string, unknown>[];
+  coordination: { enabled: boolean; heartbeat_seconds: number; lease_seconds: number;
+    principals: Record<string, unknown>[] } };
+export type OperatorConfigReply = { config: OwnerConfig; version: string; pending_restart: boolean;
+  api_clients: string[]; coordination_enabled: boolean; password_configured: boolean;
+  team_defaults: Record<string, number | null> };
+export type OperatorInstallReply = { values: Record<string, string>; version: string;
+  pending_deploy: boolean; fields: Record<string, string> };
+export type CredentialStatus = { editable: boolean; gitea: Record<string, { configured: boolean; version: string | null }> };
+export type CredentialReply = { settings?: OperatorConfigReply; token?: string; callback_secret?: string | null;
+  configured?: boolean; version?: string; login?: string; pending_restart?: boolean };
 /** What the server enforces on a team job (LIMITS in vapula/server.py), sent beside the settings. */
 export type TeamLimits = { repos: number; builders: number; max_parallel: number; instruction_length: number };
 /** Used until GET /api/settings answers, or when it carries no limits (a server from before they were sent). */
@@ -198,6 +210,15 @@ export const api = {
   deleteThread: (id: string) => call<{ ok: true }>(`/api/threads/${id}`, { method: "DELETE" }),
   settings: () => settingsReply().then((reply) => reply.settings),
   settingsDetail: () => settingsReply(),
+  operatorConfig: () => call<OperatorConfigReply>("/api/operator-config"),
+  saveOperatorConfig: (config: OwnerConfig, version: string) =>
+    call<OperatorConfigReply>("/api/operator-config", { method: "PUT", body: JSON.stringify({ config, version }) }),
+  operatorInstall: () => call<OperatorInstallReply>("/api/operator-install"),
+  saveOperatorInstall: (values: Record<string, string>, version: string) =>
+    call<OperatorInstallReply>("/api/operator-install", { method: "PUT", body: JSON.stringify({ values, version }) }),
+  credentialStatus: () => call<CredentialStatus>("/api/operator-credentials"),
+  credentialAction: (action: Record<string, unknown>) =>
+    call<CredentialReply>("/api/operator-credentials", { method: "POST", body: JSON.stringify(action) }),
   // warnings: models the credential broker would refuse; the save went through regardless.
   saveSettings: (settings: FleetSettings) =>
     call<{ settings: FleetSettings; version: number; warnings?: { field: string; message: string }[] }>("/api/settings",

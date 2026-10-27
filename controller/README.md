@@ -152,7 +152,8 @@ The Settings page should show a local OpenCode contact initially seeded with
 the endpoint and model from `install.env`. After bootstrap, change the endpoint
 on its Fleet tab and the model on its Agents tab for new jobs. The host also
 needs network access to that endpoint from `fleet-workers`. Change the install
-file and redeploy when the service defaults need to change too.
+settings on the Other configuration tab and redeploy when the service defaults
+need to change too.
 
 Prepare a small scratch Gitea repository that the bot can write. Give it a
 passing test, a `.gitignore` for generated files, and a working CI check.
@@ -188,31 +189,35 @@ issue timeline. Do not use a production issue for this smoke.
 ### Where to change settings after bootstrap
 
 The Settings page edits agent identities, engines and models, the default team,
-the direct worker limit, usage threshold and local endpoint. Vapula validates
+the direct worker limit, usage threshold, local endpoint and scanner trust rules. Vapula validates
 these changes and saves them in
 `~/.config/agent-fleet/fleet-settings.json`; later worker launches and capacity
 decisions use them without a restart, including within an existing team job.
-Already launched worker attempts keep their launch configuration. The page's Other
-configuration tab shows the file and apply step for settings outside the UI.
+Already launched worker attempts keep their launch configuration. The Other
+configuration tab also edits host and owner settings, and reports when a deploy
+or restart is still needed.
 
 | Setting | Source of truth after bootstrap | Apply step |
 | --- | --- | --- |
 | Agents, models, default team, direct worker limit, usage threshold, local endpoint | Settings page → `fleet-settings.json` | Save in UI; later worker launches and capacity decisions use the new values. |
-| Scanner `trusted_labelers`, `repo_trusted_labelers`, `bot_grant_skip` | `fleet-settings.json` under `fleet` (file-only) | Stop Vapula before editing to avoid a concurrent UI save; restart Vapula, then run the scanner. |
-| Deploy target, Gitea URL, catalog owners, operations repository, shared skills and Eyesol8 repositories | `controller/install.env` on the deploying machine, or `FLEET_INSTALL_CONFIG` | Redeploy with `controller/deploy.sh`; check the changed services. `FLEET_HOST` is used only by deploy. |
-| Broker upstream, model service defaults, search URL, Beads host and backup repository, Beelze tunnel, Docker bridge IP | Same install file | Redeploy; verify the affected service. `FLEET_OPENCODE_BASE_URL` and `FLEET_OPENCODE_MODEL` seed the first fleet settings file; later edits do not replace UI-saved agent values. |
-| Browser exposure and public HTTPS origin | Same install file (`VAPULA_EXPOSURE`, `VAPULA_PUBLIC_ORIGIN`) | Redeploy and check the [browser access profile](#browser-access). |
-| Repository list, new-repository owner, API client policy, coordination, team job limits, MCP origins and `public_url` | `~/.config/vapula/config.json` on the host | Edit the file and restart `vapula.service`. |
-| Owner password | `password_scrypt` in `config.json` | Run `python3 -m vapula.passwd` on the host, then restart `vapula.service`. |
-| Job API tokens and callback signing secrets | API client entries in `config.json`; the token is shown only when minted | Run `python3 -m vapula.apitoken` on the host, then restart `vapula.service`. |
-| Fleet scanner and watchdog Gitea token | `~/.config/agent-fleet/gitea-token` (private file) | Rotate that credential in Gitea and this file, then restart the affected services. |
-| Vapula Gitea token | `~/.config/vapula/gitea-token` (private file) | Rotate that credential in Gitea and this file, then restart `vapula.service`. Bootstrap can use a separate Vapula token; update both files only if they intentionally share one. |
+| Scanner `trusted_labelers`, `repo_trusted_labelers`, `bot_grant_skip` | Settings page → `fleet-settings.json` under `fleet` | Save in the Other configuration tab; the next scanner run reads the new rules. Leave the built-in bot grant exclusions enabled unless you explicitly mean to replace them. |
+| Deploy destination (`FLEET_HOST`) | `controller/install.env` on the deploying machine, or `FLEET_INSTALL_CONFIG` | Choose the target when running `controller/deploy.sh`; the running host cannot change its own deploy destination. |
+| Gitea URL, catalog/ops repositories, broker upstream, model service defaults, search, Beads host/backup, skills, Eyesol8, Beelze, Docker bridge and browser exposure/origin | Settings page → `~/.config/agent-fleet/install.env.pending` on the host after the first UI save | Save in Other configuration, then run the guarded `controller/deploy.sh` and verify affected services. A marker makes later deploys read the UI-managed host values, so an older deploy-machine file cannot silently replace them. |
+| Repository list, new-repository owner, API client policy, coordination, team job limits, MCP origins and `public_url` | Settings page → `~/.config/vapula/config.json` on the host | Save in Other configuration, then restart `vapula.service`; the page shows pending restart until that happens. |
+| Owner password | Settings page → `password_scrypt` in `config.json` | Rotate under Credentials, then restart `vapula.service`. |
+| Job API and coordination tokens, callback signing secrets | Settings page → entries in `config.json`; new values are shown once | Create or rotate under Credentials, then restart `vapula.service`. |
+| Fleet scanner and watchdog Gitea token | Settings page → `~/.config/agent-fleet/gitea-token` (private file) | Rotate under Credentials, then restart affected services. |
+| Vapula Gitea token | Settings page → `~/.config/vapula/gitea-token` (private file) | Rotate under Credentials, then restart `vapula.service`. Bootstrap may use a separate token; rotate each identity independently. |
 
 `contacts` and `max_direct_workers` in `config.json` are bootstrap inputs only;
-once `fleet-settings.json` exists, use the UI. Values in the install file are
-service defaults or deployment inputs, so the local endpoint and model have
-one active source for a new Vapula job: the saved fleet settings. Keep tokens
-out of `install.env` and the Settings page.
+once `fleet-settings.json` exists, use the UI. `FLEET_OPENCODE_BASE_URL` and
+`FLEET_OPENCODE_MODEL` seed the first fleet settings file; later host edits do
+not replace UI-saved agent settings. Credential controls require the HTTPS proxy
+profile or loopback-only browser mode; the existing LAN HTTP profile refuses
+secret changes. Tokens are never put in `install.env` or returned by a settings
+read. A save of host values changes the file before the guarded deploy applies
+it, and a save of owner policy changes `config.json` before restart; inspect
+the pending status on the page rather than assuming it is live.
 
 ### Optional services and profiles
 
@@ -275,8 +280,12 @@ permissions while those units are stopped:
 tar -C "$HOME" -xzf PATH/TO/vapula-backup.tar.gz
 ```
 
-If the host addresses or model service changed, adjust `install.env` and
-redeploy before starting Vapula. Start Vapula before re-enabling the timers;
+If the host addresses or model service changed, update the restored
+`~/.config/agent-fleet/install.env.pending` when present, or the restored
+`~/.config/agent-fleet/install.env` when the `install-ui-managed` marker exists.
+Keep the services stopped, validate the edited file with the install
+configuration checker, then redeploy. On a clean restore without the marker, edit the
+install file on the deploying machine. Start Vapula before re-enabling the timers;
 check the owner login, prior threads, bot access and one scratch job before
 resuming normal intake. Do not assume a snapshot taken while workers were
 active can reattach their containers or checkouts; settle those jobs first.

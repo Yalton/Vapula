@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import maintenance_view, project, server_beads, usage, view_registry
-from vapula import avatars, capacity, config, jobs, maintenance_repos, mcp, models, spec_uploads, team, team_messages, tickets
+from vapula import avatars, capacity, config, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
 from vapula.store import TEAM_FINISHED, JobLimit, Store
 
@@ -167,7 +167,8 @@ class App:
     def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None,
                  gitea_url="", settings_path=None, model_list=None, avatars_dir=None,
                  frontier_models=None, resolve_coord_repo=None, coord_clock=time.time, handoff=None,
-                 exposure="local", public_origin=""):
+                 exposure="local", public_origin="", operator_config_path=None, operator_install_path=None,
+                 operator_token_paths=None, browser_bind_host="127.0.0.1"):
         if exposure not in ("local", "proxy", "legacy-lan"):
             raise ValueError("invalid Vapula browser exposure")
         origin = urlsplit(public_origin)
@@ -192,6 +193,16 @@ class App:
         self.cfg, self.store, self.engine, self.wake = cfg, store, engine, wake
         self.gitea_url = gitea_url
         self.settings_path = settings_path  # None: fleet_settings.default_path()
+        self.operator_config_path = Path(operator_config_path) if operator_config_path else None
+        self.operator_config_loaded_version = (operator_config.view(self.operator_config_path)["version"]
+                                               if self.operator_config_path else None)
+        self.operator_config_lock = threading.Lock()
+        self.operator_install_path = Path(operator_install_path) if operator_install_path else None
+        self.operator_install_lock = threading.Lock()
+        self.operator_token_paths = {kind: Path(path) for kind, path in (operator_token_paths or {}).items()
+                                     if kind in {"fleet", "vapula"}}
+        self.operator_token_lock = threading.Lock()
+        self.browser_bind_host = browser_bind_host
         self.model_list = model_list or models.ModelList()
         self.frontier_models = frontier_models or models.FrontierModels()
         if hasattr(cfg, "model_label"):
@@ -253,12 +264,21 @@ class App:
             payload = json.loads(body or b"null")
         except ValueError:
             return self._json(400, {"error": "invalid JSON"})
+        if url.path == "/api/operator-credentials":
+            if method == "GET":
+                return self._credential_status(headers)
+            if method == "POST":
+                return self._credential_action(payload, headers)
         routes = [
             ("GET", r"/api/coordination/agents", self._coord_owner_agents),
             ("GET", r"/api/coordination/beads", self._coord_owner_beads),
             ("GET", r"/api/contacts", self._contacts),
             ("GET", r"/api/settings", self._settings),
             ("PUT", r"/api/settings", self._put_settings),
+            ("GET", r"/api/operator-config", self._operator_config),
+            ("PUT", r"/api/operator-config", self._put_operator_config),
+            ("GET", r"/api/operator-install", self._operator_install),
+            ("PUT", r"/api/operator-install", self._put_operator_install),
             ("DELETE", r"/api/agents/([a-z][a-z0-9-]{0,31})", self._delete_agent),
             ("POST", r"/api/agents/([a-z][a-z0-9-]{0,31})/avatar", self._avatar),
             ("GET", r"/api/models", self._models),
@@ -1397,6 +1417,108 @@ class App:
 
 
     # -- fleet settings (owner only: cookie session; job-API bearer tokens never reach these)
+    def _secret_editing_allowed(self):
+        return self.exposure == "proxy" or (self.exposure == "local"
+                                            and self.browser_bind_host in {"127.0.0.1", "::1"})
+
+    def _credential_status(self, headers):
+        return self._json(200, {"editable": self._secret_editing_allowed(),
+                                "gitea": operator_tokens.status(self.operator_token_paths)})
+
+    def _credential_action(self, payload, headers):
+        if not self._secret_editing_allowed():
+            return self._json(403, {"error": "secret changes require the HTTPS proxy or loopback-only mode"})
+        if not isinstance(payload, dict):
+            return self._json(400, {"error": "credential request must be an object"})
+        kind = payload.get("kind")
+        if kind in {"fleet", "vapula"}:
+            path = self.operator_token_paths.get(kind)
+            if path is None:
+                return self._json(404, {"error": "Gitea token file unavailable"})
+            with self.operator_token_lock:
+                try:
+                    result = operator_tokens.rotate(path, payload.get("version"), payload.get("token"),
+                                                    self.gitea_url)
+                except operator_tokens.TokenConflict as exc:
+                    return self._json(409, {"error": str(exc)})
+                except operator_tokens.TokenError as exc:
+                    return self._json(400, {"error": str(exc)})
+            return self._json(200, result, {"Cache-Control": "no-store"})
+        if self.operator_config_path is None:
+            return self._json(404, {"error": "owner configuration unavailable"})
+        with self.operator_config_lock:
+            try:
+                agent_ids = {agent.id for agent in fleet_settings.current(self.settings_path).agents}
+                version = payload.get("version")
+                if kind == "password":
+                    result = {"settings": operator_config.rotate_password(
+                        self.operator_config_path, version, payload.get("current_password"),
+                        payload.get("new_password"), agent_ids=agent_ids)}
+                elif kind == "api-client":
+                    result = operator_config.mint_client(
+                        self.operator_config_path, version, payload.get("spec"), agent_ids=agent_ids,
+                        rotate_secret=payload.get("rotate_secret") is True)
+                elif kind == "coordination":
+                    result = operator_config.mint_principal(
+                        self.operator_config_path, version, payload.get("spec"), agent_ids=agent_ids)
+                else:
+                    return self._json(400, {"error": "unknown credential action"})
+                result["settings"] = operator_config.view(
+                    self.operator_config_path, loaded_version=self.operator_config_loaded_version)
+            except operator_config.OperatorConfigConflict as exc:
+                return self._json(409, {"error": str(exc)})
+            except operator_config.OperatorConfigError as exc:
+                return self._json(400, {"error": str(exc)})
+        return self._json(200, result, {"Cache-Control": "no-store"})
+
+    def _operator_install(self, payload=None, query=None):
+        if self.operator_install_path is None:
+            return self._json(404, {"error": "host install values unavailable"})
+        try:
+            return self._json(200, operator_install.view(self.operator_install_path))
+        except operator_install.OperatorInstallError as exc:
+            return self._json(500, {"error": str(exc)})
+
+    def _put_operator_install(self, payload=None, query=None):
+        if self.operator_install_path is None:
+            return self._json(404, {"error": "host install values unavailable"})
+        if not isinstance(payload, dict) or not isinstance(payload.get("version"), str):
+            return self._json(400, {"error": "version must be a string", "field": "version"})
+        with self.operator_install_lock:
+            try:
+                return self._json(200, operator_install.save(
+                    self.operator_install_path, payload.get("values"), payload["version"]))
+            except operator_install.OperatorInstallConflict as exc:
+                return self._json(409, {"error": str(exc)})
+            except operator_install.OperatorInstallError as exc:
+                return self._json(400, {"error": str(exc)})
+
+    def _operator_config(self, payload=None, query=None):
+        if self.operator_config_path is None:
+            return self._json(404, {"error": "operator configuration unavailable"})
+        try:
+            return self._json(200, operator_config.view(
+                self.operator_config_path, loaded_version=self.operator_config_loaded_version))
+        except operator_config.OperatorConfigError as exc:
+            return self._json(500, {"error": str(exc)})
+
+    def _put_operator_config(self, payload=None, query=None):
+        if self.operator_config_path is None:
+            return self._json(404, {"error": "operator configuration unavailable"})
+        if not isinstance(payload, dict) or not isinstance(payload.get("version"), str):
+            return self._json(400, {"error": "version must be a string", "field": "version"})
+        with self.operator_config_lock:
+            try:
+                agent_ids = {agent.id for agent in fleet_settings.current(self.settings_path).agents}
+                operator_config.save(self.operator_config_path, payload.get("config"), payload["version"],
+                                     agent_ids=agent_ids)
+                return self._json(200, operator_config.view(
+                    self.operator_config_path, loaded_version=self.operator_config_loaded_version))
+            except operator_config.OperatorConfigConflict as exc:
+                return self._json(409, {"error": str(exc)})
+            except operator_config.OperatorConfigError as exc:
+                return self._json(400, {"error": str(exc)})
+
     def _settings(self, payload=None, query=None):
         current = fleet_settings.current(self.settings_path)
         return self._json(200, {"settings": current.to_json(), "version": current.version, "limits": LIMITS,
