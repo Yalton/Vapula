@@ -11,6 +11,9 @@ Environment=FLEET_BROKER_SOCKET=%h/agent-fleet/broker/admin.sock
 Environment=FLEET_BROKER_URL=http://172.17.0.1:8790
 Environment=VAPULA_UI=%h/agent-fleet/vapula-ui
 Environment=VAPULA_PORT=8800
+# Existing devhost LAN profile; a new install overrides this from install.env.
+Environment=VAPULA_HOST=0.0.0.0
+Environment=VAPULA_EXPOSURE=legacy-lan
 # Workers reach only this listener; vapula-firewall drops their traffic to 8800.
 Environment=FLEET_TEAM_MCP_HOST=172.17.0.1
 Environment=FLEET_TEAM_MCP_PORT=8801

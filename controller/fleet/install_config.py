@@ -59,6 +59,8 @@ KEYS = {
     "FLEET_SEARXNG_URL": ("http://192.168.1.112:7070", "SearXNG for worker web search; empty for none"),
     "BEADS_SERVER_HOST": ("192.168.1.154", "address the shared beads Dolt server binds, on this host"),
     "FLEET_BEELZE_TUNNEL_HOST": ("192.168.1.212", "ssh host of the Beelze MCP tunnel; empty for none"),
+    "VAPULA_EXPOSURE": ("legacy-lan", "browser exposure: local or proxy (legacy-lan only for existing installs)"),
+    "VAPULA_PUBLIC_ORIGIN": ("", "HTTPS origin, such as https://vapula.example.net, for proxy exposure"),
 }
 
 # The keys the deploying shell may override (FLEET_HOST=... bash deploy.sh).
@@ -157,6 +159,17 @@ def _check(key, value):
         return None if MODEL.fullmatch(value) else "must be a model ID"
     if key in ("BEADS_SERVER_HOST", "FLEET_BEELZE_TUNNEL_HOST"):
         return None if _ipv4(value) or HOSTNAME.fullmatch(value) else "must be an IPv4 address or hostname"
+    if key == "VAPULA_EXPOSURE":
+        return None if value in ("local", "proxy", "legacy-lan") else "must be local or proxy"
+    if key == "VAPULA_PUBLIC_ORIGIN":
+        parts = urlsplit(value)
+        try:
+            parts.port  # raises for an invalid port
+        except ValueError:
+            return "must be an HTTPS origin with a valid port"
+        return None if (parts.scheme == "https" and parts.hostname and not parts.username and not parts.password
+                        and parts.path in ("", "/") and not parts.query and not parts.fragment) else \
+            "must be an HTTPS origin with no path"
     return None
 
 
@@ -165,7 +178,7 @@ OPTIONAL = {key for key, (default, _) in KEYS.items() if not default} | {
     "FLEET_SKILLS_REPO", "FLEET_SEARXNG_URL", "FLEET_BEELZE_TUNNEL_HOST"}
 
 
-def resolve(values: dict, *, complete=False) -> dict:
+def resolve(values: dict, *, complete=False, first_install=False) -> dict:
     """The operator's values over the defaults, validated together.
 
     *complete* (a first install, or an explicitly named file) needs every key
@@ -194,6 +207,13 @@ def resolve(values: dict, *, complete=False) -> dict:
     if merged["BEADS_SERVER_HOST"] == ip:
         errors.append(f"BEADS_SERVER_HOST={ip} is docker0's address; workers could reach the beads server. "
                       "Use the host's LAN address")
+    exposure, origin = merged["VAPULA_EXPOSURE"], merged["VAPULA_PUBLIC_ORIGIN"]
+    if exposure == "proxy" and not origin:
+        errors.append("VAPULA_PUBLIC_ORIGIN is required for proxy exposure")
+    if exposure != "proxy" and origin:
+        errors.append("VAPULA_PUBLIC_ORIGIN is only used with proxy exposure")
+    if first_install and exposure == "legacy-lan":
+        errors.append("VAPULA_EXPOSURE=legacy-lan is for existing installs only; use local or proxy")
     if errors:
         raise InstallConfigError("\n".join(errors))
     return merged
@@ -212,11 +232,12 @@ def host_env(merged: dict) -> dict:
         "FLEET_TEAM_MCP_PORT": str(TEAM_MCP_PORT),
         "FLEET_TEAM_MCP_URL": f"http://{ip}:{TEAM_MCP_PORT}/team-mcp",
         "VAPULA_PORT": str(VAPULA_PORT),
+        "VAPULA_HOST": "0.0.0.0" if merged["VAPULA_EXPOSURE"] == "legacy-lan" else "127.0.0.1",
     })
     return env
 
 
-def load(path: Path | None = None, *, required=False, environ=None) -> dict:
+def load(path: Path | None = None, *, required=False, first_install=False, environ=None) -> dict:
     """The resolved configuration from *path*; the defaults when it is missing and not *required*.
 
     Only ENV_OVERRIDES may come from *environ* (the deploying shell), the
@@ -243,7 +264,7 @@ def load(path: Path | None = None, *, required=False, environ=None) -> dict:
             values[key] = environ[key]
     if errors:
         raise InstallConfigError("\n".join(errors))
-    return resolve(values, complete=required)
+    return resolve(values, complete=required or first_install, first_install=first_install)
 
 
 def render(env: dict) -> str:
@@ -283,10 +304,11 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     command = argv.pop(0) if argv else ""
     required = "--required" in argv
-    argv = [a for a in argv if a != "--required"]
+    first_install = "--first-install" in argv
+    argv = [a for a in argv if a not in ("--required", "--first-install")]
     try:
         if command in ("render", "shell"):
-            merged = load(Path(argv[0]) if argv else None, required=required)
+            merged = load(Path(argv[0]) if argv else None, required=required, first_install=first_install)
             if command == "render":
                 sys.stdout.write(render(host_env(merged)))
             else:

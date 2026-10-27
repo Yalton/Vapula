@@ -101,6 +101,21 @@ class ResolveTests(unittest.TestCase):
         with self.assertRaisesRegex(ic.InstallConfigError, "a port the fleet itself binds"):
             ic.resolve({"FLEET_OPENCODE_BASE_URL": "http://172.17.0.1:8790/v1"})
 
+    def test_browser_exposure_profiles(self):
+        for values in ({"VAPULA_EXPOSURE": "proxy", "VAPULA_PUBLIC_ORIGIN": ""},
+                       {"VAPULA_EXPOSURE": "proxy", "VAPULA_PUBLIC_ORIGIN": "http://ui.example"},
+                       {"VAPULA_EXPOSURE": "local", "VAPULA_PUBLIC_ORIGIN": "https://ui.example"}):
+            with self.subTest(values=values), self.assertRaises(ic.InstallConfigError):
+                ic.resolve(values)
+        proxy = ic.host_env(ic.resolve({"VAPULA_EXPOSURE": "proxy",
+                                        "VAPULA_PUBLIC_ORIGIN": "https://ui.example"}))
+        self.assertEqual(proxy["VAPULA_HOST"], "127.0.0.1")
+        self.assertEqual(ic.host_env(ic.resolve({"VAPULA_EXPOSURE": "local"}))["VAPULA_HOST"], "127.0.0.1")
+        legacy = {key: value for key, (value, _) in ic.KEYS.items()}
+        self.assertEqual(ic.resolve(legacy, complete=True)["VAPULA_EXPOSURE"], "legacy-lan")
+        with self.assertRaisesRegex(ic.InstallConfigError, "legacy-lan"):
+            ic.resolve(legacy, complete=True, first_install=True)
+
     def test_git_urls_in_scp_and_url_form_are_accepted(self):
         for url in ("git@gitea.example:acme/skills.git", "https://gitea.example/acme/skills.git",
                     "ssh://git@gitea.example:2222/acme/skills.git"):
@@ -148,6 +163,18 @@ class RenderTests(unittest.TestCase):
                              cwd=SRC, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
         self.assertEqual(bad.returncode, 1)
         self.assertIn("install config: /nonexistent does not exist", bad.stderr)
+
+    def test_explicit_legacy_config_upgrade_passes_but_first_install_refuses_it(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".env") as f:
+            f.write("".join(f"{key}={value}\n" for key, (value, _) in ic.KEYS.items()))
+            f.flush()
+            command = [sys.executable, "-m", "fleet.install_config", "render", f.name, "--required"]
+            upgrade = subprocess.run(command, cwd=SRC, capture_output=True, text=True)
+            self.assertEqual(upgrade.returncode, 0, upgrade.stderr)
+            self.assertIn("VAPULA_HOST=0.0.0.0", upgrade.stdout)
+            first = subprocess.run([*command, "--first-install"], cwd=SRC, capture_output=True, text=True)
+            self.assertEqual(first.returncode, 1)
+            self.assertIn("legacy-lan is for existing installs only", first.stderr)
 
 
 class CheckHostTests(unittest.TestCase):

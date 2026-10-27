@@ -38,7 +38,11 @@ install_config="${FLEET_INSTALL_CONFIG:-$SRC/install.env}"
 required=()
 # A first install, or a file named outright, must set every key: a missing
 # file or key would otherwise run on devhost's values.
-if [ "$first_install" = yes ] || [ -n "${FLEET_INSTALL_CONFIG:-}" ]; then required=(--required); fi
+if [ "$first_install" = yes ]; then
+  required=(--required --first-install)
+elif [ -n "${FLEET_INSTALL_CONFIG:-}" ]; then
+  required=(--required)
+fi
 if ! install_shell="$(PYTHONPATH="$SRC" python3 -m fleet.install_config shell "$install_config" "${required[@]}")" \
     || ! install_env="$(PYTHONPATH="$SRC" python3 -m fleet.install_config render "$install_config" "${required[@]}")"; then
   echo "refusing to deploy: fix the install configuration (${install_config})" >&2
