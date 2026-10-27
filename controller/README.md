@@ -1,9 +1,9 @@
 # Agent fleet controller
 
-The fleet controller running on devhost (192.168.1.154): the scanner, Fleet
-Vapula, the credential broker, the Gitea catalog and the worker image.
-`deploy.sh` ships it to `~/agent-fleet/controller` on devhost, the same name as
-this directory. The running instance, its commands and gotchas are in
+This directory contains the scanner, Vapula UI/API, credential broker, worker
+image, and their deployment scripts. `deploy.sh` ships them to
+`~/agent-fleet/controller` on the configured host. The existing devhost
+installation and its operational history are in
 [docs/runbook.md](../docs/runbook.md); the design is in
 [docs/design.md](../docs/design.md).
 
@@ -13,7 +13,7 @@ this directory. The running instance, its commands and gotchas are in
 |---|---|
 | `agent-fleet-scan.py` | Scanner: claims `agent` issues, launches and reconciles workers (user timer, every 15 min) |
 | `agent-fleet-watchdog.py` | Watchdog: renews fleet claims on the beads server and reports scanner and ticket stalls to a Gitea ops issue (user timer, every 5 min) |
-| `vapula/`, `vapula-ui/` | Vapula, the UI at devhost:8800; its job API is in `docs/job-api.md` |
+| `vapula/`, `vapula-ui/` | Vapula UI and API on port 8800; its job API is in `docs/job-api.md` |
 | `fleet/launch.py` | The one launch contract the scanner and Vapula share |
 | `fleet/opencode_worker.py`, `fleet/claude_worker.py` | OpenCode workers (local and codex tiers) and headless Claude Code workers (claude tier) |
 | `fleet/isolation.py` | Hardened worker and networkless verifier containers |
@@ -26,7 +26,243 @@ this directory. The running instance, its commands and gotchas are in
 | `scripts/` | Host scripts that `deploy.sh` installs or runs: the Vapula and beads firewalls, the beads backup, the fleet Beads seed |
 | `tests/` | The test suite, its fixtures and `conftest.py` |
 
-## Testing and deploying
+## Install from a public clone
+
+This path targets a **dedicated Debian 12 amd64 host** with systemd and Docker.
+That combination has been exercised on a clean host. The deploy script uses
+`apt` and an amd64 Sysbox package for live-check sandboxes; other operating
+systems and architectures are not established install targets. Use a separate
+Gitea repository for the first job. The host runs the UI, scanner, broker,
+worker containers, and a local Beads queue. The model server and Gitea may run
+elsewhere.
+
+### 1. Prepare the accounts, network, and tools
+
+- On the **deploying machine**, install Git, SSH, Python 3, Node.js **22.12 or
+  newer** with npm, tar, and `sha256sum`. Clone this repository and use a clean, committed checkout;
+  `deploy.sh` refuses uncommitted controller changes and ships only tracked
+  files. The deploying account must be able to SSH into the host without an
+  interactive prompt.
+- On the **host**, install Docker with the Compose v2 plugin, Python 3, Git,
+  curl, jq, `uv`, and Beads `bd` **1.3.0 or newer** at `~/.local/bin/bd`.
+  The host account must run Docker, systemd user units, and the deploy's `sudo`
+  commands without an interactive password. Arrange `sudo -n` for the
+  installed `vapula-firewall` and `beads-firewall` commands at service start;
+  review `deploy.sh` and your sudo policy before granting it access. Enable
+  systemd lingering for that account so user units start after reboot. Keep
+  space for the worker image and at least 5 GiB free under Docker's data root
+  for Sysbox installation and live checks.
+- Make the host's `docker0` IPv4 address available to the host's broker,
+  catalog, search MCP, and worker listener. The installer creates an isolated
+  `fleet-workers` bridge and verifies that its containers cannot reach the UI
+  port. Permit outbound access to Gitea, the model endpoint, the public
+  Eyesol8 source and container/package registries. Do not expose ports 8790,
+  8791, 8792, or 8801 to the LAN. In the `local` profile, UI port 8800 binds
+  loopback; for remote browser access use the [HTTPS proxy profile](#browser-access).
+- In Gitea, create a dedicated bot account and token able to read issues,
+  push branches, and open pull requests. Give that account write access only
+  to a **scratch repository** and an operations repository for the watchdog.
+  Set up a local model endpoint that speaks the OpenAI-compatible `/v1` API
+  and is reachable from worker containers. The bot token is checked during
+  bootstrap; it does not go in `install.env` or worker containers.
+
+The basic installation needs neither Headroom nor a subscription login.
+Sysbox is needed for live-check sandboxes; `deploy.sh` installs its pinned
+package when possible and reports if it had to skip it. A skipped install does
+not prove the live-check path is ready. Shared Beads **server** enrollment is
+optional; the scanner still needs the local `bd` CLI and its seeded queue.
+Clone the published repository URL into a directory named `vapula`, then run
+the following deploy-machine commands from that clone; the host commands are
+marked separately below.
+
+### 2. Choose an access profile and fill the install configuration
+
+Copy [install.env.example](install.env.example) to `controller/install.env`
+(ignored by Git), or set `FLEET_INSTALL_CONFIG` to an equivalent file. Set
+**every key** for `--first-install`; leaving one out must not silently use a
+devhost value. Replace the example host, Gitea URL, owner names, operations
+repository, Docker bridge address, model URL and model ID, and Beads server
+address with values for this host. `BEADS_SERVER_HOST` should be this host's
+LAN address even if the optional server is not enabled yet. The backup Git URL
+currently needs a valid value or local absolute path even without a server;
+the backup timer starts only if the server is installed. Use an empty value for
+optional skills, search, and Beelze tunnel when you do not run them. The
+worker image fetches Eyesol8 from `FLEET_EYESOL8_REPO`; its public default is
+suitable unless you mirror it.
+
+| Profile | Configuration | Browser URL |
+| --- | --- | --- |
+| Local smoke or SSH tunnel | `VAPULA_EXPOSURE=local`, `VAPULA_PUBLIC_ORIGIN=` | `http://127.0.0.1:8800` on the host, or forwarded through SSH |
+| Remote browser | `VAPULA_EXPOSURE=proxy`, `VAPULA_PUBLIC_ORIGIN=https://your-hostname` | That HTTPS origin, through a same-host TLS proxy |
+
+The `legacy-lan` profile preserves older installations and is rejected on a
+first install. Never use it as a new public profile. Config values are plain
+`KEY=VALUE` with no quotes, whitespace, shell syntax, or secrets. Validate the
+file on the deploying machine before touching the host:
+
+```bash
+cd controller
+python3 -m fleet.install_config render install.env --required --first-install
+cd ..
+```
+
+The output is the non-secret environment the host units will read. Check its
+addresses and `VAPULA_HOST` (`127.0.0.1` in both new profiles). The deploy
+checks that `FLEET_DOCKER_HOST_IP` is actually `docker0` on the host before it
+replaces the live configuration.
+
+### 3. Deploy and bootstrap
+
+From the clone's root on the deploying machine, with SSH and noninteractive
+sudo working on the host:
+
+```bash
+bash controller/deploy.sh --first-install
+```
+
+The first deploy seeds an empty fleet Beads queue, builds and smoke-tests the
+worker image, installs units and firewall rules, and leaves Vapula and the
+scanner/watchdog timers off until credentials exist. It exits nonzero on a
+failed required step. On the host, run bootstrap as the deploying account:
+
+```bash
+cd ~/agent-fleet/controller
+python3 -m vapula.bootstrap --repo OWNER/SCRATCH --start
+```
+
+Bootstrap prompts for the bot token and an owner password of at least eight
+characters. In automation, pass `--bot-token-file` and `--password-file`
+pointing to private files; do not put secret values on command lines. It
+creates `~/.config/vapula/config.json`, the two Gitea token files, and state
+directories without replacing existing files, enables Vapula and the
+scanner/watchdog timers, and waits for the UI to answer. Use `--repo` for each
+repository that should appear in the first owner UI. **Before `--start`,**
+limit the bot's Gitea access to the scratch and operations repositories: the
+scanner may claim any ready `agent` issue the bot can see once its timer runs.
+If you need to inspect the UI before enabling fleet intake, run bootstrap
+without `--start`, then start only `vapula.service`; enable the two timers
+later when the bot's repository access is ready.
+
+### 4. Prove one local job and scanner intake
+
+On the host, `systemctl --user status vapula fleet-broker` should show both
+services active, and `systemctl --user list-timers` should show the scanner
+and watchdog when enabled. Open the URL for the chosen profile and sign in.
+The Settings page should show a local OpenCode contact using the endpoint and
+model from `install.env`. If the endpoint is wrong, fix the install file and
+redeploy; the host also needs network access to it from `fleet-workers`.
+
+Prepare a small scratch Gitea repository that the bot can write. Give it a
+passing test, a `.gitignore` for generated files, and a working CI check.
+If it uses an `integration` branch, start it at the same commit as the default
+branch. A repository with zero discovered tests may fail controller
+verification before a PR is opened. In the UI, give the local contact this
+representative task against the scratch repository:
+
+> Add `smoke.txt` at the repository root containing `Vapula smoke OK` followed
+> by a newline. Run the existing tests. Keep the change to that file.
+
+The expected path is a new thread, a real worker container, a passing test
+result, and a branch and PR link in the thread. Inspect the PR diff for just
+`smoke.txt`, and wait for the scratch repository's CI status. The clean-host
+smoke previously proved this path with a repository that already had one
+passing test; without CI the controller can open the PR but leaves it
+`awaiting-ci`.
+
+For scanner intake, create a separate scratch issue marked `agent` **by a
+trusted labeler** after the repository defines that label. The bot always
+qualifies; for a personal repository, its owner does too. An organization
+repository has no default human labeler, so list another login under
+`fleet.trusted_labelers` or that repository under
+`fleet.repo_trusted_labelers` in the host's
+`~/.config/agent-fleet/fleet-settings.json` before that person applies the
+label. The next scan timer
+pass should claim it, launch a worker, and report its result in the scan
+journal and issue/PR. The timer runs every 15 minutes; on the host, an
+operator can start `agent-fleet-scan.service` once to test immediately. Check
+`journalctl --user -u agent-fleet-scan.service -n 100 --no-pager` and the
+issue timeline. Do not use a production issue for this smoke.
+
+### Optional services and profiles
+
+| Capability | Basic install | How to add it and verify |
+| --- | --- | --- |
+| HTTPS browser access | Local profile binds loopback | Set the proxy profile and follow [Browser access](#browser-access); verify a login cookie has `Secure` and the direct backend is unreachable from the LAN. |
+| Frontier Claude/Codex via Headroom | Not needed for local jobs | Configure the broker upstream and provider login on the host; [runbook](../docs/runbook.md#agent-backends) covers the existing deployment. Verify a frontier job through the broker before using it for real work. |
+| Worker web search | Off when `FLEET_SEARXNG_URL=` | Point it at a reachable SearXNG service; deploy starts the search MCP and writes `search.env` only after it responds. Verify `search: up` in deploy output. |
+| GUI tools | Eyesol8 is included in the worker image | Use a job that needs display tools; the image smoke proves Eyesol8 imports, while an actual display task proves the external GUI path. |
+| Shared repository Beads | Scanner's local queue only | Install the separate Dolt server and credentials, then enroll selected repositories as in [docs/beads.md](../docs/beads.md). Check the server unit and an enrolled test bead. |
+| Shared fleet skills and Beelze tunnel | Off when their config values are empty | Configure a skills Git repository or follow [remote MCP setup](docs/remote-mcps.md); confirm the checkout or tunnel unit before relying on them. |
+
+### Upgrade, backup, and restore
+
+Keep the install configuration under operator control and use a clean checkout
+of the new revision for each upgrade. From its root, run
+`bash controller/deploy.sh` without `--first-install`. The deploy stamp
+prevents an older checkout from replacing code the host already runs. It
+preserves paused scanner/watchdog timers and can defer a broker or Vapula
+restart while workers still hold sessions; a `deploy PARTIAL` result is not a
+fully active upgrade. Follow the printed pending-restart instruction only
+after the live workers settle, then confirm `DEPLOYED.json` reports the new
+active commit and the user units are healthy. Do not use `--force` to skip a
+stamp mismatch without comparing the running host's files with the checkout.
+
+Back up before upgrade and regularly thereafter. Stop the scanner/watchdog
+timers first, wait for an active scan and worker jobs to settle, then stop
+Vapula and make
+an off-host, access-controlled copy of `~/.config/vapula/`,
+`~/.config/agent-fleet/`, `~/.local/state/vapula/`,
+`~/.local/state/agent-fleet/`, `~/agent-fleet/beads/`, and
+`~/agent-fleet/avatars/`. These hold tokens, owner settings, SQLite state,
+queue state, and avatars; copy the SQLite files only while their service is
+stopped. For example, on the host after confirming no worker or scan is active:
+
+```bash
+systemctl --user stop agent-fleet-scan.timer agent-fleet-watchdog.timer
+# After the current scan and worker jobs have settled:
+systemctl --user stop vapula.service
+(
+  umask 077
+  archive="$HOME/vapula-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+  tar -C "$HOME" -czf "$archive" .config/vapula .config/agent-fleet \
+    .local/state/vapula .local/state/agent-fleet agent-fleet/beads agent-fleet/avatars
+  printf 'Saved %s\n' "$archive"
+)
+```
+
+Copy the archive off-host and protect it as a secret; it contains credentials.
+Restart only the units that were active before the copy. A separately enabled
+shared Dolt server needs its own [nightly backup and restore](../docs/beads.md#step-7-owner-backups);
+its repository databases are outside this basic archive.
+
+For restore, use the same host account and install configuration on a clean
+supported host. Deploy the intended revision first, stop its user units,
+restore the archived directories with the original ownership and private
+permissions while those units are stopped:
+
+```bash
+tar -C "$HOME" -xzf PATH/TO/vapula-backup.tar.gz
+```
+
+If the host addresses or model service changed, adjust `install.env` and
+redeploy before starting Vapula. Start Vapula before re-enabling the timers;
+check the owner login, prior threads, bot access and one scratch job before
+resuming normal intake. Do not assume a snapshot taken while workers were
+active can reattach their containers or checkouts; settle those jobs first.
+
+### Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Deploy refuses `install.env` | Every key in [the example](install.env.example) is required for first install. Run the config render command above; fix host addresses and leave optional values explicitly empty. |
+| Missing host tool, `bd`, or sudo | Install the named tool before retrying. `~/.local/bin/bd --version` must be 1.3+; the host's user services need noninteractive sudo for their firewall scripts. |
+| UI does not start or only works locally | Check `journalctl --user -u vapula.service -n 100 --no-pager`, `VAPULA_EXPOSURE`, `VAPULA_PUBLIC_ORIGIN`, and the [proxy headers](#browser-access). A proxy profile must bind loopback. |
+| Worker cannot use the model | Test the exact `FLEET_OPENCODE_BASE_URL` and model ID from the host and from `fleet-workers`; check the worker/container and Vapula journals. |
+| Job makes no PR or stays `awaiting-ci` | Check bot write access, test discovery, the scratch repo's integration branch, and its CI runner/status. Inspect the thread and `journalctl --user -u vapula.service`. |
+| Scanner does not pick up an issue | Confirm the timer is enabled, the repo defines `agent`, a trusted user applied it, the bot can read it, and the scan journal names no hold. |
+| Deploy reports Sysbox skipped or a partial restart | For Sysbox, check Docker-root free space and the pinned download; live checks are not proven until `docker info` lists `sysbox-runc`. For a partial restart, wait for workers to settle and use the deploy's printed recovery step. |
+
+## Testing and deployment reference
 
 Tests run from this directory:
 
@@ -51,38 +287,11 @@ persisted attempt and thread state. It reports a skip when the image or model
 endpoint is unset. The regular CI job runs in a container without Docker access,
 so it cannot count a skipped run as live-worker proof.
 
-Deploy only after review and tests: `bash controller/deploy.sh`. It ships the
-git-tracked modules only, so commit first. It refuses a host whose deploy stamp
-(`~/agent-fleet/controller/DEPLOYED.json`) names a commit this checkout lacks,
-or a host that has a controller but no stamp. A host nothing has been deployed
-to takes `bash controller/deploy.sh --first-install`, which creates the
-directories and an empty fleet Beads database (`scripts/fleet-beads-seed.sh`)
-as the deploying account.
-
-The host, Gitea, model endpoint, beads server address, Docker bridge address
-and optional services come from one install configuration: copy
-`install.env.example` to `install.env` here (git ignores it), or point
-`FLEET_INSTALL_CONFIG` at a copy. A key set in the deploying shell overrides
-the file. `fleet/install_config.py` validates it before anything on the host
-changes, `deploy.sh` ships the rendered values to
-`~/.config/agent-fleet/install.env`, and every unit loads that file over its
-own defaults. On the host, the deploy then checks that the Docker bridge
-address is docker0's, and that the beads address belongs to the host. Keys
-left out keep devhost's values; `--first-install` requires the file.
-
-After the first deploy, create Vapula's configuration and the Gitea token
-files on the host, then start it:
-
-```bash
-ssh -t HOST 'cd ~/agent-fleet/controller && python3 -m vapula.bootstrap --start'
-```
-
-It prompts for the fleet bot's Gitea token (checked against `GITEA_URL`) and
-the owner password, or reads them from `--bot-token-file` and
-`--password-file`. Files that already exist are kept; `vapula.passwd` changes
-the password later. A first install leaves the scanner and watchdog timers off
-until the bot token exists, so a new host never claims issues or posts to the
-ops repository before this step; `--start` turns them on with Vapula.
+The [installation sequence above](#install-from-a-public-clone) covers first
+deploy and credential bootstrap. Only `FLEET_HOST`, `FLEET_EYESOL8_REPO`, and
+`FLEET_SKILLS_REPO` may override the install file from the deploying shell;
+other values must be edited in that file. For repeatable deploys, keep the
+rendered configuration and the Git revision alongside the backup record.
 
 ## Browser access
 

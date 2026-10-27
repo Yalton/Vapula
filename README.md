@@ -7,10 +7,21 @@ or to a team with a lead, builders, and reviewers. The controller handles
 scheduling, isolated execution, verification, and pull requests; the agents
 do the coding.
 
-The controller and web app run on devhost. Local agents use a model server on
-llmhost; frontier agents use Claude or ChatGPT subscriptions through a
-credential broker. Vapula started as an OpenHands experiment, but OpenHands
-Agent Canvas and its agent server were retired in October 2026.
+The reference controller and web app run on devhost. Its local agents use a
+model server on llmhost; frontier agents use Claude or ChatGPT subscriptions
+through a credential broker. A new installation can use its own Gitea and
+model services. Vapula started as an OpenHands experiment, but OpenHands Agent
+Canvas and its agent server were retired in October 2026.
+
+## Install from a clone
+
+The [controller installation guide](controller/README.md#install-from-a-public-clone)
+starts with a clean Debian 12 amd64 host, a Gitea account for the fleet, and
+an OpenAI-compatible local model endpoint. It covers the host tools and
+network, `install.env`, first deploy and credential bootstrap, a local job and
+scanner smoke test, upgrades, backups, and troubleshooting. Choose a
+loopback-only UI or an HTTPS reverse proxy; the existing devhost LAN profile is
+for upgrades only. Optional services are listed separately.
 
 ## A typical task
 
