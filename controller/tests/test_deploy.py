@@ -798,15 +798,17 @@ class DeployTests(unittest.TestCase):
         prints = [i for i, line in enumerate(log) if "| sha256sum" in line]
         self.assertEqual(len(prints), 2)
         command = log[prints[0]]
-        self.assertEqual(command, log[prints[1]])
-        self.assertTrue(command.startswith("sudo sha256sum "))
+        self.assertEqual(command.replace("'before'", "'phase'"),
+                         log[prints[1]].replace("'after'", "'phase'"))
+        self.assertIn("sudo sha256sum ", command)
         for path in ("/controller/broker/service.py", "/controller/fleet/subscription.py",
                      "/controller/fleet/__init__.py", "$HOME/.config/systemd/user/fleet-broker.service"):
             self.assertIn(path, command)
         self.assertNotIn("/controller/vapula/", command)
         self.assertNotIn("/controller/fleet/isolation.py", command)
         # A missing file must change the digest, not vanish from it.
-        self.assertIn("2>&1 | sha256sum", command)
+        self.assertIn("2>&1;", command)
+        self.assertIn("} | sha256sum", command)
         self.assertLess(prints[0], self.index(log, "/controller.tar"))
         self.assertGreater(prints[1], self.index(log, "enable --now fleet-broker.service"))
 
