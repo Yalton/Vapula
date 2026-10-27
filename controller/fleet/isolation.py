@@ -38,6 +38,7 @@ STALE_VERIFIER_SECONDS = 7200
 # Python minor it supports, never `latest`. Its dependencies are fetched first,
 # with network, into a wheelhouse the networkless verifier installs from.
 PYTHON_IMAGE = "python:{}-slim"
+WORKER_PYTHON_ENV = {"PYTHONDONTWRITEBYTECODE": "1"}
 PYTHON_ENV = ["--env", "HOME=/tmp", "--env", "PIP_DISABLE_PIP_VERSION_CHECK=1",
               "--env", "PIP_NO_CACHE_DIR=1", "--env", "PIP_NO_INPUT=1"]
 WHEELHOUSE = "/wheelhouse"

@@ -177,6 +177,7 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
     if read_only:
         command = command.replace("--dangerously-skip-permissions", read_only_flags(writable, team=bool(team)))
     env = {
+        **isolation.WORKER_PYTHON_ENV,
         **broker_client.worker_env("claude", token),
         "FLEET_PROMPT": prompt, "FLEET_CLAUDE_MODEL": model or MODEL, "FLEET_SESSION": session,
         # Nothing but model traffic, which the broker carries, leaves the worker.
