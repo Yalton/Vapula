@@ -1,20 +1,12 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
-import { AgentSettings, ApiError, api, Contact, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply, Team } from "./api";
+import { AgentSettings, ApiError, api, Contact, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply, Team } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
 import { defaultTeam, TeamForm, useTeamLimits } from "./TeamForm";
 
-// Copied from ENGINES in fleet/settings.py, the source of truth; keep the two in step.
-const ENGINES = [
-  { value: "opencode/local", label: "OpenCode · local" },
-  { value: "opencode/codex", label: "OpenCode · codex" },
-  { value: "claude-code/claude", label: "Claude Code · claude" },
-  { value: "auto/frontier", label: "Auto · frontier" },
-];
 const LOCAL_PROVIDERS: string[] = ["local"];
 const isLocal = (provider: string): provider is LocalProvider => LOCAL_PROVIDERS.includes(provider);
-const RUNTIME_LABELS: Record<string, string> = { opencode: "OpenCode", "claude-code": "Claude Code", auto: "Auto" };
 const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
   "engine.fallback_model", "modes", "archived"];
@@ -29,33 +21,29 @@ const button = "inline-flex items-center gap-1.5 rounded-xl border border-white/
 
 const engineKey = (engine: EngineSettings) => `${engine.runtime}/${engine.provider}`;
 
-function engineSummary(engine: EngineSettings) {
-  const model = engine.runtime === "auto" ? `${engine.models?.claude ?? ""} / ${engine.models?.codex ?? ""}${engine.fallback_model ? ` / local ${engine.fallback_model}` : ""}` : engine.model ?? "";
-  return `${RUNTIME_LABELS[engine.runtime] ?? engine.runtime} · ${engine.provider} · ${model}`;
+function engineSummary(engine: EngineSettings, options: EngineOptions | null) {
+  const model = engine.models ? `${engine.models.claude} / ${engine.models.codex}${engine.fallback_model ? ` / local ${engine.fallback_model}` : ""}` : engine.model ?? "";
+  const label = options?.engines.find((choice) => choice.value === engineKey(engine))?.label
+    ?? `${engine.runtime} · ${engine.provider}`;
+  return `${label} · ${model}`;
 }
 
-// Where a switched engine's model comes from: an agent already on that provider, else these
-// (the migration defaults in fleet/settings.py).
-const DEFAULT_MODELS: Record<string, string> = {
-  local: "ornith-1.5-q4", claude: "opus", codex: "gpt-5.6-terra",
-};
-
-/** The new engine for *key*; a provider change prefills that provider's model, never the old one's. */
-function withEngine(current: EngineSettings, key: string, agents: AgentSettings[]): EngineSettings {
-  const [runtime, provider] = key.split("/") as [EngineSettings["runtime"], EngineSettings["provider"]];
+/** A provider change prefills that provider's model, never the old one's. */
+function withEngine(current: EngineSettings, choice: EngineOption, agents: AgentSettings[], defaults: Record<string, string>): EngineSettings {
+  const { runtime, provider } = choice;
   const modelFor = (target: string) => agents.find((a) => a.engine.provider === target && a.engine.model)?.engine.model
-    ?? DEFAULT_MODELS[target] ?? "";
+    ?? defaults[target] ?? "";
   if (provider === current.provider) {
-    if (runtime === "auto") return { runtime, provider, models: current.models ?? { claude: modelFor("claude"), codex: modelFor("codex") },
+    if (choice.model_field === "models") return { runtime, provider, models: current.models ?? { claude: modelFor("claude"), codex: modelFor("codex") },
       ...(current.fallback_model ? { fallback_model: current.fallback_model } : {}) };
     return { runtime, provider, model: current.model ?? "" };
   }
-  if (runtime === "auto") return { runtime, provider, models: { claude: modelFor("claude"), codex: modelFor("codex") } };
+  if (choice.model_field === "models") return { runtime, provider, models: { claude: modelFor("claude"), codex: modelFor("codex") } };
   return { runtime, provider, model: modelFor(provider) };
 }
 
-const blankAgent = (model: string): AgentSettings => ({
-  id: "", name: "", handle: "", avatar: "", engine: { runtime: "opencode", provider: "local", model },
+const blankAgent = (choice: EngineOption, agents: AgentSettings[], defaults: Record<string, string>): AgentSettings => ({
+  id: "", name: "", handle: "", avatar: "", engine: withEngine({ runtime: "", provider: "" }, choice, agents, defaults),
   modes: ["direct"], archived: false,
 });
 
@@ -128,6 +116,7 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange }: {
 export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   { contacts: Contact[]; onBack: () => void; onSaved: () => void; onAuthLost: () => void }) {
   const [settings, setSettings] = useState<FleetSettings | null>(null);
+  const [engineOptions, setEngineOptions] = useState<EngineOptions | null>(null);
   const [fleet, setFleet] = useState<FleetLimits | null>(null);
   const [draft, setDraft] = useState<AgentSettings | null>(null);
   const [team, setTeam] = useState<Team | null>(null);
@@ -153,9 +142,10 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   };
 
   const load = (keep: string | null) => {
-    api.settings().then((loaded) => {
-      setSettings(loaded); setFleet(loaded.fleet); setTeam(loaded.team ?? null); setConflict(false); setError(null); setPicture("");
-      setDraft(keep ? loaded.agents.find((a) => a.id === keep) ?? null : null);
+    api.settingsDetail().then(({ settings: loaded, engine_options: options }) => {
+      setSettings(loaded); setEngineOptions(options ?? null); setFleet(loaded.fleet); setTeam(loaded.team ?? null);
+      setConflict(false); setError(null); setPicture("");
+      setDraft(keep && options ? loaded.agents.find((a) => a.id === keep) ?? null : null);
     }).catch(fail);
   };
 
@@ -163,7 +153,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const limits = useTeamLimits();  // after the settings read above, so it reuses that reply
 
   const draftLocal: LocalProvider | null = draft && isLocal(draft.engine.provider) ? draft.engine.provider : null;
-  const wanted: ModelProvider[] = !draft ? [] : draft.engine.runtime === "auto" ? ["claude", "codex", ...(draft.engine.fallback_model ? ["local" as const] : [])]
+  const draftChoice = engineOptions?.engines.find((choice) => choice.value === (draft ? engineKey(draft.engine) : ""));
+  const wanted: ModelProvider[] = !draft ? [] : draftChoice?.model_field === "models" ? ["claude", "codex", ...(draft.engine.fallback_model ? ["local" as const] : [])]
     : ["local", "claude", "codex"].includes(draft.engine.provider) ? [draft.engine.provider as ModelProvider] : [];
   const wantedKey = wanted.join();
   useEffect(() => {
@@ -183,7 +174,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   };
 
   const saveAgent = (agent: AgentSettings) => {
-    if (!settings) return;
+    if (!settings || !engineOptions) return;
     begin();
     const exists = agent.id !== "" && settings.agents.some((a) => a.id === agent.id);
     const agents = exists ? settings.agents.map((a) => (a.id === agent.id ? agent : a)) : [...settings.agents, agent];
@@ -196,7 +187,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
 
   // Reorder the active agents (archived ones keep their slots) and save at once.
   const move = (from: number, to: number, dir: "up" | "down" | null = null) => {
-    if (!settings || busy || from === to) return;
+    if (!settings || !engineOptions || busy || from === to) return;
     const slots = settings.agents.flatMap((a, i) => (a.archived ? [] : [i]));
     const order = settings.agents.filter((a) => !a.archived);
     if (to < 0 || to >= order.length) return;
@@ -263,7 +254,10 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
     }).catch(fail).finally(() => setBusy(false));
   };
 
-  const select = (agent: AgentSettings) => { setDraft(agent); setPicture(""); setError(null); setNotice(""); setWarnings([]); };
+  const select = (agent: AgentSettings) => {
+    if (!engineOptions) return;
+    setDraft(agent); setPicture(""); setError(null); setNotice(""); setWarnings([]);
+  };
 
   if (!settings || !fleet) {
     return <main className="flex h-full items-center justify-center bg-(--surface-main) text-sm text-slate-400">
@@ -282,17 +276,18 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
     if (draft) update({ modes: MODES.map((m) => m.value).filter((m) => (m === mode ? on : draft.modes.includes(m))) });
   };
   const card = (agent: AgentSettings) =>
-    <button key={agent.id} onClick={() => select(agent)} aria-current={draft?.id === agent.id ? "true" : undefined}
-      className={`flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left transition ${draft?.id === agent.id ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
+    <button key={agent.id} onClick={() => select(agent)} disabled={!engineOptions} aria-current={draft?.id === agent.id ? "true" : undefined}
+      className={`flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left transition disabled:opacity-50 ${draft?.id === agent.id ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
       <AgentAvatar contact={face(agent)} size={36} />
       <span className="min-w-0">
         <span className="block truncate text-sm font-semibold text-slate-100">{agent.name}</span>
-        <span className="block truncate text-xs text-slate-400">@{agent.handle} · {engineSummary(agent.engine)}</span>
+        <span className="block truncate text-xs text-slate-400">@{agent.handle} · {engineSummary(agent.engine, engineOptions)}</span>
       </span>
     </button>;
   const active = settings.agents.filter((a) => !a.archived);
-  // "Add agent" starts from OpenCode + local and the model the local agent runs today.
-  const localModel = active.find((a) => a.engine.provider === "local")?.engine.model ?? DEFAULT_MODELS.local;
+  // "Add agent" uses the first engine offered by the backend.
+  const localModel = active.find((a) => a.engine.provider === "local")?.engine.model ?? engineOptions?.default_models.local ?? "";
+  const newChoice = engineOptions?.engines[0];
   const archived = settings.agents.filter((a) => a.archived);
 
   return <main className="flex h-full min-h-0 flex-col overflow-y-auto bg-(--surface-main)">
@@ -315,7 +310,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
     {warnings.map((w, i) => <p key={`${i}:${w}`} data-testid="warning" className="px-5 pt-1 text-sm text-amber-300">{w}</p>)}
     {tab === "agents" ? <div className="grid grid-cols-1 gap-5 p-5 lg:grid-cols-[18rem_minmax(0,1fr)]">
       <section aria-label="Agent list" className="space-y-1.5">
-        {active.map((agent, i) => <div key={agent.id} role="group" aria-label={agent.name} draggable={!busy}
+        {!engineOptions && <p role="alert" className="text-xs text-amber-300">Engine choices unavailable; update the controller to edit agents.</p>}
+        {active.map((agent, i) => <div key={agent.id} role="group" aria-label={agent.name} draggable={!busy && !!engineOptions}
           onDragStart={(e) => { setDragging(i); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", agent.id); }}
           onDragOver={(e) => { if (dragging !== null) e.preventDefault(); }}
           onDrop={(e) => { e.preventDefault(); if (dragging !== null) move(dragging, i); setDragging(null); }}
@@ -326,13 +322,14 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           {(["up", "down"] as const).map((dir) => {
             const off = dir === "up" ? i === 0 : i === active.length - 1;
             return <button key={dir} ref={(el) => { moveButtons.current[`${agent.id}:${dir}`] = el; }}
-              aria-label={`Move ${agent.name} ${dir}`} title={`Move ${dir}`} aria-disabled={off || busy}
+              aria-label={`Move ${agent.name} ${dir}`} title={`Move ${dir}`} aria-disabled={off || busy || !engineOptions}
               onClick={() => move(i, dir === "up" ? i - 1 : i + 1, dir)}
               className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 aria-disabled:opacity-30">
               {dir === "up" ? <ArrowUp size={15} /> : <ArrowDown size={15} />}</button>;
           })}
         </div>)}
-        <button onClick={() => select(blankAgent(localModel))} className={`${button} mt-2 w-full justify-center`}><Plus size={15} />Add agent</button>
+        <button disabled={!newChoice} onClick={() => { if (newChoice && engineOptions) select(blankAgent(newChoice, active, engineOptions.default_models)); }}
+          className={`${button} mt-2 w-full justify-center`}><Plus size={15} />Add agent</button>
         {archived.length > 0 && <details className="mt-4">
           <summary className="cursor-pointer px-3 text-xs font-semibold uppercase tracking-[.14em] text-slate-500">Archived ({archived.length})</summary>
           <div className="mt-2 space-y-1.5">{archived.map(card)}</div>
@@ -364,13 +361,16 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
         </div>
         <div>
           <label htmlFor="agent-engine" className={label}>Engine</label>
-          <select id="agent-engine" className={input} value={engineKey(draft.engine)}
-            onChange={(e) => update({ engine: withEngine(draft.engine, e.target.value, settings.agents) })}>
-            {ENGINES.map((engine) => <option key={engine.value} value={engine.value}>{engine.label}</option>)}
+          <select id="agent-engine" className={input} value={engineKey(draft.engine)} disabled={!engineOptions}
+            onChange={(e) => {
+              const choice = engineOptions?.engines.find((entry) => entry.value === e.target.value);
+              if (choice && engineOptions) update({ engine: withEngine(draft.engine, choice, settings.agents, engineOptions.default_models) });
+            }}>
+            {engineOptions?.engines.map((engine) => <option key={engine.value} value={engine.value}>{engine.label}</option>)}
           </select>
           <FieldMessage error={error} field={at("engine")} name="engine" />
         </div>
-        {draft.engine.runtime === "auto" ? <>
+        {draftChoice?.model_field === "models" ? <>
           {(["claude", "codex"] as const).map((provider) =>
           <ModelField key={`${draft.id}:${provider}`} id={`agent-model-${provider}`} title={provider === "claude" ? "Claude model" : "Codex model"}
             textLabel={`Custom model ID (${provider})`} value={draft.engine.models?.[provider] ?? ""} listing={models[provider]}
