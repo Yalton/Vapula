@@ -1258,6 +1258,8 @@ if __name__ == "__main__":
 NEW_HOST_CONFIG = """\
 FLEET_HOST=ops@fleet.example.net
 GITEA_URL=https://gitea.example.net
+VAPULA_EXPOSURE=local
+VAPULA_PUBLIC_ORIGIN=
 FLEET_CATALOG_OWNERS=acme
 FLEET_OPS_REPO=acme-bot/fleet-ops
 FLEET_SKILLS_REPO=
