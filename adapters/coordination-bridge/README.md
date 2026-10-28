@@ -270,10 +270,18 @@ For Claude Code, register it for every project:
 claude mcp add --scope user vapula-mail -- python3 ~/.local/share/vapula/coordination-bridge/mail_mcp.py
 ```
 
-For Antigravity, add the same command under `mcpServers` in its MCP
-configuration. Its process tree is not verified: if `vapula-mail` reports no
-presence state there, the server's nearest Antigravity ancestor is not the
-process the presence hook recorded.
+For Antigravity on this host, add `vapula-mail` under `mcpServers` in
+`~/.gemini/config/mcp_config.json`:
+
+```json
+{"vapula-mail":{"command":"python3","args":["/home/USER/.local/share/vapula/coordination-bridge/mail_mcp.py","--runtime","antigravity"]}}
+```
+
+Restart the Antigravity session or reconnect its MCP servers, then call
+`list_agents`. The MCP process tree has not yet been verified in Antigravity;
+if the tool reports no presence state, compare its `agy` ancestor with the
+presence hook's recorded `ownerPid` and `ownerBirth` before changing the
+harness lookup.
 
 ## Mail delivery
 
