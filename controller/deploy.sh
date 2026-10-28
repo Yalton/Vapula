@@ -163,8 +163,8 @@ while IFS= read -r module; do
   files+=("$module")
 done < <(git -C "$SRC" ls-files -- 'fleet/*.py' 'broker/*.py' 'catalog/*.py' 'vapula/*.py' | sort)
 
-# Everything the running broker executes. A deploy restarts the broker only if
-# one of these changed, because a restart drops every in-flight grant.
+# Everything the running broker executes. A change to these files leaves the
+# running broker in place and records a pending restart: restarting drops grants.
 broker_files=""
 for f in "${files[@]}"; do
   case "$f" in broker/*|fleet/__init__.py|fleet/subscription.py) broker_files="${broker_files} ${DEST}/${f}" ;; esac
@@ -179,6 +179,10 @@ broker_fingerprint() {
       sudo sha256sum \$env_file 2>&1 | cut -d' ' -f1; } | sha256sum | cut -d' ' -f1"
 }
 broker_before="$(broker_fingerprint before)"
+# The installed files/config at entry may differ from what the running broker
+# loaded. Keep this separate from the applied-config comparison above: a
+# later restart can only certify a candidate already installed at entry.
+broker_installed_before="$(broker_fingerprint installed)"
 broker_was_active=no
 if ssh "$HOST" "systemctl --user is-active --quiet fleet-broker.service"; then
   broker_was_active=yes
@@ -256,9 +260,47 @@ trap cleanup_stage EXIT
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > '$remote_stage/controller.tar'"
 
 # A new account has none of the directories the units and scripts install
-# into. ~/agent-fleet is made before any sudo mkdir under it, so it belongs to
-# the account and not to root.
+# into. Create ~/agent-fleet as the deploy user before any sudo write there.
 ssh "$HOST" "mkdir -p ${DEST} \$HOME/.config/systemd/user \$HOME/.local/bin \$HOME/.local/state"
+
+# Before replacing any live broker code or configuration, record that the
+# running process may no longer match the installed files. Invalidate earlier
+# restart evidence now: any later failure must leave a fail-closed stamp.
+# The original $stamp stays in memory for this run's successful recovery check.
+stamp_cmd="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" STAMP="$stamp" BROKER_ACTIVE="$broker_was_active" python3 - <<'PY'
+import json, os, shlex, time
+stamp_str = os.environ.get("STAMP", "").strip()
+prior = {}
+if stamp_str:
+    try:
+        prior = json.loads(stamp_str)
+    except Exception:
+        prior = {}
+prior_commit = prior.get("active", {}).get("commit") or prior.get("commit")
+prior_branch = prior.get("active", {}).get("branch") or prior.get("branch")
+pending = prior.get("pending_restarts", [])
+pending = pending if isinstance(pending, list) else []
+if os.environ["BROKER_ACTIVE"] == "yes" and "fleet-broker.service" not in pending:
+    pending.append("fleet-broker.service")
+broker_pending = "fleet-broker.service" in pending
+now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+body = json.dumps({"commit": os.environ["HEAD_SHA"], "branch": os.environ["BRANCH"],
+                   "dirty": os.environ["LOCAL_DIRTY"] == "true",
+                   "deployed_at": now,
+                   "status": "staged",
+                   "staged": {"commit": os.environ["HEAD_SHA"], "branch": os.environ["BRANCH"],
+                              "dirty": os.environ["LOCAL_DIRTY"] == "true", "staged_at": now},
+                   "active": {"commit": prior_commit, "branch": prior_branch,
+                              "status": "running" if prior_commit else "none"},
+                   "pending_restarts": pending,
+                   **({"broker_invocation": None, "broker_pending_fingerprint": None}
+                      if broker_pending else {})})
+dest = os.environ["DEST"]
+print(f"printf '%s\\n' {shlex.quote(body)} | sudo tee {dest}/DEPLOYED.json.tmp >/dev/null"
+      f" && sudo mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
+PY
+)"
+ssh "$HOST" "$stamp_cmd"
 
 ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/vapula \
 && sudo tar -C ${DEST} -xf '$remote_stage/controller.tar' \
@@ -303,36 +345,6 @@ for f in "${files[@]}"; do
   fi
 done
 [ "$failed" -eq 0 ] || { echo "deploy FAILED" >&2; exit 1; }
-
-# The code is in place now, so the stamp records staged files. If an earlier
-# deploy is running, preserve its commit in the active field until restarts finish.
-stamp_cmd="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" STAMP="$stamp" python3 - <<'PY'
-import json, os, shlex, time
-stamp_str = os.environ.get("STAMP", "").strip()
-prior = {}
-if stamp_str:
-    try:
-        prior = json.loads(stamp_str)
-    except Exception:
-        prior = {}
-prior_commit = prior.get("active", {}).get("commit") or prior.get("commit")
-prior_branch = prior.get("active", {}).get("branch") or prior.get("branch")
-now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-body = json.dumps({"commit": os.environ["HEAD_SHA"], "branch": os.environ["BRANCH"],
-                   "dirty": os.environ["LOCAL_DIRTY"] == "true",
-                   "deployed_at": now,
-                   "status": "staged",
-                   "staged": {"commit": os.environ["HEAD_SHA"], "branch": os.environ["BRANCH"],
-                              "dirty": os.environ["LOCAL_DIRTY"] == "true", "staged_at": now},
-                   "active": {"commit": prior_commit, "branch": prior_branch,
-                              "status": "running" if prior_commit else "none"},
-                   "pending_restarts": []})
-dest = os.environ["DEST"]
-print(f"printf '%s\\n' {shlex.quote(body)} | sudo tee {dest}/DEPLOYED.json.tmp >/dev/null"
-      f" && sudo mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
-PY
-)"
-ssh "$HOST" "$stamp_cmd"
 
 # Named explicitly rather than globbed: only the files this deploy shipped are
 # compiled, never a stale module left in the controller directory.
@@ -462,31 +474,39 @@ ssh "$HOST" "mkdir -p -m 0700 \$HOME/agent-fleet/broker \
   && systemctl --user enable --now fleet-broker.service"
 broker_after="$(broker_fingerprint after)"
 pending_restarts=()
+broker_invocation="$(ssh "$HOST" "systemctl --user show -p InvocationID --value fleet-broker.service" 2>/dev/null)" \
+  || broker_invocation=""
+read -r prior_broker_pending prior_broker_invocation prior_broker_fingerprint < <(STAMP="$stamp" python3 - <<'PY'
+import json, os
+try:
+    prior = json.loads(os.environ.get("STAMP") or "{}")
+except (TypeError, ValueError):
+    prior = {}
+pending = prior.get("pending_restarts", []) if isinstance(prior, dict) else []
+invocation = prior.get("broker_invocation") if isinstance(prior, dict) else None
+fingerprint = prior.get("broker_pending_fingerprint") if isinstance(prior, dict) else None
+print("yes" if isinstance(pending, list) and "fleet-broker.service" in pending else "no",
+      invocation if isinstance(invocation, str) and invocation else "-",
+      fingerprint if isinstance(fingerprint, str) and fingerprint else "-")
+PY
+)
 if [ "$broker_was_active" = no ]; then
   echo "broker started"
-elif [ "$broker_before" = "$broker_after" ]; then
+elif [ "$broker_before" = "$broker_after" ] && [ "$prior_broker_pending" = no ]; then
   echo "broker unchanged; not restarted"
+elif [ "$prior_broker_pending" = yes ] && [ "$prior_broker_fingerprint" = "$broker_after" ] \
+  && [ "$broker_installed_before" = "$broker_after" ] \
+  && [ "$prior_broker_invocation" != - ] \
+  && [ -n "$broker_invocation" ] && [ "$prior_broker_invocation" != "$broker_invocation" ]; then
+  echo "broker restart observed since prior partial deploy"
 else
-  # Check and restart in one remote shell, so no scan or worker can start in
-  # a round-trip between them. Fail closed: if Docker cannot be asked, assume
-  # workers are running. A scan in progress may hold a grant whose container
-  # does not exist yet, so it also defers the restart.
-  broker_restart="$(ssh "$HOST" "if ! workers=\$(docker ps -q --filter name=^fleet-worker- --filter name=^fleet-direct-); then \
-      echo unknown; \
-    elif [ -n \"\$workers\" ] || systemctl --user is-active --quiet agent-fleet-scan.service; then \
-      echo busy; \
-    elif systemctl --user restart fleet-broker.service; then \
-      echo restarted; \
-    else echo failed; fi")" || broker_restart=unknown
-  case "$broker_restart" in
-    restarted) echo "broker changed; restarted" ;;
-    failed) echo "broker changed; restart FAILED" >&2; exit 1 ;;
-    *)
-      pending_restarts+=(fleet-broker.service)
-      echo "broker changed; restart pending: fleet workers or a scan may hold grants." >&2
-      echo "  once none run: ssh ${HOST} systemctl --user restart fleet-broker.service" >&2
-      ;;
-  esac
+  # A worker can receive a grant before its container exists. Checking Docker
+  # and the scanner does not exclude a concurrent grant from either the
+  # scanner or Vapula, even when check and restart share one remote shell.
+  # Keep the running broker and its in-memory grants until an operator can
+  # quiesce all grant producers and restart it deliberately.
+  pending_restarts+=(fleet-broker.service)
+  echo "broker changed; restart pending: quiesce grant producers before restarting fleet-broker.service." >&2
 fi
 
 # Shared skills: a checkout of the fleet-skills repository that workers mount
@@ -761,7 +781,7 @@ case "$sysbox_state" in
   *) echo "could not install the Sysbox runtime: ${sysbox_state:-no output}" >&2; exit 1 ;;
 esac
 if [ "${#pending_restarts[@]}" -gt 0 ]; then
-  partial_stamp="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" STAMP="$stamp" PENDING="${pending_restarts[*]}" python3 - <<'PY'
+  partial_stamp="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" STAMP="$stamp" PENDING="${pending_restarts[*]}" BROKER_INVOCATION="$broker_invocation" BROKER_FINGERPRINT="$broker_after" python3 - <<'PY'
 import json, os, shlex, time
 stamp_str = os.environ.get("STAMP", "").strip()
 prior = {}
@@ -792,6 +812,10 @@ body = json.dumps({
         "status": "running" if prior_commit else "none",
     },
     "pending_restarts": pending,
+    **({"broker_invocation": os.environ.get("BROKER_INVOCATION") or None}
+       if "fleet-broker.service" in pending else {}),
+    **({"broker_pending_fingerprint": os.environ.get("BROKER_FINGERPRINT") or None}
+       if "fleet-broker.service" in pending else {}),
 })
 dest = os.environ["DEST"]
 print(f"printf '%s\\n' {shlex.quote(body)} | sudo tee {dest}/DEPLOYED.json.tmp >/dev/null"
