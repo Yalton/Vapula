@@ -1270,7 +1270,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             prompt=lambda: team_prompts.builder_prompt(
                 request=job["instruction"], piece=p, merged=merged, verify_command=settings["verify_command"],
                 notes=notes, previous_failure=failure, inbox=self.inbox, team_tools=self.team_tools,
-                ci_commands=project.ci_commands(workdir))
+                ci_commands=project.ci_commands(workdir), workspace=workdir)
                    + ("\n\nRequired verification repositories are available under .fleet-repos/: "
                       + ", ".join(repo_dir(repo) for repo, _ in verify_repos) if verify_repos else "")
                   + self._spec_hint(job, p["repo"])

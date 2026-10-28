@@ -3,7 +3,19 @@ and records its assumptions instead of asking."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from vapula import naming
+
+
+FEATURE_MAP = ".fleet/feature-map.md"
+
+
+def feature_map_instruction(workspace):
+    if workspace is not None and (Path(workspace) / FEATURE_MAP).is_file():
+        return (f"\nRead `{FEATURE_MAP}` before reproducing or verifying behavior. "
+                "Update it if you add or move a user-facing feature.\n")
+    return ""
 
 DIRECT_PROMPT = """You are working unattended on the repository {repo}, checked out at /workspace on its own branch.
 
@@ -59,7 +71,7 @@ def screenshot_instruction(attempt_id):
 
 
 def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=False,
-                  existing_work=False, previous_failure=""):
+                  existing_work=False, previous_failure="", workspace=None):
     """*existing_work*: a created repository that an earlier attempt already pushed to.
     *previous_failure*: why the attempt before this one was refused, for a retry."""
     extra = ""
@@ -68,6 +80,7 @@ def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=Fal
             f"- {text}" for text in follow_ups) + "\n"
     text = DIRECT_PROMPT.format(repo=repo, instruction=instruction, follow_ups=extra,
                                 verify_command=verify_command)
+    text += feature_map_instruction(workspace)
     if new_repo:
         text = text.replace("checked out at /workspace on its own branch.",
                             "checked out at /workspace.") + "\n" + NEW_REPO_NOTE.format(
@@ -135,7 +148,7 @@ def planning_prompt(*, repo, instruction, follow_ups, existing_work, local=True)
 
 
 def bead_prompt(*, repo, task_line, bead, n, total, done_titles, verify_command, new_repo,
-                follow_ups, previous_failure):
+                follow_ups, previous_failure, workspace=None):
     from vapula import plan
     done = ("Already done: " + "; ".join(done_titles) + "\n") if done_titles else ""
     extra = ("Messages from the owner (newest last):\n" + "\n".join(f"- {t}" for t in follow_ups) + "\n"
@@ -143,6 +156,7 @@ def bead_prompt(*, repo, task_line, bead, n, total, done_titles, verify_command,
     text = BEAD_PROMPT.format(repo=repo, task_line=task_line, n=n, total=total, title=bead["title"],
                               description=bead["description"], acceptance=bead["acceptance"], done=done,
                               follow_ups=extra, verify_command=verify_command, bead_file=plan.BEAD_FILE)
+    text += feature_map_instruction(workspace)
     if new_repo and n == 1 and not done_titles:
         text += ("\nThe repository is new. If you want a better name than " + repo + ", write `"
                  + naming.REQUEST_FILE + "`: {\"name\": \"short-lowercase-name\", \"description\": \"one sentence\"}.\n")

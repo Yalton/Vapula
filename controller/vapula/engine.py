@@ -677,7 +677,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 prompt = direct_prompt(repo=repo, instruction=thread["instruction"], follow_ups=follow_ups,
                                        verify_command=settings["verify_command"], new_repo=created,
                                        existing_work=self._existing_work(thread),
-                                       previous_failure=previous_failure)
+                                       previous_failure=previous_failure, workspace=workdir)
                 if self.store.coordination_help_reservation(thread["id"]):
                     prompt = (f"You are assisting another agent in {repo}. Read the repository and answer "
                               "the request with concrete evidence. Do not edit files, commit, push, or open "
@@ -687,7 +687,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                      bead=beads[n - 1], n=n, total=len(beads),
                                      done_titles=[b["title"] for b in beads if b["state"] == "done"],
                                      verify_command=settings["verify_command"], new_repo=created,
-                                     follow_ups=follow_ups, previous_failure=previous_failure)
+                                     follow_ups=follow_ups, previous_failure=previous_failure,
+                                     workspace=workdir)
             if not is_help:
                 prompt += screenshot_instruction(attempt_id)
             if quota_source is not None:
