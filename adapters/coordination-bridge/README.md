@@ -46,8 +46,10 @@ Antigravity sessions automatically. It reads each harness's `SessionStart`
 input, starts a detached watcher, and renews the lease while that harness
 process exists. Codex and Claude Code also call it on `SessionEnd` to request
 prompt disconnect. Antigravity has no documented `SessionEnd`; its watcher
-disconnects after the owning process exits. A lost connection retries, and a
-crash falls back to Vapula's session lease. Existing sessions need a new start
+disconnects after the owning process exits or its last idle turn is an hour
+old. The next `PreInvocation` reconnects that conversation if it is used again.
+A lost connection retries, and a crash falls back to Vapula's session lease.
+Existing sessions need a new start
 or resume event after installation. Claude Code leaves `model` out of
 `SessionStart` for a session resumed from the command line (`--resume`,
 `--continue`); the hook then reports the model of the last reply in the
