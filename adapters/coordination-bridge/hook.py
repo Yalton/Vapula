@@ -3,7 +3,8 @@
 
 SessionStart launches a private watcher. The watcher renews its Vapula lease
 while the harness process exists; SessionEnd asks it to disconnect promptly.
-Antigravity has no SessionEnd hook, so process exit is its cleanup signal.
+Antigravity has no SessionEnd hook, so its idle conversations also expire
+after one hour even if the shared CLI process stays open. A new turn reconnects.
 Turn hooks record working or idle, and a PostToolUse hook records the Bead
 this session claimed; the watcher reports either change at once. It also
 re-reads the checkout's origin now and then, so a remote added after start
@@ -85,6 +86,7 @@ OLD_WATCHER_SECONDS = 60
 OLD_WATCHER_EXIT_WAIT = 3  # Seconds to wait for a stopped old watcher to exit.
 OLD_WATCHER_RETRY_SECONDS = 600  # An old watcher that outlived SIGTERM is not signalled again this long.
 DAEMON_CHECK_SECONDS = 15  # How often a Codex daemon thread's watcher looks for connected front ends.
+ANTIGRAVITY_IDLE_SECONDS = 3600  # No conversation-end hook; an idle turn cannot outlive the CLI process forever.
 DAEMON_ORPHAN_SECONDS = 60  # No client on the daemon this long, while idle: presence ends.
 # After the watcher queues a message, the turn it starts may fire no UserPromptSubmit or Stop hook
 # (not known for Codex 0.164.0), so status can read idle while it runs: presence is kept this long.
@@ -374,10 +376,19 @@ def end(runtime, event):
 
 
 def mark(runtime, event, status):
-    if path := own_state(runtime, event):
+    path = own_state(runtime, event)
+    revived = False
+    if path is None and runtime == "antigravity" and status == "working":
+        # An idle conversation may have expired while agy stayed open. Its next
+        # PreInvocation has the same conversationId and can register it again.
+        begin(runtime, event)
+        path = own_state(runtime, event)
+        revived = path is not None
+    if path:
         note_model(path, runtime, event)
         bridge.save_state(path.with_suffix(".status"), {"status": status})
-        ensure_watcher(path)
+        if not revived:
+            ensure_watcher(path)
 
 
 def bd_commands(command):
@@ -468,6 +479,17 @@ def current_status(path):
 def live(state):
     record = process_record(state["ownerPid"])
     return record is not None and record[1] == state["ownerBirth"]
+
+
+def antigravity_idle_expired(state, path, status_path, status):
+    """An agy process can outlive many closed conversations; Stop is their last signal."""
+    if state["runtime"] != "antigravity" or status != "idle":
+        return False
+    try:
+        last_turn = status_path.stat().st_mtime if status_path.exists() else path.stat().st_mtime
+    except OSError:
+        return False
+    return time.time() - last_turn >= ANTIGRAVITY_IDLE_SECONDS
 
 
 def code_files():
@@ -1439,6 +1461,9 @@ def watch(path):
                     reload = False
                 status = current_status(status_path)
                 if daemon.orphaned(status):
+                    break
+                if antigravity_idle_expired(state, path, status_path, status):
+                    log("idle Antigravity conversation expired")
                     break
                 bead = current_bead(bead_path)
                 model = current_model(model_path) or state["model"]

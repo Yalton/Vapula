@@ -514,6 +514,40 @@ class HookTests(unittest.TestCase):
         self.until(lambda: any(e[0] == "disconnect" for e in self.events))
         self.assertEqual(watcher.wait(timeout=4), 0)
 
+    def test_antigravity_idle_session_expires_with_live_owner_and_reconnects_on_turn(self):
+        owner = (os.getpid(), hook.process_record(os.getpid())[1])
+        event = {"conversationId": "old-conversation", "workspacePaths": [str(self.root)],
+                 "modelName": "gemini-test"}
+        with patch.dict(os.environ, self.env):
+            path = hook.state_path("antigravity", event["conversationId"], owner[0])
+        bridge.save_state(path, {"ownerPid": owner[0], "ownerBirth": owner[1],
+                                 "runtime": "antigravity", "instanceId": "antigravity:old",
+                                 "repository": None, "model": "gemini-test",
+                                 "sessionId": "cs-123", "sessionToken": "session-secret"})
+        status = path.with_suffix(".status")
+        bridge.save_state(status, {"status": "idle"})
+        old = time.time() - 2 * 3600
+        os.utime(status, (old, old))
+        watcher = subprocess.Popen([sys.executable, str(Path(hook.__file__)), "watch", str(path)],
+                                   env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(watcher.wait)
+        self.addCleanup(watcher.kill)
+        self.until(lambda: any(e[0] == "disconnect" for e in self.events))
+        self.assertEqual(watcher.wait(timeout=4), 0)
+        self.assertFalse(path.exists())
+        with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=owner):
+            hook.mark("antigravity", event, "working")
+        self.until(lambda: len([e for e in self.events if e[0] == "register"]) == 1)
+        self.until(lambda: any(e[0] == "heartbeat" and e[1].get("status") == "working"
+                               for e in self.events))
+        self.assertTrue(path.exists())
+        os.utime(status, (old, old))
+        time.sleep(1.2)
+        self.assertEqual(sum(e[0] == "disconnect" for e in self.events), 1)
+        with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=owner):
+            hook.end("antigravity", event)
+        self.until(lambda: len([e for e in self.events if e[0] == "disconnect"]) == 2)
+
     def installed_copy(self):
         """Copies of hook.py and bridge.py standing in for the installed code."""
         install = self.root / "install"
