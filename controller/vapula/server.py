@@ -21,7 +21,6 @@ import subprocess
 import sys
 import threading
 import time
-from collections import Counter
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,8 +29,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import maintenance_view, project, server_beads, usage, view_registry
-from vapula import avatars, capacity, config, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, spec_uploads, team, team_messages, tickets
+from vapula import avatars, capacity, config, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
+from vapula.http_errors import BadInput
 from vapula.store import TEAM_FINISHED, JobLimit, Store
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
@@ -46,11 +46,9 @@ WORKER_CONNECTIONS = 32  # worker connections served at once; more are answered 
 WORKER_LINGER = 2  # seconds a closing worker connection's unread input is drained
 WORKER_REFUSALS = 16  # 503 refusals draining at once; more are closed outright
 SERVE_BACKLOG = 64  # pending connections serve() queues; Python's default 5 makes bursts wait ~1 s on SYN retransmit
-JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refused again
 COORD_READY_DEFAULT = 5  # ready Beads per repository on the Connected agents page; ?repo=&all=1 lists the rest
 COORD_READY_MAX = 100
-JOB_LIST_LIMIT = 100
-LIVE_STATES = {"starting", "planning", "running"}
+LIVE_STATES = job_api.LIVE_STATES
 # States in which some worker is busy on the thread, team states included.
 ACTIVE_STATES = LIVE_STATES | {"leading", "final-review"}
 TICKET_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
@@ -69,14 +67,6 @@ class RequestError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status, self.message = status, message
-
-
-class BadInput(Exception):
-    """A refused request body; the router answers 400 {"error": message, "field": field}."""
-
-    def __init__(self, field, message):
-        super().__init__(message)
-        self.field, self.message = field, message
 
 
 def body_length(headers, limit=MAX_BODY):
@@ -163,7 +153,7 @@ def _after(query):
         return 0
 
 
-class App:
+class App(job_api.JobApiRoutes):
     def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None,
                  gitea_url="", settings_path=None, model_list=None, avatars_dir=None,
                  frontier_models=None, resolve_coord_repo=None, coord_clock=time.time, handoff=None,
@@ -1935,192 +1925,6 @@ class App:
             print(f"vapula: could not delete {thread_id}: {type(exc).__name__}", file=sys.stderr)
             return self._json(503, {"error": "Could not remove its workspace; it was kept. Retry Delete."})
         return self._json(200, {"ok": True})
-
-    # -- job API (bearer token)
-    def bearer_client(self, headers):
-        """The ApiClient whose token *headers* (lowercased names) carry, or None."""
-        scheme, _, token = (headers.get("authorization") or "").partition(" ")
-        return self.cfg.api_client(token.strip()) if scheme.lower() == "bearer" else None
-
-    def unauthorized(self):
-        return self._json(401, {"error": "a valid bearer token is required"},
-                          {"WWW-Authenticate": 'Bearer realm="vapula"'})
-
-    def _job_api(self, method, path, query, headers, body):
-        h = {k.lower(): v for k, v in headers.items()}
-        client = self.bearer_client(h)
-        if client is None:
-            return self.unauthorized()
-        if method == "POST" and not (h.get("content-type") or "").lower().startswith("application/json"):
-            return self._json(415, {"error": "Content-Type must be application/json"})
-        try:
-            payload = json.loads(body or b"null")
-        except ValueError:
-            return self._json(400, {"error": "invalid JSON"})
-        routes = [
-            ("GET", r"/api/v1/agents", self._job_agents),
-            ("GET", r"/api/v1/jobs", self._job_list),
-            ("POST", r"/api/v1/jobs", self._job_create),
-            ("GET", r"/api/v1/jobs/([A-Za-z0-9_.-]+)", self._job_get),
-            ("POST", r"/api/v1/jobs/([A-Za-z0-9_.-]+)/messages", self._job_message),
-            ("POST", r"/api/v1/jobs/([A-Za-z0-9_.-]+)/stop", self._job_stop),
-        ]
-        for verb, pattern, handler in routes:
-            match = re.fullmatch(pattern, path)
-            if match and verb == method:
-                try:
-                    return handler(client, *match.groups(), payload=payload, query=query)
-                except BadInput as exc:
-                    return self._json(400, {"error": exc.message, "field": exc.field})
-        return self._json(404, {"error": "not found"})
-
-    def _job(self, row):
-        return self._jobs([row])[0]
-
-    def _jobs(self, rows):
-        pieces = self.store.pieces_of([row["id"] for row in rows if row.get("kind") == "team"])
-        return [jobs.view(row, gitea_url=self.gitea_url, public_url=self.cfg.public_url,
-                         pieces=pieces.get(row["id"], ()))
-                for row in self.store.job_details(rows)]
-
-    def _owned(self, client, job_id):
-        """The client's own job thread, or None: another client's job reads as missing."""
-        row = self.store.thread(job_id)
-        if row is None or row.get("kind") not in ("direct", "team") or row.get("api_client") != client.name:
-            return None
-        return row
-
-    def _job_create(self, client, payload=None, query=None):
-        if not isinstance(payload, dict):
-            return self._json(400, {"error": "body must be a JSON object"})
-        contact_id, ref = payload.get("contact"), payload.get("client_ref", "")
-        callback = payload.get("callback_url", "")
-        team_job = payload.get("kind") == "team"  # a team job names repos and a team, not a contact
-        merge_review = payload.get("merge_review", False)
-        if not isinstance(merge_review, bool):
-            return self._json(400, {"error": "merge_review must be true or false"})
-        if merge_review and not (team_job and client.may_merge_review):
-            return self._json(403, {"error": "merge_review needs a team job and may_merge_review"})
-        if not team_job and not isinstance(contact_id, str):
-            return self._json(400, {"error": "contact must be a string"})
-        if not isinstance(ref, str) or len(ref) > jobs.CLIENT_REF_LIMIT or not ref.isprintable():
-            return self._json(400, {"error": f"client_ref must be a printable string of at most "
-                                             f"{jobs.CLIENT_REF_LIMIT} characters"})
-        if ref:
-            existing = self.store.job_for(client.name, ref)
-            if existing is not None:  # a retried submission: the job it already made
-                return self._json(200, self._job(existing))
-        if not isinstance(callback, str) or len(callback) > jobs.CALLBACK_URL_LIMIT:
-            return self._json(400, {"error": "callback_url must be a string"})
-        if callback and not client.may_call_back(callback):
-            return self._json(400, {"error": "callback_url must be an http(s) URL on an allowed host"})
-        if callback and not client.callback_secret:
-            return self._json(400, {"error": "this client has no callback secret; mint one with vapula.apitoken"})
-        if team_job:
-            return self._job_create_team(client, payload, ref, callback, merge_review)
-        new_repo, repo = payload.get("new_repo", False), payload.get("repo")
-        if not isinstance(new_repo, bool):
-            return self._json(400, {"error": "new_repo must be true or false"})
-        if new_repo == (isinstance(repo, str) and bool(repo.strip())):
-            return self._json(400, {"error": "give exactly one of repo or new_repo: true"})
-        if new_repo:
-            # The owner's form reads a missing repo as "create one"; here it must be asked for.
-            payload = {key: value for key, value in payload.items() if key != "repo"}
-        checked = self._direct_task(contact_id, payload, scope=client)
-        if not isinstance(checked[1], str):
-            return checked
-        repo, instruction = checked
-        try:
-            tid, created = self.store.create_job(client.name, ref, contact_id, repo, instruction, callback,
-                                                 max_open=client.max_open_jobs)
-        except JobLimit as exc:
-            return self._job_limit(exc)
-        if created:
-            self.wake.set()
-        return self._json(201 if created else 200, self._job(self.store.thread(tid)))
-
-    def _job_create_team(self, client, payload, ref, callback, merge_review=False):
-        instruction, repos, chosen = self._team_input(payload, scope=client)
-        epic_mode, standing_team_id = self._orchestration_input(payload)
-        try:
-            tid, created = self.store.create_team_job(repos[0], instruction, chosen, repos, api_client=client.name,
-                                                      client_ref=ref, callback_url=callback,
-                                                      max_open=client.max_open_jobs, epic_mode=epic_mode,
-                                                      standing_team_id=standing_team_id,
-                                                      merge_review=merge_review)
-        except JobLimit as exc:
-            return self._job_limit(exc)
-        if created:
-            self.wake.set()
-        return self._json(201 if created else 200, self._job(self.store.thread(tid)))
-
-    def _job_limit(self, exc):
-        return self._json(429, {"error": f"this client already has {exc.open_jobs} jobs that are not done"
-                                         f" (max_open_jobs {exc.limit}); retry once one finishes"},
-                          {"Retry-After": str(JOB_LIMIT_RETRY_SECONDS)})
-
-    def _job_list(self, client, payload=None, query=None):
-        """The client's own jobs, newest first: ?done=true|false filters, ?limit= caps (1-100, default 20)."""
-        query = query or {}
-        done, limit = (query.get("done") or [""])[0], (query.get("limit") or ["20"])[0]
-        if done not in ("", "true", "false"):
-            return self._json(400, {"error": "done must be true or false"})
-        if not limit.isdigit() or not 1 <= int(limit) <= JOB_LIST_LIMIT:
-            return self._json(400, {"error": f"limit must be 1-{JOB_LIST_LIMIT}"})
-        rows = self.store.client_jobs(client.name, done={"": None, "true": True, "false": False}[done],
-                                      limit=int(limit))
-        return self._json(200, {"jobs": self._jobs(rows)})
-
-    def _job_agents(self, client, payload=None, query=None):
-        """The agents the client may submit to, in its token's order; ?archived=true adds archived ones.
-
-        available says whether a direct job given to the agent now would start rather than wait, and
-        waiting why not. It is a hint read without reserving anything: a local model's slots are
-        checked only when the job launches.
-        """
-        archived = ((query or {}).get("archived") or [""])[0]
-        if archived not in ("", "true", "false"):
-            return self._json(400, {"error": "archived must be true or false"})
-        limit = self.cfg.max_direct_workers
-        free = limit - self.engine.running_count()
-        running = Counter(t["contact"] for t in self.store.open_direct() if t["state"] in LIVE_STATES)
-        agents = []
-        for contact_id in client.contacts:
-            c = self.cfg.contact(contact_id)
-            if c is None or c.archived and archived != "true":
-                continue
-            if c.archived:
-                waiting = "archived"
-            elif "direct" not in c.modes:
-                waiting = "works tickets only"
-            elif free <= 0:
-                waiting = f"direct worker limit ({limit}) reached"
-            else:
-                provider, reason = self.engine.capacity.decide(c)
-                waiting = "" if provider is not None else reason
-            agents.append({"id": c.id, "name": c.name, "handle": c.handle or c.id, "tier": c.tier,
-                           "provider": c.provider, "engine": c.engine, "modes": list(c.modes),
-                           "archived": c.archived, "running": running[c.id], "available": not waiting,
-                           "waiting": waiting})
-        return self._json(200, {"agents": agents, "free_workers": max(free, 0)})
-
-    def _job_get(self, client, job_id, payload=None, query=None):
-        row = self._owned(client, job_id)
-        if row is None:
-            return self._json(404, {"error": "no such job"})
-        return self._json(200, self._job(row))
-
-    def _job_message(self, client, job_id, payload=None, query=None):
-        """Steer the client's own job, exactly as the owner's message box does."""
-        if self._owned(client, job_id) is None:
-            return self._json(404, {"error": "no such job"})
-        return self._message(job_id, payload=payload)
-
-    def _job_stop(self, client, job_id, payload=None, query=None):
-        if self._owned(client, job_id) is None:
-            return self._json(404, {"error": "no such job"})
-        result = self._stop(job_id, payload=payload)
-        return self._json(200, self._job(self.store.thread(job_id))) if result[0] == 200 else result
 
     def _static(self, path):
         if self.ui_dir is None:

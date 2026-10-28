@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fleet import isolation, launch, project, recovery, usage
-from vapula import capacity, naming, plan, tidy, worker_events
+from vapula import capacity, naming, plan, tidy, worker_events, workflow_lifecycle
 from vapula.config import Contact
 from vapula.gitea import GiteaError
 from vapula.prompts import CARRIED_WORK, bead_prompt, direct_prompt, planning_prompt, screenshot_instruction
@@ -308,7 +308,7 @@ class Verifications:
             self._runs.pop(str(trusted), None)
 
 
-class Engine:
+class Engine(workflow_lifecycle.DirectLifecycle):
     def __init__(self, store, cfg, gitea_client, capacity, *, workspace_root, token, clock=time.time,
                  wake=None, mirror=None, beads=False, opencode_runtime=None, background_verify=False):
         self.store, self.cfg, self.git, self.capacity = store, cfg, gitea_client, capacity
@@ -1948,30 +1948,6 @@ class Engine:
                                      pr_number=None, pr_url=None)
             else:
                 self._requeue_stalled(thread, "new instructions received")
-
-    def tick(self):
-        with self.lock:
-            self.store.coordination_help_reconcile(clock=self.clock)
-            self.capacity.begin_tick()
-            self._start_follow_ups()
-            for thread in self.store.open_direct():
-                self.step(thread)
-            self._reconcile_mirror_links()  # first, so the team mirror's creates reuse its bd listing
-            self.team.tick()
-
-    def recover(self):
-        """Resume every unfinished thread after a restart; never drop a candidate."""
-        with self.lock:
-            if self.opencode_runtime is not None:
-                for attempt in self.store.unfinished_opencode_attempts():
-                    self.opencode_runtime.recover_attempt(attempt)
-            for thread in self.store.open_direct():
-                if thread["state"] == "starting":
-                    self._resume_starting(thread, self.store.current_attempt(thread["id"]))
-                elif thread["state"] == "planning":
-                    self._on_planning(thread)
-            self._reconcile_mirror_links(force=True)
-            self.team.recover()
 
     def reap_orphans(self):
         """Stop running workers whose attempt this store finished, interrupted or abandoned.
