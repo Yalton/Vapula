@@ -4,7 +4,7 @@ import json
 import re
 import unicodedata
 
-from vapula.prompts import PREVIOUS_FAILURE
+from vapula.prompts import PREVIOUS_FAILURE, feature_map_instruction
 
 # A worker's prompt repeats this many of the newest messages its address's earlier attempts already
 # had (Store.inbox's *earlier*), marked earlier, so a rebuilt piece keeps its conversation.
@@ -291,7 +291,7 @@ def ci_section(commands, verify_command=""):
 
 
 def builder_prompt(*, request, piece, merged, verify_command, notes, previous_failure, inbox=None,
-                   team_tools=False, ci_commands=()):
+                   team_tools=False, ci_commands=(), workspace=None):
     """*inbox* is Store.inbox's result for this attempt; *team_tools* says its team MCP entry is configured;
     *ci_commands* are what the repository's CI runs (project.ci_commands of the checkout)."""
     done = "".join(f"- {m['title']} ({m.get('pr_url') or 'merged'})\n" for m in merged)
@@ -303,7 +303,7 @@ def builder_prompt(*, request, piece, merged, verify_command, notes, previous_fa
                + DISPUTE) if notes else "",
         failure=PREVIOUS_FAILURE.format(reason=previous_failure[:500]) if previous_failure else "",
         team=team_section(inbox, team_tools, builder=True), verify_command=verify_command,
-        ci=ci_section(ci_commands, verify_command).rstrip("\n"))
+        ci=ci_section(ci_commands, verify_command).rstrip("\n")) + feature_map_instruction(workspace)
 
 
 # Appended to a builder's prompt when its checkout holds the files an earlier attempt left.

@@ -71,6 +71,19 @@ class VerdictTests(unittest.TestCase):
         self.assertIn("not valid JSON", problem)
 
 class PromptTests(unittest.TestCase):
+    def test_builder_feature_map_hint_only_for_a_present_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            def build():
+                return team_prompts.builder_prompt(request="Add co-op", piece=self.PIECE, merged=[],
+                                                   verify_command="make test", notes=[], previous_failure="",
+                                                   workspace=workspace)
+            self.assertNotIn(".fleet/feature-map.md", build())
+            path = workspace / ".fleet/feature-map.md"
+            path.parent.mkdir()
+            path.write_text("# Feature map\n")
+            self.assertIn("Read `.fleet/feature-map.md`", build())
+
     PIECE = {"id": "p2", "repo": "o/r", "title": "Lobby", "description": "Lobby screen", "acceptance": "Two join"}
 
     def test_lead_prompt_names_its_files_and_rules(self):

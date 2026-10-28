@@ -95,6 +95,13 @@ pull request. Vapula launches direct tasks through the same contract.
 
 The verifier runs the repository's `.fleet.json` `verify_command` (default
 `python -m unittest discover -s tests -v`) in the worker image with no network.
+Repositories may also keep `.fleet/feature-map.md`: a short map of each
+user-facing feature, how to reach it, its sub-features, and the commands, URLs
+or selectors needed to exercise it. When that file exists in a worker checkout,
+direct, bead and team builder prompts tell the worker to read it before
+reproducing or verifying behavior and update it when a feature is added or
+moved. The file is optional; the controller does not create or validate it.
+
 It is stopped after `FLEET_VERIFY_TIMEOUT` seconds (default 300). A project
 whose suite is slower than that sets its own limit, a whole number of seconds
 from 60 to 3600. Any other value is ignored with a warning, and the fleet

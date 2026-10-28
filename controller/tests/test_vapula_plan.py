@@ -172,6 +172,24 @@ class ReadPlanTests(unittest.TestCase):
         self.assertEqual(plan.fallback_plan("Make a calculator", [" ", ""]), plan.fallback_plan("Make a calculator"))
 
 class PromptTests(unittest.TestCase):
+    def test_feature_map_hint_only_for_a_present_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            direct = lambda: prompts.direct_prompt(repo="o/r", instruction="fix it", follow_ups=[],
+                                                    verify_command="pytest", workspace=workspace)
+            bead_text = lambda: prompts.bead_prompt(repo="o/r", task_line="fix it", bead=bead(), n=1,
+                                                     total=1, done_titles=[], verify_command="pytest",
+                                                     new_repo=False, follow_ups=[], previous_failure="",
+                                                     workspace=workspace)
+            self.assertNotIn(prompts.FEATURE_MAP, direct())
+            self.assertNotIn(prompts.FEATURE_MAP, bead_text())
+            path = workspace / prompts.FEATURE_MAP
+            path.parent.mkdir()
+            path.write_text("# Feature map\n")
+            for text in (direct(), bead_text()):
+                self.assertIn("Read `.fleet/feature-map.md`", text)
+                self.assertIn("Update it if you add or move", text)
+
     def test_planning_prompt(self):
         text = prompts.planning_prompt(repo="fleet/x", instruction="Make a calculator", follow_ups=[],
                                        existing_work=False)
