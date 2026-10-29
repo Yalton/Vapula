@@ -461,6 +461,9 @@ class BeadFixture:
         self.eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T",
                                  mirror=self.mirror, beads=True)
         self.tid = self.store.create_direct(self.CONTACT, "o/r", "Make a calculator\nwith a CLI")
+        gate = patch.object(self.eng, "_publication_gate", return_value=True)
+        gate.start()
+        self.addCleanup(gate.stop)
         self.branch = f"direct/{self.tid}"
         # The thread repository as planning leaves it: a checkout of the base on the thread's branch.
         self.repo = self.eng.thread_repo(self.store.thread(self.tid))
@@ -527,7 +530,9 @@ class BeadTests(BeadFixture, unittest.TestCase):
         self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
         with patch("fleet.recovery.push") as push:
             self.step()
-        push.assert_called_once_with(self.repo, self.branch, token="T")
+        push.assert_called_once_with(self.repo, self.branch, token="T",
+                                     remote_url="https://g/o/r.git",
+                                     sha=self.store.current_attempt(self.tid)["commit_sha"])
         self.assertEqual((self.thread()["state"], self.thread()["pr_number"]), ("awaiting-ci", 7))
 
     def test_thread_git_disables_detached_maintenance(self):
@@ -654,7 +659,9 @@ class BeadTests(BeadFixture, unittest.TestCase):
         self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
         with patch("fleet.recovery.push") as push:
             self.step()
-        push.assert_called_once_with(self.repo, self.branch, token="T")
+        push.assert_called_once_with(self.repo, self.branch, token="T",
+                                     remote_url="https://g/o/r.git",
+                                     sha=self.store.current_attempt(self.tid)["commit_sha"])
         self.assertIn("1. Core\n2. CLI", self.git.open_pull.call_args.kwargs["body"])
         self.assertEqual((self.thread()["state"], self.thread()["pr_number"]), ("awaiting-ci", 7))
 
@@ -669,7 +676,9 @@ class LandingTests(BeadFixture, unittest.TestCase):
         self.complete_plan()
         with patch("fleet.recovery.push") as push:
             self.step()
-        push.assert_called_once_with(self.repo, "main", token="T")
+        push.assert_called_once_with(self.repo, "main", token="T",
+                                     remote_url="https://g/o/r.git",
+                                     sha=self.store.current_attempt(self.tid)["commit_sha"])
         self.git.open_pull.assert_not_called()
         self.assertEqual(self.thread()["state"], "merged")
 
@@ -678,7 +687,9 @@ class LandingTests(BeadFixture, unittest.TestCase):
         self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
         with patch("fleet.recovery.push") as push:
             self.step()
-        push.assert_called_once_with(self.repo, self.branch, token="T")
+        push.assert_called_once_with(self.repo, self.branch, token="T",
+                                     remote_url="https://g/o/r.git",
+                                     sha=self.store.current_attempt(self.tid)["commit_sha"])
         self.git.open_pull.assert_called_once()
         self.assertIn("1. Core\n2. CLI", self.git.open_pull.call_args.kwargs["body"])
         self.assertEqual(self.thread()["state"], "awaiting-ci")

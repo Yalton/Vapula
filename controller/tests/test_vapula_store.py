@@ -191,6 +191,15 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         self.assertEqual(self.store.live_containers(), set())
         self.assertEqual(self.store.finished_containers(), {"fleet-direct-a"})
 
+    def test_publication_review_attempt_does_not_replace_direct_builder(self):
+        tid = self.store.create_direct("local", "yalt/lab", "x")
+        builder = self.store.new_attempt(tid, "direct/x", "/builder", "local")
+        reviewer = self.store.new_attempt(tid, "direct/x", "/review", "local",
+                                          role="publication-review", continuation_of=builder)
+        self.assertEqual(self.store.current_attempt(tid)["id"], builder)
+        self.assertEqual(self.store.attempt_count(tid, 0), 1)
+        self.assertEqual(self.store.attempt(reviewer)["continuation_of"], builder)
+
     def test_a_stage_change_bumps_the_thread_version_and_other_fields_do_not(self):
         tid = self.store.create_direct("local", "yalt/lab", "x")
         other = self.store.create_direct("local", "yalt/lab", "y")

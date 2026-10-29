@@ -8732,5 +8732,202 @@ class ScannerLifecycleProofTests(unittest.TestCase):
                 self.assertEqual(merged, [{"Do": "merge"}])
 
 
+class ScannerPublicationReviewTests(unittest.TestCase):
+    def test_retained_builder_review_keeps_its_escalated_tier(self):
+        worker = scan.isolation.Worker("worker", "http://e", "k", "c",
+                                       scan.isolation.OPENCODE)
+        bead = {"metadata": {"attempt_kind": "repair", "repair_tier": "frontier",
+                             "worker_tier": "local", "repair_origin_kind": "normal"}}
+        self.assertEqual(scan.publication_review_tier(bead, worker, False), "codex")
+
+    def test_no_change_repair_marks_second_round_in_one_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trusted = Path(directory) / "candidate"
+            metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW,
+                        "review_state": "repair-running", "review_workspace": str(trusted),
+                        "review_commit": "first", "review_branch": "fix/issue-7",
+                        "review_round": 1,
+                        "review_verdict": '{"verdict":"changes","notes":["fix"]}',
+                        "review_observed_status": "FINISHED", "review_repair_summary": "No edit",
+                        "review_worker_workspace": str(Path(directory) / "repair"),
+                        "review_repair_container": "worker", "review_repair_endpoint": "http://e",
+                        "review_repair_key": "k", "review_repair_conversation": "c",
+                        "review_repair_runtime": scan.isolation.OPENCODE}
+            bead = {"id": "fleet-no-change", "status": "in_progress", "metadata": metadata}
+            writes = []
+            def save(bead_id, **fields):
+                writes.append(fields.copy())
+                metadata.update(fields)
+            with patch.object(scan.beads, "set_metadata", side_effect=save), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan.recovery, "import_candidate", return_value=None):
+                scan.advance_publication_review(bead, "token")
+            self.assertEqual(metadata["review_state"], "verdict")
+            self.assertEqual(metadata["review_round"], 2)
+            self.assertTrue(any(write.get("review_state") == "verdict" and
+                                write.get("review_round") == 2 for write in writes))
+
+    def test_approved_commit_resumes_pr_creation_after_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trusted = Path(directory) / "candidate"
+            remote = Path(directory) / "remote.git"
+            subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+            subprocess.run(["git", "init", "-q", str(trusted)], check=True)
+            def git(*args):
+                return subprocess.run(["git", "-C", str(trusted), *args], check=True,
+                                      text=True, capture_output=True).stdout.strip()
+            (trusted / "change.txt").write_text("reviewed\n")
+            git("add", "-A")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "change")
+            head = git("rev-parse", "HEAD")
+            metadata = {"repo": "o/r", "issue": 7, "issue_title": "Fix product flow",
+                        "phase": scan.PHASE_PUBLICATION_REVIEW, "review_state": "approved",
+                        "review_workspace": str(trusted), "review_commit": head,
+                        "reviewed_commit": head, "review_branch": "fix/issue-7",
+                        "review_ci": "no", "review_enabled": "yes",
+                        "review_section": "**Fresh-context review**\nVerdict: approve."}
+            bead = {"id": "fleet-review-recovery", "status": "in_progress", "metadata": metadata}
+            def save(bead_id, **fields):
+                self.assertEqual(bead_id, bead["id"])
+                metadata.update(fields)
+            with patch.object(scan.beads, "set_metadata", side_effect=save), \
+                    patch.object(scan, "repo_url", return_value=str(remote)), \
+                    patch.object(scan, "has_open_work_pr", return_value=False), \
+                    patch.object(scan, "project_settings", return_value={"integration_branch": "main"}), \
+                    patch.object(scan, "pull_request_payload", return_value={"title": "Fix"}), \
+                    patch.object(scan, "gitea", side_effect=[RuntimeError("PR API unavailable"), {"number": 9}]) as api:
+                with self.assertRaisesRegex(RuntimeError, "PR API unavailable"):
+                    scan.advance_publication_review(bead, "token")
+                self.assertEqual(metadata["phase"], scan.PHASE_PUBLICATION_REVIEW)
+                self.assertEqual(metadata["review_state"], "approved")
+                remote_head = subprocess.run(["git", "-C", str(remote), "rev-parse",
+                                              "refs/heads/fix/issue-7"], check=True,
+                                             capture_output=True, text=True).stdout.strip()
+                self.assertEqual(remote_head, head)
+                scan.advance_publication_review(bead, "token")
+                self.assertEqual(api.call_count, 2)
+                self.assertEqual(metadata["phase"], scan.PHASE_AWAITING_CI)
+
+    def test_changes_verdict_repairs_and_reviews_new_commit_before_publish(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trusted = Path(directory) / "candidate"
+            remote = Path(directory) / "remote.git"
+            subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+            subprocess.run(["git", "init", "-q", str(trusted)], check=True)
+            def git(*args):
+                return subprocess.run(["git", "-C", str(trusted), *args], check=True,
+                                      text=True, capture_output=True).stdout.strip()
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            (trusted / "change.txt").write_text("first\n")
+            git("add", "-A")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "change")
+            first = git("rev-parse", "HEAD")
+            metadata = {"repo": "o/r", "issue": 7, "issue_title": "Fix product flow",
+                        "phase": scan.PHASE_PUBLICATION_REVIEW, "review_state": "pending",
+                        "review_workspace": str(trusted), "review_commit": first,
+                        "review_branch": "fix/issue-7", "review_tier": "local",
+                        "review_ci": "no", "review_round": 0,
+                        "review_intent": "Fix product flow", "starting_sha": base,
+                        "review_enabled": "yes"}
+            bead = {"id": "fleet-review-repair", "status": "in_progress", "metadata": metadata}
+            worker = scan.isolation.Worker("fleet-worker-review", "http://e", "k", "c",
+                                           scan.isolation.OPENCODE)
+            def save(bead_id, **fields):
+                self.assertEqual(bead_id, bead["id"])
+                metadata.update(fields)
+            def launch(workspace, prompt, tier, settings, **kwargs):
+                if not kwargs["read_only"]:
+                    (Path(workspace) / "change.txt").write_text("repaired\n")
+                return worker
+            with patch.object(scan.beads, "set_metadata", side_effect=save), \
+                    patch.object(scan, "wait_for_ticket_agent", return_value=False), \
+                    patch.object(scan, "provider_usage", return_value={}), \
+                    patch.object(scan, "project_settings", return_value={"verify_command": "true",
+                                                                          "integration_branch": "main"}), \
+                    patch.object(scan, "repo_url", return_value=str(remote)), \
+                    patch.object(scan, "has_open_work_pr", return_value=False), \
+                    patch.object(scan, "pull_request_payload", return_value={"title": "Fix"}), \
+                    patch.object(scan, "gitea", return_value={"number": 9}), \
+                    patch.object(scan, "start_isolated", side_effect=launch), \
+                    patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan, "worker_final_summary", return_value="Repaired flow"), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan, "verify_candidate", return_value=scan.recovery.Verification(True, "ok")), \
+                    patch.object(scan.tamper, "candidate_findings", return_value=[]):
+                scan.advance_publication_review(bead, "token", max_spawn=1)
+                (Path(metadata["review_worker_workspace"]) / scan.review.PIECE_FILE).write_text(
+                    '{"verdict":"changes","notes":["change.txt: fix flow"]}')
+                scan.advance_publication_review(bead, "token")
+                scan.advance_publication_review(bead, "token")
+                self.assertEqual(metadata["review_state"], "repair-pending")
+                scan.advance_publication_review(bead, "token", max_spawn=1)
+                scan.advance_publication_review(bead, "token")
+                second = git("rev-parse", "HEAD")
+                self.assertNotEqual(second, first)
+                self.assertEqual(metadata["review_commit"], second)
+                self.assertEqual(metadata["phase"], scan.PHASE_PUBLICATION_REVIEW)
+                scan.advance_publication_review(bead, "token", max_spawn=1)
+                (Path(metadata["review_worker_workspace"]) / scan.review.PIECE_FILE).write_text(
+                    '{"verdict":"changes","notes":["change.txt: still needs work"]}')
+                scan.advance_publication_review(bead, "token")
+                scan.advance_publication_review(bead, "token")
+                self.assertEqual(metadata["reviewed_commit"], second)
+                scan.advance_publication_review(bead, "token")
+                remote_head = subprocess.run(["git", "-C", str(remote), "rev-parse",
+                                              "refs/heads/fix/issue-7"], check=True,
+                                             capture_output=True, text=True).stdout.strip()
+                self.assertEqual(remote_head, second)
+                self.assertEqual(metadata["phase"], scan.PHASE_AWAITING_CI)
+
+    def test_ticket_review_uses_exact_commit_and_gates_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trusted = Path(directory) / "candidate"
+            subprocess.run(["git", "init", "-q", str(trusted)], check=True)
+            def git(*args):
+                return subprocess.run(["git", "-C", str(trusted), *args], check=True,
+                                      text=True, capture_output=True).stdout.strip()
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            (trusted / "change.txt").write_text("product change\n")
+            git("add", "-A")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "change")
+            head = git("rev-parse", "HEAD")
+            metadata = {"repo": "o/r", "issue": 7, "issue_title": "Fix product flow",
+                        "phase": scan.PHASE_PUBLICATION_REVIEW,
+                        "review_state": "pending", "review_workspace": str(trusted),
+                        "review_commit": head, "review_branch": "fix/issue-7",
+                        "review_tier": "local", "review_ci": "no", "review_round": 0,
+                        "review_intent": "Fix product flow", "review_summary": "Changed flow",
+                        "starting_sha": base, "review_enabled": "yes"}
+            bead = {"id": "fleet-review", "status": "in_progress", "metadata": metadata}
+            worker = scan.isolation.Worker("fleet-worker-review", "http://e", "k", "c",
+                                           scan.isolation.OPENCODE)
+            def save(bead_id, **fields):
+                self.assertEqual(bead_id, bead["id"])
+                metadata.update(fields)
+            with patch.object(scan.beads, "set_metadata", side_effect=save), \
+                    patch.object(scan, "wait_for_ticket_agent", return_value=False), \
+                    patch.object(scan, "provider_usage", return_value={}), \
+                    patch.object(scan, "project_settings", return_value={"verify_command": "true"}), \
+                    patch.object(scan, "start_isolated", return_value=worker) as launch, \
+                    patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan, "publish_committed_candidate") as publish:
+                self.assertEqual(scan.advance_publication_review(bead, "token", max_spawn=1), 1)
+                self.assertTrue(launch.call_args.kwargs["read_only"])
+                self.assertEqual(git("rev-parse", "HEAD"), head)
+                self.assertIn("+product change", launch.call_args.args[1])
+                (Path(metadata["review_worker_workspace"]) / scan.review.PIECE_FILE).write_text(
+                    '{"verdict":"approve","notes":[]}')
+                self.assertEqual(scan.advance_publication_review(bead, "token"), 0)
+                publish.assert_not_called()
+                scan.advance_publication_review(bead, "token")
+                self.assertEqual(metadata["reviewed_commit"], head)
+                scan.advance_publication_review(bead, "token")
+                publish.assert_called_once()
+                self.assertEqual(publish.call_args.args[3], head)
+
+
 if __name__ == "__main__":
     unittest.main()
