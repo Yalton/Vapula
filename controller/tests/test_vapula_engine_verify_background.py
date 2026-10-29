@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet.recovery import Candidate, Verification
+from fleet import isolation
 from vapula import engine
 from vapula.config import Config, Contact
 from settings_fixture import EngineConfig
@@ -40,6 +41,36 @@ class Gated:
 
 
 class VerificationsTests(unittest.TestCase):
+    def test_real_networkless_checks_run_concurrently_and_timeout_cleans_up(self):
+        image = "python:3.12-slim"
+        if subprocess.run([isolation.DOCKER, "image", "inspect", image],
+                          capture_output=True, check=False).returncode:
+            self.skipTest("local Python verifier image unavailable")
+        with tempfile.TemporaryDirectory() as directory, patch.object(isolation, "IMAGE", image):
+            root = Path(directory)
+            for name in ("fast", "slow"):
+                (root / name).mkdir()
+            runs = engine.Verifications(background=True)
+            for name, command, timeout in (("fast", "echo passed", 10),
+                                           ("slow", "echo partial && sleep 2", 0.5)):
+                runs.start(str(root / name), 1, None,
+                           lambda name=name, command=command, timeout=timeout:
+                           isolation.verify(root / name, command, timeout_seconds=timeout))
+            deadline = time.monotonic() + 20
+            while any(runs.busy(str(root / name)) for name in ("fast", "slow")):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            fast = runs.poll(str(root / "fast"), 1)[1]
+            slow = runs.poll(str(root / "slow"), 1)[1]
+            self.assertTrue(fast[0], fast[1])
+            self.assertIn("passed", fast[1])
+            self.assertFalse(slow[0])
+            self.assertIn("timed out", slow[1])
+            leftovers = subprocess.run([isolation.DOCKER, "ps", "-a", "--filter",
+                                        "name=^fleet-verifier-", "--format", "{{.Names}}"],
+                                       text=True, capture_output=True, check=True).stdout.splitlines()
+            self.assertEqual(leftovers, [])
+
     def test_inline_runs_finish_before_start_returns(self):
         runs = engine.Verifications()
         runs.start("/w-controller", 7, "payload", lambda: Verification(True, ""))

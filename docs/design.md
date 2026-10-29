@@ -70,6 +70,20 @@ repository's `.fleet.json`:
 }
 ```
 
+A repository may also set `e2e_command` and `e2e_timeout_seconds` (the same
+60–3600 second range). After normal verification passes, the controller runs
+the E2E command in a second fresh networkless snapshot. Its failure or timeout
+blocks publication. The E2E command must do its own setup because changes made
+by the first verifier are absent. The controller retains up to 20 regular files,
+1 MB each and 4 MB total, that it writes under `.fleet-evidence/`. Those files
+and a manifest are committed to the candidate branch; the PR body lists their
+paths, sizes and hashes and the last 4000 characters of command output under
+**Evidence**. Worker-supplied files in that directory are excluded. When an
+existing PR head is refreshed outside the controller, verification must keep
+that exact head: the controller instead retains that run under its state
+directory, keyed by repository, PR and verified commit, and labels its host
+path in the updated PR body. Verifier output on the host is capped at 4 MB.
+
 When an issue title or body mentions a tag (for example, `Godot 4`), the
 controller was designed to prepare a clean credential-free checkout beside the
 task and tell the worker where to inspect it. This is currently off: isolated
@@ -116,19 +130,19 @@ default applies:
 
 The scanner runs this verify inline, inside a scan that is otherwise stopped
 after `FLEET_SCAN_DEADLINE` seconds (default 600). Before each verify it checks
-whether the time left in the scan covers the verify's limit (the project's, or
+whether the time left in the scan covers both command limits (the project's, or
 the fleet default) plus a 300-second margin. The margin covers the work around
-the verify that its limit does not: copying the snapshot, creating and removing
-the container, and the commit, push and PR afterwards. A verify that fits runs
+the checks that their limits do not: copying snapshots, creating and removing
+containers, and the commit, push and PR afterwards. A verify that fits runs
 as it is. One that does not fit moves the scan deadline out to its limit plus
 the margin. Afterwards the scan gets whatever is left of its original deadline,
 or 300 seconds if none is left. Each scan extends its deadline at most once,
 whether for a long verify or for a short one that came late in the scan. Any
 other bead whose verify does not fit in the same scan is skipped untouched, in
 its current phase, and the next scan finalizes it. A scan that extends its
-deadline holds the scanner lock for that whole time, up to 80 minutes, and no
+deadline holds the scanner lock for that whole time, up to 140 minutes, and no
 other scan runs until it finishes. This is accepted. Such a scan lasts at most
-600 + 3600 + 2 × 300 = 4800 seconds. The watchdog's scan-stale limit is 6600
+600 + 2 × 3600 + 2 × 300 = 8400 seconds. The watchdog's scan-stale limit is 10200
 seconds, which is that worst case plus two 900-second scan intervals. The
 watchdog reads the same `FLEET_SCAN_DEADLINE`, so a different deadline must be
 set on both units. When an extended deadline expires, the scan's timeout error
@@ -138,7 +152,7 @@ The image includes pytest-xdist, so `pytest -n` can run a suite in parallel.
 When Vapula verifies a repository it created (in its gate and in its
 per-bead publish), it uses the fleet default limit. That repository's
 `.fleet.json` was written by an agent, so Vapula ignores its verify command
-and limit. The scanner does not do this reset. Scanner tickets use the
+and limit, as well as E2E settings. The scanner does not do this reset. Scanner tickets use the
 repository's own `.fleet.json`, including its `verify_command`.
 
 Twenty claimed issues means twenty workers. Whether twenty workers *run* at

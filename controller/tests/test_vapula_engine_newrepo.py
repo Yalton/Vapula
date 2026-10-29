@@ -26,7 +26,8 @@ SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
 W = Worker("fleet-direct-0123456789abcdef", "http://e", "k", "conv")
 # What an agent could commit to a created repository's main to escalate later attempts.
 ESCALATED = {"integration_branch": "integration", "verify_command": "true",
-             "broker_budget": 10**12, "broker_deadline_seconds": 10**9, "verify_timeout_seconds": 3600}
+             "broker_budget": 10**12, "broker_deadline_seconds": 10**9, "verify_timeout_seconds": 3600,
+             "e2e_command": "true", "e2e_timeout_seconds": 3600}
 
 
 class NewRepoTests(unittest.TestCase):
@@ -79,6 +80,8 @@ class NewRepoTests(unittest.TestCase):
         self.assertEqual(settings["broker_budget"], project.DEFAULTS["broker_budget"])
         self.assertEqual(settings["broker_deadline_seconds"], project.DEFAULTS["broker_deadline_seconds"])
         self.assertEqual(settings["verify_command"], project.DEFAULTS["verify_command"])
+        self.assertIsNone(settings["e2e_command"])
+        self.assertIsNone(settings["e2e_timeout_seconds"])
         self.assertIn(project.DEFAULTS["verify_command"], start.call_args.args[1])
 
     def test_status_line_names_the_verify_command_publishing_will_run(self):

@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import isolation, launch, project, recovery, usage
+from fleet import evidence, isolation, launch, project, recovery, usage
 from vapula import capacity, naming, plan, tidy, worker_events, workflow_lifecycle
 from vapula.config import Contact
 from vapula.gitea import GiteaError
@@ -522,6 +522,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 settings[key] = min(settings.get(key, project.DEFAULTS[key]), project.DEFAULTS[key])
             settings["verify_command"] = project.DEFAULTS["verify_command"]
             settings["verify_timeout_seconds"] = project.DEFAULTS["verify_timeout_seconds"]
+            settings["e2e_command"] = project.DEFAULTS["e2e_command"]
+            settings["e2e_timeout_seconds"] = project.DEFAULTS["e2e_timeout_seconds"]
         return settings
 
     def verify_command(self, thread):
@@ -1257,7 +1259,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         """Start the project's verification of *candidate*; poll() it at once (inline runs are done)."""
         command, timeout = settings["verify_command"], settings.get("verify_timeout_seconds")
         self.verifications.start(trusted, attempt.get("id"), payload,
-                                 lambda: recovery.verify(candidate, command, timeout_seconds=timeout))
+                                 lambda: recovery.verify(candidate, command, timeout_seconds=timeout,
+                                                         **({"e2e_command": settings["e2e_command"],
+                                                             "e2e_timeout_seconds": settings.get("e2e_timeout_seconds")}
+                                                            if settings.get("e2e_command") else {})))
         return self.verifications.poll(trusted, attempt.get("id"))
 
     def _deliver_pending(self, thread, attempt):
@@ -1406,7 +1411,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             candidate, (assumptions, request) = gated.candidate, gated.consumed
             subject = neutralize(thread["instruction"].splitlines()[0][:60])
             sha = recovery.commit(candidate, f"{subject} (fleet {thread['id']})")
-            _write_private(pr_body_path(trusted), pr_body(thread, assumptions, self._steering(thread)))
+            body = pr_body(thread, assumptions, self._steering(thread))
+            summary = evidence.render(trusted)
+            _write_private(pr_body_path(trusted), body + ("\n\n" + summary if summary else ""))
             if request is not None:
                 name, description, note = request
                 _write_private(repo_request_path(trusted), json.dumps(
@@ -1509,6 +1516,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         collected = (_read_regular(assumptions_path(thread_repo)) or "").strip()
         body = (pr_body(thread, collected, self._steering(thread)) + "\n\n**Beads**\n\n" +
                 "\n".join(f"{i}. {neutralize(b['title'])}" for i, b in enumerate(beads, 1)))
+        summary = evidence.render(thread_repo)
+        if summary:
+            body += "\n\n" + summary
         _write_private(pr_body_path(thread_repo), body)
         self.store.update_attempt(attempt["id"], stage="committed", commit_sha=self._head(thread_repo))
         self.store.set_state(tid, "publishing", note, bead_seq=total + 1)

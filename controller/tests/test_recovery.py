@@ -12,7 +12,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import isolation, recovery
+from fleet import evidence, isolation, recovery
 from test_core_dumps import ELF_CORE
 
 
@@ -413,6 +413,15 @@ class RecoveryTests(unittest.TestCase):
 
         self.assertIsNone(self._import(worker, start, remote))
 
+    def test_worker_supplied_evidence_is_not_imported_as_controller_evidence(self):
+        worker, start, remote = self._worker()
+        (worker / evidence.ROOT).mkdir()
+        (worker / evidence.ROOT / "forged.txt").write_text("fake proof")
+        (worker / "work.txt").write_text("actual change\n")
+        candidate = self._import(worker, start, remote)
+        self.assertIsNotNone(candidate)
+        self.assertFalse((candidate.workspace / evidence.ROOT / "forged.txt").exists())
+
     @needs_worker_image
     def test_verification_captures_the_exact_failure_output(self):
         (self.repo / "verify.py").write_text("raise SystemExit('proof failed')\n")
@@ -442,6 +451,69 @@ class RecoveryTests(unittest.TestCase):
 
         self.assertEqual([c.kwargs["timeout_seconds"] for c in verify.call_args_list],
                          [1200, recovery.VERIFY_TIMEOUT_SECONDS])
+
+    def test_e2e_runs_after_a_passing_verify_and_gates_publication(self):
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+        with patch.object(recovery.isolation, "verify", side_effect=[(True, "unit ok"),
+                                                               (False, "browser check failed")]) as run:
+            result = recovery.verify(candidate, "unit", e2e_command="browser check",
+                                     e2e_timeout_seconds=900)
+        self.assertFalse(result.passed)
+        self.assertIn("E2E failed", result.detail)
+        self.assertIn("browser check failed", result.detail)
+        self.assertEqual([call.args[1] for call in run.call_args_list], ["unit", "browser check"])
+        self.assertEqual(run.call_args_list[1].kwargs["timeout_seconds"], 900)
+
+        with patch.object(recovery.isolation, "verify", return_value=(False, "unit failed")) as run:
+            result = recovery.verify(candidate, "unit", e2e_command="browser check")
+        self.assertFalse(result.passed)
+        run.assert_called_once()
+
+    def test_real_networkless_e2e_keeps_generated_evidence_in_trusted_candidate(self):
+        image = "python:3.12-slim"
+        if subprocess.run([isolation.DOCKER, "image", "inspect", image],
+                          capture_output=True, check=False).returncode:
+            self.skipTest("local Python verifier image unavailable")
+        (self.repo / evidence.ROOT).mkdir()
+        (self.repo / evidence.ROOT / "seed.txt").write_text("worker supplied")
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+        with patch.object(isolation, "IMAGE", image):
+            result = recovery.verify(candidate, "true", e2e_command=(
+                "mkdir -p .fleet-evidence && printf product-proof > .fleet-evidence/proof.txt "
+                "&& echo browser-flow-ok"))
+        self.assertTrue(result.passed, result.detail)
+        summary = evidence.render(self.repo)
+        self.assertIn("proof.txt", summary)
+        self.assertIn("browser-flow-ok", summary)
+        runs = [path for path in (self.repo / evidence.ROOT).iterdir() if path.is_dir()]
+        self.assertEqual(len(runs), 1)
+        self.assertEqual((runs[0] / "proof.txt").read_text(), "product-proof")
+        self.assertFalse((runs[0] / "seed.txt").exists())
+
+    def test_real_failing_e2e_blocks_candidate_and_retains_failure_output(self):
+        image = "python:3.12-slim"
+        if subprocess.run([isolation.DOCKER, "image", "inspect", image],
+                          capture_output=True, check=False).returncode:
+            self.skipTest("local Python verifier image unavailable")
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+        with patch.object(isolation, "IMAGE", image):
+            result = recovery.verify(candidate, "true", e2e_command="echo product-failed && exit 7")
+        self.assertFalse(result.passed)
+        self.assertIn("product-failed", result.detail)
+        self.assertIn("E2E failed", evidence.render(self.repo))
+
+    def test_controller_evidence_is_committed_when_repository_ignores_it(self):
+        (self.repo / ".gitignore").write_text(".fleet-evidence/\n")
+        self._git("add", ".gitignore")
+        self._git("commit", "-m", "ignore generated files")
+        run = evidence.new_run(self.repo)
+        (run / "proof.txt").write_text("browser proof")
+        evidence.finish(run, passed=True, output="ok", files=[], omitted=0)
+        sha = recovery.commit(recovery.Candidate(self.repo, "head", True, "candidate"),
+                              "verified change")
+        names = self._git("ls-tree", "-r", "--name-only", sha).stdout.splitlines()
+        self.assertIn(f"{evidence.ROOT}/{run.name}/proof.txt", names)
+        self.assertIn(f"{evidence.ROOT}/{run.name}/manifest.json", names)
 
     @needs_worker_image
     def test_verification_runs_compound_shell_checks(self):

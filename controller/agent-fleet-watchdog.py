@@ -41,13 +41,14 @@ BLOCKED_PHASES = {
 # A scan that runs a project's verifier holds the scanner for up to that
 # project's .fleet.json verify_timeout_seconds, which validation caps at the
 # top of project.VERIFY_TIMEOUT_RANGE. The scanner moves its deadline out for
-# one such verify per scan, so its worst case is its normal deadline, the
-# longest verify, and the margin it allows both around the verify (snapshot,
+# one such verify per scan. A project may also run an E2E command with the same
+# maximum timeout, so its worst case is its normal deadline, both checks, and
+# the margin it allows both around the verify (snapshot,
 # container create and cleanup, publish) and for the rest of the scan after it:
-#   600 + 3600 + 2 * 300 = 4800s.
+#   600 + 2 * 3600 + 2 * 300 = 8400s.
 # The watchdog does not read .fleet.json (that needs Gitea, whose outage it
 # must still report), so it allows that worst-case scan plus two scan
-# intervals: 4800 + 2 * 900 = 6600s. The deadline comes from the scanner's own
+# intervals: 8400 + 2 * 900 = 10200s. The deadline comes from the scanner's own
 # FLEET_SCAN_DEADLINE; the margin copies agent-fleet-scan.py's, and
 # test_agent_fleet_scan checks they agree.
 #
@@ -90,7 +91,7 @@ def scan_deadline_seconds() -> int:
 
 def longest_scan_seconds() -> int:
     """The longest a scan may run when it spends its one deadline extension."""
-    return (scan_deadline_seconds() + project.VERIFY_TIMEOUT_RANGE[1]
+    return (scan_deadline_seconds() + 2 * project.VERIFY_TIMEOUT_RANGE[1]
             + 2 * VERIFY_DEADLINE_MARGIN_SECONDS)
 
 

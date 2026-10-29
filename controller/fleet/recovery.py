@@ -19,7 +19,7 @@ import tempfile
 from urllib.parse import urlsplit
 from pathlib import Path
 
-from fleet import core_dumps, isolation
+from fleet import core_dumps, evidence, isolation
 
 
 @dataclass(frozen=True)
@@ -72,11 +72,11 @@ def _candidate_paths(source: Path):
         current = Path(root).relative_to(source)
         directories[:] = [
             name for name in directories
-            if name != ".git" and not (current == Path(".") and name == ".fleet-repos")
+            if name != ".git" and not (current == Path(".") and name in (".fleet-repos", evidence.ROOT))
             and not _worker_runtime_path(current / name)
         ]
         for name in [*directories, *files]:
-            if name != ".git" and not (current == Path(".") and name == ".fleet-repos"):
+            if name != ".git" and not (current == Path(".") and name in (".fleet-repos", evidence.ROOT)):
                 yield current / name
 
 
@@ -143,7 +143,8 @@ def publication_rejected(candidate: Candidate) -> bool:
 
 
 def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None = None,
-           ecosystem: str | None = None) -> Verification:
+           ecosystem: str | None = None, e2e_command: str | None = None,
+           e2e_timeout_seconds: float | None = None) -> Verification:
     """Verify a frozen candidate copy in a fresh no-network container.
 
     *timeout_seconds* is the project's .fleet.json verify_timeout_seconds;
@@ -157,7 +158,17 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
     # cannot be accepted as evidence that a candidate is fit to publish.
     if passed and "unittest" in command and _ZERO_UNITTESTS.search(detail):
         return Verification(False, f"verification rejected: unittest discovered zero tests\n{detail}".strip())
-    return Verification(passed, detail)
+    if not passed or not e2e_command:
+        return Verification(passed, detail)
+    try:
+        destination = evidence.new_run(candidate.workspace)
+    except ValueError as exc:
+        return Verification(False, f"E2E evidence destination rejected: {exc}")
+    e2e_passed, e2e_detail = isolation.verify(candidate.workspace, e2e_command,
+                                              timeout_seconds=e2e_timeout_seconds,
+                                              evidence_dir=destination,
+                                              **({"ecosystem": ecosystem} if ecosystem else {}))
+    return Verification(e2e_passed, f"E2E {'passed' if e2e_passed else 'failed'}:\n{e2e_detail}".strip())
 
 
 def _destination(trusted: Path, relative: Path) -> Path:
@@ -219,7 +230,7 @@ def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url:
     tracked = _git(trusted, "ls-files", "-z").stdout.split("\0")
     for name in filter(None, tracked):
         relative = Path(name)
-        if (relative.parts[0] == ".fleet-repos" or relative in files or relative in links
+        if (relative.parts[0] in (".fleet-repos", evidence.ROOT) or relative in files or relative in links
                 or _worker_runtime_path(relative)):
             continue
         target = _destination(trusted, relative)
@@ -327,6 +338,7 @@ def make_writable(workspace: str | Path) -> None:
 
 def publish(candidate: Candidate, branch: str, message: str, *, token: str) -> str:
     """Commit uncommitted work and non-force push *branch*; return pushed SHA."""
+    _stage_evidence(candidate.workspace)
     status = _git(candidate.workspace, "status", "--porcelain=v1").stdout.strip()
     if status:
         _git(candidate.workspace, "add", "-A")
@@ -335,8 +347,16 @@ def publish(candidate: Candidate, branch: str, message: str, *, token: str) -> s
     return _git(candidate.workspace, "rev-parse", "HEAD").stdout.strip()
 
 
+def _stage_evidence(workspace: Path) -> None:
+    if (workspace / evidence.ROOT).is_dir():
+        # The controller produced this tree after verification. Keep it even
+        # when the repository ignores generated evidence by default.
+        _git(workspace, "add", "-f", "--", evidence.ROOT)
+
+
 def commit(candidate: Candidate, message: str) -> str:
     """Create a commit if required and return its SHA, without publishing it."""
+    _stage_evidence(candidate.workspace)
     status = _git(candidate.workspace, "status", "--porcelain=v1").stdout.strip()
     if status:
         _git(candidate.workspace, "add", "-A")
@@ -381,6 +401,7 @@ def commit_conflict(candidate: Candidate, head_sha: str, base_sha: str,
     workspace = candidate.workspace
     if _git(workspace, "rev-parse", "HEAD").stdout.strip() != head_sha:
         raise RuntimeError("conflict repair candidate is not based on recorded PR head")
+    _stage_evidence(workspace)
     _git(workspace, "add", "-A")
     if _git(workspace, "diff", "--cached", "--check", check=False).returncode:
         raise RuntimeError("conflict repair candidate has whitespace errors")

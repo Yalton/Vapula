@@ -44,7 +44,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
@@ -195,11 +195,11 @@ def phase(name):
 # An extension only happens when the original deadline would cut the verify,
 # so it always outlasts that deadline, and the rest of the scan then gets one
 # margin. One scan therefore lasts at most
-#   SCAN_DEADLINE_SECONDS + VERIFY_TIMEOUT_RANGE[1] + 2 * margin
-#   = 600 + 3600 + 600 = 4800s.
+#   SCAN_DEADLINE_SECONDS + 2 * VERIFY_TIMEOUT_RANGE[1] + 2 * margin
+#   = 600 + 7200 + 600 = 8400s when both normal and E2E checks are configured.
 # agent-fleet-watchdog.py (longest_scan_seconds) computes the same bound from
 # the same FLEET_SCAN_DEADLINE and a copy of this margin, and allows it plus
-# two 900s scan intervals, 6600s, before calling the scanner stale. Change the
+# two 900s scan intervals, 10200s, before calling the scanner stale. Change the
 # margin there too; test_agent_fleet_scan checks they agree.
 VERIFY_DEADLINE_MARGIN_SECONDS = 300
 
@@ -235,10 +235,16 @@ def _effective_verify_timeout(timeout_seconds):
     return recovery.VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else int(timeout_seconds)
 
 
-def _verify_fits(timeout_seconds):
+def _verify_budget(timeout_seconds, e2e_command=None, e2e_timeout_seconds=None):
+    return (_effective_verify_timeout(timeout_seconds)
+            + (_effective_verify_timeout(e2e_timeout_seconds) if e2e_command else 0))
+
+
+def _verify_fits(timeout_seconds, e2e_command=None, e2e_timeout_seconds=None):
     """Whether the armed alarm leaves room for this verify and what follows it."""
     remaining = _deadline["fires"] - time.monotonic()
-    return remaining >= _effective_verify_timeout(timeout_seconds) + VERIFY_DEADLINE_MARGIN_SECONDS
+    return remaining >= (_verify_budget(timeout_seconds, e2e_command, e2e_timeout_seconds)
+                         + VERIFY_DEADLINE_MARGIN_SECONDS)
 
 
 def verify_deferred(bead, token):
@@ -251,8 +257,9 @@ def verify_deferred(bead, token):
         return False
     fits = False  # unreadable settings could name a long verify: wait for the next scan
     try:
-        fits = _verify_fits(project_settings(bead["metadata"]["repo"], token)
-                            .get("verify_timeout_seconds"))
+        settings = project_settings(bead["metadata"]["repo"], token)
+        fits = _verify_fits(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
+                            settings.get("e2e_timeout_seconds"))
     except Exception:  # noqa: BLE001 - deferring is always safe
         pass
     if not fits:
@@ -261,15 +268,16 @@ def verify_deferred(bead, token):
     return not fits
 
 
-def extend_deadline_for_verify(timeout_seconds):
+def extend_deadline_for_verify(timeout_seconds, e2e_command=None, e2e_timeout_seconds=None):
     """Make room for a verify and its publish, at most once per scan.
 
     A second extension is refused here as well as deferred earlier: time has
     passed since verify_deferred looked, and the bound above depends on it.
     """
-    if _deadline["at"] is None or _verify_fits(timeout_seconds) or _deadline["extended"]:
+    if (_deadline["at"] is None or _verify_fits(timeout_seconds, e2e_command, e2e_timeout_seconds)
+            or _deadline["extended"]):
         return
-    effective = _effective_verify_timeout(timeout_seconds)
+    effective = _verify_budget(timeout_seconds, e2e_command, e2e_timeout_seconds)
     seconds = effective + VERIFY_DEADLINE_MARGIN_SECONDS
     _deadline["extended"] = True
     _deadline["limit"] = (f"the {seconds}s it was extended to for a {effective}s "
@@ -1417,7 +1425,9 @@ def accept_refreshed_head(repo, number, bead, head, detail, token, **fields):
             beads.set_metadata(bead["id"], **fields)
         print(f"  {repo}!{number}: head moved during verification")
         return False
-    if metadata.get("maintenance_issue") == "yes" and (metadata.get("maintenance_explanation") or "").strip():
+    if (metadata.get("e2e_evidence") or
+            (metadata.get("maintenance_issue") == "yes" and
+             (metadata.get("maintenance_explanation") or "").strip())):
         updated = {**metadata, "maintenance_check": detail or metadata.get("maintenance_check", "")}
         body = pull_request_payload(updated, (current.get("head") or {}).get("ref") or "",
                                     (current.get("base") or {}).get("ref") or "")["body"]
@@ -1465,6 +1475,9 @@ def verify_candidate(bead, candidate, settings, token):
     try:
         verification = recovery.verify(candidate, settings["verify_command"],
                                        timeout_seconds=settings.get("verify_timeout_seconds"),
+                                       **({"e2e_command": settings["e2e_command"],
+                                           "e2e_timeout_seconds": settings.get("e2e_timeout_seconds")}
+                                          if settings.get("e2e_command") else {}),
                                        **maintenance_verify_options(metadata))
     except isolation.InfrastructureError as exc:
         # The attempt recorded above is this failure, not a second one.
@@ -1473,6 +1486,10 @@ def verify_candidate(bead, candidate, settings, token):
                                    recorded=counted)
     if counted or failures:
         beads.set_metadata(bead["id"], verify_infra_failures=0)
+    if verification.passed and (settings.get("e2e_command") or metadata.get("e2e_evidence")):
+        summary = evidence.render(candidate.workspace)
+        metadata["e2e_evidence"] = summary
+        beads.set_metadata(bead["id"], e2e_evidence=summary)
     return verification
 
 
@@ -1520,7 +1537,8 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
         return False
     try:
         settings = project_settings(repo, token)
-        extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
+        extend_deadline_for_verify(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
+                                   settings.get("e2e_timeout_seconds"))
         if not recovery.is_ancestor(repo_url(repo), old, head, token=token):
             print(f"  {repo}!{pull['number']}: refreshed head lost verified candidate")
             return False
@@ -1532,13 +1550,32 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
             if checked != head:
                 raise RuntimeError("refreshed checkout differs from pull request head")
             candidate = recovery.Candidate(workspace, head, False, "refreshed pull request")
+            evidence_root = workspace / evidence.ROOT
+            prior_runs = ({path.name for path in evidence_root.iterdir() if path.is_dir()}
+                          if evidence_root.is_dir() and not evidence_root.is_symlink() else set())
             verification = verify_candidate(bead, candidate, settings, token)
             if verification is None:
                 return False
+            archive = None
+            if settings.get("e2e_command") and evidence_root.is_dir():
+                current_runs = [path.name for path in evidence_root.iterdir()
+                                if path.is_dir() and path.name not in prior_runs
+                                and (path / "manifest.json").is_file()]
+                if current_runs:
+                    evidence_key = hashlib.sha256(repo.encode()).hexdigest()[:16]
+                    archive = evidence.archive_latest(
+                        workspace, STATE_DIR / "e2e-evidence" / evidence_key / str(pull["number"]) / head,
+                        run_name=current_runs[0])
+                    beads.set_metadata(bead["id"], e2e_last_archive=str(archive))
             if not verification.passed:
                 print(f"  {repo}!{pull['number']}: refreshed source verification failed: "
                       f"{one_line(verification.detail, token)}")
                 return False
+            if archive is not None:
+                summary = evidence.render(workspace)
+                summary += f"\n\nRetained on controller: `{archive}`"
+                metadata["e2e_evidence"] = summary
+                beads.set_metadata(bead["id"], e2e_evidence=summary)
             findings = tamper.committed_findings(workspace, old)
             if findings:
                 print(f"  {repo}!{pull['number']}: refreshed tests altered: "
@@ -4588,8 +4625,11 @@ def has_open_work_pr(metadata, token):
 def pull_request_payload(metadata, branch, base):
     source = bead_source(metadata)
     if source:
+        body = bead_work.pr_body(source[1])
+        if metadata.get("e2e_evidence"):
+            body += "\n\n" + metadata["e2e_evidence"]
         return {"title": metadata.get("issue_title") or f"Bead {source[1]}",
-                "body": bead_work.pr_body(source[1]), "head": branch, "base": base}
+                "body": body, "head": branch, "base": base}
     maintenance_check = metadata.get("maintenance_check", "")
     body = (f"{'Refs' if metadata.get('maintenance_issue') == 'yes' else 'Closes'} "
             f"#{metadata['issue']}" +
@@ -4605,6 +4645,8 @@ def pull_request_payload(metadata, branch, base):
             text = (metadata.get(key) or "").strip().replace("<!--", "<!- -")
             if text:
                 body += f"\n\n{heading}:\n\n{maintenance_scenario.fence(text)}"
+    if metadata.get("e2e_evidence"):
+        body += "\n\n" + metadata["e2e_evidence"]
     return {"title": metadata.get("issue_title") or f"Fix issue {metadata['issue']}",
             "body": body, "head": branch, "base": base}
 
@@ -5242,7 +5284,8 @@ def _finalize_terminal_candidate(bead, token):
             return True
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
         settings = project_settings(metadata["repo"], token)
-        extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
+        extend_deadline_for_verify(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
+                                   settings.get("e2e_timeout_seconds"))
         verification = verify_candidate(bead, candidate, settings, token)
         if verification is None:
             return True
@@ -5465,7 +5508,8 @@ def _finalize_conflict_candidate(bead, token):
                 mark_repair_stuck(bead, token, "conflict worker left no valid resolution")
                 return True
             settings = project_settings(repo, token)
-            extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
+            extend_deadline_for_verify(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
+                                       settings.get("e2e_timeout_seconds"))
             verification = verify_candidate(bead, candidate, settings, token)
             if verification is None:
                 return True

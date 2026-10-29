@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,7 @@ import uuid
 IMAGE = os.environ.get("FLEET_AGENT_IMAGE", "fleet-worker:latest")
 DOCKER = os.environ.get("FLEET_DOCKER", "docker")
 VERIFY_TIMEOUT_SECONDS = int(os.environ.get("FLEET_VERIFY_TIMEOUT", "300"))
+VERIFY_OUTPUT_LIMIT = 4 * 1024 * 1024
 # `docker create` only prepares the container; it is not the verification.
 CREATE_TIMEOUT_SECONDS = 60
 CREATE_GRACE_SECONDS = 15
@@ -707,7 +709,7 @@ def _pypi_answers(directory: Path, image: str) -> bool:
 
 
 def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None = None,
-           ecosystem: str | None = None) -> tuple[bool, str]:
+           ecosystem: str | None = None, evidence_dir: Path | None = None) -> tuple[bool, str]:
     """Run *command* in a fresh, network-isolated snapshot of a candidate.
 
     *ecosystem* is a maintenance candidate's enrolled ecosystem. Only "python"
@@ -725,7 +727,8 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
         # import as well, so never include them in the verifier snapshot.
         def ignore_runtime(directory, names):
             relative = Path(directory).relative_to(source)
-            return {name for name in names if is_runtime_path(relative / name)}
+            return {name for name in names if is_runtime_path(relative / name)
+                    or (evidence_dir is not None and relative == Path(".") and name == ".fleet-evidence")}
         shutil.copytree(source, snapshot, symlinks=True, ignore=ignore_runtime)
         # Tests may legitimately mutate tracked fixture data.  The snapshot is
         # disposable, so grant the verifier's controller group write access
@@ -808,6 +811,33 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
         # nothing and the container appears later, stranded in Created. Once
         # `docker create` has returned the container exists by name, so the
         # stop_worker below can always prove it gone.
+        result = None
+        output_path = Path(directory) / "verifier-output"
+        # Run the limit setup in a separate interpreter. Verifications can run
+        # on threads, where Python's preexec_fn can deadlock after fork.
+        limited_docker = Path(directory) / "limited-docker"
+        limited_docker.write_text(
+            "#!/bin/sh\nexec " + shlex.quote(sys.executable) + " -c "
+            + shlex.quote("import os,resource,sys; "
+                            "resource.setrlimit(resource.RLIMIT_FSIZE, (int(sys.argv[1]), int(sys.argv[1]))); "
+                            "os.execvp(sys.argv[2], sys.argv[2:])")
+            + " " + str(VERIFY_OUTPUT_LIMIT) + " " + shlex.quote(DOCKER) + " \"$@\"\n")
+        limited_docker.chmod(0o700)
+        def output_tail(process=None, timeout_error=None):
+            # Docker may print indefinitely. A file bounds controller memory;
+            # only the final diagnostic bytes enter task state or evidence.
+            with output_path.open("rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, stream.tell() - 12000))
+                captured = stream.read().decode("utf-8", errors="replace")
+            if captured:
+                return captured
+            if timeout_error is not None:
+                chunks = (timeout_error.stdout, timeout_error.stderr)
+            else:
+                chunks = (getattr(process, "stdout", None), getattr(process, "stderr", None))
+            return "".join(chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes)
+                           else chunk or "" for chunk in chunks)[-12000:]
         try:
             try:
                 subprocess.run([DOCKER, *args], text=True, capture_output=True, check=True,
@@ -820,13 +850,14 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
                 # backstop if the container lands after this grace period.
                 _await_container(name, CREATE_GRACE_SECONDS)
                 return False, f"verifier could not be created within {CREATE_TIMEOUT_SECONDS}s"
-            try:
-                process = subprocess.run([DOCKER, "start", "--attach", name], text=True,
-                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                         timeout=timeout)
-            except subprocess.TimeoutExpired as exc:
-                output = ((exc.stdout or "") + (exc.stderr or ""))[-12000:]
-                return False, f"{output}\nverification timed out after {timeout}s".strip()
+            with output_path.open("w+b") as output_file:
+                try:
+                    process = subprocess.run([str(limited_docker), "start", "--attach", name], text=True,
+                                             stdout=output_file, stderr=subprocess.STDOUT,
+                                             timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    output = output_tail(timeout_error=exc)
+                    result = (False, f"{output}\nverification timed out after {timeout}s".strip())
         finally:
             try:
                 try:
@@ -850,4 +881,14 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
                 subprocess.run(["sudo", "chown", "-h", "-R", "-P",
                                 f"{os.getuid()}:{os.getgid()}", str(snapshot)],
                                text=True, capture_output=True, check=False)
-        return process.returncode == 0, (process.stdout + process.stderr)[-12000:]
+        if result is None:
+            detail = output_tail(process)
+            if output_path.stat().st_size >= VERIFY_OUTPUT_LIMIT:
+                detail += f"\nverifier output exceeded {VERIFY_OUTPUT_LIMIT} bytes"
+            result = (process.returncode == 0, detail[-12000:])
+        if evidence_dir is not None:
+            from fleet import evidence
+            files, omitted = evidence.collect(snapshot, evidence_dir)
+            evidence.finish(evidence_dir, passed=result[0], output=result[1],
+                            files=files, omitted=omitted)
+        return result

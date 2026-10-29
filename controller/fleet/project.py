@@ -204,9 +204,12 @@ DEFAULTS = {
     # The controller, not a candidate-authored test, decides publication.  A
     # repository may override this with its documented CI-equivalent command.
     "verify_command": "python -m unittest discover -s tests -v",
+    # An optional product-level check after the normal suite passes.
+    "e2e_command": None,
     # How long that command may run in the verifier. None keeps the fleet-wide
     # FLEET_VERIFY_TIMEOUT (fleet/isolation.py); a slower suite sets 60 to 3600.
     "verify_timeout_seconds": None,
+    "e2e_timeout_seconds": None,
     # Team jobs may declare sibling job repositories required by this command.
     # The controller accepts only repositories already in that job's scope.
     "verify_repos": [],
@@ -250,13 +253,13 @@ def _valid_verify_repos(repos):
                     for repo in repos))
 
 
-def _verify_timeout(repo, declared):
+def _verify_timeout(repo, declared, key="verify_timeout_seconds"):
     if declared is None:
         return None
     low, high = VERIFY_TIMEOUT_RANGE
     if isinstance(declared, int) and not isinstance(declared, bool) and low <= declared <= high:
         return declared
-    print(f"{repo}: {CONFIG_PATH} verify_timeout_seconds must be an integer from "
+    print(f"{repo}: {CONFIG_PATH} {key} must be an integer from "
           f"{low} to {high}; using the fleet default")
     return None
 
@@ -315,6 +318,10 @@ def enrollment_problem(fetch) -> str | None:
         command = declared.get("verify_command", DEFAULTS["verify_command"])
         if not isinstance(command, str) or not command.strip():
             return ".fleet.json verify_command must be a non-empty string"
+        if "e2e_command" in declared:
+            e2e = declared["e2e_command"]
+            if not isinstance(e2e, str) or not e2e.strip():
+                return ".fleet.json e2e_command must be a non-empty string"
         if not _valid_verify_repos(declared.get("verify_repos", [])):
             return ".fleet.json verify_repos must list at most 10 owner/name repositories"
 
@@ -393,6 +400,12 @@ def config(repo, fetch):
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             merged[key] = DEFAULTS[key]
     merged["verify_timeout_seconds"] = _verify_timeout(repo, merged["verify_timeout_seconds"])
+    if not isinstance(merged["e2e_command"], str) or not merged["e2e_command"].strip():
+        if merged["e2e_command"] is not None:
+            print(f"{repo}: {CONFIG_PATH} e2e_command must be a non-empty string; ignoring it")
+        merged["e2e_command"] = None
+    merged["e2e_timeout_seconds"] = _verify_timeout(repo, merged["e2e_timeout_seconds"],
+                                                     "e2e_timeout_seconds")
     merged["beads"] = _beads_enrollment(repo, merged["beads"])
     return merged
 

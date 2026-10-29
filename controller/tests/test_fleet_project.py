@@ -352,6 +352,33 @@ class VerifyTimeoutTests(unittest.TestCase):
                 self.assertIn("verify_timeout_seconds", printed.call_args.args[0])
 
 
+class E2EConfigurationTests(unittest.TestCase):
+    def test_command_is_optional_but_must_be_a_nonempty_string(self):
+        self.assertIsNone(project.config("o/r", lambda _: None)["e2e_command"])
+        for bad in (None, "", "  ", 3, ["pytest"]):
+            raw = json.dumps({"e2e_command": bad})
+            self.assertIn("e2e_command", project.enrollment_problem(
+                lambda path: raw if path == project.CONFIG_PATH else None))
+            self.assertIsNone(project.config("o/r", lambda _: raw)["e2e_command"])
+        raw = json.dumps({"e2e_command": "python -m pytest tests/e2e"})
+        self.assertIsNone(project.enrollment_problem(
+            lambda path: raw if path == project.CONFIG_PATH else None))
+        self.assertEqual(project.config("o/r", lambda _: raw)["e2e_command"],
+                         "python -m pytest tests/e2e")
+
+    def test_e2e_timeout_uses_verify_timeout_range(self):
+        for value in (60, 1200, 3600):
+            self.assertEqual(project.config("o/r", lambda _: json.dumps({
+                "e2e_command": "run-e2e", "e2e_timeout_seconds": value}))[
+                    "e2e_timeout_seconds"], value)
+        for bad in (59, 3601, True, "1200", 1200.0):
+            with patch("builtins.print") as printed:
+                result = project.config("o/r", lambda _: json.dumps({
+                    "e2e_command": "run-e2e", "e2e_timeout_seconds": bad}))
+            self.assertIsNone(result["e2e_timeout_seconds"])
+            self.assertIn("e2e_timeout_seconds", printed.call_args.args[0])
+
+
 class BeadsEnrollmentTests(unittest.TestCase):
     def config(self, declared):
         with patch("builtins.print") as printed:
