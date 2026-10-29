@@ -59,6 +59,11 @@ class PublicationReviewTests(unittest.TestCase):
         return subprocess.run(["git", "-C", str(self.trusted), *args], check=True,
                               capture_output=True, text=True)
 
+    def test_created_repository_cannot_disable_publication_review(self):
+        self.store.set_repo(self.tid, "o/r", created=True)
+        self.git.settings.return_value["publication_review"] = False
+        self.assertTrue(self.eng._settings(self.store.thread(self.tid))["publication_review"])
+
     def test_approval_gates_push_and_records_exact_head(self):
         resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
         worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)

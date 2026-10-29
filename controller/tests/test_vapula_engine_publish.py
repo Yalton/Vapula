@@ -206,7 +206,9 @@ class PublishTests(unittest.TestCase):
         return push
 
     def test_resume_from_committed_pushes_then_opens_pr(self):
-        self.resume("committed").assert_called_once_with(self.trusted, f"direct/{self.tid}", token="T")
+        self.resume("committed").assert_called_once_with(
+            self.trusted, f"direct/{self.tid}", token="T",
+            remote_url="https://g/o/r.git", sha=self.store.current_attempt(self.tid)["commit_sha"])
 
     def test_resume_from_pushed_only_opens_pr(self):
         self.resume("pushed").assert_not_called()

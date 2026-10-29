@@ -177,6 +177,9 @@ class NewRepoPublishTests(unittest.TestCase):
         self.git.clone_url.side_effect = lambda repo: f"https://g/{repo}.git"
         self.git.repo_exists.return_value = False
         self.eng = engine.Engine(self.store, CFG, self.git, MagicMock(), workspace_root=self.root, token="T")
+        gate = patch.object(self.eng, "_publication_gate", return_value=True)
+        gate.start()
+        self.addCleanup(gate.stop)
         self.tid = self.store.create_direct("local", "", "Make a calculator")
         self.store.set_repo(self.tid, "fleet/make-a-calculator-ab12", created=True)
         self.trusted = self.root / "w-controller"
@@ -218,7 +221,9 @@ class NewRepoPublishTests(unittest.TestCase):
     def test_verified_work_is_pushed_to_main_and_merged_without_a_pr(self):
         self.change()
         push = self.publish()
-        push.assert_called_once_with(self.trusted, "main", token="T")
+        push.assert_called_once_with(self.trusted, "main", token="T",
+                                     remote_url="https://g/fleet/make-a-calculator-ab12.git",
+                                     sha=self.store.current_attempt(self.tid)["commit_sha"])
         self.git.open_pull.assert_not_called()
         self.assertEqual(self.store.thread(self.tid)["state"], "merged")
 
@@ -403,7 +408,9 @@ class NewRepoPublishTests(unittest.TestCase):
              patch("fleet.recovery.verify") as verify, patch("fleet.recovery.commit") as commit, \
              patch("fleet.recovery.push") as push:
             self.eng.step(self.store.thread(self.tid))
-        push.assert_called_once_with(self.trusted, "main", token="T")
+        push.assert_called_once_with(self.trusted, "main", token="T",
+                                     remote_url="https://g/fleet/make-a-calculator-ab12.git",
+                                     sha=self.store.current_attempt(self.tid)["commit_sha"])
         candidate_import.assert_not_called()
         verify.assert_not_called()
         commit.assert_not_called()
@@ -562,7 +569,8 @@ class NamedFleetRepoTests(unittest.TestCase):
              patch("fleet.recovery.push") as push:
             self.eng.step(self.store.thread(self.tid))
         self.assertEqual(verify.call_args.args[1], "make test")
-        push.assert_called_once_with(trusted, f"direct/{self.tid}", token="T")
+        push.assert_called_once_with(trusted, f"direct/{self.tid}", token="T",
+                                     remote_url="https://g/fleet/x.git", sha="c0ffee")
         kwargs = self.git.open_pull.call_args.kwargs
         self.assertEqual((kwargs["head"], kwargs["base"]), (f"direct/{self.tid}", "integration"))
         thread = self.store.thread(self.tid)
