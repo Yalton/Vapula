@@ -12,6 +12,28 @@ from fleet import evidence
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_worker_proof_is_bounded_and_archived_outside_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "worker"
+            proof = worker / evidence.ROOT
+            proof.mkdir(parents=True)
+            (proof / "evidence.md").write_text("Ran pytest; 12 passed. <script> #7 @owner\n")
+            (proof / "screen.png").write_bytes(b"\x89PNGproof")
+            outside = root / "private.txt"
+            outside.write_text("secret")
+            (proof / "private.txt").symlink_to(outside)
+            archive = root / "controller-proof"
+            self.assertTrue(evidence.capture_worker(worker, archive))
+            self.assertFalse((archive / "private.txt").exists())
+            shown = evidence.render_worker(archive, {"screen.png": "https://g/assets/one"})
+            self.assertIn("12 passed", shown)
+            self.assertIn("[screen.png](https://g/assets/one)", shown)
+            self.assertNotIn("<script>", shown)
+            self.assertNotIn("#7 @owner", shown)
+            self.assertEqual([item["path"] for item in evidence.worker_files(archive)],
+                             ["screen.png"])
+
     def test_collect_keeps_regular_files_and_skips_links_special_and_oversized(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

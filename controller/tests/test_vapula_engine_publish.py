@@ -179,6 +179,18 @@ class PublishTests(unittest.TestCase):
             self.finish()
         self.assertIn("**Evidence**\n\nE2E passed", engine.pr_body_path(self.trusted).read_text())
 
+    def test_worker_evidence_is_copied_outside_git_and_attached_to_pr(self):
+        proof = self.root / "w" / ".fleet-evidence"
+        proof.mkdir(parents=True)
+        (proof / "evidence.md").write_text("Ran make test: 8 passed\n")
+        (proof / "screen.png").write_bytes(b"png")
+        self.finish()
+        archive = engine.worker_evidence_path(self.trusted)
+        self.assertIn("8 passed", engine.evidence.render_worker(archive))
+        self.git.attach_worker_evidence.assert_called_once_with(
+            "o/r", 9, [archive])
+        self.assertFalse((self.trusted / ".fleet-evidence").exists())
+
     def test_a_committed_symlink_at_the_old_body_path_is_never_written_through(self):
         outside = self.root / "outside.txt"
         outside.write_text("untouched\n")

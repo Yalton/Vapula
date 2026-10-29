@@ -33,6 +33,10 @@ Rules:
 4. Do not commit, push, open a pull request, or use credentials. The controller verifies
    and publishes your work after you finish.
 5. When done, report what you changed and the exact test command and result, then finish.
+6. Leave proof in `.fleet-evidence/evidence.md`: the exact commands you ran and what
+   you observed. Put any useful screenshots or short logs beside it in `.fleet-evidence/`.
+   Keep at most five artifacts, each under 1 MiB. The controller keeps this proof
+   out of the code commit and shows it on the pull request.
 """
 
 
@@ -132,6 +136,10 @@ Rules:
 4. If this bead is already fully done by earlier work, change nothing and write `{bead_file}`:
    {{"done_already": true, "why": "one sentence"}}
 5. When done, report what you changed and the test result, then finish.
+6. Leave proof in `.fleet-evidence/evidence.md`: the exact commands you ran and what
+   you observed. Put any useful screenshots or short logs beside it in `.fleet-evidence/`.
+   Keep at most five artifacts, each under 1 MiB. The controller keeps this proof
+   out of the code commit and shows it on the pull request.
 """
 
 

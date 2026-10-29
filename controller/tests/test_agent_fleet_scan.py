@@ -8927,6 +8927,23 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                 scan.advance_publication_review(bead, "token")
                 publish.assert_called_once()
                 self.assertEqual(publish.call_args.args[3], head)
+class ScannerWorkerEvidenceTests(unittest.TestCase):
+    def test_open_pr_receives_stopped_worker_proof(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = Path(directory) / "worker"
+            proof = worker / scan.evidence.ROOT
+            proof.mkdir(parents=True)
+            (proof / "evidence.md").write_text("Ran tests: 9 passed\n")
+            archive = Path(directory) / "controller-proof"
+            scan.evidence.capture_worker(worker, archive)
+            metadata = {"repo": "o/r", "worker_evidence_archive": str(archive)}
+            pulls = [{"number": 11, "head": {"ref": "fix/issue-7"}}]
+            with patch.object(scan, "gitea", return_value=pulls), \
+                    patch.object(scan, "GiteaClient") as client:
+                scan.attach_worker_evidence_to_pull(metadata, "fix/issue-7", "token")
+            client.assert_called_once_with(scan.GITEA, "token")
+            client.return_value.attach_worker_evidence.assert_called_once_with(
+                "o/r", 11, str(archive))
 
 
 if __name__ == "__main__":

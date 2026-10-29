@@ -47,6 +47,7 @@ from pathlib import Path
 from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 from vapula import publication_review, review, worker_events
+from vapula.gitea import Client as GiteaClient
 
 # Configuration comes from the environment when present, so tests and the host
 # systemd timer can point the same script at different services.
@@ -5430,6 +5431,10 @@ def _finalize_terminal_candidate(bead, token):
         if maintenance_check:
             beads.set_metadata(bead["id"], maintenance_check=maintenance_check)
             metadata = {**metadata, "maintenance_check": maintenance_check}
+        archive = Path(f"{candidate.workspace}.worker-evidence")
+        evidence.capture_worker(Path(workspace), archive)
+        beads.set_metadata(bead["id"], worker_evidence_archive=str(archive))
+        metadata = {**metadata, "worker_evidence_archive": str(archive)}
         commit = recovery.commit(candidate, commit_subject(metadata, ci))
         if live_proof:
             # The live phase proves the committed candidate after dispatch and
@@ -5452,6 +5457,17 @@ def _finalize_terminal_candidate(bead, token):
             pass  # Visibility failure must not discard the retained candidate.
         print(f"could not finalize {bead['id']} ({detail})", file=sys.stderr)
         return True
+
+
+def attach_worker_evidence_to_pull(metadata, branch, token):
+    archive = metadata.get("worker_evidence_archive")
+    if not archive or not evidence.render_worker(Path(archive)):
+        return
+    pulls = gitea(f"/repos/{metadata['repo']}/pulls?state=open&limit=50", token) or []
+    pull = next((item for item in pulls if (item.get("head") or {}).get("ref") == branch), None)
+    if pull is None:
+        raise RuntimeError("published PR is not visible for worker evidence attachment")
+    GiteaClient(GITEA, token).attach_worker_evidence(metadata["repo"], pull["number"], archive)
 
 
 def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, token, container,
@@ -5497,6 +5513,7 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
             old_body = (pull.get("body") or "").split("\n\n**Fresh-context review**", 1)[0]
             gitea(f"/repos/{metadata['repo']}/pulls/{pull['number']}", token, "PATCH",
                   {"body": old_body + "\n\n" + metadata["review_section"]})
+    attach_worker_evidence_to_pull(metadata, branch, token)
     set_phase(bead, PHASE_AWAITING_CI, candidate_commit=commit,
               publication_state="pr-created" if not ci else "pushed")
     print(f"  {work_name(metadata)}: verified and published {commit[:12]}")
@@ -5522,6 +5539,9 @@ def propose_to_owner(bead, metadata, branch, commit, token, container):
             payload["body"] += "\n\n" + metadata["review_section"]
         pull = gitea(f"/repos/{repo}/pulls", token, "POST",
                      payload) or {}
+    archive = metadata.get("worker_evidence_archive")
+    if archive and pull.get("number"):
+        GiteaClient(GITEA, token).attach_worker_evidence(repo, pull["number"], archive)
     set_phase(bead, PHASE_OWNER_REVIEW, candidate_commit=commit,
               publication_state=PHASE_OWNER_REVIEW, owner_pull=pull.get("number") or "")
     beads.close(bead["id"])
@@ -6245,7 +6265,10 @@ Steps:
 2. Find out why CI failed from the supplied checks/logs, or reproduce it locally.
 5. Fix the cause. If the failure is not caused by this branch — for example the same failure exists on {base} — do not invent a fix. Say so in a comment on the pull request and finish.
 6. Re-run the verifier and report the exact result. The controller will independently verify, commit, and push a passing candidate.
-7. Finish.
+7. Write `.fleet-evidence/evidence.md` with the commands you ran and what you observed.
+   Keep any useful screenshots or short logs there too (at most five, each under 1 MiB).
+   This proof stays out of the code commit and appears on the pull request.
+8. Finish.
 """
 
 
@@ -6278,6 +6301,9 @@ the exact blocker and finish instead of consuming the iteration budget.
 8. For an out-of-scope finding, write `.fleet-discoveries.json` in `{workdir}` as a JSON list with `title`, `body`, and optional `tier`. The controller creates the remote issue.
    `tier` is `local` for ordinary work, or `frontier` (the default) for hard or cross-cutting work.
 9. Finish.
+10. Write `.fleet-evidence/evidence.md` with the commands you ran and what you observed.
+    Keep any useful screenshots or short logs there too (at most five, each under 1 MiB).
+    This proof stays out of the code commit and appears on the pull request.
 
 Write only inside {workdir}. Do not modify anything else.
 """

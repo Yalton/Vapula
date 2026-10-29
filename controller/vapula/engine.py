@@ -139,6 +139,13 @@ def pr_body_path(trusted):
     return trusted.parent / f"{trusted.name}.pr-body.md"
 
 
+def worker_evidence_path(trusted, bead_seq=None):
+    """Controller copy of worker proof, outside the candidate Git checkout."""
+    trusted = Path(trusted)
+    suffix = f".bead-{bead_seq}" if bead_seq is not None else ""
+    return trusted.parent / f"{trusted.name}.worker-evidence{suffix}"
+
+
 def repo_request_path(trusted):
     """The validated name request for an attempt, kept beside its checkout."""
     trusted = Path(trusted)
@@ -1438,6 +1445,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if gated.reason:
                 return self._fail_attempt(thread, attempt, gated.reason)
             candidate, (assumptions, request) = gated.candidate, gated.consumed
+            evidence.capture_worker(Path(attempt["workspace"]), worker_evidence_path(trusted))
             subject = neutralize(thread["instruction"].splitlines()[0][:60])
             sha = recovery.commit(candidate, f"{subject} (fleet {thread['id']})")
             body = pr_body(thread, assumptions, self._steering(thread))
@@ -1482,6 +1490,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             body = read_bookkeeping(trusted, pr_body_path(trusted), PR_BODY) or pr_body(thread, "", self._steering(thread))
             pull = self.git.open_pull(repo, head=branch, base=settings["integration_branch"],
                                       title=pr_title(thread), body=body)
+            archives = ([worker_evidence_path(trusted, n) for n in range(1, attempt["bead_seq"] + 1)]
+                        if beaded else [worker_evidence_path(trusted)])
+            if any(evidence.render_worker(archive) for archive in archives):
+                self.git.attach_worker_evidence(repo, pull["number"], archives)
             self.store.update_attempt(attempt["id"], stage="pr")
             self.store.set_state(thread["id"], "awaiting-ci", pr_number=pull["number"],
                                  pr_url=pull.get("html_url") or "")
@@ -1711,6 +1723,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 if not verification.passed:
                     return self._fail_attempt(thread, attempt,
                                               self._verification_reason(verification.detail, settings))
+                evidence.capture_worker(Path(attempt["workspace"]),
+                                        worker_evidence_path(thread_repo, n))
                 # Save consumed worker metadata before the commit/merge checkpoint.
                 _write_private(bead_metadata_path(thread_repo, n), json.dumps(
                     {"assumptions": assumptions, "request": request}))

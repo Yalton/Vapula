@@ -4,12 +4,15 @@ scrubbed from every error message."""
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import uuid
 import urllib.error
 import urllib.request
+from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from fleet import merge, project
+from fleet import evidence, merge, project
 
 # Where Gitea Actions looks for workflow files: its own directory and GitHub's.
 WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
@@ -17,6 +20,8 @@ STATUS_DESCRIPTION_LIMIT = 140
 # The scanner's memory-proposal block in a review pull request body (fleet/bead_work.py).
 PROPOSALS_START, PROPOSALS_END = "<!-- fleet-memory-proposals:start -->", "<!-- fleet-memory-proposals:end -->"
 WORKFLOW_LISTINGS = 20  # directory listings has_workflows makes before it assumes CI
+WORKER_EVIDENCE_START = "<!-- fleet-worker-evidence:start -->"
+WORKER_EVIDENCE_END = "<!-- fleet-worker-evidence:end -->"
 
 
 class GiteaError(RuntimeError):
@@ -50,6 +55,65 @@ class Client:
             raise GiteaError(exc.code, f"{method} {path}: {detail}") from None
         except urllib.error.URLError as exc:
             raise GiteaError(0, f"{method} {path}: {exc.reason}") from None
+
+    def upload_issue_attachment(self, repo, number, name, data):
+        """Upload one bounded controller-copy as a PR issue attachment."""
+        if len(data) > evidence.MAX_FILE_BYTES or not evidence._NAME.fullmatch(name):
+            raise ValueError("worker attachment is too large or has an unsafe name")
+        boundary = uuid.uuid4().hex
+        path = f"/repos/{repo}/issues/{int(number)}/assets?{urlencode({'name': name})}"
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; "
+                f"filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n".encode()
+                + data + f"\r\n--{boundary}--\r\n".encode())
+        req = urllib.request.Request(f"{self.base}/api/v1{path}", data=body, method="POST")
+        req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+        req.add_header("Authorization", f"token {self.token}")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read().decode(errors="replace")
+            finally:
+                exc.close()
+            detail = detail.replace(self.token, "[redacted]") if self.token else detail
+            raise GiteaError(exc.code, f"POST {path}: {detail[:300]}") from None
+        except urllib.error.URLError as exc:
+            raise GiteaError(0, f"POST {path}: {exc.reason}") from None
+
+    def attach_worker_evidence(self, repo, number, archive):
+        """Idempotently link worker proof on a PR without putting it in Git."""
+        archives = [Path(archive)] if isinstance(archive, (str, Path)) else [Path(item) for item in archive]
+        if not any(evidence.render_worker(item) for item in archives):
+            return
+        existing = self.request(f"/repos/{repo}/issues/{int(number)}/assets") or []
+        by_name = {item.get("name"): item for item in existing if isinstance(item, dict)}
+        sections = []
+        for archive in archives:
+            links = {}
+            for item in evidence.worker_files(archive):
+                path = item["path"]
+                name = f"fleet-{hashlib.sha256(item['bytes']).hexdigest()[:12]}-{Path(path).name}"
+                asset = by_name.get(name) or self.upload_issue_attachment(repo, number, name, item["bytes"])
+                url = asset.get("browser_download_url") if isinstance(asset, dict) else None
+                if not isinstance(url, str) or not url.startswith(self.base + "/"):
+                    raise GiteaError(0, "attachment returned an unsafe download URL")
+                links[path] = url
+                by_name[name] = asset
+            section = evidence.render_worker(archive, links)
+            if section:
+                sections.append(section)
+        section = "\n\n".join(sections)[:evidence.MAX_RENDER_CHARS]
+        pull = self.pull(repo, number)
+        body = pull.get("body") or ""
+        if WORKER_EVIDENCE_START in body and WORKER_EVIDENCE_END in body:
+            left = body.index(WORKER_EVIDENCE_START)
+            right = body.index(WORKER_EVIDENCE_END, left) + len(WORKER_EVIDENCE_END)
+            updated = body[:left] + WORKER_EVIDENCE_START + "\n" + section + "\n" + WORKER_EVIDENCE_END + body[right:]
+        else:
+            updated = body.rstrip() + "\n\n" + WORKER_EVIDENCE_START + "\n" + section + "\n" + WORKER_EVIDENCE_END
+        if updated != body:
+            self.request(f"/repos/{repo}/pulls/{int(number)}", "PATCH", {"body": updated})
 
     def bot_login(self):
         return self.request("/user")["login"]
