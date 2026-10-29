@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -96,11 +97,18 @@ FAKE_SSH = textwrap.dedent("""\
         sys.exit(int(os.environ.get("FAKE_SYSBOX_RC", "0")))
     if command.startswith("systemctl --user is-active"):
         sys.exit(0 if os.environ["FAKE_ACTIVE"] == "yes" else 3)
+    if command.startswith("systemctl --user show -p InvocationID --value fleet-broker.service"):
+        print(os.environ["FAKE_BROKER_INVOCATION"])
+        sys.exit(0)
     if "| sha256sum" in command:
         seen = state / "fingerprints"
         count = int(seen.read_text()) if seen.exists() else 0
         seen.write_text(str(count + 1))
-        print(os.environ["FAKE_BEFORE"] if count == 0 else os.environ["FAKE_AFTER"])
+        print(os.environ["FAKE_BEFORE"] if count == 0 else
+              os.environ["FAKE_INSTALLED_BEFORE"] if count == 1 else os.environ["FAKE_AFTER"])
+        if count == 2 and os.environ.get("FAKE_RACE_GRANT") == "yes":
+            with open(state / "log", "a") as log:
+                log.write("EVENT new worker grant registered after broker check\\n")
     elif command.startswith("sudo sha256sum "):
         relative = command.split()[2].split("/controller/", 1)[1]
         digest = hashlib.sha256((Path(os.environ["FAKE_SRC"]) / relative).read_bytes()).hexdigest()
@@ -261,12 +269,14 @@ def snapshot_source() -> Path:
 
 
 class DeployTests(unittest.TestCase):
-    def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
+    def deploy(self, *, active="yes", before="same", after="same", workers="", direct="", icc="false",
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
                pin_fails=False, pinned_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None,
                args=("--force",), stamp=None, migrate_home=None, sysbox_state=None, sysbox_rc=0,
-               installed="no", install_config=None, host_tools="tools:", ui_install=None):
+               installed="no", install_config=None, host_tools="tools:", ui_install=None,
+               race_grant=False, broker_invocation="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+               installed_before=None):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             # The snapshot never holds the developer's own controller/install.env
@@ -317,8 +327,12 @@ class DeployTests(unittest.TestCase):
             self.io_etc = Path(tmp) / "etc-systemd"
             self.io_files = {}
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
+                   "PYTHONDONTWRITEBYTECODE": "1",
                    "FAKE_SRC": str(snapshot_source()), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
+                   "FAKE_INSTALLED_BEFORE": before if installed_before is None else installed_before,
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
+                   "FAKE_RACE_GRANT": "yes" if race_grant else "no",
+                   "FAKE_BROKER_INVOCATION": broker_invocation,
                    "FAKE_ICC": icc, "FAKE_TIMER": timer,
                    "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
                    "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version, "FAKE_HOST_TOOLS": host_tools,
@@ -759,22 +773,104 @@ class DeployTests(unittest.TestCase):
 
     RESTARTED = "EXEC systemctl --user restart fleet-broker.service"
 
-    def test_changed_broker_restarts_only_with_no_workers_running(self):
-        result, log = self.deploy(before="a", after="b", workers="")
-        self.assertIn(self.RESTARTED, log)
-        self.assertIn("broker changed; restarted", result.stdout)
+    def test_changed_broker_defers_even_when_no_workers_are_visible(self):
+        # A grant can arrive between any activity check and broker activation.
+        result, log = self.deploy(before="a", after="b", workers="", race_grant=True, ok=False)
+        self.assertIn("EVENT new worker grant registered after broker check", log)
+        self.assertNotIn(self.RESTARTED, log)
+        self.assertFalse(any("docker ps -q" in line for line in log))
+        self.assertIn("quiesce grant producers", result.stderr)
+        self.assertIn("deploy PARTIAL: restart pending for fleet-broker.service", result.stderr)
         result, log = self.deploy(before="a", after="b", workers="abc123", ok=False)
         self.assertNotIn(self.RESTARTED, log)
         self.assertIn("restart pending", result.stderr)
         self.assertIn("deploy PARTIAL: restart pending for fleet-broker.service", result.stderr)
 
-    def test_broker_restart_guard_covers_scanner_and_direct_workers(self):
-        _, log = self.deploy(before="a", after="b")
-        guard = log[self.index(log, "docker ps -q")]
-        self.assertIn("--filter name=^fleet-worker-", guard)
-        self.assertIn("--filter name=^fleet-direct-", guard)
-        # Checked and restarted in one remote shell: no round-trip between them.
-        self.assertIn("systemctl --user restart fleet-broker.service", guard)
+    def test_partial_broker_deploy_stays_pending_until_process_restarts(self):
+        _, first_log = self.deploy(before="a", after="b", ok=False)
+        stamp_line = next(line for line in reversed(first_log) if "DEPLOYED.json.tmp" in line)
+        stamp = json.loads(next(part for part in shlex.split(stamp_line) if part.startswith('{"commit"')))
+        self.assertEqual(stamp["broker_invocation"], "a" * 32)
+        self.assertEqual(stamp["broker_pending_fingerprint"], "b")
+
+        # UI-managed values can keep the old applied config in the "before"
+        # fingerprint until the deployment reaches its finalization step.
+        same_process, log = self.deploy(before="a", installed_before="b", after="b",
+                                        stamp=json.dumps(stamp), ok=False)
+        self.assertNotIn(self.RESTARTED, log)
+        self.assertIn("restart pending for fleet-broker.service", same_process.stderr)
+        self.assertNotIn('"status": "active"', "\n".join(log))
+
+        restarted, log = self.deploy(before="a", installed_before="b", after="b", stamp=json.dumps(stamp),
+                                     broker_invocation="b" * 32)
+        self.assertNotIn(self.RESTARTED, log)
+        self.assertIn("broker restart observed since prior partial deploy", restarted.stdout)
+        self.assertIn('"status": "active"', "\n".join(log))
+
+        changed_candidate, log = self.deploy(before="a", installed_before="b", after="c", stamp=json.dumps(stamp),
+                                             broker_invocation="b" * 32, ok=False)
+        self.assertIn("restart pending for fleet-broker.service", changed_candidate.stderr)
+        self.assertNotIn('"status": "active"', "\n".join(log))
+
+    def test_failed_force_retry_preserves_broker_pending_evidence(self):
+        _, first_log = self.deploy(before="a", after="b", ok=False)
+        stamp_line = next(line for line in reversed(first_log) if "DEPLOYED.json.tmp" in line)
+        stamp = json.loads(next(part for part in shlex.split(stamp_line) if part.startswith('{"commit"')))
+        failed, log = self.deploy(before="b", after="b", stamp=json.dumps(stamp),
+                                  pin_fails=True, ok=False)
+        self.assertNotEqual(failed.returncode, 0)
+        staged_line = next(line for line in reversed(log) if "DEPLOYED.json.tmp" in line)
+        staged = json.loads(next(part for part in shlex.split(staged_line) if part.startswith('{"commit"')))
+        self.assertEqual(staged["status"], "staged")
+        self.assertIn("fleet-broker.service", staged["pending_restarts"])
+        self.assertIsNone(staged["broker_invocation"])
+        self.assertIsNone(staged["broker_pending_fingerprint"])
+        retried, log = self.deploy(before="b", after="b", stamp=json.dumps(staged), ok=False)
+        self.assertIn("restart pending for fleet-broker.service", retried.stderr)
+        self.assertNotIn('"status": "active"', "\n".join(log))
+
+    def test_initial_deploy_failure_records_pending_before_live_files_change(self):
+        failed, log = self.deploy(before="a", after="b", pin_fails=True, ok=False)
+        self.assertNotEqual(failed.returncode, 0)
+        stamp_index = self.index(log, "DEPLOYED.json.tmp")
+        self.assertLess(stamp_index, self.index(log, "sudo tar -C"))
+        staged = json.loads(next(part for part in shlex.split(log[stamp_index]) if part.startswith('{"commit"')))
+        self.assertIn("fleet-broker.service", staged["pending_restarts"])
+        self.assertIsNone(staged["broker_invocation"])
+        self.assertIsNone(staged["broker_pending_fingerprint"])
+        retried, log = self.deploy(before="b", installed_before="b", after="b",
+                                   stamp=json.dumps(staged), ok=False)
+        self.assertIn("restart pending for fleet-broker.service", retried.stderr)
+        self.assertNotIn('"status": "active"', "\n".join(log))
+
+    def test_restart_of_interrupted_candidate_does_not_certify_an_older_candidate(self):
+        _, first_log = self.deploy(before="a", after="b", ok=False)
+        first_line = next(line for line in reversed(first_log) if "DEPLOYED.json.tmp" in line)
+        pending = json.loads(next(part for part in shlex.split(first_line) if part.startswith('{"commit"')))
+        _, interrupted_log = self.deploy(before="b", installed_before="b", after="c",
+                                         stamp=json.dumps(pending), pin_fails=True, ok=False)
+        staged_line = next(line for line in reversed(interrupted_log) if "DEPLOYED.json.tmp" in line)
+        staged = json.loads(next(part for part in shlex.split(staged_line) if part.startswith('{"commit"')))
+        # The broker restarted into C. A retry restoring B must not certify D
+        # as having loaded B just because B was pending before C was staged.
+        result, log = self.deploy(before="c", installed_before="c", after="b",
+                                  stamp=json.dumps(staged), broker_invocation="b" * 32, ok=False)
+        self.assertIn("restart pending for fleet-broker.service", result.stderr)
+        self.assertNotIn('"status": "active"', "\n".join(log))
+
+        # If the restoring-B retry itself stops after writing its staged stamp,
+        # a further B retry still must not credit C's running process.
+        _, failed_log = self.deploy(before="c", installed_before="c", after="b",
+                                    stamp=json.dumps(staged), broker_invocation="b" * 32,
+                                    pin_fails=True, ok=False)
+        failed_line = next(line for line in reversed(failed_log) if "DEPLOYED.json.tmp" in line)
+        failed_stage = json.loads(next(part for part in shlex.split(failed_line) if part.startswith('{"commit"')))
+        self.assertIsNone(failed_stage["broker_invocation"])
+        self.assertIsNone(failed_stage["broker_pending_fingerprint"])
+        retried, log = self.deploy(before="b", installed_before="b", after="b",
+                                   stamp=json.dumps(failed_stage), broker_invocation="b" * 32, ok=False)
+        self.assertIn("restart pending for fleet-broker.service", retried.stderr)
+        self.assertNotIn('"status": "active"', "\n".join(log))
 
     def test_broker_is_not_restarted_when_docker_cannot_be_asked(self):
         result, log = self.deploy(before="a", after="b", docker_fails=True, ok=False)
@@ -783,23 +879,23 @@ class DeployTests(unittest.TestCase):
 
     def test_broker_is_not_restarted_while_a_scan_runs(self):
         result, log = self.deploy(before="a", after="b", scanning="yes", ok=False)
-        self.assertIn("EXEC systemctl --user is-active --quiet agent-fleet-scan.service", log)
         self.assertNotIn(self.RESTARTED, log)
         self.assertIn("restart pending", result.stderr)
 
-    def test_a_failed_broker_restart_fails_the_deploy(self):
+    def test_deploy_does_not_attempt_a_broker_restart_that_would_fail(self):
         result, log = self.deploy(before="a", after="b", restart_rc=1, ok=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("restart FAILED", result.stderr)
-        self.assertFalse([line for line in log if "agent-fleet-scan.timer" in line and "install" in line])
+        self.assertNotIn(self.RESTARTED, log)
+        self.assertIn("deploy PARTIAL: restart pending for fleet-broker.service", result.stderr)
 
     def test_broker_fingerprint_covers_its_code_and_unit_around_the_install(self):
-        _, log = self.deploy(before="a", after="b")
+        _, log = self.deploy(before="a", after="b", ok=False)
         prints = [i for i, line in enumerate(log) if "| sha256sum" in line]
-        self.assertEqual(len(prints), 2)
+        self.assertEqual(len(prints), 3)
         command = log[prints[0]]
         self.assertEqual(command.replace("'before'", "'phase'"),
-                         log[prints[1]].replace("'after'", "'phase'"))
+                         log[prints[2]].replace("'after'", "'phase'"))
+        self.assertIn("'installed'", log[prints[1]])
         self.assertIn("sudo sha256sum ", command)
         for path in ("/controller/broker/service.py", "/controller/fleet/subscription.py",
                      "/controller/fleet/__init__.py", "$HOME/.config/systemd/user/fleet-broker.service"):
@@ -810,7 +906,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("2>&1;", command)
         self.assertIn("} | sha256sum", command)
         self.assertLess(prints[0], self.index(log, "/controller.tar"))
-        self.assertGreater(prints[1], self.index(log, "enable --now fleet-broker.service"))
+        self.assertGreater(prints[2], self.index(log, "enable --now fleet-broker.service"))
 
     def test_unchanged_broker_is_never_restarted(self):
         result, log = self.deploy(before="same", after="same")
@@ -853,6 +949,18 @@ class DeployTests(unittest.TestCase):
         self.assertTrue(any("enable --now fleet-broker.service" in line for line in log))
         self.assertFalse(any("restart fleet-broker.service" in line for line in log))
         self.assertIn("broker started", result.stdout)
+
+    def test_first_install_creates_agent_fleet_as_deploy_user_before_stamp(self):
+        _, log = self.deploy(active="no")
+        directory = next(line for line in log if line.startswith("mkdir -p $HOME/agent-fleet/controller "))
+        self.assertLess(log.index(directory), self.index(log, "DEPLOYED.json.tmp"))
+        self.assertLess(self.index(log, "DEPLOYED.json.tmp"), self.index(log, "sudo tar -C"))
+        with tempfile.TemporaryDirectory() as home:
+            env = {**os.environ, "HOME": home}
+            subprocess.run(["bash", "-c", directory], check=True, env=env)
+            parent = Path(home) / "agent-fleet"
+            self.assertEqual(parent.stat().st_uid, os.getuid())
+            (parent / "broker").mkdir()
 
     def test_vapula_modules_ui_and_unit_are_shipped_and_started_only_when_configured(self):
         script = (SRC / "deploy.sh").read_text()
@@ -1302,13 +1410,14 @@ class DeployInstallConfigTests(unittest.TestCase):
         ui_values = (NEW_HOST_CONFIG.replace("GITEA_URL=https://gitea.example.net",
                                              "GITEA_URL=https://ui-gitea.example.net")
                      .replace("FLEET_DOCKER_HOST_IP=172.31.0.1", "FLEET_DOCKER_HOST_IP=172.29.0.1"))
-        result, log = self.deploy(install_config=NEW_HOST_CONFIG, ui_install=ui_values)
+        result, log = self.deploy(install_config=NEW_HOST_CONFIG, ui_install=ui_values,
+                                  before="a", after="b", ok=False)
         self.assertIn("using UI-managed host install values", result.stdout)
         catalog = next(line for line in log if "restart fleet-catalog.service" in line)
         self.assertIn("172.29.0.1:8792", catalog)
         self.assertNotIn("172.31.0.1", catalog)
-        self.assertIn("broker changed; restarted", result.stdout)
-        self.assertTrue(any("-m vapula.operator_install finalize" in line for line in log))
+        self.assertIn("broker changed; restart pending", result.stderr)
+        self.assertFalse(any("-m vapula.operator_install finalize" in line for line in log))
 
     def test_unchanged_ui_managed_values_leave_broker_running(self):
         result, log = self.deploy(install_config=NEW_HOST_CONFIG, ui_install=NEW_HOST_CONFIG,
@@ -1546,16 +1655,17 @@ class DeployGuardTests(unittest.TestCase):
 class DeployStampTests(unittest.TestCase):
     deploy = DeployTests.deploy
     index = staticmethod(DeployTests.index)
-    def test_a_successful_deploy_stamps_the_commit_after_the_files_verify(self):
+    def test_a_successful_deploy_writes_ahead_then_stamps_active_after_verification(self):
         _, log = self.deploy()
         head = subprocess.run(["git", "-C", str(snapshot_source()), "rev-parse", "HEAD"], check=True,
                               capture_output=True, text=True).stdout.strip()
         stamp = self.index(log, "DEPLOYED.json.tmp")
         self.assertIn(head, log[stamp])
-        self.assertGreater(stamp, self.index(log, "sudo sha256sum"))
+        self.assertLess(stamp, self.index(log, "sudo tar -C"))
         self.assertLess(stamp, self.index(log, "py_compile"))
-        final_stamp = [line for line in log if "DEPLOYED.json.tmp" in line][-1]
-        self.assertIn('"status": "active"', final_stamp)
+        final_index = max(i for i, line in enumerate(log) if "DEPLOYED.json.tmp" in line)
+        self.assertGreater(final_index, max(i for i, line in enumerate(log) if "sudo sha256sum" in line))
+        self.assertIn('"status": "active"', log[final_index])
 
     def test_a_partial_deploy_records_active_and_staged_provenance(self):
         result, log = self.deploy(before="a", after="b", workers="abc123", ok=False,
