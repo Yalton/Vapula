@@ -1261,6 +1261,13 @@ class Store:
         return self._rows("SELECT COUNT(*) AS n FROM attempts JOIN threads ON threads.id = attempts.thread_id"
                           " WHERE threads.kind = 'team' AND attempts.finished_at IS NULL")[0]["n"]
 
+    def live_publication_attempts(self):
+        """Review and repair workers share the same direct worker capacity."""
+        return self._rows("SELECT COUNT(*) AS n FROM attempts JOIN threads ON threads.id = attempts.thread_id"
+                          " WHERE threads.kind = 'direct' AND attempts.role IN"
+                          " ('publication-review', 'publication-repair')"
+                          " AND attempts.finished_at IS NULL AND attempts.container != ''")[0]["n"]
+
     # -- team jobs
     def record_review_pull(self, thread_id, repo, number, url, *, primary):
         """An open integration -> default-branch pull request of a finished team job.
@@ -1743,7 +1750,8 @@ class Store:
 
     def attempt_count(self, thread_id, bead_seq):
         """How many attempts the thread has made at *bead_seq*, in any series."""
-        return self._rows("SELECT COUNT(*) AS n FROM attempts WHERE thread_id = ? AND bead_seq = ?",
+        return self._rows("SELECT COUNT(*) AS n FROM attempts WHERE thread_id = ? AND bead_seq = ?"
+                          " AND role = ''",
                           (thread_id, bead_seq))[0]["n"]
 
     def attempt(self, attempt_id):
@@ -1751,8 +1759,10 @@ class Store:
         return rows[0] if rows else None
 
     def current_attempt(self, thread_id):
-        rows = self._rows("SELECT * FROM attempts WHERE thread_id = ? ORDER BY id DESC LIMIT 1",
-                          (thread_id,))
+        rows = self._rows("SELECT * FROM attempts WHERE thread_id = ?"
+                          " AND (role = '' OR (SELECT kind FROM threads WHERE id = ?) != 'direct')"
+                          " ORDER BY id DESC LIMIT 1",
+                          (thread_id, thread_id))
         return rows[0] if rows else None
 
     def has_pushed_attempt(self, thread_id):

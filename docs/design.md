@@ -158,6 +158,31 @@ repository's own `.fleet.json`, including its `verify_command`.
 Twenty claimed issues means twenty workers. Whether twenty workers *run* at
 once is a different question, answered below.
 
+## Publication review
+
+Ticket and direct candidates receive a fresh-context review after the
+controller verifies their exact commit and before it pushes or opens a PR.
+This is enabled by default; a repository may set `"publication_review": false`
+in `.fleet.json` to opt out. Repositories created by Vapula keep review enabled
+even if their agent-written `.fleet.json` asks otherwise.
+
+The reviewer uses the builder's selected tier and its configured agent model,
+subject to the same capacity and usage checks as other workers. Review does not silently upgrade a
+local candidate to a paid frontier tier. It runs in a separate clean checkout
+with read-only source access and can write only its verdict file. The prompt
+contains the approved task, the builder's final summary and assumptions, the
+controller's verification result, and the controller's diff. It does not
+contain the builder conversation. An absent or invalid verdict holds the
+candidate for attention; it never counts as approval.
+
+An approval publishes that commit. A changes verdict gets one repair attempt
+on the same tier, followed by controller verification and a second review of
+the new commit. The final valid verdict, including remaining findings, is
+recorded in the PR body. Maintenance repairs repeat their maintenance checks
+and any required live proof before publication. Reviewer and repair launches
+are retained across scanner restarts, so recovery does not silently skip the
+review gate.
+
 ## Concurrency is bounded by the backend, not the design
 
 This is the part that matters when choosing what to point at which repositories.

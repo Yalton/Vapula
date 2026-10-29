@@ -210,6 +210,7 @@ DEFAULTS = {
     # FLEET_VERIFY_TIMEOUT (fleet/isolation.py); a slower suite sets 60 to 3600.
     "verify_timeout_seconds": None,
     "e2e_timeout_seconds": None,
+    "publication_review": True,
     # Team jobs may declare sibling job repositories required by this command.
     # The controller accepts only repositories already in that job's scope.
     "verify_repos": [],
@@ -406,6 +407,9 @@ def config(repo, fetch):
         merged["e2e_command"] = None
     merged["e2e_timeout_seconds"] = _verify_timeout(repo, merged["e2e_timeout_seconds"],
                                                      "e2e_timeout_seconds")
+    if not isinstance(merged["publication_review"], bool):
+        print(f"{repo}: {CONFIG_PATH} publication_review must be true or false; using true")
+        merged["publication_review"] = True
     merged["beads"] = _beads_enrollment(repo, merged["beads"])
     return merged
 

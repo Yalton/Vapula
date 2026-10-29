@@ -83,7 +83,8 @@ class PublishTests(unittest.TestCase):
         self.stage()
         stop, commit, push = self.finish()
         stop.assert_called_once_with("fleet-direct-a")
-        push.assert_called_once_with(self.trusted, f"direct/{self.tid}", token="T")
+        push.assert_called_once_with(self.trusted, f"direct/{self.tid}", token="T",
+                                     remote_url="https://g/o/r.git", sha="c0ffee")
         kwargs = self.git.open_pull.call_args.kwargs
         self.assertEqual((kwargs["head"], kwargs["base"]), (f"direct/{self.tid}", "integration"))
         self.assertIn("Used argparse, not click.", kwargs["body"])

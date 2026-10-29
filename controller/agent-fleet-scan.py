@@ -46,6 +46,7 @@ from pathlib import Path
 
 from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
+from vapula import publication_review, review, worker_events
 
 # Configuration comes from the environment when present, so tests and the host
 # systemd timer can point the same script at different services.
@@ -95,6 +96,7 @@ PHASE_RUNNING = "running"
 PHASE_CI_RUNNING = "ci-running"
 PHASE_CI_PREPARING = "ci-preparing"
 PHASE_VERIFYING = "verifying"
+PHASE_PUBLICATION_REVIEW = "publication-review"
 PHASE_AWAITING_CI = "awaiting-ci"
 PHASE_STUCK = "stuck"
 # Retained-repair phases with no worker running. A bead here that is waiting
@@ -2545,7 +2547,7 @@ def tiers_without_agent():
 
 
 def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=None, view=None,
-                   gitea_token="", bead=None):
+                   gitea_token="", bead=None, read_only=False, writable=()):
     """Launch one worker, minting a broker grant first for subscription tiers.
 
     No grant, no launch: a broker that is down or logged out fails the frontier
@@ -2569,7 +2571,8 @@ def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=No
     prompt_at = view_registry.now()
     worker, token = launch.start(workdir, prompt, tier, settings=settings,
                                  name=name, on_worker=on_worker, on_launch=on_launch, engine=engine,
-                                 agent_id=(agent.id if (agent := ticket_agent_for_tier(tier, bead)) else None))
+                                 agent_id=(agent.id if (agent := ticket_agent_for_tier(tier, bead)) else None),
+                                 **({"read_only": True, "writable": writable} if read_only else {}))
     return record_view(worker, tier, token, view, prompt, prompt_at, gitea_token, bead)
 
 
@@ -2625,6 +2628,18 @@ def launched_container(name):
 
 def worker_terminal_status(worker):
     return isolation.terminal_status(worker)
+
+
+def worker_final_summary(worker):
+    """Read only the last top-level assistant text, never hand a conversation to review."""
+    try:
+        events = worker_events.fetch_events(worker, None)
+    except Exception as exc:
+        print(f"  {worker.container}: final summary unavailable ({type(exc).__name__})", file=sys.stderr)
+        return ""
+    return next((event.get("content", "")[-publication_review.SUMMARY_LIMIT:]
+                 for event in reversed(events) if event.get("type") == "token"
+                 and not event.get("childSessionId") and isinstance(event.get("content"), str)), "")
 
 
 def stop_worker(name):
@@ -2963,7 +2978,7 @@ def reconcile(token, deferred_repos=()):
             # retained in a trusted checkout. Replay publication independently
             # of the old worker conversation's later status.
             continue
-        if metadata.get("phase") == PHASE_AWAITING_LIVE_PROOF:
+        if metadata.get("phase") in {PHASE_AWAITING_LIVE_PROOF, PHASE_PUBLICATION_REVIEW}:
             continue  # the live phase owns it; its worker was already stopped
         if metadata.get("phase") == PHASE_OWNER_REVIEW:
             # Proposed to the owner, but the close did not land: finish it.
@@ -4628,6 +4643,8 @@ def pull_request_payload(metadata, branch, base):
         body = bead_work.pr_body(source[1])
         if metadata.get("e2e_evidence"):
             body += "\n\n" + metadata["e2e_evidence"]
+        if metadata.get("review_section"):
+            body += "\n\n" + metadata["review_section"]
         return {"title": metadata.get("issue_title") or f"Bead {source[1]}",
                 "body": body, "head": branch, "base": base}
     maintenance_check = metadata.get("maintenance_check", "")
@@ -4647,6 +4664,8 @@ def pull_request_payload(metadata, branch, base):
                 body += f"\n\n{heading}:\n\n{maintenance_scenario.fence(text)}"
     if metadata.get("e2e_evidence"):
         body += "\n\n" + metadata["e2e_evidence"]
+    if metadata.get("review_section"):
+        body += "\n\n" + metadata["review_section"]
     return {"title": metadata.get("issue_title") or f"Fix issue {metadata['issue']}",
             "body": body, "head": branch, "base": base}
 
@@ -4883,7 +4902,7 @@ def ci_phase_allows_retry(bead, pull):
     if retained_repair_owns(metadata):
         return False
     phase = metadata.get("phase")
-    if phase in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_STUCK,
+    if phase in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_PUBLICATION_REVIEW, PHASE_STUCK,
                  PHASE_CONFLICT_PREPARING, PHASE_CONFLICT_RUNNING, PHASE_CONFLICT_VERIFYING,
                  PHASE_AWAITING_LIVE_PROOF, PHASE_QUIESCENCE_PENDING, PHASE_QUIESCENCE_BLOCKED}:
         return False
@@ -5133,6 +5152,16 @@ def finalize_terminal_candidate(bead, token):
         return _finalize_terminal_candidate(bead, token)
 
 
+def publication_review_tier(bead, worker, ci):
+    """Use the actual retained builder's tier, resolving frontier to its runtime."""
+    metadata = bead.get("metadata") or {}
+    logical = ((metadata.get("repair_tier") if metadata.get("attempt_kind") == "repair"
+                else metadata.get("ci_attempt_tier") if ci else metadata.get("worker_tier"))
+               or current_tier(bead))
+    return ("claude" if worker.runtime == isolation.CLAUDE_CODE else
+            "codex" if logical == "frontier" else logical)
+
+
 def _finalize_terminal_candidate(bead, token):
     metadata = bead.get("metadata") or {}
     if bead.get("status") != "in_progress" or metadata.get("phase") not in {
@@ -5163,8 +5192,22 @@ def _finalize_terminal_candidate(bead, token):
         return True
     if verify_deferred(bead, token):
         return True
+    settings = project_settings(metadata["repo"], token)
+    review_fields = {}
+    if settings.get("publication_review"):
+        intent = "\n".join(str(part) for part in (
+            bead.get("title", ""), bead.get("description", ""), bead.get("acceptance", "")) if part)
+        summary = worker_final_summary(worker)
+        review_tier = publication_review_tier(bead, worker, ci)
+        review_fields = {"review_enabled": "yes", "review_intent": intent[:publication_review.INTENT_LIMIT],
+                         "review_summary": summary, "review_tier": review_tier}
+    else:
+        review_fields = ({"review_enabled": "no"}
+                         if "publication_review" in settings or metadata.get("review_enabled") else {})
     stop_and_revoke(bead, worker, status=status)
     isolation.reclaim_candidate(workspace)
+    if settings.get("publication_review"):
+        review_fields["review_assumptions"] = publication_review.take_assumptions(workspace)
 
     def repair(reason):
         queue_retained_repair(bead, token, reason)
@@ -5282,6 +5325,9 @@ def _finalize_terminal_candidate(bead, token):
                 return True
             repair("maintenance outcome cannot accompany code changes")
             return True
+        if review_fields:
+            beads.set_metadata(bead["id"], **review_fields)
+            metadata = {**metadata, **review_fields}
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
         settings = project_settings(metadata["repo"], token)
         extend_deadline_for_verify(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
@@ -5415,10 +5461,27 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
     `fields` go into the pushed phase write so a failed push retains the live
     proof record for recovery.
     """
-    set_phase(bead, PHASE_VERIFYING, candidate_commit=commit,
+    if metadata.get("review_enabled") == "yes" and metadata.get("reviewed_commit") != commit:
+        # The verified checkout and exact commit stay controller-owned while a
+        # separate reviewer works in a clean clone. Recovery owns this phase.
+        same_repaired_candidate = (metadata.get("review_repair_used") == "yes"
+                                   and metadata.get("review_commit") == commit)
+        set_phase(bead, PHASE_PUBLICATION_REVIEW, candidate_commit=commit,
+                  review_workspace=str(workspace), review_commit=commit,
+                  review_branch=branch, review_ci="yes" if ci else "no",
+                  review_round=1 if same_repaired_candidate else 0,
+                  review_repair_used="yes" if same_repaired_candidate else "no", review_verdict="",
+                  review_state="pending", review_section="",
+                  review_container="", publication_state="review-pending", **fields)
+        return
+    reviewed = (metadata.get("review_enabled") == "yes"
+                and metadata.get("reviewed_commit") == commit)
+    phase = PHASE_PUBLICATION_REVIEW if reviewed else PHASE_VERIFYING
+    set_phase(bead, phase, candidate_commit=commit,
               publication_state="committed", verification_result="passed")
-    recovery.push(workspace, branch, token=token)
-    set_phase(bead, PHASE_VERIFYING, candidate_commit=commit, publication_state="pushed",
+    recovery.push(workspace, branch, token=token,
+                  **({"remote_url": repo_url(metadata["repo"]), "sha": commit} if reviewed else {}))
+    set_phase(bead, phase, candidate_commit=commit, publication_state="pushed",
               **fields)
     if not ci and owner_review(metadata):
         propose_to_owner(bead, metadata, branch, commit, token, container)
@@ -5427,6 +5490,13 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
         settings = project_settings(metadata["repo"], token)
         gitea(f"/repos/{metadata['repo']}/pulls", token, "POST",
               pull_request_payload(metadata, branch, settings["integration_branch"]))
+    if ci and metadata.get("review_section"):
+        pulls = gitea(f"/repos/{metadata['repo']}/pulls?state=open&limit=50", token) or []
+        pull = next((item for item in pulls if (item.get("head") or {}).get("ref") == branch), None)
+        if pull is not None and metadata["review_section"] not in (pull.get("body") or ""):
+            old_body = (pull.get("body") or "").split("\n\n**Fresh-context review**", 1)[0]
+            gitea(f"/repos/{metadata['repo']}/pulls/{pull['number']}", token, "PATCH",
+                  {"body": old_body + "\n\n" + metadata["review_section"]})
     set_phase(bead, PHASE_AWAITING_CI, candidate_commit=commit,
               publication_state="pr-created" if not ci else "pushed")
     print(f"  {work_name(metadata)}: verified and published {commit[:12]}")
@@ -5447,8 +5517,11 @@ def propose_to_owner(bead, metadata, branch, commit, token, container):
                  if (pull.get("head") or {}).get("ref") == branch), None)
     if pull is None:
         default = gitea(f"/repos/{repo}", token)["default_branch"]
+        payload = maintenance_scenario.pull_request_payload(metadata, branch, default)
+        if metadata.get("review_section"):
+            payload["body"] += "\n\n" + metadata["review_section"]
         pull = gitea(f"/repos/{repo}/pulls", token, "POST",
-                     maintenance_scenario.pull_request_payload(metadata, branch, default)) or {}
+                     payload) or {}
     set_phase(bead, PHASE_OWNER_REVIEW, candidate_commit=commit,
               publication_state=PHASE_OWNER_REVIEW, owner_pull=pull.get("number") or "")
     beads.close(bead["id"])
@@ -5626,7 +5699,259 @@ def _finalize_conflict_candidate(bead, token):
     return True
 
 
-def recover_ci_candidates(token, deferred_repos=()):
+def _publication_worker(metadata, kind):
+    prefix = "review" if kind == "review" else "review_repair"
+    fields = [metadata.get(f"{prefix}_{name}") for name in
+              ("container", "endpoint", "key", "conversation", "runtime")]
+    if not all(fields):
+        return None
+    return isolation.Worker(*fields)
+
+
+def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
+    metadata = bead.get("metadata") or {}
+    if max_spawn <= 0:
+        return 0
+    tier = metadata.get("review_tier") or "local"
+    if tier == "frontier":
+        mark_repair_stuck(bead, token, "review lost its selected provider")
+        return 0
+    if tier in usage.PROVIDERS and not usage.available(tier, (used or {}).get(tier)):
+        beads.set_metadata(bead["id"], review_wait=f"waiting for {tier} review usage")
+        return 0
+    if wait_for_ticket_agent(bead, tier):
+        return 0
+    trusted = Path(metadata["review_workspace"])
+    commit = metadata["review_commit"]
+    if _head(trusted) != commit:
+        mark_repair_stuck(bead, token, "verified candidate changed before review")
+        return 0
+    workspace = Path(f"{trusted}-{'review' if kind == 'review' else 'review-repair'}-{metadata.get('review_round', 0)}")
+    recovery.prepare(workspace, str(trusted), metadata["review_branch"], token="", source=commit)
+    if kind == "review":
+        verdict_path = workspace / review.PIECE_FILE
+        if verdict_path.is_dir() and not verdict_path.is_symlink():
+            shutil.rmtree(verdict_path)
+        else:
+            verdict_path.unlink(missing_ok=True)
+    else:
+        recovery.prepare(Path(f"{trusted}-review-repair-base"), str(trusted),
+                         metadata["review_branch"], token="", source=commit)
+    prefix = "review" if kind == "review" else "review_repair"
+    def on_worker(name):
+        set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state=f"{kind}-preparing",
+                  review_container=name, worker_container=name)
+    try:
+        worker = start_isolated(str(workspace), prompt, tier,
+                                project_settings(metadata["repo"], token),
+                                on_worker=on_worker, bead=bead, gitea_token=token,
+                                read_only=kind == "review",
+                                writable=(review.PIECE_FILE,) if kind == "review" else (),
+                                view={"repo": metadata["repo"], "issue": metadata.get("issue"),
+                                      "title": metadata.get("issue_title", ""), "bead": bead["id"],
+                                      "attempt": kind})
+    except Exception as exc:
+        print(f"  {work_name(metadata)}: {kind} launch deferred ({one_line(exc, token)})", file=sys.stderr)
+        return 0  # a recorded preparing phase is reconciled before another launch
+    set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state=f"{kind}-running",
+              review_worker_workspace=str(workspace), worker_container=worker.container,
+              **{f"{prefix}_{name}": value for name, value in zip(
+                  ("container", "endpoint", "key", "conversation", "runtime"),
+                  (worker.container, worker.endpoint, worker.key, worker.conversation, worker.runtime))},
+              review_wait="", review_observed_status="", review_raw="")
+    return 1
+
+
+def advance_publication_review(bead, token, *, max_spawn=0, used=None):
+    """Advance a retained exact-head review or its one repair, without replaying a launch."""
+    metadata = bead.get("metadata") or {}
+    if metadata.get("phase") != PHASE_PUBLICATION_REVIEW:
+        return 0
+    state, trusted = metadata.get("review_state") or "pending", Path(metadata["review_workspace"])
+    commit = metadata["review_commit"]
+    if state.endswith("-preparing"):
+        if metadata.get("review_container"):
+            stop_and_revoke(bead, launched_container(metadata["review_container"]))
+        set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state=(
+            "pending" if state.startswith("review-") else "repair-pending"),
+            worker_container="", review_container="")
+        return 0
+    if state == "pending":
+        if _head(trusted) != commit:
+            mark_repair_stuck(bead, token, "verified candidate is missing before review")
+            return 0
+        base = metadata.get("starting_sha") or commit
+        changed = "\n".join(recovery.changed_files(trusted, base, commit))
+        prompt = publication_review.prompt(
+            intent=metadata.get("review_intent") or metadata.get("issue_title") or "",
+            summary=metadata.get("review_summary") or "",
+            assumptions=metadata.get("review_assumptions") or "",
+            verification=metadata.get("verification_result") or "passed",
+            changed=changed, patch=publication_review.diff(trusted, base, commit), sha=commit)
+        return _start_publication_worker(bead, token, "review", prompt, max_spawn,
+                                         provider_usage() if used is None else used)
+    if state == "review-running":
+        worker = _publication_worker(metadata, "review")
+        if worker is None:
+            mark_repair_stuck(bead, token, "reviewer identity is incomplete")
+            return 0
+        status = metadata.get("review_observed_status") or worker_terminal_status(worker)
+        if not status:
+            return 0
+        raw = publication_review.verdict_text(metadata["review_worker_workspace"])
+        beads.set_metadata(bead["id"], review_observed_status=status,
+                           **({"review_raw": raw} if raw else {}))
+        stop_and_revoke(bead, worker, status=status)
+        if status != "FINISHED":
+            mark_repair_stuck(bead, token, f"reviewer ended with {status}")
+            return 0
+        verdict, problem = review.read_verdict(metadata["review_worker_workspace"], "piece",
+                                               final_message=raw or metadata.get("review_raw"))
+        if verdict is None:
+            mark_repair_stuck(bead, token, f"review verdict invalid: {problem}")
+            return 0
+        set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="verdict",
+                  review_round=int(metadata.get("review_round") or 0) + 1,
+                  review_verdict=json.dumps(verdict), worker_container="", review_container="")
+        return 0
+    if state == "verdict":
+        verdict = json.loads(metadata["review_verdict"])
+        if verdict["verdict"] == "changes" and int(metadata.get("review_round") or 0) == 1:
+            set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="repair-pending")
+            return 0
+        tier = metadata.get("review_tier") or "local"
+        agent = ticket_agent_for_tier(tier, bead)
+        model = ticket_engine(tier, bead).model if agent else tier
+        section = publication_review.section(commit, agent.id if agent else tier,
+                                             model, verdict,
+                                             "one repair attempted" if metadata.get("review_repair_used") == "yes" else "")
+        set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="approved",
+                  reviewed_commit=commit, review_section=section)
+        return 0
+    if state == "repair-pending":
+        notes = "\n".join(f"- {note}" for note in json.loads(metadata["review_verdict"])["notes"])
+        prompt = (f"Repair this verified candidate in /workspace. Fresh-context review findings:\n{notes}\n"
+                  "This is the only repair round. Do not commit, push, or open a PR. "
+                  f"Run {project_settings(metadata['repo'], token)['verify_command']} and report the result.")
+        return _start_publication_worker(bead, token, "repair", prompt, max_spawn,
+                                         provider_usage() if used is None else used)
+    if state == "repair-running":
+        worker = _publication_worker(metadata, "repair")
+        if worker is None:
+            mark_repair_stuck(bead, token, "review repair identity is incomplete")
+            return 0
+        status = metadata.get("review_observed_status") or worker_terminal_status(worker)
+        if not status:
+            return 0
+        summary = (metadata.get("review_repair_summary") or
+                   (worker_final_summary(worker) if status == "FINISHED" else ""))
+        beads.set_metadata(bead["id"], review_observed_status=status, review_repair_summary=summary)
+        stop_and_revoke(bead, worker, status=status)
+        if status != "FINISHED":
+            mark_repair_stuck(bead, token, f"review repair ended with {status}")
+            return 0
+        base = Path(f"{trusted}-review-repair-base")
+        candidate = recovery.import_candidate(metadata["review_worker_workspace"], trusted,
+                                              str(base), metadata["review_branch"], token="",
+                                              starting_sha=commit)
+        if candidate is None:
+            set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="verdict",
+                      review_repair_used="yes", review_round=2,
+                      worker_container="", review_container="")
+            # No code changed: the original changes verdict still describes this head.
+            return 0
+        settings = project_settings(metadata["repo"], token)
+        extend_deadline_for_verify(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
+                                   settings.get("e2e_timeout_seconds"))
+        verification = verify_candidate(bead, candidate, settings, token)
+        if verification is None or not verification.passed:
+            mark_repair_stuck(bead, token, "review repair failed verification: " +
+                              (verification.detail if verification else "infrastructure unavailable")[-1200:])
+            return 0
+        tampering = tamper.candidate_findings(candidate.workspace)
+        if tampering:
+            mark_repair_stuck(bead, token, "review repair changed tests unsafely: " +
+                              tamper.describe(tampering))
+            return 0
+        kind = metadata.get("maintenance_target_kind")
+        check = ""
+        if kind == "dependency":
+            passed, check = maintenance.verify_dependency_change(
+                candidate.workspace,
+                {"id": metadata["maintenance_target_id"],
+                 "component": metadata["maintenance_target_component"]},
+                metadata["starting_sha"],
+                ecosystem=metadata.get("maintenance_ecosystem") or "go")
+        elif kind == "application":
+            passed, check = maintenance.verify_application_candidate(
+                candidate, python_aware_verifier(metadata))
+        elif kind == "host_breakage":
+            passed, check = verify_host_breakage_candidate(candidate.workspace, metadata)
+        elif kind == maintenance_scenario.KIND:
+            passed, check, _ = maintenance_scenario.verify_change(
+                candidate.workspace, metadata["starting_sha"])
+        elif owner_choice_bead(metadata):
+            passed, check = verify_choice_candidate(candidate.workspace, metadata)
+        elif kind in PROVEN_UPKEEP_KINDS:
+            proof = verify_upkeep_change(bead, token, candidate.workspace)
+            if proof is None:
+                return 0
+            passed, check = proof
+        elif kind in UNPROVEN_TARGET_KINDS:
+            mark_repair_stuck(bead, token, unproven_target(kind))
+            return 0
+        else:
+            passed = True
+        if not passed:
+            mark_repair_stuck(bead, token, "review repair failed maintenance proof: " + check)
+            return 0
+        live_proof = None
+        if owner_review(metadata):
+            live_proof = scenario_proof_request(metadata["starting_sha"],
+                                                metadata.get("review_ci") == "yes")
+        elif metadata.get("maintenance_issue") == "yes":
+            checked, live_proof = live_proof_request(
+                metadata, candidate.workspace, metadata["starting_sha"], token,
+                path="finalize", ci=metadata.get("review_ci") == "yes")
+            if checked.status in {maintenance_live.REFUSED, maintenance_live.UNPROVABLE}:
+                mark_repair_stuck(bead, token,
+                                  "review repair failed live proof scope: " + checked.detail)
+                return 0
+        new_sha = recovery.commit(candidate, f"Review repair for {bead['id']}")
+        if live_proof:
+            # A changed maintenance candidate needs the same live proof as the
+            # original candidate. Its result returns through this review gate.
+            hold_for_live_proof(bead, {**live_proof, "commit": new_sha,
+                                       "workspace": str(candidate.workspace)},
+                                review_commit=new_sha, candidate_commit=new_sha,
+                                review_round=1, review_repair_used="yes",
+                                review_summary=summary, review_state="pending",
+                                review_verdict="", review_raw="",
+                                review_observed_status="", worker_container="",
+                                review_container="")
+            return 0
+        set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="pending", review_round=1,
+                  review_repair_used="yes", review_commit=new_sha, candidate_commit=new_sha,
+                  review_summary=summary, worker_container="", review_container="", review_raw="",
+                  review_observed_status="")
+        return 0
+    if state == "approved":
+        if _head(trusted) != commit or metadata.get("reviewed_commit") != commit:
+            mark_repair_stuck(bead, token, "reviewed head changed before publication")
+            return 0
+        publish_committed_candidate(bead, metadata, trusted, commit, metadata["review_branch"],
+                                    metadata.get("review_ci") == "yes", token, None)
+    return 0
+
+
+def recover_ci_candidates(token, deferred_repos=(), *, max_review_spawns=0, used=None):
+    review_spawns = 0
+    for bead in beads.list_all():
+        metadata = bead.get("metadata") or {}
+        if (bead.get("status") == "in_progress" and metadata.get("phase") == PHASE_PUBLICATION_REVIEW
+                and metadata.get("repo") not in deferred_repos):
+            review_spawns += advance_publication_review(
+                bead, token, max_spawn=max(0, max_review_spawns - review_spawns), used=used)
     for bead in beads.list_all():
         metadata = bead.get("metadata") or {}
         if metadata.get("repo") in deferred_repos:
@@ -5688,6 +6013,7 @@ def recover_ci_candidates(token, deferred_repos=()):
             RESUMABLE_STUCK[metadata["publication_state"]](bead)
             continue
         finalize_terminal_candidate(bead, token)
+    return review_spawns
 
 
 def resume_repair_stuck(bead):
@@ -7262,6 +7588,7 @@ def _main():
     # Gitea is projected into Beads first, so the queue this scan dispatches from
     # reflects issues and dependencies as they are right now. Reconcile then hands
     # back anything whose worker died, before new work is claimed.
+    review_spawns = 0
     if not args.dry_run:
         # Before sync, so an answered owner decision is picked up this scan.
         phase("owner-choices")
@@ -7286,10 +7613,11 @@ def _main():
         phase("reconcile")
         if deferred_repos:
             reconcile(token, deferred_repos)
-            recover_ci_candidates(token, deferred_repos)
+            review_spawns = recover_ci_candidates(token, deferred_repos,
+                                                   max_review_spawns=args.max_spawn)
         else:
             reconcile(token)
-            recover_ci_candidates(token)
+            review_spawns = recover_ci_candidates(token, max_review_spawns=args.max_spawn)
         reap_orphan_workers()
     else:
         deferred_repos = set()
@@ -7326,7 +7654,7 @@ def _main():
         except Exception as exc:  # noqa: BLE001 - visibility must not stop the scan
             print(f"bead status projection failed ({one_line(exc, token)})", file=sys.stderr)
 
-    spawned = 0
+    spawned = review_spawns
     used = provider_usage()
     if not args.dry_run:
         phase("conflict-recovery")

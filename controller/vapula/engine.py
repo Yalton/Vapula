@@ -7,6 +7,7 @@ effect before the next one, so a restart resumes rather than repeats.
 from __future__ import annotations
 
 import collections
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -23,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fleet import evidence, isolation, launch, project, recovery, usage
-from vapula import capacity, naming, plan, tidy, worker_events, workflow_lifecycle
+from vapula import capacity, naming, plan, publication_review, review, tidy, worker_events, workflow_lifecycle
 from vapula.config import Contact
 from vapula.gitea import GiteaError
 from vapula.prompts import CARRIED_WORK, bead_prompt, direct_prompt, planning_prompt, screenshot_instruction
@@ -142,6 +143,17 @@ def repo_request_path(trusted):
     """The validated name request for an attempt, kept beside its checkout."""
     trusted = Path(trusted)
     return trusted.parent / f"{trusted.name}.repo-request.json"
+
+
+def review_input_path(trusted):
+    """Controller-owned reviewer inputs survive a restart and never enter Git."""
+    trusted = Path(trusted)
+    return trusted.parent / f"{trusted.name}.review-input.json"
+
+
+def review_result_path(trusted, round_):
+    trusted = Path(trusted)
+    return trusted.parent / f"{trusted.name}.review-{round_}.json"
 
 
 def _write_private(path, text):
@@ -342,7 +354,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
     def running_count(self):
         direct = sum(1 for t in self.store.open_direct() if t["state"] in {"starting", "planning", "running"})
-        return direct + self.store.live_team_attempts()
+        return direct + self.store.live_team_attempts() + self.store.live_publication_attempts()
 
     def step(self, thread):
         handler = getattr(self, f"_on_{thread['state'].replace('-', '_')}", None)
@@ -524,6 +536,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             settings["verify_timeout_seconds"] = project.DEFAULTS["verify_timeout_seconds"]
             settings["e2e_command"] = project.DEFAULTS["e2e_command"]
             settings["e2e_timeout_seconds"] = project.DEFAULTS["e2e_timeout_seconds"]
+            settings["publication_review"] = project.DEFAULTS["publication_review"]
         return settings
 
     def verify_command(self, thread):
@@ -794,6 +807,22 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
     def _steering(self, thread):
         return [m["text"] for m in self._delivered(thread)]
+
+    def _builder_summary(self, attempt):
+        """Only the last top-level assistant text, never the worker conversation."""
+        last = ""
+        after = attempt["event_seq"]
+        while True:
+            batch = self.store.events(attempt["thread_id"], after=after)
+            for row in batch:
+                after = row["seq"]
+                event = row["event"]
+                if (row["role"] == attempt["role"] and row["piece_id"] == attempt["piece_id"]
+                        and event.get("type") == "token" and not event.get("childSessionId")
+                        and isinstance(event.get("content"), str)):
+                    last = event["content"]
+            if len(batch) < 500:
+                return last[-publication_review.SUMMARY_LIMIT:]
 
     def worker(self, attempt):
         return isolation.Worker(attempt["container"], attempt["endpoint"], attempt["key"],
@@ -1414,6 +1443,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             body = pr_body(thread, assumptions, self._steering(thread))
             summary = evidence.render(trusted)
             _write_private(pr_body_path(trusted), body + ("\n\n" + summary if summary else ""))
+            _write_private(review_input_path(trusted), json.dumps({
+                "intent": body, "assumptions": assumptions,
+                "summary": self._builder_summary(attempt), "verification": settings["verify_command"]}))
             if request is not None:
                 name, description, note = request
                 _write_private(repo_request_path(trusted), json.dumps(
@@ -1423,8 +1455,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.update_attempt(attempt["id"], stage="committed", commit_sha=sha)
             attempt = self.store.attempt(attempt["id"])
         if attempt["stage"] == "committed":
+            if settings.get("publication_review") and not self._publication_gate(
+                    thread, attempt, trusted, settings):
+                return
             try:
-                recovery.push(trusted, branch, token=self.token)
+                recovery.push(trusted, branch, token=self.token,
+                              remote_url=self.git.clone_url(thread["repo"]),
+                              sha=attempt["commit_sha"])
             except subprocess.CalledProcessError as exc:
                 text = f"{exc.stderr or ''}{exc.output or ''}"
                 if thread["repo_created"] and any(word in text for word in PUSH_REJECTED):
@@ -1448,6 +1485,190 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.update_attempt(attempt["id"], stage="pr")
             self.store.set_state(thread["id"], "awaiting-ci", pr_number=pull["number"],
                                  pr_url=pull.get("html_url") or "")
+
+    def _publication_attempt(self, thread, builder, role):
+        for row in reversed(self.store.attempts(thread["id"])):
+            if row["role"] != role or row["continuation_of"] != builder["id"]:
+                continue
+            if row["status"] == "launch-failed":
+                continue
+            if not row["finished_at"] and row["stage"] != "launched":
+                # A restart between recording the container name and its worker
+                # identity cannot safely poll that incomplete attempt. Stop it
+                # before launching a fresh reviewer from the same commit.
+                self.abort_spawn(row["id"], row["container"],
+                                 RuntimeError("publication worker launch interrupted"))
+                return None
+            return row
+        return None
+
+    def _publication_engine(self, thread, builder):
+        """Recheck the selected provider and local slot; never reroute the model."""
+        if self.running_count() >= self.cfg.max_direct_workers:
+            self.store.set_state(thread["id"], "publishing", "waiting for a review worker slot")
+            return None
+        contact = self.cfg.contact(thread["contact"])
+        self.capacity.refresh()
+        provider, reason = self.capacity.decide(contact)
+        if provider != builder["provider"]:
+            self.store.set_state(thread["id"], "publishing",
+                                 f"waiting for {builder['provider']} review capacity: {reason}")
+            return None
+        resolved = self.cfg.engine_for(builder["agent"] or thread["contact"], provider)
+        if resolved is None:
+            self.store.set_state(thread["id"], "stalled", "review model is no longer configured")
+            return None
+        wait = self.local_slot_wait(provider, resolved)
+        if wait:
+            self.store.set_state(thread["id"], "publishing", wait)
+            return None
+        return replace(resolved, model=builder["model"] or resolved.model)
+
+    def _publication_start(self, thread, builder, trusted, role, round_, prompt, settings):
+        resolved = self._publication_engine(thread, builder)
+        if resolved is None:
+            return False
+        workspace = Path(f"{trusted}-{role}-{round_}")
+        sha = builder["commit_sha"]
+        worker_id = self.store.new_attempt(
+            thread["id"], builder["branch"], str(workspace), builder["provider"],
+            bead_seq=builder["bead_seq"], model=resolved.model,
+            agent=builder["agent"] or thread["contact"], role=role,
+            piece_id=str(round_), continuation_of=builder["id"])
+        name = isolation.new_direct_name()
+        self.store.update_attempt(worker_id, container=name, starting_sha=sha, commit_sha=sha)
+        try:
+            recovery.prepare(workspace, str(trusted), builder["branch"], token="", source=sha)
+            if role == "publication-review":
+                verdict_path = workspace / review.PIECE_FILE
+                if verdict_path.is_dir() and not verdict_path.is_symlink():
+                    shutil.rmtree(verdict_path)
+                else:
+                    verdict_path.unlink(missing_ok=True)
+            else:
+                # The repair worker's Git metadata is untrusted. Keep a frozen
+                # controller clone as import source before it can edit anything.
+                recovery.prepare(Path(f"{trusted}-repair-base"), str(trusted),
+                                 builder["branch"], token="", source=sha)
+            worker = self.spawn(worker_id, workspace, name, prompt, builder["provider"], resolved,
+                                settings, use_opencode=False, read_only=role == "publication-review",
+                                writable=(review.PIECE_FILE,) if role == "publication-review" else ())
+            self.record_worker(worker_id, worker)
+        except Exception as exc:
+            problem = self.abort_spawn(worker_id, name, exc)
+            self.store.set_state(thread["id"], "stalled", f"{role} could not start: {problem}")
+            return False
+        self.store.set_state(thread["id"], "publishing", f"{role} running")
+        return False
+
+    def _publication_gate(self, thread, builder, trusted, settings):
+        """Review the exact verified commit, repair once, then retain the final verdict."""
+        sha = builder["commit_sha"]
+        history = [row for row in self.store.reviews(thread["id"])
+                   if row["kind"] == "publication" and row["piece_id"] == str(builder["id"])]
+        current = next((row for row in reversed(history) if row["scope_hash"] == sha), None)
+        if current is not None:
+            repair_attempt = self._publication_attempt(thread, builder, "publication-repair")
+            if current["verdict"] == "changes" and current["round"] == 1 and not (
+                    repair_attempt and repair_attempt["status"] == "no-change"):
+                return self._publication_repair(thread, builder, trusted, current, settings)
+            body_path = pr_body_path(trusted)
+            body = _read_regular(body_path) or pr_body(thread, "", self._steering(thread))
+            if "**Fresh-context review**" not in body:
+                verdict = {"verdict": current["verdict"], "notes": current["notes"]}
+                repair = "one repair attempted" if repair_attempt else ""
+                section = publication_review.section(sha, current["agent"], current["model"],
+                                                     verdict, repair)
+                _write_private(body_path, body + "\n\n" + section)
+            return True
+        if len(history) >= 2:
+            self.store.set_state(thread["id"], "stalled", "reviewed head changed after the final review")
+            return False
+        return self._publication_review(thread, builder, trusted, settings, len(history) + 1)
+
+    def _publication_review(self, thread, builder, trusted, settings, round_):
+        attempt = self._publication_attempt(thread, builder, "publication-review")
+        if attempt is not None and attempt["starting_sha"] != builder["commit_sha"]:
+            attempt = None
+        if attempt is None:
+            raw = _read_regular(review_input_path(trusted))
+            inputs = json.loads(raw) if raw else {"intent": pr_body(thread, "", self._steering(thread))}
+            base = builder["starting_sha"]
+            if self.beaded(thread) and builder["bead_seq"] >= 1:
+                merged = recovery._git(trusted, "merge-base", "HEAD",
+                                       f"origin/{settings['integration_branch']}", check=False)
+                if merged.returncode == 0:
+                    base = merged.stdout.strip()
+            patch = publication_review.diff(trusted, base, builder["commit_sha"])
+            changed = "\n".join(recovery.changed_files(trusted, base, builder["commit_sha"]))
+            text = publication_review.prompt(
+                intent=inputs.get("intent", ""), summary=inputs.get("summary", ""),
+                assumptions=inputs.get("assumptions", ""),
+                verification=inputs.get("verification", settings["verify_command"]),
+                changed=changed, patch=patch, sha=builder["commit_sha"])
+            return self._publication_start(thread, builder, trusted, "publication-review",
+                                           round_, text, settings)
+        status = attempt["status"] if attempt["finished_at"] else self.worker_status(attempt)
+        if not status:
+            return False
+        if not attempt["finished_at"]:
+            self.finish_worker(thread, attempt, status)
+        if status != "FINISHED":
+            self.store.set_state(thread["id"], "stalled", f"reviewer ended with {status}")
+            return False
+        saved = review_result_path(trusted, round_)
+        if not saved.exists():
+            raw = _read_regular(Path(attempt["workspace"]) / review.PIECE_FILE)
+            if raw is not None:
+                _write_private(saved, raw)
+        verdict, problem = review.read_verdict(attempt["workspace"], "piece",
+                                               final_message=_read_regular(saved))
+        if verdict is None:
+            self.store.set_state(thread["id"], "stalled", f"reviewer verdict invalid: {problem}")
+            return False
+        if not any(row["round"] == round_ for row in self.store.reviews(thread["id"])
+                   if row["kind"] == "publication" and row["piece_id"] == str(builder["id"])):
+            self.store.add_review(thread["id"], str(builder["id"]), "publication", round_,
+                                  attempt["agent"], attempt["model"], verdict["verdict"],
+                                  verdict["notes"], scope_hash=builder["commit_sha"])
+        return False  # the next step consumes the durable verdict
+
+    def _publication_repair(self, thread, builder, trusted, verdict, settings):
+        attempt = self._publication_attempt(thread, builder, "publication-repair")
+        if attempt is None:
+            notes = "\n".join(f"- {note}" for note in verdict["notes"])
+            text = ("Repair the verified candidate in /workspace. Address these fresh-context "
+                    f"review findings:\n{notes}\nRun {settings['verify_command']} and report the result. "
+                    "Do not commit, push, open a PR, or change unrelated code. This is the only repair round.")
+            return self._publication_start(thread, builder, trusted, "publication-repair", 1,
+                                           text, settings)
+        status = attempt["status"] if attempt["finished_at"] else self.worker_status(attempt)
+        if not status:
+            return False
+        if not attempt["finished_at"]:
+            self.finish_worker(thread, attempt, status)
+        if status == "no-change":
+            return False
+        if status != "FINISHED":
+            self.store.set_state(thread["id"], "stalled", f"review repair ended with {status}")
+            return False
+        gated = self.gate(attempt, trusted, str(Path(f"{trusted}-repair-base")), settings)
+        if gated.pending:
+            return self._verifying(thread)
+        if gated.no_change:
+            self.store.update_attempt(attempt["id"], status="no-change", detail="repair changed no files")
+            return False
+        if gated.reason:
+            self.store.set_state(thread["id"], "stalled", f"review repair failed verification: {gated.reason}")
+            return False
+        new_sha = recovery.commit(gated.candidate, f"Review repair (fleet {thread['id']})")
+        self.store.update_attempt(builder["id"], commit_sha=new_sha)
+        raw = _read_regular(review_input_path(trusted))
+        if raw:
+            inputs = json.loads(raw)
+            inputs["summary"] = self._builder_summary(attempt)
+            _write_private(review_input_path(trusted), json.dumps(inputs))
+        return False
 
     def _publish_bead(self, thread, attempt, settings):
         """Verify one bead's candidate and commit it into the thread repository, then advance.
@@ -1520,6 +1741,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if summary:
             body += "\n\n" + summary
         _write_private(pr_body_path(thread_repo), body)
+        _write_private(review_input_path(thread_repo), json.dumps({
+            "intent": body, "assumptions": collected,
+            "summary": self._builder_summary(attempt), "verification": settings["verify_command"]}))
         self.store.update_attempt(attempt["id"], stage="committed", commit_sha=self._head(thread_repo))
         self.store.set_state(tid, "publishing", note, bead_seq=total + 1)
 
