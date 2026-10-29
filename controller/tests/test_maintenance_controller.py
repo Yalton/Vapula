@@ -352,6 +352,98 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertIn("New repair explanation", pull["body"])
         self.assertNotIn("Old explanation", pull["body"])
 
+    def test_refreshed_head_retains_e2e_files_after_checkout_cleanup_and_updates_pr(self):
+        old, head = "a" * 40, "b" * 40
+        metadata = {"repo": "mine/watchtower", "issue": 2,
+                    "phase": scanner.PHASE_AWAITING_CI, "candidate_commit": old}
+        bead = {"id": "b1", "status": "in_progress", "metadata": metadata}
+        pull = {"number": 7, "head": {"sha": head, "ref": "fix/issue-2"},
+                "base": {"ref": "integration"}, "body": "old body"}
+
+        def prepare(path, *args, **kwargs):
+            path.mkdir(parents=True)
+            return path, head
+
+        def verify(candidate, *args, **kwargs):
+            run = scanner.evidence.new_run(candidate.workspace)
+            (run / "proof.txt").write_text("fresh proof")
+            scanner.evidence.finish(run, passed=True, output="flow passed",
+                                    files=[{"path": "proof.txt", "bytes": 11,
+                                            "sha256": "a" * 64}], omitted=0)
+            return scanner.recovery.Verification(True, "passed")
+
+        def gitea(path, token, method="GET", payload=None):
+            if method == "PATCH":
+                pull.update(payload)
+            return pull
+
+        def save(bead_id, **fields):
+            metadata.update(fields)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(scanner, "STATE_DIR", Path(directory)), \
+                patch.object(scanner, "verify_deferred", return_value=False), \
+                patch.object(scanner, "project_settings", return_value={
+                    "verify_command": "true", "e2e_command": "browser-test",
+                    "integration_branch": "integration"}), \
+                patch.object(scanner, "extend_deadline_for_verify"), \
+                patch.object(scanner.recovery, "is_ancestor", return_value=True), \
+                patch.object(scanner.recovery, "prepare", side_effect=prepare), \
+                patch.object(scanner.recovery, "verify", side_effect=verify), \
+                patch.object(scanner.tamper, "committed_findings", return_value=[]), \
+                patch.object(scanner, "gitea", side_effect=gitea), \
+                patch.object(scanner.beads, "set_metadata", side_effect=save):
+            self.assertTrue(scanner.reverify_refreshed_maintenance_head(
+                "mine/watchtower", pull, bead, "token"))
+            retained = list((Path(directory) / "e2e-evidence").rglob("proof.txt"))
+            self.assertEqual(len(retained), 1)
+            self.assertEqual(retained[0].read_text(), "fresh proof")
+            self.assertIn("Retained on controller:", metadata["e2e_evidence"])
+            self.assertIn(str(retained[0].parent), pull["body"])
+
+    def test_failed_refreshed_e2e_retains_failure_proof_without_accepting_head(self):
+        old, head = "a" * 40, "b" * 40
+        metadata = {"repo": "mine/watchtower", "issue": 2,
+                    "phase": scanner.PHASE_AWAITING_CI, "candidate_commit": old}
+        bead = {"id": "b1", "status": "in_progress", "metadata": metadata}
+        pull = {"number": 7, "head": {"sha": head, "ref": "fix/issue-2"}}
+
+        def prepare(path, *args, **kwargs):
+            path.mkdir(parents=True)
+            return path, head
+
+        def verify(candidate, *args, **kwargs):
+            run = scanner.evidence.new_run(candidate.workspace)
+            (run / "failure.txt").write_text("screen failed")
+            scanner.evidence.finish(run, passed=False, output="screen failed",
+                                    files=[{"path": "failure.txt", "bytes": 13,
+                                            "sha256": "a" * 64}], omitted=0)
+            return scanner.recovery.Verification(False, "E2E failed")
+
+        def save(bead_id, **fields):
+            metadata.update(fields)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(scanner, "STATE_DIR", Path(directory)), \
+                patch.object(scanner, "verify_deferred", return_value=False), \
+                patch.object(scanner, "project_settings", return_value={
+                    "verify_command": "true", "e2e_command": "browser-test",
+                    "integration_branch": "integration"}), \
+                patch.object(scanner, "extend_deadline_for_verify"), \
+                patch.object(scanner.recovery, "is_ancestor", return_value=True), \
+                patch.object(scanner.recovery, "prepare", side_effect=prepare), \
+                patch.object(scanner.recovery, "verify", side_effect=verify), \
+                patch.object(scanner.beads, "set_metadata", side_effect=save), \
+                patch.object(scanner, "accept_refreshed_head") as accept:
+            self.assertFalse(scanner.reverify_refreshed_maintenance_head(
+                "mine/watchtower", pull, bead, "token"))
+            accept.assert_not_called()
+            self.assertEqual(metadata["candidate_commit"], old)
+            retained = list((Path(directory) / "e2e-evidence").rglob("failure.txt"))
+            self.assertEqual(len(retained), 1)
+            self.assertEqual(retained[0].read_text(), "screen failed")
+            self.assertEqual(metadata["e2e_last_archive"], str(retained[0].parent))
+
     def test_an_unanswered_end_of_support_proof_defers_then_goes_stuck_at_the_cap(self):
         down = scanner.isolation.InfrastructureError("PyPI did not answer for requests")
         for failures, stuck_expected in ((0, False), (1, False), (2, True)):

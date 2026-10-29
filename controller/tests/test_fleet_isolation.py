@@ -234,6 +234,19 @@ class IsolationTests(unittest.TestCase):
         self.assertIn("timed out after 7s", detail)
         self.assertFalse(state["exists"])
 
+    def test_timed_out_verifier_handles_byte_output(self):
+        def docker(args, **kwargs):
+            if args[1] == "start":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"], output=b"partial bytes",
+                                                stderr=b"more bytes")
+            if args[1] == "inspect":
+                return subprocess.CompletedProcess(args, 1, "", "No such object")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        (passed, detail), _ = self._snapshot_verify(docker, "sleep 30", timeout_seconds=7)
+        self.assertFalse(passed)
+        self.assertIn("partial bytes", detail)
+        self.assertIn("more bytes", detail)
+
     def test_a_deadline_inside_the_removal_still_removes_the_verifier(self):
         """vap-rufq: the scanner's ScanTimeout is a BaseException that can land
         in the finally's own removal; the verifier must not be stranded."""

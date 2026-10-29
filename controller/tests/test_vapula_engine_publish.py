@@ -173,6 +173,11 @@ class PublishTests(unittest.TestCase):
         self.assertIn("add flag", engine.pr_body_path(self.trusted).read_text())
         self.assertEqual(engine.pr_body_path(self.trusted), self.root / "w-controller.pr-body.md")
 
+    def test_direct_pr_body_includes_verifier_evidence(self):
+        with patch("vapula.engine.evidence.render", return_value="**Evidence**\n\nE2E passed"):
+            self.finish()
+        self.assertIn("**Evidence**\n\nE2E passed", engine.pr_body_path(self.trusted).read_text())
+
     def test_a_committed_symlink_at_the_old_body_path_is_never_written_through(self):
         outside = self.root / "outside.txt"
         outside.write_text("untouched\n")

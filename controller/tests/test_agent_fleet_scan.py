@@ -5688,6 +5688,9 @@ class BeadWorkerTests(unittest.TestCase):
                          {"title": "Add X", "body": "Bead: vap-1", "head": "bead/vap-1", "base": "integration"})
         self.assertEqual(scan.pull_request_payload({"repo": "o/r", "issue": 4, "issue_title": "T"},
                                                    "fix/issue-4", "integration")["body"], "Closes #4")
+        self.assertEqual(scan.pull_request_payload(dict(meta, e2e_evidence="**Evidence**\n\nE2E passed"),
+                                                   "bead/vap-1", "integration")["body"],
+                         "Bead: vap-1\n\n**Evidence**\n\nE2E passed")
         self.assertEqual(scan.commit_subject(meta, False), "Fix bead vap-1")
         self.assertEqual(scan.commit_subject(meta, True), "Repair CI for bead vap-1")
         self.assertEqual(scan.commit_subject({"issue": 4}, False), "Fix issue 4")
@@ -6032,6 +6035,19 @@ class BeadWorkerTests(unittest.TestCase):
                 patch.object(scan.beads, "set_metadata") as set_metadata:
             self.assertTrue(scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token").passed)
         set_metadata.assert_not_called()
+
+    def test_e2e_summary_is_recorded_for_the_pr_before_publication(self):
+        bead = mirror()
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        settings = dict(self.SETTINGS, e2e_command="run-e2e", e2e_timeout_seconds=900)
+        with patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")) as run, \
+                patch.object(scan.evidence, "render", return_value="**Evidence**\n\nproof"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata:
+            self.assertTrue(scan.verify_candidate(bead, candidate, settings, "token").passed)
+        self.assertEqual(run.call_args.kwargs["e2e_command"], "run-e2e")
+        self.assertEqual(run.call_args.kwargs["e2e_timeout_seconds"], 900)
+        set_metadata.assert_called_once_with(bead["id"], e2e_evidence="**Evidence**\n\nproof")
+        self.assertEqual(bead["metadata"]["e2e_evidence"], "**Evidence**\n\nproof")
 
     def test_finalize_stops_once_the_infrastructure_cap_marks_the_bead_stuck(self):
         candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
@@ -7552,6 +7568,13 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
         self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
         self.assertEqual(self.alarms[1], 1800 + scan.VERIFY_DEADLINE_MARGIN_SECONDS)
 
+    def test_e2e_limit_is_counted_after_the_normal_verify_limit(self):
+        scan.arm_watchdog()
+        scan.extend_deadline_for_verify(1800, "run-e2e", 1200)
+        self.assertEqual(self.alarms[1], 1800 + 1200 + scan.VERIFY_DEADLINE_MARGIN_SECONDS)
+        self.assertEqual(scan._verify_budget(None, "run-e2e", None),
+                         2 * scan.recovery.VERIFY_TIMEOUT_SECONDS)
+
     def test_without_the_extension_the_same_verify_is_abandoned(self):
         """The control: this is the loop the extension breaks."""
         scan.arm_watchdog()
@@ -7660,7 +7683,7 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
             "agent_fleet_watchdog", Path(__file__).resolve().parents[1] / "agent-fleet-watchdog.py")
         watchdog = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(watchdog)
-        longest = (scan.SCAN_DEADLINE_SECONDS + scan.project.VERIFY_TIMEOUT_RANGE[1]
+        longest = (scan.SCAN_DEADLINE_SECONDS + 2 * scan.project.VERIFY_TIMEOUT_RANGE[1]
                    + 2 * scan.VERIFY_DEADLINE_MARGIN_SECONDS)
         # The watchdog reads the scanner's deadline setting and copies its
         # margin rather than importing it.
@@ -7669,7 +7692,7 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
         self.assertEqual(watchdog.longest_scan_seconds(), longest)
         self.assertEqual(watchdog.LIVE_JOB_FILE, scan.LIVE_JOB_FILE)
         if "FLEET_SCAN_DEADLINE" not in os.environ:
-            self.assertEqual(longest, 600 + 3600 + 2 * 300)
+            self.assertEqual(longest, 600 + 2 * 3600 + 2 * 300)
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("FLEET_SCAN_STALE_SECONDS", None)
             # A worst-case scan, then one full interval before the next scan
@@ -7694,7 +7717,7 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
                                  return_value=dict(self.SETTINGS, verify_timeout_seconds=1800)), \
                     patch.object(scan.beads, "set_metadata"):
                 scan.finalize_terminal_candidate(self.bead(), "token")
-        extend.assert_called_once_with(1800)
+        extend.assert_called_once_with(1800, None, None)
         self.assertIn(f"{1800 + scan.VERIFY_DEADLINE_MARGIN_SECONDS}s", str(raised.exception))
         self.assertIn("1800s project verify", str(raised.exception))
         self.assertNotIn(f"{scan.SCAN_DEADLINE_SECONDS}s and", str(raised.exception))
