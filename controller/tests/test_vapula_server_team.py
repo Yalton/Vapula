@@ -438,7 +438,8 @@ class TeamApiTests(ServerCase):
         self.assertEqual((detail["pieces"][1]["depends_on"], detail["pieces"][1]["builder_agent"],
                           detail["pieces"][1]["review_attempts"]), (["p1"], "", []))
         self.assertEqual(detail["reviews"], [{"piece_id": "p1", "kind": "piece", "round": 1, "agent": "claude",
-                                              "model": "opus", "verdict": "changes", "notes": ["fix it"]}])
+                                              "model": "opus", "verdict": "changes", "notes": ["fix it"],
+                                              "risk": "high", "risk_reasons": []}])
 
     def test_events_carry_piece_and_role(self):
         job = self.store.create_team("o/r", "x", dict(TEAM), ["o/r"])

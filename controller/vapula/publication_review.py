@@ -16,6 +16,15 @@ INTENT_LIMIT = 8_000
 DIFF_LIMIT = 24_000
 
 
+def with_risk(body: str, risk: str) -> str:
+    """Keep the controller's risk rating at the top when a PR is retried."""
+    if risk not in review.RISKS:
+        raise ValueError("invalid review risk")
+    if body.startswith("**Risk: ") and "\n\n" in body:
+        body = body.split("\n\n", 1)[1]
+    return f"**Risk: {risk}**\n\n" + body
+
+
 def take_assumptions(workspace: str | Path) -> str:
     """Consume a worker note without following a link or blocking on a FIFO."""
     path = Path(workspace) / ASSUMPTIONS

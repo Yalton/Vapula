@@ -24,6 +24,7 @@ WORKER_EVIDENCE_START = "<!-- fleet-worker-evidence:start -->"
 WORKER_EVIDENCE_END = "<!-- fleet-worker-evidence:end -->"
 WORKER_EVIDENCE_PENDING = "<!-- fleet-worker-evidence:pending -->"
 RISK_LABEL_COLORS = {"low": "2da44e", "medium": "d29922", "high": "d73a49"}
+RISK_PENDING = "<!-- fleet-risk:pending -->"
 
 
 class GiteaError(RuntimeError):
@@ -161,6 +162,11 @@ class Client:
                 self.request(f"{path}/{int(item['id'])}", "DELETE")
         if not any(item.get("name") == wanted for item in current):
             self.request(path, "POST", {"labels": [wanted]})
+        pull = self.pull(repo, number)
+        body = pull.get("body") or ""
+        if RISK_PENDING in body:
+            self.request(f"/repos/{repo}/pulls/{int(number)}", "PATCH",
+                         {"body": body.replace(RISK_PENDING, "")})
 
     def can_write(self, repo):
         try:

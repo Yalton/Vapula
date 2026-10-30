@@ -26,7 +26,7 @@ from pathlib import Path
 from fleet import evidence, isolation, launch, project, recovery, usage
 from vapula import capacity, naming, plan, publication_review, review, tidy, worker_events, workflow_lifecycle
 from vapula.config import Contact
-from vapula.gitea import GiteaError, WORKER_EVIDENCE_PENDING
+from vapula.gitea import GiteaError, WORKER_EVIDENCE_PENDING, RISK_PENDING
 from vapula.prompts import CARRIED_WORK, bead_prompt, direct_prompt, planning_prompt, screenshot_instruction
 from vapula import screenshots
 from vapula.store import FINAL, TEAM_FINISHED, now
@@ -1488,6 +1488,12 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         # failed. open_pull returns the existing pull request.
         if attempt["stage"] in {"pushed", "pr"}:
             body = read_bookkeeping(trusted, pr_body_path(trusted), PR_BODY) or pr_body(thread, "", self._steering(thread))
+            risk_review = next((row for row in reversed(self.store.reviews(thread["id"]))
+                                if row["kind"] == "publication"
+                                and row["piece_id"] == str(attempt["id"])
+                                and row["scope_hash"] == attempt["commit_sha"]), None)
+            if risk_review:
+                body = body.rstrip() + "\n\n" + RISK_PENDING
             archives = ([worker_evidence_path(trusted, n) for n in range(1, attempt["bead_seq"] + 1)]
                         if beaded else [worker_evidence_path(trusted)])
             has_worker_evidence = any(evidence.render_worker(archive) for archive in archives)
@@ -1495,6 +1501,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 body = body.rstrip() + "\n\n" + WORKER_EVIDENCE_PENDING
             pull = self.git.open_pull(repo, head=branch, base=settings["integration_branch"],
                                       title=pr_title(thread), body=body)
+            if risk_review:
+                if RISK_PENDING not in (pull.get("body") or ""):
+                    self.git.request(f"/repos/{repo}/pulls/{pull['number']}", "PATCH",
+                                     {"body": (pull.get("body") or "").rstrip() + "\n\n" + RISK_PENDING})
+                self.git.set_risk_label(repo, pull["number"], risk_review["risk"])
             if has_worker_evidence:
                 if WORKER_EVIDENCE_PENDING not in (pull.get("body") or ""):
                     self.git.request(f"/repos/{repo}/pulls/{pull['number']}", "PATCH",
@@ -1594,11 +1605,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             body_path = pr_body_path(trusted)
             body = _read_regular(body_path) or pr_body(thread, "", self._steering(thread))
             if "**Fresh-context review**" not in body:
-                verdict = {"verdict": current["verdict"], "notes": current["notes"]}
+                verdict = {"verdict": current["verdict"], "notes": current["notes"],
+                           "risk": current["risk"], "risk_reasons": current["risk_reasons"]}
                 repair = "one repair attempted" if repair_attempt else ""
                 section = publication_review.section(sha, current["agent"], current["model"],
                                                      verdict, repair)
-                _write_private(body_path, body + "\n\n" + section)
+                _write_private(body_path, publication_review.with_risk(body, current["risk"])
+                               + "\n\n" + section)
             return True
         if len(history) >= 2:
             self.store.set_state(thread["id"], "stalled", "reviewed head changed after the final review")
@@ -1649,7 +1662,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                    if row["kind"] == "publication" and row["piece_id"] == str(builder["id"])):
             self.store.add_review(thread["id"], str(builder["id"]), "publication", round_,
                                   attempt["agent"], attempt["model"], verdict["verdict"],
-                                  verdict["notes"], scope_hash=builder["commit_sha"])
+                                  verdict["notes"], scope_hash=builder["commit_sha"],
+                                  risk=verdict["risk"], risk_reasons=verdict["risk_reasons"])
         return False  # the next step consumes the durable verdict
 
     def _publication_repair(self, thread, builder, trusted, verdict, settings):

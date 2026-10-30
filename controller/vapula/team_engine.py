@@ -20,6 +20,7 @@ from fleet import isolation, launch, project, recovery, settings as fleet_settin
 from fleet.opencode_config import team_mcp_url
 from vapula import capacity as capacity_gate, engine as base, workflow_lifecycle
 from vapula import lead, pieces, plan, review, spec_uploads, team as team_rules, team_messages, team_prompts
+from vapula.gitea import RISK_PENDING
 from vapula.store import FINAL, Store, agent_address, hash_team_token, now
 
 SAY_TYPE = "fleet.say"
@@ -1568,6 +1569,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         risk = latest["risk"] if latest else "high"
         if not body.startswith("**Risk: "):
             body = f"**Risk: {risk}**\n\n" + body
+        if RISK_PENDING not in body:
+            body = body.rstrip() + "\n\n" + RISK_PENDING
         pull = self.e.git.open_pull(p["repo"], head=p["branch"], base=settings["integration_branch"],
                                     title=f"{base.neutralize(p['title'])} (fleet {job['id']} {p['id']})", body=body)
         existing_body = pull.get("body")
@@ -1576,6 +1579,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                          if existing_body.startswith("**Risk: ") and "\n\n" in existing_body
                          else existing_body)
             updated_body = f"**Risk: {risk}**\n\n" + remaining
+            if RISK_PENDING not in updated_body:
+                updated_body = updated_body.rstrip() + "\n\n" + RISK_PENDING
             if updated_body != existing_body:
                 self.e.git.request(f"/repos/{p['repo']}/pulls/{pull['number']}", "PATCH",
                                    {"body": updated_body})

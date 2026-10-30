@@ -79,7 +79,7 @@ class PublicationReviewTests(unittest.TestCase):
             self.assertIn("Changed product behavior", spawn.call_args.args[3])
             self.assertIn("+product change", spawn.call_args.args[3])
             (Path(review_attempt["workspace"]) / ".fleet-review.json").write_text(
-                '{"verdict":"approve","notes":[]}')
+                '{"verdict":"approve","notes":[],"risk":"low","risk_reasons":["one module"]}')
             with patch.object(self.eng, "worker_status", return_value="FINISHED"), \
                     patch.object(self.eng, "finish_worker", side_effect=lambda t, a, s:
                                  self.store.update_attempt(a["id"], status=s, finished_at="now")):
@@ -90,6 +90,9 @@ class PublicationReviewTests(unittest.TestCase):
         body = self.git.open_pull.call_args.kwargs["body"]
         self.assertIn("Fresh-context review", body)
         self.assertIn(self.head, body)
+        self.assertTrue(body.startswith("**Risk: low**\n\n"))
+        self.assertIn(engine.RISK_PENDING, body)  # the scanner waits until the label lands
+        self.git.set_risk_label.assert_called_once_with("o/r", 4, "low")
         self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
 
     def test_changes_get_one_verified_repair_then_final_changes_publish(self):

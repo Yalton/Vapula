@@ -47,7 +47,7 @@ from pathlib import Path
 from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 from vapula import publication_review, review, worker_events
-from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING
+from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
 
 # Configuration comes from the environment when present, so tests and the host
 # systemd timer can point the same script at different services.
@@ -1196,6 +1196,8 @@ def merge_ready_pulls(repo, branch, bot, token):
             continue  # never the default branch
         if WORKER_EVIDENCE_PENDING in (pull.get("body") or ""):
             continue  # the direct engine has not finished attaching its proof
+        if RISK_PENDING in (pull.get("body") or ""):
+            continue  # the PR's risk label is not yet in place
         source_id = bead_work.pull_bead_id(pull)
         if source_id:
             owner = index.get(bead_work.external_ref(repo, source_id))
@@ -1235,6 +1237,8 @@ def merge_ready_pulls(repo, branch, bot, token):
         if (metadata.get("worker_evidence_required") == "yes"
                 and metadata.get("phase") != PHASE_AWAITING_CI):
             continue  # attachment is still pending; a green commit is not enough
+        if (metadata.get("review_risk") and metadata.get("phase") != PHASE_AWAITING_CI):
+            continue  # reviewed candidate still needs its PR risk label
         if metadata.get("maintenance_issue") == "yes" and metadata.get("candidate_commit") != sha:
             if not reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 continue
@@ -4654,6 +4658,8 @@ def pull_request_payload(metadata, branch, base):
             body += "\n\n" + metadata["e2e_evidence"]
         if metadata.get("review_section"):
             body += "\n\n" + metadata["review_section"]
+        if metadata.get("review_risk"):
+            body = publication_review.with_risk(body, metadata["review_risk"])
         return {"title": metadata.get("issue_title") or f"Bead {source[1]}",
                 "body": body, "head": branch, "base": base}
     maintenance_check = metadata.get("maintenance_check", "")
@@ -4675,6 +4681,8 @@ def pull_request_payload(metadata, branch, base):
         body += "\n\n" + metadata["e2e_evidence"]
     if metadata.get("review_section"):
         body += "\n\n" + metadata["review_section"]
+    if metadata.get("review_risk"):
+        body = publication_review.with_risk(body, metadata["review_risk"])
     return {"title": metadata.get("issue_title") or f"Fix issue {metadata['issue']}",
             "body": body, "head": branch, "base": base}
 
@@ -5531,6 +5539,8 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
     if not ci and not has_open_work_pr(metadata, token):
         settings = project_settings(metadata["repo"], token)
         payload = pull_request_payload(metadata, branch, settings["integration_branch"])
+        if metadata.get("review_risk"):
+            payload["body"] = payload["body"].rstrip() + "\n\n" + RISK_PENDING
         if metadata.get("worker_evidence_required") == "yes":
             payload["body"] = payload["body"].rstrip() + "\n\n" + WORKER_EVIDENCE_PENDING
         gitea(f"/repos/{metadata['repo']}/pulls", token, "POST",
@@ -5542,6 +5552,17 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
             old_body = (pull.get("body") or "").split("\n\n**Fresh-context review**", 1)[0]
             gitea(f"/repos/{metadata['repo']}/pulls/{pull['number']}", token, "PATCH",
                   {"body": old_body + "\n\n" + metadata["review_section"]})
+    if metadata.get("review_risk"):
+        pulls = gitea(f"/repos/{metadata['repo']}/pulls?state=open&limit=50", token) or []
+        pull = next((item for item in pulls if (item.get("head") or {}).get("ref") == branch), None)
+        if pull is None:
+            raise RuntimeError("published PR is not visible for risk labeling")
+        body = publication_review.with_risk(pull.get("body") or "", metadata["review_risk"])
+        if RISK_PENDING not in body:
+            body = body.rstrip() + "\n\n" + RISK_PENDING
+        if body != (pull.get("body") or ""):
+            gitea(f"/repos/{metadata['repo']}/pulls/{pull['number']}", token, "PATCH", {"body": body})
+        GiteaClient(GITEA, token).set_risk_label(metadata["repo"], pull["number"], metadata["review_risk"])
     attach_worker_evidence_to_pull(metadata, branch, token)
     set_phase(bead, PHASE_AWAITING_CI, candidate_commit=commit,
               publication_state="pr-created" if not ci else "pushed")
@@ -5566,8 +5587,18 @@ def propose_to_owner(bead, metadata, branch, commit, token, container):
         payload = maintenance_scenario.pull_request_payload(metadata, branch, default)
         if metadata.get("review_section"):
             payload["body"] += "\n\n" + metadata["review_section"]
+        if metadata.get("review_risk"):
+            payload["body"] = publication_review.with_risk(payload["body"], metadata["review_risk"])
+            payload["body"] += "\n\n" + RISK_PENDING
         pull = gitea(f"/repos/{repo}/pulls", token, "POST",
                      payload) or {}
+    if metadata.get("review_risk") and pull.get("number"):
+        body = publication_review.with_risk(pull.get("body") or "", metadata["review_risk"])
+        if RISK_PENDING not in body:
+            body = body.rstrip() + "\n\n" + RISK_PENDING
+        if body != (pull.get("body") or ""):
+            gitea(f"/repos/{repo}/pulls/{pull['number']}", token, "PATCH", {"body": body})
+        GiteaClient(GITEA, token).set_risk_label(repo, pull["number"], metadata["review_risk"])
     archive = metadata.get("worker_evidence_archive")
     if archive and pull.get("number"):
         GiteaClient(GITEA, token).attach_worker_evidence(repo, pull["number"], archive)
@@ -5875,7 +5906,7 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
                                              model, verdict,
                                              "one repair attempted" if metadata.get("review_repair_used") == "yes" else "")
         set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="approved",
-                  reviewed_commit=commit, review_section=section)
+                  reviewed_commit=commit, review_section=section, review_risk=verdict["risk"])
         return 0
     if state == "repair-pending":
         notes = "\n".join(f"- {note}" for note in json.loads(metadata["review_verdict"])["notes"])

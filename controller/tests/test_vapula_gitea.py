@@ -122,6 +122,7 @@ class GiteaTests(unittest.TestCase):
     def test_risk_label_replaces_only_prior_risk_and_is_idempotent(self):
         repository = [{"id": 1, "name": "risk:low"}]
         current = [{"id": 1, "name": "risk:low"}, {"id": 2, "name": "owner-note"}]
+        pull = {"body": "**Risk: high**\n\nTask\n\n" + gitea.RISK_PENDING}
         calls = []
         def request(path, method="GET", payload=None):
             calls.append((path, method, payload))
@@ -138,11 +139,16 @@ class GiteaTests(unittest.TestCase):
             if path == "/repos/o/r/issues/4/labels" and method == "POST":
                 current.append({"id": 3, "name": payload["labels"][0]})
                 return current
+            if path == "/repos/o/r/pulls/4":
+                if method == "PATCH":
+                    pull.update(payload)
+                return pull
             self.fail((path, method))
         with patch.object(self.client, "request", side_effect=request):
             self.client.set_risk_label("o/r", 4, "high")
             self.client.set_risk_label("o/r", 4, "high")
         self.assertEqual({item["name"] for item in current}, {"risk:high", "owner-note"})
+        self.assertNotIn(gitea.RISK_PENDING, pull["body"])
         self.assertEqual(sum(method == "POST" and path == "/repos/o/r/issues/4/labels"
                              for path, method, _ in calls), 1)
 
