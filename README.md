@@ -7,11 +7,9 @@ or to a team with a lead, builders, and reviewers. The controller handles
 scheduling, isolated execution, verification, and pull requests; the agents
 do the coding.
 
-The reference controller and web app run on devhost. Its local agents use a
-model server on llmhost; frontier agents use Claude or ChatGPT subscriptions
-through a credential broker. A new installation can use its own Gitea and
-model services. Vapula started as an OpenHands experiment, but OpenHands Agent
-Canvas and its agent server were retired in October 2026.
+The controller and web app run on one Linux host next to your own Gitea.
+Local agents use an OpenAI-compatible model server you provide; frontier
+agents use Claude or ChatGPT subscriptions through a credential broker.
 
 ## Install from a clone
 
@@ -24,7 +22,7 @@ the guide lists each one and the exact sudo commands. It then covers the
 network, `install.env`, first deploy, setting up the Gitea bot with
 `python3 -m vapula.bootstrap`, a local job and scanner smoke test, upgrades,
 backups, and troubleshooting. Choose a loopback-only UI or an HTTPS reverse
-proxy; the existing devhost LAN profile is for upgrades only. Frontier
+proxy; the older LAN profile is for existing installs only. Frontier
 subscriptions and the shared Beads server are optional and described
 separately.
 
@@ -94,14 +92,10 @@ team progress for inspection and recovery after a controller restart.
 | --- | --- |
 | [controller/](controller/) | Scanner, Vapula server and UI, team engine, workers, broker, deployment units, and tests. |
 | [controller/docs/job-api.md](controller/docs/job-api.md) | HTTP and MCP job API, tokens, team jobs, and client setup. |
-| [docs/runbook.md](docs/runbook.md) | Running services, deployment, and operational commands; it also preserves older experiment notes. |
+| [docs/runbook.md](docs/runbook.md) | Operating an install: running services, routine commands, tokens, holds, and team jobs. |
 | [docs/design.md](docs/design.md) | Fleet scheduling and trust boundaries. |
-| [docs/beads.md](docs/beads.md) | Beads enrollment, shared queue, agent and team handoff. Its earlier evaluation is historical. |
+| [docs/beads.md](docs/beads.md) | Beads queue and memory, the shared server, enrollment, and agent and team handoff. |
 | [bin/](bin/) | Workstation commands, including Beads enrollment and fleet handoff. |
-
-The controller began as an OpenHands deployment. Historical model and context
-experiments remain in [the runbook](docs/runbook.md); they describe measurements, not today's
-agent roster or system architecture.
 
 ## License and community
 

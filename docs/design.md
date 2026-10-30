@@ -1,61 +1,56 @@
 # Agent fleet design — many repos, many agents, no double work
 
-Status: built. The local, codex and claude tiers all run on devhost (the opt-in
-`local-small` Nemotron tier was retired on 2026-10-12). This began
-as a design written around OpenHands Agent Canvas; Canvas was retired on
-2026-10-04 (PRs #8, #9 and #19), and the sections below say where the design
-changed. The running deployment is in `runbook.md`.
+This describes how the fleet decides what to work on, who may start work, and
+what agents may do. How to run it is in [runbook.md](runbook.md); how to
+install it is in the [controller guide](../controller/README.md).
 
 ## What this is for
 
-Several coding agents, each watching a set of Gitea repositories, picking up
-issues as they are opened and working them without stepping on each other. When
-ten repositories each have two open issues, twenty agents should be working
-twenty issues — not two agents fighting over the same one while eighteen sit idle.
+Several coding agents, watching a set of Gitea repositories, picking up issues
+as they are opened and working them without stepping on each other. When ten
+repositories each have two open issues, the fleet should be able to work all
+twenty, not have two agents fight over one while the rest wait.
 
-The local model (`qwen3-coder:30b` on mlbox, through devhost) is the test vehicle
-and the eventual home for low-priority work. Codex and Claude Code are intended
-for the repositories that matter, once the mechanism is proven for free.
+Work goes to the cheapest tier that can do it: a local model for whatever is
+worth doing but not worth paying for, and Claude or Codex subscriptions when the
+local model fails or the work is labelled for them.
 
 ## The core problem: claiming
 
-Everything else follows from one question — how does an agent say "this issue is
+Everything else follows from one question: how does an agent say "this issue is
 mine" in a way every other agent can see?
 
-**The claim lives in Gitea, not in the agent platform.** An issue is claimed by
-assigning it to the bot account that will work it. This is the only piece of
-state that every agent can read regardless of which automation, which machine, or
-which backend it runs on, and it survives restarts.
+**The queue and the claim live in Beads.** Gitea stays where people file work
+and declare dependencies (its native issue dependencies, which may cross
+repositories). Each scan projects the `agent`-labelled issues of every tracked
+repository into the fleet's Beads queue, one way, and then claims ready work
+with `bd ready --claim`. That is a single transaction: it skips beads with open
+blockers and takes the claim together, so dependency ordering and the claim
+race are the queue's problem rather than the scanner's. Nothing in the scan
+writes scheduling state back to Gitea; the issue gets comments and health
+labels (`agent-stuck`, `agent-blocked`) so people can see what happened.
 
-The alternative was rejected on evidence. OpenHands' automation KV store is
-scoped *per automation* and authenticated with a per-run JWT, so two automations
-cannot see each other's keys. It cannot coordinate a fleet.
-
-The claim protocol, run by a scanner before any work starts:
-
-1. List open issues labelled `agent` with no assignee.
-2. `PATCH` the issue, setting `assignees` to this fleet's bot account.
-3. Re-read the issue. If the assignee is not this bot, another scanner won the
-   race — skip it.
-4. Only then spawn a worker for that issue.
-
-The worker re-checks the assignment when it starts, and aborts if it changed.
-Two cheap checks beat one clever lock.
+The scanner itself is deterministic Python; no language model decides who owns
+which issue. It is a oneshot systemd service started by a timer, systemd never
+starts a second instance while one is running, and the scan also holds a file
+lock, so within one install only one scanner runs at a time.
 
 ## Partition by repository, not by issue
 
-Gitea's `PATCH` on assignees is last-writer-wins, not compare-and-set, so step 2
-above has a real race window. Rather than engineer around it, remove it:
+Gitea's assignee `PATCH` is last-writer-wins, not compare-and-set, so two
+separate installs claiming through Gitea would race. Rather than engineer
+around it, each install (each fleet bot) owns a disjoint set of repositories.
 
-**Each fleet owns a disjoint set of repositories.** Codex watches its set, Claude
-Code watches its set, the local model watches its own. Two fleets never see the
-same issue, so cross-fleet collision is structurally impossible, not merely
-unlikely.
+Ownership is expressed the same way access is: the bot account is a
+collaborator with write access on the repositories it works. Adding a
+repository to the fleet is adding a collaborator; there is no separate list to
+maintain, and access and ownership cannot drift apart. The scanner tracks only
+repositories the bot can push to; read access alone never makes a repository
+tracked.
 
-Ownership is expressed the same way access is: a fleet's bot account is a
-collaborator on the repositories that fleet owns. Adding a repository to a fleet
-is adding a collaborator; there is no separate list to maintain, and access and
-ownership cannot drift apart.
+With the optional shared Beads server ([beads.md](beads.md#shared-server)), a
+repository's beads live in one database that workstations and the fleet both
+claim from atomically, so people and the fleet can share a repository's queue.
 
 ## Reusable modules
 
@@ -102,10 +97,6 @@ references (`spawn()` in `agent-fleet-scan.py`).
 Repositories without `module_tags` are never offered merely because the bot can
 access them. Workers must treat references as read-only and respect their
 license and interfaces before reusing code.
-
-Within one fleet the race is contained by running a single scanner at a time.
-The scanner is a oneshot systemd service started by a timer, and systemd never
-starts a second instance while one is still running.
 
 ## Fan-out: one worker per issue
 
@@ -195,28 +186,26 @@ review gate.
 
 ## Concurrency is bounded by the backend, not the design
 
-This is the part that matters when choosing what to point at which repositories.
+**A local model server serves a fixed number of requests at once.** A
+llama.cpp server has a set number of slots; a single GPU serialises the rest.
+More local workers than slots produce a queue, not throughput, while each holds
+a workspace on disk. Size local concurrency to what the server can deliver.
 
-**The local fleet cannot really run twenty agents.** mlbox has a single RTX 4090.
-`qwen3-coder:30b` occupies 20.7 GiB of its 24 GiB at a 32K context, leaving no
-room for a second resident model or a meaningfully larger KV cache. Ollama will
-serialize the requests. Twenty local agents is twenty agents queueing on one GPU,
-finishing no faster than a handful would, while each holds a conversation open
-and a workspace on disk.
+**Frontier tiers have no such limit.** Their inference happens elsewhere, so
+twenty agents is twenty concurrent conversations. Their real limits are
+provider rate limits and subscription windows, which argue for a deliberate cap
+rather than a surprise: a bad prompt across twenty repositories is twenty
+expensive runs.
 
-So the local fleet gets a spawn cap of two or three per cycle. It is for
-low-priority work and for testing the mechanism, and it should be sized to what
-one GPU can actually deliver.
+The caps that exist:
 
-**Codex and Claude Code fleets have no such limit.** Their inference happens
-elsewhere, so twenty concurrent agents is twenty concurrent API conversations.
-Their real limits are provider rate limits and money, and both argue for a spawn
-cap that is deliberate rather than a per-cycle surprise: a bad prompt across
-twenty repositories is twenty bills.
-
-The practical split: serious repositories go to the API-backed fleets where
-concurrency is real, and the local fleet takes whatever is worth doing but not
-worth paying for.
+- The scanner starts at most `--max-spawn` workers per scan (the shipped timer
+  passes 1). Workers are detached and outlive the scan, so several can be
+  running at once.
+- `fleet.max_direct_workers` in `fleet-settings.json` caps Vapula's direct and
+  team workers together.
+- The usage gate (below) stops new frontier work as a subscription window
+  fills.
 
 ## Backends
 
@@ -226,27 +215,23 @@ Workers file discoveries as `local` or `frontier` (the default). Vapula's
 planner sets no tier. Unlabelled tickets start at the repository's
 `.fleet.json` tier, which defaults to `local`.
 
-The `local-small` tier (Nemotron on mlbox through Headroom, ticket agent Pip)
-was retired on 2026-10-12. Anything still naming it runs on `local`: an issue
-labelled `tier:local-small` gets a `tier:local` bead (the Gitea label is left
-alone but no longer created), a bead or discovery carrying it runs on `local`,
-a `.fleet.json` `tier` or `ladder` entry reads as `local`, and a settings file
-loses its `local_small_endpoint` and its local-small agents with a warning
-(`upgrade()` in `fleet/settings.py`).
+The `local-small` tier is retired. Anything still naming it runs on `local`: an
+issue labelled `tier:local-small` gets a `tier:local` bead (the Gitea label is
+left alone but no longer created), a bead or discovery carrying it runs on
+`local`, a `.fleet.json` `tier` or `ladder` entry reads as `local`, and a
+settings file loses its `local_small_endpoint` and its local-small agents with
+a warning (`upgrade()` in `fleet/settings.py`).
 A tier label added after the scanner first synced the ticket is adopted only
 while the bead has no `attempts_*` counters; after any attempt escalation owns
 the tier and the label is ignored.
 With two tier labels on one issue, the first one Gitea lists wins, and removing
 a tier label does not revert the bead.
 
-- **local**: OpenCode in a detached worker container, pointed at the llama.cpp
-  server on llmhost (`fleet.local_endpoint`, `http://192.168.1.174:8080/v1`).
-  It takes everything that is not worth paying for. Zero cost per token. The
-  default local model is `ornith-1.5-q4` (35B-A3B, 12 slots of 128K context
-  each). The server also serves `qwen3.8-27b-q4` (slower, kept for computer
-  use) and `openjev-q4`, and answers HTTP 400 for any other model id. Sending
-  `chat_template_kwargs: {"enable_thinking": false}` in a chat request turns
-  thinking off for fast turns; the fleet does not send it yet.
+- **local**: OpenCode in a detached worker container, pointed at the
+  OpenAI-compatible model server in `fleet.local_endpoint` (set at install
+  from `FLEET_OPENCODE_BASE_URL`, such as
+  `http://model-host.example.net:8080/v1`). It takes everything that is not
+  worth paying for, at no cost per token.
 - **codex**: the same OpenCode runtime, reaching the ChatGPT subscription
   through the credential broker.
 - **claude**: the Claude Code CLI run headless (`claude -p`) in the worker
@@ -266,45 +251,23 @@ ladder failures climb:
 That is also the default. A ladder that still lists `local-small` reads it as
 `local`, so `["local-small", "local", "frontier"]` becomes `["local", "frontier"]`.
 
-All three use one image, `fleet-worker:latest`, built from
+All tiers use one image, `fleet-worker:latest`, built from
 `controller/worker-image/Dockerfile` (`python:3.13-slim-trixie`, Node 22,
 `opencode-ai`, `@anthropic-ai/claude-code`).
 
 Workers never hold a credential. The broker (`controller/broker/`) owns
 the subscription logins, created with `python3 -m broker.login claude|codex`,
 and gives each frontier worker a grant that is revoked when the worker stops.
-Because the broker is the only refresher, OAuth refresh no longer races between
-copies of a login.
+Because the broker is the only holder, it is the only refresher, so OAuth
+refresh never races between copies of a login.
 
-History: under Canvas the local fleet was the native `openhands` agent and the
-frontier fleets were `acp` profiles that `npx`-launched
-`@agentclientprotocol/claude-agent-acp` and `codex-acp`, with credentials
-mounted into the Canvas container. Copied OAuth credentials went stale; the
-broker replaced them.
+## Trigger: polling, not webhooks
 
-## Trigger: cron, and why not webhooks
-
-Runs are triggered on a schedule. The alternative was investigated in detail and
-set aside deliberately.
-
-Event triggers do exist. `EventTrigger.source` accepts "'github' or custom
-webhook source name", the `custom_webhooks` table carries a per-source signature
-header and HMAC scheme, and Gitea signs webhooks with HMAC-SHA256 hex — the same
-scheme, just under `X-Gitea-Signature`. A working configuration would use
-`event_key_expr` of `issue && join('.', ['issues', action])` so Gitea's payload
-yields `issues.opened` for issue events only, matched by an `on: "issues.opened"`
-trigger.
-
-It was rejected on provisioning, not on capability: there is no API to register a
-custom webhook source. It requires inserting a row into `custom_webhooks`
-directly, which is exactly the kind of undocumented state that breaks on an
-upgrade. On this build no source is registered at all — even `github` returns
-`Unknown webhook source`, because built-in sources are forwarded by their cloud,
-which a self-hosted instance is not part of.
-
-Polling costs latency measured in minutes, which for issue triage is nothing.
-(This investigation was of the OpenHands Automation Server, retired with
-Canvas.)
+The scanner runs from the user timer `agent-fleet-scan.timer`, 5 minutes after
+boot and then every 15 minutes. Polling costs a few minutes of latency, which
+for issue triage is nothing, and needs no inbound route from Gitea to the host
+and no webhook state to keep in step. Its log is the `agent-fleet-scan` unit's
+journal; Vapula shows the workers and their activity.
 
 Agents on other machines skip the issue and the timer altogether. Vapula's
 job API (`controller/docs/job-api.md`) takes a job straight away under a
@@ -312,17 +275,6 @@ per-client token, and the same API is an MCP server at `POST /mcp` on port
 8800, so a Claude Code session can submit a job, wait for it, and read back
 the branch, PR URL and merge state. Neither path claims issues, so they cannot
 collide with the scanner.
-
-## Where the scanner runs
-
-The scanner runs on the devhost host from the user timer `agent-fleet-scan.timer`
-every 15 minutes, as deterministic Python; no language model decides who owns
-which issue. Its log is the `agent-fleet-scan` unit's journal, and Fleet
-Vapula at devhost:8800 shows workers and their activity.
-
-History: from 2026-09-10 until the Canvas retirement the scan ran as a Canvas
-automation whose prompt ran one command, so its runs appeared on the Canvas
-Automations dashboard. Secrets reached it only when the command named them.
 
 ## Usage gating: do not spend the last of the week on a cron
 
@@ -342,82 +294,54 @@ the broker (`provider_usage()` in `agent-fleet-scan.py`):
 - a broker that is down, or a provider that needs login, gives that provider no
   capacity, so frontier work stays queued rather than running blind.
 
-Because the check runs before the claim, a closed gate leaves issues untouched
-for the next cycle rather than parking them as assigned-but-unworked. Each
-scan logs the figures, for example `usage: claude 5h ..% / 7d ..%`.
+Because the check runs before the claim, a closed gate leaves work untouched
+for the next cycle rather than claimed but unworked. Each scan logs the
+figures, for example `usage: claude 5h ..% / 7d ..%`. For API-key paths, which
+have no utilisation window, a spending cap belongs in the model proxy.
 
-History: the first gate read the vendors' figures from Headroom's `/stats`
-(`subscription_window.latest`: Claude `seven_day.utilization_pct`, Codex
-`rate_limit.primary_window.used_percent`), configured per fleet with
-`FLEET_BACKEND`, `FLEET_ON_UNKNOWN_USAGE` and `HEADROOM_STATS_URL`, and spent
-one blind run to prime the poller. Broker measurement replaced it and the code
-was removed. Headroom's `--budget` remains an option as a proxy-side backstop
-for API-key paths, which have no utilization window.
+## Routing: escalation, not prediction
 
-## Routing: narrowed to escalation only
-
-Raised 2026-09-10, then cut down the same day by measurement.
-
-The original idea was a router choosing between local models by task difficulty.
-That is now mostly dead. Five local models were given the same issue and
-`nemotron-3.5-lightning` was fastest (59s), near-lowest in prompt tokens, wrote
-the cleanest code, and holds four times the resident context of the next best. A
-router that picks between local models is a mechanism for choosing a worse model,
-because one of them dominates the rest.
-
-What survives is escalation across **cost tiers**, which was always the valuable
-half:
+There is no router that guesses a task's difficulty from its text. What the
+fleet does is escalate across **cost tiers** when work fails:
 
 ```
-ornith-1.5 (local)  --fails twice-->  Claude / Codex (frontier)
+local  --fails twice-->  frontier (Claude / Codex)
 ```
 
-Nemotron, the pick measured above, ran below `local` as the opt-in
-`local-small` rung until it was retired on 2026-10-12.
+Attempts are counted per tier (`MAX_ATTEMPTS_PER_TIER`, 2). A worker that
+ends without a usable candidate is a failed attempt; two on a tier move the bead to the next rung of its ladder.
+Failing at the top of the ladder stops the bead and marks it `agent-stuck` for
+a person. The usage threshold already stops escalation once a subscription
+window is spent. Failure is a better signal than a prediction, and it is free
+to collect.
 
-A 30B model quantised to 4 bits will not solve everything, and when it fails the
-next attempt should be made by a stronger model rather than by the same one
-again. The pieces already exist: a run ending without a pull request, or reaching
-`agent-stuck` after `MAX_ATTEMPTS`, is the escalation signal; `tier:frontier` is
-the higher tier; and the usage threshold (`fleet.usage_threshold` in `fleet-settings.json`; the env var `FLEET_USAGE_THRESHOLD` is only a test fallback) already stops escalation once a
-subscription window is spent. No difficulty classifier is needed, because failure
-is a better signal than a prediction — and it is free to collect.
-
-Three narrow cases still call for a different local model, none of them about
-difficulty:
-
-- **VRAM contention.** Nemotron needs 22.40 GB for its 512K window, which leaves
-  the card nearly full. If the speaker-inference container or anything else wakes
-  onto the GPU, that no longer fits. `gpt-oss:20b` reaches 131,072 in 13.11 GB
-  and coexists comfortably. This is a routing decision on *available memory*, not
-  on the task.
-- **Vision.** Nemotron is text-only. An issue carrying a screenshot needs
-  `muse-glimmer` or `qwen3-vl`.
-- **One sample.** The comparison rests on a single small bug fix. If Nemotron
-  turns out to lose on harder or longer work, this section is wrong and the
-  alternatives are still installed.
+A bead pinned to one agent (`agent:<id>`, or a direct task) never moves to
+another tier's agent; it goes stuck on that agent instead.
 
 ## Failure handling
 
-Claims must expire, or one crashed agent locks an issue forever.
+A claim must not outlive its worker, or one crashed agent locks an issue for
+good.
 
-- The scanner treats an assigned issue with no linked pull request, unchanged for
-  longer than the stale threshold (45 minutes is a reasonable start, comfortably
-  more than a slow local run), as abandoned: it unassigns and lets the issue be
-  claimed again.
-- A worker that finishes without a pull request leaves a comment saying so. Silent
-  failure is worse than a noisy one.
-- Repeated failure on the same issue should stop, not loop. After two failed
-  attempts the scanner applies an `agent-stuck` label and skips it. An agent
-  retrying the same impossible task on a cron is a treadmill that burns a GPU.
+- Each scan reads every running worker's outcome. A worker that died or ended
+  without a usable candidate hands its bead back, counted as an attempt.
+- Workers no in-progress bead owns (a bead closed while its worker ran, for
+  example) are stopped and their broker grants revoked; stale verifier
+  containers are removed.
+- A worker that finishes without a pull request leaves a comment saying so.
+  Silent failure is worse than a noisy one.
+- Repeated failure stops rather than loops: after the ladder is exhausted the
+  bead is `agent-stuck` and the issue gets that label. The runbook's
+  [Resuming a stuck bead](runbook.md#resuming-a-stuck-bead) says which holds a
+  person can release by removing the label.
 
 ## Who may start work: trusted labelers
 
 Issue text is untrusted input to the worker. The title and body go into the
 prompt verbatim, and the worker has a shell, so whoever turns an issue into
 work is in effect choosing the instructions that shell runs. Write access to a
-tracked repository is not enough on its own: other bots (PurpleTeam, Ancilla)
-and collaborators can label issues too.
+tracked repository is not enough on its own: other bots and
+collaborators can label issues too.
 
 So a new issue is picked up only if the user who **most recently added** the
 `agent` label is trusted. The scanner reads that from the issue timeline
@@ -443,11 +367,11 @@ Trusted, as logins compared without case:
   50 Gitea logins, and at most 100 repositories, or the settings file is
   refused at the offending field.
 
-Both lists live only on devhost. A repository's `.fleet.json` cannot add
+Both lists live only in the host's settings file. A repository's `.fleet.json` cannot add
 labelers: anyone who can push to its default branch could otherwise add
-themselves and start workers (vap-7nvb). A `.fleet.json` that still sets
+themselves and start workers. A `.fleet.json` that still sets
 `trusted_labelers` is ignored; the scan logs
-`<repo>: .fleet.json trusted_labelers is ignored; set it as fleet.repo_trusted_labelers in devhost's fleet-settings.json instead`
+`<repo>: .fleet.json trusted_labelers is ignored; set it as fleet.repo_trusted_labelers in ... fleet-settings.json instead`
 once per run for that repository and carries on.
 
 An untrusted issue is skipped before it is projected into Beads, so it is never
@@ -480,8 +404,7 @@ Only new pickups are gated. An issue that already has a bead (queued, claimed,
 in progress or finished) is left to run, without a timeline read. Dropping such
 an issue from the projection would make sync close its bead mid-flight. This
 grandfathers every issue projected before the check existed, whoever labelled
-it: none was open when the check shipped (2026-10-12), and there is no sweep
-that re-checks them.
+it, and there is no sweep that re-checks them.
 
 The shared beads server is a second way in, and this check does not cover it.
 `intake_repo_beads` and `queue_repo_bead` claim ready beads from an enrolled
@@ -494,11 +417,9 @@ can create or edit a bead there can start a worker on that repository.
 
 The label check says who accepted the issue, not who wrote it last, and anyone
 with write access can edit an issue's title or body. So the fleet works the
-text the trusted label approved, not the issue as it reads at launch
-(vap-s9iz).
+text the trusted label approved, not the issue as it reads at launch.
 
-How Gitea 1.27 behaves (checked live on 2026-10-13, on a throwaway issue in
-yalt/agent-testbed):
+How Gitea 1.27 behaves (checked on a live instance):
 
 - Adding a label sets the issue's `updated_at` to the label event's
   `created_at`, to the second.
@@ -577,28 +498,22 @@ label, or up to 2 seconds after it, is not detected.
 
 ## What the agents may do
 
-Agents open pull requests. They do not merge and they do not push to the default
-branch. Every change waits for a human.
+Agents do not merge and do not push to any shared branch. The controller pushes
+their verified candidates and opens pull requests. It merges the bot's own green
+pull requests into the repository's integration branch (`integration`, or
+`.fleet.json` `integration_branch`), because merging is what closes the bead
+and unblocks the work that depends on it. Nothing reaches the default branch
+until the owner merges the review pull request from the integration branch.
 
-This is not paranoia about autonomy in the abstract; it is the measured result
-from this hardware. The first successful local run wrote a correct fix but also
-committed `__pycache__`, and an earlier run silently rewrote docstrings and
-skipped the tests the issue explicitly required — while its test suite passed,
-because it had written no tests. "Tests are green" is not evidence that the work
-is right.
-
-Revisit auto-merge only with a track record to point at.
-
-## Ordering of the work
-
-1. Local fleet across two or more repositories, proving claim, fan-out and
-   non-collision with free tokens. Done.
-2. Stale-claim reaping and the `agent-stuck` path. Done.
-3. Credential handling: the broker. Done; Vapula, behind a password,
-   replaced the Canvas UI.
-4. Frontier tiers (codex through OpenCode, claude through the Claude Code CLI).
-   Running.
+"Tests are green" is not evidence that the work is right: an agent can pass a
+suite by skipping the tests the issue asked for, or by rewriting them. That is
+why the controller, not the candidate, decides the verify command, why
+candidates get a fresh-context review before publication, and why the default
+branch stays a human decision.
 
 ## Related
 
-- `runbook.md` — the running deployment, its gotchas and commands.
+- [runbook.md](runbook.md) — operating the running install: services, commands
+  and checks.
+- [beads.md](beads.md) — the Beads queue and the shared server.
+- [controller/README.md](../controller/README.md) — installation.

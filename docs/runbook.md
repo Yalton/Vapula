@@ -1,38 +1,45 @@
-# devhost agent stack — fleet controller, workers and Headroom
+# Vapula runbook
 
-Built 2026-09-09 around OpenHands Agent Canvas. **Canvas and its agent-server
-were retired on 2026-10-04** (PRs #8, #9 and #19); sections below that describe
-Canvas behaviour are kept, marked as history, because the measurements in them
-still apply.
+How a running install works and how to operate it: the services, where they
+live, the routine commands and checks, and the procedures for the fleet's
+tokens, holds and team jobs. Installing is covered by the
+[controller guide](../controller/README.md); the reasoning behind the fleet's
+rules is in [design.md](design.md).
 
-The fleet now runs without Canvas. A scanner and Vapula launch
-disposable worker containers through one contract (`controller/fleet/launch.py`);
-local work goes to the llama.cpp server (`ornith-1.5-q4`), and frontier
-work goes to the Claude and ChatGPT subscriptions through a credential broker,
-whose upstream is the Headroom proxy. (The opt-in local-small tier, Nemotron on
-mlbox through Headroom, was retired on 2026-10-12.)
+Throughout, `$HOST` is the SSH destination of the host that runs the fleet
+(`FLEET_HOST` in the install configuration, such as
+`fleet@fleet-host.example.net`), and commands run there as that fleet account
+unless they say otherwise. Gitea is `https://gitea.example.net`, the owner's
+account `example-owner`, and the fleet bot `vapula-bot`.
 
 ## What is running
 
+Everything runs as systemd user units of the fleet account (lingering, so they
+start at boot without a login), plus Docker containers.
+
 | | |
 |---|---|
-| Host | devhost, 192.168.1.154, Debian 12, 8 vCPU, 15 GiB RAM, Docker 29.4.3 |
-| UI | Vapula, <http://192.168.1.154:8800>, user unit `vapula`, password set with `python3 -m vapula.passwd` |
-| Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (every 15 min, `--max-spawn 1`) |
-| Broker | `fleet-broker` user unit, 172.17.0.1:8790; sole holder of the frontier logins |
+| UI and job API | Vapula, user unit `vapula`, `127.0.0.1:8800` (or behind a same-host HTTPS proxy; see [Browser access](../controller/README.md#browser-access)); password set with `python3 -m vapula.passwd` |
+| Worker listener | Vapula's team MCP endpoint for workers, `172.17.0.1:8801/team-mcp`, reachable only from the `fleet-workers` bridge |
+| Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (5 minutes after boot, then every 15 minutes, `--max-spawn 1`) |
+| Watchdog | `agent-fleet-watchdog.timer` (every 5 minutes); files incidents in `FLEET_OPS_REPO` |
+| Broker | `fleet-broker` user unit, `172.17.0.1:8790`; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
-| Proxy | headroom 0.37.0, uv tool, systemd user unit `headroom-proxy` |
-| Web search | Compose project `fleet-search`: mcp-searxng in front of the homelab SearXNG on webbox (192.168.1.112:7070), MCP at 172.17.0.1:8791/mcp |
-| Gitea catalog | `fleet-catalog.service`, read-only Gitea search for workers at 172.17.0.1:8792 |
-| Models | ollama 0.32.12 on mlbox, 192.168.1.210, RTX 4090 24 GiB |
+| Web search | Compose project `fleet-search`: mcp-searxng in front of your SearXNG (`FLEET_SEARXNG_URL`), MCP at `172.17.0.1:8791/mcp`; optional |
+| Gitea catalog | `fleet-catalog.service`, read-only Gitea search for workers at `172.17.0.1:8792` |
+| Shared Beads server | `beads-dolt.service` and `beads-backup.timer`; optional ([beads.md](beads.md#shared-server)) |
+| Local model | your OpenAI-compatible server (`FLEET_OPENCODE_BASE_URL`), not installed by Vapula |
+| Model proxy | whatever listens at `FLEET_BROKER_UPSTREAM` (default `172.17.0.1:8787`) for frontier traffic, not installed by Vapula |
+
+`172.17.0.1` stands for docker0's address, `FLEET_DOCKER_HOST_IP`.
 
 ```
-Vapula (devhost:8800)    agent-fleet-scan.timer
+Vapula (:8800)          agent-fleet-scan.timer
               \                    /
                fleet/launch.py  (one worker container per task)
-                 |-- local tier:        OpenCode --> llama.cpp (192.168.1.174:8080) --> ornith-1.5-q4
-                 |-- codex tier:  OpenCode --> fleet-broker (172.17.0.1:8790) --> ChatGPT subscription
-                 `-- claude tier: Claude Code CLI, headless --> fleet-broker --> Claude subscription
+                 |-- local tier:  OpenCode --> local model server (fleet.local_endpoint)
+                 |-- codex tier:  OpenCode --> fleet-broker (:8790) --> model proxy --> ChatGPT subscription
+                 `-- claude tier: Claude Code CLI, headless --> fleet-broker --> model proxy --> Claude subscription
 ```
 
 The worker image is plain `python:3.13-slim-trixie` with Node 22 copied in,
@@ -45,148 +52,68 @@ Controller code is deployed from `controller/` to `~/agent-fleet/controller`
 by `controller/deploy.sh`, which also builds the worker image and pins the
 units to it through `~/.config/agent-fleet/worker-image.env`.
 
-| Installed path on devhost | Repo copy |
+| Installed path on the host | Repo copy |
 |---|---|
+| `~/agent-fleet/controller/` | `controller/` (scanner, `fleet/`, `broker/`, `catalog/`, `vapula/`) |
 | `~/agent-fleet/search/` | `controller/search/` (`compose.yml`) |
-| `~/agent-fleet/controller/` | `controller/` (scanner, `fleet/`, `broker/`, `vapula/`) |
-| `~/.config/systemd/user/{agent-fleet-scan,agent-fleet-watchdog,fleet-broker,vapula}.*` | `controller/*.service`, `*.timer` |
-
-## Verified, with the numbers
-
-All four deployment gates were run end to end on 2026-09-09.
-
-1. A request through the proxy returned a real completion from ollama: HTTP 200.
-2. `headroom doctor`: proxy and version pass.
-3. An agent conversation created a file in the scratch directory from a natural
-   language instruction and reached `finished`.
-4. `headroom savings` reported 3.8%, 550 of 14,458 tokens.
-
-Then a real task — an actual Gitea issue, worked end to end — produced a result
-that overturns point 4 entirely. See the next section.
-
-## Compression is disabled, and why
-
-**Headroom compression is turned off on this deployment.** The proxy runs with
-`--no-optimize` via a systemd drop-in (`headroom-proxy-passthrough.conf`). This
-was not a guess; it is the result of an A/B run.
-
-The same Gitea issue was given to `qwen3-coder:30b` through OpenHands twice, with
-identical prompts, model, condenser settings and iteration budget. The only
-variable was Headroom compression.
-
-| | Compression on | Compression off |
-|---|---|---|
-| Docstring prose in the edited file | rewritten, articles stripped | intact |
-| Tests the issue required | none written | all four written, 5 pass |
-| Prompt tokens consumed | 581,649 | 199,421 |
-| Outcome | incomplete, wrong | correct |
-
-Token-mode compression rewrote prose *inside file content the agent had already
-read*. The model then wrote that mangled text back to disk — docstrings came out
-as "Return number words in *text*" — noticed something was wrong, and spent its
-remaining turns trying to repair damage it could not see, because the corrupted
-version was the only version in its context.
-
-The cost result is the important one: compression consumed **2.9x more tokens
-than passthrough**, the exact opposite of its purpose. Compression saves tokens
-per request and then loses far more to retry loops. A percentage saved per
-request is the wrong measure; tokens per completed task is the right one.
-
-This does not mean Headroom is useless here, only that plain `token` mode is
-wrong for a coding agent that must reproduce file content exactly. Untested
-alternatives worth an A/B before re-enabling:
-
-- `--lossless`, which compacts tool output without lossy prose rewriting.
-- `--protect-tool-results`, which also resets `protect_recent_reads_fraction`
-  from 0.3 to 0.0, so older Read/Write/Edit results stop being silently
-  compressed. In `token` mode only the most recent ~30% of read results are
-  protected by default, which is exactly the hole this fell through.
-- `--mode cache`, which freezes prior turns instead of rewriting them.
-
-## The other failure: context overflow
-
-The first attempt at the same issue failed differently, before compression was
-suspected. It ended on `MaxIterationsReached (40)`.
-
-`condenser.max_tokens` defaults to `None`, so condensation triggers only on event
-count, at 240 events. That run ended at about 126 events, so it never condensed
-once. Context grew to **43,945 tokens against ollama's 32,768 window** and ollama
-truncated silently. The agent lost the file it had read and thrashed.
-
-Set the condenser to trigger on tokens, well under the window (an OpenHands
-agent setting; the lesson, keep context under the model window, carries over
-to OpenCode workers):
-
-```json
-"condenser": {"condenser_kind": "llm_summarizing", "enabled": true,
-              "max_tokens": 22000, "max_size": 80, "keep_first": 2}
-```
-
-Note also that Headroom saved nothing on the single largest request, the 43,945
-token one, where it would have mattered most.
+| `~/.config/systemd/user/*.service`, `*.timer` | `controller/systemd/` |
+| `~/.config/agent-fleet/install.env` | rendered from your install configuration by `deploy.sh` |
+| `~/.config/agent-fleet/fleet-settings.json` | fleet settings, edited on Vapula's settings page or by hand |
+| `~/agent-fleet/beads/` | the scanner's queue (`fleet/`), per-repository memory, Vapula's mirror (`messenger/`) |
+| `~/openhands/projects/` | worker checkouts (`FLEET_WORKSPACE_ROOT`) |
 
 ## Routine commands
 
 ```sh
-# proxy
-systemctl --user status headroom-proxy
-journalctl --user -u headroom-proxy -f
-
 # fleet
-systemctl --user list-timers agent-fleet-scan.timer
+systemctl --user list-timers agent-fleet-scan.timer agent-fleet-watchdog.timer
 journalctl --user -u agent-fleet-scan -f             # one scan per run
-systemctl --user status vapula fleet-broker
+systemctl --user status vapula fleet-broker fleet-catalog
 docker ps --filter name=fleet-worker-                # running workers
-cd ~/agent-fleet/controller && python3 -m broker.login claude   # or codex
+cd ~/agent-fleet/controller && python3 -m broker.login claude   # or codex; needs ssh -t
 
-# measurement
-headroom doctor
-headroom savings
-tail -f ~/.headroom/logs/proxy-requests.jsonl
+# a dry-run scan by hand
+cd ~/agent-fleet/controller
+python3 agent-fleet-scan.py --dry-run --token-stdin < ~/.config/agent-fleet/gitea-token
 ```
 
-## Gotchas found while building this
+## Gotchas
 
 **Worker files belong to uid 10001.** Workers run as uid 10001 with the
 controller's group, so checkouts are made group-writable before a launch and
-files a worker creates may need `sudo` to read from a shell. (This first bit
-the Canvas container, which ran as the same uid.)
+files a worker creates may need `sudo` to read from a shell. The scanner and
+Vapula take their checkouts back with `sudo chown` afterwards.
 
-**`headroom doctor` probes 127.0.0.1 and has no host override.** The proxy binds
-docker0 (172.17.0.1) so containers can reach it and the LAN cannot, which makes
-doctor report the proxy as down. Rather than move the proxy onto the LAN, a
-`systemd-socket-proxyd` unit provides a loopback entrance on 127.0.0.1:8787. That
-also lets any agent running directly on devhost use the ordinary
-`OPENAI_BASE_URL=http://127.0.0.1:8787/v1`.
+**Local model servers truncate silently.** A request longer than the model's
+context window is cut, not refused, so a long agent session degrades rather
+than errors. Give the local model a window comfortably larger than a task
+needs, and check after any context change that the model still fits in GPU
+memory: a server that spills onto the CPU reports no warning, only slows down.
 
-**Headroom refuses RFC1918 upstreams by default.** Its OpenAI upstream (llmhost
-llama-server since 2026-10-13, mlbox Ollama before) is a private address, so
-without `HEADROOM_ALLOWED_BASE_URLS` every request fails closed as SSRF. This is
-the single most important line in `proxy.env`.
+**Headroom, if it is your model proxy.** The broker is written against how the
+Headroom proxy routes requests. Three things matter:
 
-**32K of context is a VRAM ceiling, not a setting.** `qwen3-coder:30b` at
-ollama's default 32768 context occupies 20.7 GiB of the 4090's 24 GiB. Raising
-the window pushes the KV cache into system RAM and throughput collapses. ollama
-truncates silently when a request exceeds the window, so long agent sessions will
-degrade rather than error. mlbox was deliberately left unchanged. This is the
-strongest argument for the compression proxy on this path: it is what makes the
-window usable, not a cost optimisation.
-
-History: two Canvas-only gotchas (secrets injected only into commands that
-named them, and automation runs executing inside the Canvas container) no
-longer apply; the scanner reads its Gitea token on stdin from
-`~/.config/agent-fleet/gitea-token`.
+- Run it with `--no-optimize` (passthrough). Its token-mode compression
+  rewrites prose inside file contents the agent has already read; the agent
+  then writes the mangled text back and spends its turns repairing damage it
+  cannot see, using more tokens, not fewer.
+- It refuses private (RFC1918) upstreams as SSRF unless they are listed in
+  `HEADROOM_ALLOWED_BASE_URLS`.
+- `headroom doctor` probes 127.0.0.1 only. Bound to docker0 alone, the proxy
+  reads as down; a `systemd-socket-proxyd` unit on `127.0.0.1:8787` gives it a
+  loopback entrance as well.
 
 ## Security
 
-The existing devhost Vapula installation uses the `legacy-lan` profile and
-listens on `0.0.0.0:8800` across the LAN behind a password
-(`python3 -m vapula.passwd`). Workers never hold a subscription credential:
-the broker issues each frontier worker a grant that is revoked when it stops.
-Workers see only their own checkout and cannot reach each other.
+Workers never hold a subscription credential: the broker issues each frontier
+worker a grant that is revoked when it stops. Workers see only their own
+checkout and cannot reach each other. The broker, catalog and search listen on
+docker0 only.
 
-The proxy and broker are not LAN-exposed; they listen on docker0 (and the proxy
-on loopback) only.
+Vapula binds loopback in the `local` and `proxy` exposure profiles. An older
+install may still use `legacy-lan`, which listens on `0.0.0.0:8800` behind the
+password; it cannot be chosen for a new install, and existing installs should
+move to `proxy` ([Browser access](../controller/README.md#browser-access)).
 
 Workers cannot reach Vapula's port 8800 at any host address; they get their
 own listener on `172.17.0.1:8801`, which only the `fleet-workers` bridge may
@@ -197,11 +124,11 @@ reach. `vapula-firewall` (`/usr/local/sbin`, from
 `sudo iptables -S INPUT | grep vapula` and
 `sudo iptables -S VAPULA-A` (or `-B`).
 
-- The rules are not saved across reboots. `vapula.service` reapplies
-  them in `ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/vapula-firewall`,
-  which works because yalt has `NOPASSWD: ALL` sudo on devhost
-  (`/etc/sudoers.d/99-yalt-nopasswd`). No sudoers entry is installed for it.
-  If that sudo rule ever narrows, it must keep allowing that command.
+- The rules are not saved across reboots. `vapula.service` reapplies them in
+  `ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/vapula-firewall`, so the fleet
+  account needs passwordless sudo for that command (see
+  [Sudo on the host](../controller/README.md#sudo-on-the-host), which lists
+  every command the units and `deploy.sh` run with sudo).
 - At boot Vapula starts with the other user units (linger). The scan timer
   fires 5 minutes after boot (`OnBootSec=5min`), and `agent-fleet-scan.service`
   is ordered `After=vapula.service`, so a scan that fires while
@@ -218,8 +145,9 @@ reach. `vapula-firewall` (`/usr/local/sbin`, from
 
 ## Persistence
 
-`loginctl enable-linger yalt` is set, so the user units start at boot without a
-login.
+`loginctl enable-linger <fleet account>` must be set, so the user units start
+at boot without a login. Check with `loginctl show-user <fleet account>
+--property=Linger`.
 
 ## Agent backends
 
@@ -229,14 +157,14 @@ sets no tier: every bead of a direct task runs on that thread's agent. Two
 failures on a tier escalate to the next (`local`, then `frontier`), and failing
 at the top marks the ticket `agent-stuck`.
 
-The `local-small` tier (Nemotron on mlbox, ticket agent Pip) is retired.
-`tier:local-small` labels stay on the repositories that have them, but the
-scanner no longer creates the label, and an issue carrying it gets a
-`tier:local` bead, with a line in the scan log. A bead, discovery or
-`.fleet.json` tier or ladder that names `local-small` runs on `local`. A
-`fleet-settings.json` that still has `fleet.local_small_endpoint` or a
-local-small agent loads with both removed and a warning; Vapula saves the
-result as the next version (and its `.last-good` copy) the first time it reads it.
+The `local-small` tier is retired. `tier:local-small` labels stay on the
+repositories that have them, but the scanner no longer creates the label, and
+an issue carrying it gets a `tier:local` bead, with a line in the scan log. A
+bead, discovery or `.fleet.json` tier or ladder that names `local-small` runs
+on `local`. A `fleet-settings.json` that still has
+`fleet.local_small_endpoint` or a local-small agent loads with both removed
+and a warning; Vapula saves the result as the next version (and its
+`.last-good` copy) the first time it reads it.
 
 A `tier:*` label added to an issue after its bead was synced takes effect only
 while the bead has no attempts at any tier; once a worker has run it, the bead's
@@ -246,7 +174,7 @@ tier label does not revert the bead; it keeps the tier it has.
 
 | Tier | Runtime | Model path | Cost |
 |---|---|---|---|
-| local | OpenCode, detached container | llama.cpp server on 192.168.1.174:8080 (`fleet.local_endpoint`) | free |
+| local | OpenCode, detached container | your local model server (`fleet.local_endpoint`) | free |
 | codex | OpenCode, detached container | broker to the ChatGPT subscription | subscription |
 | claude | Claude Code CLI, headless (`claude -p`) | broker to the Claude subscription | subscription |
 
@@ -255,23 +183,22 @@ only Claude Code. Logins live in the broker store and are created there with
 `python3 -m broker.login claude|codex`; they are never copied from another home,
 so the broker is their only refresher.
 
-History: under Canvas the frontier fleets were ACP profiles (`claude-fleet`,
-`codex-fleet`) using `@agentclientprotocol/claude-agent-acp` and `codex-acp`
-with credentials mounted from `~/agent-fleet/{claude,codex}-home`. Those
-profiles, adapters and mounts are gone.
+The broker does not call the vendors itself: it forwards worker requests to
+`FLEET_BROKER_UPSTREAM` (default `http://<docker0>:8787`), which must be a
+model proxy that routes them to Anthropic and ChatGPT, such as Headroom (see
+[Gotchas](#gotchas) and the controller guide's
+[Frontier models](../controller/README.md#frontier-models-optional)).
 
 ### Web search
 
-OpenCode workers (local, and Vapula's direct workers) search
-the web through the homelab's SearXNG, never OpenCode's built-in `websearch`,
-which calls the hosted Exa service (`OPENCODE_ENABLE_EXA`; it has returned
-HTTP 402). `deploy.sh` starts `search/compose.yml` as Compose project
-`fleet-search`:
+OpenCode workers (local, and Vapula's direct workers) search the web through
+your SearXNG, never OpenCode's built-in `websearch`, which calls the hosted Exa
+service (`OPENCODE_ENABLE_EXA`). With `FLEET_SEARXNG_URL` set (a SearXNG with
+JSON output enabled), `deploy.sh` starts `search/compose.yml` as Compose
+project `fleet-search`:
 [mcp-searxng](https://github.com/ihor-sokoliuk/mcp-searxng) serving Streamable
-HTTP at `http://172.17.0.1:8791/mcp`, the bridge address workers already use for
-the broker and Headroom. It queries the SearXNG on webbox
-(`http://192.168.1.112:7070`, JSON output enabled), the default of `SEARXNG_URL` in
-`search/compose.yml`.
+HTTP at `http://172.17.0.1:8791/mcp`, the bridge address workers already use
+for the broker.
 
 Only after `docker compose up --wait` succeeds does the deploy write
 `FLEET_SEARXNG_MCP_URL` to `~/.config/agent-fleet/search.env`, which the scanner
@@ -282,7 +209,7 @@ the variable unset there is no entry and workers simply have no search.
 `webfetch` and `websearch`. Checks on the host:
 
 ```bash
-curl -s 'http://192.168.1.112:7070/search?q=searxng&format=json' | jq '.results | length'
+curl -s "https://searxng.example.net/search?q=searxng&format=json" | jq '.results | length'   # your FLEET_SEARXNG_URL
 curl -s http://172.17.0.1:8791/health
 ```
 
@@ -292,24 +219,25 @@ To turn search off without a redeploy: remove `search.env`, restart
 
 ### Gitea catalog (reusable repositories)
 
-The `search-first` skill (in `yalt/fleet-skills`) looks in the owner's own
-Gitea before package registries. Workers hold no credentials, so
-`fleet-catalog.service` (`catalog/`) reads Gitea for them and serves GET-only
-routes on `172.17.0.1:8792`: `/search?q=`, `/readme`, `/tree`, `/file` and
-`/archive` (`curl http://172.17.0.1:8792/` lists them). Nothing a worker sends
-is passed to Gitea as a path, header or method.
+Workers hold no credentials, so `fleet-catalog.service` (`catalog/`) reads
+Gitea for them and serves GET-only routes on `172.17.0.1:8792`: `/search?q=`,
+`/readme`, `/tree`, `/file` and `/archive` (`curl http://172.17.0.1:8792/`
+lists them). Nothing a worker sends is passed to Gitea as a path, header or
+method. A skill such as `search-first` can use it to look in your own Gitea
+before package registries.
 
-It reads with `~/.config/agent-fleet/catalog-token`: a token of the `yalt`
+It reads with `~/.config/agent-fleet/catalog-token`: a token of the owner's
 account with only the **Repository: Read** scope, so every repository of
 yours, including ones created later, is in the catalog with no setup, and the
-token can write nothing. `yalt` is a site admin and can read other users'
-repositories, so only owners in `FLEET_CATALOG_OWNERS` (the unit sets `yalt`)
-are listed or served. To create or rotate the token: Gitea, Settings,
-Applications, Generate New Token, Repository: Read and nothing else. Then:
+token can write nothing. Only owners in `FLEET_CATALOG_OWNERS` (install
+configuration) are listed or served, which matters if the token's account is
+a site admin that can read other users' repositories. To create or rotate the
+token: Gitea, Settings, Applications, Generate New Token, Repository: Read and
+nothing else. Then, from your workstation:
 
 ```bash
-ssh -t devhost 'umask 077; cat > ~/.config/agent-fleet/catalog-token'   # paste, Enter, Ctrl-D
-ssh devhost systemctl --user restart fleet-catalog.service
+ssh -t $HOST 'umask 077; cat > ~/.config/agent-fleet/catalog-token'   # paste, Enter, Ctrl-D
+ssh $HOST systemctl --user restart fleet-catalog.service
 ```
 
 Without that file the service falls back to the scanner bot's `gitea-token`,
@@ -329,12 +257,13 @@ curl -s 'http://172.17.0.1:8792/search?q=godot' | jq '.[].repo'
 ### GUI programs and games (Eyesol8)
 
 Writing workers on every tier get the Eyesol8 MCP server
-(`https://github.com/Yalton/Eyesol8`), which runs a program in a private
-headless display and lets the agent screenshot it and send keyboard and mouse
-input (`display_start`, `display_screenshot`, `display_input`, `display_stop`,
-and so on). devhost's key cannot read that repository, so `deploy.sh` clones it
-on the deploying machine at the commit pinned in `FLEET_EYESOL8_REV` and ships
-it in the worker image's build context; a failed fetch stops the deploy.
+(`FLEET_EYESOL8_REPO`, by default <https://github.com/Yalton/Eyesol8>), which
+runs a program in a private headless display and lets the agent screenshot it
+and send keyboard and mouse input (`display_start`, `display_screenshot`,
+`display_input`, `display_stop`, and so on). `deploy.sh` clones it on the
+deploying machine at the commit pinned in `FLEET_EYESOL8_REV` and ships it in
+the worker image's build context, so the host needs no access to it; a failed
+fetch stops the deploy.
 
 Workers have no GPU and no capabilities, so only Eyesol8's `xvfb` backend works
 (Mesa llvmpipe, software rendering). `display_start` defaults to `gamescope`,
@@ -355,9 +284,12 @@ godot --headless --path . --import
 #   backend "xvfb", ready_frame true
 ```
 
-Forward+ projects fall back to the Compatibility renderer this way. Verified
-with light-lag (`yalt/light-lag`), whose menu and nebula backdrop render
-correctly on llvmpipe.
+Forward+ projects fall back to the Compatibility renderer this way.
+
+### Remote MCP servers
+
+Optional MLBox and Beelze MCP servers for writing workers are configured in
+`~/.config/agent-fleet/mcp.env`; see [remote-mcps.md](../controller/docs/remote-mcps.md).
 
 ## Usage gating
 
@@ -365,57 +297,20 @@ The scanner asks the broker for each provider's measured windows before it
 claims frontier work. A provider is usable while its seven-day window is under
 the usage threshold (default 70%; `fleet.usage_threshold` in
 `fleet-settings.json`, editable on the settings page; `FLEET_USAGE_THRESHOLD`
-is only a test fallback), and Claude also needs its five-hour window under it. A broker that is down, or a provider that needs login, gives
-that provider no capacity, so frontier work stays queued rather than running
-blind. Each scan logs `usage: claude 5h ..% / 7d ..%` and the codex figures.
-
-History: the original gate read Headroom's `/stats` per fleet
-(`FLEET_BACKEND`, `FLEET_ON_UNKNOWN_USAGE`, `HEADROOM_STATS_URL`, a blind-run
-marker). It was replaced by broker measurement and its code removed.
-
-## Claude Code configuration on devhost
-
-The workstation's global Claude Code configuration was copied to devhost on
-2026-09-10, so an agent there behaves the way one here does:
-
-- `~/.claude/settings.json` and `settings.local.json` — model, hooks, enabled
-  plugins, known marketplaces, permissions.
-- `~/.claude/skills/` — no longer copied; see Shared skills below. The copy
-  made on 2026-09-10 holds symlinks into the workstation's
-  `ObsidianKnowledgeGraph` checkout, which dangle on devhost.
-- `~/.claude/plugins/` — the full 59 MB tree. `claude plugin list` on devhost
-  reports `caveman`, `superpowers` and `typescript-lsp` enabled.
-- The `mcpServers` block (`headroom`, `serena`) merged into `~/.claude.json`.
-  Merged rather than replaced, so devhost's own account state survived.
-
-Anything overwritten was backed up first to `~/.claude/config-backup-<timestamp>/`.
-
-Two things deliberately not copied: conversation history and session state
-(`projects/`, `history.jsonl`, `sessions/`, `file-history/` — about 2 GB of
-transcripts that mean nothing on another host), and the workstation's Claude
-credentials, which are a separate decision handled under Agent backends.
-
-Re-sync after changing configuration here:
-
-```sh
-rsync -a --delete ~/.claude/plugins/ 192.168.1.154:~/.claude/plugins/
-scp ~/.claude/settings.json ~/.claude/settings.local.json 192.168.1.154:~/.claude/
-```
-
-Note the `SessionStart` hook in `settings.json` calls `lore`, which is not
-installed on devhost. It ends in `|| true`, so it fails silently rather than
-breaking sessions.
+is only a test fallback), and Claude also needs its five-hour window under it.
+A broker that is down, or a provider that needs login, gives that provider no
+capacity, so frontier work stays queued rather than running blind. Each scan
+logs `usage: claude 5h ..% / 7d ..%` and the codex figures.
 
 ## Shared skills
 
-Fleet workers get skills from one versioned Gitea repository,
-`yalt/fleet-skills` (one directory per skill, each with its `SKILL.md`, at the
-repository root). `deploy.sh` clones it to `~/agent-fleet/skills` on devhost, or
-fast-forwards an existing checkout, using devhost's own SSH key. Not the bot
-token: any repository the bot can see becomes a tracked fleet repository.
-`FLEET_SKILLS_REPO` overrides the clone URL for a deploy;
-`FLEET_SKILLS_DIR` overrides the checkout path the controller mounts
-(`fleet.settings.skills_dir`).
+Fleet workers can get skills from one versioned Git repository,
+`FLEET_SKILLS_REPO` in the install configuration (one directory per skill,
+each with its `SKILL.md`, at the repository root; empty for none). `deploy.sh`
+clones it to `~/agent-fleet/skills` on the host, or fast-forwards an existing
+checkout, using the host's own SSH key. Not the bot token: any repository the
+bot can see becomes a tracked fleet repository. `FLEET_SKILLS_DIR` overrides
+the checkout path the controller mounts (`fleet.settings.skills_dir`).
 
 Every worker mounts the checkout read-only:
 
@@ -431,242 +326,67 @@ mounts nothing: each launch logs `skills: no shared skills checkout at ...`
 and the worker starts without fleet skills. A failed clone or pull only warns,
 so it never stops a deploy.
 
-### Skills that come from AgentSkills
-
-Seven fleet skills are copies: their source of truth is the private GitHub
-repository `Citreum-LLC/AgentSkills`. They are `domain-modeling`,
-`failure-recipes`, `pre-landing-review`, `search-first`, `shared-code-audit`,
-`test-audit` and `writing-for-agents`, listed in `SKILLS` at the top of
-`bin/sync-fleet-skills`. Never edit these in `fleet-skills`; the next sync
-overwrites them. A change reaches workers this way:
-
-1. Edit the skill in AgentSkills, commit, and push to GitHub.
-2. From a clean, current AgentSkills checkout, run
-   `bin/sync-fleet-skills ~/path/to/AgentSkills --dry-run` to see the change,
-   then again without `--dry-run`. It clones `yalt/fleet-skills` into a
-   temporary directory, replaces each listed skill's directory with the version
-   committed at AgentSkills' HEAD (so deleted files go too), pushes a branch
-   `sync/agentskills-<commit>` and opens a pull request with `tea`. If
-   fleet-skills already matches it says so and opens nothing. It refuses when a
-   listed skill is missing from HEAD or has uncommitted files; other skills in
-   the checkout may be dirty and are never copied.
-3. Merge the fleet-skills pull request.
-4. Redeploy, or pull on devhost as below. `deploy.sh` fast-forwards
-   `~/agent-fleet/skills`, and workers see the new files.
-
-To send another AgentSkills skill to the fleet, check that it works headless
-(no questions to a person), add it to `SKILLS`, and run the sync.
-`FLEET_SKILLS_REPO` or `--fleet-skills` points the script at another clone URL.
-
-Skills that live only in fleet-skills: commit them there, push, and redeploy.
-To update the skills without a full deploy:
+Commit skills to that repository, push, and redeploy. To update them without a
+full deploy:
 
 ```sh
-ssh 192.168.1.154 git -C agent-fleet/skills pull --ff-only
+ssh $HOST git -C agent-fleet/skills pull --ff-only
 ```
 
 The mount is a live bind of the checkout, so running workers see the new
 files too; Claude Code watches `--add-dir` skills and reloads them, while
 OpenCode may only list a new skill to a worker started after the pull.
 
-## The 32K ceiling was never a VRAM limit
+Only give the fleet skills that work headless: a worker has no person to ask.
 
-Measured 2026-09-10, and it corrects an assumption this deployment was built on.
+### Skills copied from another repository
 
-`qwen3-coder:30b` at 32,768 context was **already spilling 1.40 GB onto the CPU**
-— `on_gpu=94%` — so every token had been crossing that boundary since the fleet
-started. The cause was not the model. A separate container, SlopSuite speaker
-inference (`/home/user/slop-suite/speaker-inference`), sat idle on mlbox holding
-**2.87 GB of VRAM** with 0% GPU utilisation.
+If some fleet skills are maintained in another skills repository, keep that
+one as their source of truth and never edit the copies in the fleet skills
+repository; `bin/sync-fleet-skills` overwrites them. The skills it copies are
+listed in `SKILLS` at the top of the script. A change reaches workers this way:
 
-KV cache costs a measured **57 KB per token** at f16, derived from the difference
-between an 8K and a 32K load (1.406 GB over 24,576 tokens).
+1. Edit the skill in the source repository, commit, and push.
+2. From a clean, current checkout of the source, run
+   `bin/sync-fleet-skills /path/to/source --dry-run` to see the change,
+   then again without `--dry-run`. It clones the fleet skills repository
+   (`--fleet-skills`, else `FLEET_SKILLS_REPO` from the environment or
+   `~/.config/vapula/client.env`) into a temporary directory, replaces each
+   listed skill's directory with the version committed at the source's HEAD
+   (so deleted files go too), pushes a branch `sync/agentskills-<commit>` and
+   opens a pull request with `tea`. If the fleet copy already matches it says
+   so and opens nothing. It refuses when a listed skill is missing from HEAD
+   or has uncommitted files; other skills in the checkout may be dirty and
+   are never copied.
+3. Merge that pull request.
+4. Redeploy, or pull on the host as above.
 
-That container is now behind the Traefik/Sablier gateway already running on mlbox
-for the other GPU services, so it stops when idle and wakes on request. Measured
-cold start: **15 seconds**, and 1 MiB of VRAM while stopped.
+To send another skill to the fleet, check that it works headless, add it to
+`SKILLS`, and run the sync.
 
-With the memory reclaimed:
+## The Gitea bot
 
-| context | before | after |
-|---|---|---|
-| 32,768 | 94% on GPU, spilling 1.40 GB | **100% on GPU** |
-| 49,152 | — | **100% on GPU** |
-| 65,536 | 82% on GPU | 93%, spills 1.71 GB |
-
-So **48K of fully resident context is available with no quantisation at all**, up
-from a 32K window that was partly on the CPU. That is a throughput win and a 50%
-context win from stopping an idle container, before any tuning.
-
-KV quantisation is the next step rather than the first one. At `q8_0` the cache
-costs roughly 28 KB per token instead of 57, which should bring 64K and beyond
-inside the card. It needs root on mlbox:
-
-```sh
-sudo mkdir -p /etc/systemd/system/ollama.service.d
-sudo tee /etc/systemd/system/ollama.service.d/kv-cache.conf <<'EOF'
-[Service]
-Environment="OLLAMA_FLASH_ATTENTION=1"
-Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
-Environment="OLLAMA_CONTEXT_LENGTH=49152"
-EOF
-sudo systemctl daemon-reload && sudo systemctl restart ollama
-```
-
-Verify after any change to context or model with `/api/ps`: if `size_vram` is
-less than `size`, the remainder is on the CPU and the setting is too aggressive.
-Ollama reports no warning when this happens.
-
-Once the window is larger, raise the context budget (under OpenHands this was
-`condenser.max_tokens`, above 22,000).
-Each condensation is an extra model call that summarises and discards detail, so
-fewer of them is both cheaper and less lossy.
-
-## Model choice, measured
-
-The default is `qwen3-coder:30b`. It was chosen in the first design conversation
-for being tool-capable without a thinking mode, and that choice went untested
-until 2026-09-10.
-
-Both models were given the identical issue — `title_case` mangling hyphens,
-apostrophes and already-uppercase text, four acceptance criteria — with the same
-prompt, condenser settings and iteration budget, run sequentially so they did not
-contend for the GPU.
-
-| | `qwen3-coder:30b` | `qwen3.6:27b` | `gpt-oss:20b` | `muse-glimmer` | `nemotron-3.5-lightning` |
-|---|---|---|---|---|---|
-| All four criteria met | yes | yes | yes | yes | yes |
-| Prompt tokens | 425,594 | **170,051** | 239,503 | 519,996 | 183,079 |
-| Completion tokens | 5,945 | 5,454 | **3,009** | 10,188 | 5,635 |
-| Wall clock | 2m20s | 2m59s | 1m09s | 4m58s | **0m59s** |
-| KV cache per token | 57 KB | not measured | ~2 KB | ~0 KB | ~7 KB |
-| Max fully resident context | ~48K | not measured | 131,072 | 131,072 | **524,288** |
-| VRAM at that context | 22.0 GB | — | **13.11 GB** | 16.70 GB | 22.40 GB |
-| Implementation | 20 lines, split-and-rejoin, `import re` inside the function | one line, `re.sub` with a lambda | character loop, plainly written | 22-line loop, left the docstring describing old behaviour | extracted a `_title_case_word` helper, docstring updated |
-
-`nemotron-3.5-lightning` (ggml-org Q4_0, 18 GB) is the pick: the fastest of the
-five, second-lowest prompt tokens, the only one that factored out a helper and
-kept its docstring honest, and **four times the resident context of anything
-else**. `gpt-oss:20b` remains the efficiency choice when VRAM is contended — it
-reaches 131K in 13.11 GB, where Nemotron needs 22.40 GB for 512K.
-
-Nemotron's ceiling on this card, measured: 524,288 fully resident at 22.40 GB;
-786,432 spills 1.94 GB; its full 1,048,576 spills 3.99 GB. Note 22.40 GB leaves
-almost nothing spare, so the speaker-inference container must stay asleep for
-that setting to hold.
-
-Getting it here was the interesting part. Ollama's own library ships no q4 build
-of this model — its smallest is 25.4 GB, which does not fit a 24 GB card — but
-`ollama pull hf.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0`
-takes the 18 GB community quant straight from Hugging Face into ollama, so no
-second runtime is needed.
-
-**Pull large models through ollama, not curl.** A `curl` of that same file
-averaged 2.4 MB/s and once sampled 0.4 MB/s; ollama pulled it at 59 MB/s. Single
-streams are not inherently slow here — four control samples ran 11-15 MB/s while
-contended — but one stream is stuck with whichever CDN endpoint it lands on,
-where a chunked download averages several. Check the rate of any large download
-within the first minute rather than assuming it is slow because it is big.
-
-`muse-glimmer` is the newest model here and carries the best published
-benchmarks — Meta cite SWE-Bench Verified 76.0 — and it still finished last on
-every efficiency measure in this loop while producing the same answer. Benchmarks
-measure single-shot patch generation; this stack runs long multi-turn tool loops,
-and the two do not rank models the same way. Worth retesting on harder issues,
-where raw capability should matter more than it does on a four-criterion bug fix.
-
-Correctness was verified independently against the four criteria rather than by
-trusting each agent's own test suite.
-
-Read it as a signal, not a verdict: one issue is one sample. But the direction is
-interesting. `qwen3.6` used **2.5x fewer prompt tokens** — fewer, better-aimed
-turns — and wrote the cleaner solution. It is slower per token, being dense where
-`qwen3-coder` is a mixture of experts, which is why it wins on tokens and loses on
-wall clock.
-
-Token efficiency matters here more than it looks: fewer tokens per task means
-less chance of hitting the 32K window that has already caused one silent
-truncation failure. Wall clock matters least of all for work nobody is waiting on.
-
-### Model architecture sets the context ceiling, not model size
-
-Measured KV cost per token, which is what actually decides how much context fits:
-
-| model | on disk | KV per token | max resident context |
-|---|---|---|---|
-| `qwen3-coder:30b` | 18.6 GB | 57 KB | ~48K |
-| `qwen3:14b` | 9.3 GB | **166 KB** | ~80K |
-| `gpt-oss:20b` | 13.8 GB | **2 KB** | **131,072** |
-
-The obvious assumption — that a smaller model leaves more room for context — is
-wrong. `qwen3:14b` is half the size of `qwen3-coder:30b` and its cache costs
-three times more per token, because dense attention with many key/value heads is
-what drives cache size, not parameter count.
-
-`gpt-oss:20b` uses sliding-window attention, so its cache is nearly free. At its
-full 131,072 context it occupies 13.11 GB and stays 100% on the GPU, leaving
-about 10 GB of the card unused. On that model the KV-quantisation question is
-moot, and so is the 32K ceiling that has caused every context failure here.
-
-That spare VRAM is also the first credible answer to the concurrency problem.
-With a cache this cheap, `OLLAMA_NUM_PARALLEL` can give several agent slots their
-own context without exhausting the card — the GPU still shares compute between
-them, so it is batching rather than true parallelism, but it is no longer the
-hard queue that one 30B model imposes.
-
-### qwen3.8:27b cannot run this loop
-
-Not a capability judgement — it fails structurally.
-
-```
-InternalServerError: OpenAIException - system message must be at the beginning
-```
-
-`qwen3.8` ships `RENDERER qwen3.8`, a compiled renderer that permits a system
-message only at position 0, and OpenHands inserts system reminders mid
-conversation. Every turn returns 500. A four-message probe isolates it: only
-`qwen3.8:27b` rejects a mid-conversation system message; `qwen3-coder:30b`,
-`qwen3.6:27b`, `qwen3:32b`, `gpt-oss:20b` and `qwen3:14b` all accept it.
-
-Known upstream: ollama issues
-[#17754](https://github.com/ollama/ollama/issues/17754) and
-[#17774](https://github.com/ollama/ollama/issues/17774). A Modelfile cannot fix
-it, because the constraint is in the compiled renderer and `TEMPLATE` is only
-`{{ .Prompt }}`. The known workaround is a proxy hop that merges every system
-message into one at position 0.
-
-## The Gitea testbed
-
-`yalt/agent-testbed` on <https://gitea.example>, private, seeded with a small
-Python package and three issues labelled `agent`.
-
-The agent authenticates as **`vapula-bot`**, a dedicated Gitea account added
-as a collaborator on that one repository. Its token lives on devhost at
-`~/.config/agent-fleet/gitea-token`; workers never receive it, and the
+The fleet authenticates to Gitea as a dedicated bot account (`vapula-bot`
+here), a write collaborator on each repository it works. `python3 -m
+vapula.bootstrap` sets it up (see the controller guide). Its token lives on the
+host at `~/.config/agent-fleet/gitea-token`; workers never receive it, and the
 controller pushes and opens pull requests itself.
 
-Gitea token scopes are per-category, not per-repository: `write:repository`
-grants access to every repo the account can see. A separate account added to one
-repo is the only way to actually scope an agent's reach, which is why the bot
-exists rather than a "repo-scoped" token.
+Gitea token scopes are per category, not per repository: `write:repository`
+grants access to every repository the account can see. A separate account
+added to chosen repositories is the only way to scope an agent's reach, which
+is why the bot exists rather than a "repo-scoped" token of yours.
 
-devhost also has `tea` 0.15.1 at `~/.local/bin/tea`, logged in as the bot:
-
-```sh
-tea issues --login bot --repo yalt/agent-testbed
-tea login add --name me --url https://gitea.example --token <your-token>
-```
-
-An ed25519 key for the devhost host user is at `~/.ssh/id_ed25519`, with
-`~/.ssh/config` mapping `gitea.example` to `git@` with that key. It is a host
-key, not available inside worker containers.
+The host's own SSH key (`~/.ssh/id_ed25519`) is for the host's Git access, such
+as the skills checkout. It is a host key, never available inside worker
+containers.
 
 ## The fleet scanner
 
-`agent-fleet-scan.py` finds unclaimed issues across every repository the bot
-collaborates on, claims them, and starts one worker per issue through
-`fleet/launch.py`. The architecture and its reasoning are in
-[design.md](design.md).
+`agent-fleet-scan.py` finds `agent`-labelled issues across every repository
+the bot can push to, projects them into its Beads queue, claims ready work and
+starts one worker per bead through `fleet/launch.py`. The architecture and its
+reasoning are in [design.md](design.md).
 
 It runs from the user timer `agent-fleet-scan.timer` (every 15 minutes) as
 `~/agent-fleet/controller/agent-fleet-scan.py --max-spawn 1 --token-stdin`.
@@ -675,41 +395,15 @@ each worker's outcome, verify the candidate in a networkless verifier and open
 the pull request. Each scan also reaps orphan workers and stale verifier
 containers.
 
-```sh
-# by hand, on the host
-cd ~/agent-fleet/controller
-python3 agent-fleet-scan.py --dry-run --token-stdin < ~/.config/agent-fleet/gitea-token
-```
-
-History: from 2026-09-10 until the Canvas retirement the scan ran as a Canvas
-automation ("Agent fleet scan", cron `*/15`), and idle runs deleted their own
-conversations. The timer was the original implementation and is again the only
-scheduler.
-
 **Gitea's label filter is not a guarantee.** `GET /issues?labels=agent` returns
-**every** open issue when the repository does not define that label. On
-2026-09-10 that put all of Weltbon into scope the moment the bot was added, and
-the scan claimed a real issue before it was caught. `open_issues()` now verifies
-the repository defines the label and that each issue carries it; the server-side
-filter is treated as an optimisation only.
+**every** open issue when the repository does not define that label, so adding
+the bot to a repository without the label would put all of its issues in
+scope. `open_issues()` verifies the repository defines the label and that each
+issue carries it; the server-side filter is treated as an optimisation only.
 
-First fleet run, 2026-09-10 (Canvas era): three issues claimed across two repositories and
-worked concurrently, all three producing correct pull requests.
-
-| Issue | Task | Result |
-|---|---|---|
-| `agent-testbed#2` | add `slugify` | implemented plus 9 assertions, 4 tests pass |
-| `agent-testbed#3` | add `--json` to the CLI | correct output both with and without the flag, 3 tests pass |
-| `agent-testbed-2#1` | `mean([])` raises | guarded, 3 tests pass |
-
-Every one wrote the tests its issue asked for, none committed `__pycache__` once
-a `.gitignore` existed, and a second scan run immediately afterwards claimed
-nothing. Note what changed between this and the first failed attempt: compression
-off, and the condenser triggering on tokens.
-
-**To track another repository, add `vapula-bot` as a collaborator on it.**
-There is no list to edit. Access and ownership are the same fact, so they cannot
-drift apart. Removing the collaborator stops the tracking.
+**To track another repository, add `vapula-bot` as a write collaborator on
+it.** There is no list to edit. Access and ownership are the same fact, so they
+cannot drift apart. Removing the collaborator stops the tracking.
 
 Issues are only picked up when labelled `agent`, so a repository being tracked
 does not mean every issue in it gets worked.
@@ -731,8 +425,8 @@ them:
 
 ```json
 "fleet": {"max_direct_workers": 2, "usage_threshold": 70,
-          "local_endpoint": "http://192.168.1.174:8080/v1",
-          "trusted_labelers": ["purpleteam-bot"],
+          "local_endpoint": "http://model-host.example.net:8080/v1",
+          "trusted_labelers": ["review-bot"],
           "repo_trusted_labelers": {"acme/tools": ["dev-login"]}}
 ```
 
@@ -743,7 +437,7 @@ the scanner falls back to the last good copy, as for any other settings error.
 A repository's own `.fleet.json` can no longer add labelers, because anyone
 who can push to the repository could add themselves. A `.fleet.json` that
 still sets `trusted_labelers` is ignored, and each scan logs once
-`<repo>: .fleet.json trusted_labelers is ignored; set it as fleet.repo_trusted_labelers in devhost's fleet-settings.json instead`.
+`<repo>: .fleet.json trusted_labelers is ignored; set it as fleet.repo_trusted_labelers in ... fleet-settings.json instead`.
 Move those logins into `fleet.repo_trusted_labelers` and delete the key from
 the repository.
 
@@ -787,26 +481,26 @@ The fleet's own comments come before the re-label they ask for, so they never
 block it.
 
 **Known risk: grandfathered beads.** The check gates new pickups only. An issue
-that already had a bead before 2026-10-12, whoever labelled it, keeps running
-and is never re-checked. None was open when the check shipped, so there is no
-sweep; if one turns up, close its bead by hand or remove its `agent` label.
+that already had a bead before the check existed, whoever labelled it, keeps
+running and is never re-checked; there is no sweep. If one turns up, close its
+bead by hand or remove its `agent` label.
 
 The shared beads server intake is not covered: a repository enrolled for bead
 intake runs whatever ready beads its database holds, so write access to that
 database is the trust boundary there. The fleet only attaches to databases
 `beads-enroll` made: a `.fleet.json` naming one the server lacks is skipped and
-alerted each scan, never created (vap-uusz; see [beads.md](beads.md)). Design and limits:
+alerted each scan, never created (see [beads.md](beads.md)). Design and limits:
 [design.md](design.md#who-may-start-work-trusted-labelers).
 
-The claim is the Gitea assignment. A second scan while agents are running skips
-everything already assigned, which was verified by running the scan twice back to
-back. Assigned issues with no pull request and no movement for 45 minutes are
-treated as abandoned and released.
+The claim is the bead's, taken with `bd ready --claim` in the scanner's queue,
+so a second scan while workers run skips everything already in progress. A
+worker that dies or ends without a usable candidate hands its bead back as a
+failed attempt; see [design.md](design.md#failure-handling).
 
-The spawn cap is 1 per scan (`--max-spawn 1`; it was 2 under Canvas), and that
-is a hardware limit rather than caution: mlbox has one RTX 4090, `qwen3-coder:30b` fills 20.7 GiB of its 24 GiB, and ollama
-serialises everything else. More agents produce a queue, not throughput. An
-API-backed fleet has no such ceiling.
+The scanner starts at most one worker per scan (`--max-spawn 1` in the
+shipped unit). Workers outlive the scan, so several can run at once; raise the
+cap only as far as your local model server's slots allow (frontier tiers are
+bounded by the usage gate instead).
 
 ### Bot access on the owner's new repositories
 
@@ -816,7 +510,7 @@ in the `bot-access` phase, after the bot's login is read and before the scan
 lists tracked repositories, so a repository granted there is tracked by the
 same scan. Gitea personal repositories share only through per-repository
 collaborators and the bot cannot add itself, so this step uses a separate
-**owner token** at `~/.config/agent-fleet/owner-gitea-token` on devhost. It
+**owner token** at `~/.config/agent-fleet/owner-gitea-token` on the host. It
 does nothing else.
 
 What it does:
@@ -830,11 +524,10 @@ What it does:
   `GET /repos/{owner}/{repo}/collaborators/{bot}` returns 404, or, when that
   check is not decisive, `.../permission` says `none`. Then it sends
   `PUT /repos/{owner}/{repo}/collaborators/{bot}` with `{"permission": "write"}`.
-  **It never changes an existing permission.** `yalt/Vapula` and
-  `yalt/3D_Models` are deliberately read-only, and stay that way even when
-  taken off the skip list.
-- Logs each grant as `bot access: granted vapula-bot write on yalt/<repo>`. A
-  dry run logs `would grant` and writes nothing.
+  **It never changes an existing permission.** A repository where you gave the
+  bot read access on purpose stays read-only, on the skip list or not.
+- Logs each grant as `bot access: granted vapula-bot write on example-owner/<repo>`.
+  A dry run logs `would grant` and writes nothing.
 - Has limits: at most 10 grants per scan, a 15 s timeout on each call, and a
   45 s budget for the whole step, checked between calls. Anything left over
   is picked up by the next scan.
@@ -849,24 +542,25 @@ scan.
 
 The skip list is `fleet.bot_grant_skip` in
 `~/.config/agent-fleet/fleet-settings.json`, a list of `owner/repo` names
-matched without case. When it is absent, the default is
-`["yalt/Vapula", "yalt/3D_Models"]`. A list in the file replaces the default,
-so keep those two in it, and `[]` skips nothing. The settings page does not
-edit it; edit the file, and a later save from the page keeps it:
+matched without case. It is empty by default, so every eligible repository is
+granted. List the repositories the bot must never get write access to, such
+as private notes or a repository you want only read access on, and keep it
+there before you create the owner token. The settings page does not edit it;
+edit the file, and a later save from the page keeps it:
 
 ```json
 "fleet": {"max_direct_workers": 2, "usage_threshold": 70,
-          "local_endpoint": "http://192.168.1.174:8080/v1",
-          "bot_grant_skip": ["yalt/Vapula", "yalt/3D_Models", "yalt/private-notes"]}
+          "local_endpoint": "http://model-host.example.net:8080/v1",
+          "bot_grant_skip": ["example-owner/private-notes", "example-owner/website"]}
 ```
 
 **Creating the owner token.** The owner does this once; `deploy.sh` never
 creates it. Signed in to Gitea as the owner, open Settings → Applications.
 Generate a token with the scopes `write:repository` and `read:user`, then save
-it on devhost:
+it on the host:
 
 ```sh
-ssh yalt@192.168.1.154 'umask 077; mkdir -p ~/.config/agent-fleet; \
+ssh $HOST 'umask 077; mkdir -p ~/.config/agent-fleet; \
     cat > ~/.config/agent-fleet/owner-gitea-token; chmod 600 ~/.config/agent-fleet/owner-gitea-token'
 # paste the token, then Ctrl-D
 ```
@@ -891,7 +585,7 @@ not acted on**: there is no single owner login, and the scan log says so.
 For "remove", the worker records what users lose as `users_lose` in its
 outcome file (status `removed`). The change is refused until it does. The list
 is kept in bead metadata (`maintenance_users_lose`) and in the worker's final
-report. It does not reach the PR body yet (vap-cxyn.21).
+report. It does not reach the PR body yet.
 
 For "fork", the controller creates the fork on Forgejo under the owner's
 account before the worker starts. It names it `<owner>/<upstream-repo>`, or
@@ -905,17 +599,21 @@ the reason, as do three failed attempts in a row.
 
 Forgejo does not let one user create repositories in another user's namespace,
 so this needs **the owner's own token** at `~/.config/vapula/fork-token` on
-devhost. It does exactly two things: the migrate call, and adding the bot as a
+the host. It does exactly two things: the migrate call, and adding the bot as a
 write collaborator on the fork. Everything else uses the bot's token.
 `deploy.sh` never creates it. With no token, the bead is marked `agent-stuck`
 with a reason pointing here. The fleet never falls back to another token. The
 owner mints it once, with repository write scope:
 
 ```sh
-ssh 192.168.1.112 'docker exec -u git gitea gitea admin user generate-access-token \
-    --username <owner> --token-name vapula-fork --scopes write:repository --raw' \
-  | ssh yalt@192.168.1.154 'umask 077; mkdir -p ~/.config/vapula; cat > ~/.config/vapula/fork-token'
+ssh gitea.example.net 'docker exec -u git gitea gitea admin user generate-access-token \
+    --username example-owner --token-name vapula-fork --scopes write:repository --raw' \
+  | ssh $HOST 'umask 077; mkdir -p ~/.config/vapula; cat > ~/.config/vapula/fork-token'
 ```
+
+That runs the Gitea CLI inside a Gitea container named `gitea`; adjust it to
+how your Gitea runs, or generate the token in the web UI (Settings,
+Applications) with the same scope and save it to the same file.
 
 Then remove `agent-stuck` from the bead. The next scan creates the fork.
 
@@ -1070,7 +768,7 @@ named `<job>-lead<n>`, `<job>-<piece>-build<n>`, `<job>-<piece>-review<n>` and
   every piece with its state, note, PR and review notes, earlier final reviews,
   the checkpoints that woke it and the limits left. The lead writes
   `.fleet-lead.json`, a list of actions (`say`, `read_repos`, `ask_repo`,
-  `add_pieces`, `reassign`, `cancel_pieces`, `final_review`, `done`). The
+  `add_pieces`, `reassign`, `cancel_pieces`, `final_review`, `done`).
   Vapula validates the whole batch and removes the file; an invalid batch is
   refused whole and the lead is told why. `done` is refused unless a final
   review approved after the last merge. The first repository is the workspace
@@ -1085,8 +783,7 @@ named `<job>-lead<n>`, `<job>-<piece>-build<n>`, `<job>-<piece>-review<n>` and
 
 Once an hour Vapula removes the workspaces, trusted `-controller` copies and
 side files (`.pr-body.md`, `.bead*.json`, ...) of every chat and team job that
-ended `merged` or `failed` more than 7 days ago (`engine.WORKSPACE_RETENTION`,
-vap-nf4a). The chat or job, its messages and its history stay; Delete still
+ended `merged` or `failed` more than 7 days ago (`engine.WORKSPACE_RETENTION`). The chat or job, its messages and its history stay; Delete still
 forgets it. A `stalled` or `stopped` one can be retried, so its workspaces stay
 until it is deleted. Nothing is removed while one of its workers runs, a
 verification runs in one of its checkouts, or the controller still owes it
@@ -1104,7 +801,7 @@ request into the integration branch, then waits for CI. A green PR is merged
 by Vapula (or by the scanner, which may get there first). A PR whose
 merge conflicts is closed and the piece rebuilt on the new integration branch,
 once; a second conflict sticks it. Nothing reaches the default branch from a
-team job; merging integration into it is yours. When the job finishes, the
+team job; merging integration into it is yours. When the job finishes,
 Vapula opens a pull request from each repository's integration branch into
 its default branch, if the integration branch is ahead, listing the job's
 epics, pieces and their pull requests with the completion summary. An open one
@@ -1151,7 +848,7 @@ lost piece.
 
 ### Known gaps
 
-- There is no Stop or Delete for chats or jobs yet (bead vap-9ci). A job you no
+- There is no Stop or Delete for chats or jobs yet. A job you no
   longer want can only be left in `needs-you` or `merged`; archiving its lead
   parks it in `needs-you`, and open PRs and branches must be closed by hand.
 - A restart keeps merged pieces. Fleet workers keep running and are watched
@@ -1160,9 +857,9 @@ lost piece.
 
 ## Live-check sandbox (Sysbox)
 
-Live checks (maintenance upkeep spec, "The live check") run a repository's
+Live checks run a repository's
 scenario inside a Docker-in-Docker container with its own engine, never
-against devhost's real Docker socket. That container runs under the Sysbox
+against the host's real Docker socket. That container runs under the Sysbox
 runtime, so the inner `dockerd` works without `--privileged`. Sysbox is
 registered as an extra runtime, `sysbox-runc`. Docker's default runtime stays
 `runc`, so workers and every other container run as before.
@@ -1170,8 +867,8 @@ registered as an extra runtime, `sysbox-runc`. Docker's default runtime stays
 `deploy.sh` installs it as its last step with `scripts/sysbox-install.sh`
 (sysbox-ce 0.7.1, the `.deb` from the GitHub release, checked against a
 pinned sha256). Once `docker info` lists `sysbox-runc`, the step does nothing.
-It skips with a warning, and leaves the deploy and devhost as they were, when
-less than 5 GB is free under `/var/lib/docker` (vap-74wp) or the download
+It skips with a warning, and leaves the deploy and the host as they were, when
+less than 5 GB is free under `/var/lib/docker` or the download
 fails. A failed install or verification fails the deploy.
 
 The package's own installer would add `"bip": "172.20.0.1/16"` and a
@@ -1218,16 +915,3 @@ The controller refuses a scenario candidate whose script is at the repository
 root or in a directory that already holds other repository files, and sends it back
 to the worker for repair with the reason. An owner writing the scenario by hand
 should follow the same rule.
-
-## Open items
-
-- A/B `--lossless` and `--protect-tool-results` against passthrough on the same
-  issue, and re-enable compression only if a mode measurably beats 199,421
-  prompt tokens per completed task.
-- Confirm both services come back after an actual devhost reboot.
-- Teach the agent to add a `.gitignore` habit: both runs committed `__pycache__`
-  until one was added to the repo.
-- Work issues 2 and 3 to see whether the local model handles a feature request as
-  well as it handled a one-line bug fix.
-- Consider adding the Anthropic path as a second backend. `OPENAI_TARGET_API_URL`
-  and one allowlist entry are all that separates the two.
