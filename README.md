@@ -16,12 +16,17 @@ Canvas and its agent server were retired in October 2026.
 ## Install from a clone
 
 The [controller installation guide](controller/README.md#install-from-a-public-clone)
-starts with a clean Debian 12 amd64 host, a Gitea account for the fleet, and
-an OpenAI-compatible local model endpoint. It covers the host tools and
-network, `install.env`, first deploy and credential bootstrap, a local job and
-scanner smoke test, upgrades, backups, and troubleshooting. Choose a
-loopback-only UI or an HTTPS reverse proxy; the existing devhost LAN profile is
-for upgrades only. Optional services are listed separately.
+starts with a clean Debian 12 amd64 host, your own Gitea (1.20 or newer), and
+an OpenAI-compatible model server that worker containers can reach. You also
+need Docker, `uv`, Beads `bd` 1.3 or newer on the host, Node.js 22.12 or newer
+on the machine you deploy from, and passwordless `sudo` for the host account;
+the guide lists each one and the exact sudo commands. It then covers the
+network, `install.env`, first deploy, setting up the Gitea bot with
+`python3 -m vapula.bootstrap`, a local job and scanner smoke test, upgrades,
+backups, and troubleshooting. Choose a loopback-only UI or an HTTPS reverse
+proxy; the existing devhost LAN profile is for upgrades only. Frontier
+subscriptions and the shared Beads server are optional and described
+separately.
 
 ## A typical task
 
@@ -47,10 +52,11 @@ successful jobs.
 | Web app | Start direct or team jobs, view agent conversations and team progress, steer jobs, and manage agents and fleet settings. |
 | [Job API and MCP](controller/docs/job-api.md) | Let another service or coding assistant submit, follow, message, and stop jobs with a scoped client token. The Streamable HTTP MCP endpoint is `POST /mcp` on Vapula's port; it exposes tools such as `submit_job`, `job_status`, `wait_for_job`, and `list_agents`. |
 | Repository scanner | Finds trusted Gitea issues marked `agent`, projects them into the fleet's Beads queue, claims ready work, and launches ticket workers. |
-| Shared Beads | For repositories explicitly enrolled with the Beads server, the scanner can also claim ready beads directly. Labels can hand work to a named agent or standing team. Enrollment is per repository; Vapula does not enroll every repository automatically. |
+| Shared Beads (optional) | For repositories explicitly enrolled with the Beads server, the scanner can also claim ready beads directly. Labels can hand work to a named agent or standing team. Enrollment is per repository; Vapula does not enroll every repository automatically. |
 
-The shared Beads server lets an enrolled repository's work be seen from a
-workstation and by the fleet. A team can receive loose beads as well as an
+The shared Beads server is optional; without it the scanner keeps its own
+local queue. When installed, it lets an enrolled repository's work be seen
+from a workstation and by the fleet. A team can receive loose beads as well as an
 epic whose children have dependencies; it does not require every task to fit
 one rigid team plan.
 
