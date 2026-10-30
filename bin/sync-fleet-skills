@@ -5,12 +5,16 @@
     sync-fleet-skills ~/Projects/AgentSkills --dry-run   # shows what would change
 
 Citreum-LLC/AgentSkills is the source of truth for the skills listed in
-SKILLS below; yalt/fleet-skills is the copy deploy.sh puts on devhost. This
-clones fleet-skills (FLEET_SKILLS_REPO, or --fleet-skills) into a temporary
-directory, replaces each listed skill's directory with the version committed
+SKILLS below; fleet-skills is the copy deploy.sh puts on the Vapula server.
+This clones fleet-skills (--fleet-skills, else FLEET_SKILLS_REPO from the
+environment or ~/.config/vapula/client.env; there is no default) into a
+temporary directory, replaces each listed skill's directory with the version committed
 at the AgentSkills checkout's HEAD (so deleted files go too), and, if anything
 changed, commits on a new branch, pushes it and opens a pull request with tea
-(TEA_BIN overrides the binary). Nothing changed: it says so and exits 0.
+(TEA_BIN overrides the binary) on the
+Gitea repository the clone URL names (git@host:owner/name.git,
+ssh://git@host/owner/name.git or https://host/owner/name.git;
+FLEET_SKILLS_GITEA_REPO=owner/name overrides it, as a local path needs). Nothing changed: it says so and exits 0.
 
 It refuses when a listed skill is missing from AgentSkills' HEAD, or has
 uncommitted or untracked files there; other skills in the checkout may be
@@ -23,6 +27,7 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,13 +46,55 @@ SKILLS = (
     "test-audit",
     "writing-for-agents",
 )
-DEFAULT_REPO = "git@gitea.example:yalt/fleet-skills.git"
-GITEA_REPO = "yalt/fleet-skills"
 BASE = "main"
+# owner/name in git@host:owner/name.git, ssh://git@host/owner/name.git, https://host/owner/name.git.
+GITEA_URL = re.compile(r"(?:[^@/:]+@[^/:]+:|ssh://[^/]+/|https?://[^/]+/)"
+                       r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?")
 
 
 class SyncError(Exception):
     pass
+
+
+def client_setting(name, default=""):
+    """$NAME if set and non-empty, else the client config's NAME, else *default*.
+
+    The client config is $VAPULA_CLIENT_CONFIG, else ~/.config/vapula/client.env:
+    NAME=value lines, the last one winning; blank and # lines are skipped, values
+    are stripped, an empty value is unset, and a missing file gives nothing.
+    Matches bridge.client_setting in adapters/coordination-bridge/bridge.py;
+    the copies are kept in step by hand.
+    """
+    value = os.environ.get(name)
+    if value:
+        return value
+    found = ""
+    path = Path(os.environ.get("VAPULA_CLIENT_CONFIG") or "~/.config/vapula/client.env").expanduser()
+    try:
+        lines = path.read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        lines = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, rest = line.partition("=")
+        if key.strip() == name:
+            found = rest.strip()
+    return found or default
+
+
+
+def gitea_repo(url: str) -> str:
+    """The Gitea owner/name tea opens the PR on: FLEET_SKILLS_GITEA_REPO, else from *url*."""
+    override = client_setting("FLEET_SKILLS_GITEA_REPO")
+    if override:
+        return override
+    match = GITEA_URL.fullmatch(url)
+    if not match:
+        raise SyncError(f"cannot tell the Gitea repository from {url}; "
+                        "set FLEET_SKILLS_GITEA_REPO=owner/name")
+    return match.group(1)
 
 
 def git(*args, cwd, check=True, binary=False):
@@ -93,7 +140,7 @@ def stage(target: Path, skills) -> str:
     return git("diff", "--cached", "--stat", cwd=target).strip()
 
 
-def open_pr(target: Path, commit: str, subject: str, summary: str) -> None:
+def open_pr(target: Path, commit: str, subject: str, summary: str, repo: str) -> None:
     branch = f"sync/agentskills-{commit[:12]}"
     title = f"Sync skills from AgentSkills {commit[:12]}"
     git("switch", "-c", branch, cwd=target)
@@ -103,9 +150,9 @@ def open_pr(target: Path, commit: str, subject: str, summary: str) -> None:
     description = (f"Copies the fleet's skills from Citreum-LLC/AgentSkills at `{commit}` "
                    f"({subject}).\n\n```\n{summary}\n```\n\n"
                    "Made by Vapula `bin/sync-fleet-skills`. After merging, redeploy (or "
-                   "`git -C ~/agent-fleet/skills pull --ff-only` on devhost).")
+                   "`git -C ~/agent-fleet/skills pull --ff-only` on the Vapula server).")
     tea = os.environ.get("TEA_BIN", "tea")
-    result = subprocess.run([tea, "pulls", "create", "--repo", GITEA_REPO, "--base", BASE,
+    result = subprocess.run([tea, "pulls", "create", "--repo", repo, "--base", BASE,
                              "--head", branch, "--title", title, "--description", description],
                             cwd=target, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if result.returncode != 0:
@@ -115,6 +162,7 @@ def open_pr(target: Path, commit: str, subject: str, summary: str) -> None:
 
 def sync(source: Path, repo: str, dry_run: bool, skills=SKILLS) -> int:
     commit = check_source(source, skills)
+    pr_repo = None if dry_run else gitea_repo(repo)
     subject = git("log", "-1", "--format=%s", commit, cwd=source).strip()
     with tempfile.TemporaryDirectory(prefix="fleet-skills-") as tmp:
         target = Path(tmp) / "fleet-skills"
@@ -128,7 +176,7 @@ def sync(source: Path, repo: str, dry_run: bool, skills=SKILLS) -> int:
         if dry_run:
             print("dry run: no branch, commit or PR made")
             return 0
-        open_pr(target, commit, subject, summary)
+        open_pr(target, commit, subject, summary, pr_repo)
     return 0
 
 
@@ -136,10 +184,15 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("agentskills", type=Path, help="a checkout of Citreum-LLC/AgentSkills")
-    parser.add_argument("--fleet-skills", default=os.environ.get("FLEET_SKILLS_REPO", DEFAULT_REPO),
-                        help=f"fleet-skills clone URL or path (default {DEFAULT_REPO})")
+    parser.add_argument("--fleet-skills", default=client_setting("FLEET_SKILLS_REPO"),
+                        help="fleet-skills clone URL or path (default: FLEET_SKILLS_REPO from the "
+                             "environment or ~/.config/vapula/client.env)")
     parser.add_argument("--dry-run", action="store_true", help="print the change summary only")
     args = parser.parse_args(argv)
+    if not args.fleet_skills:
+        print("sync-fleet-skills: no fleet-skills repository: pass --fleet-skills, set "
+              "FLEET_SKILLS_REPO or add it to ~/.config/vapula/client.env", file=sys.stderr)
+        return 2
     try:
         return sync(args.agentskills.resolve(), args.fleet_skills, args.dry_run)
     except SyncError as exc:

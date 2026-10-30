@@ -22,6 +22,10 @@ half-written or empty file would break live sessions. Hence, in order:
 
 Unchanged files are left alone and reported as unchanged. --dry-run validates
 and reports but writes nothing in the targets.
+
+The installed code reads VAPULA_URL, VAPULA_GITEA_HOST and BEADS_OWNER from
+the environment or ~/.config/vapula/client.env, never the server's install.env;
+see "Client settings" in adapters/coordination-bridge/README.md.
 """
 import argparse
 import datetime

@@ -2,7 +2,7 @@
 """fleet-handoff-mcp: fleet-handoff as a local stdio MCP server for coding agents.
 
 Handing a project to the fleet touches the local clone and its credentials, so
-it runs on the owner's machine, beside the clone, not on devhost. Register it
+it runs on the owner's machine, beside the clone, not on the Vapula server. Register it
 with a coding agent, for example Claude Code:
 
     claude mcp add fleet-handoff -- /path/to/Vapula/bin/fleet-handoff-mcp

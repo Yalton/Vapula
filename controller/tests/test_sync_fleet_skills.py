@@ -20,6 +20,9 @@ GIT_ENV = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    # Never the developer's real ~/.config/vapula/client.env.
+    "VAPULA_CLIENT_CONFIG": "/nonexistent/vapula-tests/client.env",
+    "FLEET_SKILLS_REPO": "", "FLEET_SKILLS_GITEA_REPO": "example-owner/fleet-skills",
 }
 
 
@@ -83,7 +86,7 @@ class SyncTests(unittest.TestCase):
         tea.write_text(textwrap.dedent(f"""\
             #!/bin/sh
             printf '%s\\n' "$@" > {self.tea_log}
-            echo "https://gitea.example/yalt/fleet-skills/pulls/9"
+            echo "https://gitea.example/example-owner/fleet-skills/pulls/9"
         """))
         tea.chmod(0o755)
         self.tea = str(tea)
@@ -124,7 +127,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(git(self.remote, "show", f"{branch}:alpha/SKILL.md"), "alpha v2\n")
         self.assertIn(head, git(self.remote, "log", "-1", "--format=%B", branch))
         tea_args = self.tea_log.read_text().split("\n")
-        self.assertEqual(tea_args[:8], ["pulls", "create", "--repo", "yalt/fleet-skills",
+        self.assertEqual(tea_args[:8], ["pulls", "create", "--repo", "example-owner/fleet-skills",
                                         "--base", "main", "--head", branch])
 
     def test_nothing_to_do_when_fleet_skills_already_matches(self):
@@ -168,6 +171,53 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("not committed in AgentSkills", result.stderr)
         self.assertIn("pre-landing-review", result.stderr)
+
+    def test_without_a_gitea_repository_nothing_is_pushed(self):
+        with mock.patch.dict(os.environ, {"FLEET_SKILLS_GITEA_REPO": ""}):
+            rc, _, err = self.sync()
+        self.assertEqual(rc, 1)
+        self.assertIn("FLEET_SKILLS_GITEA_REPO", err)
+        self.assertEqual(self.remote_branches(), ["main"])
+
+    def test_cli_needs_a_fleet_skills_repository(self):
+        result = subprocess.run([sys.executable, str(SCRIPT), str(self.source), "--dry-run"], text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("FLEET_SKILLS_REPO", result.stderr)
+        self.assertIn("client.env", result.stderr)
+
+    def test_cli_reads_fleet_skills_repo_from_client_env(self):
+        config = self.tmp / "client.env"
+        config.write_text(f"# fleet\nFLEET_SKILLS_REPO = {self.remote}\n")
+        with mock.patch.dict(os.environ, {"VAPULA_CLIENT_CONFIG": str(config)}):
+            result = subprocess.run([sys.executable, str(SCRIPT), str(self.source), "--dry-run"], text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 1)  # It got as far as the real skill list.
+        self.assertIn("not committed in AgentSkills", result.stderr)
+
+
+class GiteaRepoTests(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ, {"VAPULA_CLIENT_CONFIG": "/nonexistent/vapula-tests/client.env",
+                                           "FLEET_SKILLS_GITEA_REPO": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.mod = load()
+
+    def test_owner_and_name_come_from_the_clone_url(self):
+        for url in ("git@gitea.example.net:example-owner/fleet-skills.git",
+                    "git@gitea.example.net:example-owner/fleet-skills",
+                    "ssh://git@gitea.example.net/example-owner/fleet-skills.git",
+                    "ssh://git@gitea.example.net:2222/example-owner/fleet-skills",
+                    "https://gitea.example.net/example-owner/fleet-skills.git",
+                    "https://gitea.example.net/example-owner/fleet-skills/"):
+            self.assertEqual(self.mod.gitea_repo(url), "example-owner/fleet-skills", url)
+
+    def test_a_local_path_needs_the_override(self):
+        with self.assertRaisesRegex(self.mod.SyncError, "FLEET_SKILLS_GITEA_REPO"):
+            self.mod.gitea_repo("/srv/git/fleet-skills.git")
+        with mock.patch.dict(os.environ, {"FLEET_SKILLS_GITEA_REPO": "other/skills"}):
+            self.assertEqual(self.mod.gitea_repo("/srv/git/fleet-skills.git"), "other/skills")
 
 
 if __name__ == "__main__":

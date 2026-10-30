@@ -256,10 +256,23 @@ class EnrollTests(unittest.TestCase):
         self.assertTrue((self.clone / ".beads" / "embeddeddolt").is_dir())
         self.assertEqual(self.kept(), [])
 
-    def test_enroll_defaults_to_the_devbox_server(self):
+    def test_enroll_has_no_built_in_server_and_refuses_without_one(self):
         text = (BIN / "beads-enroll").read_text()
-        self.assertIn("192.168.1.154", text)
         self.assertIn("3307", text)
+        result = self.enroll(BEADS_SERVER_HOST="", VAPULA_CLIENT_CONFIG=str(self.clone / "none.env"))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("set BEADS_SERVER_HOST or add it to ~/.config/vapula/client.env", result.stderr)
+        self.assertEqual(len(result.stderr.strip().splitlines()), 1)
+        self.assertFalse(self.log.exists())
+        self.assertTrue((self.clone / ".beads" / "embeddeddolt").is_dir())
+
+    def test_enroll_reads_the_server_from_client_env(self):
+        config = self.clone.parent / "client.env"
+        config.write_text("# client\nBEADS_SERVER_HOST=10.9.9.9\nBEADS_SERVER_HOST = 127.0.0.1 \n")
+        self.write_credentials()
+        result = self.enroll(BEADS_SERVER_HOST="", VAPULA_CLIENT_CONFIG=str(config))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("enrolled: vap", result.stdout)
 
     def test_enroll_refuses_a_bad_prefix(self):
         result = subprocess.run([str(BIN / "beads-enroll"), "Bad Prefix"], capture_output=True, text=True)
@@ -630,9 +643,8 @@ class InitTests(unittest.TestCase):
 
     def init(self, *args, **extra):
         env = {**os.environ, "BD_BIN": str(self.fake_bd), "BEADS_ENROLL": str(self.fake_enroll),
-               "FAKE_LOG": str(self.log), **extra}
-        env.pop("VAPULA_GITEA_HOST", None)
-        env.pop("BEADS_OWNER", None)
+               "FAKE_LOG": str(self.log), "VAPULA_GITEA_HOST": "gitea.example.net",
+               "BEADS_OWNER": "example-owner", **extra}
         return subprocess.run([str(BIN / "beads-init"), *args], cwd=self.clone / "sub", env=env,
                               capture_output=True, text=True)
 
@@ -640,8 +652,8 @@ class InitTests(unittest.TestCase):
         return self.log.read_text().splitlines() if self.log.exists() else []
 
     def test_owner_gitea_repo_is_enrolled_from_the_clone_root(self):
-        for url in ("git@gitea.example:yalt/Foo.git", "ssh://git@gitea.example/yalt/Foo.git",
-                    "https://gitea.example/yalt/Foo"):
+        for url in ("git@gitea.example.net:example-owner/Foo.git", "ssh://git@gitea.example.net/example-owner/Foo.git",
+                    "https://gitea.example.net/example-owner/Foo"):
             with self.subTest(url=url):
                 subprocess.run(["git", "-C", str(self.clone), "remote", "remove", "origin"],
                                capture_output=True)
@@ -652,8 +664,8 @@ class InitTests(unittest.TestCase):
                 self.assertEqual(self.calls(), [f"enroll foo in {self.clone.resolve()}"])
 
     def test_other_repos_get_a_plain_bd_init_and_never_the_server(self):
-        for url in ("git@github.com:yalt/Foo.git", "git@gitea.example:someone/Foo.git",
-                    "https://gitea.example/yaltx/Foo.git", None):
+        for url in ("git@github.com:example-owner/Foo.git", "git@gitea.example.net:someone/Foo.git",
+                    "https://gitea.example.net/example-ownerx/Foo.git", None):
             with self.subTest(url=url):
                 subprocess.run(["git", "-C", str(self.clone), "remote", "remove", "origin"],
                                capture_output=True)
@@ -665,7 +677,7 @@ class InitTests(unittest.TestCase):
                 self.assertEqual(self.calls(), ["bd init --prefix foo --stealth"])
 
     def test_owner_repo_refuses_bd_init_arguments_and_a_bad_prefix(self):
-        self.origin("git@gitea.example:yalt/Foo.git")
+        self.origin("git@gitea.example.net:example-owner/Foo.git")
         for args in (("foo", "--stealth"), ("foo", "--database"), ("foo", "--database="),
                      ("foo", "--database", "x", "--stealth"), ("Bad Prefix",), ("foo-",),
                      ("1foo",), ()):
@@ -674,7 +686,7 @@ class InitTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     def test_prefix_follows_the_enroll_rule_and_database_passes_through(self):
-        self.origin("git@gitea.example:yalt/Foo.git")
+        self.origin("git@gitea.example.net:example-owner/Foo.git")
         for args in (("Lads",), ("A_b-C9",), ("my-repo", "--database", "my_db"),
                      ("my-repo", "--database=my_db")):
             with self.subTest(args=args):
@@ -683,6 +695,31 @@ class InitTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.calls(), [f"enroll {' '.join(args)} in {self.clone.resolve()}"])
 
+    def test_without_host_or_owner_no_clone_is_the_owners(self):
+        self.origin("git@gitea.example.net:example-owner/Foo.git")
+        missing = str(self.clone / "client.env")  # Not there.
+        for unset in ({"VAPULA_GITEA_HOST": ""}, {"BEADS_OWNER": ""},
+                      {"VAPULA_GITEA_HOST": "", "BEADS_OWNER": ""}):
+            with self.subTest(unset=unset):
+                self.log.unlink(missing_ok=True)
+                result = self.init("foo", VAPULA_CLIENT_CONFIG=missing, **unset)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls(), ["bd init --prefix foo"])
+                for word in ("VAPULA_GITEA_HOST", "BEADS_OWNER", "client.env"):
+                    self.assertIn(word, result.stdout)
+
+    def test_host_and_owner_come_from_client_env(self):
+        self.origin("git@gitea.example.net:example-owner/Foo.git")
+        config = self.clone.parent / "client.env"
+        config.write_text("VAPULA_GITEA_HOST=gitea.example.net\nBEADS_OWNER=example-owner\n")
+        result = self.init("foo", VAPULA_GITEA_HOST="", BEADS_OWNER="", VAPULA_CLIENT_CONFIG=str(config))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [f"enroll foo in {self.clone.resolve()}"])
+        # The environment wins over the file.
+        self.log.unlink()
+        result = self.init("foo", BEADS_OWNER="someone", VAPULA_CLIENT_CONFIG=str(config))
+        self.assertEqual(self.calls(), ["bd init --prefix foo"])
+
     def test_other_repos_take_a_mixed_case_prefix(self):
         result = self.init("Lads-X", "--stealth")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -690,7 +727,7 @@ class InitTests(unittest.TestCase):
 
     def test_owner_repo_ends_up_in_server_mode_through_the_real_enroll(self):
         """The documented path, beads-init in a fresh owner clone, against a fake bd and server."""
-        self.origin("git@gitea.example:yalt/Foo.git")
+        self.origin("git@gitea.example.net:example-owner/Foo.git")
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -747,6 +784,15 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("server_stub.py: ok", out)
         self.assertNotIn(SECRET, out)
         self.assertNotIn("s3cr", out)
+
+    def test_doctor_without_a_server_host_says_so_and_keeps_going(self):
+        result = self.doctor(BEADS_SERVER_HOST="", VAPULA_CLIENT_CONFIG=str(self.root / "none.env"))
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("server: BEADS_SERVER_HOST not set", out)
+        self.assertIn(f"sections: 127.0.0.1:{self.port}", out)
+        self.assertIn("server_stub.py: ok", out)
+        self.assertNotIn(SECRET, out)
 
     def test_doctor_reports_an_unreachable_server_and_a_missing_credentials_file(self):
         self.listener.close()
@@ -871,6 +917,29 @@ class MigrateFailureTests(unittest.TestCase):
 
     def test_a_silent_failure_still_says_how_bd_exited(self):
         self.assertIn("): exit 3 with no output", self.failed("exit 3"))
+
+
+class MigrateHostTests(unittest.TestCase):
+    """beads-migrate has no built-in server: it needs BEADS_SERVER_HOST to stub one."""
+
+    def test_refuses_without_a_host_unless_given_a_server_dir(self):
+        result = subprocess.run([str(BIN / "beads-migrate"), "--compare", "vap", "--dry-run"],
+                                env={**os.environ, "BEADS_SERVER_HOST": "",
+                                     "VAPULA_CLIENT_CONFIG": "/nonexistent/vapula-tests/client.env"},
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("set BEADS_SERVER_HOST or add it to ~/.config/vapula/client.env", result.stderr)
+        self.assertEqual(len(result.stderr.strip().splitlines()), 1)
+
+    def test_host_comes_from_the_environment_then_client_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp, "client.env")
+            config.write_text("BEADS_SERVER_HOST=10.1.2.3\n")
+            from unittest.mock import patch
+            with patch.dict(os.environ, {"VAPULA_CLIENT_CONFIG": str(config), "BEADS_SERVER_HOST": ""}):
+                self.assertEqual(load_migrate().HOST, "10.1.2.3")
+            with patch.dict(os.environ, {"VAPULA_CLIENT_CONFIG": str(config), "BEADS_SERVER_HOST": "h.example"}):
+                self.assertEqual(load_migrate().HOST, "h.example")
 
 
 class MigrateDatabaseNameTests(unittest.TestCase):

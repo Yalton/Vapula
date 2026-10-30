@@ -5,8 +5,8 @@ import { Mailbox } from "./mailbox.js"
 test("peer mail enters the queued OpenCode inbox before Vapula is acknowledged", async () => {
   const calls = []
   const message = { messageId: "cm-aabbcc", from: { agentId: "peer", sessionId: "cs-123" },
-    repository: "yalt/project", body: "Inspect the parser", priority: "urgent" }
-  const presence = { repository: "yalt/project",
+    repository: "example-owner/project", body: "Inspect the parser", priority: "urgent" }
+  const presence = { repository: "example-owner/project",
     async request(path, method, token, body) {
       calls.push([path, method, token, body])
       return path === "/inbox" ? { messages: [message] } : {}
@@ -30,11 +30,11 @@ test("peer mail enters the queued OpenCode inbox before Vapula is acknowledged",
 
 test("OpenCode refusal leaves the message queued for replay", async () => {
   const calls = []
-  const mailbox = new Mailbox({ presence: { repository: "yalt/project",
+  const mailbox = new Mailbox({ presence: { repository: "example-owner/project",
     async request(path) {
       calls.push(path)
       return { messages: [{ messageId: "cm-ab", from: { agentId: "peer", sessionId: "cs-123" },
-        repository: "yalt/project", body: "Hello", priority: "normal" }] }
+        repository: "example-owner/project", body: "Hello", priority: "normal" }] }
     } },
     client: { session: { async synthetic() { throw new Error("unavailable") } } } })
   await assert.rejects(mailbox.poll("ses-abc", { sessionToken: "token" }))
@@ -55,7 +55,7 @@ function mailFixture(repository, messageRepository) {
 }
 
 test("a session with no repository still polls its inbox", async () => {
-  const { calls, mailbox } = mailFixture(undefined, "yalt/project")
+  const { calls, mailbox } = mailFixture(undefined, "example-owner/project")
   await mailbox.poll("ses-abc", { sessionToken: "t" })
   assert.deepEqual(calls, ["/inbox", "/messages/cm-dd/ack"])
 })

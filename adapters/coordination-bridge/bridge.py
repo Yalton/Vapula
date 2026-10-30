@@ -13,6 +13,40 @@ import urllib.request
 from pathlib import Path
 
 
+DEFAULT_URL = "http://127.0.0.1:8800"
+CLIENT_CONFIG = "~/.config/vapula/client.env"
+
+
+def client_setting(name, default=""):
+    """A client-side setting: the environment, then the client config file, then *default*.
+
+    Client tools run on the user's own machine and never see the server's
+    install.env. A non-empty environment variable wins. Otherwise the last
+    `NAME=value` line in the client config file ($VAPULA_CLIENT_CONFIG, else
+    ~/.config/vapula/client.env) is used; blank lines and lines starting with
+    `#` are ignored, the value is stripped, and an empty value counts as unset.
+    A missing or unreadable file gives no values. The bin/ scripts carry small
+    copies of this; keep them in step.
+    """
+    value = os.environ.get(name)
+    if value:
+        return value
+    found = ""
+    path = Path(os.environ.get("VAPULA_CLIENT_CONFIG") or CLIENT_CONFIG).expanduser()
+    try:
+        lines = path.read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        lines = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, rest = line.partition("=")
+        if key.strip() == name:
+            found = rest.strip()
+    return found or default
+
+
 class BridgeError(Exception):
     def __init__(self, message, status=None):
         super().__init__(message)
@@ -133,7 +167,7 @@ def run(args):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--url", default=os.environ.get("VAPULA_URL", "http://127.0.0.1:8800"))
+    p.add_argument("--url", default=client_setting("VAPULA_URL", DEFAULT_URL))
     p.add_argument("--token-file", default=str(Path.home() / ".config/vapula/coordination-token"))
     p.add_argument("--state-file", required=True, help="private per-session JSON state (mode 0600)")
     commands = p.add_subparsers(dest="command", required=True)

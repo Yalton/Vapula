@@ -10,7 +10,7 @@ This local plugin connects OpenCode v2's full terminal UI to Vapula's coordinati
    {"plugin":["/path/to/Vapula/adapters/opencode-vapula"]}
    ```
 
-The adapter uses `VAPULA_URL` for the coordinator base URL (default `http://192.168.1.154:8800`). `VAPULA_COORD_TOKEN_FILE` changes the credential path. It maps a Git `origin` remote on `VAPULA_GITEA_HOST` (default `gitea.example`) to `owner/name`; `VAPULA_COORD_REPO` explicitly overrides repository detection. Keep credentials out of prompts and shell history.
+The adapter uses `VAPULA_URL` for the coordinator base URL (default `http://127.0.0.1:8800`). `VAPULA_COORD_TOKEN_FILE` changes the credential path. It maps a Git `origin` remote on `VAPULA_GITEA_HOST` (no default: without it no repository is detected) to `owner/name`; both settings come from the environment or `~/.config/vapula/client.env`, as described in [Client settings](../coordination-bridge/README.md#client-settings); `VAPULA_COORD_REPO` explicitly overrides repository detection. Keep credentials out of prompts and shell history.
 
 OpenCode v2.0.32 can show the same persisted tab list to multiple TUI processes
 sharing one data directory. The plugin registers a tab only after this TUI

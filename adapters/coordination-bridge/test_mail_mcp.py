@@ -17,6 +17,9 @@ import bridge
 import hook
 import mail_mcp
 
+# Never read the developer's real ~/.config/vapula/client.env.
+os.environ["VAPULA_CLIENT_CONFIG"] = "/nonexistent/vapula-tests/client.env"
+
 ME = "cs-aaaa1111aaaa1111aaaa1111"
 PEER = "cs-bbbb2222bbbb2222bbbb2222"
 PEER2 = "cs-cccc3333cccc3333cccc3333"
@@ -33,17 +36,17 @@ class Coordinator:
     def __init__(self):
         self.sessions = {
             "tok-me": {"sessionId": ME, "agentId": "claude-code-local", "runtime": "claude-code",
-                       "repository": "yalt/Vapula", "status": "working", "beadId": "vap-1"},
+                       "repository": "example-owner/Vapula", "status": "working", "beadId": "vap-1"},
             "tok-peer": {"sessionId": PEER, "agentId": "codex-local", "runtime": "codex",
-                         "repository": "yalt/Vapula", "status": "idle", "beadId": None},
+                         "repository": "example-owner/Vapula", "status": "idle", "beadId": None},
             "tok-peer2": {"sessionId": PEER2, "agentId": "opencode", "runtime": "opencode",
-                          "repository": "yalt/Vapula", "status": "idle", "beadId": None},
+                          "repository": "example-owner/Vapula", "status": "idle", "beadId": None},
             "tok-far": {"sessionId": FAR, "agentId": "codex-local", "runtime": "codex",
-                        "repository": "yalt/watchtower", "status": "idle", "beadId": None},
+                        "repository": "example-owner/watchtower", "status": "idle", "beadId": None},
             "tok-nowhere": {"sessionId": NOWHERE, "agentId": "codex-local", "runtime": "codex",
                             "repository": None, "status": "idle", "beadId": None},
             "tok-stranger": {"sessionId": STRANGER, "agentId": "laptop", "runtime": "opencode",
-                             "repository": "yalt/watchtower", "status": "idle", "beadId": None},
+                             "repository": "example-owner/watchtower", "status": "idle", "beadId": None},
         }
         self.mail, self.refs, self.calls = [], {}, []
 
@@ -142,7 +145,7 @@ class MailTests(unittest.TestCase):
         mail.harness = ("claude-code", self.pid, self.birth)
         return mail
 
-    def write_state(self, token="tok-me", session=ME, digest="0" * 24, repository="yalt/Vapula", **extra):
+    def write_state(self, token="tok-me", session=ME, digest="0" * 24, repository="example-owner/Vapula", **extra):
         path = self.state_dir / f"claude-code-{digest}-{self.pid}.json"
         state = {"ownerPid": self.pid, "ownerBirth": self.birth, "runtime": "claude-code",
                  "repository": repository, **extra}
@@ -233,8 +236,8 @@ class MailTests(unittest.TestCase):
         names = {a["sessionId"]: a["name"] for a in data["agents"]}
         self.assertEqual(names, {ME: "claude-aaaa", PEER: "codex-bbbb", PEER2: "opencode-cccc", FAR: "codex-dddd",
                                  NOWHERE: "codex-eeee"})  # not STRANGER: another repository, not the owner's
-        self.assertIn("claude-aaaa (you): claude-code in yalt/Vapula, working, on vap-1", text)
-        self.assertIn("codex-dddd: codex in yalt/watchtower, idle", text)
+        self.assertIn("claude-aaaa (you): claude-code in example-owner/Vapula, working, on vap-1", text)
+        self.assertIn("codex-dddd: codex in example-owner/watchtower, idle", text)
         self.assertIn("codex-eeee: codex in no repository, idle", text)
         self.assertEqual([a["you"] for a in data["agents"]], [True, False, False, False, False])
 
@@ -271,7 +274,7 @@ class MailTests(unittest.TestCase):
         self.assertEqual(sorted(s["sessionId"] for s in data["sent"]), [PEER, PEER2])
         refs = [c[3]["clientRef"] for c in self.coordinator.calls if c[1].endswith("/messages")]
         self.assertEqual(sorted(refs), [f"b1:{PEER}", f"b1:{PEER2}"])
-        error, _, _ = self.call("send", to="yalt/Vapula", body="Heads up", client_ref="b1")
+        error, _, _ = self.call("send", to="example-owner/Vapula", body="Heads up", client_ref="b1")
         self.assertEqual(len(self.coordinator.mail), 2)  # the retry matched both earlier sends
 
     def test_send_to_another_repository_or_to_a_session_without_one(self):
@@ -281,7 +284,7 @@ class MailTests(unittest.TestCase):
             self.assertFalse(error, text)
             self.assertEqual(data["sent"][0]["sessionId"], session)
         self.assertEqual([(m["to"], m["repository"]) for m in self.coordinator.mail],
-                         [(FAR, "yalt/Vapula"), (NOWHERE, "yalt/Vapula")])
+                         [(FAR, "example-owner/Vapula"), (NOWHERE, "example-owner/Vapula")])
 
     def test_a_session_without_a_repository_mails_by_name_but_not_all(self):
         self.write_state(token="tok-nowhere", session=NOWHERE, repository=None)
@@ -308,7 +311,7 @@ class MailTests(unittest.TestCase):
         # As an older coordinator would list it, without the mailable flag.
         self.mail.agents = lambda: (self.mail.identity(), [
             {"name": "opencode-ffff", "sessionId": STRANGER, "runtime": "opencode",
-             "repository": "yalt/watchtower", "you": False}])
+             "repository": "example-owner/watchtower", "you": False}])
         error, text, _ = self.call("send", to="opencode-ffff", body="hi")
         self.assertTrue(error)
         self.assertIn("message:any-repo", text)
@@ -345,7 +348,7 @@ class MailTests(unittest.TestCase):
         self.write_state()
         self.coordinator.mail.append({"messageId": "cm-" + "e" * 24, "to": ME, "state": "queued",
                                       "from": {"agentId": "codex-local", "sessionId": "cs-gone"},
-                                      "repository": "yalt/Vapula", "body": "bye", "priority": "normal",
+                                      "repository": "example-owner/Vapula", "body": "bye", "priority": "normal",
                                       "createdAt": 1793000000.0})
         self.assertIn("codex-local cs-gone (disconnected)", self.call("inbox")[1])
 

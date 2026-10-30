@@ -219,6 +219,17 @@ read. A save of host values changes the file before the guarded deploy applies
 it, and a save of owner policy changes `config.json` before restart; inspect
 the pending status on the page rather than assuming it is live.
 
+### Client tools
+
+The tools that run on a user's own machine (the presence hooks, `bridge.py`,
+the mail MCP server, the OpenCode plugin, `bin/vapula`, `bin/fleet-handoff`,
+the `bin/beads-*` scripts and `bin/sync-fleet-skills`) never read
+`install.env`. Give them the Vapula URL, Gitea host, owner and Beads server
+host in their environment or in `~/.config/vapula/client.env`; see
+[Client settings](../adapters/coordination-bridge/README.md#client-settings)
+for the keys and an example file. Without them they fall back to
+`http://127.0.0.1:8800` and detect no owner repository.
+
 ### Optional services and profiles
 
 | Capability | Basic install | How to add it and verify |

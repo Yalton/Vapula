@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { Presence } from "./presence.js"
-import { beadsDatabase, repositoryFromRemote } from "./repository.js"
+import { DEFAULT_URL, beadsDatabase, clientSetting, repositoryFromRemote } from "./repository.js"
 
 function recorder() {
   const calls = []
@@ -49,7 +49,7 @@ test("two OpenCode sessions register separately, heartbeat and disconnect", asyn
     return { ok: true, status: 200, json: async () => ({ ok: true }) }
   }
   const adapter = new Presence({ baseURL: "http://vapula/", credential: "principal-token", version: "2.0.32",
-                                 repository: "yalt/watchtower", fetcher })
+                                 repository: "example-owner/watchtower", fetcher })
   await adapter.sync("one", { providerID: "gemini", id: "model-a" }, "idle")
   await adapter.sync("two", { providerID: "openai", id: "model-b" }, "working")
   assert.equal(adapter.sessions.size, 2)
@@ -127,17 +127,17 @@ test("an expired session token triggers fresh registration", async () => {
 })
 
 test("remote discovery accepts only the configured Gitea host and owner/name", () => {
-  assert.equal(repositoryFromRemote("git@gitea.example:yalt/watchtower.git", "gitea.example"), "yalt/watchtower")
-  assert.equal(repositoryFromRemote("https://gitea.example/yalt/watchtower.git", "gitea.example"), "yalt/watchtower")
-  assert.equal(repositoryFromRemote("https://github.com/yalt/watchtower.git", "gitea.example"), undefined)
-  assert.equal(repositoryFromRemote("https://gitea.example/yalt/nested/name.git", "gitea.example"), undefined)
+  assert.equal(repositoryFromRemote("git@gitea.example.net:example-owner/watchtower.git", "gitea.example.net"), "example-owner/watchtower")
+  assert.equal(repositoryFromRemote("https://gitea.example.net/example-owner/watchtower.git", "gitea.example.net"), "example-owner/watchtower")
+  assert.equal(repositoryFromRemote("https://github.com/example-owner/watchtower.git", "gitea.example.net"), undefined)
+  assert.equal(repositoryFromRemote("https://gitea.example.net/example-owner/nested/name.git", "gitea.example.net"), undefined)
 })
 
 test("registration carries the beadsDatabase only when one is known", async () => {
   const { calls, fetcher } = recorder()
-  await new Presence({ baseURL: "http://vapula", credential: "p", repository: "yalt/vapula",
+  await new Presence({ baseURL: "http://vapula", credential: "p", repository: "example-owner/vapula",
                        beadsDatabase: "vapula", fetcher }).sync("one", undefined, "idle")
-  await new Presence({ baseURL: "http://vapula", credential: "p", repository: "yalt/vapula", fetcher })
+  await new Presence({ baseURL: "http://vapula", credential: "p", repository: "example-owner/vapula", fetcher })
     .sync("two", undefined, "idle")
   assert.equal(calls[0].body.beadsDatabase, "vapula")
   assert.equal("beadsDatabase" in calls[1].body, false)
@@ -175,7 +175,7 @@ test("a worktree's own metadata wins over the main checkout's", (t) => {
 
 test("heartbeats carry the claimed Bead and send an empty one once when it clears", async () => {
   const { calls, fetcher } = recorder()
-  const adapter = new Presence({ baseURL: "http://vapula", credential: "p", repository: "yalt/vapula", fetcher })
+  const adapter = new Presence({ baseURL: "http://vapula", credential: "p", repository: "example-owner/vapula", fetcher })
   await adapter.sync("one", undefined, "idle")
   await adapter.sync("one", undefined, "working")
   assert.equal("beadId" in calls[1].body, false)
@@ -189,16 +189,16 @@ test("heartbeats carry the claimed Bead and send an empty one once when it clear
 
 test("a fresh registration reports an already claimed Bead at once", async () => {
   const { calls, fetcher } = recorder()
-  const adapter = new Presence({ baseURL: "http://vapula", credential: "p", repository: "yalt/vapula", fetcher })
+  const adapter = new Presence({ baseURL: "http://vapula", credential: "p", repository: "example-owner/vapula", fetcher })
   await adapter.sync("one", undefined, "working", "vap-g7ff")
   assert.equal(calls[0].url.endsWith("/sessions"), true)
-  assert.deepEqual(calls[1].body, { status: "working", repository: "yalt/vapula", beadId: "vap-g7ff" })
+  assert.deepEqual(calls[1].body, { status: "working", repository: "example-owner/vapula", beadId: "vap-g7ff" })
   assert.equal(calls[1].token, "Bearer vcs-1")
 })
 
 test("parallel sessions report their own Beads", async () => {
   const { calls, fetcher } = recorder()
-  const adapter = new Presence({ baseURL: "http://vapula", credential: "p", repository: "yalt/vapula", fetcher })
+  const adapter = new Presence({ baseURL: "http://vapula", credential: "p", repository: "example-owner/vapula", fetcher })
   await adapter.sync("one", undefined, "idle")
   await adapter.sync("two", undefined, "idle")
   await adapter.sync("one", undefined, "working", "vap-a")
@@ -208,4 +208,25 @@ test("parallel sessions report their own Beads", async () => {
   const beats = calls.filter((call) => call.url.endsWith("/heartbeat"))
     .map((call) => [call.token, call.body.beadId])
   assert.deepEqual(beats, [["Bearer vcs-1", "vap-a"], ["Bearer vcs-2", "vap-b"], ["Bearer vcs-1", ""], ["Bearer vcs-2", "vap-b"]])
+})
+
+test("client settings come from the environment, then client.env, then the fallback", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vapula-client-"))
+  try {
+    const config = join(dir, "client.env")
+    const env = { VAPULA_CLIENT_CONFIG: config }
+    assert.equal(clientSetting("VAPULA_URL", DEFAULT_URL, env), "http://127.0.0.1:8800")
+    assert.equal(clientSetting("VAPULA_GITEA_HOST", "", env), "")
+    writeFileSync(config, "# comment\n\nVAPULA_URL=http://old:1\n  VAPULA_URL =  http://file:8800  \nnoise\n")
+    assert.equal(clientSetting("VAPULA_URL", DEFAULT_URL, env), "http://file:8800")
+    assert.equal(clientSetting("VAPULA_URL", DEFAULT_URL, { ...env, VAPULA_URL: "http://env:1" }), "http://env:1")
+    assert.equal(clientSetting("VAPULA_URL", DEFAULT_URL, { ...env, VAPULA_URL: "" }), "http://file:8800")
+    writeFileSync(config, "VAPULA_URL=http://file:8800\nVAPULA_URL=\n")
+    assert.equal(clientSetting("VAPULA_URL", DEFAULT_URL, env), DEFAULT_URL)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("with no Gitea host no remote maps to a repository", () => {
+  assert.equal(repositoryFromRemote("git@gitea.example.net:example-owner/watchtower.git", ""), undefined)
+  assert.equal(repositoryFromRemote("git@gitea.example.net:example-owner/watchtower.git", undefined), undefined)
 })

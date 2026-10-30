@@ -5,13 +5,15 @@
 #
 # Owner repo (origin is the owner's Gitea: git@HOST:OWNER/..., ssh://git@HOST/
 # OWNER/... or https://HOST/OWNER/...): runs `beads-enroll PREFIX [--database
-# NAME]` from the clone root, so the workspace starts in server mode on
-# 192.168.1.154:3307. Any other argument is refused there.
+# NAME]` from the clone root, so the workspace starts in server mode on the
+# shared beads server (BEADS_SERVER_HOST). Any other argument is refused there.
 # Anything else (GitHub, another person's Gitea repo, no origin): runs
 # `bd init --prefix PREFIX BD_INIT_ARGS...` and never touches the server.
 #
-# VAPULA_GITEA_HOST (default gitea.example) and BEADS_OWNER (default yalt)
-# name the owner's Gitea; BEADS_ENROLL and BD_BIN override the two commands.
+# VAPULA_GITEA_HOST and BEADS_OWNER name the owner's Gitea, from the
+# environment or ~/.config/vapula/client.env (VAPULA_CLIENT_CONFIG overrides the
+# path). With either unset no clone is the owner's, so it runs plain bd init.
+# BEADS_ENROLL and BD_BIN override the two commands.
 # Portable to macOS: bash 3.2, BSD tools.
 set -euo pipefail
 prefix="${1:-}"
@@ -22,8 +24,41 @@ if ! [[ "$prefix" =~ ^[A-Za-z]([A-Za-z0-9_-]*[A-Za-z0-9_])?$ ]]; then
 fi
 shift
 bd="${BD_BIN:-bd}"
-host="${VAPULA_GITEA_HOST:-gitea.example}"
-owner="${BEADS_OWNER:-yalt}"
+# client_setting NAME [DEFAULT]: $NAME when set and non-empty, else the last
+# NAME=value line in the client config ($VAPULA_CLIENT_CONFIG, else
+# ~/.config/vapula/client.env; blank and # lines skipped, value trimmed, empty
+# means unset, a missing file gives nothing), else DEFAULT. Matches
+# bridge.client_setting in adapters/coordination-bridge/bridge.py; the copies
+# in beads-init, beads-enroll and beads-doctor are kept in step by hand.
+client_setting() {
+  local name="$1" fallback="${2:-}" value file line key
+  value="${!name:-}"
+  if [ -n "$value" ]; then
+    printf '%s\n' "$value"
+    return 0
+  fi
+  file="${VAPULA_CLIENT_CONFIG:-$HOME/.config/vapula/client.env}"
+  if [ -f "$file" ] && [ -r "$file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      case "$line" in
+        ''|'#'*) continue ;;
+        *=*) ;;
+        *) continue ;;
+      esac
+      key="${line%%=*}"
+      key="${key%"${key##*[![:space:]]}"}"
+      if [ "$key" = "$name" ]; then
+        value="${line#*=}"
+        value="${value#"${value%%[![:space:]]*}"}"
+      fi
+    done < "$file"
+  fi
+  printf '%s\n' "${value:-$fallback}"
+}
+host="$(client_setting VAPULA_GITEA_HOST)"
+owner="$(client_setting BEADS_OWNER)"
 
 # The directory of the real file behind $1, following symlinks by hand
 # (macOS readlink has no -f before 12.3). Same helper as beads-enroll.
@@ -46,6 +81,12 @@ if [ -n "$top" ]; then
 fi
 
 owned=""
+if [ -z "$host" ] || [ -z "$owner" ]; then
+  echo "beads-init: VAPULA_GITEA_HOST and BEADS_OWNER are not both set (environment or" \
+       "${VAPULA_CLIENT_CONFIG:-~/.config/vapula/client.env}), so no clone counts as the owner's;" \
+       "making a local workspace with bd init"
+  exec "$bd" init --prefix "$prefix" "$@"
+fi
 for start in "git@$host:$owner/" "ssh://git@$host/$owner/" "https://$host/$owner/" "http://$host/$owner/"; do
   case "$origin" in "$start"?*) owned=1 ;; esac
 done

@@ -23,6 +23,10 @@ to whichever worker is free. test_deploy.py alone takes most of a loadfile
 run's wall time on one worker while the others sit idle (vap-p69s). A module
 belongs here only if its tests share no module- or class-level state: no
 setUpModule, setUpClass or module-level patch.
+
+The client tools in bin/ read ~/.config/vapula/client.env, which on the
+owner's machine holds real hosts. VAPULA_CLIENT_CONFIG points every run at a
+file that does not exist; a test that wants one writes its own and sets it.
 """
 
 import functools
@@ -52,8 +56,12 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.xdist_group(item.nodeid.split("::", 1)[0]))
 
 
+CLIENT_CONFIG = "/nonexistent/vapula-tests/client.env"
+
+
 def pytest_configure(config):
     global _RUN_TMP
+    os.environ["VAPULA_CLIENT_CONFIG"] = CLIENT_CONFIG  # Inherited by every script a test runs.
     if any(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")) or not os.access("/var/tmp", os.W_OK):
         return
     _RUN_TMP = tempfile.mkdtemp(prefix="vapula-tests-", dir="/var/tmp")

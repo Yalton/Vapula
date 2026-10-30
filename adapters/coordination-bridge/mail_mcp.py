@@ -148,7 +148,7 @@ local_time = hook.local_time
 class Mail:
     def __init__(self, runtime=None, url=None, wait=IDENTITY_WAIT):
         self.runtime = runtime
-        self.url = url or os.environ.get("VAPULA_URL", hook.DEFAULT_URL)
+        self.url = url or bridge.client_setting("VAPULA_URL", hook.DEFAULT_URL)
         self.wait = wait
         self.harness = None
 
