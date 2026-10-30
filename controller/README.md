@@ -95,12 +95,12 @@ deploying shell override that file; no other variable does.
 
 Nothing in the code describes a particular installation. The keys marked
 **required** in the example (host, Gitea URL, owner names, operations
-repository, Beads backup URL, model URL and model ID, Beads server address)
-have no default: `deploy.sh` refuses to run, naming each missing key and the
-file it read. `BEADS_SERVER_HOST` should be this host's LAN address even if the
-optional server is not enabled yet. The backup Git URL currently needs a valid
-value or local absolute path even without a server; the backup timer starts
-only if the server is installed. The other keys have neutral defaults: the
+repository, model URL and model ID) have no default: `deploy.sh` refuses to
+run, naming each missing key and the file it read. A blank `BEADS_SERVER_HOST`
+means no shared Beads server: `deploy.sh` leaves the server, its backup timer
+and its firewall off, and the scanner uses only its local queue. A blank
+`BEADS_BACKUP_GIT_URL` leaves the backup timer off; it needs the host set.
+The other keys have neutral defaults: the
 Docker bridge `172.17.0.1`, `local` exposure, the public Eyesol8 source, and
 empty (off) skills, search, broker upstream and Beelze tunnel. For
 `--first-install`, keep every line of the example, empty or not.

@@ -474,6 +474,41 @@ class DeployTests(unittest.TestCase):
                                     self.index(log, restarts[0]))
                 self.assertIn("beads-server: enabled", result.stdout)
 
+    BEADS_ON = {"beads-dolt.service": (True, True), "beads-backup.timer": (True, True)}
+
+    def test_no_beads_server_host_stops_the_server_and_installs_nothing(self):
+        config = (DEVBOX_INSTALL.replace("BEADS_SERVER_HOST=192.168.1.154", "BEADS_SERVER_HOST=")
+                  .replace("BEADS_BACKUP_GIT_URL=git@gitea.example:yalt/beads-backup.git", "BEADS_BACKUP_GIT_URL="))
+        result, log = self.deploy(beads=self.BEADS_ON, operator_config=config)
+        calls = [line for line in log if line.startswith("EXEC systemctl") and "beads-" in line]
+        self.assertIn("EXEC systemctl --user disable --now beads-backup.timer", calls)
+        self.assertIn("EXEC systemctl --user disable --now beads-dolt.service", calls)
+        self.assertFalse([line for line in calls if "enable --now" in line or " restart " in line])
+        self.assertFalse([line for line in log if "beads-firewall" in line or "beads-backup.sh" in line])
+        self.assertIn("beads-server: no BEADS_SERVER_HOST; beads-dolt.service stopped", result.stdout)
+        self.assertIn("no shared beads server (scanner uses its local queue only)", result.stdout)
+        self.assertNotIn("beads-server: enabled", result.stdout)
+
+    def test_no_beads_server_host_leaves_units_never_enabled_alone(self):
+        config = (DEVBOX_INSTALL.replace("BEADS_SERVER_HOST=192.168.1.154", "BEADS_SERVER_HOST=")
+                  .replace("BEADS_BACKUP_GIT_URL=git@gitea.example:yalt/beads-backup.git", "BEADS_BACKUP_GIT_URL="))
+        _, log = self.deploy(operator_config=config)
+        line = log[self.index(log, "for u in beads-backup.timer beads-dolt.service")]
+        self.assertLess(line.index("is-enabled --quiet $u || systemctl --user is-active --quiet $u"),
+                        line.index("disable --now $u"))
+
+    def test_no_backup_url_runs_the_server_with_the_backup_timer_off(self):
+        config = DEVBOX_INSTALL.replace("BEADS_BACKUP_GIT_URL=git@gitea.example:yalt/beads-backup.git",
+                                        "BEADS_BACKUP_GIT_URL=")
+        result, log = self.deploy(beads=self.BEADS_ON, operator_config=config)
+        calls = [line for line in log if line.startswith("EXEC systemctl") and "beads-" in line]
+        self.assertIn("EXEC systemctl --user enable --now beads-dolt.service", calls)
+        self.assertIn("EXEC systemctl --user disable --now beads-backup.timer", calls)
+        self.assertNotIn("EXEC systemctl --user enable --now beads-dolt.service beads-backup.timer", calls)
+        self.assertTrue([line for line in log if "sudo /usr/local/sbin/beads-firewall" in line])
+        self.assertIn("beads-server: no BEADS_BACKUP_GIT_URL; beads-backup.timer off", result.stdout)
+        self.assertIn("beads-server: enabled", result.stdout)
+
     def test_the_beads_unit_listens_on_the_lan_only_after_the_firewall(self):
         values = self.unit_values("beads-dolt.service")
         self.assertEqual(values["ExecStartPre"], ["/usr/bin/sudo -n /usr/local/sbin/beads-firewall"])

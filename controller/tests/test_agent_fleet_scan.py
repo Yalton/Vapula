@@ -5327,6 +5327,17 @@ class BeadIntakeTests(unittest.TestCase):
         create.assert_not_called()
         self.assertEqual(sum("unreachable" in str(c) for c in printed.call_args_list), 1)
 
+    def test_no_shared_beads_server_keeps_to_the_local_queue(self):
+        with patch.object(scan.server_beads, "HOST", ""), \
+                patch.object(scan.server_beads.socket, "create_connection") as connect:
+            count, claim, _, create, printed = self.intake([self.CLAIMED])
+        self.assertEqual(count, 0)
+        claim.assert_not_called()
+        create.assert_not_called()
+        connect.assert_not_called()
+        self.assertEqual(sum("no shared beads server" in str(c) and "intake is off" in str(c)
+                             for c in printed.call_args_list), 1)
+
     def test_a_database_the_server_lacks_is_skipped_and_alerted_never_created(self):
         # vap-uusz: a .fleet.json typo once made bd init a junk database.
         missing = scan.server_beads.NotFound("Beads database 'vap' is not enrolled; enroll it")
@@ -6359,6 +6370,7 @@ class BeadStatusTests(unittest.TestCase):
         server = MagicMock()
         server.reachable.return_value = reachable
         server.release.return_value = True
+        server.unavailable.return_value = "beads server 127.0.0.1:3307 unreachable"
         with patch.object(scan, "server_beads", server), \
                 patch.object(scan.beads, "list_all", return_value=rows), \
                 patch.object(scan.beads, "set_metadata") as set_metadata, \

@@ -276,7 +276,8 @@ def keep_claims() -> list[str]:
     if not held:
         return []
     if not server_beads.reachable():
-        return [f"Beads server {server_beads.HOST}:{server_beads.PORT} unreachable; "
+        why = server_beads.unavailable()
+        return [f"{why[:1].upper()}{why[1:]}; "
                 f"{len(held)} fleet bead claim(s) not heartbeated"]
     problems = []
     for database, bead_id, repo in held:

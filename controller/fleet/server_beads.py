@@ -28,7 +28,10 @@ import re
 from . import beads, project, server_stub
 from . import settings as fleet_settings
 
-# The install configuration sets the server's LAN address; loopback is only a safe fallback.
+# The install configuration sets the server's LAN address; loopback is only a
+# safe fallback when the variable is unset. Set but empty means this install
+# has no shared beads server: nothing here connects anywhere, and the scanner
+# works from its local queue only.
 HOST = os.environ.get("BEADS_SERVER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BEADS_SERVER_PORT", "3307"))
 USER = os.environ.get("BEADS_SERVER_USER", "beads")
@@ -74,7 +77,20 @@ class MarkConflict(ValueError):
     """One bead names both a team and an agent: no guess at which was meant."""
 
 
+def configured():
+    """Whether this install has a shared beads server at all."""
+    return bool(HOST)
+
+
+def unavailable():
+    """Why the server cannot be used, for logs and alerts."""
+    return f"beads server {HOST}:{PORT} unreachable" if configured() else \
+        "no shared beads server (BEADS_SERVER_HOST is empty)"
+
+
 def reachable(timeout=3.0):
+    if not configured():
+        return False
     try:
         with socket.create_connection((HOST, PORT), timeout=timeout):
             return True
@@ -127,7 +143,7 @@ def existing_stub(database):
     if not isinstance(database, str) or not project.BEADS_DATABASE.fullmatch(database):
         raise NotFound("invalid Beads database name")
     if not reachable():
-        raise Unreachable(f"beads server {HOST}:{PORT} is unreachable")
+        raise Unreachable(unavailable())
     path = stub_path(database)
     metadata = path / ".beads" / "metadata.json"
     created = False
@@ -225,7 +241,7 @@ def guarded_transfer_existing(database, bead_id, sender, receiver):
 def run(database, args, *, actor=None, stdin=None):
     """Invoke bd against *database* on the server and return stdout."""
     if not reachable():
-        raise Unreachable(f"beads server {HOST}:{PORT} is unreachable")
+        raise Unreachable(unavailable())
     command = [beads.BD_BIN, "-C", str(stub(database))]
     if actor:
         command += ["--actor", actor]
