@@ -59,9 +59,12 @@ elsewhere.
   Eyesol8 source and container/package registries. Do not expose ports 8790,
   8791, 8792, or 8801 to the LAN. In the `local` profile, UI port 8800 binds
   loopback; for remote browser access use the [HTTPS proxy profile](#browser-access).
-- In Gitea, create a dedicated bot account and token able to read issues,
-  push branches, and open pull requests. Give that account write access only
-  to a **scratch repository** and an operations repository for the watchdog.
+- In Gitea, create a dedicated bot account with a token that has the scopes
+  `read:user`, `write:issue`, `write:repository` and `write:organization`, and
+  give it write access only to a **scratch repository** and the operations
+  repository for the watchdog (`FLEET_OPS_REPO`); `write:organization` lets
+  Vapula create repositories in its organization. Bootstrap can do this for
+  you with a site administrator's token; see step 3.
   Set up a local model endpoint that speaks the OpenAI-compatible `/v1` API
   and is reachable from worker containers. The bot token is checked during
   bootstrap; it does not go in `install.env` or worker containers.
@@ -135,16 +138,40 @@ bash controller/deploy.sh --first-install
 The first deploy seeds an empty fleet Beads queue, builds and smoke-tests the
 worker image, installs units and firewall rules, and leaves Vapula and the
 scanner/watchdog timers off until credentials exist. It exits nonzero on a
-failed required step. On the host, run bootstrap as the deploying account:
+failed required step. On the host, run bootstrap as the deploying account. If the Gitea bot
+account does not exist yet, create it first:
 
 ```bash
 cd ~/agent-fleet/controller
+python3 -m vapula.bootstrap bot --bot fleet-bot --repo OWNER/SCRATCH \
+    --admin-token-file ~/gitea-admin-token
 python3 -m vapula.bootstrap --repo OWNER/SCRATCH --start
 ```
 
+`bootstrap bot` needs a site administrator's token (scopes `write:admin`,
+`write:repository`, `read:user`) in a file only you can read (mode 0600). It
+creates the bot user with a random password that is never shown or stored,
+makes the bot's token with exactly the scopes above, writes it to
+`~/.config/agent-fleet/gitea-token` (mode 0600), and gives the bot Write on
+each `--repo` and on `FLEET_OPS_REPO`. Running it again changes nothing. It
+will not overwrite a token file that holds another token unless you pass
+`--replace`; for a bot account that already exists it needs
+`--reset-password`, because Gitea makes a token only with the user's
+password. Without an administrator token it prints the same steps for the
+Gitea web pages, with your URLs filled in, and exits nonzero. Delete the
+administrator token file afterwards. For repositories you create later, the
+scanner can add the bot itself when an owner token is present (see "Creating
+the owner token" in `docs/runbook.md`).
+
 Bootstrap prompts for the bot token and an owner password of at least eight
 characters. In automation, pass `--bot-token-file` and `--password-file`
-pointing to private files; do not put secret values on command lines. It
+pointing to private files; do not put secret values on command lines. A new
+bot token is checked first: bootstrap probes Gitea for each scope above
+without changing anything, and checks that every `--repo` and
+`FLEET_OPS_REPO` exist and that the bot can push to them. It names each
+missing scope or repository and the Gitea page that fixes it, and exits
+nonzero before writing or starting anything. With `--vapula-token-file`, the
+bot token does not need `write:organization`. It
 creates `~/.config/vapula/config.json`, the two Gitea token files, and state
 directories without replacing existing files, enables Vapula and the
 scanner/watchdog timers, and waits for the UI to answer. Use `--repo` for each
