@@ -60,6 +60,13 @@ _PIP_MISSING = re.compile(r"Could not find a version that satisfies the requirem
 # traffic disabled, so no worker can reach another worker's server.
 WORKER_NETWORK = os.environ.get("FLEET_WORKER_NETWORK", "fleet-workers")
 
+# The worker user's home (worker-image/Dockerfile), an empty tmpfs at run
+# time. It was /home/openhands before; images since link that path here, so a
+# Vapula still running older code launches working workers on them. An image
+# from before the rename still runs under this code, its home then outside the
+# tmpfs and without OpenCode skills, until deploy builds the new one.
+WORKER_HOME = "/home/worker"
+
 # The shared fleet-skills checkout (settings.skills_dir) is mounted read-only.
 # Never beneath ~/.claude: Docker would create that directory root-owned inside
 # the tmpfs home, where Claude Code must write. Claude Code instead loads
@@ -67,7 +74,7 @@ WORKER_NETWORK = os.environ.get("FLEET_WORKER_NETWORK", "fleet-workers")
 # ~/.agents/skills, whose parent nothing writes.
 SKILLS_ADD_DIR = "/fleet-skills"
 CLAUDE_SKILLS_MOUNT = SKILLS_ADD_DIR + "/.claude/skills"
-OPENCODE_SKILLS_MOUNT = "/home/openhands/.agents/skills"
+OPENCODE_SKILLS_MOUNT = WORKER_HOME + "/.agents/skills"
 
 # A worker's runtime decides how its status is read. All run in the same
 # hardened container under the same name prefix, so stop and reap are shared.
@@ -227,7 +234,7 @@ def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool,
         # root filesystem stays writable. Its writable layer is disposable; no
         # host path besides /workspace is mounted, and /home is an empty tmpfs
         # rather than controller state.
-        "--tmpfs", "/home/openhands:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700",
+        "--tmpfs", f"{WORKER_HOME}:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700",
         "--mount", f"type=bind,src={workspace},dst=/workspace" +
                    (",readonly,bind-recursive=disabled" if workspace_read_only else ""),
         "--workdir", "/workspace",

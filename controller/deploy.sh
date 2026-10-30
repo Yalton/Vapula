@@ -381,6 +381,15 @@ install_changed="$(ssh "$HOST" "PYTHONPATH=${DEST} python3 -m vapula.operator_in
 scp "$SRC/scripts/fleet-beads-seed.sh" "$HOST:$remote_stage/"
 ssh "$HOST" "bash '$remote_stage/fleet-beads-seed.sh'"
 
+# Worker checkouts moved from ~/openhands/projects to ~/vapula/projects once,
+# before the units below are pointed at the new path
+# (scripts/workspace-migrate.sh).
+scp "$SRC/scripts/workspace-migrate.sh" "$HOST:$remote_stage/"
+if ! ssh "$HOST" "bash '$remote_stage/workspace-migrate.sh'"; then
+  echo "deploy FAILED: the worker checkouts were not moved; the units still use the old path. Retry the deploy" >&2
+  exit 1
+fi
+
 echo "verifying checksums"
 failed=0
 for f in "${files[@]}"; do

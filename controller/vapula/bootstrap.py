@@ -288,7 +288,7 @@ def plan(home):
         "bot_token": home / ".config/agent-fleet/gitea-token",
         "vapula_token": home / ".config/vapula/gitea-token",
         "dirs": [home / ".config/vapula", home / ".config/agent-fleet", home / ".local/state/vapula",
-                 home / ".local/state/agent-fleet", home / "agent-fleet/avatars", home / "openhands/projects"],
+                 home / ".local/state/agent-fleet", home / "agent-fleet/avatars", home / "vapula/projects"],
     }
 
 

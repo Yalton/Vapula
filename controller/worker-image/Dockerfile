@@ -114,12 +114,15 @@ RUN node /usr/local/lib/node_modules/@playwright/mcp/node_modules/playwright/cli
         install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 # The worker user. fleet/isolation.py runs every container as 10001:1000 with
-# a tmpfs at /home/openhands owned by 10001:10001; keep the name and IDs.
-RUN groupadd --gid 10001 openhands \
-    && useradd --uid 10001 --gid 10001 --home-dir /home/openhands --create-home \
-        --shell /bin/bash openhands \
-    && install -d -o openhands -g openhands /workspace \
-    && chown -R openhands:openhands /opt/serena /opt/uv-cache
+# a tmpfs at /home/worker (WORKER_HOME) owned by 10001:10001; keep the IDs.
+# /home/openhands, the home's name before it was renamed, links here: a
+# controller deployed before the rename mounts its tmpfs and skills there.
+RUN groupadd --gid 10001 worker \
+    && useradd --uid 10001 --gid 10001 --home-dir /home/worker --create-home \
+        --shell /bin/bash worker \
+    && ln -s worker /home/openhands \
+    && install -d -o worker -g worker /workspace \
+    && chown -R worker:worker /opt/serena /opt/uv-cache
 # /etc/opencode is OpenCode's managed directory and overrides inline worker
 # configuration. Keep scanner defaults in the explicit config path instead.
 # Its provider is a placeholder on an unresolvable .invalid host: every worker
@@ -130,6 +133,6 @@ ENV OPENCODE_CONFIG=/etc/fleet/opencode.json \
     CARGO_HOME=/workspace/.fleet-cache/cargo \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
-USER openhands
+USER worker
 WORKDIR /workspace
 CMD ["bash"]

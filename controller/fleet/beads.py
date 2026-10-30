@@ -19,10 +19,7 @@ BD_BIN = os.environ.get(
     next(
         (
             p
-            for p in (
-                "/home/openhands/.openhands/agent-tools/bd",
-                str(Path.home() / ".local/bin/bd"),
-            )
+            for p in (str(Path.home() / ".local/bin/bd"),)
             if Path(p).exists()
         ),
         "bd",
@@ -33,7 +30,8 @@ BD_BIN = os.environ.get(
 # committed into each repository: the queue is projected from Gitea, so it is
 # rebuildable rather than precious, and agents never commit queue state into the
 # repository they are working in.
-DB_DIR = Path(os.environ.get("FLEET_BEADS_DIR") or "/home/openhands/.openhands/beads/fleet")
+# The units set FLEET_BEADS_DIR to the same place (systemd/agent-fleet-scan.service).
+DB_DIR = Path(os.environ.get("FLEET_BEADS_DIR") or Path.home() / "agent-fleet/beads/fleet")
 
 
 # No bd call should ever be able to hang a scan. Every invocation here is a

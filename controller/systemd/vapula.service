@@ -6,7 +6,7 @@ After=fleet-broker.service
 Type=simple
 WorkingDirectory=%h/agent-fleet/controller
 Environment=PYTHONPATH=%h/agent-fleet/controller
-Environment=FLEET_WORKSPACE_ROOT=%h/openhands/projects
+Environment=FLEET_WORKSPACE_ROOT=%h/vapula/projects
 Environment=FLEET_BROKER_SOCKET=%h/agent-fleet/broker/admin.sock
 Environment=FLEET_BROKER_URL=http://172.17.0.1:8790
 Environment=VAPULA_UI=%h/agent-fleet/vapula-ui

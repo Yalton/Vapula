@@ -102,7 +102,7 @@ license and interfaces before reusing code.
 
 The scanner does not fix anything. It claims issues and starts one worker
 container per claimed issue through `fleet/launch.py`, each with its own
-checkout and branch under `~/openhands/projects/<owner>-<repo>-issue-<n>`. They
+checkout and branch under `~/vapula/projects/<owner>-<repo>-issue-<n>`. They
 share nothing, so nothing needs to be coordinated between them. Workers are
 detached, so they outlive the scan that started them; later scans read their
 outcome, verify the result in a networkless verifier container and open the

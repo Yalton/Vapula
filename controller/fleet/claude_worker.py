@@ -85,7 +85,7 @@ MCP_SERVERS = {
 # either. The file sits in the container's private tmpfs home (mode 700),
 # outside the checkout, readable only by the worker user (umask 077); the
 # variable is unset so Claude Code and its tools do not inherit it.
-MCP_FILE = "/home/openhands/.fleet-mcp.json"
+MCP_FILE = isolation.WORKER_HOME + "/.fleet-mcp.json"
 MCP_WRITE = (f"(umask 077; printf '%s' \"$FLEET_MCP_CONFIG\" > {MCP_FILE}); "
              "unset FLEET_MCP_CONFIG; ")
 MCP_FLAG = f" --mcp-config {MCP_FILE}"
