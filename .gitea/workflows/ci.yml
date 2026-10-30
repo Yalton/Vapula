@@ -7,11 +7,18 @@ on:
   push:
     branches: [master]
   pull_request:
+  # Manual runs, mainly for the clean-install smoke test below. Gitea 1.23 added
+  # this event; 1.22 ignores it.
+  workflow_dispatch:
 
 jobs:
   unit:
-    # ci-box (192.168.1.29): a Vapula-only runner, so CI stays off devhost.
-    runs-on: ci-box
+    # The runner label comes from the repository (or organization) variable
+    # VAPULA_CI_RUNNER, and is the standard ubuntu-latest when it is unset, so
+    # a fork's CI starts on any ordinary runner. The upstream repository sets
+    # it to ci-box, its Vapula-only runner, which keeps CI off devhost. Gitea
+    # evaluates vars in runs-on since 1.22 (go-gitea/gitea#29468).
+    runs-on: ${{ vars.VAPULA_CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -98,3 +105,19 @@ jobs:
         working-directory: adapters/opencode-vapula
         timeout-minutes: 5
         run: node --test
+
+  clean-install:
+    # Installs Vapula on a throwaway Debian 12 host in Docker, as
+    # controller/README.md describes, and runs one direct job through it
+    # (controller/tests/smoke/clean_install.sh). Slow, so only after a merge to
+    # master and on a manual run, never on a pull request. On a runner whose
+    # job containers have no usable Docker daemon (ci-box today) the script
+    # prints SKIPPED and the job passes; it needs a Docker socket in the job
+    # container and permission to run privileged containers to do more.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ vars.VAPULA_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install on a clean host and run one job
+        run: bash controller/tests/smoke/clean_install.sh

@@ -653,6 +653,44 @@ persisted attempt and thread state. It reports a skip when the image or model
 endpoint is unset. The regular CI job runs in a container without Docker access,
 so it cannot count a skipped run as live-worker proof.
 
+### Clean-install smoke test
+
+`tests/smoke/clean_install.sh` checks the installation sequence above end to
+end on any machine with Docker. From the repository root:
+
+```bash
+bash controller/tests/smoke/clean_install.sh
+```
+
+It builds a throwaway Debian 12 host in a container (systemd as PID 1, sshd,
+and its own Docker daemon inside), installs the prerequisites from
+[The host](#the-host) with `tests/smoke/prepare_host.sh`, starts a throwaway
+`gitea/gitea:1.22` with an administrator, a scratch repository holding one
+test and an operations repository, and runs `deploy.sh --first-install` from a
+separate deploying-machine container over SSH. On the host it then runs
+`vapula.bootstrap bot` with the administrator token, `vapula.bootstrap
+--start`, mints a job API client and submits the representative task from
+step 4. A canned OpenAI-compatible server (`tests/smoke/stub_model.py`) on the
+host's `docker0` answers for the model: it writes the plan, `smoke.txt` and an
+approving review, so the real controller plans, builds, verifies, reviews,
+pushes and opens the pull request. The script stands in for the scratch
+repository's CI by posting a success status on the pull request, waits for
+the job to reach `merged`, restarts Vapula, and checks that the job API still
+reports it merged and that `integration` holds `smoke.txt`. Everything is
+removed on exit; set `SMOKE_KEEP=1` to keep the containers for debugging.
+
+It needs a Docker daemon that can run `--privileged` containers on a cgroup v2
+host, at least 4 CPUs (worker containers ask for 4), about 40 GB free for
+Docker, and outbound access to Debian, Docker, npm, PyPI, GitHub and the image
+registries. A run takes 20 to 60 minutes, mostly the worker image build. Two
+things are not covered: Sysbox, which cannot nest in the container, is
+registered as a placeholder runtime unless `SMOKE_SYSBOX=real` (only live
+checks use it), and the throwaway Gitea's self-signed certificate is trusted
+on the host. Without a usable `docker` the script prints `SKIPPED: no Docker on
+this runner` and exits 0. CI runs it as the `clean-install` job after each
+merge to master and on a manual run; on a runner whose job containers have no
+Docker socket it reports the skip.
+
 The [installation sequence above](#install-from-a-public-clone) covers first
 deploy and credential bootstrap. Only `FLEET_HOST`, `FLEET_EYESOL8_REPO`, and
 `FLEET_SKILLS_REPO` may override the install file from the deploying shell;
