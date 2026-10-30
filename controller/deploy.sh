@@ -237,14 +237,26 @@ esac
 
 # Tools the steps below run on the host. Checked here, before anything on it
 # changes, so a clean host missing one is refused rather than left half done.
-host_tools="$(ssh "$HOST" 'missing=; for tool in uv jq docker git curl python3; do \
-  command -v $tool >/dev/null || missing="$missing $tool"; done; echo "tools:$missing"')" || host_tools=""
-case "$host_tools" in
+# uv's installer puts it in ~/.local/bin, which a non-interactive ssh session's
+# PATH on Debian does not include, so that is looked in too, and the path
+# found is the one the venv step below runs.
+host_tools="$(ssh "$HOST" 'missing=; for tool in jq docker git curl python3; do \
+  command -v $tool >/dev/null || missing="$missing $tool"; done; \
+  uv=$(command -v uv) || uv=; \
+  if [ -z "$uv" ] && [ -x "$HOME/.local/bin/uv" ]; then uv="$HOME/.local/bin/uv"; fi; \
+  [ -n "$uv" ] || missing=" uv$missing"; echo "tools:$missing"; echo "uv:$uv"')" || host_tools=""
+tools_line="$(head -n 1 <<<"$host_tools")"
+uv_bin="$(sed -n 's/^uv://p' <<<"$host_tools")"
+case "$tools_line" in
   "tools:") ;;
-  "tools: "*) echo "${HOST} lacks:${host_tools#tools:}; install them first (uv: https://docs.astral.sh/uv/)" >&2
+  "tools: "*) echo "${HOST} lacks:${tools_line#tools:}; install them first (uv: https://docs.astral.sh/uv/)" >&2
      exit 1 ;;
   *) echo "could not check the tools on ${HOST}" >&2; exit 1 ;;
 esac
+if [[ ! "$uv_bin" =~ ^/[A-Za-z0-9._/+-]+$ ]]; then
+  echo "could not check the tools on ${HOST}: uv found at an unusable path '${uv_bin}'" >&2
+  exit 1
+fi
 
 # Workstations share repo beads with the scanner through one Dolt server on
 # bd 1.3 (vap-y6j.6). An older bd here would talk to it with another schema.
@@ -618,8 +630,8 @@ esac
 # The scanner and Vapula share one venv: OpenCode workers need httpx.
 # It must exist before the scan timer runs the scanner from it.
 scp "$SRC/vapula-requirements.txt" "$HOST:/tmp/vapula-requirements.txt"
-ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/vapula-venv \
-  && uv pip install --python \$HOME/agent-fleet/vapula-venv/bin/python -r /tmp/vapula-requirements.txt \
+ssh "$HOST" "'${uv_bin}' venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/vapula-venv \
+  && '${uv_bin}' pip install --python \$HOME/agent-fleet/vapula-venv/bin/python -r /tmp/vapula-requirements.txt \
   && rm -f /tmp/vapula-requirements.txt"
 
 # Keep the host timer and the deployed scanner in lockstep.  The unit runs the

@@ -80,18 +80,16 @@ Log the fleet account out and back in after `usermod` so the group applies.
 Then install two tools that Debian does not package:
 
 - **uv** ([docs.astral.sh/uv](https://docs.astral.sh/uv/)) builds the
-  services' venv. `deploy.sh` looks for it with `command -v` over a
-  non-interactive SSH session, whose `PATH` on Debian does not include
-  `~/.local/bin`. Install it with uv's installer, then put it on the system
-  path:
+  services' venv. Install it as the fleet account with uv's installer, which
+  puts it in `~/.local/bin`:
 
   ```bash
   curl -LsSf https://astral.sh/uv/install.sh | sh
-  sudo install -m 0755 ~/.local/bin/uv ~/.local/bin/uvx /usr/local/bin/
   ```
 
-  From the deploying machine, `ssh fleet@HOST 'command -v uv'` must print a
-  path.
+  `deploy.sh` uses the `uv` on the non-interactive SSH `PATH` if there is one,
+  and otherwise `~/.local/bin/uv` (that `PATH` on Debian does not include
+  `~/.local/bin`), so no copy to the system path is needed.
 - **Beads `bd` 1.3.0 or newer** ([github.com/gastownhall/beads](https://github.com/gastownhall/beads))
   holds the scanner's work queue. `deploy.sh` runs it by the exact path
   `~/.local/bin/bd` and stops if it is missing or older than 1.3.0. Install a

@@ -113,8 +113,15 @@ FAKE_SSH = textwrap.dedent("""\
         relative = command.split()[2].split("/controller/", 1)[1]
         digest = hashlib.sha256((Path(os.environ["FAKE_SRC"]) / relative).read_bytes()).hexdigest()
         print(f"{digest}  {relative}")
-    elif "for tool in uv jq" in command:
-        print(os.environ.get("FAKE_HOST_TOOLS", "tools:"))
+    elif "for tool in jq" in command:
+        if "FAKE_TOOLS_HOME" in os.environ:
+            # The tool check runs as real shell against a fake home and PATH,
+            # so where it finds uv is its own decision.
+            import subprocess
+            env = {**os.environ, "HOME": os.environ["FAKE_TOOLS_HOME"],
+                   "PATH": os.environ["FAKE_TOOLS_PATH"]}
+            sys.exit(subprocess.run(["/bin/bash", "-c", command], env=env).returncode)
+        print(os.environ.get("FAKE_HOST_TOOLS", "tools:\\nuv:/usr/bin/uv"))
     elif "bd --version" in command:
         print(os.environ.get("FAKE_BD_VERSION", "bd version 1.3.0 (f45b249ce)"))
     elif "-m fleet.pin_worker_image" in command:
@@ -293,7 +300,8 @@ class DeployTests(unittest.TestCase):
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
                pin_fails=False, pinned_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None,
                args=("--force",), stamp=None, migrate_home=None, sysbox_state=None, sysbox_rc=0,
-               installed="no", install_config=None, host_tools="tools:", ui_install=None,
+               installed="no", install_config=None, host_tools="tools:\nuv:/usr/bin/uv", ui_install=None,
+               tools_home=None, tools_path=None,
                race_grant=False, broker_invocation="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                installed_before=None, operator_config=DEVBOX_INSTALL):
         with tempfile.TemporaryDirectory() as tmp:
@@ -370,6 +378,8 @@ class DeployTests(unittest.TestCase):
                    **({} if ui_install is None else {"FAKE_UI_INSTALL": ui_install.replace(
                        "https://gitea.example.net/acme/Eyesol8.git", eyesol8_url)}),
                    **({} if install_config is None else {"FLEET_INSTALL_CONFIG": str(config_path)}),
+                   **({} if tools_home is None else {"FAKE_TOOLS_HOME": str(tools_home),
+                                                      "FAKE_TOOLS_PATH": str(tools_path)}),
                    **migrate_env,
                    **beads_env, **io_env}
             if install_config is None:
@@ -424,6 +434,43 @@ class DeployTests(unittest.TestCase):
         self.assertIn("lacks: uv jq; install them first", result.stderr)
         self.assertFalse([line for line in log if "fleet-deploy" in line or "sudo mkdir" in line
                           or "sudo install" in line])
+
+    def tool_host(self, tmp, *, uv_on_path, uv_in_home):
+        # A host whose non-interactive PATH holds the other tools, and uv
+        # only where each case puts it.
+        home, path_dir = Path(tmp) / "home", Path(tmp) / "path"
+        (home / ".local/bin").mkdir(parents=True)
+        path_dir.mkdir()
+        tools = ["jq", "docker", "git", "curl", "python3"] + (["uv"] if uv_on_path else [])
+        for tool in tools:
+            (path_dir / tool).write_text("#!/bin/sh\n")
+            (path_dir / tool).chmod(0o755)
+        if uv_in_home:
+            (home / ".local/bin/uv").write_text("#!/bin/sh\n")
+            (home / ".local/bin/uv").chmod(0o755)
+        return home, path_dir
+
+    def test_uv_in_local_bin_is_found_without_a_login_shell_and_runs_the_venv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, path_dir = self.tool_host(tmp, uv_on_path=False, uv_in_home=True)
+            _, log = self.deploy(tools_home=home, tools_path=path_dir)
+        venv = log[self.index(log, "venv --allow-existing")]
+        self.assertTrue(venv.startswith(f"'{home}/.local/bin/uv' venv "), venv)
+        self.assertIn(f"&& '{home}/.local/bin/uv' pip install", venv)
+
+    def test_uv_on_path_is_preferred_to_local_bin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, path_dir = self.tool_host(tmp, uv_on_path=True, uv_in_home=True)
+            _, log = self.deploy(tools_home=home, tools_path=path_dir)
+        venv = log[self.index(log, "venv --allow-existing")]
+        self.assertTrue(venv.startswith(f"'{path_dir}/uv' venv "), venv)
+
+    def test_a_host_with_no_uv_anywhere_is_refused_naming_uv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, path_dir = self.tool_host(tmp, uv_on_path=False, uv_in_home=False)
+            result, log = self.deploy(tools_home=home, tools_path=path_dir, ok=False)
+        self.assertIn("lacks: uv; install them first", result.stderr)
+        self.assertFalse([line for line in log if "fleet-deploy" in line])
 
     def test_the_catalog_waits_for_a_gitea_token(self):
         _, log = self.deploy()
@@ -1054,7 +1101,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("vapula-ui/dist", script)
         ui = self.index(log, "agent-fleet/vapula-ui")
         unit = self.index(log, "vapula.service")
-        deps = self.index(log, "uv pip install --python")
+        deps = self.index(log, "/usr/bin/uv' pip install --python")
         self.assertLess(staged, ui)
         self.assertLess(deps, ui)
         self.assertLess(ui, unit)
