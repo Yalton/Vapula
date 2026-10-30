@@ -6,8 +6,11 @@ import http.client
 import http.server
 import json
 import math
+import shutil
 import socket
+import ssl
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -47,7 +50,26 @@ class FakeCredentials:
         self.refreshed += 1
 
 
+_CERT_DIR = None
+
+
+def self_signed_cert() -> Path:
+    """A throwaway certificate+key PEM for 127.0.0.1, made once per run."""
+    global _CERT_DIR
+    if _CERT_DIR is None:
+        _CERT_DIR = tempfile.TemporaryDirectory()
+        pem = Path(_CERT_DIR.name) / "upstream.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-keyout", str(pem), "-out", str(pem)],
+                       check=True, capture_output=True)
+    return Path(_CERT_DIR.name) / "upstream.pem"
+
+
 class ProxyTests(unittest.TestCase):
+    # TlsProxyTests reruns every test here with the upstream behind TLS.
+    TLS = False
+
     def setUp(self):
         self.seen = []
         self.upstream_status = [200]
@@ -82,6 +104,14 @@ class ProxyTests(unittest.TestCase):
 
         self.upstream_headers = []
         self.upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        scheme, client_context = "http", None
+        if self.TLS:
+            pem = self_signed_cert()
+            server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_context.load_cert_chain(pem)
+            self.upstream.socket = server_context.wrap_socket(self.upstream.socket, server_side=True)
+            # Verification stays on: the proxy trusts only the test CA.
+            scheme, client_context = "https", ssl.create_default_context(cafile=str(pem))
         threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
         # Registered in this order so cleanups run LIFO: shutdown() (stop the
         # serve_forever loop) before server_close() (release the listening
@@ -93,8 +123,9 @@ class ProxyTests(unittest.TestCase):
         self.table = grants.GrantTable(Path(self.tempdir.name))
         self.creds = FakeCredentials()
         self.logs = []
-        handler = proxy.make_handler(self.table, self.creds,
-                                     f"http://127.0.0.1:{self.upstream.server_address[1]}", log=self.logs.append)
+        self.upstream_url = f"{scheme}://127.0.0.1:{self.upstream.server_address[1]}"
+        handler = proxy.make_handler(self.table, self.creds, self.upstream_url, log=self.logs.append,
+                                     ssl_context=client_context)
         self.server = proxy.serve(("127.0.0.1", 0), handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -704,6 +735,55 @@ class CodexDrainTests(unittest.TestCase):
         self.assertEqual(grant.active, 0)
         # Cut short without usage: charged the worst case, never nothing.
         self.assertEqual((grant.input_tokens, grant.output_tokens), (math.ceil(len(payload) / 4), 500))
+
+
+@unittest.skipUnless(shutil.which("openssl"), "openssl is needed to make a test certificate")
+class TlsProxyTests(ProxyTests):
+    """Every proxy test again, with an https upstream and a private CA."""
+    TLS = True
+
+    def test_https_upstream_is_reached_over_verified_tls(self):
+        status, body = self.request()
+        self.assertEqual((status, body), (200, STREAM))
+        self.assertTrue(self.upstream_url.startswith("https://"))
+        self.assertEqual(self.table.revoke(WORKER)["input_tokens"], 10)
+
+    def test_untrusted_certificate_is_refused_as_upstream_unavailable(self):
+        # The default context does not trust the self-signed certificate, so
+        # the request never reaches upstream and the worker is not blamed.
+        handler = proxy.make_handler(self.table, self.creds, self.upstream_url, log=self.logs.append)
+        server = proxy.serve(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+        self.addCleanup(connection.close)
+        connection.request("POST", "/v1/messages", body=json.dumps(
+            {"model": "claude-opus-5-5", "max_tokens": 64, "stream": True}).encode(),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 502)
+        response.read()
+        self.assertEqual(self.seen, [])
+        self.assertEqual(self.table.revoke(WORKER)["denied"], 0)
+
+
+class UpstreamConnectionTests(unittest.TestCase):
+    def test_scheme_picks_the_connection_class(self):
+        from urllib.parse import urlsplit
+        plain = proxy.upstream_connection(urlsplit("http://127.0.0.1:8787"), 5)
+        self.assertIs(type(plain), http.client.HTTPConnection)
+        self.assertEqual((plain.host, plain.port), ("127.0.0.1", 8787))
+        secure = proxy.upstream_connection(urlsplit("https://models.example"), 5)
+        self.assertIsInstance(secure, http.client.HTTPSConnection)
+        self.assertEqual(secure.port, 443)
+        self.assertEqual(secure._context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(secure._context.check_hostname)
+
+    def test_bad_upstream_is_refused_at_start_up(self):
+        for upstream in ("ftp://127.0.0.1:8787", "127.0.0.1:8787", "https://", ""):
+            with self.subTest(upstream=upstream), self.assertRaises(ValueError):
+                proxy.make_handler(None, None, upstream)
 
 
 if __name__ == "__main__":

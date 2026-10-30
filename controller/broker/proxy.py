@@ -11,6 +11,7 @@ import http.client
 import http.server
 import json
 import math
+import ssl
 import time
 from urllib.parse import urlsplit
 
@@ -113,8 +114,30 @@ def upstream_headers(credentials, provider: str, request_headers=()) -> tuple[di
     return headers, sent_token
 
 
-def make_handler(grants, credentials, upstream: str, log=print):
+def upstream_connection(target, timeout: float, ssl_context: ssl.SSLContext | None = None):
+    """A connection to the parsed upstream URL *target*, honouring its scheme.
+
+    https gets TLS with certificate and hostname verification, through the
+    default context unless the caller supplies one (tests use a private CA).
+    Shared by the worker proxy and the admin "models" op.
+    """
+    if target.scheme == "https":
+        return http.client.HTTPSConnection(target.hostname, target.port, timeout=timeout,
+                                           context=ssl_context or ssl.create_default_context())
+    if target.scheme == "http":
+        return http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
+    raise ValueError(f"upstream must be an http:// or https:// URL, not {target.scheme or 'no'} scheme")
+
+
+def make_handler(grants, credentials, upstream: str, log=print, ssl_context: ssl.SSLContext | None = None):
     target = urlsplit(upstream)
+    # Checked once at start-up: a bad FLEET_BROKER_UPSTREAM stops the broker
+    # with a clear error instead of failing every worker request with a 502.
+    if target.scheme not in ("http", "https") or not target.hostname:
+        raise ValueError(f"FLEET_BROKER_UPSTREAM must be an http:// or https:// URL with a host, got {upstream!r}")
+    # One context for the life of the handler, so its CA store loads once.
+    if target.scheme == "https" and ssl_context is None:
+        ssl_context = ssl.create_default_context()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -141,7 +164,7 @@ def make_handler(grants, credentials, upstream: str, log=print):
         def _send_upstream(self, provider: str, body: bytes, target_path: str):
             headers = self._upstream_headers(provider)
             headers["Content-Length"] = str(len(body))
-            connection = http.client.HTTPConnection(target.hostname, target.port, timeout=UPSTREAM_TIMEOUT)
+            connection = upstream_connection(target, UPSTREAM_TIMEOUT, ssl_context)
             connection.request(self.command, target_path, body=body, headers=headers)
             # Kept for the drain's read timeout: getresponse() drops
             # connection.sock when upstream will close, but the response

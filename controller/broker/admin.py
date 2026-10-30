@@ -6,14 +6,13 @@ into a container, so only the host controller can mint or revoke grants.
 
 from __future__ import annotations
 
-import http.client
 import json
 import os
 import socketserver
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from broker.proxy import MODEL_PREFIXES, upstream_headers
+from broker.proxy import MODEL_PREFIXES, upstream_connection, upstream_headers
 from fleet.subscription import redact
 
 MODELS_PATH = "/v1/models?limit=100"
@@ -40,13 +39,12 @@ def list_models(provider, credentials, upstream) -> dict:
         target, path = urlsplit(upstream or ""), MODELS_PATH
     if not target.hostname:
         return {"ok": False, "error": "no upstream configured"}
-    connect = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
 
     def get():
         headers, sent = upstream_headers(credentials, provider)
         if provider == "claude":
             headers["anthropic-version"] = "2023-06-01"
-        connection = connect(target.hostname, target.port, timeout=MODELS_TIMEOUT)
+        connection = upstream_connection(target, MODELS_TIMEOUT)
         try:
             connection.request("GET", path, headers=headers)
             response = connection.getresponse()
