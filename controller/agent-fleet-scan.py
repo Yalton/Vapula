@@ -50,7 +50,17 @@ from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PE
 
 # Configuration comes from the environment when present, so tests and the host
 # systemd timer can point the same script at different services.
-GITEA = os.environ.get("GITEA_URL", "https://gitea.example")
+# GITEA_URL comes from the install configuration; there is no built-in server.
+GITEA = os.environ.get("GITEA_URL", "")
+
+
+def _gitea_base():
+    if not GITEA:
+        raise RuntimeError("GITEA_URL is not set; the install configuration "
+                           "(~/.config/agent-fleet/install.env, written by deploy.sh) sets it")
+    return GITEA
+
+
 TOKEN_FILE = Path.home() / ".config" / "agent-fleet" / "gitea-token"
 WORKSPACE_ROOT = Path(os.environ.get("FLEET_WORKSPACE_ROOT", "/projects"))
 LABEL = "agent"
@@ -357,7 +367,7 @@ def beads_workspace(repo):
 
 
 def gitea(path, token, method="GET", payload=None):
-    return _request(f"{GITEA}/api/v1{path}", token, method, payload)
+    return _request(f"{_gitea_base()}/api/v1{path}", token, method, payload)
 
 
 from fleet.scanner_discovery import (DISCOVERY_MARKER, MAINTENANCE_DISCOVERY_RULE,
@@ -399,7 +409,7 @@ def bot_login(token):
 
 
 def repo_url(repo):
-    host = GITEA.split("//", 1)[1]
+    host = GITEA.split("//", 1)[-1]
     return f"https://{host}/{repo}.git"
 
 
@@ -447,7 +457,7 @@ class OwnerTokenProblem(Exception):
 
 
 def owner_gitea(path, token, method="GET", payload=None):
-    return _request(f"{GITEA}/api/v1{path}", token, method, payload, timeout=GRANT_CALL_TIMEOUT)
+    return _request(f"{_gitea_base()}/api/v1{path}", token, method, payload, timeout=GRANT_CALL_TIMEOUT)
 
 
 def _grant_alert(problem):
@@ -508,7 +518,7 @@ def grant_bot_access(bot, dry_run=False, settings=None):
 
     Runs before tracked_repos so a repository granted here is worked this scan.
     Never changes a permission already set: a repository where the bot is any
-    kind of collaborator (yalt/Vapula and yalt/3D_Models are deliberately read)
+    kind of collaborator (a repository the owner gave it read on stays read)
     is left alone, as are archived and empty ones and fleet.bot_grant_skip.
     A missing or refused owner token alerts once and returns; nothing here
     fails the scan. Returns the repositories granted (or, dry, that would be).
@@ -6426,7 +6436,7 @@ def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt
     _, starting_sha = prepare_worker_workspace(workdir, repo, branch, bot, token, source)
 
     prompt = CI_FIX_PROMPT.format(
-        gitea=GITEA, host=GITEA.split("//", 1)[1], repo=repo, number=number,
+        gitea=GITEA, host=GITEA.split("//", 1)[-1], repo=repo, number=number,
         work=work or f"pull request #{number}", branch=branch, base=base, checks=checks, urls=urls, workdir=ISOLATED_WORKDIR,
         bot=bot, marker=CI_MARKER,
     )
@@ -6764,7 +6774,7 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
     modules = []
     template = BEAD_WORKER_PROMPT if bead_id else WORKER_PROMPT
     prompt = template.format(
-        number=bead_id or number, repo=repo, gitea=GITEA, host=GITEA.split("//", 1)[1],
+        number=bead_id or number, repo=repo, gitea=GITEA, host=GITEA.split("//", 1)[-1],
         workdir=ISOLATED_WORKDIR, bot=bot, base=base,
         issue_title=issue.get("title", ""), issue_body=issue.get("body", ""),
         verify_command=settings.get("verify_command", "python -m unittest discover -s tests -v"),

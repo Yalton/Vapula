@@ -289,7 +289,10 @@ def keep_claims() -> list[str]:
 
 
 def gitea(method: str, path: str, token: str, payload: dict | None = None):
-    base = os.environ.get("GITEA_URL", "https://gitea.example").rstrip("/")
+    base = os.environ.get("GITEA_URL", "").rstrip("/")
+    if not base:
+        raise ValueError("GITEA_URL is not set; the install configuration "
+                         "(~/.config/agent-fleet/install.env, written by deploy.sh) sets it")
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
         f"{base}/api/v1{path}", data=data, method=method,

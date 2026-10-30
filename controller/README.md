@@ -77,18 +77,30 @@ marked separately below.
 
 ### 2. Choose an access profile and fill the install configuration
 
-Copy [install.env.example](install.env.example) to `controller/install.env`
-(ignored by Git), or set `FLEET_INSTALL_CONFIG` to an equivalent file. Set
-**every key** for `--first-install`; leaving one out must not silently use a
-devhost value. Replace the example host, Gitea URL, owner names, operations
-repository, Docker bridge address, model URL and model ID, and Beads server
-address with values for this host. `BEADS_SERVER_HOST` should be this host's
-LAN address even if the optional server is not enabled yet. The backup Git URL
-currently needs a valid value or local absolute path even without a server;
-the backup timer starts only if the server is installed. Use an empty value for
-optional skills, search, and Beelze tunnel when you do not run them. The
-worker image fetches Eyesol8 from `FLEET_EYESOL8_REPO`; its public default is
-suitable unless you mirror it.
+Copy [install.env.example](install.env.example) to
+`~/.config/agent-fleet/deploy.env` on the deploying machine (mode 0600 is
+fine; it holds no secrets). `deploy.sh` reads the first of these that applies:
+
+1. the file `FLEET_INSTALL_CONFIG` names, when it is set (every key must then be present);
+2. `controller/install.env` in the checkout being deployed, when it exists (ignored by Git);
+3. `~/.config/agent-fleet/deploy.env`, the operator's own file, which every
+   clone and fresh worktree finds without a copy.
+
+`python3 -m fleet.install_config path` (from `controller/`) prints the file it
+would use. `FLEET_HOST`, `FLEET_EYESOL8_REPO` and `FLEET_SKILLS_REPO` set in the
+deploying shell override that file; no other variable does.
+
+Nothing in the code describes a particular installation. The keys marked
+**required** in the example (host, Gitea URL, owner names, operations
+repository, Beads backup URL, model URL and model ID, Beads server address)
+have no default: `deploy.sh` refuses to run, naming each missing key and the
+file it read. `BEADS_SERVER_HOST` should be this host's LAN address even if the
+optional server is not enabled yet. The backup Git URL currently needs a valid
+value or local absolute path even without a server; the backup timer starts
+only if the server is installed. The other keys have neutral defaults: the
+Docker bridge `172.17.0.1`, `local` exposure, the public Eyesol8 source, and
+empty (off) skills, search, broker upstream and Beelze tunnel. For
+`--first-install`, keep every line of the example, empty or not.
 
 | Profile | Configuration | Browser URL |
 | --- | --- | --- |
@@ -102,7 +114,7 @@ file on the deploying machine before touching the host:
 
 ```bash
 cd controller
-python3 -m fleet.install_config render install.env --required --first-install
+python3 -m fleet.install_config render ~/.config/agent-fleet/deploy.env --required --first-install
 cd ..
 ```
 
@@ -200,8 +212,8 @@ or restart is still needed.
 | Setting | Source of truth after bootstrap | Apply step |
 | --- | --- | --- |
 | Agents, models, default team, direct worker limit, usage threshold, local endpoint | Settings page → `fleet-settings.json` | Save in UI; later worker launches and capacity decisions use the new values. |
-| Scanner `trusted_labelers`, `repo_trusted_labelers`, `bot_grant_skip` | Settings page → `fleet-settings.json` under `fleet` | Save in the Other configuration tab; the next scanner run reads the new rules. Leave the built-in bot grant exclusions enabled unless you explicitly mean to replace them. |
-| Deploy destination (`FLEET_HOST`) | `controller/install.env` on the deploying machine, or `FLEET_INSTALL_CONFIG` | Choose the target when running `controller/deploy.sh`; the running host cannot change its own deploy destination. |
+| Scanner `trusted_labelers`, `repo_trusted_labelers`, `bot_grant_skip` | Settings page → `fleet-settings.json` under `fleet` | Save in the Other configuration tab; the next scanner run reads the new rules. `bot_grant_skip` lists the `owner/name` repositories the scan never grants the bot write access on; it defaults to none. |
+| Deploy destination (`FLEET_HOST`) | `~/.config/agent-fleet/deploy.env` (or `controller/install.env`, or `FLEET_INSTALL_CONFIG`) on the deploying machine | Choose the target when running `controller/deploy.sh`; the running host cannot change its own deploy destination. |
 | Gitea URL, catalog/ops repositories, broker upstream, model service defaults, search, Beads host/backup, skills, Eyesol8, Beelze, Docker bridge and browser exposure/origin | Settings page → `~/.config/agent-fleet/install.env.pending` on the host after the first UI save | Save in Other configuration, then run the guarded `controller/deploy.sh` and verify affected services. A marker makes later deploys read the UI-managed host values, so an older deploy-machine file cannot silently replace them. |
 | Repository list, new-repository owner, API client policy, coordination, team job limits, MCP origins and `public_url` | Settings page → `~/.config/vapula/config.json` on the host | Save in Other configuration, then restart `vapula.service`; the page shows pending restart until that happens. |
 | Owner password | Settings page → `password_scrypt` in `config.json` | Rotate under Credentials, then restart `vapula.service`. |

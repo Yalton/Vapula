@@ -111,7 +111,9 @@ def run(args, *, stop_event=None):
         raise RuntimeError("sender or recipient principal lacks delegation authority")
     gitea_token = Path(os.environ.get("FLEET_GITEA_TOKEN_FILE")
                         or Path.home() / ".config/agent-fleet/gitea-token").read_text().strip()
-    client = gitea.Client(os.environ.get("GITEA_URL", "https://gitea.example"), gitea_token)
+    if not os.environ.get("GITEA_URL"):
+        raise RuntimeError("GITEA_URL is not set; the install configuration sets it")
+    client = gitea.Client(os.environ["GITEA_URL"], gitea_token)
     repo = client.canonical_repo(args.repo)
     if not principal.may_use_repo(repo) or not recipient.may_use_repo(repo) or not client.can_write(repo):
         raise RuntimeError("origin repository is not writable by the configured participants")

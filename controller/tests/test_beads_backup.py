@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "beads-backup.sh"
-URL = "git@gitea.example:yalt/beads-backup.git"
+URL = "git@gitea.example:acme/beads-backup.git"
+SERVER = "10.0.0.5"
 FAKE_DOLT = """#!/bin/sh
 echo "PW=${DOLT_CLI_PASSWORD:-} $*" >> "$FAKE_LOG"
 case "$*" in
@@ -27,7 +28,7 @@ exit 0
 
 
 class BeadsBackupTest(unittest.TestCase):
-    def run_script(self, dbs=("ail", "vap"), has_remote="", url=None, add_fails=False,
+    def run_script(self, dbs=("ail", "vap"), has_remote="", url=URL, add_fails=False,
                    query_fails="", credentials=None, credentials_override=False):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
@@ -35,16 +36,16 @@ class BeadsBackupTest(unittest.TestCase):
                 (home / "beads-server" / db / ".dolt").mkdir(parents=True)
             (home / ".config/beads").mkdir(parents=True)
             default_credentials = home / ".config/beads/credentials"
-            default_credentials.write_text(credentials or "[192.168.1.154:3307]\npassword = s3cret\n")
+            default_credentials.write_text(credentials or f"[{SERVER}:3307]\npassword = s3cret\n")
             dolt, log = Path(tmp) / "dolt", Path(tmp) / "log"
             dolt.write_text(FAKE_DOLT)
             dolt.chmod(0o755)
             env = {k: v for k, v in os.environ.items() if not k.startswith("BEADS_")}
-            env.update(HOME=str(home), BEADS_DOLT_BIN=str(dolt), FAKE_LOG=str(log),
+            env.update(HOME=str(home), BEADS_DOLT_BIN=str(dolt), FAKE_LOG=str(log), BEADS_SERVER_HOST=SERVER,
                        FAKE_HAS_REMOTE=has_remote, FAKE_QUERY_FAILS=query_fails)
             if credentials_override:
                 other = Path(tmp) / "other-credentials"
-                other.write_text("[192.168.1.154:3307]\npassword = override\n")
+                other.write_text(f"[{SERVER}:3307]\npassword = override\n")
                 env["BEADS_CREDENTIALS_FILE"] = str(other)
             if url is not None:
                 env["BEADS_BACKUP_GIT_URL"] = url
@@ -77,6 +78,11 @@ class BeadsBackupTest(unittest.TestCase):
         self.assertFalse([l for l in log if "dolt_remote('add'" in l or "dolt_push" in l])
         self.assertEqual(len([l for l in log if "dolt_backup" in l]), 2)
 
+    def test_no_url_in_the_environment_means_no_push(self):
+        rc, log = self.run_script(url=None)
+        self.assertEqual(rc, 0)
+        self.assertFalse([l for l in log if "dolt_remote('add'" in l or "dolt_push" in l])
+
     def test_url_is_overridable(self):
         _, log = self.run_script(dbs=("ail",), url="git@example.test:x/y.git")
         self.assertTrue([l for l in log if "'add','gitea','git@example.test:x/y.git','--ref','refs/dolt/ail'" in l])
@@ -96,7 +102,7 @@ class BeadsBackupTest(unittest.TestCase):
         self.assertEqual(len([l for l in log if "--use-db vap " in l and "dolt_push" in l]), 1)
 
     def test_password_comes_from_the_configured_server_section(self):
-        credentials = "[other.example:3307]\npassword = wrong\n[192.168.1.154:3307]\npassword = s3cret\n"
+        credentials = f"[other.example:3307]\npassword = wrong\n[{SERVER}:3307]\npassword = s3cret\n"
         rc, log = self.run_script(credentials=credentials)
         self.assertEqual(rc, 0)
         self.assertTrue(all(line.startswith("PW=s3cret ") for line in log))

@@ -40,7 +40,6 @@ ENDPOINT_LIMIT = 500
 CODEX_MODEL = "gpt-5.6-terra"
 DEFAULT_LOCAL_MODEL = "ornith-1.5-q4"  # the llama.cpp server on llmhost
 DEFAULT_CLAUDE_MODEL = "opus"  # an alias for the current Opus model
-DEFAULT_ENDPOINT = "http://192.168.1.174:8080/v1"
 # The retired local-small tier (Nemotron on mlbox, ticket agent Pip). A settings
 # file that still names it is upgraded without it (upgrade()).
 RETIRED_PROVIDER = "local-small"
@@ -79,8 +78,8 @@ REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_TRUSTED_REPOS = 100
 # fleet.bot_grant_skip is ["owner/repo", ...]: the owner's repositories the scan
 # never grants the bot write access on (agent-fleet-scan.py grant_bot_access).
-# Absent means this default; an empty list skips nothing.
-DEFAULT_BOT_GRANT_SKIP = ("yalt/Vapula", "yalt/3D_Models")
+# Absent means this default, which skips nothing.
+DEFAULT_BOT_GRANT_SKIP = ()
 MAX_GRANT_SKIP = 200
 
 
@@ -498,7 +497,12 @@ def ui_engine_options():
 
 
 def default_endpoint():
-    return os.environ.get("FLEET_OPENCODE_BASE_URL") or DEFAULT_ENDPOINT
+    """The install configuration's model endpoint (FLEET_OPENCODE_BASE_URL); there is no built-in one."""
+    value = os.environ.get("FLEET_OPENCODE_BASE_URL")
+    if not value:
+        raise SettingsError("FLEET_OPENCODE_BASE_URL is not set; set it in the install configuration "
+                            "(controller/install.env.example) and redeploy", "fleet.local_endpoint")
+    return value
 
 
 def avatar_name(agent_id, data, kind):

@@ -3,9 +3,9 @@ Description=Shared beads Dolt SQL server (one database per enrolled repo)
 
 [Service]
 Type=simple
-Environment=BEADS_SERVER_HOST=192.168.1.154
+Environment=BEADS_SERVER_HOST=127.0.0.1
 # The install configuration (fleet/install_config.py, written by deploy.sh)
-# overrides the devhost defaults above.
+# overrides the neutral defaults above.
 EnvironmentFile=-%h/.config/agent-fleet/install.env
 # The firewall comes first: without it a fleet worker could reach the server.
 ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/beads-firewall

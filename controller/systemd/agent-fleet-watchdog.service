@@ -13,9 +13,8 @@ Environment=FLEET_BEADS_DIR=%h/agent-fleet/beads/fleet
 # claims through them (vap-ek2).
 Environment=BEADS_ROOT=%h/agent-fleet/beads
 Environment=BD_BIN=%h/.local/bin/bd
-Environment=FLEET_OPS_REPO=vapula-bot/agent-fleet-ops
 # The install configuration (fleet/install_config.py, written by deploy.sh)
-# overrides the devhost defaults above.
+# overrides the neutral defaults above.
 EnvironmentFile=-%h/.config/agent-fleet/install.env
 ExecStart=/usr/bin/python3 -u %h/agent-fleet/controller/agent-fleet-watchdog.py
 # Filesystem sandbox (user namespace; verified on devhost 2026-10-04). The

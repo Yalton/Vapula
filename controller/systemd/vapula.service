@@ -11,9 +11,9 @@ Environment=FLEET_BROKER_SOCKET=%h/agent-fleet/broker/admin.sock
 Environment=FLEET_BROKER_URL=http://172.17.0.1:8790
 Environment=VAPULA_UI=%h/agent-fleet/vapula-ui
 Environment=VAPULA_PORT=8800
-# Existing devhost LAN profile; a new install overrides this from install.env.
-Environment=VAPULA_HOST=0.0.0.0
-Environment=VAPULA_EXPOSURE=legacy-lan
+# Loopback until install.env chooses an exposure profile.
+Environment=VAPULA_HOST=127.0.0.1
+Environment=VAPULA_EXPOSURE=local
 # Workers reach only this listener; vapula-firewall drops their traffic to 8800.
 Environment=FLEET_TEAM_MCP_HOST=172.17.0.1
 Environment=FLEET_TEAM_MCP_PORT=8801
@@ -22,7 +22,7 @@ Environment=VAPULA_BEADS_DIR=%h/agent-fleet/beads/messenger
 Environment=BD_BIN=%h/.local/bin/bd
 Environment=FLEET_GITEA_TOKEN_FILE=%h/.config/vapula/gitea-token
 # The install configuration (fleet/install_config.py, written by deploy.sh)
-# overrides the devhost defaults above.
+# overrides the neutral defaults above.
 EnvironmentFile=-%h/.config/agent-fleet/install.env
 EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 # Written by deploy.sh once the web search stack answers (search/compose.yml).

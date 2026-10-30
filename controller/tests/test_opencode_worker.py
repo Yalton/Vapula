@@ -258,19 +258,21 @@ class SteeringTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
-    def test_without_env_the_local_defaults_are_the_new_server_and_ornith(self):
+    def test_without_env_there_is_no_built_in_endpoint_and_a_local_config_names_the_key(self):
         env = {k: v for k, v in os.environ.items() if k not in ("FLEET_OPENCODE_MODEL", "FLEET_OPENCODE_BASE_URL")}
-        code = "from fleet import opencode_worker as w\nprint(w.MODEL, w.BASE_URL)"
+        code = ("from fleet import opencode_worker as w\nprint(w.MODEL, repr(w.BASE_URL))\n"
+                "try:\n    w.config('local')\nexcept Exception as e:\n    print(e)")
         out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], env=env,
-                             capture_output=True, text=True, check=True).stdout.split()
-        self.assertEqual(out, ["ornith-1.5-q4", "http://192.168.1.174:8080/v1"])
+                             capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertEqual(out[0], "ornith-1.5-q4 ''")
+        self.assertIn("FLEET_OPENCODE_BASE_URL is not set", out[1])
 
     def test_only_the_headroom_endpoint_gets_the_headroom_key_and_both_keep_the_limits(self):
         def fleet_of(url):
             return json.loads(opencode_worker.config(model="m", base_url=url)[0])["provider"]["fleet"]
-        small, big = fleet_of("http://172.17.0.1:8787/v1"), fleet_of("http://192.168.1.174:8080/v1")
+        small, big = fleet_of("http://172.17.0.1:8787/v1"), fleet_of("http://models.test:8080/v1")
         self.assertEqual(small["options"], {"baseURL": "http://172.17.0.1:8787/v1", "apiKey": "headroom-local"})
-        self.assertEqual(big["options"], {"baseURL": "http://192.168.1.174:8080/v1"})
+        self.assertEqual(big["options"], {"baseURL": "http://models.test:8080/v1"})
         for fleet in (small, big):
             self.assertEqual(fleet["models"]["m"]["limit"], {"context": 131072, "output": 16384})
 

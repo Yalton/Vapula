@@ -21,6 +21,13 @@ from vapula.config import ApiClient
 from vapula.store import Store
 from settings_fixture import sample, write_settings
 
+# A value for every key an install must choose (install.env.example).
+HOST_INSTALL = {"FLEET_HOST": "fleet@fleet-host.test", "GITEA_URL": "https://gitea.test",
+                "FLEET_CATALOG_OWNERS": "acme", "FLEET_OPS_REPO": "acme-bot/fleet-ops",
+                "BEADS_BACKUP_GIT_URL": "git@gitea.test:acme/beads-backup.git",
+                "FLEET_OPENCODE_BASE_URL": "http://models.test:8080/v1", "FLEET_OPENCODE_MODEL": "example-model",
+                "BEADS_SERVER_HOST": "10.0.0.5"}
+
 
 class SettingsApiCase(unittest.TestCase):
     def setUp(self):
@@ -153,7 +160,7 @@ class ReadAndSaveTests(SettingsApiCase):
 
     def test_host_install_save_validates_and_remains_the_next_deploy_source(self):
         path = Path(self.dir.name) / "install.env"
-        path.write_text(install_config.render(install_config.host_env(install_config.resolve({}))))
+        path.write_text(install_config.render(install_config.host_env(install_config.resolve(HOST_INSTALL))))
         self.app.operator_install_path = path
         status, body = self.call("GET", "/api/operator-install")
         self.assertEqual(status, 200)
@@ -216,7 +223,7 @@ class ReadAndSaveTests(SettingsApiCase):
 
     def test_browser_save_after_deploy_promotion_remains_pending(self):
         path = Path(self.dir.name) / "install.env"
-        path.write_text(install_config.render(install_config.host_env(install_config.resolve({}))))
+        path.write_text(install_config.render(install_config.host_env(install_config.resolve(HOST_INSTALL))))
         first = operator_install.view(path)
         changed = operator_install.save(path, {**first["values"], "GITEA_URL": "https://one.example.test"},
                                         first["version"])

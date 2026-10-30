@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Deploy the fleet controller (scanner, watchdog, broker, Vapula) to its host,
-# devhost unless the install configuration names another.
+# Deploy the fleet controller (scanner, watchdog, broker, Vapula) to the host
+# the install configuration names (FLEET_HOST).
 set -euo pipefail
 
 DEST='$HOME/agent-fleet/controller'
@@ -10,7 +10,7 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # scanner imports, and the scan then dies in the container while every local
 # test passes. fleet/merge.py and fleet/project.py were both missed this way.
 # Only git-tracked modules ship: an untracked work-in-progress file in the
-# checkout must never reach devhost before it is committed and reviewed.
+# checkout must never reach the host before it is committed and reviewed.
 if ! git -C "$SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "deploy.sh must run from a git checkout: the payload is the tracked files" >&2
   exit 1
@@ -30,14 +30,23 @@ if [ "$force" = yes ] && [ "$first_install" = yes ]; then
   exit 2
 fi
 
-# The install configuration (fleet/install_config.py): install.env here, or
-# the file FLEET_INSTALL_CONFIG names, under any of its keys set in this
-# shell. Without one the values are devhost's; a first install must choose its
-# own. Validated before anything on the host is touched.
-install_config="${FLEET_INSTALL_CONFIG:-$SRC/install.env}"
+# The install configuration (fleet/install_config.py), the first of: the file
+# FLEET_INSTALL_CONFIG names; install.env in this checkout; the operator's own
+# ~/.config/agent-fleet/deploy.env, which a fresh worktree finds without a copy.
+# FLEET_HOST, FLEET_EYESOL8_REPO and FLEET_SKILLS_REPO set in this shell
+# override it. There are no built-in values for the host, Gitea, owners or
+# model endpoint: a missing key is refused by name. Validated before anything
+# on the host is touched.
+if [ -n "${FLEET_INSTALL_CONFIG:-}" ]; then
+  install_config="$FLEET_INSTALL_CONFIG"
+elif [ -f "$SRC/install.env" ]; then
+  install_config="$SRC/install.env"
+else
+  install_config="$HOME/.config/agent-fleet/deploy.env"
+fi
 required=()
-# A first install, or a file named outright, must set every key: a missing
-# file or key would otherwise run on devhost's values.
+# A first install, or a file named outright, must set every key, even those
+# with a neutral default: leaving one out should be a choice, never a slip.
 if [ "$first_install" = yes ]; then
   required=(--required --first-install)
 elif [ -n "${FLEET_INSTALL_CONFIG:-}" ]; then
@@ -93,7 +102,7 @@ PY
   fi
 fi
 
-# Never replace a controller this checkout does not contain. devhost records the
+# Never replace a controller this checkout does not contain. The host records the
 # commit each deploy shipped (DEPLOYED.json, written below); a deploy from a
 # commit that lacks it would silently remove whatever that deploy added, as two
 # master deploys did to the unmerged maintenance scanner on 2026-10-14.
@@ -108,22 +117,23 @@ installed=no
 if [ "$first_install" = yes ] && [ -z "$stamp" ]; then
   installed="$(ssh "$HOST" "if [ -e ${DEST} ]; then echo yes; else echo no; fi")"
 fi
-refusal="$(STAMP="$stamp" HEAD_SHA="$head" LOCAL_DIRTY="$local_dirty" SRC="$SRC" \
+refusal="$(STAMP="$stamp" HEAD_SHA="$head" LOCAL_DIRTY="$local_dirty" SRC="$SRC" TARGET_HOST="$HOST" \
   FIRST_INSTALL="$first_install" INSTALLED="$installed" python3 - <<'PY'
 import json, os, subprocess
 stamp, head, src = os.environ["STAMP"].strip(), os.environ["HEAD_SHA"], os.environ["SRC"]
 first = os.environ["FIRST_INSTALL"] == "yes"
+host = os.environ["TARGET_HOST"]
 if os.environ["LOCAL_DIRTY"] == "true":
-    print(f"uncommitted changes in {src}; commit them first so devhost runs a known commit")
+    print(f"uncommitted changes in {src}; commit them first so {host} runs a known commit")
 elif first and stamp:
-    print("devhost has a deploy stamp, so this is not a first install; rerun without --first-install")
+    print(f"{host} has a deploy stamp, so this is not a first install; rerun without --first-install")
 elif first and os.environ["INSTALLED"] != "no":
-    print("devhost already has a controller directory but no deploy stamp, so this is not a first "
+    print(f"{host} already has a controller directory but no deploy stamp, so this is not a first "
           "install; compare its files with this commit, then rerun with --force")
 elif first:
     pass
 elif not stamp:
-    print("devhost has no deploy stamp, so what it runs is unknown; compare its files with this "
+    print(f"{host} has no deploy stamp, so what it runs is unknown; compare its files with this "
           "commit, then rerun with --force to deploy and write the first stamp (a host with "
           "nothing installed takes --first-install instead)")
 else:
@@ -135,17 +145,17 @@ else:
         staged_commit = deployed.get("staged", {}).get("commit")
         pending = deployed.get("pending_restarts", [])
     except (ValueError, KeyError, TypeError):
-        print("devhost's deploy stamp is unreadable; check what it runs, then rerun with --force")
+        print(f"{host}'s deploy stamp is unreadable; check what it runs, then rerun with --force")
     else:
         if status == "partial" and pending:
-            print(f"devhost has a partial deploy pending restart for {', '.join(pending)} "
+            print(f"{host} has a partial deploy pending restart for {', '.join(pending)} "
                   f"(running {commit[:12]}, staged {str(staged_commit)[:12]}); finish the restart or rerun with --force")
         elif dirty:
-            print(f"devhost runs {commit[:12]} ({branch}) with uncommitted changes; land them, "
+            print(f"{host} runs {commit[:12]} ({branch}) with uncommitted changes; land them, "
                   "then rerun with --force")
         elif subprocess.run(["git", "-C", src, "merge-base", "--is-ancestor", commit, head],
                             capture_output=True).returncode != 0:
-            print(f"devhost runs {commit[:12]} ({branch}), which is not contained in {head[:12]}; "
+            print(f"{host} runs {commit[:12]} ({branch}), which is not contained in {head[:12]}; "
                   "merge it (or fetch it) first, or rerun with --force to discard it")
 PY
 )"
@@ -510,7 +520,7 @@ else
 fi
 
 # Shared skills: a checkout of the fleet-skills repository that workers mount
-# read-only (fleet.settings.skills_dir). Fetched with devhost's own SSH key,
+# read-only (fleet.settings.skills_dir). Fetched with the host's own SSH key,
 # never the bot token: a repository the bot can see becomes a tracked fleet
 # repo. A repository that cannot be reached leaves the current checkout (or
 # none) in place and only warns; workers then start without fleet skills.
@@ -566,7 +576,7 @@ echo "$beads_state"
 # IO accounting (vap-y31d): systemd drop-ins so every unit and container scope
 # reports the bytes it wrote. A file is rewritten only when its content
 # differs. systemd reads them at boot, so nothing is reloaded here: a changed
-# file is reported and the operator reboots devhost when it suits.
+# file is reported and the operator reboots the host when it suits.
 scp -r "$SRC/systemd" "$HOST:$remote_stage/"
 io_state="$(ssh "$HOST" "changed=; for pair in system.conf.d/io-accounting.conf:system.conf.d \
     user.conf.d/io-accounting.conf:user.conf.d user@.service.d/delegate-io.conf:system/user@.service.d; do \
@@ -732,7 +742,7 @@ fi
 
 # Prove the worker ports from a throwaway container on fleet-workers, as a
 # worker connects. 8800 must not answer on docker0, the fleet-workers gateway
-# or devhost's LAN address (each is resolved on devhost), and a probe that cannot
+# or the host's LAN address (each is resolved on the host), and a probe that cannot
 # run or reports less than all three fails the deploy. 8801 must answer once
 # a Vapula restarted by this deploy has bound it. While the restart is
 # pending the rules may not be applied yet, so both are only reported then.
