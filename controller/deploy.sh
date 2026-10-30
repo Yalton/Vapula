@@ -507,7 +507,7 @@ else
 fi
 ssh "$HOST" "PYTHONPATH=${DEST} python3 -m fleet.pin_worker_image"
 tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
-  && image=\$(docker build -q --label ${FLEET_IMAGE_LABEL} -t fleet-worker:latest /tmp/worker-image) \
+  && image=\$(docker build -q -t fleet-worker:latest --label ${FLEET_IMAGE_LABEL} /tmp/worker-image) \
   && rm -rf /tmp/worker-image \
   && FLEET_AGENT_IMAGE=\$image PYTHONPATH=${DEST} python3 -m fleet.image_smoke \
   && umask 077 && mkdir -p \$HOME/.config/agent-fleet \

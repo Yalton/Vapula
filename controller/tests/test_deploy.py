@@ -849,7 +849,7 @@ class DeployTests(unittest.TestCase):
     def test_a_published_image_prunes_only_the_fleets_own_images(self):
         _, log = self.deploy()
         build = log[self.index(log, "docker build")]
-        self.assertIn("docker build -q --label io.vapula.fleet=1 -t fleet-worker:latest", build)
+        self.assertIn("docker build -q -t fleet-worker:latest --label io.vapula.fleet=1", build)
         # The host's Docker may be shared: only dangling images with the fleet
         # label go, and the unlabelled build cache is left alone by default.
         self.assertIn("docker image prune -f --filter label=io.vapula.fleet=1", build)
