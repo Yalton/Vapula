@@ -2,8 +2,7 @@
 
 This directory contains the scanner, Vapula UI/API, credential broker, worker
 image, and their deployment scripts. `deploy.sh` ships them to
-`~/agent-fleet/controller` on the configured host. The existing devhost
-installation and its operational history are in
+`~/agent-fleet/controller` on the configured host. Day-to-day operation is in
 [docs/runbook.md](../docs/runbook.md); the design is in
 [docs/design.md](../docs/design.md).
 
@@ -622,7 +621,7 @@ active can reattach their containers or checkouts; settle those jobs first.
 | Symptom | Check |
 | --- | --- |
 | Deploy refuses `install.env` | Every key in [the example](install.env.example) is required for first install. Run the config render command above; fix host addresses and leave optional values explicitly empty. |
-| Missing host tool, `bd`, or sudo | Install the named tool before retrying; `ssh HOST 'command -v uv'` must find `uv` without a login shell. `~/.local/bin/bd --version` must be 1.3+. `ssh HOST sudo -n true` must succeed; compare `sudo -l` with the [sudoers list](#sudo-on-the-host). |
+| Missing host tool, `bd`, or sudo | Install the named tool before retrying; `ssh HOST 'command -v uv || ls ~/.local/bin/uv'` must find `uv`. `~/.local/bin/bd --version` must be 1.3+. `ssh HOST sudo -n true` must succeed; compare `sudo -l` with the [sudoers list](#sudo-on-the-host). |
 | UI does not start or only works locally | Check `journalctl --user -u vapula.service -n 100 --no-pager`, `VAPULA_EXPOSURE`, `VAPULA_PUBLIC_ORIGIN`, and the [proxy headers](#browser-access). A proxy profile must bind loopback. |
 | Worker cannot use the model | Test the exact `FLEET_OPENCODE_BASE_URL` and model ID from a container on `fleet-workers`, as in [the model server](#the-local-model-server). A server on the host must listen on `docker0`, not only `127.0.0.1`, and a host firewall must let Docker bridges reach its port. Check the worker/container and Vapula journals. |
 | Job makes no PR or stays `awaiting-ci` | Check bot write access, test discovery, the scratch repo's integration branch, and its CI runner/status. Inspect the thread and `journalctl --user -u vapula.service`. |
@@ -689,14 +688,6 @@ loopback so only local processes can send that header. Configure the proxy to
 reject unknown hostnames. The bearer-token job API has its own authentication
 and is not restricted by the browser origin check.
 
-`legacy-lan` keeps the existing devhost HTTP listener on all interfaces while
+`legacy-lan` keeps an older install's HTTP listener on all interfaces while
 it is migrated. It cannot be selected for a first install. Existing installs
 should move to `proxy` before exposing the UI outside their trusted LAN.
-
-## History
-
-This code began as the staging area for OpenHands Agent Canvas, deployed to
-devhost on 2026-09-09, and lived under `OpenHands/devhost/` until 2026-10-13.
-Canvas, its compose files and the agent-server integration were retired on
-2026-10-04 (PRs #8, #9 and #19); the measurements and decisions from that era
-are kept in the runbook and the design document, marked as history.
