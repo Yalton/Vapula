@@ -2570,12 +2570,19 @@ class BotAccessGrantTests(unittest.TestCase):
         self.alert.assert_not_called()
 
     def test_skips_archived_empty_skip_listed_and_other_owners_repos(self):
+        raw = settings_fixture.sample()
+        raw["fleet"]["bot_grant_skip"] = ["yalt/Vapula", "yalt/3D_Models"]
         fake = FakeOwnerGitea([owner_repo("old", archived=True), owner_repo("blank", empty=True),
                                owner_repo("Vapula"), owner_repo("3D_Models"),
                                owner_repo("shared", owner="someone"), owner_repo("ok")])
-        granted, _ = self.grant(fake)
+        granted, _ = self.grant(fake, settings=scan.fleet_settings.validate(raw))
         self.assertEqual(granted, ["yalt/ok"])
         self.assertEqual([path for path, _ in fake.puts()], ["/repos/yalt/ok/collaborators/vapula-bot"])
+
+    def test_without_a_skip_list_no_repository_is_skipped(self):
+        fake = FakeOwnerGitea([owner_repo("Vapula"), owner_repo("ok")])
+        granted, _ = self.grant(fake)
+        self.assertEqual(granted, ["yalt/Vapula", "yalt/ok"])
 
     def test_the_skip_list_comes_from_fleet_settings(self):
         raw = settings_fixture.sample()
@@ -2624,6 +2631,10 @@ class BotAccessGrantTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 scan.owner_gitea("/user", "t")
         self.assertEqual(opened.call_args.kwargs["timeout"], scan.GRANT_CALL_TIMEOUT)
+
+    def test_without_a_gitea_url_a_call_names_the_key(self):
+        with patch.object(scan, "GITEA", ""), self.assertRaisesRegex(RuntimeError, "GITEA_URL is not set"):
+            scan.owner_gitea("/user", "t")
 
     def test_dry_run_grants_nothing(self):
         fake = FakeOwnerGitea([owner_repo("new-game")])
@@ -4996,8 +5007,9 @@ class FleetSettingsTests(unittest.TestCase):
                                       "FLEET_AVATARS_DIR": str(self.avatars)})
         env.start()
         self.addCleanup(env.stop)
-        for name in ("FLEET_OPENCODE_MODEL", "FLEET_OPENCODE_BASE_URL", "FLEET_CLAUDE_MODEL"):
+        for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL"):
             os.environ.pop(name, None)  # patch.dict restores them
+        os.environ["FLEET_OPENCODE_BASE_URL"] = "http://models.test:8080/v1"  # from the install configuration
         for target, value in ((scan, "FLEET_SETTINGS"), (scan.usage, "THRESHOLD")):
             patcher = patch.object(target, value, getattr(target, value))
             patcher.start()
@@ -5021,7 +5033,7 @@ class FleetSettingsTests(unittest.TestCase):
         with worker_start(return_value=worker()) as start:
             scan.start_isolated("/w", "prompt", "local", BrokerLaunchTests.SETTINGS)
         self.assertEqual(start.call_args.kwargs["model"], "ornith-1.5-q4")
-        self.assertEqual(start.call_args.kwargs["base_url"], "http://192.168.1.174:8080/v1")
+        self.assertEqual(start.call_args.kwargs["base_url"], "http://models.test:8080/v1")
         self.assertIsNone(settings.agent("pip"))
         self.assertFalse(self.path.exists())
         self.assertFalse(self.avatars.exists())

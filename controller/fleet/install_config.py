@@ -1,11 +1,21 @@
 """The install configuration: the host, network and service values one installation chooses.
 
-The operator keeps it in controller/install.env (see install.env.example),
-or the file FLEET_INSTALL_CONFIG names. deploy.sh validates it here, renders
+deploy.sh reads the first of these that applies (default_path()):
+
+    $FLEET_INSTALL_CONFIG              when set (every key must then be set)
+    controller/install.env             in this checkout, when it exists
+    ~/.config/agent-fleet/deploy.env   the operator's own file, outside any checkout
+
+so an operator who deploys from fresh worktrees keeps one file in their home
+directory. See install.env.example. deploy.sh validates it here, renders
 the values the services read, and ships them to the host as
 ~/.config/agent-fleet/install.env. Every unit loads that file with
-EnvironmentFile=, which overrides the unit's own Environment= defaults, so
-the code's and units' defaults only describe the original devhost installation.
+EnvironmentFile=, which overrides the unit's own Environment= defaults.
+
+Nothing here describes any one installation. A key every install must choose
+(the host, Gitea, owners, the model endpoint...) has no default and is refused
+when missing; only genuinely neutral values (the Docker bridge address, local
+exposure, optional services turned off) have one.
 
 FLEET_HOST, FLEET_EYESOL8_REPO and FLEET_SKILLS_REPO set in the deploying
 shell override the file; no other variable does. The file is KEY=VALUE lines, # comments and blank lines. Values are never
@@ -16,6 +26,7 @@ It holds no secrets: tokens and passwords stay in their own 0600 files.
 
     python3 -m fleet.install_config render [FILE]   validated host env on stdout
     python3 -m fleet.install_config shell [FILE]    the same, shell-quoted, for deploy.sh
+    python3 -m fleet.install_config path            the file deploy.sh would read
     python3 -m fleet.install_config check-host      on the host: the rendered values match it
 """
 
@@ -39,29 +50,32 @@ VAPULA_PORT = 8800
 TEAM_MCP_PORT = 8801
 HEADROOM_PORT = 8787
 
-# Each key the operator may set: (default, what it is). An empty default means
-# the feature is off unless the operator sets it. The defaults are devhost's.
+# Each key the operator may set: (default, what it is). None means every
+# install must choose it; an empty default means the feature is off unless set.
 KEYS = {
-    "FLEET_HOST": ("yalt@192.168.1.154", "ssh destination deploy.sh installs to (user@host)"),
-    "GITEA_URL": ("https://gitea.example", "Gitea base URL"),
-    "FLEET_CATALOG_OWNERS": ("yalt", "comma-separated Gitea owners the worker catalog lists"),
-    "FLEET_OPS_REPO": ("vapula-bot/agent-fleet-ops", "owner/name the watchdog files fleet incidents in"),
-    "FLEET_SKILLS_REPO": ("git@gitea.example:yalt/fleet-skills.git",
-                          "git URL of the shared worker skills; empty for none"),
+    "FLEET_HOST": (None, "ssh destination deploy.sh installs to (user@host)"),
+    "GITEA_URL": (None, "Gitea base URL"),
+    "FLEET_CATALOG_OWNERS": (None, "comma-separated Gitea owners the worker catalog lists"),
+    "FLEET_OPS_REPO": (None, "owner/name the watchdog files fleet incidents in"),
+    "FLEET_SKILLS_REPO": ("", "git URL of the shared worker skills; empty for none"),
+    # The public upstream of a component, like any other dependency's source.
     "FLEET_EYESOL8_REPO": ("https://github.com/Yalton/Eyesol8.git", "git URL of Eyesol8 for the worker image"),
-    "BEADS_BACKUP_GIT_URL": ("git@gitea.example:yalt/beads-backup.git",
-                             "git URL the shared beads server backs up to"),
+    "BEADS_BACKUP_GIT_URL": (None, "git URL the shared beads server backs up to"),
     "FLEET_DOCKER_HOST_IP": ("172.17.0.1", "docker0's address: the broker, catalog, search and Vapula's "
                                            "worker listener bind it"),
     "FLEET_BROKER_UPSTREAM": ("", "model proxy the broker forwards to; empty for http://<docker host ip>:8787"),
-    "FLEET_OPENCODE_BASE_URL": ("http://192.168.1.174:8080/v1", "OpenAI-compatible endpoint for local agents"),
-    "FLEET_OPENCODE_MODEL": ("ornith-1.5-q4", "model ID local agents use at that endpoint"),
-    "FLEET_SEARXNG_URL": ("http://192.168.1.112:7070", "SearXNG for worker web search; empty for none"),
-    "BEADS_SERVER_HOST": ("192.168.1.154", "address the shared beads Dolt server binds, on this host"),
-    "FLEET_BEELZE_TUNNEL_HOST": ("192.168.1.212", "ssh host of the Beelze MCP tunnel; empty for none"),
-    "VAPULA_EXPOSURE": ("legacy-lan", "browser exposure: local or proxy (legacy-lan only for existing installs)"),
+    "FLEET_OPENCODE_BASE_URL": (None, "OpenAI-compatible endpoint for local agents"),
+    "FLEET_OPENCODE_MODEL": (None, "model ID local agents use at that endpoint"),
+    "FLEET_SEARXNG_URL": ("", "SearXNG for worker web search; empty for none"),
+    "BEADS_SERVER_HOST": (None, "this host's LAN address the shared beads Dolt server binds"),
+    "FLEET_BEELZE_TUNNEL_HOST": ("", "ssh host of the Beelze MCP tunnel; empty for none"),
+    "VAPULA_EXPOSURE": ("local", "browser exposure: local or proxy (legacy-lan only for existing installs)"),
     "VAPULA_PUBLIC_ORIGIN": ("", "HTTPS origin, such as https://vapula.example.net, for proxy exposure"),
 }
+
+# A syntactically valid FLEET_HOST for validating host-side values, where the
+# deploy destination is not known (vapula.operator_install).
+PLACEHOLDER_HOST = "fleet@localhost"
 
 # The keys the deploying shell may override (FLEET_HOST=... bash deploy.sh).
 ENV_OVERRIDES = ("FLEET_HOST", "FLEET_EYESOL8_REPO", "FLEET_SKILLS_REPO")
@@ -83,8 +97,21 @@ class InstallConfigError(ValueError):
     pass
 
 
-def default_path() -> Path:
-    return Path(os.environ.get("FLEET_INSTALL_CONFIG") or Path(__file__).resolve().parents[1] / "install.env")
+def checkout_path() -> Path:
+    return Path(__file__).resolve().parents[1] / "install.env"
+
+
+def operator_path(home=None) -> Path:
+    """The operator's own file: found from any checkout, so a fresh worktree needs no copy."""
+    return Path(home or Path.home()) / ".config/agent-fleet/deploy.env"
+
+
+def default_path(environ=None, home=None) -> Path:
+    """$FLEET_INSTALL_CONFIG, else controller/install.env when it exists, else the operator's file."""
+    environ = os.environ if environ is None else environ
+    if environ.get("FLEET_INSTALL_CONFIG"):
+        return Path(environ["FLEET_INSTALL_CONFIG"])
+    return checkout_path() if checkout_path().exists() else operator_path(home)
 
 
 def parse(text: str) -> dict:
@@ -174,25 +201,32 @@ def _check(key, value):
 
 
 # Keys that may be empty to turn their feature off.
-OPTIONAL = {key for key, (default, _) in KEYS.items() if not default} | {
-    "FLEET_SKILLS_REPO", "FLEET_SEARXNG_URL", "FLEET_BEELZE_TUNNEL_HOST"}
+OPTIONAL = {key for key, (default, _) in KEYS.items() if default == ""}
+# Keys every install must choose.
+REQUIRED = tuple(key for key, (default, _) in KEYS.items() if default is None)
 
 
-def resolve(values: dict, *, complete=False, first_install=False) -> dict:
-    """The operator's values over the defaults, validated together.
+def resolve(values: dict, *, complete=False, first_install=False, source=None) -> dict:
+    """The operator's values over the neutral defaults, validated together.
 
-    *complete* (a first install, or an explicitly named file) needs every key
-    set: a new host must never run on devhost's addresses by omission."""
-    merged = {key: values.get(key, default) for key, (default, _) in KEYS.items()}
+    A key with no default must be set. *complete* (a first install, or an
+    explicitly named file) needs every key set, defaulted or not. *source*
+    names the file in the messages."""
+    merged = {key: values.get(key, "" if default is None else default) for key, (default, _) in KEYS.items()}
+    where = f" in {source}" if source else ""
     errors = []
-    if complete:
-        errors += [f"{key} is not set ({KEYS[key][1]}); set it, or leave it empty to turn it off"
-                   if key in OPTIONAL else f"{key} is not set ({KEYS[key][1]})"
-                   for key in KEYS if key not in values]
+    for key in KEYS:
+        if key in values:
+            continue
+        if key in REQUIRED:
+            errors.append(f"{key} is not set{where} ({KEYS[key][1]}); every install must set it")
+        elif complete:
+            errors.append(f"{key} is not set{where} ({KEYS[key][1]}); set it, or leave it empty to turn it off"
+                          if key in OPTIONAL else f"{key} is not set{where} ({KEYS[key][1]})")
     for key, value in merged.items():
         if not value:
-            if key not in OPTIONAL:
-                errors.append(f"{key} is required ({KEYS[key][1]})")
+            if key not in OPTIONAL and key in values:
+                errors.append(f"{key} is empty{where}; every install must set it ({KEYS[key][1]})")
             continue
         problem = _check(key, value)
         if problem:
@@ -204,7 +238,7 @@ def resolve(values: dict, *, complete=False, first_install=False) -> dict:
         if merged[key] and urlsplit(merged[key]).hostname == ip and urlsplit(merged[key]).port in (
                 BROKER_PORT, SEARCH_PORT, CATALOG_PORT, VAPULA_PORT, TEAM_MCP_PORT):
             errors.append(f"{key}={merged[key]} points at a port the fleet itself binds on {ip}")
-    if merged["BEADS_SERVER_HOST"] == ip:
+    if merged["BEADS_SERVER_HOST"] and merged["BEADS_SERVER_HOST"] == ip:
         errors.append(f"BEADS_SERVER_HOST={ip} is docker0's address; workers could reach the beads server. "
                       "Use the host's LAN address")
     exposure, origin = merged["VAPULA_EXPOSURE"], merged["VAPULA_PUBLIC_ORIGIN"]
@@ -238,23 +272,25 @@ def host_env(merged: dict) -> dict:
 
 
 def load(path: Path | None = None, *, required=False, first_install=False, environ=None) -> dict:
-    """The resolved configuration from *path*; the defaults when it is missing and not *required*.
+    """The resolved configuration from *path* (default_path() when None).
 
-    Only ENV_OVERRIDES may come from *environ* (the deploying shell), the
-    keys deploy.sh honoured before this file existed: a variable a
-    workstation exports for other work must never reach the host."""
-    path = Path(path or default_path())
+    A missing file is refused when *required*; otherwise it is empty, which
+    is refused too unless the environment supplies every key without a
+    default. Only ENV_OVERRIDES may come from *environ* (the deploying
+    shell), the keys deploy.sh honoured before this file existed: a variable
+    a workstation exports for other work must never reach the host."""
+    environ = os.environ if environ is None else environ
+    path = Path(path or default_path(environ))
+    missing = f"{path} does not exist; copy install.env.example there and fill it in"
     try:
         text = path.read_text()
     except FileNotFoundError:
         if required:
-            raise InstallConfigError(f"{path} does not exist; copy install.env.example there and fill it in") \
-                from None
+            raise InstallConfigError(missing) from None
         text = ""
     except OSError as exc:
         raise InstallConfigError(f"cannot read {path}: {exc}") from exc
     values = parse(text)
-    environ = os.environ if environ is None else environ
     errors = []
     for key in ENV_OVERRIDES:
         if key in environ:
@@ -264,7 +300,12 @@ def load(path: Path | None = None, *, required=False, first_install=False, envir
             values[key] = environ[key]
     if errors:
         raise InstallConfigError("\n".join(errors))
-    return resolve(values, complete=required or first_install, first_install=first_install)
+    try:
+        return resolve(values, complete=required or first_install, first_install=first_install, source=path)
+    except InstallConfigError as exc:
+        if not path.exists():
+            raise InstallConfigError(f"{missing}\n{exc}") from None
+        raise
 
 
 def render(env: dict) -> str:
@@ -307,6 +348,9 @@ def main(argv=None):
     first_install = "--first-install" in argv
     argv = [a for a in argv if a not in ("--required", "--first-install")]
     try:
+        if command == "path":
+            print(default_path())
+            return 0
         if command in ("render", "shell"):
             merged = load(Path(argv[0]) if argv else None, required=required, first_install=first_install)
             if command == "render":

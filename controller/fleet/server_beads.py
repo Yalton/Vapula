@@ -28,7 +28,8 @@ import re
 from . import beads, project, server_stub
 from . import settings as fleet_settings
 
-HOST = os.environ.get("BEADS_SERVER_HOST", "192.168.1.154")
+# The install configuration sets the server's LAN address; loopback is only a safe fallback.
+HOST = os.environ.get("BEADS_SERVER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BEADS_SERVER_PORT", "3307"))
 USER = os.environ.get("BEADS_SERVER_USER", "beads")
 STUB_ROOT = Path(os.environ.get("BEADS_ROOT", "/home/openhands/.openhands/beads"))

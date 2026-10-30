@@ -7,9 +7,8 @@ WorkingDirectory=%h/agent-fleet/controller
 Environment=FLEET_CATALOG_LISTEN=172.17.0.1:8792
 # Token: ~/.config/agent-fleet/catalog-token (the owner's read:repository
 # token) when present, else the scanner bot's gitea-token (catalog/service.py).
-Environment=FLEET_CATALOG_OWNERS=yalt
 # The install configuration (fleet/install_config.py, written by deploy.sh)
-# overrides the devhost defaults above.
+# overrides the neutral defaults above.
 EnvironmentFile=-%h/.config/agent-fleet/install.env
 ExecStartPre=/bin/sh -c 'for i in $(seq 30); do ip -4 addr show docker0 >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1'
 ExecStart=/usr/bin/python3 -u -m catalog.service

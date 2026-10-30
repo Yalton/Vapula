@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from fleet import settings as fleet_settings
 from settings_fixture import sample
 
+ENDPOINT = "http://models.test:8080/v1"
+
 
 def field_of(raw):
     """The field a validation failure names, or None when *raw* is valid."""
@@ -259,7 +261,8 @@ class ValidationTests(unittest.TestCase):
     def test_bot_grant_skip_defaults_until_the_file_sets_it(self):
         raw = sample()
         fleet = fleet_settings.validate(raw).fleet
-        self.assertEqual(fleet.grant_skip(), {"yalt/vapula", "yalt/3d_models"})
+        self.assertEqual(fleet_settings.DEFAULT_BOT_GRANT_SKIP, ())
+        self.assertEqual(fleet.grant_skip(), frozenset())
         self.assertNotIn("bot_grant_skip", fleet_settings.validate(raw).to_json()["fleet"])
         raw["fleet"]["bot_grant_skip"] = []
         settings = fleet_settings.validate(raw)
@@ -269,6 +272,7 @@ class ValidationTests(unittest.TestCase):
         settings = fleet_settings.validate(raw)
         self.assertEqual(settings.fleet.bot_grant_skip, ("yalt/Vapula", "acme/tools"))
         self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
+        self.assertEqual(settings.fleet.grant_skip(), {"yalt/vapula", "acme/tools"})
 
     def test_invalid_bot_grant_skip_is_refused_at_its_field(self):
         field = "fleet.bot_grant_skip"
@@ -394,8 +398,9 @@ class FileCase(unittest.TestCase):
                                       "FLEET_AVATARS_DIR": str(self.avatars)})
         env.start()
         self.addCleanup(env.stop)
-        for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL"):
+        for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL"):
             os.environ.pop(name, None)  # patch.dict restores them
+        os.environ["FLEET_OPENCODE_BASE_URL"] = ENDPOINT  # the install configuration's; there is no built-in one
         # usage.THRESHOLD is read from FLEET_USAGE_THRESHOLD at import: pin it too.
         threshold = patch.object(fleet_settings.usage, "THRESHOLD", 70.0)
         threshold.start()
@@ -413,7 +418,7 @@ class FileTests(FileCase):
         self.assertEqual([(a.id, a.name, a.handle) for a in settings.agents],
                          [("local", "Forge", "forge"), ("claude", "Clio", "clio"), ("frontier", "Nova", "nova")])
         self.assertEqual(settings.engine_for(settings.agent("local")), fleet_settings.ResolvedEngine(
-            "opencode", "local", "ornith-1.5-q4", "http://192.168.1.174:8080/v1"))
+            "opencode", "local", "ornith-1.5-q4", ENDPOINT))
         self.assertNotIn("local_small_endpoint", settings.to_json()["fleet"])
         self.assertEqual(settings.agent("claude").engine.model, "opus")
         self.assertEqual(dict(settings.agent("frontier").engine.models), {"claude": "opus", "codex": "gpt-5.6-terra"})
@@ -423,6 +428,11 @@ class FileTests(FileCase):
         self.assertRegex(forge, r"^local-[0-9a-f]{12}\.webp$")
         self.assertEqual((self.avatars / forge).read_bytes(), b"portrait-forge")
         self.assertEqual((self.avatars / forge).stat().st_mode & 0o777, 0o644)
+
+    def test_migration_without_an_install_endpoint_names_the_key(self):
+        os.environ.pop("FLEET_OPENCODE_BASE_URL")
+        with self.assertRaisesRegex(fleet_settings.SettingsError, "FLEET_OPENCODE_BASE_URL is not set"):
+            fleet_settings.migrate(copy_avatars=False)
 
     def test_migration_reads_model_env_and_defaults_without_messenger_json(self):
         os.environ["VAPULA_CONFIG"] = str(Path(self.dir.name) / "missing.json")
@@ -697,7 +707,7 @@ LIVE_BEFORE_RETIREMENT = {
          "modes": ["tickets", "direct"], "archived": False},
     ],
     "fleet": {"max_direct_workers": 2, "usage_threshold": 70,
-              "local_endpoint": "http://192.168.1.174:8080/v1",
+              "local_endpoint": ENDPOINT,
               "local_small_endpoint": "http://172.17.0.1:8787/v1"},
     "team": {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",
              "final_reviewer": "frontier", "max_parallel": 2},
@@ -743,7 +753,7 @@ class UpgradeTests(FileCase):
     def test_the_old_endpoint_is_replaced_by_the_new_server(self):
         self.write_old()
         settings = fleet_settings.load()
-        self.assertEqual(settings.fleet.local_endpoint, "http://192.168.1.174:8080/v1")
+        self.assertEqual(settings.fleet.local_endpoint, ENDPOINT)
         self.assertEqual(set(settings.to_json()["fleet"]), {"max_direct_workers", "usage_threshold", "local_endpoint"})
         self.assertIsNone(settings.agent("pip"))  # the upgrade no longer adds the retired small agent
 
@@ -765,7 +775,7 @@ class UpgradeTests(FileCase):
         self.assertEqual(settings.version, 13)
         self.assertEqual([a.id for a in settings.agents], ["local", "claude", "codex", "frontier"])
         self.assertEqual(settings.fleet.to_json(), {"max_direct_workers": 2, "usage_threshold": 70,
-                                                    "local_endpoint": "http://192.168.1.174:8080/v1"})
+                                                    "local_endpoint": ENDPOINT})
         self.assertEqual(settings.agent("local").engine.model, "ornith-1.5-q4")  # the owner's model stays
         self.assertEqual(settings.team.to_json(), LIVE_BEFORE_RETIREMENT["team"])
         self.assertIsNone(settings.ticket_agent("local-small"))
@@ -824,7 +834,7 @@ class UpgradeTests(FileCase):
             served = fleet_settings.current()
         self.assertEqual(served.version, 12)
         self.assertIsNone(served.agent("pip"))
-        self.assertEqual(served.fleet.local_endpoint, "http://192.168.1.174:8080/v1")
+        self.assertEqual(served.fleet.local_endpoint, ENDPOINT)
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(json.loads(fleet_settings.last_good_path(self.path).read_text()), good)
 

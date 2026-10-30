@@ -28,7 +28,7 @@ def agent_label_event(events):
 
 
 # Adding a label moves an issue's updated_at to the label event's created_at,
-# to the second (Gitea 1.27, checked live 2026-10-13 on yalt/agent-testbed).
+# to the second (Gitea 1.27, checked live 2026-10-13 on a test repository).
 # So do a body edit, a title edit, a comment and any other label change; a
 # comment edit does not. Body edits leave no timeline event, so updated_at is
 # the only trace of them.

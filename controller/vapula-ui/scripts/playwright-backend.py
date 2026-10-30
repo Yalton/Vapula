@@ -17,7 +17,13 @@ sys.path.insert(0, str(devhost))
 from vapula import config  # noqa: E402
 from fleet import install_config  # noqa: E402
 
-(root / "install.env").write_text(install_config.render(install_config.host_env(install_config.resolve({}))))
+# Test values for every key an install must choose (install.env.example).
+INSTALL = {"FLEET_HOST": "fleet@fleet-host.test", "GITEA_URL": "https://gitea.test",
+           "FLEET_CATALOG_OWNERS": "example-owner", "FLEET_OPS_REPO": "example-bot/fleet-ops",
+           "BEADS_BACKUP_GIT_URL": "git@gitea.test:example-owner/beads-backup.git",
+           "FLEET_OPENCODE_BASE_URL": "http://model-host.test:8080/v1", "FLEET_OPENCODE_MODEL": "example-model",
+           "BEADS_SERVER_HOST": "192.0.2.10"}
+(root / "install.env").write_text(install_config.render(install_config.host_env(install_config.resolve(INSTALL))))
 
 (root / "config.json").write_text(json.dumps({
     "contacts": [
@@ -36,8 +42,9 @@ settings_file = root / "fleet-settings.json"
 for stale in (settings_file, settings_file.with_name(settings_file.name + ".last-good")):
     stale.unlink(missing_ok=True)
 shutil.rmtree(root / "avatars", ignore_errors=True)
-for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL", "FLEET_USAGE_THRESHOLD"):
+for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_USAGE_THRESHOLD"):
     os.environ.pop(name, None)
+os.environ["FLEET_OPENCODE_BASE_URL"] = INSTALL["FLEET_OPENCODE_BASE_URL"]  # there is no built-in endpoint
 (root / "token").write_text("dummy-token\n")
 (root / "vapula.db").unlink(missing_ok=True)
 (root / "ws").mkdir(exist_ok=True)

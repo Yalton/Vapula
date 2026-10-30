@@ -69,7 +69,7 @@ class OpenCodeRuntime:
         self.store = store
         self.wake = wake
         self.model = model or os.environ.get("FLEET_OPENCODE_MODEL", fleet_settings.DEFAULT_LOCAL_MODEL)
-        self.base_url = base_url or os.environ.get("FLEET_OPENCODE_BASE_URL", fleet_settings.DEFAULT_ENDPOINT)
+        self.base_url = base_url or os.environ.get("FLEET_OPENCODE_BASE_URL", "")
         self.image = image or os.environ.get("FLEET_OPENCODE_IMAGE")
         self.network = network
         self._loop = asyncio.new_event_loop()
@@ -91,7 +91,7 @@ class OpenCodeRuntime:
 
     def _config(self, model=None, base_url=None, team_token=None, agent_id=None) -> str:
         """*team_token* is a team worker's /team-mcp token; it adds the team MCP entry."""
-        url = base_url or self.base_url
+        url = base_url or self.base_url or fleet_settings.default_endpoint()
         return local_model_config(
             model or self.model, url, context_tokens=131072, output_tokens=16384,
             api_key="headroom-local" if "8787" in url else None, team_token=team_token,

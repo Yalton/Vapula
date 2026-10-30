@@ -33,13 +33,13 @@ class ServiceTests(unittest.TestCase):
             (Path(home) / "catalog-token").write_text("owner")
             self.assertEqual(service.token_file(), Path(home) / "catalog-token")
 
-    def test_owners_default_to_yalt_and_accept_a_list(self):
+    def test_owners_have_no_default_and_accept_a_list(self):
         with patch.dict(os.environ, {"FLEET_CATALOG_OWNERS": ""}):
             self.assertEqual(service.owners(), [])
         os.environ.pop("FLEET_CATALOG_OWNERS", None)
-        self.assertEqual(service.owners(), ["yalt"])
-        with patch.dict(os.environ, {"FLEET_CATALOG_OWNERS": "yalt, games"}):
-            self.assertEqual(service.owners(), ["yalt", "games"])
+        self.assertEqual(service.owners(), [])
+        with patch.dict(os.environ, {"FLEET_CATALOG_OWNERS": "acme, games"}):
+            self.assertEqual(service.owners(), ["acme", "games"])
 
 
 class CatalogTests(unittest.TestCase):

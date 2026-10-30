@@ -5,15 +5,15 @@
   "provider": {
     "fleet": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Fleet local model (llama.cpp on llmhost)",
-      "options": { "baseURL": "http://192.168.1.174:8080/v1" },
+      "name": "Fleet local model (set at container start)",
+      "options": { "baseURL": "http://model-endpoint-set-at-start.invalid/v1" },
       "models": {
-        "ornith-1.5-q4": {
-          "name": "ornith-1.5-q4",
+        "configured-at-start": {
+          "name": "configured-at-start",
           "limit": { "context": 131072, "output": 16384 }
         }
       }
     }
   },
-  "model": "fleet/ornith-1.5-q4"
+  "model": "fleet/configured-at-start"
 }

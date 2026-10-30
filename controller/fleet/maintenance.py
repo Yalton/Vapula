@@ -84,7 +84,7 @@ def public_json(url, payload=None, timeout=20):
 @contextlib.contextmanager
 def pinned_checkout(clone_url, commit, token, prefix="fleet-maintenance-source-"):
     """A controller-owned checkout of `commit`, never a moving ref; removed on exit."""
-    configured = urllib.parse.urlsplit(os.environ.get("GITEA_URL", "https://gitea.example"))
+    configured = urllib.parse.urlsplit(os.environ.get("GITEA_URL", ""))
     parsed = urllib.parse.urlsplit(clone_url) if isinstance(clone_url, str) else None
     if (parsed is None or parsed.scheme != "https" or parsed.netloc != configured.netloc
             or parsed.username or parsed.password or parsed.query or parsed.fragment):

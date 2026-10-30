@@ -92,7 +92,10 @@ def main():
     token = token_file.read_text().strip()
     store = Store(Path(os.environ.get("VAPULA_DB")
                        or Path.home() / ".local/state/vapula/vapula.db"))
-    gitea_url = os.environ.get("GITEA_URL", "https://gitea.example")
+    gitea_url = os.environ.get("GITEA_URL", "")
+    if not gitea_url:
+        raise SystemExit("GITEA_URL is not set; the install configuration "
+                         "(~/.config/agent-fleet/install.env, written by deploy.sh) sets it")
     client = gitea.Client(gitea_url, token)
     wake = threading.Event()
     opencode_runtime = OpenCodeRuntime(store, wake=wake)

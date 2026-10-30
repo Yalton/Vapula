@@ -24,12 +24,15 @@ def token_file() -> Path:
 
 
 def owners() -> list[str]:
-    return [o for o in os.environ.get("FLEET_CATALOG_OWNERS", "yalt").replace(",", " ").split() if o]
+    return [o for o in os.environ.get("FLEET_CATALOG_OWNERS", "").replace(",", " ").split() if o]
 
 
 def main() -> None:
     host, _, port = os.environ.get("FLEET_CATALOG_LISTEN", "172.17.0.1:8792").rpartition(":")
-    gitea = os.environ.get("GITEA_URL", "https://gitea.example")
+    gitea = os.environ.get("GITEA_URL", "")
+    if not gitea or not owners():
+        raise SystemExit("GITEA_URL and FLEET_CATALOG_OWNERS must be set; the install configuration "
+                         "(~/.config/agent-fleet/install.env, written by deploy.sh) sets them")
     source = token_file()
     upstream = server.Upstream(gitea, source.read_text().strip())
     served = owners()

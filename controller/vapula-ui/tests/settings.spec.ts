@@ -264,7 +264,7 @@ test("the auto engine saves each of its two models to its own provider", async (
 test("the fleet tab edits the one local endpoint and shows its error", async ({ page }) => {
   await openSettings(page);
   await page.getByRole("tab", { name: "Fleet" }).click();
-  await expect(page.getByLabel("Local endpoint", { exact: true })).toHaveValue("http://192.168.1.174:8080/v1");
+  await expect(page.getByLabel("Local endpoint", { exact: true })).toHaveValue("http://model-host.test:8080/v1");
   await expect(page.getByLabel("Small local endpoint")).toHaveCount(0);
   await page.getByLabel("Local endpoint", { exact: true }).fill("ftp://llmhost/v1");
   await page.getByRole("button", { name: "Save fleet settings" }).click();

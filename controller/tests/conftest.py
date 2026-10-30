@@ -35,10 +35,16 @@ import shutil
 import tempfile
 import unittest
 
-import pytest
+# The host's units always load the install configuration, which sets the
+# Gitea URL and the local model endpoint (there are no built-in ones); tests
+# start from the same place. A test about their absence removes them.
+os.environ.setdefault("FLEET_OPENCODE_BASE_URL", "http://models.test:8080/v1")
+os.environ.setdefault("GITEA_URL", "https://gitea.test")
 
-import git_quiet  # noqa: F401  (importing turns off git auto-maintenance, see git_quiet.py)
-from vapula.store import Store
+import pytest  # noqa: E402
+
+import git_quiet  # noqa: F401,E402  (importing turns off git auto-maintenance, see git_quiet.py)
+from vapula.store import Store  # noqa: E402
 
 _RUN_TMP = None
 

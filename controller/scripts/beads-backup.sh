@@ -6,8 +6,9 @@
 # which owns ~/beads-server while it runs.
 set -u
 dolt_bin="${BEADS_DOLT_BIN:-/usr/local/bin/dolt}"
-git_url="${BEADS_BACKUP_GIT_URL-git@gitea.example:yalt/beads-backup.git}"
-host="${BEADS_SERVER_HOST:-192.168.1.154}"
+# Both come from the install configuration; unset means no Gitea push.
+git_url="${BEADS_BACKUP_GIT_URL-}"
+host="${BEADS_SERVER_HOST:-127.0.0.1}"
 port="${BEADS_SERVER_PORT:-3307}"
 credentials="${BEADS_CREDENTIALS_FILE:-$HOME/.config/beads/credentials}"
 DOLT_CLI_PASSWORD="$(awk -v section="[$host:$port]" '

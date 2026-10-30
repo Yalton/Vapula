@@ -224,6 +224,25 @@ FAKE_IPTABLES = textwrap.dedent("""\
     with open(path, "w") as f:
         json.dump(chains, f)
 """)
+# The owner's devhost values, as an operator keeps them in ~/.config/agent-fleet/deploy.env
+# (the code has no built-in ones). Most tests deploy with this file and no other.
+DEVBOX_INSTALL = """FLEET_HOST=yalt@192.168.1.154
+GITEA_URL=https://gitea.example
+VAPULA_EXPOSURE=legacy-lan
+VAPULA_PUBLIC_ORIGIN=
+FLEET_CATALOG_OWNERS=yalt
+FLEET_OPS_REPO=vapula-bot/agent-fleet-ops
+FLEET_SKILLS_REPO=git@gitea.example:yalt/fleet-skills.git
+BEADS_BACKUP_GIT_URL=git@gitea.example:yalt/beads-backup.git
+FLEET_DOCKER_HOST_IP=172.17.0.1
+FLEET_BROKER_UPSTREAM=
+FLEET_OPENCODE_BASE_URL=http://192.168.1.174:8080/v1
+FLEET_OPENCODE_MODEL=ornith-1.5-q4
+FLEET_SEARXNG_URL=http://192.168.1.112:7070
+BEADS_SERVER_HOST=192.168.1.154
+FLEET_BEELZE_TUNNEL_HOST=192.168.1.212
+"""
+
 PORTS_BLOCKED = "172.17.0.1:8800 blocked\n172.20.0.1:8800 blocked\n192.168.1.154:8800 blocked\n8801 open"
 
 
@@ -276,14 +295,19 @@ class DeployTests(unittest.TestCase):
                args=("--force",), stamp=None, migrate_home=None, sysbox_state=None, sysbox_rc=0,
                installed="no", install_config=None, host_tools="tools:", ui_install=None,
                race_grant=False, broker_invocation="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-               installed_before=None):
+               installed_before=None, operator_config=DEVBOX_INSTALL):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             # The snapshot never holds the developer's own controller/install.env
-            # (it is ignored), so no file means devhost's defaults.
+            # (it is ignored), and HOME is a scratch one, so with no named file
+            # deploy.sh reads *operator_config* from ~/.config/agent-fleet/deploy.env.
             config_path = Path(tmp) / "install.env"
             if install_config is not None:
                 config_path.write_text(install_config)
+            operator_home = Path(tmp) / "operator-home"
+            (operator_home / ".config/agent-fleet").mkdir(parents=True)
+            if operator_config is not None:
+                (operator_home / ".config/agent-fleet/deploy.env").write_text(operator_config)
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
             for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("npm", FAKE_NPM),
@@ -327,6 +351,7 @@ class DeployTests(unittest.TestCase):
             self.io_etc = Path(tmp) / "etc-systemd"
             self.io_files = {}
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
+                   "HOME": str(operator_home),
                    "PYTHONDONTWRITEBYTECODE": "1",
                    "FAKE_SRC": str(snapshot_source()), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
                    "FAKE_INSTALLED_BEFORE": before if installed_before is None else installed_before,
@@ -367,6 +392,25 @@ class DeployTests(unittest.TestCase):
     @staticmethod
     def index(log, needle):
         return next(i for i, line in enumerate(log) if needle in line)
+
+    def test_a_clean_tree_deploys_from_the_operator_file(self):
+        result, log = self.deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any("install.env.tmp" in line for line in log))
+
+    def test_a_missing_required_key_in_the_operator_file_is_refused_by_name(self):
+        config = "".join(line + "\n" for line in DEVBOX_INSTALL.splitlines() if not line.startswith("GITEA_URL="))
+        result, log = self.deploy(ok=False, operator_config=config)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stderr, r"GITEA_URL is not set in \S+/\.config/agent-fleet/deploy\.env")
+        self.assertIn("refusing to deploy: fix the install configuration", result.stderr)
+        self.assertEqual(log, [])  # nothing reached the host
+
+    def test_no_configuration_anywhere_is_refused_naming_the_operator_file(self):
+        result, log = self.deploy(ok=False, operator_config=None)
+        self.assertIn("deploy.env does not exist; copy install.env.example there", result.stderr)
+        self.assertIn("FLEET_HOST is not set", result.stderr)
+        self.assertEqual(log, [])
 
     def test_an_old_bd_on_devbox_stops_the_deploy_before_staging(self):
         result, log = self.deploy(bd_version="bd version 1.2.2 (6c124203e)", ok=False)
@@ -434,7 +478,8 @@ class DeployTests(unittest.TestCase):
         values = self.unit_values("beads-dolt.service")
         self.assertEqual(values["ExecStartPre"], ["/usr/bin/sudo -n /usr/local/sbin/beads-firewall"])
         start = values["ExecStart"][0]
-        self.assertEqual(values["Environment"], ["BEADS_SERVER_HOST=192.168.1.154"])
+        # Loopback until install.env names the LAN address: never an owner address.
+        self.assertEqual(values["Environment"], ["BEADS_SERVER_HOST=127.0.0.1"])
         for part in ("sql-server", "--data-dir %h/beads-server", "--host ${BEADS_SERVER_HOST}",
                      "--port 3307", "--remotesapi-port 50051"):
             self.assertIn(part, start)
@@ -1631,7 +1676,8 @@ class DeployGuardTests(unittest.TestCase):
         self.assert_refused(result, log, "uncommitted changes in")
 
     def test_first_install_needs_an_install_configuration(self):
-        result, log = self.deploy(script=self.script, ok=False, args=("--first-install",), stamp="")
+        result, log = self.deploy(script=self.script, ok=False, args=("--first-install",), stamp="",
+                                  operator_config=None)
         self.assert_refused(result, log, "install.env.example")
         self.assertFalse(any("DEPLOYED.json" in line for line in log), log)
 

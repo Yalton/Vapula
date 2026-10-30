@@ -35,7 +35,8 @@ from fleet.opencode_harness import child_part_activity, error_message, part_acti
 from fleet.opencode_identifier import OpenCodeIdentifier
 
 MODEL = os.environ.get("FLEET_OPENCODE_MODEL", fleet_settings.DEFAULT_LOCAL_MODEL)
-BASE_URL = os.environ.get("FLEET_OPENCODE_BASE_URL", fleet_settings.DEFAULT_ENDPOINT)
+# The install configuration sets it; with neither it nor an agent endpoint, a local job fails clearly.
+BASE_URL = os.environ.get("FLEET_OPENCODE_BASE_URL", "")
 # The 2026-10-03 spike finished a real multi-file issue in about five minutes.
 MAX_SECONDS = int(os.environ.get("FLEET_OPENCODE_MAX_SECONDS", "3600"))
 # OpenCode can report the session idle for a moment after prompt_async returns,
@@ -118,7 +119,7 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
         return _limited(content, read_only, writable), prompt_model(provider, model)
     if provider in usage.PROVIDERS:
         raise ValueError(f"no OpenCode configuration for {provider}")
-    url = base_url or BASE_URL
+    url = base_url or BASE_URL or fleet_settings.default_endpoint()
     content = local_model_config(
         model or MODEL, url, context_tokens=131072, output_tokens=16384,
         api_key="headroom-local" if "8787" in url else None, team_token=team_token,
