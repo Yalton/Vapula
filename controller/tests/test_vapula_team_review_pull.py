@@ -58,6 +58,9 @@ class ReviewPullTests(TeamCase):
         self.assertIn("Co-op is in.", body)
         self.assertIn("never merges", body)
         self.assertEqual(self.git.merge.call_count, self.piece_merge_calls)  # owner merges the review PR
+        # review_pull splices a shared pull request's body only between this job's markers.
+        self.assertTrue(body.startswith(f"<!-- fleet-job:{self.job}:start -->"))
+        self.assertTrue(body.endswith(f"<!-- fleet-job:{self.job}:end -->"))
 
     def test_nothing_ahead_finishes_without_a_pull_request(self):
         self.finish_job()
@@ -121,6 +124,8 @@ class ReviewPullTests(TeamCase):
         self.store._touch(self.job, "instruction = ?", (attack,))
         self.finish_job()
         body = self.git.review_pull.call_args_list[0].kwargs["body"]
+        self.assertIn("**Risk: high**", body)
+        self.git.set_risk_label.assert_called()
         self.assertNotIn(gitea.PROPOSALS_START, body)
         self.assertIn("&lt;!--", body)
 

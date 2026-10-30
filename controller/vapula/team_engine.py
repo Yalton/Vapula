@@ -20,6 +20,7 @@ from fleet import isolation, launch, project, recovery, settings as fleet_settin
 from fleet.opencode_config import team_mcp_url
 from vapula import capacity as capacity_gate, engine as base, workflow_lifecycle
 from vapula import lead, pieces, plan, review, spec_uploads, team as team_rules, team_messages, team_prompts
+from vapula.gitea import RISK_PENDING
 from vapula.store import FINAL, Store, agent_address, hash_team_token, now
 
 SAY_TYPE = "fleet.say"
@@ -132,6 +133,9 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                     title=lambda default, repo=repo: review_pull_title(job, default),
                     body=self._review_pull_body(job, repo))
                 if pull:
+                    final_risk = next((r["risk"] for r in reversed(self.store.reviews(job["id"]))
+                                       if r["kind"] == "final"), "high")
+                    self.e.git.set_risk_label(repo, pull["number"], final_risk)
                     url = pull.get("html_url") or ""
                     self.store.record_review_pull(job["id"], repo, pull["number"], url, primary=repo == repos[0])
                     link = (repo, pull["number"], url)
@@ -230,8 +234,11 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
 
     def _review_pull_body(self, job, repo):
         """The job in one page: its request, epics and pieces with their pull requests, and the summary."""
+        final_risk = next((r["risk"] for r in reversed(self.store.reviews(job["id"]))
+                           if r["kind"] == "final"), "high")
         rows = [p for p in self.store.pieces(job["id"]) if p["repo"] == repo]
-        lines = [(f"Vapula team job {job['id']} finished. Its final review approved; Vapula merges this "
+        lines = [f"**Risk: {final_risk}**", "",
+                 (f"Vapula team job {job['id']} finished. Its final review approved; Vapula merges this "
                   f"pull request once its CI passes (merge_review)." if job.get("merge_review") else
                   f"Vapula team job {job['id']} finished. Review the integration branch and merge "
                   f"it when satisfied; the fleet never merges this pull request."), "",
@@ -1526,7 +1533,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         round_ = p["review_rounds"] + 1
         self.store.add_review(job["id"], p["id"], "piece", round_, attempt["agent"] or team["piece_reviewer"],
                               attempt["model"],
-                              verdict["verdict"], verdict["notes"])
+                              verdict["verdict"], verdict["notes"],
+                              risk=verdict["risk"], risk_reasons=verdict["risk_reasons"])
         if verdict["verdict"] == "approve":
             self.store.update_piece(job["id"], p["id"], state="publishing", failures=0, note="")
             return self._publishing(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
@@ -1556,8 +1564,27 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                       sha=p["commit_sha"])
         body = (base.read_bookkeeping(trusted, base.pr_body_path(trusted), base.PR_BODY)
                 or piece_pr_body(job, p, ""))
+        latest = next((r for r in reversed(self.store.reviews(job["id"]))
+                       if r["kind"] == "piece" and r["piece_id"] == p["id"]), None)
+        risk = latest["risk"] if latest else "high"
+        if not body.startswith("**Risk: "):
+            body = f"**Risk: {risk}**\n\n" + body
+        if RISK_PENDING not in body:
+            body = body.rstrip() + "\n\n" + RISK_PENDING
         pull = self.e.git.open_pull(p["repo"], head=p["branch"], base=settings["integration_branch"],
                                     title=f"{base.neutralize(p['title'])} (fleet {job['id']} {p['id']})", body=body)
+        existing_body = pull.get("body")
+        if isinstance(existing_body, str):
+            remaining = (existing_body.split("\n\n", 1)[1]
+                         if existing_body.startswith("**Risk: ") and "\n\n" in existing_body
+                         else existing_body)
+            updated_body = f"**Risk: {risk}**\n\n" + remaining
+            if RISK_PENDING not in updated_body:
+                updated_body = updated_body.rstrip() + "\n\n" + RISK_PENDING
+            if updated_body != existing_body:
+                self.e.git.request(f"/repos/{p['repo']}/pulls/{pull['number']}", "PATCH",
+                                   {"body": updated_body})
+        self.e.git.set_risk_label(p["repo"], pull["number"], risk)
         url = pull.get("html_url") or ""
         self.store.update_piece(job["id"], p["id"], state="awaiting-ci", pr_number=pull["number"], pr_url=url)
         self.store.record_pull(job["id"], 0, pull["number"], url, repo=p["repo"])
@@ -1929,7 +1956,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         self.store.add_review(job["id"], epic["epic_id"] if epic else "", "epic" if epic else "final",
                               job["final_rounds"], team["final_reviewer"], attempt["model"],
                               verdict["verdict"], verdict["gaps"], merged=merged,
-                              scope_hash=attempt["review_scope_hash"])
+                              scope_hash=attempt["review_scope_hash"],
+                              risk=verdict["risk"], risk_reasons=verdict["risk_reasons"])
         self.store.set_reviewed_shas(job["id"], attempt.get("repo_shas_json") or "{}")
         self.store.add_checkpoint(job["id"], "epic-review-done" if epic else "final-review-done")
 

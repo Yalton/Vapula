@@ -55,7 +55,7 @@ TICKET_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
 CONFLICT = "settings changed elsewhere; reload and reapply"
 PIECE_KEYS = ("id", "repo", "title", "description", "acceptance", "builder", "depends_on", "state", "note",
               "branch", "pr_number", "pr_url", "review_rounds", "rebases", "state_changed_at", "epic_id")
-REVIEW_KEYS = ("piece_id", "kind", "round", "agent", "model", "verdict", "notes")
+REVIEW_KEYS = ("piece_id", "kind", "round", "agent", "model", "verdict", "notes", "risk", "risk_reasons")
 TEAM_INSTRUCTION_LIMIT = 20_000
 TEAM_REPOS = 5
 # What GET /api/settings tells the UI, so its forms never keep their own copies of these.

@@ -540,10 +540,28 @@ class TeamStoreTests(unittest.TestCase):
         self.assertEqual(self.store.last_event_timestamp(self.tid), "2026-10-07T11:00:00Z")
 
     def test_reviews_and_pulls(self):
-        self.store.add_review(self.tid, "p1", "piece", 1, "local", "qwen", "changes", ["add a test"])
-        self.assertEqual(self.store.reviews(self.tid)[0]["notes"], ["add a test"])
+        self.store.add_review(self.tid, "p1", "piece", 1, "local", "qwen", "changes", ["add a test"],
+                              risk="medium", risk_reasons=["Touches two modules"])
+        saved = self.store.reviews(self.tid)[0]
+        self.assertEqual(saved["notes"], ["add a test"])
+        self.assertEqual((saved["risk"], saved["risk_reasons"]),
+                         ("medium", ["Touches two modules"]))
         self.store.record_pull(self.tid, 1, 7, "https://g/o/r/pulls/7")
         self.assertEqual(self.store.pulls(self.tid)[0]["pr_number"], 7)
+
+    def test_old_reviews_survive_risk_column_migration(self):
+        path = Path(self.dir.name) / "old-reviews.db"
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE reviews (id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, "
+                       "piece_id TEXT NOT NULL, kind TEXT NOT NULL, round INTEGER NOT NULL, "
+                       "agent TEXT NOT NULL, model TEXT NOT NULL, verdict TEXT NOT NULL, "
+                       "notes_json TEXT NOT NULL, merged INTEGER NOT NULL, "
+                       "scope_hash TEXT NOT NULL, created_at TEXT NOT NULL)")
+            db.execute("INSERT INTO reviews VALUES (1, 'old', 'p1', 'piece', 1, 'a', 'm', "
+                       "'approve', '[]', 0, '', 't')")
+        old = Store(path).reviews("old")[0]
+        self.assertEqual((old["verdict"], old["risk"], old["risk_reasons"]),
+                         ("approve", "high", []))
 
     def test_a_team_job_is_retried_by_checkpoint_not_request_retry(self):
         self.store.set_state(self.tid, "needs-you", "limit")

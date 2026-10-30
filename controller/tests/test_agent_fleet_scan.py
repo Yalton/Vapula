@@ -2086,6 +2086,13 @@ class DirectPullTests(unittest.TestCase):
             self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 0)
         self.assertFalse(any("/merge" in call.args[0] for call in gitea.call_args_list))
 
+    def test_pending_risk_label_prevents_direct_merge(self):
+        pull = self._direct(body="**Risk: low**\n\nTask\n\n" + scan.RISK_PENDING)
+        with patch.object(scan, "gitea", return_value=[pull]) as gitea, \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}):
+            self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 0)
+        self.assertFalse(any("/merge" in call.args[0] for call in gitea.call_args_list))
+
     def test_a_merged_direct_pull_is_never_reconciled_into_an_issue(self):
         merged = self._direct(merged=True, merge_commit_sha="m")
         with patch.object(scan, "gitea", return_value=[merged]) as gitea, \
@@ -8975,6 +8982,49 @@ class ScannerWorkerEvidenceTests(unittest.TestCase):
         with patch.object(scan, "gitea", side_effect=gitea), \
                 patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#7": bead}):
             self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "bot", "token"), 0)
+
+    def test_reviewed_green_pr_waits_until_its_risk_label_is_set(self):
+        pull = {"number": 9, "user": {"login": "bot"}, "head": {"ref": "fix/issue-7", "sha": "head"},
+                "base": {"ref": "integration"}, "body": "Closes #7", "mergeable": True}
+        bead = {"id": "bead-7", "status": "in_progress", "metadata": {
+            "repo": "o/r", "issue": 7, "phase": scan.PHASE_PUBLICATION_REVIEW,
+            "publication_state": "pushed", "review_risk": "medium"}}
+        def gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [pull]
+            if path.endswith("/status"):
+                return {"statuses": [{"status": "success"}]}
+            self.fail("a missing risk label must prevent merge")
+        with patch.object(scan, "gitea", side_effect=gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#7": bead}):
+            self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "bot", "token"), 0)
+
+    def test_publication_rates_the_pr_and_labels_it(self):
+        metadata = {"repo": "o/r", "issue": 7, "issue_title": "Fix it", "review_risk": "high"}
+        pulls = []
+        def gitea(path, token, method="GET", payload=None):
+            if method == "POST" and path == "/repos/o/r/pulls":
+                pulls.append({"number": 11, "head": {"ref": "fix/issue-7"}, "body": payload["body"]})
+                return pulls[-1]
+            if method == "PATCH":
+                pulls[0]["body"] = payload["body"]
+                return pulls[0]
+            if "/pulls?state=open" in path:
+                return pulls
+            return None
+        with patch.object(scan, "gitea", side_effect=gitea), \
+                patch.object(scan, "owner_review", return_value=False), \
+                patch.object(scan, "has_open_work_pr", return_value=False), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scan.recovery, "push"), \
+                patch.object(scan, "attach_worker_evidence_to_pull"), \
+                patch.object(scan, "set_phase"), \
+                patch.object(scan, "GiteaClient") as client:
+            scan.publish_committed_candidate({"id": "bead-7"}, metadata, Path("/w"), "head",
+                                             "fix/issue-7", False, "token", None)
+        self.assertTrue(pulls[0]["body"].startswith("**Risk: high**\n\n"))
+        self.assertIn(scan.RISK_PENDING, pulls[0]["body"])
+        client.return_value.set_risk_label.assert_called_once_with("o/r", 11, "high")
 
     def test_recover_retries_saved_commit_without_restarting_worker(self):
         metadata = {"repo": "o/r", "phase": scan.PHASE_VERIFYING,
