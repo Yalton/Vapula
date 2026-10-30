@@ -19,7 +19,7 @@ Each client is an entry in `~/.config/vapula/config.json` under `api_clients`:
       "token_sha256": "<sha256 hex of the bearer token>",
       "callback_secret": "<64 hex chars>",
       "contacts": ["local", "claude"],
-      "repos": ["yalt/*", "fleet/agent-integration-lab"],
+      "repos": ["example-owner/*", "fleet/agent-integration-lab"],
       "may_create_repo": false,
       "may_merge_review": false,
       "callback_hosts": ["ancilla.lan", "hooks.lan:9000"],
@@ -49,7 +49,7 @@ Mint, rotate and revoke tokens with the CLI. Run it on the controller host from 
 cd ~/agent-fleet/controller
 # new client: needs --contact and --repo (or --may-create-repo)
 python3 -m vapula.apitoken ancilla --contact local --contact claude \
-    --repo 'yalt/*' --callback-host ancilla.lan
+    --repo 'example-owner/*' --callback-host ancilla.lan
 # change the open-job cap (kept across rotations like the other scopes)
 python3 -m vapula.apitoken ancilla --max-open-jobs 20
 # rotate the token (scopes are kept unless you pass new ones)
@@ -90,7 +90,7 @@ Errors are JSON `{"error": "..."}`:
 ```bash
 curl -sS -X POST http://devhost:8800/api/v1/jobs \
   -H "Authorization: Bearer $VAPULA_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"contact": "local", "repo": "yalt/agent-integration-lab",
+  -d '{"contact": "local", "repo": "example-owner/agent-integration-lab",
        "instruction": "Add a --version flag to the CLI",
        "client_ref": "ancilla-task-42",
        "callback_url": "https://ancilla.lan/hooks/vapula"}'
@@ -112,7 +112,7 @@ For a long-running team job, submit `kind: "team"` with `repos` (one to five wri
 Set `merge_review: true` on a team job (needs `may_merge_review`; otherwise 403 `merge_review needs a team job and may_merge_review`) to have Vapula merge the job's integration -> default-branch review pull request itself. It merges only after the final review approved, only when the pull request head is the integration commit that final review checked out (the integration branch is shared, so a head that moved holds work the review never saw), and only when that head's combined CI status is success; the merge is pinned to that head and records the event `review-pr-merged:<repo>:<n>`. While CI runs it retries on a later tick. When the head moved, CI fails, the repository has no CI, or CI has not finished 24 hours after the job merged, it records `review-pr-not-merged:<repo>:<n>` and leaves the pull request for a person. Each pull request is merged at most once. Without `merge_review` the review pull request is never merged by the fleet.
 
 ```json
-{"kind":"team","instruction":"Build the reporting suite","repos":["yalt/service","yalt/docs"],
+{"kind":"team","instruction":"Build the reporting suite","repos":["example-owner/service","example-owner/docs"],
  "epic_mode":true,"standing_team_id":"reporting","client_ref":"reporting-v1"}
 ```
 
@@ -135,14 +135,14 @@ curl -sS http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04 -H "Authorization: Beare
   "reason": "",
   "held": false,
   "contact": "local",
-  "repo": "yalt/agent-integration-lab",
-  "repo_url": "https://gitea.example/yalt/agent-integration-lab",
+  "repo": "example-owner/agent-integration-lab",
+  "repo_url": "https://gitea.example.net/example-owner/agent-integration-lab",
   "pr_number": 12,
-  "pr_url": "https://gitea.example/yalt/agent-integration-lab/pulls/12",
+  "pr_url": "https://gitea.example.net/example-owner/agent-integration-lab/pulls/12",
   "pr_state": "open",
   "prs": [
-    {"series": 0, "pr_number": 11, "pr_url": "https://gitea.example/yalt/agent-integration-lab/pulls/11", "state": "merged"},
-    {"series": 1, "pr_number": 12, "pr_url": "https://gitea.example/yalt/agent-integration-lab/pulls/12", "state": "open"}
+    {"series": 0, "pr_number": 11, "pr_url": "https://gitea.example.net/example-owner/agent-integration-lab/pulls/11", "state": "merged"},
+    {"series": 1, "pr_number": 12, "pr_url": "https://gitea.example.net/example-owner/agent-integration-lab/pulls/12", "state": "open"}
   ],
   "branch": "direct/d-3f2a9c1b7e04-2",
   "summary": null,
@@ -179,7 +179,7 @@ Lists this client's own jobs, newest first, as `{"jobs": [<job body>, ...]}`. `?
 
 Lists the agents this client may name as `contact`, in its `contacts` order, as `{"agents": [...], "free_workers": n}`. Archived agents are left out unless `?archived=true`. Each agent has `id`, `name`, `handle`, `tier` (`local` or `frontier`), `provider` (a pinned frontier provider, or null), `engine` (a short label), `modes`, `archived`, `running` (its direct jobs working now), `available` and `waiting`. `available` is true when a direct job given to the agent now would start rather than wait; otherwise `waiting` says why: `archived`, `works tickets only`, the direct worker limit, or the frontier usage gate. It is a hint: a local model's free slots are checked only at launch. `free_workers` is how many more direct workers the fleet may start.
 
-From a shell, `bin/vapula agents` prints the same list as a table (`--all` adds archived agents, `--json` prints the body). It reads the token from `$VAPULA_TOKEN` or `~/.config/vapula/token` and Vapula's address from `$VAPULA_URL` (default `http://192.168.1.154:8800`). It needs only Python 3.9, so it runs on macOS as it is.
+From a shell, `bin/vapula agents` prints the same list as a table (`--all` adds archived agents, `--json` prints the body). It reads the token from `$VAPULA_TOKEN` or `~/.config/vapula/token` and Vapula's address from `$VAPULA_URL` (default `http://127.0.0.1:8800`). It needs only Python 3.9, so it runs on macOS as it is.
 
 ### POST /api/v1/jobs/{id}/messages
 
@@ -243,24 +243,24 @@ A `title` becomes the first line of the instruction, and the engine titles the P
 
 ### Client setup
 
-1. On devhost, mint a token for the client (see [Clients and tokens](#clients-and-tokens)) and restart Vapula:
+1. On the host, mint a token for the client (see [Clients and tokens](#clients-and-tokens)) and restart Vapula:
 
    ```bash
    cd ~/agent-fleet/controller
-   python3 -m vapula.apitoken ancilla --contact local --contact claude --repo 'yalt/*'
+   python3 -m vapula.apitoken ancilla --contact local --contact claude --repo 'example-owner/*'
    systemctl --user restart vapula.service
    ```
 
    The last line printed is the token. Store it on the client machine, for example in `~/.config/vapula/token` with mode 0600, and export it as `VAPULA_TOKEN` in the shell that starts Claude Code.
 
-2. Add the server to the client's `.mcp.json` (project scope), or run `claude mcp add --transport http vapula http://192.168.1.154:8800/mcp --header "Authorization: Bearer $VAPULA_TOKEN"`:
+2. Add the server to the client's `.mcp.json` (project scope), or run `claude mcp add --transport http vapula https://vapula.example.net/mcp --header "Authorization: Bearer $VAPULA_TOKEN"`:
 
    ```json
    {
      "mcpServers": {
        "vapula": {
          "type": "http",
-         "url": "http://192.168.1.154:8800/mcp",
+         "url": "https://vapula.example.net/mcp",
          "headers": {"Authorization": "Bearer ${VAPULA_TOKEN}"}
        }
      }
@@ -272,12 +272,12 @@ A `title` becomes the first line of the instruction, and the engine titles the P
 3. Check the endpoint by hand:
 
    ```bash
-   curl -sS http://192.168.1.154:8800/mcp -H "Authorization: Bearer $VAPULA_TOKEN" \
+   curl -sS https://vapula.example.net/mcp -H "Authorization: Bearer $VAPULA_TOKEN" \
      -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
      -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
    ```
 
-The token travels in clear text over plain HTTP on the LAN, as it does for `/api/v1/`.
+`https://vapula.example.net` stands for your `VAPULA_PUBLIC_ORIGIN` behind the HTTPS proxy profile ([Browser access](../README.md#browser-access)); a client on the host itself can use `http://127.0.0.1:8800`. Over plain HTTP the token travels in clear text, as it does for `/api/v1/`.
 
 ## Callbacks
 
@@ -349,7 +349,7 @@ To watch deliveries on the controller: `sqlite3 ~/.local/state/vapula/vapula.db 
    ```bash
    cd ~/agent-fleet/controller
    python3 -m vapula.apitoken fleet-scanner --contact nova --contact forge --contact vector \
-       --contact clio --repo 'yalt/*' --max-open-jobs 10 | grep -o 'vap_[A-Za-z0-9_-]*' \
+       --contact clio --repo 'example-owner/*' --max-open-jobs 10 | grep -o 'vap_[A-Za-z0-9_-]*' \
        | head -1 > ~/agent-fleet/vapula-token
    chmod 600 ~/agent-fleet/vapula-token
    systemctl --user restart vapula.service

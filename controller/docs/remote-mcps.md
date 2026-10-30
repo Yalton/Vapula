@@ -1,38 +1,72 @@
 # Fleet remote MCPs
 
-The scanner and Vapula load `~/.config/agent-fleet/mcp.env` on devhost. Keep it
-mode 0600, owned by the service user, and outside the worker checkout and Git.
-The file needs:
+Writing workers can be given two optional remote MCP servers: an MLBox media
+server and a Beelze web-fetch server. Both are off until you configure them.
+
+## Configuration
+
+The scanner and Vapula units load `~/.config/agent-fleet/mcp.env` on the host
+if it exists. Keep it mode 0600, owned by the service account, and outside any
+worker checkout and Git. It holds:
 
 ```ini
-FLEET_MLBOX_MCP_URL=http://192.168.1.210:8070/mcp
+FLEET_MLBOX_MCP_URL=http://mlbox.example.net:8070/mcp
 FLEET_MLBOX_MCP_TOKEN=<the MLBox MCP API key>
 FLEET_BEELZE_MCP_URL=http://172.20.0.1:8793/mcp
-FLEET_BEELZE_LOCAL_TOKEN=<vapula-local token>
-FLEET_BEELZE_CLAUDE_TOKEN=<vapula-claude token>
-FLEET_BEELZE_CODEX_TOKEN=<vapula-codex token>
-FLEET_BEELZE_FRONTIER_TOKEN=<vapula-frontier token>
+FLEET_BEELZE_LOCAL_TOKEN=<token for the agent "local">
+FLEET_BEELZE_CLAUDE_TOKEN=<token for the agent "claude">
+FLEET_BEELZE_CODEX_TOKEN=<token for the agent "codex">
+FLEET_BEELZE_FRONTIER_TOKEN=<token for the agent "frontier">
 ```
 
-The Beelze tokens must be distinct from workstation client tokens. Generate
-four independent random values and set the matching `BEELZE_VAPULA_*_TOKEN`
-variables in Ancilla-Suite's ancillabox `.env`. The Beelze MCP sidecar forwards
-the caller's token to the existing Beelze API, which applies scopes, policy,
-attribution and budgets. The sidecar listens only on ancillabox loopback.
+A server is added to a worker's MCP configuration only when its URL starts
+with `http://` or `https://` and it has a token (`fleet/remote_mcp.py`). The
+Beelze token is looked up per agent: `FLEET_BEELZE_<AGENT ID>_TOKEN`, with the
+agent ID upper-cased and `-` turned into `_`. An agent with no token of its own
+gets no Beelze server; it never falls back to another agent's token.
 
-On devhost, verify the `fleet-workers` Docker bridge gateway is `172.20.0.1`
-and establish SSH host-key trust for `192.168.1.212` before enabling
-`agent-fleet-beelze-tunnel.service`. The tunnel binds that bridge gateway and
-forwards to ancillabox loopback port 18081. Change both the service bind and
-MCP URL if the bridge gateway differs. Restart `agent-fleet-scan.service` and
-`vapula.service` after updating `mcp.env`; new workers receive the credentials.
-The tunnel uses `~/.ssh/fleet-beelze-tunnel`, whose public key on ancillabox
-should be limited to forwarding to `127.0.0.1:18081`.
+Restart `agent-fleet-scan.service` and `vapula.service` after changing
+`mcp.env`. Workers started after that receive the new servers.
 
-Normal local and Codex agents use OpenCode; Claude agents use Claude Code.
-Vapula's service-owned local OpenCode path uses the same registrations. The
-frontier agent gets its own Beelze identity regardless of the provider selected
-for that turn. Read-only planner/reviewer workers retain their restricted MCP
-set and do not receive these remote servers. Strict Docker handoff workers also
-do not receive MCP access. MLBox currently has one API key, so its server does
-not distinguish fleet agents; Beelze does.
+## Beelze tokens
+
+Give each fleet agent its own random token, distinct from any token your
+workstation clients use, and register the same values with your Beelze
+deployment. Beelze applies its own scopes, policy, attribution and budgets per
+token, so separate tokens keep the fleet's use separate from yours and from
+each other. The frontier agent has its own identity whichever provider serves
+a given turn.
+
+## Beelze tunnel
+
+If Beelze runs on another machine and listens only on that machine's loopback,
+the user unit `agent-fleet-beelze-tunnel.service` forwards it to the workers
+over SSH. It binds `172.20.0.1:8793`, the gateway of the `fleet-workers` Docker
+bridge, and forwards to port 18081 on the remote loopback, using the key
+`~/.ssh/fleet-beelze-tunnel` with strict host-key checking.
+
+To enable it:
+
+1. Set `FLEET_BEELZE_TUNNEL_HOST` in the install configuration to the SSH
+   destination of the Beelze machine and redeploy.
+2. Check the `fleet-workers` bridge gateway is `172.20.0.1`
+   (`docker network inspect fleet-workers`). If it differs, change both the
+   unit's bind address and `FLEET_BEELZE_MCP_URL`.
+3. Create the key, install its public key on the Beelze machine (restrict it
+   to forwarding to `127.0.0.1:18081`), and accept the host key once from the
+   service account so `StrictHostKeyChecking=yes` passes.
+4. `systemctl --user enable --now agent-fleet-beelze-tunnel.service`.
+
+`deploy.sh` never enables the tunnel. With `FLEET_BEELZE_TUNNEL_HOST` empty it
+stops and disables the unit; when the install configuration changes it
+restarts a running one.
+
+## Who gets them
+
+Local and Codex agents run OpenCode; Claude agents run Claude Code. Both get
+the same remote entries, and so does Vapula's own local OpenCode path.
+Read-only planner and reviewer workers keep their restricted MCP set and get
+neither server. Strict Docker handoff workers get no MCP access at all.
+
+MLBox takes a single API key, so it cannot tell fleet agents apart; Beelze
+can.
