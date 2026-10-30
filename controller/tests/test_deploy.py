@@ -843,23 +843,34 @@ class DeployTests(unittest.TestCase):
         self.assertLess(log[build].index("python3 -m fleet.image_smoke"),
                         log[build].index("worker-image.env"))
 
-    def test_a_published_image_trims_the_build_cache(self):
+    def test_a_published_image_prunes_only_the_fleets_own_images(self):
         _, log = self.deploy()
+        build = log[self.index(log, "docker build")]
+        self.assertIn("docker build -q --label io.vapula.fleet=1 -t fleet-worker:latest", build)
+        # The host's Docker may be shared: only dangling images with the fleet
+        # label go, and the unlabelled build cache is left alone by default.
+        self.assertIn("docker image prune -f --filter label=io.vapula.fleet=1", build)
+        self.assertEqual(build.count("docker image prune"), 1)
+        self.assertNotIn("docker builder prune", build)
+        self.assertLess(build.index("worker-image.env"), build.index("docker image prune -f"))
+        self.assertIn("|| echo 'could not prune the fleet images or build cache' >&2", build)
+
+    def test_an_install_that_opts_in_also_trims_the_build_cache(self):
+        _, log = self.deploy(operator_config=DEVBOX_INSTALL + "FLEET_DOCKER_PRUNE_BUILD_CACHE=yes\n")
         build = log[self.index(log, "docker build")]
         # An age keeps every record the build that just ran used; a size cap did not.
         self.assertIn("docker builder prune -f --all --filter until=168h", build)
         self.assertNotIn("max-used-space", build)
         self.assertEqual(build.count("docker builder prune"), 3)
         # Dangling images hold the cache records they came from, so they go first.
-        self.assertLess(build.index("worker-image.env"), build.index("docker image prune -f"))
-        self.assertLess(build.index("docker image prune -f"), build.index("docker builder prune"))
-        self.assertIn("|| echo 'could not prune the build cache' >&2", build)
+        self.assertLess(build.index("docker image prune -f --filter label=io.vapula.fleet=1"),
+                        build.index("docker builder prune"))
 
     def test_pinned_images_are_pulled_back_after_the_prune_and_before_the_scan_timer(self):
         _, log = self.deploy()
         build = self.index(log, "docker build")
         pinned = self.index(log, "-m fleet.pinned_images")
-        self.assertIn("docker image prune -f", log[build])
+        self.assertIn("docker image prune -f --filter label=io.vapula.fleet=1", log[build])
         self.assertLess(build, pinned)
         self.assertIn("PYTHONPATH=$HOME/agent-fleet/controller python3 -m fleet.pinned_images", log[pinned])
         self.assertLess(pinned, self.index(log, "enable --now agent-fleet-scan.timer"))
@@ -1527,6 +1538,7 @@ FLEET_OPENCODE_MODEL=qwen3-coder:30b
 FLEET_SEARXNG_URL=
 BEADS_SERVER_HOST=10.0.0.5
 FLEET_BEELZE_TUNNEL_HOST=
+FLEET_DOCKER_PRUNE_BUILD_CACHE=
 """
 
 

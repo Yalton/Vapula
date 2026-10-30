@@ -78,7 +78,7 @@ if [ "$first_install" = no ]; then
     ui_sha="$(printf '%s\n' "$host_install" | sha256sum | cut -d' ' -f1)"
     ui_install_file="$(mktemp)"
     trap 'rm -f "$ui_install_file"' EXIT
-    HOST_INSTALL="$host_install" TARGET_HOST="$HOST" PYTHONPATH="$SRC" python3 - >"$ui_install_file" <<'PY'
+    HOST_INSTALL="$host_install" TARGET_HOST="$HOST" PRUNE_BUILD_CACHE="$FLEET_DOCKER_PRUNE_BUILD_CACHE" PYTHONPATH="$SRC" python3 - >"$ui_install_file" <<'PY'
 import os
 from fleet import install_config
 
@@ -90,6 +90,7 @@ for line in os.environ["HOST_INSTALL"].splitlines():
             raise SystemExit(f"duplicate UI-managed install key: {key}")
         values[key] = value
 values["FLEET_HOST"] = os.environ["TARGET_HOST"]
+values["FLEET_DOCKER_PRUNE_BUILD_CACHE"] = os.environ["PRUNE_BUILD_CACHE"]
 print(install_config.render(values), end="")
 PY
     install_shell="$(env -u FLEET_EYESOL8_REPO -u FLEET_SKILLS_REPO \
@@ -413,28 +414,42 @@ fi
 # The Dockerfile pins every input, so unchanged inputs are a BuildKit cache hit,
 # not a rebuild. Each changed build untags the previous image and leaves its
 # layers in the build cache, though (devhost's disk reached 93% on 2026-10-16),
-# so a successful build trims both. Under the containerd image store a dangling
-# image holds the cache records it was built from, so builder prune frees
-# nothing until those images go: dangling images go first (an image a container
-# uses or a tag such as vapula-active names is never dangling). Then cache
-# records unused for BUILD_CACHE_AGE go. An age, not a size: the build that just
-# ran used every record the next build needs, and one full build's records
-# (over 8 GB) outgrew a size cap, so each deploy rebuilt from scratch. --all
-# includes pulled base layers; each pass frees only records whose children
-# went in an earlier one, hence three. A failed prune only warns.
+# so a successful build trims what the fleet left behind, and only that: the
+# host's Docker may be shared, so nothing another workload built or pulled is
+# pruned. The worker image carries the label FLEET_IMAGE_LABEL, and the image
+# prune removes only dangling images with it (an image a container uses or a
+# tag such as vapula-active names is never dangling).
+# BuildKit cache records carry no labels, so `docker builder prune` cannot be
+# narrowed to the fleet's own records: it runs only when the install
+# configuration sets FLEET_DOCKER_PRUNE_BUILD_CACHE=yes, for a host whose
+# Docker serves the fleet alone. Under the containerd image store a dangling
+# image holds the cache records it was built from, so the builder prune follows
+# the image prune. Records unused for BUILD_CACHE_AGE go: an age, not a size,
+# since the build that just ran used every record the next build needs, and
+# one full build's records (over 8 GB) outgrew a size cap, so each deploy
+# rebuilt from scratch. --all includes pulled base layers; each pass frees only
+# records whose children went in an earlier one, hence three. A failed prune
+# only warns.
+FLEET_IMAGE_LABEL=io.vapula.fleet=1
 BUILD_CACHE_AGE="${FLEET_BUILD_CACHE_AGE:-168h}"
-PRUNE_CACHE="docker builder prune -f --all --filter until=${BUILD_CACHE_AGE} >/dev/null"
+PRUNE_IMAGES="docker image prune -f --filter label=${FLEET_IMAGE_LABEL} >/dev/null"
+if [ "$FLEET_DOCKER_PRUNE_BUILD_CACHE" = yes ]; then
+  PRUNE_CACHE="docker builder prune -f --all --filter until=${BUILD_CACHE_AGE} >/dev/null"
+  PRUNE="${PRUNE_IMAGES} && ${PRUNE_CACHE} && ${PRUNE_CACHE} && ${PRUNE_CACHE}"
+else
+  PRUNE="${PRUNE_IMAGES}"
+fi
 ssh "$HOST" "PYTHONPATH=${DEST} python3 -m fleet.pin_worker_image"
 tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
-  && image=\$(docker build -q -t fleet-worker:latest /tmp/worker-image) \
+  && image=\$(docker build -q --label ${FLEET_IMAGE_LABEL} -t fleet-worker:latest /tmp/worker-image) \
   && rm -rf /tmp/worker-image \
   && FLEET_AGENT_IMAGE=\$image PYTHONPATH=${DEST} python3 -m fleet.image_smoke \
   && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
   && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env \
-  && { { docker image prune -f >/dev/null && ${PRUNE_CACHE} && ${PRUNE_CACHE} && ${PRUNE_CACHE}; } \
-       || echo 'could not prune the build cache' >&2; }"
+  && { { ${PRUNE}; } || echo 'could not prune the fleet images or build cache' >&2; }"
 
-# An image pulled by digest alone has no tag, so the image prune above deletes
+# An image pulled by digest alone has no tag, so any `docker image prune` (an
+# operator's, or this deploy's before it was scoped to the fleet label) deletes
 # it as dangling: GO_IMAGE went on 2026-10-18 and every Go scan then timed out
 # pulling 1.25 GB. fleet.pinned_images pulls each digest-pinned image the
 # controller names back and tags it, so a later prune keeps it. A failed pull
