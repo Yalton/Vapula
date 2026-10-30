@@ -115,17 +115,18 @@ The fleet account needs `sudo` without a password, in three places: the deploy
 (over SSH, with no terminal), the `vapula` and `beads-dolt` units, which run a
 firewall script with `sudo -n` before they start, and the scanner and Vapula,
 which run `sudo chown -h -R -P` to take back checkouts that worker containers
-(UID 10001) wrote. Every command these run, by the path `sudo` resolves on
-Debian 12:
+(UID 10001) wrote. Everything else the deploy does, in the controller
+directory, `~/.config` and `~/.local`, it does as the fleet account. Every
+command run as root, by the path `sudo` resolves on Debian 12:
 
 | Command | Run by |
 | --- | --- |
 | `/usr/local/sbin/vapula-firewall` | `deploy.sh`; `vapula.service` before each start |
 | `/usr/local/sbin/beads-firewall` | `deploy.sh` and `beads-dolt.service`, only with a shared Beads server |
-| `/usr/bin/chown` | `fleet/isolation.py`, `fleet/recovery.py`; `deploy.sh` |
+| `/usr/bin/chown` | `fleet/isolation.py`, `fleet/recovery.py`; `deploy.sh`, once, when `~/agent-fleet/controller` holds files the account does not own |
+| `/usr/bin/install` | `deploy.sh`: the two firewall scripts into `/usr/local/sbin` and the IO-accounting drop-ins under `/etc/systemd` |
 | `/usr/bin/bash` | `deploy.sh`, to run `scripts/sysbox-install.sh` |
-| `/usr/bin/python3` | `deploy.sh`, `-m py_compile` on the installed controller |
-| `/usr/bin/install`, `/usr/bin/tar`, `/usr/bin/mkdir`, `/usr/bin/chmod`, `/usr/bin/tee`, `/usr/bin/mv`, `/usr/bin/rm`, `/usr/bin/cmp`, `/usr/bin/sha256sum` | `deploy.sh`: installing the controller, firewall scripts, the systemd IO-accounting drop-ins under `/etc/systemd`, and its `DEPLOYED.json` stamp |
+| `/usr/bin/rm` | `deploy.sh`, only when it moves an old `fleet-messenger` install: `rm -f /usr/local/sbin/messenger-firewall` |
 
 As a sudoers file, edited with `visudo -f /etc/sudoers.d/vapula`:
 
@@ -133,20 +134,26 @@ As a sudoers file, edited with `visudo -f /etc/sudoers.d/vapula`:
 # Vapula fleet account. Replace "fleet" with the account's name.
 Cmnd_Alias VAPULA_UNITS  = /usr/local/sbin/vapula-firewall, \
                            /usr/local/sbin/beads-firewall, /usr/bin/chown
-Cmnd_Alias VAPULA_DEPLOY = /usr/bin/bash, /usr/bin/python3, /usr/bin/install, \
-                           /usr/bin/tar, /usr/bin/mkdir, /usr/bin/chmod, \
-                           /usr/bin/tee, /usr/bin/mv, /usr/bin/rm, \
-                           /usr/bin/cmp, /usr/bin/sha256sum
+Cmnd_Alias VAPULA_DEPLOY = /usr/bin/install, /usr/bin/bash, \
+                           /usr/bin/rm -f /usr/local/sbin/messenger-firewall
 fleet ALL=(root) NOPASSWD: VAPULA_UNITS, VAPULA_DEPLOY
 ```
 
-Be clear about what this grants: `bash`, `python3`, `tee` and `install` as
-root with any arguments are equivalent to full root, so this list documents
-what the deploy runs rather than confining it. Give the account to nothing
-else, and review `deploy.sh` before you grant it. Narrowing the deploy to a
-few fixed root-owned helpers is tracked as bead `vap-qi80`. If you would rather
-not keep the deploy rules permanently, they are needed only while `deploy.sh`
-runs; `VAPULA_UNITS` must stay.
+Be clear about what this grants. `bash` and `install` as root with any
+arguments are equivalent to full root, and so is `chown`: `bash` stays because
+`sysbox-install.sh` runs `apt-get` and edits `/etc/docker/daemon.json`, and
+`install` because the deploy places root-owned files from a fresh staging
+directory under `/tmp`, whose name is not known in advance. So the list documents what
+the deploy runs rather than confining it. Give the account to nothing else,
+and review `deploy.sh` before you grant it. If you would rather not keep the
+deploy rules permanently, they are needed only while `deploy.sh` runs;
+`VAPULA_UNITS` must stay. Each deploy ends with a `root actions:` line naming
+what it ran as root.
+
+A host deployed before this change may hold root-owned files under
+`~/agent-fleet/controller` (`DEPLOYED.json` and `__pycache__`). The next deploy
+says so and runs `sudo chown -h -R -P fleet: ~/agent-fleet/controller` once;
+later deploys find nothing to take back.
 
 #### Network
 

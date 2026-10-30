@@ -31,6 +31,9 @@ FAKE_SSH = textwrap.dedent("""\
         data = sys.stdin.buffer.read()
         if "docker build" in command:
             (state / "build-context.tar").write_bytes(data)
+    if "! -user" in command and "-print -quit" in command:
+        print(os.environ.get("FAKE_OWNERSHIP", "own"))
+        sys.exit(0)
     if "restart fleet-broker.service" in command and "docker ps" in command:
         # The broker check-and-restart runs as real shell against fake
         # docker/systemctl, so its fail-closed branches are exercised.
@@ -109,8 +112,8 @@ FAKE_SSH = textwrap.dedent("""\
         if count == 2 and os.environ.get("FAKE_RACE_GRANT") == "yes":
             with open(state / "log", "a") as log:
                 log.write("EVENT new worker grant registered after broker check\\n")
-    elif command.startswith("sudo sha256sum "):
-        relative = command.split()[2].split("/controller/", 1)[1]
+    elif command.startswith("sha256sum "):
+        relative = command.split()[1].split("/controller/", 1)[1]
         digest = hashlib.sha256((Path(os.environ["FAKE_SRC"]) / relative).read_bytes()).hexdigest()
         print(f"{digest}  {relative}")
     elif "for tool in jq" in command:
@@ -301,7 +304,7 @@ class DeployTests(unittest.TestCase):
                pin_fails=False, pinned_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None,
                args=("--force",), stamp=None, migrate_home=None, sysbox_state=None, sysbox_rc=0,
                installed="no", install_config=None, host_tools="tools:\nuv:/usr/bin/uv", ui_install=None,
-               tools_home=None, tools_path=None,
+               tools_home=None, tools_path=None, ownership=None,
                race_grant=False, broker_invocation="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                installed_before=None, operator_config=DEVBOX_INSTALL):
         with tempfile.TemporaryDirectory() as tmp:
@@ -378,6 +381,7 @@ class DeployTests(unittest.TestCase):
                    **({} if ui_install is None else {"FAKE_UI_INSTALL": ui_install.replace(
                        "https://gitea.example.net/acme/Eyesol8.git", eyesol8_url)}),
                    **({} if install_config is None else {"FLEET_INSTALL_CONFIG": str(config_path)}),
+                   **({} if ownership is None else {"FAKE_OWNERSHIP": ownership}),
                    **({} if tools_home is None else {"FAKE_TOOLS_HOME": str(tools_home),
                                                       "FAKE_TOOLS_PATH": str(tools_path)}),
                    **migrate_env,
@@ -432,8 +436,7 @@ class DeployTests(unittest.TestCase):
         result, log = self.deploy(host_tools="tools: uv jq", ok=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("lacks: uv jq; install them first", result.stderr)
-        self.assertFalse([line for line in log if "fleet-deploy" in line or "sudo mkdir" in line
-                          or "sudo install" in line])
+        self.assertFalse([line for line in log if "fleet-deploy" in line or "sudo" in line])
 
     def tool_host(self, tmp, *, uv_on_path, uv_in_home):
         # A host whose non-interactive PATH holds the other tools, and uv
@@ -489,8 +492,8 @@ class DeployTests(unittest.TestCase):
         beads = self.index(log, "/usr/local/sbin/beads-firewall")
         line = log[beads]
         self.assertIn("-o root -g root", line)
-        self.assertLess(line.index("sudo /usr/local/sbin/beads-firewall"),
-                        line.index("enable --now beads-dolt.service"))
+        self.assertTrue(line.endswith("&& sudo /usr/local/sbin/beads-firewall"), line)
+        self.assertLess(beads, self.index(log, "enable --now beads-dolt.service"))
         self.assertLess(beads, self.index(log, "enable --now agent-fleet-scan.timer"))
 
     def test_the_beads_server_starts_only_once_set_up(self):
@@ -971,7 +974,7 @@ class DeployTests(unittest.TestCase):
         failed, log = self.deploy(before="a", after="b", pin_fails=True, ok=False)
         self.assertNotEqual(failed.returncode, 0)
         stamp_index = self.index(log, "DEPLOYED.json.tmp")
-        self.assertLess(stamp_index, self.index(log, "sudo tar -C"))
+        self.assertLess(stamp_index, self.index(log, "&& tar -C $HOME/agent-fleet/controller -xf"))
         staged = json.loads(next(part for part in shlex.split(log[stamp_index]) if part.startswith('{"commit"')))
         self.assertIn("fleet-broker.service", staged["pending_restarts"])
         self.assertIsNone(staged["broker_invocation"])
@@ -1034,7 +1037,8 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(command.replace("'before'", "'phase'"),
                          log[prints[2]].replace("'after'", "'phase'"))
         self.assertIn("'installed'", log[prints[1]])
-        self.assertIn("sudo sha256sum ", command)
+        self.assertIn("{ sha256sum ", command)
+        self.assertNotIn("sudo", command)
         for path in ("/controller/broker/service.py", "/controller/fleet/subscription.py",
                      "/controller/fleet/__init__.py", "$HOME/.config/systemd/user/fleet-broker.service"):
             self.assertIn(path, command)
@@ -1092,7 +1096,7 @@ class DeployTests(unittest.TestCase):
         _, log = self.deploy(active="no")
         directory = next(line for line in log if line.startswith("mkdir -p $HOME/agent-fleet/controller "))
         self.assertLess(log.index(directory), self.index(log, "DEPLOYED.json.tmp"))
-        self.assertLess(self.index(log, "DEPLOYED.json.tmp"), self.index(log, "sudo tar -C"))
+        self.assertLess(self.index(log, "DEPLOYED.json.tmp"), self.index(log, "&& tar -C $HOME/agent-fleet/controller -xf"))
         with tempfile.TemporaryDirectory() as home:
             env = {**os.environ, "HOME": home}
             subprocess.run(["bash", "-c", directory], check=True, env=env)
@@ -1105,7 +1109,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("'vapula/*.py'", script)
         _, log = self.deploy()
         staged = self.index(log, "/controller.tar")
-        self.assertTrue(any(line.startswith("sudo sha256sum ") and
+        self.assertTrue(any(line.startswith("sha256sum ") and
                             line.endswith("/controller/vapula/engine.py") for line in log))
         self.assertTrue(any("py_compile" in line and "/vapula/engine.py" in line for line in log))
         self.assertNotIn("playwright-backend", script)
@@ -1170,7 +1174,7 @@ class DeployTests(unittest.TestCase):
         self.addCleanup(probe.unlink, missing_ok=True)
         _, log = self.deploy()
         self.assertFalse([line for line in log if probe.name in line])
-        self.assertTrue(any(line.startswith("sudo sha256sum ") and line.endswith("/controller/fleet/isolation.py")
+        self.assertTrue(any(line.startswith("sha256sum ") and line.endswith("/controller/fleet/isolation.py")
                             for line in log))
 
     def test_deploy_outside_a_git_checkout_fails_before_touching_the_host(self):
@@ -1391,7 +1395,7 @@ class DeployTests(unittest.TestCase):
         for module in ("fleet/settings.py", "vapula/agents.py", "vapula/models.py",
                        "vapula/avatars.py"):
             with self.subTest(module):
-                self.assertTrue(any(line.startswith("sudo sha256sum ") and
+                self.assertTrue(any(line.startswith("sha256sum ") and
                                     line.endswith("/controller/" + module) for line in log))
 
     def test_web_search_is_started_before_its_url_is_handed_to_workers(self):
@@ -1515,9 +1519,68 @@ class DeployTests(unittest.TestCase):
                 self.assertNotIn("deploy OK", result.stdout)
 
 
+    # The only commands the deploy may run as root: the firewall scripts,
+    # the IO-accounting drop-ins, the retired messenger firewall, Sysbox, and
+    # the one-time ownership repair of the controller directory.
+    ROOT_COMMANDS = ("chown -h -R -P $(id -un): $HOME/agent-fleet/controller",
+                     "install -m 0755 -o root -g root '/tmp/fleet-deploy.ABCDEFGHIJ/vapula-firewall.sh' "
+                     "/usr/local/sbin/vapula-firewall",
+                     "install -m 0755 -o root -g root '/tmp/fleet-deploy.ABCDEFGHIJ/beads-firewall.sh' "
+                     "/usr/local/sbin/beads-firewall",
+                     "/usr/local/sbin/vapula-firewall", "/usr/local/sbin/beads-firewall",
+                     "install -D -m 0644 -o root -g root $src $dest",
+                     "rm -f /usr/local/sbin/messenger-firewall",
+                     "bash '/tmp/fleet-deploy.ABCDEFGHIJ/sysbox-install.sh'")
+
+    def root_commands(self, log):
+        import re
+        return [m.group(1).strip() for line in log if not line.startswith(("sudo ", "EXEC ", "scp "))
+                for m in re.finditer(r"(?:^|[\s;&|{(])sudo (.+?)(?=$|\s(?:&&|\|\||;|\|)\s?)", line)]
+
+    def test_only_root_level_steps_run_with_sudo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "migrate-home"
+            (home / ".config/agent-fleet").mkdir(parents=True)
+            (home / ".config/agent-fleet/messenger.json").write_text("{}")
+            _, log = self.deploy(ownership="foreign 3 fleet $HOME/agent-fleet/controller/DEPLOYED.json",
+                                 migrate_home=home, ok=False)
+        found = self.root_commands(log)
+        self.assertTrue(found)
+        for command in found:
+            with self.subTest(command=command):
+                self.assertTrue(command.startswith(self.ROOT_COMMANDS), command)
+        for step in ("sha256sum", "tee", "mv ", "tar ", "python3", "mkdir", "chmod", "cmp", "install -d"):
+            self.assertFalse([c for c in found if c.startswith(step)], step)
+
+    def test_a_controller_with_foreign_files_is_taken_back_once_before_anything_is_written(self):
+        result, log = self.deploy(ownership="foreign 121 fleet $HOME/agent-fleet/controller/DEPLOYED.json")
+        chowns = [i for i, line in enumerate(log) if "chown" in line]
+        self.assertEqual(len(chowns), 1, [log[i] for i in chowns])
+        self.assertEqual(log[chowns[0]], "sudo chown -h -R -P $(id -un): $HOME/agent-fleet/controller")
+        self.assertLess(chowns[0], self.index(log, "DEPLOYED.json.tmp"))
+        self.assertLess(chowns[0], self.index(log, "mktemp -d /tmp/fleet-deploy"))
+        self.assertGreater(chowns[0], self.index(log, "bd --version"))
+        self.assertIn("holds 121 path(s) not owned by fleet (first: $HOME/agent-fleet/controller/DEPLOYED.json)",
+                      result.stdout)
+        self.assertIn("root actions: chown -R fleet: $HOME/agent-fleet/controller (121 paths, once); "
+                      "install /usr/local/sbin/vapula-firewall; vapula-firewall network", result.stdout)
+
+    def test_an_owned_controller_needs_no_chown_and_the_root_actions_are_summarised(self):
+        result, log = self.deploy()
+        self.assertFalse([line for line in log if "chown" in line])
+        summary = next(line for line in result.stdout.splitlines() if line.startswith("root actions: "))
+        self.assertEqual(summary, "root actions: install /usr/local/sbin/vapula-firewall; vapula-firewall network; "
+                                  "install /usr/local/sbin/beads-firewall; beads-firewall; vapula-firewall; "
+                                  "sysbox-install.sh (present)")
+
+    def test_an_unreadable_ownership_check_stops_the_deploy(self):
+        result, log = self.deploy(ownership="", ok=False)
+        self.assertIn("could not check who owns", result.stderr)
+        self.assertFalse([line for line in log if "fleet-deploy" in line])
+
+
 if __name__ == "__main__":
     unittest.main()
-
 
 # A host that is not devhost: another account, Gitea, model endpoint, beads
 # address and Docker bridge, with search and the Beelze tunnel off.
@@ -1564,7 +1627,7 @@ class DeployInstallConfigTests(unittest.TestCase):
         self.assertIn("broker unchanged; not restarted", result.stdout)
         self.assertFalse(any("restart fleet-broker.service" in line and "docker ps" in line for line in log))
         fingerprint = (SRC / "deploy.sh").read_text()
-        self.assertIn("sudo sha256sum \\$env_file 2>&1 | cut -d' ' -f1", fingerprint)
+        self.assertIn("      sha256sum \\$env_file 2>&1 | cut -d' ' -f1", fingerprint)
 
     def test_a_new_host_gets_its_own_values_everywhere(self):
         # The fake Eyesol8 repository stands in for the configured one.
@@ -1739,12 +1802,10 @@ class DeployGuardTests(unittest.TestCase):
         _, log = self.deploy(args=("--first-install",), stamp="",
                                   install_config=NEW_HOST_CONFIG)
         self.assertFalse(any("yalt:yalt" in line for line in log), log)
-        chown = next(line for line in log if "sudo chown -R" in line)
-        self.assertIn("$(id -u):$(id -g)", chown)
-        # ~/agent-fleet and the unit directory exist, owned by the account,
-        # before anything is extracted or installed with sudo.
+        # The account extracts the controller itself, so nothing needs a chown.
+        self.assertFalse(any("chown" in line for line in log), log)
         made = self.index_of(log, "mkdir -p $HOME/agent-fleet/controller $HOME/.config/systemd/user")
-        self.assertLess(made, self.index_of(log, "sudo mkdir -p"))
+        self.assertLess(made, self.index_of(log, "mkdir -p $HOME/agent-fleet/controller/fleet"))
 
     def test_first_install_seeds_beads_with_the_shipped_script(self):
         _, log = self.deploy(args=("--first-install",), stamp="",
@@ -1801,10 +1862,10 @@ class DeployStampTests(unittest.TestCase):
                               capture_output=True, text=True).stdout.strip()
         stamp = self.index(log, "DEPLOYED.json.tmp")
         self.assertIn(head, log[stamp])
-        self.assertLess(stamp, self.index(log, "sudo tar -C"))
+        self.assertLess(stamp, self.index(log, "&& tar -C $HOME/agent-fleet/controller -xf"))
         self.assertLess(stamp, self.index(log, "py_compile"))
         final_index = max(i for i, line in enumerate(log) if "DEPLOYED.json.tmp" in line)
-        self.assertGreater(final_index, max(i for i, line in enumerate(log) if "sudo sha256sum" in line))
+        self.assertGreater(final_index, max(i for i, line in enumerate(log) if line.startswith("sha256sum ")))
         self.assertIn('"status": "active"', log[final_index])
 
     def test_a_partial_deploy_records_active_and_staged_provenance(self):
