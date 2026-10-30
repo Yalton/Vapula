@@ -20,6 +20,10 @@ MAX_PATH_BYTES = 240
 MAX_DEPTH = 4
 MAX_OUTPUT_CHARS = 4_000
 MAX_RENDER_CHARS = 16_000
+WORKER_NOTE = "evidence.md"
+WORKER_NOTE_CHARS = 4_000
+WORKER_ATTACHMENTS = 5
+WORKER_ARTIFACT_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".log", ".txt", ".md"}
 _NAME = re.compile(r"[A-Za-z0-9_. -]{1,100}\Z")
 
 
@@ -197,3 +201,100 @@ def archive_latest(workspace: Path, archive_root: Path, *, run_name: str | None 
         shutil.copyfile(manifest, destination / "manifest.json", follow_symlinks=False)
         return destination
     raise ValueError("verified E2E evidence manifest is missing")
+
+
+def capture_worker(workspace: Path, archive: Path) -> bool:
+    """Copy a stopped worker's bounded proof outside Git; return whether it supplied any."""
+    archive = Path(archive)
+    source = Path(workspace) / ROOT
+    if not source.is_dir() or source.is_symlink():
+        if archive.is_dir() and not archive.is_symlink():
+            shutil.rmtree(archive)
+        return False
+    if archive.exists():
+        if archive.is_symlink() or not archive.is_dir():
+            raise ValueError("worker evidence archive is unsafe")
+        shutil.rmtree(archive)
+    archive.mkdir(mode=0o700, parents=True)
+    files, omitted = collect(workspace, archive)
+    files.sort(key=lambda item: (item["path"] != WORKER_NOTE,
+                                 Path(item["path"]).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"},
+                                 item["path"]))
+    retained = []
+    artifacts = 0
+    for item in files:
+        if (item["path"] != WORKER_NOTE
+                and Path(item["path"]).suffix.lower() not in WORKER_ARTIFACT_EXTENSIONS):
+            (archive / item["path"]).unlink()
+            omitted += 1
+            continue
+        if item["path"] == WORKER_NOTE or artifacts < WORKER_ATTACHMENTS:
+            retained.append(item)
+            artifacts += item["path"] != WORKER_NOTE
+        else:
+            (archive / item["path"]).unlink()
+            omitted += 1
+    files = retained
+    (archive / "manifest.json").write_text(json.dumps({"files": files, "omitted": omitted}))
+    return bool(render_worker(archive))
+
+
+def worker_files(archive: Path) -> list[dict]:
+    """Only files the controller copied and hashed may become PR attachments."""
+    archive = Path(archive)
+    manifest = archive / "manifest.json"
+    if archive.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+        return []
+    try:
+        data = json.loads(manifest.read_text())
+    except (OSError, ValueError):
+        return []
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, list):
+        return []
+    kept = []
+    for item in files[:MAX_FILES]:
+        name = item.get("path") if isinstance(item, dict) else None
+        if (not isinstance(name, str) or name == WORKER_NOTE
+                or Path(name).suffix.lower() not in WORKER_ARTIFACT_EXTENSIONS):
+            continue
+        path = Path(name)
+        if (not path.parts or len(name.encode()) > MAX_PATH_BYTES or
+                any(part in (".", "..") or not _NAME.fullmatch(part) for part in path.parts)):
+            continue
+        target = archive / path
+        if target.is_symlink() or not target.is_file() or target.stat().st_size > MAX_FILE_BYTES:
+            continue
+        raw = target.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != item.get("sha256"):
+            continue
+        kept.append({"path": name, "bytes": raw})
+        if len(kept) >= WORKER_ATTACHMENTS:
+            break
+    return kept
+
+
+def render_worker(archive: Path, links: dict[str, str] | None = None) -> str:
+    """Render copied worker claims as inert, bounded PR text with optional asset links."""
+    archive = Path(archive)
+    if not archive.is_dir() or archive.is_symlink():
+        return ""
+    note = archive / WORKER_NOTE
+    body = ""
+    if note.is_file() and not note.is_symlink() and note.stat().st_size <= MAX_FILE_BYTES:
+        body = note.read_text(errors="replace")[:WORKER_NOTE_CHARS]
+    files = worker_files(archive)
+    if not body.strip() and not files:
+        return ""
+    lines = ["**Worker evidence**", ""]
+    if body.strip():
+        lines += ["Worker's account of commands and observations:", "",
+                  *("    " + line for line in _inert(body.strip()).splitlines()), ""]
+    if files:
+        lines.append("Retained artifacts:")
+        for item in files:
+            name = item["path"]
+            label = _inert(name)
+            url = (links or {}).get(name)
+            lines.append(f"- [{label}]({url})" if url else f"- {label} (attachment pending)")
+    return "\n".join(lines)[:MAX_RENDER_CHARS]

@@ -12,6 +12,41 @@ from fleet import evidence
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_empty_worker_note_does_not_require_a_pr_attachment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp) / "worker"
+            proof = worker / evidence.ROOT
+            proof.mkdir(parents=True)
+            (proof / "evidence.md").write_text("  \n")
+            archive = Path(tmp) / "controller-proof"
+            self.assertFalse(evidence.capture_worker(worker, archive))
+            self.assertEqual(evidence.render_worker(archive), "")
+
+    def test_worker_proof_is_bounded_and_archived_outside_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "worker"
+            proof = worker / evidence.ROOT
+            proof.mkdir(parents=True)
+            (proof / "evidence.md").write_text("Ran pytest; 12 passed. <script> #7 @owner\n")
+            (proof / "screen.png").write_bytes(b"\x89PNGproof")
+            for index in range(8):
+                (proof / f"log-{index}.txt").write_text("ok")
+            outside = root / "private.txt"
+            outside.write_text("secret")
+            (proof / "private.txt").symlink_to(outside)
+            archive = root / "controller-proof"
+            self.assertTrue(evidence.capture_worker(worker, archive))
+            self.assertFalse((archive / "private.txt").exists())
+            shown = evidence.render_worker(archive, {"screen.png": "https://g/assets/one"})
+            self.assertIn("12 passed", shown)
+            self.assertIn("[screen.png](https://g/assets/one)", shown)
+            self.assertNotIn("<script>", shown)
+            self.assertNotIn("#7 @owner", shown)
+            self.assertTrue(all((archive / item["path"]).is_file()
+                                for item in evidence.worker_files(archive)))
+            self.assertLessEqual(len(evidence.worker_files(archive)), evidence.WORKER_ATTACHMENTS)
+
     def test_collect_keeps_regular_files_and_skips_links_special_and_oversized(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

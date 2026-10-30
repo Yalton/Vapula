@@ -26,7 +26,7 @@ from pathlib import Path
 from fleet import evidence, isolation, launch, project, recovery, usage
 from vapula import capacity, naming, plan, publication_review, review, tidy, worker_events, workflow_lifecycle
 from vapula.config import Contact
-from vapula.gitea import GiteaError
+from vapula.gitea import GiteaError, WORKER_EVIDENCE_PENDING
 from vapula.prompts import CARRIED_WORK, bead_prompt, direct_prompt, planning_prompt, screenshot_instruction
 from vapula import screenshots
 from vapula.store import FINAL, TEAM_FINISHED, now
@@ -137,6 +137,13 @@ def pr_body_path(trusted):
     """
     trusted = Path(trusted)
     return trusted.parent / f"{trusted.name}.pr-body.md"
+
+
+def worker_evidence_path(trusted, bead_seq=None):
+    """Controller copy of worker proof, outside the candidate Git checkout."""
+    trusted = Path(trusted)
+    suffix = f".bead-{bead_seq}" if bead_seq is not None else ""
+    return trusted.parent / f"{trusted.name}.worker-evidence{suffix}"
 
 
 def repo_request_path(trusted):
@@ -1438,6 +1445,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if gated.reason:
                 return self._fail_attempt(thread, attempt, gated.reason)
             candidate, (assumptions, request) = gated.candidate, gated.consumed
+            evidence.capture_worker(Path(attempt["workspace"]), worker_evidence_path(trusted))
             subject = neutralize(thread["instruction"].splitlines()[0][:60])
             sha = recovery.commit(candidate, f"{subject} (fleet {thread['id']})")
             body = pr_body(thread, assumptions, self._steering(thread))
@@ -1480,8 +1488,19 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         # failed. open_pull returns the existing pull request.
         if attempt["stage"] in {"pushed", "pr"}:
             body = read_bookkeeping(trusted, pr_body_path(trusted), PR_BODY) or pr_body(thread, "", self._steering(thread))
+            archives = ([worker_evidence_path(trusted, n) for n in range(1, attempt["bead_seq"] + 1)]
+                        if beaded else [worker_evidence_path(trusted)])
+            has_worker_evidence = any(evidence.render_worker(archive) for archive in archives)
+            if has_worker_evidence:
+                body = body.rstrip() + "\n\n" + WORKER_EVIDENCE_PENDING
             pull = self.git.open_pull(repo, head=branch, base=settings["integration_branch"],
                                       title=pr_title(thread), body=body)
+            if has_worker_evidence:
+                if WORKER_EVIDENCE_PENDING not in (pull.get("body") or ""):
+                    self.git.request(f"/repos/{repo}/pulls/{pull['number']}", "PATCH",
+                                     {"body": (pull.get("body") or "").rstrip() + "\n\n"
+                                      + WORKER_EVIDENCE_PENDING})
+                self.git.attach_worker_evidence(repo, pull["number"], archives)
             self.store.update_attempt(attempt["id"], stage="pr")
             self.store.set_state(thread["id"], "awaiting-ci", pr_number=pull["number"],
                                  pr_url=pull.get("html_url") or "")
@@ -1639,6 +1658,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             notes = "\n".join(f"- {note}" for note in verdict["notes"])
             text = ("Repair the verified candidate in /workspace. Address these fresh-context "
                     f"review findings:\n{notes}\nRun {settings['verify_command']} and report the result. "
+                    "Write .fleet-evidence/evidence.md with the commands and observed result; "
+                    "put up to five useful screenshots or short logs there, each under 1 MiB. "
                     "Do not commit, push, open a PR, or change unrelated code. This is the only repair round.")
             return self._publication_start(thread, builder, trusted, "publication-repair", 1,
                                            text, settings)
@@ -1661,6 +1682,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if gated.reason:
             self.store.set_state(thread["id"], "stalled", f"review repair failed verification: {gated.reason}")
             return False
+        proof_archive = worker_evidence_path(
+            trusted, builder["bead_seq"] if self.beaded(thread) and builder["bead_seq"] >= 1 else None)
+        evidence.capture_worker(Path(attempt["workspace"]), proof_archive)
         new_sha = recovery.commit(gated.candidate, f"Review repair (fleet {thread['id']})")
         self.store.update_attempt(builder["id"], commit_sha=new_sha)
         raw = _read_regular(review_input_path(trusted))
@@ -1711,6 +1735,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 if not verification.passed:
                     return self._fail_attempt(thread, attempt,
                                               self._verification_reason(verification.detail, settings))
+                evidence.capture_worker(Path(attempt["workspace"]),
+                                        worker_evidence_path(thread_repo, n))
                 # Save consumed worker metadata before the commit/merge checkpoint.
                 _write_private(bead_metadata_path(thread_repo, n), json.dumps(
                     {"assumptions": assumptions, "request": request}))

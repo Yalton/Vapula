@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import sys
+import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from vapula import gitea
+from fleet import evidence
 
 
 class Resp(io.BytesIO):
@@ -37,6 +39,85 @@ class GiteaTests(unittest.TestCase):
         req = opened.call_args.args[0]
         self.assertEqual(req.get_header("Authorization"), "token SECRET")
         self.assertEqual(req.full_url, "https://git.example/api/v1/user")
+
+    def test_worker_artifact_upload_uses_bounded_multipart_and_token_header(self):
+        with patch("urllib.request.urlopen", return_value=reply({"browser_download_url":
+                                                                   "https://git.example/a"})) as opened:
+            self.client.upload_issue_attachment("o/r", 4, "screen.png", b"png")
+        req = opened.call_args.args[0]
+        self.assertEqual(req.get_header("Authorization"), "token SECRET")
+        self.assertIn("/repos/o/r/issues/4/assets?name=screen.png", req.full_url)
+        self.assertIn(b'filename="screen.png"', req.data)
+        self.assertIn(b"png", req.data)
+
+    def test_worker_proof_attaches_once_and_updates_pr_body(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp) / "worker"
+            proof = worker / evidence.ROOT
+            proof.mkdir(parents=True)
+            (proof / "evidence.md").write_text("pytest: 12 passed\n")
+            (proof / "screen.png").write_bytes(b"png")
+            archive = Path(tmp) / "archive"
+            evidence.capture_worker(worker, archive)
+            assets = []
+            pull = {"body": "Original task"}
+            def request(path, method="GET", payload=None):
+                if path.endswith("/assets"):
+                    return assets
+                if method == "PATCH":
+                    pull.update(payload)
+                    return pull
+                return pull
+            def upload(repo, number, name, data):
+                asset = {"name": name, "browser_download_url": "https://git.example/assets/one"}
+                assets.append(asset)
+                return asset
+            with patch.object(self.client, "request", side_effect=request) as sent, \
+                    patch.object(self.client, "upload_issue_attachment", side_effect=upload) as uploaded:
+                self.client.attach_worker_evidence("o/r", 4, archive)
+                self.client.attach_worker_evidence("o/r", 4, archive)
+            self.assertEqual(uploaded.call_count, 1)
+            self.assertIn("pytest: 12 passed", pull["body"])
+            self.assertIn("[screen.png](https://git.example/assets/one)", pull["body"])
+            self.assertEqual(pull["body"].count(gitea.WORKER_EVIDENCE_START), 1)
+            self.assertEqual(sum(len(call.args) > 1 and call.args[1] == "PATCH"
+                                 for call in sent.call_args_list), 1)
+
+    def test_long_worker_artifact_name_stays_within_upload_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp) / "worker"
+            proof = worker / evidence.ROOT
+            proof.mkdir(parents=True)
+            name = "a" * 96 + ".png"
+            (proof / name).write_bytes(b"png")
+            archive = Path(tmp) / "archive"
+            evidence.capture_worker(worker, archive)
+            with patch.object(self.client, "request", side_effect=lambda path, *a, **kw: (
+                    [] if path.endswith("/assets") else {"body": ""})), \
+                    patch.object(self.client, "upload_issue_attachment", return_value={
+                        "browser_download_url": "https://git.example/assets/one"}) as upload:
+                self.client.attach_worker_evidence("o/r", 4, archive)
+            self.assertLessEqual(len(upload.call_args.args[2]), 100)
+
+    def test_successful_attachment_clears_pending_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp) / "worker"
+            proof = worker / evidence.ROOT
+            proof.mkdir(parents=True)
+            (proof / "evidence.md").write_text("Ran test")
+            archive = Path(tmp) / "archive"
+            evidence.capture_worker(worker, archive)
+            pull = {"body": "Task\n\n" + gitea.WORKER_EVIDENCE_PENDING}
+            def request(path, method="GET", payload=None):
+                if path.endswith("/assets"):
+                    return []
+                if method == "PATCH":
+                    pull.update(payload)
+                return pull
+            with patch.object(self.client, "request", side_effect=request):
+                self.client.attach_worker_evidence("o/r", 4, archive)
+            self.assertNotIn(gitea.WORKER_EVIDENCE_PENDING, pull["body"])
+            self.assertIn("Ran test", pull["body"])
 
     def test_errors_never_carry_the_token(self):
         err = urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(b"boom SECRET"))

@@ -84,6 +84,16 @@ that exact head: the controller instead retains that run under its state
 directory, keyed by repository, PR and verified commit, and labels its host
 path in the updated PR body. Verifier output on the host is capped at 4 MB.
 
+Ticket and direct workers are asked to write `.fleet-evidence/evidence.md`
+with the commands they ran and what they observed, plus up to five useful
+screenshots or short logs. After the worker stops, the controller copies only
+bounded regular files into a private archive beside its trusted checkout;
+worker files never enter the code commit. It quotes the text as inert PR body
+content and uploads retained artifacts as Forgejo issue attachments on the PR,
+then links them in the body. Each file is at most 1 MB, the archive at most
+4 MB. The attachment step is idempotent across publication retries by naming
+files from their content hash; a failed upload holds publication for retry.
+
 When an issue title or body mentions a tag (for example, `Godot 4`), the
 controller was designed to prepare a clean credential-free checkout beside the
 task and tell the worker where to inspect it. This is currently off: isolated
