@@ -44,7 +44,7 @@ import bridge
 RUNTIMES = {"codex": ("codex",), "claude-code": ("claude",),
             "antigravity": ("agy", "antigravity")}
 PROVIDERS = {"codex": "openai", "claude-code": "anthropic", "antigravity": "google"}
-DEFAULT_URL = "http://192.168.1.154:8800"
+DEFAULT_URL = bridge.DEFAULT_URL
 STATUSES = ("idle", "working")
 BEADS_DATABASE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}|[a-z][a-z0-9_-]{0,63}")  # fleet.project.BEADS_DATABASE
 BEAD_ID = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*-[A-Za-z0-9_.]+")
@@ -127,7 +127,10 @@ def repository(directory):
                                 text=True, capture_output=True, check=True, timeout=2).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
-    host = re.escape(os.environ.get("VAPULA_GITEA_HOST", "gitea.example"))
+    host = bridge.client_setting("VAPULA_GITEA_HOST")
+    if not host:  # No Gitea configured: the repository is unknown.
+        return None
+    host = re.escape(host)
     match = re.fullmatch(r"(?:git@" + host + r":|ssh://git@" + host +
                          r"/|https?://" + host + r"/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?", remote)
     return match.group(1) if match else None
@@ -171,11 +174,15 @@ def beads_database(directory):
 def embedded_beads_warning(directory):
     """A warning when an owner repository keeps its Beads in an embedded database.
 
-    Owner repositories (Gitea, owner BEADS_OWNER, default yalt) belong on the
-    shared server; anyone else's repository is left alone.
+    Owner repositories (on VAPULA_GITEA_HOST, owner BEADS_OWNER, both read with
+    bridge.client_setting) belong on the shared server; anyone else's
+    repository is left alone, and with no owner set no repository is the owner's.
     """
+    owner = bridge.client_setting("BEADS_OWNER")
+    if not owner:
+        return None
     repo = repository(directory)
-    if not repo or repo.split("/", 1)[0] != os.environ.get("BEADS_OWNER", "yalt"):
+    if not repo or repo.split("/", 1)[0] != owner:
         return None
     metadata = beads_metadata(directory)
     if metadata is None or metadata.get("dolt_mode") == "server":
@@ -1358,7 +1365,7 @@ def deliver(runtime, event):
     token = read_json(path).get("sessionToken")
     if not isinstance(token, str) or not token:
         return
-    url = os.environ.get("VAPULA_URL", DEFAULT_URL)
+    url = bridge.client_setting("VAPULA_URL", DEFAULT_URL)
     deadline = time.monotonic() + HOOK_MAIL_BUDGET
     with DeliveryLock(path) as lock:
         if not lock.held:
@@ -1427,7 +1434,7 @@ def watch(path):
         except BlockingIOError:
             return
         state = json.loads(path.read_text())
-        url = os.environ.get("VAPULA_URL", DEFAULT_URL)
+        url = bridge.client_setting("VAPULA_URL", DEFAULT_URL)
         next_heartbeat = 0.0
         stop = path.with_suffix(".stop")
         status_path = path.with_suffix(".status")

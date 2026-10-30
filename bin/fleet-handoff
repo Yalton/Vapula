@@ -11,7 +11,8 @@ unpushed. In order, it:
 
 1. checks the agent, or every team member, against Vapula's agent list
    (the job API token in $VAPULA_TOKEN or ~/.config/vapula/token; the
-   address in $VAPULA_URL, default devhost);
+   address in $VAPULA_URL or ~/.config/vapula/client.env, default
+   http://127.0.0.1:8800);
 2. enrolls the clone on the beads server with beads-enroll and offers the
    local-only beads to beads-migrate, if the clone is not enrolled yet. The
    issue prefix (--prefix, else .beads/config.yaml's issue-prefix) and the
@@ -44,7 +45,7 @@ import urllib.request
 from pathlib import Path
 
 BIN = Path(os.path.realpath(__file__)).parent
-DEFAULT_URL = "http://192.168.1.154:8800"  # devhost's Vapula
+DEFAULT_URL = "http://127.0.0.1:8800"
 TOKEN_FILE = Path("~/.config/vapula/token")
 CONFIG = ".fleet.json"
 # The same rules as bin/beads-enroll: an issue prefix may hold capitals and -,
@@ -110,6 +111,34 @@ def check_clone():
     return branch
 
 
+def client_setting(name, default=""):
+    """$NAME if set and non-empty, else the client config's NAME, else *default*.
+
+    The client config is $VAPULA_CLIENT_CONFIG, else ~/.config/vapula/client.env:
+    NAME=value lines, the last one winning; blank and # lines are skipped, values
+    are stripped, an empty value is unset, and a missing file gives nothing.
+    Matches bridge.client_setting in adapters/coordination-bridge/bridge.py;
+    the copies are kept in step by hand.
+    """
+    value = os.environ.get(name)
+    if value:
+        return value
+    found = ""
+    path = Path(os.environ.get("VAPULA_CLIENT_CONFIG") or "~/.config/vapula/client.env").expanduser()
+    try:
+        lines = path.read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        lines = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, rest = line.partition("=")
+        if key.strip() == name:
+            found = rest.strip()
+    return found or default
+
+
 # --- 2. Vapula's agents ------------------------------------------------------
 
 def messenger_agents():
@@ -121,8 +150,8 @@ def messenger_agents():
             token = ""
     if not token:
         raise HandoffError(f"no job API token: set VAPULA_TOKEN or write it to {TOKEN_FILE} "
-                           "(python3 -m vapula.apitoken on devhost mints one)")
-    url = os.environ.get("VAPULA_URL", DEFAULT_URL).rstrip("/") + "/api/v1/agents?archived=true"
+                           "(python3 -m vapula.apitoken on the Vapula server mints one)")
+    url = client_setting("VAPULA_URL", DEFAULT_URL).rstrip("/") + "/api/v1/agents?archived=true"
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}",
                                                    "Accept": "application/json"})
     try:

@@ -18,6 +18,9 @@ from unittest.mock import patch
 import bridge
 import hook
 
+# Never read the developer's real ~/.config/vapula/client.env.
+os.environ["VAPULA_CLIENT_CONFIG"] = "/nonexistent/vapula-tests/client.env"
+
 
 class HookTests(unittest.TestCase):
     def setUp(self):
@@ -27,6 +30,9 @@ class HookTests(unittest.TestCase):
         self.state_dir = self.root / "state"
         self.token = self.root / "token"
         self.token.write_text("principal-secret\n")
+        settings = patch.dict(os.environ, {"VAPULA_GITEA_HOST": "gitea.example.net", "BEADS_OWNER": "example-owner"})
+        settings.start()
+        self.addCleanup(settings.stop)
         self.events = []
         events = self.events
         refused = self.refused_repos = set()
@@ -88,7 +94,7 @@ class HookTests(unittest.TestCase):
             path = hook.state_path("codex", "thread-one", os.getpid())
         bridge.save_state(path, {
             "ownerPid": os.getpid(), "ownerBirth": hook.process_record(os.getpid())[1],
-            "runtime": "codex", "instanceId": "codex:test", "repository": "yalt/Vapula",
+            "runtime": "codex", "instanceId": "codex:test", "repository": "example-owner/Vapula",
             "model": "gpt-test",
         })
         child = subprocess.Popen([sys.executable, str(Path(hook.__file__)), "watch", str(path)],
@@ -99,7 +105,7 @@ class HookTests(unittest.TestCase):
         registration = self.events[0][1]
         self.assertEqual((registration["runtime"], registration["repository"],
                           registration["model"]),
-                         ("codex", "yalt/Vapula", {"provider": "openai", "id": "gpt-test"}))
+                         ("codex", "example-owner/Vapula", {"provider": "openai", "id": "gpt-test"}))
         self.assertEqual(registration["capabilities"]["supportsPromptInjection"], False)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=(
@@ -259,17 +265,17 @@ class HookTests(unittest.TestCase):
         repo.mkdir()
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
         subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
-                        "git@gitea.example:yalt/Vapula.git"], check=True)
-        self.assertEqual(hook.repository(str(repo)), "yalt/Vapula")
+                        "git@gitea.example.net:example-owner/Vapula.git"], check=True)
+        self.assertEqual(hook.repository(str(repo)), "example-owner/Vapula")
         with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=(42, "birth")), \
-             patch.object(hook, "repository", return_value="yalt/Vapula"), \
+             patch.object(hook, "repository", return_value="example-owner/Vapula"), \
              patch.object(hook.subprocess, "Popen") as spawn:
             hook.begin("antigravity", {"conversationId": "conversation-one", "workspacePaths": [str(repo)],
                                        "modelName": "gemini-test"})
             path = hook.state_path("antigravity", "conversation-one", 42)
         state = json.loads(path.read_text())
         self.assertEqual((state["ownerPid"], state["repository"], state["model"], state["beadsDatabase"]),
-                         (42, "yalt/Vapula", "gemini-test", None))
+                         (42, "example-owner/Vapula", "gemini-test", None))
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(spawn.call_args.args[0][-2:], ["watch", str(path)])
 
@@ -307,16 +313,16 @@ class HookTests(unittest.TestCase):
         (repo / ".beads").mkdir()
         metadata = repo / ".beads" / "metadata.json"
         metadata.write_text(json.dumps({"dolt_mode": "embedded", "dolt_database": "lads"}))
-        for origin, warns in (("git@gitea.example:yalt/Lads.git", True),
-                              ("https://gitea.example/someone/Lads.git", False),
-                              ("git@github.com:yalt/Lads.git", False)):
+        for origin, warns in (("git@gitea.example.net:example-owner/Lads.git", True),
+                              ("https://gitea.example.net/someone/Lads.git", False),
+                              ("git@github.com:example-owner/Lads.git", False)):
             subprocess.run(["git", "-C", str(repo), "remote", "remove", "origin"], capture_output=True)
             subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", origin], check=True)
             with patch.dict(os.environ, {"VAPULA_COORD_REPO": ""}):
                 warning = hook.embedded_beads_warning(str(repo))
             self.assertEqual(bool(warning), warns, origin)
         subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin",
-                        "git@gitea.example:yalt/Lads.git"], check=True)
+                        "git@gitea.example.net:example-owner/Lads.git"], check=True)
         with patch.dict(os.environ, {"VAPULA_COORD_REPO": ""}):
             self.assertIn("beads-enroll lads", hook.embedded_beads_warning(str(repo)))
             metadata.write_text(json.dumps({"dolt_mode": "server", "dolt_database": "lads"}))
@@ -359,7 +365,7 @@ class HookTests(unittest.TestCase):
             path = hook.state_path("claude-code", "with-beads", os.getpid())
         bridge.save_state(path, {
             "ownerPid": os.getpid(), "ownerBirth": hook.process_record(os.getpid())[1],
-            "runtime": "claude-code", "instanceId": "claude-code:db", "repository": "yalt/Vapula",
+            "runtime": "claude-code", "instanceId": "claude-code:db", "repository": "example-owner/Vapula",
             "model": "claude-test", "beadsDatabase": "vap"})
         child = subprocess.Popen([sys.executable, str(Path(hook.__file__)), "watch", str(path)],
                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -387,11 +393,11 @@ class HookTests(unittest.TestCase):
             "ownerPid": os.getpid(), "ownerBirth": hook.process_record(os.getpid())[1],
             "runtime": "claude-code", "instanceId": "claude-code:late", "repository": None,
             "model": "claude-test", "beadsDatabase": None, "cwd": str(checkout)})
-        self.refused_repos.add("yalt/forbidden")
+        self.refused_repos.add("example-owner/forbidden")
         beats = lambda: [e[1] for e in self.events if e[0] == "heartbeat"]
         registrations = lambda: [e[1] for e in self.events if e[0] == "register"]
         log = path.with_suffix(".log")
-        env = {k: v for k, v in self.env.items() if k not in ("VAPULA_COORD_REPO", "VAPULA_GITEA_HOST")}
+        env = {k: v for k, v in self.env.items() if k != "VAPULA_COORD_REPO"}
         with patch.dict(os.environ, env, clear=True), patch.object(hook, "REPO_CHECK_SECONDS", .2):
             watcher = threading.Thread(target=hook.watch, args=(path,))
             watcher.start()
@@ -399,29 +405,29 @@ class HookTests(unittest.TestCase):
                 self.until(lambda: beats())
                 self.assertNotIn("repository", beats()[0])
                 # Not allowed for this principal: the old value stays and one line is logged.
-                git("remote", "add", "origin", "git@gitea.example:yalt/forbidden.git")
-                self.until(lambda: [b for b in beats() if b.get("repository") == "yalt/forbidden"])
+                git("remote", "add", "origin", "git@gitea.example.net:example-owner/forbidden.git")
+                self.until(lambda: [b for b in beats() if b.get("repository") == "example-owner/forbidden"])
                 refused_at = len(beats())
                 self.until(lambda: len(beats()) >= refused_at + 3)
                 self.assertNotIn("repository", beats()[-1])
                 self.assertEqual(len([b for b in beats() if "repository" in b]), 1)
                 self.assertIsNone(json.loads(path.read_text())["repository"])
-                self.assertEqual(log.read_text().count("refused repository yalt/forbidden"), 1)
+                self.assertEqual(log.read_text().count("refused repository example-owner/forbidden"), 1)
                 self.assertEqual(len(registrations()), 1)
                 # An allowed one is taken in place on the heartbeat.
-                git("remote", "set-url", "origin", "ssh://git@gitea.example/yalt/arc.git")
-                self.until(lambda: json.loads(path.read_text())["repository"] == "yalt/arc")
+                git("remote", "set-url", "origin", "ssh://git@gitea.example.net/example-owner/arc.git")
+                self.until(lambda: json.loads(path.read_text())["repository"] == "example-owner/arc")
                 self.assertEqual(len(registrations()), 1)
                 self.assertEqual([b["repository"] for b in beats() if "repository" in b],
-                                 ["yalt/forbidden", "yalt/arc"])
+                                 ["example-owner/forbidden", "example-owner/arc"])
                 # A Beads server database is taken only at registration, so it re-registers.
                 (checkout / ".beads").mkdir()
                 (checkout / ".beads" / "metadata.json").write_text(
                     json.dumps({"dolt_mode": "server", "dolt_database": "arc"}))
-                git("remote", "set-url", "origin", "https://gitea.example/yalt/arc2.git")
+                git("remote", "set-url", "origin", "https://gitea.example.net/example-owner/arc2.git")
                 self.until(lambda: len(registrations()) == 2)
                 self.assertEqual((registrations()[1]["repository"], registrations()[1]["beadsDatabase"]),
-                                 ("yalt/arc2", "arc"))
+                                 ("example-owner/arc2", "arc"))
             finally:
                 path.with_suffix(".stop").touch()
                 watcher.join(timeout=4)
@@ -429,7 +435,7 @@ class HookTests(unittest.TestCase):
 
     def test_repository_lookup_never_blocks_and_a_failed_one_offers_nothing(self):
         release = threading.Event()
-        found = iter(["yalt/arc", None])
+        found = iter(["example-owner/arc", None])
 
         def slow_repository(_directory):
             release.wait(5)
@@ -444,16 +450,16 @@ class HookTests(unittest.TestCase):
             self.assertLess(time.monotonic() - started, .5)
             release.set()
             repos.thread.join(timeout=2)
-            self.assertEqual(repos.candidate(None), ("yalt/arc", None))
-            repos.candidate("yalt/arc")  # starts the next lookup, which fails
+            self.assertEqual(repos.candidate(None), ("example-owner/arc", None))
+            repos.candidate("example-owner/arc")  # starts the next lookup, which fails
             repos.thread.join(timeout=2)
-            self.assertIsNone(repos.candidate("yalt/arc"))
+            self.assertIsNone(repos.candidate("example-owner/arc"))
 
     def test_state_without_cwd_falls_back_to_the_owner_only_when_no_repository_was_found(self):
         with patch.object(hook, "owner_directory", return_value="/owner"):
             self.assertEqual(hook.RepoWatch({"repository": None}, print).directory, "/owner")
-            self.assertIsNone(hook.RepoWatch({"repository": "yalt/Vapula"}, print).directory)
-            self.assertEqual(hook.RepoWatch({"repository": "yalt/Vapula", "cwd": "/c"}, print).directory, "/c")
+            self.assertIsNone(hook.RepoWatch({"repository": "example-owner/Vapula"}, print).directory)
+            self.assertEqual(hook.RepoWatch({"repository": "example-owner/Vapula", "cwd": "/c"}, print).directory, "/c")
 
     def test_missing_model_uses_server_accepted_value(self):
         with patch.dict(os.environ, self.env), patch.object(hook, "harness_process", return_value=(42, "birth")), \
@@ -610,7 +616,7 @@ class HookTests(unittest.TestCase):
             path = hook.state_path("claude-code", name, os.getpid())
         bridge.save_state(path, {
             "ownerPid": os.getpid(), "ownerBirth": hook.process_record(os.getpid())[1],
-            "runtime": "claude-code", "instanceId": f"claude-code:{name}", "repository": "yalt/Vapula",
+            "runtime": "claude-code", "instanceId": f"claude-code:{name}", "repository": "example-owner/Vapula",
             "model": "claude-test", **extra})
         return path
 
@@ -686,7 +692,7 @@ class HookTests(unittest.TestCase):
         path = self.owned_state("old", sessionId="cs-123", sessionToken="session-secret", generation=1)
         with patch.dict(os.environ, self.env), \
              patch.object(hook, "owner_directory", return_value=str(self.root)), \
-             patch.object(hook, "repository", return_value="yalt/Vapula"), \
+             patch.object(hook, "repository", return_value="example-owner/Vapula"), \
              patch.object(hook, "beads_database", return_value="vap"):
             watcher = threading.Thread(target=hook.watch, args=(path,))
             watcher.start()
@@ -699,9 +705,9 @@ class HookTests(unittest.TestCase):
         self.assertEqual([e[0] for e in self.events].count("register"), 1)
 
     def test_backfill_only_trusts_the_owner_checkout_of_the_registered_repository(self):
-        old = {"ownerPid": 1, "repository": "yalt/Vapula", "sessionId": "cs-1", "sessionToken": "t"}
+        old = {"ownerPid": 1, "repository": "example-owner/Vapula", "sessionId": "cs-1", "sessionToken": "t"}
         with patch.object(hook, "owner_directory", return_value="/elsewhere"), \
-             patch.object(hook, "repository", return_value="yalt/Other"), \
+             patch.object(hook, "repository", return_value="example-owner/Other"), \
              patch.object(hook, "beads_database", return_value="vap"):
             state = dict(old)
             self.assertTrue(hook.backfill_beads_database(state))
@@ -853,6 +859,56 @@ class HookTests(unittest.TestCase):
             for file in files:
                 os.utime(file, (time.time() - hook.OLD_WATCHER_SECONDS - 1,) * 2)
             self.assertTrue(hook.code_settled())
+
+
+class ClientSettingTests(unittest.TestCase):
+    """bridge.client_setting: environment, then client.env, then the fallback."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.config = self.root / "client.env"
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("VAPULA_URL", "VAPULA_GITEA_HOST", "BEADS_OWNER", "VAPULA_COORD_REPO")}
+        env = patch.dict(os.environ, {**clean, "VAPULA_CLIENT_CONFIG": str(self.config)}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_environment_beats_file_beats_fallback(self):
+        self.config.write_text("# comment\n\nVAPULA_URL = http://old:1 \n  VAPULA_URL=  http://file:8800  \n"
+                               "OTHER=x\nnot a setting\n")
+        self.assertEqual(bridge.client_setting("VAPULA_URL", bridge.DEFAULT_URL), "http://file:8800")
+        with patch.dict(os.environ, {"VAPULA_URL": "http://env:1"}):
+            self.assertEqual(bridge.client_setting("VAPULA_URL", bridge.DEFAULT_URL), "http://env:1")
+        with patch.dict(os.environ, {"VAPULA_URL": ""}):  # An empty variable is unset.
+            self.assertEqual(bridge.client_setting("VAPULA_URL", bridge.DEFAULT_URL), "http://file:8800")
+        self.assertEqual(bridge.client_setting("BEADS_OWNER"), "")
+        self.assertEqual(bridge.parser().parse_args(["--state-file", "s", "inbox"]).url, "http://file:8800")
+        self.config.write_text("VAPULA_URL=http://file:8800\nVAPULA_URL=\n")  # Last line wins; empty is unset.
+        self.assertEqual(bridge.client_setting("VAPULA_URL", bridge.DEFAULT_URL), "http://127.0.0.1:8800")
+
+    def test_missing_or_unreadable_file_gives_the_fallback(self):
+        self.assertEqual(bridge.client_setting("VAPULA_URL", bridge.DEFAULT_URL), "http://127.0.0.1:8800")
+        self.config.mkdir()  # Unreadable as a file.
+        self.assertEqual(bridge.client_setting("VAPULA_URL", "fallback"), "fallback")
+
+    def test_repository_and_owner_come_from_the_file_and_are_unknown_without_it(self):
+        repo = self.root / "project"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                        "git@gitea.example.net:example-owner/Lads.git"], check=True)
+        (repo / ".beads").mkdir()
+        (repo / ".beads" / "metadata.json").write_text(json.dumps({"dolt_mode": "embedded"}))
+        self.assertIsNone(hook.repository(str(repo)))
+        self.assertIsNone(hook.embedded_beads_warning(str(repo)))
+        self.config.write_text("VAPULA_GITEA_HOST=gitea.example.net\n")
+        self.assertEqual(hook.repository(str(repo)), "example-owner/Lads")
+        self.assertIsNone(hook.embedded_beads_warning(str(repo)))  # No owner: nothing is the owner's.
+        self.config.write_text("VAPULA_GITEA_HOST=gitea.example.net\nBEADS_OWNER=example-owner\n")
+        self.assertIn("example-owner/Lads", hook.embedded_beads_warning(str(repo)))
+        with patch.dict(os.environ, {"BEADS_OWNER": "someone-else"}):
+            self.assertIsNone(hook.embedded_beads_warning(str(repo)))
 
 
 if __name__ == "__main__":

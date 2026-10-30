@@ -8,12 +8,13 @@ Provision a principal with `register`, `discover` and `message` scopes, then
 save its credential in a private file. Give each concurrent harness session a
 different `--state-file` and `--instance-id`. The state file contains a live
 session credential and is written with mode `0600`; keep it out of Git and
-prompts. Set `VAPULA_URL` or pass `--url` for the coordinator.
+prompts. Set `VAPULA_URL` (see [Client settings](#client-settings)) or pass
+`--url` for the coordinator.
 
 ```sh
 python3 bridge.py --state-file /run/user/1000/vapula-claude.json start \
   --instance-id claude:session-123 --runtime claude-code \
-  --provider anthropic --model example-model --repository yalt/watchtower
+  --provider anthropic --model example-model --repository example-owner/watchtower
 python3 bridge.py --state-file /run/user/1000/vapula-claude.json heartbeat --status working
 python3 bridge.py --state-file /run/user/1000/vapula-claude.json agents
 python3 bridge.py --state-file /run/user/1000/vapula-claude.json inbox --after 0
@@ -38,6 +39,48 @@ on clean exit. A crashed session expires after the server lease. If a session
 expires or is replaced, remove its state file and start again with a fresh
 session. The bridge reports pause, prompt injection and workspace switching as
 unsupported; Beads delegation acceptance remains unavailable.
+
+## Client settings
+
+The client-side tools run on your own machine and never read the server's
+`install.env`: these hooks, `bridge.py`, `mail_mcp.py`, the OpenCode plugin in
+`adapters/opencode-vapula`, and `bin/vapula`, `bin/fleet-handoff`,
+`bin/beads-init`, `bin/beads-enroll`, `bin/beads-doctor`, `bin/beads-migrate`
+and `bin/sync-fleet-skills`. Each reads its settings in this order:
+
+1. the environment variable, when it is set and not empty;
+2. the last `NAME=value` line for it in `~/.config/vapula/client.env`
+   (the `VAPULA_CLIENT_CONFIG` environment variable names another file);
+3. the fallback below.
+
+In the file, blank lines and lines starting with `#` are ignored, spaces
+around the name and value are dropped, and an empty value counts as unset. A
+missing or unreadable file is the same as an empty one. Values are taken as
+written: no quotes, no `export`, no variable expansion.
+
+| Setting | Used by | Without it |
+| --- | --- | --- |
+| `VAPULA_URL` | hooks, bridge, mail MCP, OpenCode plugin, `vapula`, `fleet-handoff` | `http://127.0.0.1:8800` |
+| `VAPULA_GITEA_HOST` | hooks, OpenCode plugin, `beads-init` | no repository is detected from the Git origin |
+| `BEADS_OWNER` | hooks, `beads-init` | no repository counts as the owner's: no embedded-Beads warning, and `beads-init` runs plain `bd init` |
+| `BEADS_SERVER_HOST` | `beads-enroll`, `beads-migrate`, `beads-doctor` | `beads-enroll` and `beads-migrate` stop with exit status 2; `beads-doctor` reports it as not set |
+| `FLEET_SKILLS_REPO` | `sync-fleet-skills` | required, unless `--fleet-skills` is given |
+| `FLEET_SKILLS_GITEA_REPO` | `sync-fleet-skills` | `owner/name` taken from the clone URL (needed when the URL is a local path) |
+
+An example `~/.config/vapula/client.env`:
+
+```sh
+# Vapula client settings (see adapters/coordination-bridge/README.md).
+VAPULA_URL=http://vapula.example.net:8800
+VAPULA_GITEA_HOST=gitea.example.net
+BEADS_OWNER=example-owner
+BEADS_SERVER_HOST=beads.example.net
+FLEET_SKILLS_REPO=git@gitea.example.net:example-owner/fleet-skills.git
+```
+
+The Python tools share `client_setting` in `bridge.py`; the standalone
+scripts in `bin/` and the OpenCode plugin's `repository.js` carry copies of
+it that are kept in step by hand.
 
 ## Local harness presence hooks
 
@@ -119,8 +162,9 @@ Provision a separate `register`/`discover` principal for each runtime, with
 the repositories it may report. Place its credential in a private file named
 `~/.config/vapula/coordination-codex-token`,
 `coordination-claude-code-token`, or `coordination-antigravity-token` (mode
-`0600`). Set `VAPULA_URL` if the coordinator is not at
-`http://192.168.1.154:8800`. Session credentials and state live under
+`0600`). Set `VAPULA_URL` (see [Client settings](#client-settings)) if the
+coordinator is not at `http://127.0.0.1:8800`, and `VAPULA_GITEA_HOST` so the
+hooks can tell the repository from the origin. Session credentials and state live under
 `~/.local/state/vapula/presence/` with private permissions. These hooks report
 presence and the Bead a session claimed, and hand Vapula mail to Codex and
 Claude Code sessions (see "Mail delivery" below); they do not claim Beads or
@@ -128,7 +172,8 @@ accept handoffs. For sending mail between these sessions, see "Mail between
 local sessions" below.
 
 At session start the hook also warns when the checkout's origin is an owner
-repository on the Gitea (owner `BEADS_OWNER`, default `yalt`) and its
+repository on the Gitea (`VAPULA_GITEA_HOST`, owner `BEADS_OWNER`; with
+either unset nothing is an owner repository) and its
 `.beads/metadata.json` is not in server mode. Claude Code and Codex show the
 user the warning (a top-level `systemMessage`, not model context).
 Antigravity's SessionStart output has no field the user sees, so the hook
@@ -254,14 +299,14 @@ A running watcher reloads changed `hook.py` and `bridge.py`, but a running
 new `mail_mcp.py`.
 
 For Codex, add it to `~/.codex/config.toml`. Codex gives MCP servers a
-reduced environment; pass `VAPULA_URL` if the coordinator is not at the
-default:
+reduced environment; put `VAPULA_URL` in `~/.config/vapula/client.env`, or
+pass it here, if the coordinator is not at the default:
 
 ```toml
 [mcp_servers.vapula-mail]
 command = "python3"
 args = ["/home/USER/.local/share/vapula/coordination-bridge/mail_mcp.py"]
-# env = { VAPULA_URL = "http://192.168.1.154:8800" }
+# env = { VAPULA_URL = "http://vapula.example.net:8800" }
 ```
 
 For Claude Code, register it for every project:

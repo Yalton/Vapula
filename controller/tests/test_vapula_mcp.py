@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.machinery
+import importlib.util
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -613,8 +616,18 @@ class VapulaCliTests(unittest.TestCase):
         self.addCleanup(ready[0].shutdown)
         self.url = f"http://127.0.0.1:{ready[0].server_address[1]}"
 
-    def run_cli(self, *args, token=TOKEN):
-        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home), "VAPULA_URL": self.url}
+    @staticmethod
+    def cli_module():
+        path = Path(__file__).resolve().parents[2] / "bin" / "vapula"
+        loader = importlib.machinery.SourceFileLoader("vapula_cli", str(path))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("vapula_cli", loader))
+        loader.exec_module(module)
+        return module
+
+    def run_cli(self, *args, token=TOKEN, url=True):
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home)}  # HOME holds any client.env
+        if url:
+            env["VAPULA_URL"] = self.url
         if token is not None:
             env["VAPULA_TOKEN"] = token
         return subprocess.run([sys.executable, str(Path(__file__).resolve().parents[2] / "bin" / "vapula"), *args], env=env,
@@ -630,6 +643,15 @@ class VapulaCliTests(unittest.TestCase):
         self.assertIn("2 direct worker slot(s) free", done.stdout)
         listed = json.loads(self.run_cli("agents", "--all", "--json").stdout)["agents"]
         self.assertEqual([(a["id"], a["waiting"]) for a in listed], [("local", ""), ("old", "archived")])
+
+    def test_the_address_comes_from_client_env_when_vapula_url_is_unset(self):
+        config = self.home / ".config" / "vapula" / "client.env"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(f"# client tools\nVAPULA_URL = {self.url}\n")
+        done = self.run_cli("agents", "--json", url=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with patch.dict(os.environ, {"VAPULA_URL": "", "VAPULA_CLIENT_CONFIG": str(config.with_name("gone"))}):
+            self.assertEqual(self.cli_module().client_setting("VAPULA_URL", "fallback"), "fallback")
 
     def test_the_token_comes_from_the_config_file_and_errors_are_one_line(self):
         token_file = self.home / ".config" / "vapula" / "token"

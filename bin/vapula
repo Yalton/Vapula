@@ -5,9 +5,10 @@
 
 The token is a job API client's (python3 -m vapula.apitoken on the
 controller; see docs/job-api.md), read from $VAPULA_TOKEN or, failing that,
-~/.config/vapula/token. Vapula's address is $VAPULA_URL, default
-http://192.168.1.154:8800 (devhost). Standard library only, Python 3.9+, so
-it runs on macOS as it is.
+~/.config/vapula/token. Vapula's address is $VAPULA_URL, else VAPULA_URL in
+~/.config/vapula/client.env ($VAPULA_CLIENT_CONFIG overrides the path), else
+http://127.0.0.1:8800. Standard library only, Python 3.9+, so it runs on
+macOS as it is.
 """
 
 from __future__ import annotations
@@ -21,9 +22,37 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-DEFAULT_URL = "http://192.168.1.154:8800"  # devhost
+DEFAULT_URL = "http://127.0.0.1:8800"
 TOKEN_FILE = Path("~/.config/vapula/token")
 TIMEOUT = 30  # seconds
+
+
+def client_setting(name, default=""):
+    """$NAME if set and non-empty, else the client config's NAME, else *default*.
+
+    The client config is $VAPULA_CLIENT_CONFIG, else ~/.config/vapula/client.env:
+    NAME=value lines, the last one winning; blank and # lines are skipped, values
+    are stripped, an empty value is unset, and a missing file gives nothing.
+    Matches bridge.client_setting in adapters/coordination-bridge/bridge.py;
+    the copies are kept in step by hand.
+    """
+    value = os.environ.get(name)
+    if value:
+        return value
+    found = ""
+    path = Path(os.environ.get("VAPULA_CLIENT_CONFIG") or "~/.config/vapula/client.env").expanduser()
+    try:
+        lines = path.read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        lines = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, rest = line.partition("=")
+        if key.strip() == name:
+            found = rest.strip()
+    return found or default
 
 
 class CliError(Exception):
@@ -46,7 +75,7 @@ def token():
 
 def get(path, query=None):
     """The JSON body of GET /api/v1/<path>."""
-    base = os.environ.get("VAPULA_URL", "").strip() or DEFAULT_URL
+    base = client_setting("VAPULA_URL", DEFAULT_URL).strip() or DEFAULT_URL
     url = f"{base.rstrip('/')}/api/v1/{path}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token()}",
                                                    "Accept": "application/json"})

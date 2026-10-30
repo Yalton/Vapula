@@ -22,10 +22,13 @@ from unittest.mock import patch
 import bridge
 import hook
 
+# Never read the developer's real ~/.config/vapula/client.env.
+os.environ["VAPULA_CLIENT_CONFIG"] = "/nonexistent/vapula-tests/client.env"
+
 
 def message(message_id, body="Can you review PR 12?", sender="cs-ab12cd", **extra):
     return {"messageId": message_id, "eventSeq": 1, "from": {"agentId": "claude-code", "sessionId": sender},
-            "repository": "yalt/Vapula", "body": body, "priority": "normal", "threadId": None,
+            "repository": "example-owner/Vapula", "body": body, "priority": "normal", "threadId": None,
             "state": "queued", "createdAt": 1_790_000_000, "expiresAt": 1_790_086_400, **extra}
 
 
@@ -138,7 +141,7 @@ class MailTests(unittest.TestCase):
         path = hook.state_path(runtime, name, os.getpid())
         bridge.save_state(path, {
             "ownerPid": self.owner[0], "ownerBirth": self.owner[1], "runtime": runtime,
-            "instanceId": f"{runtime}:{name}", "repository": "yalt/Vapula", "model": "test",
+            "instanceId": f"{runtime}:{name}", "repository": "example-owner/Vapula", "model": "test",
             **({"sessionId": "cs-77", "sessionToken": "session-secret"} if token else {})})
         if status:
             bridge.save_state(path.with_suffix(".status"), {"status": status})

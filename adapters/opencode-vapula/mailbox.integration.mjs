@@ -12,7 +12,7 @@ const [baseURL, vapulaToken, openCodeSessionID, expectedID] = process.argv.slice
 // fetch also pays for loading undici on a loaded host, and the test's hang guard
 // is the bound that matters.
 const fetcher = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(60_000) })
-const presence = new Presence({ baseURL, credential: "", repository: "yalt/watchtower", fetcher })
+const presence = new Presence({ baseURL, credential: "", repository: "example-owner/watchtower", fetcher })
 const request = presence.request.bind(presence)
 let failAck = true
 presence.request = async (...args) => {

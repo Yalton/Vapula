@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process"
 import { createEffect, createRoot } from "solid-js"
 import { Presence } from "./presence.js"
 import { Mailbox } from "./mailbox.js"
-import { beadsDatabase, repositoryFromRemote } from "./repository.js"
+import { DEFAULT_URL, beadsDatabase, clientSetting, repositoryFromRemote } from "./repository.js"
 import { BeadStore } from "./bead-claim.js"
 import { SessionOwnership } from "./session-ownership.js"
 
@@ -15,7 +15,7 @@ function repositoryFor(directory) {
   try {
     const remote = execFileSync("git", ["remote", "get-url", "origin"],
       { cwd: directory, encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }).trim()
-    return repositoryFromRemote(remote, process.env.VAPULA_GITEA_HOST ?? "gitea.example")
+    return repositoryFromRemote(remote, clientSetting("VAPULA_GITEA_HOST"))
   } catch { /* Some sessions are outside Git; presence can have no repository. */ }
   return undefined
 }
@@ -27,7 +27,7 @@ export default Plugin.define({
     let credential
     try { credential = readFileSync(path, "utf8").trim() } catch { return }
     if (!credential) return
-    const baseURL = process.env.VAPULA_URL ?? "http://192.168.1.154:8800"
+    const baseURL = clientSetting("VAPULA_URL", DEFAULT_URL)
     const directory = context.location?.directory ?? context.data.location.default().directory
     const presence = new Presence({ baseURL, credential, version: context.app.version,
       repository: repositoryFor(directory), beadsDatabase: beadsDatabase(directory) })
