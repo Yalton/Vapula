@@ -47,10 +47,6 @@ units to it through `~/.config/agent-fleet/worker-image.env`.
 
 | Installed path on devhost | Repo copy |
 |---|---|
-| `~/.config/headroom/proxy.env` | `docs/headroom-devhost/proxy.env` |
-| `~/.config/systemd/user/headroom-proxy.service` | `docs/headroom-devhost/headroom-proxy.service` |
-| `~/.config/systemd/user/headroom-proxy.service.d/passthrough.conf` | `docs/headroom-devhost/headroom-proxy-passthrough.conf` |
-| `~/.config/systemd/user/headroom-loopback.{socket,service}` | `docs/headroom-devhost/` |
 | `~/agent-fleet/search/` | `controller/search/` (`compose.yml`) |
 | `~/agent-fleet/controller/` | `controller/` (scanner, `fleet/`, `broker/`, `vapula/`) |
 | `~/.config/systemd/user/{agent-fleet-scan,agent-fleet-watchdog,fleet-broker,vapula}.*` | `controller/*.service`, `*.timer` |

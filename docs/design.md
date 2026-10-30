@@ -602,5 +602,3 @@ Revisit auto-merge only with a track record to point at.
 ## Related
 
 - `runbook.md` — the running deployment, its gotchas and commands.
-- `docs/superpowers/specs/2026-09-09-devhost-openhands-headroom-design.md` — why
-  the stack is shaped the way it is.
