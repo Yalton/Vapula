@@ -1647,19 +1647,21 @@ class Store:
             self._bump_thread(db, thread_id)
 
     def add_review(self, thread_id, piece_id, kind, round_, agent, model, verdict, notes, *, merged=0,
-                   scope_hash=""):
+                   scope_hash="", risk="high", risk_reasons=None):
         """*merged*: for a final review, how many pieces were merged when it ran."""
         with closing(self._connect()) as db, db:
             db.execute("INSERT INTO reviews (thread_id, piece_id, kind, round, agent, model, verdict, notes_json, "
-                       "merged, scope_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       (thread_id, piece_id, kind, round_, agent, model, verdict, json.dumps(notes), merged,
-                        scope_hash, now()))
+                       "risk, risk_reasons_json, merged, scope_hash, created_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (thread_id, piece_id, kind, round_, agent, model, verdict, json.dumps(notes), risk,
+                        json.dumps(risk_reasons or []), merged, scope_hash, now()))
             self._bump_thread(db, thread_id)
 
     def reviews(self, thread_id):
         rows = self._rows("SELECT * FROM reviews WHERE thread_id = ? ORDER BY id", (thread_id,))
         for row in rows:
             row["notes"] = json.loads(row.pop("notes_json"))
+            row["risk_reasons"] = json.loads(row.pop("risk_reasons_json"))
         return rows
 
     def review_scope(self, thread_id, epic=None):

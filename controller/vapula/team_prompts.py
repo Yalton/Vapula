@@ -5,6 +5,7 @@ import re
 import unicodedata
 
 from vapula.prompts import PREVIOUS_FAILURE, feature_map_instruction
+from vapula.review import RISK_RUBRIC
 
 # A worker's prompt repeats this many of the newest messages its address's earlier attempts already
 # had (Store.inbox's *earlier*), marked earlier, so a rebuilt piece keeps its conversation.
@@ -126,8 +127,11 @@ You can read files but cannot run commands (no shell, git or tests), so do not t
 and the code they touch. Builders already ran the tests. Your edits are thrown away; only your verdict counts.
 {team}{builder_unread}
 Write .fleet-review.json at the workspace root as your last step, then finish:
-{{"verdict": "approve"}} when the piece meets its acceptance and nothing in it is wrong, or
-{{"verdict": "changes", "notes": ["one concrete fix per note"]}}.
+{{"verdict": "approve", "risk": "low|medium|high", "risk_reasons": ["one short reason"]}}
+when the piece meets its acceptance and nothing in it is wrong, or
+{{"verdict": "changes", "notes": ["one concrete fix per note"],
+  "risk": "low|medium|high", "risk_reasons": ["one short reason"]}}.
+{risk_rubric}
 Ask for changes only for real defects or unmet acceptance, not for style.
 """
 
@@ -145,8 +149,11 @@ You can read files but cannot run commands (no shell, git or tests), so do not t
 listed under each repository and the code they touch. Builders already ran the tests. Your edits are thrown away.
 {team}
 Write .fleet-final-review.json at the workspace root and finish:
-{{"verdict": "approve"}} when {target} is met, or
-{{"verdict": "gaps", "gaps": ["one missing or broken thing per item"]}}.
+{{"verdict": "approve", "risk": "low|medium|high", "risk_reasons": ["one short reason"]}}
+when {target} is met, or
+{{"verdict": "gaps", "gaps": ["one missing or broken thing per item"],
+  "risk": "low|medium|high", "risk_reasons": ["one short reason"]}}.
+{risk_rubric}
 """
 
 
@@ -336,6 +343,7 @@ def piece_review_prompt(*, request, piece, starting_sha, lead_note, changed=(), 
                                       description=piece["description"], acceptance=piece["acceptance"],
                                       lead_note=f"The lead's latest note: {lead_note}\n" if lead_note else "",
                                       starting_sha=starting_sha,
+                                      risk_rubric=RISK_RUBRIC,
                                       team=team_section(inbox, team_tools, builder=False))
 
 
@@ -353,4 +361,5 @@ def final_review_prompt(*, request, messages, pieces, bases, changed=None, epic=
         target="this epic's acceptance" if epic else "the owner's whole request",
         request=request, messages="".join(f"The owner later added: {_quoted(m, OWNER_NOTE_CHARS)}\n" for m in messages),
         pieces="".join(f"- {p['title']} in {p['repo']} ({p.get('pr_url') or 'merged'})\n" for p in pieces),
-        repos="\n".join(repos), team=team_section(inbox, team_tools, builder=False))
+        repos="\n".join(repos), risk_rubric=RISK_RUBRIC,
+        team=team_section(inbox, team_tools, builder=False))

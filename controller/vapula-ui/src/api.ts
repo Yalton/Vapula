@@ -67,7 +67,9 @@ export type Piece = {
   review_attempts?: { event_seq: number; agent: string }[];
 };
 export type Review = {
-  piece_id: string; kind: "piece" | "final" | "epic"; round: number; agent: string; model: string; verdict: string; notes: string[];
+  piece_id: string; kind: "piece" | "final" | "epic" | "publication"; round: number;
+  agent: string; model: string; verdict: string; notes: string[];
+  risk?: "low" | "medium" | "high"; risk_reasons?: string[];
 };
 export type Epic = { epic_id: string; title: string; description: string; acceptance: string; state: string; ordinal: number; approved?: boolean };
 export type TeamContext = { job_id: string; repos: string[]; summary: string; at: string };

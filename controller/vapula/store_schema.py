@@ -89,7 +89,9 @@ CREATE TABLE IF NOT EXISTS pieces (
 CREATE TABLE IF NOT EXISTS reviews (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, piece_id TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL, round INTEGER NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
-  verdict TEXT NOT NULL, notes_json TEXT NOT NULL DEFAULT '[]', merged INTEGER NOT NULL DEFAULT 0,
+  verdict TEXT NOT NULL, notes_json TEXT NOT NULL DEFAULT '[]',
+  risk TEXT NOT NULL DEFAULT 'high', risk_reasons_json TEXT NOT NULL DEFAULT '[]',
+  merged INTEGER NOT NULL DEFAULT 0,
   scope_hash TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS epics (
@@ -260,7 +262,9 @@ MIGRATIONS = {
                "bd_closed": "INTEGER NOT NULL DEFAULT 0",
                # Why the last build failed, for the rebuild's prompt; the note may since say it waits.
                "last_failure": "TEXT NOT NULL DEFAULT ''"},
-    "reviews": {"scope_hash": "TEXT NOT NULL DEFAULT ''"},
+    "reviews": {"scope_hash": "TEXT NOT NULL DEFAULT ''",
+                "risk": "TEXT NOT NULL DEFAULT 'high'",
+                "risk_reasons_json": "TEXT NOT NULL DEFAULT '[]'"},
     "epics": {"bd_id": "TEXT NOT NULL DEFAULT ''", "bd_closed": "INTEGER NOT NULL DEFAULT 0"},
     # A send_to_agent call's first message id on every row it stored (a broadcast stores several);
     # NULL for the lead's batch and the owner's messages.

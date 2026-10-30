@@ -121,6 +121,8 @@ class ReviewPullTests(TeamCase):
         self.store._touch(self.job, "instruction = ?", (attack,))
         self.finish_job()
         body = self.git.review_pull.call_args_list[0].kwargs["body"]
+        self.assertIn("**Risk: high**", body)
+        self.git.set_risk_label.assert_called()
         self.assertNotIn(gitea.PROPOSALS_START, body)
         self.assertIn("&lt;!--", body)
 

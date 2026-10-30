@@ -17,12 +17,16 @@ class VerdictTests(unittest.TestCase):
 
     def test_piece_verdicts(self):
         self.put(review.PIECE_FILE, {"verdict": "changes", "notes": ["add a test\x00"]})
-        self.assertEqual(review.read_verdict(self.ws, "piece"), ({"verdict": "changes", "notes": ["add a test"]}, ""))
+        self.assertEqual(review.read_verdict(self.ws, "piece"),
+                         ({"verdict": "changes", "notes": ["add a test"], "risk": "high",
+                           "risk_reasons": ["Reviewer did not rate risk"]}, ""))
         self.assertFalse((self.ws / review.PIECE_FILE).exists())
 
     def test_final_verdicts(self):
         self.put(review.FINAL_FILE, {"verdict": "gaps", "gaps": ["no lobby"]})
-        self.assertEqual(review.read_verdict(self.ws, "final")[0], {"verdict": "gaps", "gaps": ["no lobby"]})
+        self.assertEqual(review.read_verdict(self.ws, "final")[0],
+                         {"verdict": "gaps", "gaps": ["no lobby"], "risk": "high",
+                          "risk_reasons": ["Reviewer did not rate risk"]})
 
     def test_bad_verdicts(self):
         for data in ({"verdict": "maybe"}, {"verdict": "changes", "notes": "x"}, {"verdict": "approve",
@@ -45,14 +49,32 @@ class VerdictTests(unittest.TestCase):
                 self.assertIsNone(result)
                 self.assertIn("at least one", problem)
         self.put(review.PIECE_FILE, {"verdict": "approve", "notes": []})
-        self.assertEqual(review.read_verdict(self.ws, "piece")[0], {"verdict": "approve", "notes": []})
+        self.assertEqual(review.read_verdict(self.ws, "piece")[0],
+                         {"verdict": "approve", "notes": [], "risk": "high",
+                          "risk_reasons": ["Reviewer did not rate risk"]})
         self.put(review.FINAL_FILE, {"verdict": "approve"})
-        self.assertEqual(review.read_verdict(self.ws, "final")[0], {"verdict": "approve", "gaps": []})
+        self.assertEqual(review.read_verdict(self.ws, "final")[0],
+                         {"verdict": "approve", "gaps": [], "risk": "high",
+                          "risk_reasons": ["Reviewer did not rate risk"]})
 
     def test_final_message_fallback_uses_piece_schema(self):
         valid = '{"verdict":"changes","notes":["fix edge case"]}'
         self.assertEqual(review.read_verdict(self.ws, "piece", valid),
-                         ({"verdict": "changes", "notes": ["fix edge case"]}, ""))
+                         ({"verdict": "changes", "notes": ["fix edge case"], "risk": "high",
+                           "risk_reasons": ["Reviewer did not rate risk"]}, ""))
+
+    def test_risk_rating_is_bounded_and_rejects_invalid_values(self):
+        self.put(review.PIECE_FILE, {"verdict": "approve", "risk": "low",
+                                     "risk_reasons": ["Docs only\x00"]})
+        verdict, problem = review.read_verdict(self.ws, "piece")
+        self.assertEqual(problem, "")
+        self.assertEqual((verdict["risk"], verdict["risk_reasons"]), ("low", ["Docs only"]))
+        for risk, reasons in (("unknown", []), ([], []), ("high", ["x"] * 6),
+                              ("high", ["x" * 201]), ("high", [42])):
+            with self.subTest(risk=risk, reasons=reasons):
+                self.put(review.PIECE_FILE, {"verdict": "approve", "risk": risk,
+                                             "risk_reasons": reasons})
+                self.assertIsNone(review.read_verdict(self.ws, "piece")[0])
 
     def test_final_message_fallback_rejects_invalid_input(self):
         for message in (

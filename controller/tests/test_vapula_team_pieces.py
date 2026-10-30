@@ -655,6 +655,8 @@ class ReviewTests(Planned):
         self.assertEqual((p["state"], p["pr_number"]), ("awaiting-ci", 1))
         kwargs = self.git.open_pull.call_args.kwargs
         self.assertEqual((kwargs["head"], kwargs["base"]), (f"team/{self.job}-p1", "integration"))
+        self.assertTrue(kwargs["body"].startswith("**Risk: high**"))
+        self.git.set_risk_label.assert_called_with("o/r", 1, "high")
 
     def test_changes_go_back_to_a_builder_with_the_notes_then_stick_after_two_rounds(self):
         self.built()

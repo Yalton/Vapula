@@ -23,6 +23,7 @@ WORKFLOW_LISTINGS = 20  # directory listings has_workflows makes before it assum
 WORKER_EVIDENCE_START = "<!-- fleet-worker-evidence:start -->"
 WORKER_EVIDENCE_END = "<!-- fleet-worker-evidence:end -->"
 WORKER_EVIDENCE_PENDING = "<!-- fleet-worker-evidence:pending -->"
+RISK_LABEL_COLORS = {"low": "2da44e", "medium": "d29922", "high": "d73a49"}
 
 
 class GiteaError(RuntimeError):
@@ -128,6 +129,38 @@ class Client:
 
     def bot_login(self):
         return self.request("/user")["login"]
+
+    def set_risk_label(self, repo, number, risk):
+        """Keep exactly one fleet risk label on a PR, preserving unrelated labels."""
+        if not isinstance(risk, str) or risk not in RISK_LABEL_COLORS:
+            raise ValueError("invalid review risk")
+        wanted = f"risk:{risk}"
+        def repository_labels():
+            found = []
+            for page in range(1, 11):
+                batch = self.request(f"/repos/{repo}/labels?limit=100&page={page}") or []
+                found.extend(batch)
+                if len(batch) < 100:
+                    return found
+            raise GiteaError(0, "too many repository labels to find the risk label")
+
+        labels = repository_labels()
+        if not any(item.get("name") == wanted for item in labels):
+            try:
+                self.request(f"/repos/{repo}/labels", "POST",
+                             {"name": wanted, "color": RISK_LABEL_COLORS[risk],
+                              "description": "Fleet review risk"})
+            except GiteaError as exc:
+                if exc.status not in {409, 422} or not any(
+                        item.get("name") == wanted for item in repository_labels()):
+                    raise
+        path = f"/repos/{repo}/issues/{int(number)}/labels"
+        current = self.request(path) or []
+        for item in current:
+            if item.get("name") in {f"risk:{name}" for name in RISK_LABEL_COLORS if name != risk}:
+                self.request(f"{path}/{int(item['id'])}", "DELETE")
+        if not any(item.get("name") == wanted for item in current):
+            self.request(path, "POST", {"labels": [wanted]})
 
     def can_write(self, repo):
         try:

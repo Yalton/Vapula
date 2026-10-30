@@ -86,7 +86,9 @@ def prompt(*, intent: str, summary: str, assumptions: str, verification: str,
             "Use the diff below and repository files to assess correctness, security, data integrity, "
             "and whether the approved task is complete. Findings must name a file and a concrete fix. "
             f"Write only `{review.PIECE_FILE}` at the repository root as JSON: "
-            '{"verdict":"approve|changes","notes":["finding"]}. '
+            '{"verdict":"approve|changes","notes":["finding"],'
+            '"risk":"low|medium|high","risk_reasons":["short reason"]}. '
+            f"{review.RISK_RUBRIC} "
             "Use approve with an empty notes list when there are no blockers.\n\n"
             f"Verified commit: {sha}\n\nApproved task and owner steering:\n{intent[:INTENT_LIMIT]}\n\n"
             f"Builder final summary:\n{summary[:SUMMARY_LIMIT] or '(none supplied)'}\n\n"
@@ -104,9 +106,13 @@ def _inert(text: str) -> str:
 def section(sha: str, agent: str, model: str, verdict: dict,
             repair: str = "") -> str:
     """Render a bounded PR section that cannot mention people or close issues."""
-    lines = ["**Fresh-context review**", "", f"Reviewed commit `{sha[:40]}` with "
+    lines = ["**Fresh-context review**", "", f"Risk: **{verdict.get('risk', 'high')}**.",
+             f"Reviewed commit `{sha[:40]}` with "
              f"{_inert(agent[:100])} (`{_inert(model[:100])}`).",
              f"Verdict: **{verdict['verdict']}**."]
+    reasons = verdict.get("risk_reasons") or []
+    if reasons:
+        lines += ["", "Risk reasons:", *[f"- {_inert(str(item)[:200])}" for item in reasons[:5]]]
     if repair:
         lines.append(f"Repair: {_inert(repair[:500])}.")
     notes = verdict.get("notes") or []

@@ -119,6 +119,33 @@ class GiteaTests(unittest.TestCase):
             self.assertNotIn(gitea.WORKER_EVIDENCE_PENDING, pull["body"])
             self.assertIn("Ran test", pull["body"])
 
+    def test_risk_label_replaces_only_prior_risk_and_is_idempotent(self):
+        repository = [{"id": 1, "name": "risk:low"}]
+        current = [{"id": 1, "name": "risk:low"}, {"id": 2, "name": "owner-note"}]
+        calls = []
+        def request(path, method="GET", payload=None):
+            calls.append((path, method, payload))
+            if path.startswith("/repos/o/r/labels?limit="):
+                return repository
+            if path == "/repos/o/r/labels" and method == "POST":
+                repository.append({"id": 3, "name": payload["name"]})
+                return repository[-1]
+            if path == "/repos/o/r/issues/4/labels" and method == "GET":
+                return current
+            if path == "/repos/o/r/issues/4/labels/1" and method == "DELETE":
+                current[:] = [item for item in current if item["id"] != 1]
+                return None
+            if path == "/repos/o/r/issues/4/labels" and method == "POST":
+                current.append({"id": 3, "name": payload["labels"][0]})
+                return current
+            self.fail((path, method))
+        with patch.object(self.client, "request", side_effect=request):
+            self.client.set_risk_label("o/r", 4, "high")
+            self.client.set_risk_label("o/r", 4, "high")
+        self.assertEqual({item["name"] for item in current}, {"risk:high", "owner-note"})
+        self.assertEqual(sum(method == "POST" and path == "/repos/o/r/issues/4/labels"
+                             for path, method, _ in calls), 1)
+
     def test_errors_never_carry_the_token(self):
         err = urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(b"boom SECRET"))
         with patch("urllib.request.urlopen", side_effect=err):

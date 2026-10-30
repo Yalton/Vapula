@@ -520,6 +520,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   if (selectedEpicReview && (selectedEpicReview.verdict !== "approve" || selectedEpic?.approved))
     epicGraphReviews.push({ ...selectedEpicReview, kind: "final" });
   const wholeReview = (thread.reviews ?? []).filter((r) => r.kind === "final").at(-1);
+  const latestRisk = (thread.reviews ?? []).filter((r) => r.risk).at(-1);
   return (
     <main className="flex h-full min-h-0 flex-col bg-(--surface-main)">
       <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-(--surface-panel) px-5">
@@ -532,7 +533,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             // A team job has no one agent; its request names it.
             ? <h1 className="truncate text-sm font-semibold text-white">{(thread.instruction ?? "").split("\n")[0]}</h1>
             : <span className="truncate text-sm font-semibold text-white">{identity.name}</span>}
-            <span className={`state-pill state-${thread.state}`} data-testid="state">{stateLabel(thread.state)}</span></div>
+            <span className={`state-pill state-${thread.state}`} data-testid="state">{stateLabel(thread.state)}</span>
+            {latestRisk?.risk && <span className="rounded-full border border-amber-300/30 px-2 py-0.5 text-xs font-semibold text-amber-200"
+              data-testid="review-risk" title={latestRisk.risk_reasons?.join("; ") || "Review risk"}>
+              Risk: {latestRisk.risk}</span>}</div>
           <div className="mt-1 truncate text-xs text-slate-400">{thread.repo || "New repository"}{thread.repo_created && thread.repo ? " · new" : ""}
             {thread.model ? <span data-testid="thread-model"> · {thread.model}</span> : null}
             {!Number.isNaN(when(thread.created_at)) && <span data-testid="thread-started" title={fullTime(when(thread.created_at))}> · started {clockTime(when(thread.created_at))}</span>}</div>
