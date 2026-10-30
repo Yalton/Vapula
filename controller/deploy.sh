@@ -78,7 +78,7 @@ if [ "$first_install" = no ]; then
     ui_sha="$(printf '%s\n' "$host_install" | sha256sum | cut -d' ' -f1)"
     ui_install_file="$(mktemp)"
     trap 'rm -f "$ui_install_file"' EXIT
-    HOST_INSTALL="$host_install" TARGET_HOST="$HOST" PYTHONPATH="$SRC" python3 - >"$ui_install_file" <<'PY'
+    HOST_INSTALL="$host_install" TARGET_HOST="$HOST" PRUNE_BUILD_CACHE="$FLEET_DOCKER_PRUNE_BUILD_CACHE" PYTHONPATH="$SRC" python3 - >"$ui_install_file" <<'PY'
 import os
 from fleet import install_config
 
@@ -90,6 +90,7 @@ for line in os.environ["HOST_INSTALL"].splitlines():
             raise SystemExit(f"duplicate UI-managed install key: {key}")
         values[key] = value
 values["FLEET_HOST"] = os.environ["TARGET_HOST"]
+values["FLEET_DOCKER_PRUNE_BUILD_CACHE"] = os.environ["PRUNE_BUILD_CACHE"]
 print(install_config.render(values), end="")
 PY
     install_shell="$(env -u FLEET_EYESOL8_REPO -u FLEET_SKILLS_REPO \
@@ -168,6 +169,65 @@ if [ -n "$refusal" ]; then
   fi
 fi
 
+# Tools the steps below run on the host. Checked here, before anything on it
+# changes, so a clean host missing one is refused rather than left half done.
+# uv's installer puts it in ~/.local/bin, which a non-interactive ssh session's
+# PATH on Debian does not include, so that is looked in too, and the path
+# found is the one the venv step below runs.
+host_tools="$(ssh "$HOST" 'missing=; for tool in jq docker git curl python3; do \
+  command -v $tool >/dev/null || missing="$missing $tool"; done; \
+  uv=$(command -v uv) || uv=; \
+  if [ -z "$uv" ] && [ -x "$HOME/.local/bin/uv" ]; then uv="$HOME/.local/bin/uv"; fi; \
+  [ -n "$uv" ] || missing=" uv$missing"; echo "tools:$missing"; echo "uv:$uv"')" || host_tools=""
+tools_line="$(head -n 1 <<<"$host_tools")"
+uv_bin="$(sed -n 's/^uv://p' <<<"$host_tools")"
+case "$tools_line" in
+  "tools:") ;;
+  "tools: "*) echo "${HOST} lacks:${tools_line#tools:}; install them first (uv: https://docs.astral.sh/uv/)" >&2
+     exit 1 ;;
+  *) echo "could not check the tools on ${HOST}" >&2; exit 1 ;;
+esac
+if [[ ! "$uv_bin" =~ ^/[A-Za-z0-9._/+-]+$ ]]; then
+  echo "could not check the tools on ${HOST}: uv found at an unusable path '${uv_bin}'" >&2
+  exit 1
+fi
+
+# Workstations share repo beads with the scanner through one Dolt server on
+# bd 1.3 (vap-y6j.6). An older bd here would talk to it with another schema.
+bd_version="$(ssh "$HOST" "\$HOME/.local/bin/bd --version")" || bd_version=""
+case "$bd_version" in
+  "bd version 1."[3-9]*|"bd version 1."[1-9][0-9]*|"bd version "[2-9]*) ;;
+  *) echo "${HOST} bd must be 1.3.0 or newer (found: ${bd_version:-none}); upgrade ~/.local/bin/bd first" >&2
+     exit 1 ;;
+esac
+
+# Root on the host. The deploy runs as the fleet account and touches only
+# that account's files, except for the steps marked ROOT below: the firewall
+# scripts in /usr/local/sbin, the IO-accounting drop-ins in /etc/systemd, the
+# retired messenger-firewall, and the Sysbox install. Each one is recorded in
+# root_actions and summarised at the end.
+root_actions=()
+
+# Early deploys extracted and compiled the controller with sudo, so a host may
+# still hold root-owned files under DEST (DEPLOYED.json and __pycache__ on
+# devhost). Every later step writes there as the fleet account, so ownership is
+# taken back once, here, with the deploy's only sudo outside the ROOT steps.
+owner_state="$(ssh "$HOST" "dest=${DEST}; if [ ! -e \$dest ]; then echo own; exit 0; fi; \
+  first=\$(find \$dest ! -user \$(id -un) -print -quit 2>/dev/null); \
+  if [ -z \"\$first\" ]; then echo own; \
+  else echo \"foreign \$(find \$dest ! -user \$(id -un) 2>/dev/null | wc -l) \$(id -un) \$first\"; fi")" || owner_state=""
+case "$owner_state" in
+  own) ;;
+  "foreign "*)
+    read -r _ owner_count owner_name owner_first <<<"$owner_state"
+    echo "${DEST} holds ${owner_count} path(s) not owned by ${owner_name} (first: ${owner_first}), left by" \
+      "deploys that wrote it as root; taking them back once with sudo chown -R ${owner_name}: ${DEST}"
+    ssh "$HOST" "sudo chown -h -R -P \$(id -un): ${DEST}"
+    root_actions+=("chown -R ${owner_name}: ${DEST} (${owner_count} paths, once)")
+    ;;
+  *) echo "could not check who owns ${DEST} on ${HOST}" >&2; exit 1 ;;
+esac
+
 files=("agent-fleet-scan.py" "agent-fleet-watchdog.py")
 while IFS= read -r module; do
   files+=("$module")
@@ -185,8 +245,8 @@ broker_fingerprint() {
   ssh "$HOST" "env_file=\$HOME/.config/agent-fleet/install.env; \
     if [ '$1' = before ] && test -f \$HOME/.config/agent-fleet/install.env.applied; then \
       env_file=\$HOME/.config/agent-fleet/install.env.applied; fi; \
-    { sudo sha256sum ${broker_files} ${broker_unit} 2>&1; \
-      sudo sha256sum \$env_file 2>&1 | cut -d' ' -f1; } | sha256sum | cut -d' ' -f1"
+    { sha256sum ${broker_files} ${broker_unit} 2>&1; \
+      sha256sum \$env_file 2>&1 | cut -d' ' -f1; } | sha256sum | cut -d' ' -f1"
 }
 broker_before="$(broker_fingerprint before)"
 # The installed files/config at entry may differ from what the running broker
@@ -235,26 +295,6 @@ case "$watchdog_timer_state" in
   *) echo "could not read agent-fleet-watchdog.timer state: ${watchdog_timer_state}" >&2; exit 1 ;;
 esac
 
-# Tools the steps below run on the host. Checked here, before anything on it
-# changes, so a clean host missing one is refused rather than left half done.
-host_tools="$(ssh "$HOST" 'missing=; for tool in uv jq docker git curl python3; do \
-  command -v $tool >/dev/null || missing="$missing $tool"; done; echo "tools:$missing"')" || host_tools=""
-case "$host_tools" in
-  "tools:") ;;
-  "tools: "*) echo "${HOST} lacks:${host_tools#tools:}; install them first (uv: https://docs.astral.sh/uv/)" >&2
-     exit 1 ;;
-  *) echo "could not check the tools on ${HOST}" >&2; exit 1 ;;
-esac
-
-# Workstations share repo beads with the scanner through one Dolt server on
-# bd 1.3 (vap-y6j.6). An older bd here would talk to it with another schema.
-bd_version="$(ssh "$HOST" "\$HOME/.local/bin/bd --version")" || bd_version=""
-case "$bd_version" in
-  "bd version 1."[3-9]*|"bd version 1."[1-9][0-9]*|"bd version "[2-9]*) ;;
-  *) echo "${HOST} bd must be 1.3.0 or newer (found: ${bd_version:-none}); upgrade ~/.local/bin/bd first" >&2
-     exit 1 ;;
-esac
-
 echo "staging to ${HOST}"
 remote_stage="$(ssh "$HOST" "mktemp -d /tmp/fleet-deploy.XXXXXXXXXX")"
 if [[ ! "$remote_stage" =~ ^/tmp/fleet-deploy\.[A-Za-z0-9]{10}$ ]]; then
@@ -270,7 +310,7 @@ trap cleanup_stage EXIT
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > '$remote_stage/controller.tar'"
 
 # A new account has none of the directories the units and scripts install
-# into. Create ~/agent-fleet as the deploy user before any sudo write there.
+# into. Create them as the deploy user.
 ssh "$HOST" "mkdir -p ${DEST} \$HOME/.config/systemd/user \$HOME/.local/bin \$HOME/.local/state"
 
 # Before replacing any live broker code or configuration, record that the
@@ -306,17 +346,16 @@ body = json.dumps({"commit": os.environ["HEAD_SHA"], "branch": os.environ["BRANC
                    **({"broker_invocation": None, "broker_pending_fingerprint": None}
                       if broker_pending else {})})
 dest = os.environ["DEST"]
-print(f"printf '%s\\n' {shlex.quote(body)} | sudo tee {dest}/DEPLOYED.json.tmp >/dev/null"
-      f" && sudo mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
+print(f"printf '%s\\n' {shlex.quote(body)} > {dest}/DEPLOYED.json.tmp"
+      f" && mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
 PY
 )"
 ssh "$HOST" "$stamp_cmd"
 
-ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/vapula \
-&& sudo tar -C ${DEST} -xf '$remote_stage/controller.tar' \
+ssh "$HOST" "mkdir -p ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/vapula \
+&& tar -C ${DEST} -xf '$remote_stage/controller.tar' \
 && rm -f '$remote_stage/controller.tar' \
-&& sudo chown -R \$(id -u):\$(id -g) ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/vapula \
-&& sudo chmod 755 ${DEST}/agent-fleet-scan.py"
+&& chmod 755 ${DEST}/agent-fleet-scan.py"
 
 # The install configuration every unit loads. Shipped on each deploy, so the
 # host always runs what this checkout's configuration says. It is checked
@@ -346,7 +385,7 @@ echo "verifying checksums"
 failed=0
 for f in "${files[@]}"; do
   local_sum="$(sha256sum "${SRC}/${f}" | cut -d' ' -f1)"
-  remote_sum="$(ssh "$HOST" "sudo sha256sum ${DEST}/${f}" | cut -d' ' -f1)"
+  remote_sum="$(ssh "$HOST" "sha256sum ${DEST}/${f}" | cut -d' ' -f1)"
   if [ "$local_sum" != "$remote_sum" ]; then
     echo "MISMATCH ${f}: local ${local_sum} remote ${remote_sum}" >&2
     failed=1
@@ -362,8 +401,14 @@ remote_files=""
 for f in "${files[@]}"; do
   remote_files="${remote_files} ${DEST}/${f}"
 done
-ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
+ssh "$HOST" "python3 -m py_compile ${remote_files}"
 
+# ---- ROOT block --------------------------------------------------------------
+# The root steps that need no particular moment, together: each installs a
+# root-owned file outside $HOME. The rest (vapula-firewall's port rules with
+# Vapula's restart, the messenger-firewall removal, Sysbox) are marked ROOT
+# where their order requires them.
+#
 # Workers get their own bridge with inter-container traffic disabled, so one
 # worker can never reach another's server. Created idempotently before
 # the image build, and so before the scan timer can launch a worker on it.
@@ -374,6 +419,40 @@ ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
 scp "$SRC/scripts/vapula-firewall.sh" "$HOST:$remote_stage/"
 ssh "$HOST" "sudo install -m 0755 -o root -g root '$remote_stage/vapula-firewall.sh' /usr/local/sbin/vapula-firewall \
   && sudo /usr/local/sbin/vapula-firewall network"
+root_actions+=("install /usr/local/sbin/vapula-firewall" "vapula-firewall network")
+
+# With a shared beads server (BEADS_SERVER_HOST, below), its firewall goes in
+# first, so no fleet worker can reach SQL (3307) or the remotes API (50051)
+# once the server starts.
+if [ -n "$BEADS_SERVER_HOST" ]; then
+  scp "$SRC/scripts/beads-firewall.sh" "$HOST:$remote_stage/"
+  ssh "$HOST" "sudo install -m 0755 -o root -g root '$remote_stage/beads-firewall.sh' /usr/local/sbin/beads-firewall \
+    && sudo /usr/local/sbin/beads-firewall"
+  root_actions+=("install /usr/local/sbin/beads-firewall" "beads-firewall")
+fi
+
+# IO accounting (vap-y31d): systemd drop-ins so every unit and container scope
+# reports the bytes it wrote. A file is rewritten only when its content
+# differs. systemd reads them at boot, so nothing is reloaded here: a changed
+# file is reported and the operator reboots the host when it suits.
+scp -r "$SRC/systemd" "$HOST:$remote_stage/"
+io_state="$(ssh "$HOST" "changed=; for pair in system.conf.d/io-accounting.conf:system.conf.d \
+    user.conf.d/io-accounting.conf:user.conf.d user@.service.d/delegate-io.conf:system/user@.service.d; do \
+    src='$remote_stage/systemd/'\${pair%%:*}; dest=/etc/systemd/\${pair#*:}/\${src##*/}; \
+    cmp -s \$src \$dest && continue; \
+    sudo install -D -m 0644 -o root -g root \$src \$dest || exit 1; \
+    changed=\"\$changed \$dest\"; done; \
+  echo \"io-accounting:\${changed:- unchanged}\"")"
+case "$io_state" in
+  "io-accounting: unchanged") ;;
+  "io-accounting: /"*)
+    root_actions+=("install${io_state#io-accounting:}")
+    echo "IO accounting drop-ins changed (${io_state#io-accounting: }); reboot ${HOST#*@} for them to take effect" ;;
+  *) echo "could not install the IO accounting drop-ins: ${io_state:-no output}" >&2; exit 1 ;;
+esac
+
+# ---- end of the ROOT block -------------------------------------------------
+
 # An existing network is never recreated (workers may be attached), so prove
 # it still isolates workers rather than trusting whoever created it.
 icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.network.bridge.enable_icc\"}}' fleet-workers")"
@@ -401,28 +480,42 @@ fi
 # The Dockerfile pins every input, so unchanged inputs are a BuildKit cache hit,
 # not a rebuild. Each changed build untags the previous image and leaves its
 # layers in the build cache, though (devhost's disk reached 93% on 2026-10-16),
-# so a successful build trims both. Under the containerd image store a dangling
-# image holds the cache records it was built from, so builder prune frees
-# nothing until those images go: dangling images go first (an image a container
-# uses or a tag such as vapula-active names is never dangling). Then cache
-# records unused for BUILD_CACHE_AGE go. An age, not a size: the build that just
-# ran used every record the next build needs, and one full build's records
-# (over 8 GB) outgrew a size cap, so each deploy rebuilt from scratch. --all
-# includes pulled base layers; each pass frees only records whose children
-# went in an earlier one, hence three. A failed prune only warns.
+# so a successful build trims what the fleet left behind, and only that: the
+# host's Docker may be shared, so nothing another workload built or pulled is
+# pruned. The worker image carries the label FLEET_IMAGE_LABEL, and the image
+# prune removes only dangling images with it (an image a container uses or a
+# tag such as vapula-active names is never dangling).
+# BuildKit cache records carry no labels, so `docker builder prune` cannot be
+# narrowed to the fleet's own records: it runs only when the install
+# configuration sets FLEET_DOCKER_PRUNE_BUILD_CACHE=yes, for a host whose
+# Docker serves the fleet alone. Under the containerd image store a dangling
+# image holds the cache records it was built from, so the builder prune follows
+# the image prune. Records unused for BUILD_CACHE_AGE go: an age, not a size,
+# since the build that just ran used every record the next build needs, and
+# one full build's records (over 8 GB) outgrew a size cap, so each deploy
+# rebuilt from scratch. --all includes pulled base layers; each pass frees only
+# records whose children went in an earlier one, hence three. A failed prune
+# only warns.
+FLEET_IMAGE_LABEL=io.vapula.fleet=1
 BUILD_CACHE_AGE="${FLEET_BUILD_CACHE_AGE:-168h}"
-PRUNE_CACHE="docker builder prune -f --all --filter until=${BUILD_CACHE_AGE} >/dev/null"
+PRUNE_IMAGES="docker image prune -f --filter label=${FLEET_IMAGE_LABEL} >/dev/null"
+if [ "$FLEET_DOCKER_PRUNE_BUILD_CACHE" = yes ]; then
+  PRUNE_CACHE="docker builder prune -f --all --filter until=${BUILD_CACHE_AGE} >/dev/null"
+  PRUNE="${PRUNE_IMAGES} && ${PRUNE_CACHE} && ${PRUNE_CACHE} && ${PRUNE_CACHE}"
+else
+  PRUNE="${PRUNE_IMAGES}"
+fi
 ssh "$HOST" "PYTHONPATH=${DEST} python3 -m fleet.pin_worker_image"
 tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
-  && image=\$(docker build -q -t fleet-worker:latest /tmp/worker-image) \
+  && image=\$(docker build -q -t fleet-worker:latest --label ${FLEET_IMAGE_LABEL} /tmp/worker-image) \
   && rm -rf /tmp/worker-image \
   && FLEET_AGENT_IMAGE=\$image PYTHONPATH=${DEST} python3 -m fleet.image_smoke \
   && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
   && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env \
-  && { { docker image prune -f >/dev/null && ${PRUNE_CACHE} && ${PRUNE_CACHE} && ${PRUNE_CACHE}; } \
-       || echo 'could not prune the build cache' >&2; }"
+  && { { ${PRUNE}; } || echo 'could not prune the fleet images or build cache' >&2; }"
 
-# An image pulled by digest alone has no tag, so the image prune above deletes
+# An image pulled by digest alone has no tag, so any `docker image prune` (an
+# operator's, or this deploy's before it was scoped to the fleet label) deletes
 # it as dangling: GO_IMAGE went on 2026-10-18 and every Go scan then timed out
 # pulling 1.25 GB. fleet.pinned_images pulls each digest-pinned image the
 # controller names back and tags it, so a later prune keeps it. A failed pull
@@ -536,7 +629,7 @@ ssh "$HOST" "dir=\$HOME/agent-fleet/skills; \
 
 # The worker registry Vapula reads holds worker keys and stays
 # controller-only.
-ssh "$HOST" "sudo install -d -o \$(id -u) -g \$(id -g) -m 0700 \$HOME/agent-fleet/view"
+ssh "$HOST" "install -d -m 0700 \$HOME/agent-fleet/view"
 
 # fleet-view (the retired Canvas Fleet page) is gone: remove an installed unit
 # and the controller modules only it and the Canvas backend imported.
@@ -545,15 +638,14 @@ ssh "$HOST" "unit=\$HOME/.config/systemd/user/fleet-view.service; \
     systemctl --user disable --now fleet-view.service || true; \
     rm -f \$unit && systemctl --user daemon-reload && echo 'fleet-view: removed'; \
   fi; \
-  sudo rm -f ${DEST}/fleet/native_canvas.py ${DEST}/fleet/canvas_mirror.py \
+  rm -f ${DEST}/fleet/native_canvas.py ${DEST}/fleet/canvas_mirror.py \
     ${DEST}/fleet/view.py ${DEST}/fleet/view_events.py"
 
 # The shared beads server (vap-y6j.6), optional. With BEADS_SERVER_HOST empty
 # there is none: its units are stopped and disabled if an earlier deploy
 # enabled them, and nothing is installed. Firewall rules an earlier deploy
 # applied stay: they only drop ports nothing serves any more.
-# Otherwise the firewall is installed and applied
-# first, so no fleet worker can reach SQL (3307) or the remotes API (50051).
+# Otherwise its firewall is already in place (the ROOT block above).
 # The server itself starts only once an operator has created ~/beads-server
 # and installed dolt; until then the units are installed and left stopped.
 # beads-backup.timer runs only with BEADS_BACKUP_GIT_URL set.
@@ -575,16 +667,14 @@ else
         systemctl --user disable --now beads-backup.timer; fi; \
       echo 'beads-server: no BEADS_BACKUP_GIT_URL; beads-backup.timer off'; "
   fi
-  scp "$SRC/scripts/beads-firewall.sh" "$SRC/scripts/beads-backup.sh" "$SRC/systemd/beads-dolt.service" \
+  scp "$SRC/scripts/beads-backup.sh" "$SRC/systemd/beads-dolt.service" \
     "$SRC/systemd/beads-backup.service" "$SRC/systemd/beads-backup.timer" "$HOST:$remote_stage/"
   beads_state="$(ssh "$HOST" "changed=; for u in ${beads_units}; do \
       systemctl --user is-active --quiet \$u && ! cmp -s '$remote_stage/'\$u \$HOME/.config/systemd/user/\$u \
         && changed=\"\$changed \$u\"; done; \
     if [ '${install_changed}' = yes ] && systemctl --user is-active --quiet beads-dolt.service; then \
       case \" \$changed \" in *' beads-dolt.service '*) ;; *) changed=\"\$changed beads-dolt.service\" ;; esac; fi; \
-    sudo install -m 0755 -o root -g root '$remote_stage/beads-firewall.sh' /usr/local/sbin/beads-firewall \
-    && sudo /usr/local/sbin/beads-firewall \
-    && install -m 0755 '$remote_stage/beads-backup.sh' \$HOME/.local/bin/beads-backup \
+    install -m 0755 '$remote_stage/beads-backup.sh' \$HOME/.local/bin/beads-backup \
     && install -m 0644 '$remote_stage/beads-dolt.service' '$remote_stage/beads-backup.service' '$remote_stage/beads-backup.timer' \$HOME/.config/systemd/user/ \
     && systemctl --user daemon-reload \
     && { ${backup_off}:; } \
@@ -596,30 +686,11 @@ else
 fi
 echo "$beads_state"
 
-# IO accounting (vap-y31d): systemd drop-ins so every unit and container scope
-# reports the bytes it wrote. A file is rewritten only when its content
-# differs. systemd reads them at boot, so nothing is reloaded here: a changed
-# file is reported and the operator reboots the host when it suits.
-scp -r "$SRC/systemd" "$HOST:$remote_stage/"
-io_state="$(ssh "$HOST" "changed=; for pair in system.conf.d/io-accounting.conf:system.conf.d \
-    user.conf.d/io-accounting.conf:user.conf.d user@.service.d/delegate-io.conf:system/user@.service.d; do \
-    src='$remote_stage/systemd/'\${pair%%:*}; dest=/etc/systemd/\${pair#*:}/\${src##*/}; \
-    sudo cmp -s \$src \$dest && continue; \
-    sudo install -D -m 0644 -o root -g root \$src \$dest || exit 1; \
-    changed=\"\$changed \$dest\"; done; \
-  echo \"io-accounting:\${changed:- unchanged}\"")"
-case "$io_state" in
-  "io-accounting: unchanged") ;;
-  "io-accounting: /"*)
-    echo "IO accounting drop-ins changed (${io_state#io-accounting: }); reboot ${HOST#*@} for them to take effect" ;;
-  *) echo "could not install the IO accounting drop-ins: ${io_state:-no output}" >&2; exit 1 ;;
-esac
-
 # The scanner and Vapula share one venv: OpenCode workers need httpx.
 # It must exist before the scan timer runs the scanner from it.
 scp "$SRC/vapula-requirements.txt" "$HOST:/tmp/vapula-requirements.txt"
-ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/vapula-venv \
-  && uv pip install --python \$HOME/agent-fleet/vapula-venv/bin/python -r /tmp/vapula-requirements.txt \
+ssh "$HOST" "'${uv_bin}' venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/vapula-venv \
+  && '${uv_bin}' pip install --python \$HOME/agent-fleet/vapula-venv/bin/python -r /tmp/vapula-requirements.txt \
   && rm -f /tmp/vapula-requirements.txt"
 
 # Keep the host timer and the deployed scanner in lockstep.  The unit runs the
@@ -727,18 +798,21 @@ if [[ "$vapula_state" == *"vapula: enabled"* || "$vapula_state" == *"vapula: mig
         docker image rm fleet-worker:messenger-active >/dev/null 2>&1 || true; \
         systemctl --user daemon-reload; \
         if [ -f \$HOME/.config/vapula/config.json ]; then systemctl --user enable vapula.service; fi"
+      # ROOT: the move above removes the retired /usr/local/sbin/messenger-firewall.
+      root_actions+=("rm /usr/local/sbin/messenger-firewall")
       echo "vapula: moved from fleet-messenger.service"
     fi
     # The port rules change what workers can reach, so they are applied with
     # the restart and never under a running job; the unit's ExecStartPre
-    # applies them again before Vapula can launch a worker.
+    # applies them again before Vapula can launch a worker. ROOT.
     ssh "$HOST" "sudo /usr/local/sbin/vapula-firewall && systemctl --user restart vapula.service"
+    root_actions+=("vapula-firewall")
     vapula_restarted=yes
     echo "vapula restarted"
     # The package was called messenger before vap-oek8.2. Its old copy goes
     # only once the restarted service runs from vapula/: a running Vapula
     # still imports from it lazily.
-    ssh "$HOST" "sudo rm -rf ${DEST}/messenger ${DEST}/fleet/messenger_client.py"
+    ssh "$HOST" "rm -rf ${DEST}/messenger ${DEST}/fleet/messenger_client.py"
   else
     pending_restarts+=(vapula.service)
     echo "vapula restart pending: direct workers cannot all be reattached." >&2
@@ -805,14 +879,18 @@ echo "worker ports: $(tr '\n' ' ' <<<"$ports")"
 # sandbox"). Last, so a failed install can stop nothing else this deploy does.
 # Nothing uses it while it is missing, so a skip (low disk, no download) only
 # warns; a failed install fails the deploy, because it may have left dpkg or
-# daemon.json half done.
+# daemon.json half done. ROOT: it runs apt-get and writes /etc/docker, so it
+# runs as root with bash, from the staging directory this deploy just made.
 scp "$SRC/scripts/sysbox-install.sh" "$HOST:$remote_stage/"
 sysbox_state="$(ssh "$HOST" "sudo bash '$remote_stage/sysbox-install.sh' '$remote_stage'")" || sysbox_state=""
 case "$sysbox_state" in
-  "sysbox: present"|"sysbox: installed "*) echo "$sysbox_state" ;;
-  "sysbox: skipped: "*) echo "${sysbox_state}; live checks cannot run until it is installed" >&2 ;;
+  "sysbox: present") echo "$sysbox_state"; root_actions+=("sysbox-install.sh (present)") ;;
+  "sysbox: installed "*) echo "$sysbox_state"; root_actions+=("sysbox-install.sh (installed)") ;;
+  "sysbox: skipped: "*) echo "${sysbox_state}; live checks cannot run until it is installed" >&2
+     root_actions+=("sysbox-install.sh (skipped)") ;;
   *) echo "could not install the Sysbox runtime: ${sysbox_state:-no output}" >&2; exit 1 ;;
 esac
+echo "root actions: $(IFS=';'; echo "${root_actions[*]}" | sed 's/;/; /g')"
 if [ "${#pending_restarts[@]}" -gt 0 ]; then
   partial_stamp="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" STAMP="$stamp" PENDING="${pending_restarts[*]}" BROKER_INVOCATION="$broker_invocation" BROKER_FINGERPRINT="$broker_after" python3 - <<'PY'
 import json, os, shlex, time
@@ -851,8 +929,8 @@ body = json.dumps({
        if "fleet-broker.service" in pending else {}),
 })
 dest = os.environ["DEST"]
-print(f"printf '%s\\n' {shlex.quote(body)} | sudo tee {dest}/DEPLOYED.json.tmp >/dev/null"
-      f" && sudo mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
+print(f"printf '%s\\n' {shlex.quote(body)} > {dest}/DEPLOYED.json.tmp"
+      f" && mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
 PY
 )"
   ssh "$HOST" "$partial_stamp"
@@ -885,8 +963,8 @@ body = json.dumps({
     "pending_restarts": [],
 })
 dest = os.environ["DEST"]
-print(f"printf '%s\\n' {shlex.quote(body)} | sudo tee {dest}/DEPLOYED.json.tmp >/dev/null"
-      f" && sudo mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
+print(f"printf '%s\\n' {shlex.quote(body)} > {dest}/DEPLOYED.json.tmp"
+      f" && mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
 PY
 )"
 ssh "$HOST" "$active_stamp"

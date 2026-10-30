@@ -72,6 +72,9 @@ KEYS = {
     "FLEET_BEELZE_TUNNEL_HOST": ("", "ssh host of the Beelze MCP tunnel; empty for none"),
     "VAPULA_EXPOSURE": ("local", "browser exposure: local or proxy (legacy-lan only for existing installs)"),
     "VAPULA_PUBLIC_ORIGIN": ("", "HTTPS origin, such as https://vapula.example.net, for proxy exposure"),
+    "FLEET_DOCKER_PRUNE_BUILD_CACHE": ("", "yes to prune the host's whole Docker build cache after each worker "
+                                           "image build (only where Docker serves the fleet alone); empty to "
+                                           "leave it"),
 }
 
 # A syntactically valid FLEET_HOST for validating host-side values, where the
@@ -81,8 +84,10 @@ PLACEHOLDER_HOST = "fleet@localhost"
 # The keys the deploying shell may override (FLEET_HOST=... bash deploy.sh).
 ENV_OVERRIDES = ("FLEET_HOST", "FLEET_EYESOL8_REPO", "FLEET_SKILLS_REPO")
 
-# Keys only deploy.sh uses; never shipped to the host.
-DEPLOY_ONLY = {"FLEET_HOST"}
+# Keys only deploy.sh uses; never shipped to the host, and so never in the
+# host's UI-managed values: a UI-managed deploy takes them from the deploying
+# machine's file.
+DEPLOY_ONLY = {"FLEET_HOST", "FLEET_DOCKER_PRUNE_BUILD_CACHE"}
 
 # Values reach remote shell command lines unquoted, so shell syntax is refused too.
 UNSAFE = re.compile(r"[\s'\"$`\\;&|()<>]")
@@ -187,6 +192,8 @@ def _check(key, value):
         return None if MODEL.fullmatch(value) else "must be a model ID"
     if key in ("BEADS_SERVER_HOST", "FLEET_BEELZE_TUNNEL_HOST"):
         return None if _ipv4(value) or HOSTNAME.fullmatch(value) else "must be an IPv4 address or hostname"
+    if key == "FLEET_DOCKER_PRUNE_BUILD_CACHE":
+        return None if value == "yes" else "must be yes, or empty to leave the build cache"
     if key == "VAPULA_EXPOSURE":
         return None if value in ("local", "proxy", "legacy-lan") else "must be local or proxy"
     if key == "VAPULA_PUBLIC_ORIGIN":
@@ -360,7 +367,8 @@ def main(argv=None):
             if command == "render":
                 sys.stdout.write(render(host_env(merged)))
             else:
-                for key, value in {**host_env(merged), "FLEET_HOST": merged["FLEET_HOST"]}.items():
+                deploy_only = {key: merged[key] for key in KEYS if key in DEPLOY_ONLY}
+                for key, value in {**host_env(merged), **deploy_only}.items():
                     print(f"{key}={shlex.quote(value)}")
             return 0
         if command == "check-host":

@@ -103,7 +103,9 @@ def save(path: Path, values: dict, version: str, *, addresses=None, home=None):
         if current != version:
             raise OperatorInstallConflict("host install values changed elsewhere; reload and reapply")
         try:
-            merged = install_config.resolve({**values, "FLEET_HOST": install_config.PLACEHOLDER_HOST},
+            # Deploy-only keys are the deploying machine's, never the host's.
+            merged = install_config.resolve({**values, **{key: "" for key in install_config.DEPLOY_ONLY},
+                                             "FLEET_HOST": install_config.PLACEHOLDER_HOST},
                                             complete=True)
             rendered = install_config.render(install_config.host_env(merged))
             problems = (install_config.check_host(install_config.host_env(merged), addresses=addresses, home=home)

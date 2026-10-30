@@ -2,8 +2,7 @@
 
 This directory contains the scanner, Vapula UI/API, credential broker, worker
 image, and their deployment scripts. `deploy.sh` ships them to
-`~/agent-fleet/controller` on the configured host. The existing devhost
-installation and its operational history are in
+`~/agent-fleet/controller` on the configured host. Day-to-day operation is in
 [docs/runbook.md](../docs/runbook.md); the design is in
 [docs/design.md](../docs/design.md).
 
@@ -80,18 +79,16 @@ Log the fleet account out and back in after `usermod` so the group applies.
 Then install two tools that Debian does not package:
 
 - **uv** ([docs.astral.sh/uv](https://docs.astral.sh/uv/)) builds the
-  services' venv. `deploy.sh` looks for it with `command -v` over a
-  non-interactive SSH session, whose `PATH` on Debian does not include
-  `~/.local/bin`. Install it with uv's installer, then put it on the system
-  path:
+  services' venv. Install it as the fleet account with uv's installer, which
+  puts it in `~/.local/bin`:
 
   ```bash
   curl -LsSf https://astral.sh/uv/install.sh | sh
-  sudo install -m 0755 ~/.local/bin/uv ~/.local/bin/uvx /usr/local/bin/
   ```
 
-  From the deploying machine, `ssh fleet@HOST 'command -v uv'` must print a
-  path.
+  `deploy.sh` uses the `uv` on the non-interactive SSH `PATH` if there is one,
+  and otherwise `~/.local/bin/uv` (that `PATH` on Debian does not include
+  `~/.local/bin`), so no copy to the system path is needed.
 - **Beads `bd` 1.3.0 or newer** ([github.com/gastownhall/beads](https://github.com/gastownhall/beads))
   holds the scanner's work queue. `deploy.sh` runs it by the exact path
   `~/.local/bin/bd` and stops if it is missing or older than 1.3.0. Install a
@@ -117,17 +114,18 @@ The fleet account needs `sudo` without a password, in three places: the deploy
 (over SSH, with no terminal), the `vapula` and `beads-dolt` units, which run a
 firewall script with `sudo -n` before they start, and the scanner and Vapula,
 which run `sudo chown -h -R -P` to take back checkouts that worker containers
-(UID 10001) wrote. Every command these run, by the path `sudo` resolves on
-Debian 12:
+(UID 10001) wrote. Everything else the deploy does, in the controller
+directory, `~/.config` and `~/.local`, it does as the fleet account. Every
+command run as root, by the path `sudo` resolves on Debian 12:
 
 | Command | Run by |
 | --- | --- |
 | `/usr/local/sbin/vapula-firewall` | `deploy.sh`; `vapula.service` before each start |
 | `/usr/local/sbin/beads-firewall` | `deploy.sh` and `beads-dolt.service`, only with a shared Beads server |
-| `/usr/bin/chown` | `fleet/isolation.py`, `fleet/recovery.py`; `deploy.sh` |
+| `/usr/bin/chown` | `fleet/isolation.py`, `fleet/recovery.py`; `deploy.sh`, once, when `~/agent-fleet/controller` holds files the account does not own |
+| `/usr/bin/install` | `deploy.sh`: the two firewall scripts into `/usr/local/sbin` and the IO-accounting drop-ins under `/etc/systemd` |
 | `/usr/bin/bash` | `deploy.sh`, to run `scripts/sysbox-install.sh` |
-| `/usr/bin/python3` | `deploy.sh`, `-m py_compile` on the installed controller |
-| `/usr/bin/install`, `/usr/bin/tar`, `/usr/bin/mkdir`, `/usr/bin/chmod`, `/usr/bin/tee`, `/usr/bin/mv`, `/usr/bin/rm`, `/usr/bin/cmp`, `/usr/bin/sha256sum` | `deploy.sh`: installing the controller, firewall scripts, the systemd IO-accounting drop-ins under `/etc/systemd`, and its `DEPLOYED.json` stamp |
+| `/usr/bin/rm` | `deploy.sh`, only when it moves an old `fleet-messenger` install: `rm -f /usr/local/sbin/messenger-firewall` |
 
 As a sudoers file, edited with `visudo -f /etc/sudoers.d/vapula`:
 
@@ -135,20 +133,26 @@ As a sudoers file, edited with `visudo -f /etc/sudoers.d/vapula`:
 # Vapula fleet account. Replace "fleet" with the account's name.
 Cmnd_Alias VAPULA_UNITS  = /usr/local/sbin/vapula-firewall, \
                            /usr/local/sbin/beads-firewall, /usr/bin/chown
-Cmnd_Alias VAPULA_DEPLOY = /usr/bin/bash, /usr/bin/python3, /usr/bin/install, \
-                           /usr/bin/tar, /usr/bin/mkdir, /usr/bin/chmod, \
-                           /usr/bin/tee, /usr/bin/mv, /usr/bin/rm, \
-                           /usr/bin/cmp, /usr/bin/sha256sum
+Cmnd_Alias VAPULA_DEPLOY = /usr/bin/install, /usr/bin/bash, \
+                           /usr/bin/rm -f /usr/local/sbin/messenger-firewall
 fleet ALL=(root) NOPASSWD: VAPULA_UNITS, VAPULA_DEPLOY
 ```
 
-Be clear about what this grants: `bash`, `python3`, `tee` and `install` as
-root with any arguments are equivalent to full root, so this list documents
-what the deploy runs rather than confining it. Give the account to nothing
-else, and review `deploy.sh` before you grant it. Narrowing the deploy to a
-few fixed root-owned helpers is tracked as bead `vap-qi80`. If you would rather
-not keep the deploy rules permanently, they are needed only while `deploy.sh`
-runs; `VAPULA_UNITS` must stay.
+Be clear about what this grants. `bash` and `install` as root with any
+arguments are equivalent to full root, and so is `chown`: `bash` stays because
+`sysbox-install.sh` runs `apt-get` and edits `/etc/docker/daemon.json`, and
+`install` because the deploy places root-owned files from a fresh staging
+directory under `/tmp`, whose name is not known in advance. So the list documents what
+the deploy runs rather than confining it. Give the account to nothing else,
+and review `deploy.sh` before you grant it. If you would rather not keep the
+deploy rules permanently, they are needed only while `deploy.sh` runs;
+`VAPULA_UNITS` must stay. Each deploy ends with a `root actions:` line naming
+what it ran as root.
+
+A host deployed before this change may hold root-owned files under
+`~/agent-fleet/controller` (`DEPLOYED.json` and `__pycache__`). The next deploy
+says so and runs `sudo chown -h -R -P fleet: ~/agent-fleet/controller` once;
+later deploys find nothing to take back.
 
 #### Network
 
@@ -617,7 +621,7 @@ active can reattach their containers or checkouts; settle those jobs first.
 | Symptom | Check |
 | --- | --- |
 | Deploy refuses `install.env` | Every key in [the example](install.env.example) is required for first install. Run the config render command above; fix host addresses and leave optional values explicitly empty. |
-| Missing host tool, `bd`, or sudo | Install the named tool before retrying; `ssh HOST 'command -v uv'` must find `uv` without a login shell. `~/.local/bin/bd --version` must be 1.3+. `ssh HOST sudo -n true` must succeed; compare `sudo -l` with the [sudoers list](#sudo-on-the-host). |
+| Missing host tool, `bd`, or sudo | Install the named tool before retrying; `ssh HOST 'command -v uv || ls ~/.local/bin/uv'` must find `uv`. `~/.local/bin/bd --version` must be 1.3+. `ssh HOST sudo -n true` must succeed; compare `sudo -l` with the [sudoers list](#sudo-on-the-host). |
 | UI does not start or only works locally | Check `journalctl --user -u vapula.service -n 100 --no-pager`, `VAPULA_EXPOSURE`, `VAPULA_PUBLIC_ORIGIN`, and the [proxy headers](#browser-access). A proxy profile must bind loopback. |
 | Worker cannot use the model | Test the exact `FLEET_OPENCODE_BASE_URL` and model ID from a container on `fleet-workers`, as in [the model server](#the-local-model-server). A server on the host must listen on `docker0`, not only `127.0.0.1`, and a host firewall must let Docker bridges reach its port. Check the worker/container and Vapula journals. |
 | Job makes no PR or stays `awaiting-ci` | Check bot write access, test discovery, the scratch repo's integration branch, and its CI runner/status. Inspect the thread and `journalctl --user -u vapula.service`. |
@@ -684,14 +688,6 @@ loopback so only local processes can send that header. Configure the proxy to
 reject unknown hostnames. The bearer-token job API has its own authentication
 and is not restricted by the browser origin check.
 
-`legacy-lan` keeps the existing devhost HTTP listener on all interfaces while
+`legacy-lan` keeps an older install's HTTP listener on all interfaces while
 it is migrated. It cannot be selected for a first install. Existing installs
 should move to `proxy` before exposing the UI outside their trusted LAN.
-
-## History
-
-This code began as the staging area for OpenHands Agent Canvas, deployed to
-devhost on 2026-09-09, and lived under `OpenHands/devhost/` until 2026-10-13.
-Canvas, its compose files and the agent-server integration were retired on
-2026-10-04 (PRs #8, #9 and #19); the measurements and decisions from that era
-are kept in the runbook and the design document, marked as history.

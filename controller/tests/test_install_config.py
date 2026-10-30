@@ -124,6 +124,7 @@ class ResolveTests(unittest.TestCase):
             "FLEET_SKILLS_REPO": ("not a url", None),
             "FLEET_DOCKER_HOST_IP": ("8.8.8.8", "docker0"),
             "BEADS_SERVER_HOST": ("bad_host!", "IPv4 address or hostname"),
+            "FLEET_DOCKER_PRUNE_BUILD_CACHE": ("no", "must be yes, or empty"),
         }
         for key, (value, hint) in cases.items():
             with self.subTest(key):
@@ -198,6 +199,23 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(env["FLEET_CATALOG_LISTEN"], "172.31.0.1:8792")
         self.assertEqual(env["FLEET_TEAM_MCP_HOST"], "172.31.0.1")
         self.assertEqual(env["FLEET_TEAM_MCP_URL"], "http://172.31.0.1:8801/team-mcp")
+
+    def test_the_build_cache_prune_is_off_by_default_and_reaches_deploy_sh_only(self):
+        self.assertEqual(resolve()["FLEET_DOCKER_PRUNE_BUILD_CACHE"], "")
+        env = ic.host_env(resolve({"FLEET_DOCKER_PRUNE_BUILD_CACHE": "yes"}))
+        self.assertNotIn("FLEET_DOCKER_PRUNE_BUILD_CACHE", env)
+        for value in ("yes", ""):
+            with self.subTest(value=value), tempfile.NamedTemporaryFile("w", suffix=".env") as f:
+                f.write(REQUIRED_TEXT + (f"FLEET_DOCKER_PRUNE_BUILD_CACHE={value}\n" if value else ""))
+                f.flush()
+                shell = subprocess.run([sys.executable, "-m", "fleet.install_config", "shell", f.name],
+                                       cwd=SRC, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
+                self.assertEqual(shell.returncode, 0, shell.stderr)
+                # Always printed, so deploy.sh (set -u) can read it unset.
+                self.assertIn(f"FLEET_DOCKER_PRUNE_BUILD_CACHE={value or chr(39) * 2}\n", shell.stdout)
+                render = subprocess.run([sys.executable, "-m", "fleet.install_config", "render", f.name],
+                                        cwd=SRC, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
+                self.assertNotIn("FLEET_DOCKER_PRUNE_BUILD_CACHE", render.stdout)
 
     def test_the_neutral_defaults_match_what_the_units_already_set(self):
         # A unit's own Environment= fallback is the same neutral value install.env would give.
