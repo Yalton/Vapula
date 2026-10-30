@@ -102,7 +102,7 @@ team progress for inspection and recovery after a controller restart.
 Vapula is available under the [MIT License](LICENSE). See
 [CONTRIBUTING.md](CONTRIBUTING.md) for changes and
 [SECURITY.md](SECURITY.md) for private vulnerability reports. Copied and
-adapted UI code and assets keep their separate
+adapted code and assets keep their separate
 [third-party notices](controller/vapula-ui/THIRD_PARTY_NOTICES.md).
 The four bundled agent portraits in `controller/vapula-ui/public/avatars/`
 are included under the project license with the owner's confirmed permission.
