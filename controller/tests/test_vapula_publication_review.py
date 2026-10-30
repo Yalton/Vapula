@@ -115,8 +115,13 @@ class PublicationReviewTests(unittest.TestCase):
             self.eng.step(self.store.thread(self.tid))  # repair worker
             repair = next(a for a in self.store.attempts(self.tid) if a["role"] == "publication-repair")
             (Path(repair["workspace"]) / "change.txt").write_text("product change\nhandles empty input\n")
+            proof = Path(repair["workspace"]) / ".fleet-evidence"
+            proof.mkdir()
+            (proof / "evidence.md").write_text("Repair verified: empty input works\n")
             self.eng.step(self.store.thread(self.tid))  # verify and commit repair
             self.assertNotEqual(self.store.current_attempt(self.tid)["commit_sha"], self.head)
+            self.assertIn("Repair verified", engine.evidence.render_worker(
+                engine.worker_evidence_path(self.trusted)))
             self.eng.step(self.store.thread(self.tid))  # reviewer two
             reviews = [a for a in self.store.attempts(self.tid) if a["role"] == "publication-review"]
             self.assertEqual(len(reviews), 2)

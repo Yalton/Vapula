@@ -36,7 +36,7 @@ Rules:
 6. Leave proof in `.fleet-evidence/evidence.md`: the exact commands you ran and what
    you observed. Put any useful screenshots or short logs beside it in `.fleet-evidence/`.
    Keep at most five artifacts, each under 1 MiB. The controller keeps this proof
-   out of the code commit and shows it on the pull request.
+   out of the code commit and shows it on the pull request when one is opened.
 """
 
 
@@ -139,7 +139,7 @@ Rules:
 6. Leave proof in `.fleet-evidence/evidence.md`: the exact commands you ran and what
    you observed. Put any useful screenshots or short logs beside it in `.fleet-evidence/`.
    Keep at most five artifacts, each under 1 MiB. The controller keeps this proof
-   out of the code commit and shows it on the pull request.
+   out of the code commit and shows it on the pull request when one is opened.
 """
 
 

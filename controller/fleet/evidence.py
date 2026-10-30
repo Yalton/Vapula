@@ -23,6 +23,7 @@ MAX_RENDER_CHARS = 16_000
 WORKER_NOTE = "evidence.md"
 WORKER_NOTE_CHARS = 4_000
 WORKER_ATTACHMENTS = 5
+WORKER_ARTIFACT_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".log", ".txt", ".md"}
 _NAME = re.compile(r"[A-Za-z0-9_. -]{1,100}\Z")
 
 
@@ -216,8 +217,26 @@ def capture_worker(workspace: Path, archive: Path) -> bool:
         shutil.rmtree(archive)
     archive.mkdir(mode=0o700, parents=True)
     files, omitted = collect(workspace, archive)
+    files.sort(key=lambda item: (item["path"] != WORKER_NOTE,
+                                 Path(item["path"]).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"},
+                                 item["path"]))
+    retained = []
+    artifacts = 0
+    for item in files:
+        if (item["path"] != WORKER_NOTE
+                and Path(item["path"]).suffix.lower() not in WORKER_ARTIFACT_EXTENSIONS):
+            (archive / item["path"]).unlink()
+            omitted += 1
+            continue
+        if item["path"] == WORKER_NOTE or artifacts < WORKER_ATTACHMENTS:
+            retained.append(item)
+            artifacts += item["path"] != WORKER_NOTE
+        else:
+            (archive / item["path"]).unlink()
+            omitted += 1
+    files = retained
     (archive / "manifest.json").write_text(json.dumps({"files": files, "omitted": omitted}))
-    return bool(files)
+    return bool(render_worker(archive))
 
 
 def worker_files(archive: Path) -> list[dict]:
@@ -236,7 +255,8 @@ def worker_files(archive: Path) -> list[dict]:
     kept = []
     for item in files[:MAX_FILES]:
         name = item.get("path") if isinstance(item, dict) else None
-        if not isinstance(name, str) or name == WORKER_NOTE:
+        if (not isinstance(name, str) or name == WORKER_NOTE
+                or Path(name).suffix.lower() not in WORKER_ARTIFACT_EXTENSIONS):
             continue
         path = Path(name)
         if (not path.parts or len(name.encode()) > MAX_PATH_BYTES or

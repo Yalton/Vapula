@@ -47,7 +47,7 @@ from pathlib import Path
 from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 from vapula import publication_review, review, worker_events
-from vapula.gitea import Client as GiteaClient
+from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING
 
 # Configuration comes from the environment when present, so tests and the host
 # systemd timer can point the same script at different services.
@@ -1194,6 +1194,8 @@ def merge_ready_pulls(repo, branch, bot, token):
             continue
         if (pull.get("base") or {}).get("ref") != branch:
             continue  # never the default branch
+        if WORKER_EVIDENCE_PENDING in (pull.get("body") or ""):
+            continue  # the direct engine has not finished attaching its proof
         source_id = bead_work.pull_bead_id(pull)
         if source_id:
             owner = index.get(bead_work.external_ref(repo, source_id))
@@ -1230,6 +1232,9 @@ def merge_ready_pulls(repo, branch, bot, token):
         ref = pull_work_ref(repo, pull)
         bead = index.get(ref) if ref else None
         metadata = (bead or {}).get("metadata") or {}
+        if (metadata.get("worker_evidence_required") == "yes"
+                and metadata.get("phase") != PHASE_AWAITING_CI):
+            continue  # attachment is still pending; a green commit is not enough
         if metadata.get("maintenance_issue") == "yes" and metadata.get("candidate_commit") != sha:
             if not reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 continue
@@ -2968,6 +2973,9 @@ def reconcile(token, deferred_repos=()):
             continue
         if completed_by_merge(metadata):
             continue  # merged: finish_merged_mirrors closes it, nothing reopens it
+        if (metadata.get("phase") in {PHASE_VERIFYING, PHASE_PUBLICATION_REVIEW}
+                and metadata.get("publication_state") in {"committed", "pushed"}):
+            continue  # recover_ci_candidates owns the saved commit, not the old worker
         if retained_repair_owns(metadata):
             continue  # recover_ci_candidates owns the same claimed checkout.
         if legacy_canvas_claim(metadata):
@@ -5165,6 +5173,8 @@ def publication_review_tier(bead, worker, ci):
 
 def _finalize_terminal_candidate(bead, token):
     metadata = bead.get("metadata") or {}
+    if metadata.get("publication_state") in {"committed", "pushed"}:
+        return False  # never reimport a candidate after its commit was saved
     if bead.get("status") != "in_progress" or metadata.get("phase") not in {
             PHASE_RUNNING, PHASE_CI_RUNNING, PHASE_VERIFYING, "worker-failed", "ci-failed"}:
         return False
@@ -5215,6 +5225,7 @@ def _finalize_terminal_candidate(bead, token):
         note_view_result(worker.container, f"Candidate needs repair: {one_line(reason, token)[:800]}",
                          failed=True)
 
+    publishing = False
     try:
         # Repo-bead runs file child beads, never dispatched Gitea issues.
         refusal = None if bead_source(metadata) else discovery_refusal(bead)
@@ -5432,9 +5443,11 @@ def _finalize_terminal_candidate(bead, token):
             beads.set_metadata(bead["id"], maintenance_check=maintenance_check)
             metadata = {**metadata, "maintenance_check": maintenance_check}
         archive = Path(f"{candidate.workspace}.worker-evidence")
-        evidence.capture_worker(Path(workspace), archive)
-        beads.set_metadata(bead["id"], worker_evidence_archive=str(archive))
-        metadata = {**metadata, "worker_evidence_archive": str(archive)}
+        captured = evidence.capture_worker(Path(workspace), archive)
+        beads.set_metadata(bead["id"], worker_evidence_archive=str(archive),
+                           worker_evidence_required="yes" if captured else "no")
+        metadata = {**metadata, "worker_evidence_archive": str(archive),
+                    "worker_evidence_required": "yes" if captured else "no"}
         commit = recovery.commit(candidate, commit_subject(metadata, ci))
         if live_proof:
             # The live phase proves the committed candidate after dispatch and
@@ -5444,13 +5457,17 @@ def _finalize_terminal_candidate(bead, token):
             note_view_result(worker.container, "Candidate verified; waiting for its live check "
                              "at both ends of the supported range.")
             return True
+        publishing = True
         publish_committed_candidate(bead, metadata, candidate.workspace, commit, branch, ci,
                                     token, worker.container)
         return True
     except Exception as exc:  # noqa: BLE001 - candidate metadata permits safe replay
         detail = str(exc).replace(token, "[redacted]")[-2000:]
-        set_phase(bead, PHASE_CI_RUNNING if ci else PHASE_RUNNING,
-                  recovery_result=detail)
+        if publishing:
+            beads.set_metadata(bead["id"], recovery_result=detail)
+        else:
+            set_phase(bead, PHASE_CI_RUNNING if ci else PHASE_RUNNING,
+                      recovery_result=detail)
         try:
             view_registry.record_alert(f"Could not publish {work_name(metadata)}: {detail}")
         except Exception:
@@ -5461,13 +5478,20 @@ def _finalize_terminal_candidate(bead, token):
 
 def attach_worker_evidence_to_pull(metadata, branch, token):
     archive = metadata.get("worker_evidence_archive")
-    if not archive or not evidence.render_worker(Path(archive)):
+    if metadata.get("worker_evidence_required") != "yes":
         return
+    if not archive or not evidence.render_worker(Path(archive)):
+        raise RuntimeError("required worker evidence archive is missing")
     pulls = gitea(f"/repos/{metadata['repo']}/pulls?state=open&limit=50", token) or []
     pull = next((item for item in pulls if (item.get("head") or {}).get("ref") == branch), None)
     if pull is None:
         raise RuntimeError("published PR is not visible for worker evidence attachment")
-    GiteaClient(GITEA, token).attach_worker_evidence(metadata["repo"], pull["number"], archive)
+    client = GiteaClient(GITEA, token)
+    if WORKER_EVIDENCE_PENDING not in (pull.get("body") or ""):
+        client.request(f"/repos/{metadata['repo']}/pulls/{pull['number']}", "PATCH",
+                       {"body": (pull.get("body") or "").rstrip() + "\n\n"
+                        + WORKER_EVIDENCE_PENDING})
+    client.attach_worker_evidence(metadata["repo"], pull["number"], archive)
 
 
 def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, token, container,
@@ -5494,6 +5518,8 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
                 and metadata.get("reviewed_commit") == commit)
     phase = PHASE_PUBLICATION_REVIEW if reviewed else PHASE_VERIFYING
     set_phase(bead, phase, candidate_commit=commit,
+              publication_workspace=str(workspace), publication_branch=branch,
+              publication_ci="yes" if ci else "no",
               publication_state="committed", verification_result="passed")
     recovery.push(workspace, branch, token=token,
                   **({"remote_url": repo_url(metadata["repo"]), "sha": commit} if reviewed else {}))
@@ -5504,8 +5530,11 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
         return
     if not ci and not has_open_work_pr(metadata, token):
         settings = project_settings(metadata["repo"], token)
+        payload = pull_request_payload(metadata, branch, settings["integration_branch"])
+        if metadata.get("worker_evidence_required") == "yes":
+            payload["body"] = payload["body"].rstrip() + "\n\n" + WORKER_EVIDENCE_PENDING
         gitea(f"/repos/{metadata['repo']}/pulls", token, "POST",
-              pull_request_payload(metadata, branch, settings["integration_branch"]))
+              payload)
     if ci and metadata.get("review_section"):
         pulls = gitea(f"/repos/{metadata['repo']}/pulls?state=open&limit=50", token) or []
         pull = next((item for item in pulls if (item.get("head") or {}).get("ref") == branch), None)
@@ -5852,6 +5881,8 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
         notes = "\n".join(f"- {note}" for note in json.loads(metadata["review_verdict"])["notes"])
         prompt = (f"Repair this verified candidate in /workspace. Fresh-context review findings:\n{notes}\n"
                   "This is the only repair round. Do not commit, push, or open a PR. "
+                  "Write .fleet-evidence/evidence.md with commands and observations, and put at most "
+                  "five useful screenshots or short logs there, each under 1 MiB. "
                   f"Run {project_settings(metadata['repo'], token)['verify_command']} and report the result.")
         return _start_publication_worker(bead, token, "repair", prompt, max_spawn,
                                          provider_usage() if used is None else used)
@@ -5937,6 +5968,12 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
                 mark_repair_stuck(bead, token,
                                   "review repair failed live proof scope: " + checked.detail)
                 return 0
+        archive = Path(metadata.get("worker_evidence_archive") or f"{trusted}.worker-evidence")
+        captured = evidence.capture_worker(Path(metadata["review_worker_workspace"]), archive)
+        beads.set_metadata(bead["id"], worker_evidence_archive=str(archive),
+                           worker_evidence_required="yes" if captured else "no")
+        metadata["worker_evidence_archive"] = str(archive)
+        metadata["worker_evidence_required"] = "yes" if captured else "no"
         new_sha = recovery.commit(candidate, f"Review repair for {bead['id']}")
         if live_proof:
             # A changed maintenance candidate needs the same live proof as the
@@ -5969,6 +6006,7 @@ def recover_ci_candidates(token, deferred_repos=(), *, max_review_spawns=0, used
     for bead in beads.list_all():
         metadata = bead.get("metadata") or {}
         if (bead.get("status") == "in_progress" and metadata.get("phase") == PHASE_PUBLICATION_REVIEW
+                and metadata.get("publication_state") not in {"committed", "pushed"}
                 and metadata.get("repo") not in deferred_repos):
             review_spawns += advance_publication_review(
                 bead, token, max_spawn=max(0, max_review_spawns - review_spawns), used=used)
@@ -5982,6 +6020,18 @@ def recover_ci_candidates(token, deferred_repos=(), *, max_review_spawns=0, used
             continue  # merged: no repair, retry or republication
         if legacy_canvas_claim(metadata):
             continue  # reconcile reports it.
+        if (metadata.get("phase") in {PHASE_VERIFYING, PHASE_PUBLICATION_REVIEW}
+                and metadata.get("publication_state") in {"committed", "pushed"}):
+            try:
+                publish_committed_candidate(
+                    bead, metadata, Path(metadata["publication_workspace"]),
+                    metadata["candidate_commit"], metadata["publication_branch"],
+                    metadata.get("publication_ci") == "yes", token, None)
+            except Exception as exc:
+                detail = str(exc).replace(token, "[redacted]")[-2000:]
+                beads.set_metadata(bead["id"], recovery_result=detail)
+                print(f"  {work_name(metadata)}: publication retry deferred ({detail})", file=sys.stderr)
+            continue
         if metadata.get("phase") == PHASE_CONFLICT_PREPARING:
             name = metadata.get("worker_container") or ""
             if name:

@@ -83,6 +83,42 @@ class GiteaTests(unittest.TestCase):
             self.assertEqual(sum(len(call.args) > 1 and call.args[1] == "PATCH"
                                  for call in sent.call_args_list), 1)
 
+    def test_long_worker_artifact_name_stays_within_upload_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp) / "worker"
+            proof = worker / evidence.ROOT
+            proof.mkdir(parents=True)
+            name = "a" * 96 + ".png"
+            (proof / name).write_bytes(b"png")
+            archive = Path(tmp) / "archive"
+            evidence.capture_worker(worker, archive)
+            with patch.object(self.client, "request", side_effect=lambda path, *a, **kw: (
+                    [] if path.endswith("/assets") else {"body": ""})), \
+                    patch.object(self.client, "upload_issue_attachment", return_value={
+                        "browser_download_url": "https://git.example/assets/one"}) as upload:
+                self.client.attach_worker_evidence("o/r", 4, archive)
+            self.assertLessEqual(len(upload.call_args.args[2]), 100)
+
+    def test_successful_attachment_clears_pending_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp) / "worker"
+            proof = worker / evidence.ROOT
+            proof.mkdir(parents=True)
+            (proof / "evidence.md").write_text("Ran test")
+            archive = Path(tmp) / "archive"
+            evidence.capture_worker(worker, archive)
+            pull = {"body": "Task\n\n" + gitea.WORKER_EVIDENCE_PENDING}
+            def request(path, method="GET", payload=None):
+                if path.endswith("/assets"):
+                    return []
+                if method == "PATCH":
+                    pull.update(payload)
+                return pull
+            with patch.object(self.client, "request", side_effect=request):
+                self.client.attach_worker_evidence("o/r", 4, archive)
+            self.assertNotIn(gitea.WORKER_EVIDENCE_PENDING, pull["body"])
+            self.assertIn("Ran test", pull["body"])
+
     def test_errors_never_carry_the_token(self):
         err = urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(b"boom SECRET"))
         with patch("urllib.request.urlopen", side_effect=err):

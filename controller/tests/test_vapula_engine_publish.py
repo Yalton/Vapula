@@ -189,6 +189,7 @@ class PublishTests(unittest.TestCase):
         self.assertIn("8 passed", engine.evidence.render_worker(archive))
         self.git.attach_worker_evidence.assert_called_once_with(
             "o/r", 9, [archive])
+        self.assertIn(engine.WORKER_EVIDENCE_PENDING, self.git.open_pull.call_args.kwargs["body"])
         self.assertFalse((self.trusted / ".fleet-evidence").exists())
 
     def test_a_committed_symlink_at_the_old_body_path_is_never_written_through(self):

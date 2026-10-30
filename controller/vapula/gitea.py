@@ -22,6 +22,7 @@ PROPOSALS_START, PROPOSALS_END = "<!-- fleet-memory-proposals:start -->", "<!-- 
 WORKFLOW_LISTINGS = 20  # directory listings has_workflows makes before it assumes CI
 WORKER_EVIDENCE_START = "<!-- fleet-worker-evidence:start -->"
 WORKER_EVIDENCE_END = "<!-- fleet-worker-evidence:end -->"
+WORKER_EVIDENCE_PENDING = "<!-- fleet-worker-evidence:pending -->"
 
 
 class GiteaError(RuntimeError):
@@ -93,7 +94,13 @@ class Client:
             links = {}
             for item in evidence.worker_files(archive):
                 path = item["path"]
-                name = f"fleet-{hashlib.sha256(item['bytes']).hexdigest()[:12]}-{Path(path).name}"
+                prefix = f"fleet-{hashlib.sha256(item['bytes']).hexdigest()[:12]}-"
+                basename = Path(path).name
+                suffix = Path(basename).suffix
+                limit = 100 - len(prefix)
+                if len(basename) > limit:
+                    basename = basename[:limit - len(suffix)] + suffix
+                name = prefix + basename
                 asset = by_name.get(name) or self.upload_issue_attachment(repo, number, name, item["bytes"])
                 url = asset.get("browser_download_url") if isinstance(asset, dict) else None
                 if not isinstance(url, str) or not url.startswith(self.base + "/"):
@@ -113,7 +120,11 @@ class Client:
         else:
             updated = body.rstrip() + "\n\n" + WORKER_EVIDENCE_START + "\n" + section + "\n" + WORKER_EVIDENCE_END
         if updated != body:
+            updated = updated.replace(WORKER_EVIDENCE_PENDING, "")
             self.request(f"/repos/{repo}/pulls/{int(number)}", "PATCH", {"body": updated})
+        elif WORKER_EVIDENCE_PENDING in body:
+            self.request(f"/repos/{repo}/pulls/{int(number)}", "PATCH",
+                         {"body": body.replace(WORKER_EVIDENCE_PENDING, "")})
 
     def bot_login(self):
         return self.request("/user")["login"]

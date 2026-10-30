@@ -671,6 +671,21 @@ class LandingTests(BeadFixture, unittest.TestCase):
         self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
         self.run_bead({"cli.py": CLI_PY, "tests/test_cli.py": TEST_CLI})
 
+    def test_each_beads_worker_proof_is_attached_outside_git(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC,
+                       ".fleet-evidence/evidence.md": "Core tests passed\n"})
+        self.run_bead({"cli.py": CLI_PY, "tests/test_cli.py": TEST_CLI,
+                       ".fleet-evidence/evidence.md": "CLI tests passed\n"})
+        first = engine.worker_evidence_path(self.repo, 1)
+        second = engine.worker_evidence_path(self.repo, 2)
+        self.assertIn("Core tests passed", engine.evidence.render_worker(first))
+        self.assertIn("CLI tests passed", engine.evidence.render_worker(second))
+        self.assertFalse((self.repo / ".fleet-evidence").exists())
+        self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
+        with patch("fleet.recovery.push"):
+            self.step()
+        self.git.attach_worker_evidence.assert_called_once_with("o/r", 7, [first, second])
+
     def test_created_repo_lands_once_on_main_after_last_bead(self):
         self.store.set_repo(self.tid, "o/r", created=True)
         self.complete_plan()

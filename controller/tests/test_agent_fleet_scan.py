@@ -1688,8 +1688,12 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan.recovery, "push", side_effect=RuntimeError("push interrupted")), \
                 patch.object(scan.beads, "set_metadata") as set_metadata:
             scan.recover_ci_candidates("token")
-        self.assertIn(call("fleet-4", phase=scan.PHASE_CI_RUNNING,
-                           recovery_result="push interrupted"), set_metadata.call_args_list)
+        self.assertTrue(any(c.kwargs.get("publication_state") == "committed"
+                            and c.kwargs.get("candidate_commit") == "candidate-sha"
+                            and c.kwargs.get("publication_workspace") == "/projects/candidate"
+                            for c in set_metadata.call_args_list))
+        self.assertIn(call("fleet-4", recovery_result="push interrupted"),
+                      set_metadata.call_args_list)
 
     def test_restart_replays_a_persisted_verifying_candidate(self):
         bead = self._bead()
@@ -2074,6 +2078,13 @@ class DirectPullTests(unittest.TestCase):
         self.assertFalse([c for c in calls if "/issues/7" in c[0]])
         close.assert_not_called()
         set_metadata.assert_not_called()
+
+    def test_pending_worker_evidence_prevents_direct_merge(self):
+        pull = self._direct(body="Task\n\n" + scan.WORKER_EVIDENCE_PENDING)
+        with patch.object(scan, "gitea", return_value=[pull]) as gitea, \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}):
+            self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 0)
+        self.assertFalse(any("/merge" in call.args[0] for call in gitea.call_args_list))
 
     def test_a_merged_direct_pull_is_never_reconciled_into_an_issue(self):
         merged = self._direct(merged=True, merge_commit_sha="m")
@@ -8686,6 +8697,9 @@ class ScannerLifecycleProofTests(unittest.TestCase):
 
             def spawn(_repo, _issue, _bot, _token, _dry_run, **options):
                 (workspace / "fixed.txt").write_text("verified fixture\n")
+                proof = workspace / scan.evidence.ROOT
+                proof.mkdir()
+                (proof / "evidence.md").write_text("Ran test -f fixed.txt: passed\n")
                 options["on_worker"]("fleet-test-worker")
                 return worker("fixture-conversation"), str(workspace), "base123"
 
@@ -8711,7 +8725,11 @@ class ScannerLifecycleProofTests(unittest.TestCase):
                     patch.object(scan.recovery, "commit", return_value="candidate123"), \
                     patch.object(scan.recovery, "push"), \
                     patch.object(scan.tamper, "candidate_findings", return_value=[]), \
+                    patch.object(scan, "GiteaClient") as client, \
                     patch.object(scan, "note_view_result"):
+                client.return_value.attach_worker_evidence.side_effect = (
+                    lambda *_args: pulls[0].update(
+                        body=pulls[0]["body"].replace(scan.WORKER_EVIDENCE_PENDING, "")))
                 created = scan.ingest_discoveries(workspace, "o/r", "token")
                 self.assertEqual(len(created), 1)
                 accepted = scan.trusted_new_issues("o/r", created, {}, "bot", "token")
@@ -8724,6 +8742,10 @@ class ScannerLifecycleProofTests(unittest.TestCase):
                 published = scan.beads.index_by_external_ref()["gitea-o/r#1"]
                 self.assertEqual(published["metadata"]["phase"], scan.PHASE_AWAITING_CI)
                 self.assertEqual(published["metadata"]["verification_result"], "passed")
+                archive = Path(published["metadata"]["worker_evidence_archive"])
+                self.assertIn("test -f fixed.txt: passed", scan.evidence.render_worker(archive))
+                client.return_value.attach_worker_evidence.assert_called_once_with(
+                    "o/r", 7, str(archive))
                 self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "bot", "token"), 1)
                 closed = scan.beads.index_by_external_ref()["gitea-o/r#1"]
                 self.assertEqual(closed["id"], bead_id)
@@ -8794,7 +8816,7 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                     patch.object(scan, "repo_url", return_value=str(remote)), \
                     patch.object(scan, "has_open_work_pr", return_value=False), \
                     patch.object(scan, "project_settings", return_value={"integration_branch": "main"}), \
-                    patch.object(scan, "pull_request_payload", return_value={"title": "Fix"}), \
+                    patch.object(scan, "pull_request_payload", return_value={"title": "Fix", "body": "Fix"}), \
                     patch.object(scan, "gitea", side_effect=[RuntimeError("PR API unavailable"), {"number": 9}]) as api:
                 with self.assertRaisesRegex(RuntimeError, "PR API unavailable"):
                     scan.advance_publication_review(bead, "token")
@@ -8839,6 +8861,9 @@ class ScannerPublicationReviewTests(unittest.TestCase):
             def launch(workspace, prompt, tier, settings, **kwargs):
                 if not kwargs["read_only"]:
                     (Path(workspace) / "change.txt").write_text("repaired\n")
+                    proof = Path(workspace) / ".fleet-evidence"
+                    proof.mkdir()
+                    (proof / "evidence.md").write_text("Repair verified: 7 passed\n")
                 return worker
             with patch.object(scan.beads, "set_metadata", side_effect=save), \
                     patch.object(scan, "wait_for_ticket_agent", return_value=False), \
@@ -8847,8 +8872,11 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                                                                           "integration_branch": "main"}), \
                     patch.object(scan, "repo_url", return_value=str(remote)), \
                     patch.object(scan, "has_open_work_pr", return_value=False), \
-                    patch.object(scan, "pull_request_payload", return_value={"title": "Fix"}), \
-                    patch.object(scan, "gitea", return_value={"number": 9}), \
+                    patch.object(scan, "pull_request_payload", return_value={"title": "Fix", "body": "Fix"}), \
+                    patch.object(scan, "gitea", side_effect=lambda path, token, method="GET", payload=None:
+                                 [{"number": 9, "head": {"ref": "fix/issue-7"}}]
+                                 if "pulls?" in path else {"number": 9}), \
+                    patch.object(scan, "GiteaClient") as client, \
                     patch.object(scan, "start_isolated", side_effect=launch), \
                     patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
                     patch.object(scan, "worker_final_summary", return_value="Repaired flow"), \
@@ -8867,6 +8895,8 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                 self.assertNotEqual(second, first)
                 self.assertEqual(metadata["review_commit"], second)
                 self.assertEqual(metadata["phase"], scan.PHASE_PUBLICATION_REVIEW)
+                self.assertIn("Repair verified", scan.evidence.render_worker(
+                    Path(metadata["worker_evidence_archive"])))
                 scan.advance_publication_review(bead, "token", max_spawn=1)
                 (Path(metadata["review_worker_workspace"]) / scan.review.PIECE_FILE).write_text(
                     '{"verdict":"changes","notes":["change.txt: still needs work"]}')
@@ -8879,6 +8909,8 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                                              capture_output=True, text=True).stdout.strip()
                 self.assertEqual(remote_head, second)
                 self.assertEqual(metadata["phase"], scan.PHASE_AWAITING_CI)
+                client.return_value.attach_worker_evidence.assert_called_once_with(
+                    "o/r", 9, metadata["worker_evidence_archive"])
 
     def test_ticket_review_uses_exact_commit_and_gates_publication(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -8928,6 +8960,62 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                 publish.assert_called_once()
                 self.assertEqual(publish.call_args.args[3], head)
 class ScannerWorkerEvidenceTests(unittest.TestCase):
+    def test_green_pr_waits_while_attachment_is_pending(self):
+        pull = {"number": 9, "user": {"login": "bot"}, "head": {"ref": "fix/issue-7", "sha": "head"},
+                "base": {"ref": "integration"}, "body": "Closes #7", "mergeable": True}
+        bead = {"id": "bead-7", "status": "in_progress", "metadata": {
+            "repo": "o/r", "issue": 7, "phase": scan.PHASE_VERIFYING,
+            "publication_state": "pushed", "worker_evidence_required": "yes"}}
+        def gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [pull]
+            if path.endswith("/status"):
+                return {"statuses": [{"status": "success"}]}
+            self.fail("pending evidence must prevent merge")
+        with patch.object(scan, "gitea", side_effect=gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#7": bead}):
+            self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "bot", "token"), 0)
+
+    def test_recover_retries_saved_commit_without_restarting_worker(self):
+        metadata = {"repo": "o/r", "phase": scan.PHASE_VERIFYING,
+                    "publication_state": "pushed", "publication_workspace": "/proof/candidate",
+                    "publication_branch": "fix/issue-7", "publication_ci": "no",
+                    "candidate_commit": "head"}
+        bead = {"id": "bead-7", "status": "in_progress", "metadata": metadata}
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan, "publish_committed_candidate") as publish, \
+                patch.object(scan, "finalize_terminal_candidate") as finalize:
+            scan.recover_ci_candidates("token")
+        publish.assert_called_once_with(bead, metadata, Path("/proof/candidate"), "head",
+                                        "fix/issue-7", False, "token", None)
+        finalize.assert_not_called()
+
+    def test_reconcile_then_recover_uses_saved_commit(self):
+        metadata = {"repo": "o/r", "issue": 7, "phase": scan.PHASE_VERIFYING,
+                    "publication_state": "pushed", "publication_workspace": "/proof/candidate",
+                    "publication_branch": "fix/issue-7", "publication_ci": "no",
+                    "candidate_commit": "head", "conversation_id": "old-worker"}
+        bead = {"id": "bead-7", "status": "in_progress", "metadata": metadata}
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan, "finalize_terminal_candidate") as finalize, \
+                patch.object(scan, "publish_committed_candidate") as publish:
+            scan.reconcile("token")
+            scan.recover_ci_candidates("token")
+        finalize.assert_not_called()
+        publish.assert_called_once_with(bead, metadata, Path("/proof/candidate"), "head",
+                                        "fix/issue-7", False, "token", None)
+
+    def test_completed_ci_publication_does_not_replay(self):
+        metadata = {"repo": "o/r", "issue": 7, "phase": scan.PHASE_AWAITING_CI,
+                    "publication_state": "pushed", "publication_workspace": "/proof/candidate",
+                    "publication_branch": "fix/issue-7", "publication_ci": "yes",
+                    "candidate_commit": "head"}
+        bead = {"id": "bead-7", "status": "in_progress", "metadata": metadata}
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan, "publish_committed_candidate") as publish:
+            scan.recover_ci_candidates("token")
+        publish.assert_not_called()
+
     def test_open_pr_receives_stopped_worker_proof(self):
         with tempfile.TemporaryDirectory() as directory:
             worker = Path(directory) / "worker"
@@ -8936,7 +9024,8 @@ class ScannerWorkerEvidenceTests(unittest.TestCase):
             (proof / "evidence.md").write_text("Ran tests: 9 passed\n")
             archive = Path(directory) / "controller-proof"
             scan.evidence.capture_worker(worker, archive)
-            metadata = {"repo": "o/r", "worker_evidence_archive": str(archive)}
+            metadata = {"repo": "o/r", "worker_evidence_archive": str(archive),
+                        "worker_evidence_required": "yes"}
             pulls = [{"number": 11, "head": {"ref": "fix/issue-7"}}]
             with patch.object(scan, "gitea", return_value=pulls), \
                     patch.object(scan, "GiteaClient") as client:
