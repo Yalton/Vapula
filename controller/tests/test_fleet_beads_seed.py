@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -71,6 +72,26 @@ class FleetBeadsSeedTests(unittest.TestCase):
         self.assertEqual(log, [])
         self.assertEqual((self.db / ".beads/marker").read_text(), "kept")
         self.assertFalse((self.db / ".git").exists())
+
+
+class BeadsDefaultsTests(unittest.TestCase):
+    """Without the units' variables, every reader finds the beads the units name."""
+
+    def test_defaults_match_the_units(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ("BEADS_ROOT", "FLEET_BEADS_DIR", "FLEET_STATE_DIR", "BD_BIN")}
+            env.update(HOME=home, PYTHONPATH=str(SCRIPT.parents[1]))
+            code = ("import importlib.util, sys\n"
+                    "from fleet import beads, server_beads\n"
+                    "spec = importlib.util.spec_from_file_location('scan', sys.argv[1])\n"
+                    "scan = importlib.util.module_from_spec(spec); spec.loader.exec_module(scan)\n"
+                    "print(beads.DB_DIR, server_beads.STUB_ROOT, scan.BEADS_ROOT, scan.STATE_DIR, sep='\\n')\n")
+            result = subprocess.run([sys.executable, "-c", code, str(SCRIPT.parents[1] / "agent-fleet-scan.py")],
+                                    env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.split(), [f"{home}/agent-fleet/beads/fleet", f"{home}/agent-fleet/beads",
+                                                     f"{home}/agent-fleet/beads", f"{home}/.local/state/agent-fleet"])
 
 
 if __name__ == "__main__":

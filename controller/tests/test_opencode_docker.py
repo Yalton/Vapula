@@ -226,7 +226,7 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as skills:
             args = await self._run_args(skills)
             source = Path(skills).resolve()
-        self.assertEqual(isolation.OPENCODE_SKILLS_MOUNT, "/home/openhands/.agents/skills")
+        self.assertEqual(isolation.OPENCODE_SKILLS_MOUNT, "/home/worker/.agents/skills")
         self.assertIn(f"type=bind,src={source},dst={isolation.OPENCODE_SKILLS_MOUNT},readonly", args)
         # Mounted before the image name, so docker reads it as an option.
         self.assertLess(args.index(f"type=bind,src={source},dst={isolation.OPENCODE_SKILLS_MOUNT},readonly"),

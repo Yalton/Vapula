@@ -26,15 +26,20 @@ CLAUDE_CLI = "@anthropic-ai/claude-code@2.1.289"
 CODEX_CLI = "@openai/codex@0.160.0"
 
 
+# The worker image's home (fleet.isolation.WORKER_HOME), not imported: the
+# broker's own modules stay free of the controller's.
+HOME = "/home/worker"
+
+
 def command(provider: str, scratch: Path, image: str) -> list[str]:
     base = ["docker", "run", "-it", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
-            "--mount", f"type=bind,src={scratch},dst=/home/openhands",
-            "--env", "HOME=/home/openhands", "--workdir", "/home/openhands"]
+            "--mount", f"type=bind,src={scratch},dst={HOME}",
+            "--env", f"HOME={HOME}", "--workdir", HOME]
     if provider == "claude":
         # Interactive session: run /login, complete it in a browser, then /exit.
-        return base + ["--env", "CLAUDE_CONFIG_DIR=/home/openhands/.claude",
+        return base + ["--env", f"CLAUDE_CONFIG_DIR={HOME}/.claude",
                        "--entrypoint", "npx", image, "-y", CLAUDE_CLI]
-    return base + ["--env", "CODEX_HOME=/home/openhands/.codex",
+    return base + ["--env", f"CODEX_HOME={HOME}/.codex",
                    "--entrypoint", "npx", image, "-y", CODEX_CLI, "login", "--device-auth"]
 
 

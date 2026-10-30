@@ -24,12 +24,27 @@ class IsolationTests(unittest.TestCase):
         self.assertIn("ALL", args)
         self.assertEqual(args[args.index("--user") + 1], "10001:1000")
         self.assertIn("no-new-privileges", args)
-        self.assertIn("/home/openhands:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700", args)
+        self.assertIn("/home/worker:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700", args)
         self.assertIn("type=bind,src=", " ".join(args))
         self.assertIn("dst=/workspace", " ".join(args))
         self.assertNotIn("/projects", " ".join(args))
         self.assertNotIn(".claude", " ".join(args))
         self.assertNotIn(".codex", " ".join(args))
+
+    def test_the_worker_home_is_the_images_home_and_the_old_name_links_to_it(self):
+        # Every path the controller puts in a worker's home follows WORKER_HOME,
+        # and the image's user lives there. Workers an older controller still
+        # launches mount their tmpfs and skills at /home/openhands, which links here.
+        from fleet import claude_worker
+        dockerfile = (Path(__file__).resolve().parents[1] / "worker-image/Dockerfile").read_text()
+        self.assertEqual(isolation.WORKER_HOME, "/home/worker")
+        self.assertIn(f"--home-dir {isolation.WORKER_HOME} ", dockerfile)
+        self.assertIn("ln -s worker /home/openhands", dockerfile)
+        self.assertIn("USER worker\n", dockerfile)
+        self.assertTrue(isolation.OPENCODE_SKILLS_MOUNT.startswith(isolation.WORKER_HOME + "/"))
+        self.assertTrue(claude_worker.MCP_FILE.startswith(isolation.WORKER_HOME + "/"))
+        strict = (Path(__file__).resolve().parents[2] / "adapters/opencode-vapula/strict-image.Dockerfile").read_text()
+        self.assertIn(f"ENV HOME={isolation.WORKER_HOME}\n", strict)
 
     def test_every_container_launch_forbids_core_dumps(self):
         # A crashing browser once dumped a 167 MB core into /workspace and the
@@ -101,7 +116,7 @@ class IsolationTests(unittest.TestCase):
         launch = run.call_args_list[0].args[0]
         self.assertIn("--network", launch)
         self.assertEqual(launch[launch.index("--network") + 1], "none")
-        self.assertIn("/home/openhands:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700", launch)
+        self.assertIn("/home/worker:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700", launch)
         self.assertNotIn(str(source), " ".join(launch))
 
     @patch("fleet.isolation.subprocess.run")
@@ -387,7 +402,7 @@ class IsolationTests(unittest.TestCase):
                          + f" --add-dir {isolation.SKILLS_ADD_DIR}")
         self.assertEqual(isolation.CLAUDE_SKILLS_MOUNT, isolation.SKILLS_ADD_DIR + "/.claude/skills")
         # Home stays the empty tmpfs: nothing is mounted beneath ~/.claude.
-        self.assertNotIn("/home/openhands/.claude", " ".join(args))
+        self.assertNotIn("/home/worker/.claude", " ".join(args))
 
     def test_claude_worker_without_skills_checkout_is_unchanged(self):
         from fleet import claude_worker

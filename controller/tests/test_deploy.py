@@ -95,6 +95,13 @@ FAKE_SSH = textwrap.dedent("""\
                    .replace("/etc/systemd", os.environ["FAKE_IO_ETC"]))
         env = {**os.environ, "PATH": os.environ["FAKE_IO_PATH"]}
         sys.exit(subprocess.run(["bash", "-c", command], env=env).returncode)
+    if "workspace-migrate.sh" in command and "FAKE_WORKSPACE_HOME" in os.environ:
+        # The checkout move runs as the real script against a fake home, so
+        # what it moves is its own decision.
+        import subprocess
+        command = command.replace("/tmp/fleet-deploy.ABCDEFGHIJ", os.path.join(os.environ["FAKE_SRC"], "scripts"))
+        env = {**os.environ, "HOME": os.environ["FAKE_WORKSPACE_HOME"], "WORKSPACE_MIGRATE_LOCK_SECONDS": "1"}
+        sys.exit(subprocess.run(["bash", "-c", command], env=env).returncode)
     if "sysbox-install.sh" in command:
         print(os.environ.get("FAKE_SYSBOX_STATE", "sysbox: present"))
         sys.exit(int(os.environ.get("FAKE_SYSBOX_RC", "0")))
@@ -306,7 +313,7 @@ class DeployTests(unittest.TestCase):
                installed="no", install_config=None, host_tools="tools:\nuv:/usr/bin/uv", ui_install=None,
                tools_home=None, tools_path=None, ownership=None,
                race_grant=False, broker_invocation="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-               installed_before=None, operator_config=DEVBOX_INSTALL):
+               installed_before=None, operator_config=DEVBOX_INSTALL, workspace_home=None):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             # The snapshot never holds the developer's own controller/install.env
@@ -385,6 +392,7 @@ class DeployTests(unittest.TestCase):
                    **({} if tools_home is None else {"FAKE_TOOLS_HOME": str(tools_home),
                                                       "FAKE_TOOLS_PATH": str(tools_path)}),
                    **migrate_env,
+                   **({} if workspace_home is None else {"FAKE_WORKSPACE_HOME": str(workspace_home)}),
                    **beads_env, **io_env}
             if install_config is None:
                 env.pop("FLEET_INSTALL_CONFIG", None)  # never the developer's own
@@ -1357,6 +1365,46 @@ class DeployTests(unittest.TestCase):
         self.assertIn("EXEC systemctl --user disable --now fleet-messenger.service", log)
         self.assertIn("EXEC systemctl --user enable vapula.service", log)
         self.assertIn("vapula: moved from fleet-messenger.service", result.stdout)
+
+    def test_the_first_deploy_moves_worker_checkouts_before_the_units_name_the_new_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            (home / "openhands/projects/d-abc-1").mkdir(parents=True)
+            (home / "openhands/projects/d-abc-1/file").write_text("work")
+            result, log = self.deploy(workspace_home=home)
+            old = home / "openhands/projects"
+            self.assertTrue(old.is_symlink())
+            self.assertEqual((old / "d-abc-1/file").read_text(), "work")
+            self.assertEqual((home / "vapula/projects/d-abc-1/file").read_text(), "work")
+        self.assertIn("workspaces: moved", result.stdout)
+        moved = self.index(log, "workspace-migrate.sh'")
+        self.assertLess(moved, self.index(log, "install -m 0644 /tmp/agent-fleet-scan.service"))
+        self.assertLess(moved, self.index(log, "install -m 0644 /tmp/vapula.service"))
+        self.assertLess(self.index(log, "scp " + str(snapshot_source() / "scripts/workspace-migrate.sh")), moved)
+
+    def test_a_failed_checkout_move_stops_the_deploy_before_the_units_change(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            (home / "openhands/projects").mkdir(parents=True)
+            (home / ".local/state/agent-fleet").mkdir(parents=True)
+            lock = (home / ".local/state/agent-fleet/scanner.lock").open("w")
+            self.addCleanup(lock.close)
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)  # a scan in progress
+            result, log = self.deploy(workspace_home=home, ok=False)
+            self.assertTrue((home / "openhands/projects").is_dir())
+            self.assertFalse((home / "openhands/projects").is_symlink())
+            self.assertFalse((home / "vapula/projects").exists())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the worker checkouts were not moved", result.stderr)
+        self.assertFalse([line for line in log if "/tmp/agent-fleet-scan.service" in line and "install" in line])
+        self.assertFalse([line for line in log if "/tmp/vapula.service" in line and "install" in line])
+
+    def test_vapula_and_the_scanner_use_the_renamed_checkout_root(self):
+        for name in ("vapula.service", "agent-fleet-scan.service"):
+            with self.subTest(name):
+                self.assertIn("FLEET_WORKSPACE_ROOT=%h/vapula/projects",
+                              self.unit_values(name)["Environment"])
 
     def test_a_second_move_never_overwrites_what_the_first_one_moved(self):
         with tempfile.TemporaryDirectory() as root:

@@ -60,7 +60,7 @@ units to it through `~/.config/agent-fleet/worker-image.env`.
 | `~/.config/agent-fleet/install.env` | rendered from your install configuration by `deploy.sh` |
 | `~/.config/agent-fleet/fleet-settings.json` | fleet settings, edited on Vapula's settings page or by hand |
 | `~/agent-fleet/beads/` | the scanner's queue (`fleet/`), per-repository memory, Vapula's mirror (`messenger/`) |
-| `~/openhands/projects/` | worker checkouts (`FLEET_WORKSPACE_ROOT`) |
+| `~/vapula/projects/` | worker checkouts (`FLEET_WORKSPACE_ROOT`). On an older host the first deploy after the rename moves `~/openhands/projects` here and leaves a symlink at the old path (`controller/scripts/workspace-migrate.sh`) |
 
 ## Routine commands
 

@@ -136,7 +136,7 @@ MAX_CONFLICT_REPAIRS = 2  # one expert-guided retry after a fenced failed attemp
 # conversation. Deliberately scoped to memory only: claiming stays in Gitea, and
 # a 30B model on a 32K window cannot afford a second task system in its context.
 # `bd memories` costs about 130 characters; `bd prime` costs nearer 5,000.
-BEADS_ROOT = Path(os.environ.get("BEADS_ROOT", "/home/openhands/.openhands/beads"))
+BEADS_ROOT = Path(os.environ.get("BEADS_ROOT", Path.home() / "agent-fleet/beads"))
 # The controller reads memory on the host and inlines it: an isolated worker sees
 # only its checkout, so a host path or `bd` command in its prompt is unusable.
 # Workers do not write memory. The first local agent given a write step recorded
@@ -146,21 +146,10 @@ MEMORY_PROMPT_LIMIT = 2000
 
 BD_BIN = os.environ.get(
     "BD_BIN",
-    next((p for p in ("/home/openhands/.openhands/agent-tools/bd",
-                      str(Path.home() / ".local/bin/bd")) if Path(p).exists()), "bd"),
+    next((p for p in (str(Path.home() / ".local/bin/bd"),) if Path(p).exists()), "bd"),
 )
 
-def _default_state_dir():
-    """Prefer the legacy openhands volume when it exists, so state recorded
-    before the controller moved to the host is kept; otherwise use the host's
-    XDG location."""
-    mounted = Path("/home/openhands/.openhands")
-    if mounted.is_dir():
-        return mounted / "agent-fleet-state"
-    return Path.home() / ".local/state/agent-fleet"
-
-
-STATE_DIR = Path(os.environ.get("FLEET_STATE_DIR") or _default_state_dir())
+STATE_DIR = Path(os.environ.get("FLEET_STATE_DIR") or Path.home() / ".local/state/agent-fleet")
 
 SCAN_LOCK = "scanner.lock"
 SCAN_HEARTBEAT = "last-successful-scan"

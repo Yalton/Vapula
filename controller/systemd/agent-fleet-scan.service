@@ -9,7 +9,7 @@ After=vapula.service
 Type=oneshot
 # The controller is trusted host code.  It owns Docker, Beads, Git credentials,
 # and clean checkouts; disposable worker/verifier containers never inherit them.
-Environment=FLEET_WORKSPACE_ROOT=%h/openhands/projects
+Environment=FLEET_WORKSPACE_ROOT=%h/vapula/projects
 Environment=BEADS_ROOT=%h/agent-fleet/beads
 Environment=FLEET_BEADS_DIR=%h/agent-fleet/beads/fleet
 Environment=BD_BIN=%h/.local/bin/bd

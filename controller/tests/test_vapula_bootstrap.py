@@ -195,7 +195,7 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.home / ".config/vapula/gitea-token").read_text(), "bot-token-123\n")
         self.assertNotIn("correct horse", path.read_text())
-        for directory in (".local/state/vapula", "agent-fleet/avatars", "openhands/projects"):
+        for directory in (".local/state/vapula", "agent-fleet/avatars", "vapula/projects"):
             self.assertTrue((self.home / directory).is_dir(), directory)
         self.assertEqual((self.home / ".config/vapula").stat().st_mode & 0o777, 0o700)
 

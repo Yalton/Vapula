@@ -26,14 +26,14 @@ class LoginTests(unittest.TestCase):
     def test_claude_login_runs_in_a_throwaway_container_home(self):
         argv = login.command("claude", self.scratch, "fleet-worker:test")
         self.assertIn("-it", argv)
-        self.assertIn(f"type=bind,src={self.scratch},dst=/home/openhands", argv)
-        self.assertIn("CLAUDE_CONFIG_DIR=/home/openhands/.claude", argv)
+        self.assertIn(f"type=bind,src={self.scratch},dst=/home/worker", argv)
+        self.assertIn("CLAUDE_CONFIG_DIR=/home/worker/.claude", argv)
         self.assertEqual(argv[-2:], ["-y", "@anthropic-ai/claude-code@2.1.289"])
 
     def test_codex_login_uses_device_auth(self):
         argv = login.command("codex", self.scratch, "fleet-worker:test")
         self.assertEqual(argv[-3:], ["@openai/codex@0.160.0", "login", "--device-auth"])
-        self.assertIn("CODEX_HOME=/home/openhands/.codex", argv)
+        self.assertIn("CODEX_HOME=/home/worker/.codex", argv)
 
     def test_login_clis_are_pinned_and_claude_matches_the_worker_image(self):
         for package in (login.CLAUDE_CLI, login.CODEX_CLI):
@@ -64,7 +64,7 @@ class LoginTests(unittest.TestCase):
 
         def subprocess_side_effect(*args, **kwargs):
             # Extract scratch path from docker command args
-            # The mount arg looks like: type=bind,src=/path/to/scratch,dst=/home/openhands
+            # The mount arg looks like: type=bind,src=/path/to/scratch,dst=/home/worker
             nonlocal scratch_path
             cmd = args[0]
             for arg in cmd:
