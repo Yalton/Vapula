@@ -1,6 +1,5 @@
 [Unit]
 Description=Shared beads Dolt SQL server (one database per enrolled repo)
-Documentation=file:///data/projects/Projects/Tech/Homelab/LocalAIDevStack/docs/superpowers/specs/2026-10-06-beads-server-sync-design.md
 
 [Service]
 Type=simple

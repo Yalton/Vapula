@@ -13,8 +13,7 @@ and takes the claim together, so dependency ordering and the claim race are both
 the queue's problem rather than this script's.
 
 Gitea remains where humans file work and where the dependency graph is declared.
-Nothing here writes scheduling state back to it. See
-docs/superpowers/specs/2026-09-10-fleet-scheduling-design.md.
+Nothing here writes scheduling state back to it. See docs/design.md.
 
 Run it by hand for a dry run:
 

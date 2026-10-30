@@ -1,3 +1,9 @@
 __pycache__/
 *.pyc
 *.zip
+
+# Personal agent settings and runtime state stay on each machine.
+.claude/
+.serena/
+.superpowers/
+.worktrees/

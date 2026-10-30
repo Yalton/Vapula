@@ -92,11 +92,9 @@ team progress for inspection and recovery after a controller restart.
 | [docs/design.md](docs/design.md) | Fleet scheduling and trust boundaries. |
 | [docs/beads.md](docs/beads.md) | Beads enrollment, shared queue, agent and team handoff. Its earlier evaluation is historical. |
 | [bin/](bin/) | Workstation commands, including Beads enrollment and fleet handoff. |
-| [docs/superpowers/specs/](docs/superpowers/specs/) | Design records; check the code and runbook for current behavior. |
 
 The controller began as an OpenHands deployment. Historical model and context
-experiments remain in [the runbook](docs/runbook.md) and
-[Headroom notes](docs/headroom.md); they describe measurements, not today's
+experiments remain in [the runbook](docs/runbook.md); they describe measurements, not today's
 agent roster or system architecture.
 
 ## License and community
