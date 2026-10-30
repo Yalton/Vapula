@@ -60,14 +60,15 @@ KEYS = {
     "FLEET_SKILLS_REPO": ("", "git URL of the shared worker skills; empty for none"),
     # The public upstream of a component, like any other dependency's source.
     "FLEET_EYESOL8_REPO": ("https://github.com/Yalton/Eyesol8.git", "git URL of Eyesol8 for the worker image"),
-    "BEADS_BACKUP_GIT_URL": (None, "git URL the shared beads server backs up to"),
+    "BEADS_BACKUP_GIT_URL": ("", "git URL the shared beads server backs up to; empty for no backup timer"),
     "FLEET_DOCKER_HOST_IP": ("172.17.0.1", "docker0's address: the broker, catalog, search and Vapula's "
                                            "worker listener bind it"),
     "FLEET_BROKER_UPSTREAM": ("", "model proxy the broker forwards to; empty for http://<docker host ip>:8787"),
     "FLEET_OPENCODE_BASE_URL": (None, "OpenAI-compatible endpoint for local agents"),
     "FLEET_OPENCODE_MODEL": (None, "model ID local agents use at that endpoint"),
     "FLEET_SEARXNG_URL": ("", "SearXNG for worker web search; empty for none"),
-    "BEADS_SERVER_HOST": (None, "this host's LAN address the shared beads Dolt server binds"),
+    "BEADS_SERVER_HOST": ("", "this host's LAN address the shared beads Dolt server binds; empty for no "
+                              "shared beads server (the scanner uses only its local queue)"),
     "FLEET_BEELZE_TUNNEL_HOST": ("", "ssh host of the Beelze MCP tunnel; empty for none"),
     "VAPULA_EXPOSURE": ("local", "browser exposure: local or proxy (legacy-lan only for existing installs)"),
     "VAPULA_PUBLIC_ORIGIN": ("", "HTTPS origin, such as https://vapula.example.net, for proxy exposure"),
@@ -241,6 +242,9 @@ def resolve(values: dict, *, complete=False, first_install=False, source=None) -
     if merged["BEADS_SERVER_HOST"] and merged["BEADS_SERVER_HOST"] == ip:
         errors.append(f"BEADS_SERVER_HOST={ip} is docker0's address; workers could reach the beads server. "
                       "Use the host's LAN address")
+    if merged["BEADS_BACKUP_GIT_URL"] and not merged["BEADS_SERVER_HOST"]:
+        errors.append("BEADS_BACKUP_GIT_URL is set but BEADS_SERVER_HOST is empty: there is no shared beads "
+                      "server to back up. Set BEADS_SERVER_HOST, or leave BEADS_BACKUP_GIT_URL empty")
     exposure, origin = merged["VAPULA_EXPOSURE"], merged["VAPULA_PUBLIC_ORIGIN"]
     if exposure == "proxy" and not origin:
         errors.append("VAPULA_PUBLIC_ORIGIN is required for proxy exposure")
@@ -334,7 +338,7 @@ def check_host(env: dict, *, addresses=None, home=None) -> list:
                         "set it to docker0's address")
     if (home / "beads-server").is_dir():
         local = set().union(*addresses.values()) if addresses else set()
-        host = env["BEADS_SERVER_HOST"]
+        host = env.get("BEADS_SERVER_HOST", "")
         if _ipv4(host) and host not in local:
             problems.append(f"BEADS_SERVER_HOST={host} is not an address of this host "
                             f"({', '.join(sorted(local))}); the beads server could not bind it")

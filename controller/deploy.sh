@@ -548,29 +548,52 @@ ssh "$HOST" "unit=\$HOME/.config/systemd/user/fleet-view.service; \
   sudo rm -f ${DEST}/fleet/native_canvas.py ${DEST}/fleet/canvas_mirror.py \
     ${DEST}/fleet/view.py ${DEST}/fleet/view_events.py"
 
-# The shared beads server (vap-y6j.6). The firewall is installed and applied
+# The shared beads server (vap-y6j.6), optional. With BEADS_SERVER_HOST empty
+# there is none: its units are stopped and disabled if an earlier deploy
+# enabled them, and nothing is installed. Firewall rules an earlier deploy
+# applied stay: they only drop ports nothing serves any more.
+# Otherwise the firewall is installed and applied
 # first, so no fleet worker can reach SQL (3307) or the remotes API (50051).
 # The server itself starts only once an operator has created ~/beads-server
 # and installed dolt; until then the units are installed and left stopped.
+# beads-backup.timer runs only with BEADS_BACKUP_GIT_URL set.
 # enable --now leaves a running unit alone, so one whose file this deploy
 # changes is restarted; beads-backup.service is a oneshot the timer re-reads.
-scp "$SRC/scripts/beads-firewall.sh" "$SRC/scripts/beads-backup.sh" "$SRC/systemd/beads-dolt.service" \
-  "$SRC/systemd/beads-backup.service" "$SRC/systemd/beads-backup.timer" "$HOST:$remote_stage/"
-beads_state="$(ssh "$HOST" "changed=; for u in beads-dolt.service beads-backup.timer; do \
-    systemctl --user is-active --quiet \$u && ! cmp -s '$remote_stage/'\$u \$HOME/.config/systemd/user/\$u \
-      && changed=\"\$changed \$u\"; done; \
-  if [ '${install_changed}' = yes ] && systemctl --user is-active --quiet beads-dolt.service; then \
-    case \" \$changed \" in *' beads-dolt.service '*) ;; *) changed=\"\$changed beads-dolt.service\" ;; esac; fi; \
-  sudo install -m 0755 -o root -g root '$remote_stage/beads-firewall.sh' /usr/local/sbin/beads-firewall \
-  && sudo /usr/local/sbin/beads-firewall \
-  && install -m 0755 '$remote_stage/beads-backup.sh' \$HOME/.local/bin/beads-backup \
-  && install -m 0644 '$remote_stage/beads-dolt.service' '$remote_stage/beads-backup.service' '$remote_stage/beads-backup.timer' \$HOME/.config/systemd/user/ \
-  && systemctl --user daemon-reload \
-  && if [ -d \$HOME/beads-server ] && [ -x /usr/local/bin/dolt ]; then \
-       systemctl --user enable --now beads-dolt.service beads-backup.timer \
-       && { [ -z \"\$changed\" ] || systemctl --user restart \$changed; } \
-       && echo \"beads-server: enabled\${changed:+; restarted\$changed}\"; \
-     else echo 'beads-server: ~/beads-server or dolt missing; not started'; fi")"
+if [ -z "$BEADS_SERVER_HOST" ]; then
+  beads_state="$(ssh "$HOST" "for u in beads-backup.timer beads-dolt.service; do \
+    if systemctl --user is-enabled --quiet \$u || systemctl --user is-active --quiet \$u; then \
+      systemctl --user disable --now \$u && echo \"beads-server: no BEADS_SERVER_HOST; \$u stopped\"; fi; done; \
+    echo 'beads-server: no BEADS_SERVER_HOST; no shared beads server (scanner uses its local queue only)'")"
+else
+  if [ -n "$BEADS_BACKUP_GIT_URL" ]; then
+    beads_units="beads-dolt.service beads-backup.timer"
+    backup_off=""
+  else
+    beads_units="beads-dolt.service"
+    backup_off="if systemctl --user is-enabled --quiet beads-backup.timer \
+        || systemctl --user is-active --quiet beads-backup.timer; then \
+        systemctl --user disable --now beads-backup.timer; fi; \
+      echo 'beads-server: no BEADS_BACKUP_GIT_URL; beads-backup.timer off'; "
+  fi
+  scp "$SRC/scripts/beads-firewall.sh" "$SRC/scripts/beads-backup.sh" "$SRC/systemd/beads-dolt.service" \
+    "$SRC/systemd/beads-backup.service" "$SRC/systemd/beads-backup.timer" "$HOST:$remote_stage/"
+  beads_state="$(ssh "$HOST" "changed=; for u in ${beads_units}; do \
+      systemctl --user is-active --quiet \$u && ! cmp -s '$remote_stage/'\$u \$HOME/.config/systemd/user/\$u \
+        && changed=\"\$changed \$u\"; done; \
+    if [ '${install_changed}' = yes ] && systemctl --user is-active --quiet beads-dolt.service; then \
+      case \" \$changed \" in *' beads-dolt.service '*) ;; *) changed=\"\$changed beads-dolt.service\" ;; esac; fi; \
+    sudo install -m 0755 -o root -g root '$remote_stage/beads-firewall.sh' /usr/local/sbin/beads-firewall \
+    && sudo /usr/local/sbin/beads-firewall \
+    && install -m 0755 '$remote_stage/beads-backup.sh' \$HOME/.local/bin/beads-backup \
+    && install -m 0644 '$remote_stage/beads-dolt.service' '$remote_stage/beads-backup.service' '$remote_stage/beads-backup.timer' \$HOME/.config/systemd/user/ \
+    && systemctl --user daemon-reload \
+    && { ${backup_off}:; } \
+    && if [ -d \$HOME/beads-server ] && [ -x /usr/local/bin/dolt ]; then \
+         systemctl --user enable --now ${beads_units} \
+         && { [ -z \"\$changed\" ] || systemctl --user restart \$changed; } \
+         && echo \"beads-server: enabled\${changed:+; restarted\$changed}\"; \
+       else echo 'beads-server: ~/beads-server or dolt missing; not started'; fi")"
+fi
 echo "$beads_state"
 
 # IO accounting (vap-y31d): systemd drop-ins so every unit and container scope

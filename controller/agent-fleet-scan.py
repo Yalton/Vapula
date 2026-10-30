@@ -4069,7 +4069,7 @@ def advance_team_jobs(token, deferred_repos=()):
     if not groups:
         return
     if not server_beads.reachable():
-        print("beads server unreachable; team jobs wait for the next scan")
+        print(f"{server_beads.unavailable()}; team jobs wait for the next scan")
         return
     for (repo, database, team), mirrors in sorted(groups.items()):
         try:
@@ -4128,9 +4128,13 @@ def intake_repo_beads(repos, token, budget, used):
             enrolled.append((repo, database, settings))
     if not enrolled:
         return 0
+    if not server_beads.configured():
+        # A .fleet.json names a beads database, but this install has no shared
+        # server: the scanner works from its local queue only.
+        print(f"{server_beads.unavailable()}; repo bead intake is off")
+        return 0
     if not server_beads.reachable():
-        print(f"beads server {server_beads.HOST}:{server_beads.PORT} unreachable; "
-              "bead intake skipped this scan")
+        print(f"{server_beads.unavailable()}; bead intake skipped this scan")
         return 0
     enrolled = [entry for entry in enrolled if attached(*entry[:2], token)]
     databases = {database for _, database, _ in enrolled}
@@ -4871,8 +4875,7 @@ def project_bead_status(token, deferred_repos=()):
     if not pending:
         return
     if not server_beads.reachable():
-        print(f"beads server {server_beads.HOST}:{server_beads.PORT} unreachable; "
-              "bead status updates wait for the next scan")
+        print(f"{server_beads.unavailable()}; bead status updates wait for the next scan")
         return
     for mirror in pending:
         try:

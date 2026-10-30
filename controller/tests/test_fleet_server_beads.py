@@ -612,6 +612,17 @@ class ReachableTests(unittest.TestCase):
         with patch.object(server_beads.socket, "create_connection", side_effect=OSError("refused")):
             self.assertFalse(server_beads.reachable())
 
+    def test_no_server_host_never_connects(self):
+        with patch.object(server_beads, "HOST", ""), \
+                patch.object(server_beads.socket, "create_connection") as connect:
+            self.assertFalse(server_beads.configured())
+            self.assertFalse(server_beads.reachable())
+            with self.assertRaisesRegex(server_beads.Unreachable, "no shared beads server"):
+                server_beads.existing_stub("vap")
+            with self.assertRaisesRegex(server_beads.Unreachable, "BEADS_SERVER_HOST is empty"):
+                server_beads.run("vap", ["ready"])
+        connect.assert_not_called()
+
     def test_an_accepted_connection_is_reachable(self):
         with patch.object(server_beads.socket, "create_connection", return_value=MagicMock()) as connect:
             self.assertTrue(server_beads.reachable())

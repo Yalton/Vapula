@@ -12,7 +12,8 @@ from pathlib import Path
 from fleet import install_config as ic
 
 SRC = Path(__file__).resolve().parents[1]
-# A value for every key an install must choose; nothing in the code supplies one.
+# A value for every key an install must choose (and the optional shared beads
+# server); nothing in the code supplies one.
 REQUIRED = {"FLEET_HOST": "ops@fleet.example", "GITEA_URL": "https://gitea.example",
             "FLEET_CATALOG_OWNERS": "acme", "FLEET_OPS_REPO": "acme-bot/fleet-ops",
             "BEADS_BACKUP_GIT_URL": "git@gitea.example:acme/beads-backup.git",
@@ -51,7 +52,7 @@ class ResolveTests(unittest.TestCase):
             ic.load(Path("/nonexistent/install.env"), environ={})
         message = str(caught.exception)
         self.assertIn("/nonexistent/install.env does not exist", message)
-        for key in REQUIRED:
+        for key in ic.REQUIRED:
             self.assertIn(f"{key} is not set in /nonexistent/install.env", message)
 
     def test_a_missing_required_key_is_refused_with_its_name_and_file(self):
@@ -136,6 +137,27 @@ class ResolveTests(unittest.TestCase):
             resolve({"GITEA_URL": ""})
         merged = resolve({"FLEET_SEARXNG_URL": "", "FLEET_SKILLS_REPO": "", "FLEET_BEELZE_TUNNEL_HOST": ""})
         self.assertEqual(merged["FLEET_SEARXNG_URL"], "")
+
+    def test_no_shared_beads_server_leaves_both_beads_keys_empty(self):
+        values = {key: value for key, value in REQUIRED.items()
+                  if key not in ("BEADS_SERVER_HOST", "BEADS_BACKUP_GIT_URL")}
+        for given in ({}, {"BEADS_SERVER_HOST": "", "BEADS_BACKUP_GIT_URL": ""}):
+            with self.subTest(given=given):
+                merged = ic.resolve({**values, **given})
+                self.assertEqual((merged["BEADS_SERVER_HOST"], merged["BEADS_BACKUP_GIT_URL"]), ("", ""))
+        self.assertEqual(ic.resolve({**values, "BEADS_SERVER_HOST": "10.0.0.5", "BEADS_BACKUP_GIT_URL": ""})
+                         ["BEADS_SERVER_HOST"], "10.0.0.5")
+
+    def test_a_backup_url_without_a_beads_server_is_refused(self):
+        with self.assertRaisesRegex(ic.InstallConfigError, "BEADS_BACKUP_GIT_URL is set but BEADS_SERVER_HOST "
+                                                           "is empty: there is no shared beads server"):
+            resolve({"BEADS_SERVER_HOST": ""})
+
+    def test_set_beads_values_are_still_validated(self):
+        with self.assertRaisesRegex(ic.InstallConfigError, "BEADS_BACKUP_GIT_URL=not a url: must be a git URL"):
+            ic.resolve({**REQUIRED, "BEADS_BACKUP_GIT_URL": "not a url"})
+        self.assertEqual(resolve({"BEADS_BACKUP_GIT_URL": "/srv/beads-backup.git"})["BEADS_BACKUP_GIT_URL"],
+                         "/srv/beads-backup.git")
 
     def test_inconsistent_topology_is_refused(self):
         with self.assertRaisesRegex(ic.InstallConfigError, "workers could reach the beads server"):
@@ -241,6 +263,13 @@ class CheckHostTests(unittest.TestCase):
             problems = ic.check_host(self.env(), home=home, addresses={"docker0": {"172.18.0.1"}})
         self.assertEqual(len(problems), 1)
         self.assertIn("docker0 has 172.18.0.1", problems[0])
+
+    def test_no_beads_server_host_passes_even_with_a_server_directory(self):
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "beads-server").mkdir()
+            problems = ic.check_host(self.env(BEADS_SERVER_HOST="", BEADS_BACKUP_GIT_URL=""), home=home,
+                                     addresses={"docker0": {"172.17.0.1"}})
+        self.assertEqual(problems, [])
 
     def test_a_beads_address_this_host_lacks_is_named_only_when_it_runs_the_server(self):
         addresses = {"docker0": {"172.17.0.1"}, "eth0": {"10.0.0.9"}}

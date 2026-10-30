@@ -372,6 +372,15 @@ class KeepClaimsTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("2 fleet bead claim(s)", problems[0])
 
+    def test_no_shared_beads_server_says_so_without_connecting(self):
+        with patch.object(watchdog.server_beads, "HOST", ""), \
+             patch.object(watchdog.server_beads.socket, "create_connection") as connect, \
+             patch.object(watchdog, "bead_rows", return_value=[mirror("m1")]):
+            problems = watchdog.keep_claims()
+        connect.assert_not_called()
+        self.assertEqual(problems, ["No shared beads server (BEADS_SERVER_HOST is empty); "
+                                    "1 fleet bead claim(s) not heartbeated"])
+
     def test_an_unreadable_queue_is_left_to_detect(self):
         with patch.object(watchdog, "bead_rows", side_effect=OSError("gone")):
             self.assertEqual(watchdog.keep_claims(), [])
