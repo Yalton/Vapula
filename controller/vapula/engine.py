@@ -902,6 +902,19 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         # window still blocks; blocked_until sees every blocking window.
         blocked = (self._blocked_until(replace(contact, provider=attempt["provider"]))
                    if contact is not None and attempt["provider"] in usage.PROVIDERS else None)
+        # A job past the gate is admitted until 100%, so a refusal while a window reads just under
+        # it (rounding, poll lag) is the vendor limit, not a mystery: wait for that window's reset
+        # as the fleet gate sees it, and do not count it toward the stall.
+        near_limit = (contact is not None and contact.past_gate and attempt["provider"] in usage.PROVIDERS
+                      and available == attempt["provider"] and blocked is None
+                      and self.capacity.over_fleet_gate(attempt["provider"]))
+        if near_limit:
+            self.store.update_attempt(attempt["id"], status="usage-wait", wip_sha=sha, finished_at=now())
+            until = self._blocked_until(replace(contact, provider=attempt["provider"], past_gate=False))
+            self.store.set_state(thread["id"], "usage-wait",
+                                 f"{attempt['provider']} hit its usage limit; waiting for usage reset",
+                                 resume_at=self._recheck_at(until), usage_pauses=thread["usage_pauses"])
+            return
         # The provider refused with a limit error although no window blocks it: a few of these
         # in a row mean waiting will not help, so the owner is asked instead.
         pauses = thread["usage_pauses"] + (1 if available == attempt["provider"] and blocked is None else 0)

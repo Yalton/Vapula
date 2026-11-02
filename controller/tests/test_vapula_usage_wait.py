@@ -395,6 +395,37 @@ class UsageWaitTests(unittest.TestCase):
         _, _, start = self.launch(inherit)
         start.assert_called_once()
 
+    def test_a_job_past_the_gate_refused_just_under_100_waits_for_the_reset_and_never_stalls(self):
+        self.over_the_gate(seven_day=99)  # the vendor refuses; the poll lags or rounds below 100
+        tid, _ = self.running()
+        self.store.set_past_gate(tid, "on")
+        self.finish(tid)
+        for _ in range(4):
+            thread = self.store.thread(tid)
+            self.assertEqual((thread["state"], thread["resume_at"], thread["usage_pauses"]),
+                             ("usage-wait", iso(RESET), 0))
+            self.pause_again(tid)
+        self.assertEqual(self.store.thread(tid)["state"], "usage-wait")
+
+    def test_a_job_past_the_gate_refused_without_a_reset_time_rechecks_later(self):
+        self.over_the_gate(seven_day=99)
+        self.eng.capacity._status = lambda: {
+            "claude": {"state": "ok", "window": {"five_hour": 1, "seven_day": 1}},
+            "codex": {"state": "ok", "window": {"five_hour": 10, "seven_day": 99}}}
+        tid, _ = self.running()
+        self.store.set_past_gate(tid, "on")
+        self.finish(tid)
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["resume_at"], thread["usage_pauses"]),
+                         ("usage-wait", iso(NOW + capacity.USAGE_RECHECK_SECONDS), 0))
+
+    def test_a_job_past_the_gate_refused_under_the_fleet_gate_still_counts(self):
+        self.over_the_gate(seven_day=20)
+        tid, _ = self.running()
+        self.store.set_past_gate(tid, "on")
+        self.finish(tid)
+        self.assertEqual(self.store.thread(tid)["usage_pauses"], 1)
+
     def test_turning_the_override_on_rechecks_a_waiting_job_now(self):
         self.over_the_gate()
         tid = self.store.create_direct("codex", "o/r", "build it")

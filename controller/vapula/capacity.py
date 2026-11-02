@@ -152,6 +152,18 @@ class Capacity:
             times.append(float(value))
         return max(times) if times else None
 
+    def over_fleet_gate(self, provider):
+        """True when a measured window of *provider* is at or over the fleet usage gate.
+
+        A contact past the gate is admitted until 100%, so a vendor refusal just under 100
+        (rounding, poll lag) reads as available; a window over the fleet gate makes it plausible."""
+        used, error = self._usage()
+        window = used.get(provider) if not error else None
+        if not self._measured(window, provider):
+            return False
+        gate = self._gate()
+        return any(_number(window.get(key)) and window[key] >= gate for key in ("five_hour", "seven_day"))
+
     def blocked_until(self, contact):
         """Epoch seconds when this frontier contact is no longer blocked by usage, or None.
 
