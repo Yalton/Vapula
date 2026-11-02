@@ -1045,10 +1045,13 @@ class Store:
 
         The pulls history follows along: a new pr_number is recorded under the
         current series, merging marks it merged, and *pr_closed* or clearing
-        pr_number (a new series) marks a still-open one closed."""
+        pr_number (a new series) marks a still-open one closed. Any state but
+        usage-wait clears resume_at unless the caller sets it."""
         unknown = set(fields) - THREAD_FIELDS
         if unknown:
             raise ValueError(f"unknown thread fields: {sorted(unknown)}")
+        if state != "usage-wait":
+            fields.setdefault("resume_at", "")  # only a usage-wait thread has a reset time
         sets = ", ".join(f"{k} = ?" for k in fields)
         with closing(self._connect()) as db, db:
             if require_review:

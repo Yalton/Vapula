@@ -255,7 +255,7 @@ function WorkingIndicator({ activity, fallback }: { activity: Activity; fallback
 
 const LIVE_STATES = ["starting", "planning", "running"];
 /** States with a worker busy on the thread, team states included (ACTIVE_STATES in vapula/server.py). */
-const ACTIVE_STATES = [...LIVE_STATES, "leading", "final-review", "usage-wait"];
+const ACTIVE_STATES = [...LIVE_STATES, "leading", "final-review"];
 const USAGE_POLL_MS = 10000;
 const count = new Intl.NumberFormat();
 const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });

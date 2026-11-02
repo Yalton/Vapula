@@ -72,7 +72,7 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
         "updated_at": row.get("updated_at"),
         "done": state in JOB_DONE,
         "outcome": state if state in JOB_DONE else None,
-        "resume_at": row.get("resume_at") or None,
+        "resume_at": (row.get("resume_at") or None) if state == "usage-wait" else None,
         "url": thread_link(public_url, row),
     }
     if row.get("kind") == "team":

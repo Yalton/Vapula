@@ -682,6 +682,20 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(body["resume_at"], "2026-11-02T20:00:00+00:00")
         self.assertEqual(server.public_thread(row)["resume_at"], "2026-11-02T20:00:00+00:00")
 
+    def test_leaving_usage_wait_drops_the_reset_time(self):
+        _, job, _ = self.submit()
+        self.store.set_state(job["id"], "usage-wait", "usage limit", resume_at="2026-11-02T20:00:00+00:00")
+        self.store.set_state(job["id"], "stopped", "Stopped by owner")
+        row = self.store.thread(job["id"])
+        self.assertEqual(row["resume_at"], "")
+        self.assertIsNone(jobs.view(row)["resume_at"])
+        self.assertIsNone(jobs.view({"id": "d-1", "state": "stopped", "resume_at": "stale"})["resume_at"])
+
+    def test_usage_wait_with_unknown_reset_reports_null(self):
+        _, job, _ = self.submit()
+        self.store.set_state(job["id"], "usage-wait", "usage limit", resume_at="")
+        self.assertIsNone(jobs.view(self.store.thread(job["id"]))["resume_at"])
+
     def test_link_is_relative_without_public_url(self):
         row = {"id": "d-1", "contact": "local", "state": "queued"}
         self.assertEqual(jobs.view(row)["url"], "/?contact=local&thread=d-1")
