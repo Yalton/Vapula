@@ -16,6 +16,9 @@ LEARNED_FILE = ".fleet-learned.txt"
 MAX_LEARNED_LINES = 3
 MAX_LEARNED_CHARS = 300
 MAX_LEARNED_BYTES = 8192
+# The worker's "no safe assumption exists" note: the controller keeps the work on
+# needs_owner_branch, never merges it, and hands the bead to the owner (vap-a2dx.5).
+NEEDS_OWNER_FILE = ".fleet-needs-owner.md"
 
 _ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 _BRANCH = re.compile(rf"bead/({_ID})")
@@ -29,6 +32,12 @@ def external_ref(repo, bead_id):
 
 def branch_name(bead_id):
     return f"bead/{bead_id}"
+
+
+def needs_owner_branch(bead_id):
+    """Where a bead's unmerged work waits for the owner's answer: outside bead/,
+    so nothing the controller does with bead branches ever touches it."""
+    return f"needs-owner/{bead_id}"
 
 
 def pr_body(bead_id):

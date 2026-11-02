@@ -26,8 +26,13 @@ def with_risk(body: str, risk: str) -> str:
 
 
 def take_assumptions(workspace: str | Path) -> str:
+    """Consume the worker's assumptions note."""
+    return take_note(workspace, ASSUMPTIONS)
+
+
+def take_note(workspace: str | Path, name: str) -> str:
     """Consume a worker note without following a link or blocking on a FIFO."""
-    path = Path(workspace) / ASSUMPTIONS
+    path = Path(workspace) / name
     if path.is_symlink():
         path.unlink()
         return ""
