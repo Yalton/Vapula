@@ -297,6 +297,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const [chatAction, setChatAction] = useState<"stop" | "delete" | null>(null);
   const [chatActionError, setChatActionError] = useState("");
   const [savingGate, setSavingGate] = useState(false);
+  const [gateNote, setGateNote] = useState("");
   const [disconnected, setDisconnected] = useState(false);
   // A team job's piece the timeline is narrowed to.
   const [piece, setPiece] = useState<string | null>(null);
@@ -455,7 +456,14 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const changePastGate = (value: PastGate) => {
     setSavingGate(true);
     setChatActionError("");
-    api.setPastGate(threadId, value).then((t) => setThread((prev) => ({ ...prev, ...t })))
+    setGateNote("");
+    const live = thread !== null && ["starting", "planning", "running"].includes(thread.state);
+    const allowed = value === "on" || (value === "inherit" && Boolean(thread?.agent_past_usage_gate));
+    api.setPastGate(threadId, value).then((t) => {
+      setThread((prev) => ({ ...prev, ...t }));
+      // A worker already running keeps its grant; the gate is checked again at the next launch.
+      if (live && !allowed) setGateNote("The running worker continues until it stops; the usage gate applies from the next attempt.");
+    })
       .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setChatActionError(err.message); })
       .finally(() => setSavingGate(false));
   };
@@ -580,6 +588,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       {disconnected && <div className="px-5 py-2 text-sm text-amber-300">Disconnected · reconnecting</div>}
       {retryError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{retryError}</div>}
       {chatActionError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{chatActionError}</div>}
+      {gateNote && <div className="px-5 py-2 text-xs text-slate-400" role="status" data-testid="usage-gate-note">{gateNote}</div>}
       {thread.reason && <div data-testid="thread-reason" className="border-b border-amber-400/15 bg-amber-400/8 px-5 py-2 text-sm text-amber-200">{thread.reason}</div>}
       {thread.kind === "team" && ["stopping", "stopped"].includes(thread.state) &&
         <div className="border-b border-white/8 bg-(--surface-panel) px-6 py-3 text-center text-sm text-slate-400">
