@@ -26,6 +26,38 @@ export type RepoBeadCounts = { inProgress: number; ready: number; readyByPriorit
 export type RepoBeads = {
   repository: string; state: string; counts: RepoBeadCounts; ready: RepoBead[]; inProgress: RepoBead[]; databases?: string[];
 };
+/** One bead of a project lane (GET /api/projects/repo). state drives its colour. */
+export type ProjectBeadState = "epic" | "done" | "in-progress" | "usage-wait" | "needs-owner" | "failed"
+  | "blocked" | "deferred" | "ready";
+export type ProjectBead = {
+  id: string; title: string; status: string; issue_type: string; priority: number | null; assignee: string | null;
+  labels: string[]; parent: string | null; epic: string; depends_on: string[];
+  /** The agent its nearest agent:<id> pin names; a team:<name> pin sets team instead. */
+  agent: string | null; team: string | null; state: ProjectBeadState; assumed: boolean;
+  usage_wait_until: string | null; usage_wait_provider: string | null;
+  /** The newest scanner run of this bead, and the agent whose list shows it. */
+  ticket: { thread_id: string; contact: string | null; state: string } | null;
+};
+/** needs-owner: nothing left the agent can do, but beads wait on the owner. */
+export type ProjectRunState = "running" | "usage-wait" | "queued" | "not-started" | "needs-owner" | "finished" | "empty";
+export type ProjectEpic = {
+  id: string; title: string; priority: number | null; agent: string | null; team: string | null;
+  /** A closed epic kept as a lane only because open beads under it have no open epic above them. */
+  closed: boolean;
+  state: ProjectRunState; usage_wait_until: string | null; agents: string[];
+  counts: { total: number; done: number; in_progress: number; needs_owner: number };
+};
+export type ProjectView = {
+  state: ProjectRunState; usage_wait_until: string | null; epics: ProjectEpic[]; beads: ProjectBead[];
+  agents: string[]; needs_owner: ProjectBead[]; assumptions: ProjectBead[];
+};
+/** state: "ok", "no-config" (.fleet.json names no beads database), "not-enrolled" or "unavailable". */
+export type ProjectRepo = {
+  repo: string; database: string | null; state: "ok" | "no-config" | "not-enrolled" | "unavailable";
+  view: ProjectView | null;
+  enroll: { prefix: string | null; database: string | null; command: string | null;
+    fleet_json: { beads: { database: string } } | null };
+};
 export type Thread = {
   id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
@@ -194,6 +226,7 @@ export const api = {
   connectedBeads: () => call<{ repositories: RepoBeads[] }>("/api/coordination/beads"),
   repoBeads: (repo: string) => call<{ repositories: RepoBeads[] }>(
     `/api/coordination/beads?repo=${encodeURIComponent(repo)}&all=1`),
+  projectRepo: (repo: string) => call<ProjectRepo>(`/api/projects/repo?repo=${encodeURIComponent(repo)}`),
   maintenanceRepos: () => call<{ repos: Record<string, MaintainedRepo>; gitea_url: string }>("/api/maintenance/repos"),
   maintenancePreview: (repo: string) => call<MaintenancePreview>(
     `/api/maintenance/repos/preview?repo=${encodeURIComponent(repo)}`),

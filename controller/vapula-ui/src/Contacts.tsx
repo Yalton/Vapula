@@ -1,13 +1,15 @@
 import { ReactNode, useEffect, useState } from "react";
-import { Archive, ChevronRight, Network, Settings as SettingsIcon, ShieldCheck, Users } from "lucide-react";
+import { Archive, ChevronRight, FolderKanban, Network, Settings as SettingsIcon, ShieldCheck, Users } from "lucide-react";
 import { Contact } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 
 export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onTeamJobs, teamActive = false, onMaintained, maintainedActive = false,
+  onProjects, projectsActive = false,
   onConnected, connectedActive = false, connectedCount = 0 }:
   { contacts: Contact[]; selected: Contact | null; onSelect: (c: Contact) => void; alerts?: ReactNode;
     onSettings?: () => void; onTeamJobs?: () => void; teamActive?: boolean;
     onMaintained?: () => void; maintainedActive?: boolean;
+    onProjects?: () => void; projectsActive?: boolean;
     onConnected?: () => void; connectedActive?: boolean; connectedCount?: number }) {
   const archived = contacts.filter((c) => c.archived);
   const [archiveOpen, setArchiveOpen] = useState(false);
@@ -38,6 +40,12 @@ export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onT
         <span className="block truncate text-sm font-semibold text-slate-100">Team jobs</span>
         <span className="block truncate text-xs text-slate-400">A lead and builders together</span>
       </span>
+    </button>}
+    {onProjects && <button onClick={onProjects} aria-current={projectsActive ? "page" : undefined} aria-label="Projects" title="Projects"
+      className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${projectsActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
+      <span className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-violet-200 ring-1 ring-violet-300/20"><FolderKanban size={20} aria-hidden="true" /></span>
+      <span className="min-w-0 max-lg:hidden"><span className="block truncate text-sm font-semibold text-slate-100">Projects</span>
+        <span className="block truncate text-xs text-slate-400">Epics run by one agent</span></span>
     </button>}
     {onMaintained && <button onClick={onMaintained} aria-current={maintainedActive ? "page" : undefined} aria-label="Maintained repos" title="Maintained repos"
       className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${maintainedActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
