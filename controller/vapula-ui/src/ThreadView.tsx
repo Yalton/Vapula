@@ -255,7 +255,7 @@ function WorkingIndicator({ activity, fallback }: { activity: Activity; fallback
 
 const LIVE_STATES = ["starting", "planning", "running"];
 /** States with a worker busy on the thread, team states included (ACTIVE_STATES in vapula/server.py). */
-const ACTIVE_STATES = [...LIVE_STATES, "leading", "final-review"];
+const ACTIVE_STATES = [...LIVE_STATES, "leading", "final-review", "usage-wait"];
 const USAGE_POLL_MS = 10000;
 const count = new Intl.NumberFormat();
 const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
@@ -537,6 +537,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             {latestRisk?.risk && <span className="rounded-full border border-amber-300/30 px-2 py-0.5 text-xs font-semibold text-amber-200"
               data-testid="review-risk" title={latestRisk.risk_reasons?.join("; ") || "Review risk"}>
               Risk: {latestRisk.risk}</span>}</div>
+          {thread.state === "usage-wait" && <div className="mt-1 text-xs text-slate-400" data-testid="resume-at">
+            {thread.resume_at && !Number.isNaN(Date.parse(thread.resume_at))
+              ? `Resumes around ${new Date(thread.resume_at).toLocaleString()}`
+              : "Resumes when usage is checked again"}</div>}
           <div className="mt-1 truncate text-xs text-slate-400">{thread.repo || "New repository"}{thread.repo_created && thread.repo ? " · new" : ""}
             {thread.model ? <span data-testid="thread-model"> · {thread.model}</span> : null}
             {!Number.isNaN(when(thread.created_at)) && <span data-testid="thread-started" title={fullTime(when(thread.created_at))}> · started {clockTime(when(thread.created_at))}</span>}</div>
@@ -545,7 +549,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
         {thread.kind === "team" && thread.team && !["merged", "failed", "stopping", "stopped"].includes(thread.state) && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
           onSaved={(saved) => setThread((prev) => ({ ...prev, ...saved }))} />}
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
-        {(thread.state === "stalled" || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you") && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
+        {(thread.state === "stalled" || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you" || thread.state === "usage-wait") && <button onClick={retry} disabled={retrying} aria-label={thread.state === "usage-wait" ? "Resume now" : "Retry"} className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{thread.state === "usage-wait" ? "Resume now" : retrying ? "Retrying…" : "Retry"}</span></button>}
         {thread.kind === "direct" && !["merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null} aria-label="Stop chat" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"><Square size={13} />Stop</button>}
         {thread.kind === "team" && !["merged", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null}
           aria-label={thread.state === "stopping" ? "Retry Stop job" : "Stop job"}

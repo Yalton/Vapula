@@ -36,7 +36,7 @@ from vapula.store import TEAM_FINISHED, JobLimit, Store
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
-                 "created_at", "updated_at", "epic_mode", "standing_team_id")
+                 "created_at", "updated_at", "epic_mode", "standing_team_id", "resume_at")
 COOKIE = "fm_session"
 DRAIN_TIMEOUT = 2  # seconds a refused request may take to hand over its unread body
 MAX_BODY = 65536

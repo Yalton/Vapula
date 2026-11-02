@@ -3,9 +3,8 @@ import { Plus, Search, X } from "lucide-react";
 import { api, Contact, isAuthLost, Thread } from "./api";
 import { agentIdentity } from "./AgentIdentity";
 import { NewTask } from "./NewTask";
+import { stateLabel } from "./TeamJobs";
 import { fullTime, relativeTime, when } from "./time";
-
-function stateLabel(state: string) { return state.replaceAll("_", " "); }
 
 export function Threads({ contact, selected, onSelect, onAuthLost, refreshKey }:
   { contact: Contact; selected: Thread | null; onSelect: (t: Thread) => void; onAuthLost: () => void; refreshKey: number }) {
