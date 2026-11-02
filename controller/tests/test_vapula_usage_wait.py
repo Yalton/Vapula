@@ -660,6 +660,43 @@ class PlannerUsageWaitTests(unittest.TestCase):
         self.step("ERROR")
         return first
 
+    def real_capacity(self, seven_day):
+        """Real admission: claude full, codex weekly at *seven_day*% against the 70% gate."""
+        window = {"five_hour": 10, "seven_day": seven_day, "resets_at": {"seven_day": RESET}}
+        self.cap = self.eng.capacity = capacity.Capacity(
+            status=lambda: {"claude": {"state": "ok", "window": {"five_hour": 100, "seven_day": 100}},
+                            "codex": {"state": "ok", "window": window}},
+            threshold=lambda: 70, clock=lambda: self.now)
+        return window
+
+    def test_a_past_gate_jobs_planner_plans_and_waits_only_at_the_vendor_limit(self):
+        self.store.set_past_gate(self.tid, "on")
+        window = self.real_capacity(seven_day=99)  # claude full, codex over the fleet gate
+        self.step()  # queued -> planning: past the gate, codex at 99% still admits
+        self.assertEqual(self.thread()["state"], "planning", self.thread()["reason"])
+        first = self.store.current_attempt(self.tid)
+        self.assertEqual(first["provider"], "codex")
+        self.store.add_events(self.tid, [{"id": "planner-limit", "type": "error",
+                                          "error": "You've hit your usage limit"}])
+        self.step("ERROR")  # refused at 99%: a vendor limit, not a mystery
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["resume_at"], thread["usage_pauses"]),
+                         ("usage-wait", iso(RESET), 0), thread["reason"])
+        self.now = RESET + 1
+        window["seven_day"] = 85  # reset, still over the fleet gate: the job's allowance holds
+        self.cap.refresh()
+        self.step()  # usage-wait -> queued
+        self.assertEqual(self.thread()["state"], "queued", self.thread()["reason"])
+        self.step()  # queued -> planning again on codex
+        self.assertEqual(self.thread()["state"], "planning", self.thread()["reason"])
+        self.assertEqual(self.store.current_attempt(self.tid)["provider"], "codex")
+
+    def test_a_gated_jobs_planner_waits_at_the_fleet_gate(self):
+        self.real_capacity(seven_day=85)
+        self.step()
+        self.assertNotEqual(self.store.current_attempt(self.tid) and
+                            self.store.current_attempt(self.tid)["provider"], "codex")
+
     def test_planner_limit_error_enters_usage_wait(self):
         first = self.plan_until_limit()
         thread = self.thread()
