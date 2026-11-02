@@ -11,6 +11,7 @@ import { Settings } from "./Settings";
 import { TeamJobs } from "./TeamJobs";
 import { MaintainedRepos } from "./MaintainedRepos";
 import { ConnectedAgents } from "./ConnectedAgents";
+import { Projects } from "./Projects";
 
 const firstActive = (list: Contact[]) => list.find((c) => !c.archived) ?? list[0] ?? null;
 
@@ -23,7 +24,7 @@ export function App() {
   const [connectedAgents, setConnectedAgents] = useState<ConnectedAgent[] | null>(null);
   const [connectedError, setConnectedError] = useState("");
   // The middle column: one agent's chats, or the team jobs.
-  const [pane, setPane] = useState<"agents" | "team" | "maintained" | "connected">("agents");
+  const [pane, setPane] = useState<"agents" | "team" | "maintained" | "connected" | "projects">("agents");
   const [page, setPage] = useState<"main" | "settings">(window.location.pathname === "/settings" ? "settings" : "main");
 
   useEffect(() => {
@@ -103,12 +104,14 @@ export function App() {
       onSelect={(c) => { setContact(c); setThread(null); setPane("agents"); go("main"); }} onSettings={() => go("settings")}
       onTeamJobs={() => { setThread(null); setPane("team"); go("main"); }} teamActive={page === "main" && pane === "team"}
       onMaintained={() => { setThread(null); setPane("maintained"); go("main"); }} maintainedActive={page === "main" && pane === "maintained"}
+      onProjects={() => { setThread(null); setPane("projects"); go("main"); }} projectsActive={page === "main" && pane === "projects"}
       onConnected={connectedAgents === null ? undefined : () => { setThread(null); setPane("connected"); go("main"); }}
       connectedActive={page === "main" && pane === "connected"} connectedCount={connectedAgents?.length ?? 0}
       alerts={<Alerts onOpenThread={(contactId, threadId) => { go("main"); openThread(contactId, threadId); }} onAuthLost={() => setAuthed(false)} />} />}
     {page === "settings" ? <div className="col-span-2 min-h-0 min-w-0 max-sm:col-span-1">
       <Settings contacts={contacts} onBack={() => go("main")} onSaved={refreshContacts} onAuthLost={() => setAuthed(false)} />
-    </div> : pane === "maintained" ? <MaintainedRepos onAuthLost={() => setAuthed(false)} /> : pane === "connected" ?
+    </div> : pane === "projects" ? <Projects contacts={contacts} onAuthLost={() => setAuthed(false)}
+      onOpenThread={openThread} /> : pane === "maintained" ? <MaintainedRepos onAuthLost={() => setAuthed(false)} /> : pane === "connected" ?
       <ConnectedAgents agents={connectedAgents ?? []} error={connectedError} /> : <>
     {!focusedTeam && (pane === "team" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
       <TeamJobs contacts={contacts} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
