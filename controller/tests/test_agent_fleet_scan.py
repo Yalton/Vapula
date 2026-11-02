@@ -9567,6 +9567,8 @@ class ProjectUsageOverrideTests(unittest.TestCase):
                 patch.object(scan.beads, "set_labels") as set_labels, \
                 patch.object(scan.beads, "set_metadata"), patch.object(scan.beads, "reopen"), \
                 patch.object(scan.server_beads, "usage_override", **override) as walk, \
+                patch.object(scan.server_beads, "handoff", side_effect=lambda database, bead_id, rows=None: (
+                    None, walk(database, bead_id, rows=rows))), \
                 patch.object(scan.server_beads, "note"), patch.object(scan.server_beads, "set_metadata"), \
                 patch.object(scan.server_beads, "unset_metadata"), \
                 patch.object(scan.view_registry, "record_alert"), patch("builtins.print"):
@@ -9601,23 +9603,24 @@ class ProjectUsageOverrideTests(unittest.TestCase):
         set_labels.assert_called_once_with(
             "fleet-9", ["tier:frontier", "agent:claude", scan.USAGE_WAIT_LABEL, "usage:gated:claude"])
 
-    def test_the_walk_is_shared_per_scan_and_skipped_when_no_agent_is_gated(self):
+    def test_the_walk_is_shared_per_scan(self):
+        # Every scan, gated or not: the same walk finds a hand-off (slice D).
         rows = [self.queued(["tier:frontier", "agent:claude"]),
                 self.queued(["tier:frontier", "agent:claude"], bead_id="fleet-10", source="vap-2")]
-        _, walk = self.refresh(rows, self.OVER)
-        self.assertEqual(walk.call_count, 2)
-        first, second = (c.kwargs["rows"] for c in walk.call_args_list)
-        self.assertIs(first, second)
-        _, walk = self.refresh(rows, self.FREE)
-        walk.assert_not_called()
+        for used in (self.OVER, self.FREE):
+            _, walk = self.refresh(rows, used)
+            self.assertEqual(walk.call_count, 2)
+            first, second = (c.kwargs["rows"] for c in walk.call_args_list)
+            self.assertIs(first, second)
 
-    def test_running_unpinned_or_local_mirrors_are_not_walked(self):
+    def test_running_or_sourceless_mirrors_are_not_walked_and_local_pins_take_no_override(self):
         rows = [self.queued(["tier:frontier", "agent:claude"], status="in_progress"),
-                self.queued(["tier:frontier"], bead_id="fleet-10"),
-                self.queued(["tier:local", "agent:local"], bead_id="fleet-11"),
                 {**self.queued(["tier:frontier", "agent:claude"], bead_id="fleet-12"), "metadata": {"issue": 3}}]
         _, walk = self.refresh(rows, self.OVER)
         walk.assert_not_called()
+        set_labels, _ = self.refresh([self.queued(["tier:local", "agent:local"], bead_id="fleet-11"),
+                                      self.queued(["tier:frontier"], bead_id="fleet-10")], self.OVER, "past-gate")
+        set_labels.assert_not_called()
 
     def test_a_failed_walk_keeps_the_label_and_the_scan(self):
         rows = [self.queued(["tier:frontier", "agent:claude", "usage:past-gate:claude"]),
@@ -10706,3 +10709,223 @@ class NeedsOwnerBranchCleanupTests(unittest.TestCase):
 
     def test_a_requeued_bead_may_clean_again_but_keeps_the_record(self):
         self.assertEqual(scan.FRESH_ATTEMPT_FIELDS["bead_branches_cleaned"], "")
+
+
+class HeldBeadTests(unittest.TestCase):
+    """fleet:held on a source bead: the owner took it back (vap-a2dx.6 slice D). Its work
+    reaches a pushed branch (or stays in its open pull request) before the claim goes."""
+
+    def setUp(self):
+        AgentPinTests.setUp(self)
+        self.calls = []
+        self.held = {"vap-1"}
+        self.rows = []
+        self.meta = {}
+
+        def record(name):
+            return lambda *args, **kwargs: self.calls.append((name, args, kwargs))
+
+        def set_metadata(bead_id, **fields):
+            self.calls.append(("set_metadata", (bead_id,), fields))
+            for row in self.rows:
+                if row["id"] == bead_id:
+                    row["metadata"].update(fields)
+
+        patches = {
+            (scan.beads, "list_all"): {"side_effect": lambda: self.rows},
+            (scan.beads, "set_metadata"): {"side_effect": set_metadata},
+            (scan.beads, "set_labels"): {"side_effect": record("set_labels")},
+            (scan.beads, "close"): {"side_effect": record("close")},
+            (scan.server_beads, "reachable"): {"return_value": True},
+            (scan.server_beads, "run_json"): {"side_effect": lambda database, args, **kw: (
+                [{"id": bead_id} for bead_id in sorted(self.held)] if args[:1] == ["list"] else [])},
+            (scan.server_beads, "note"): {"side_effect": record("note")},
+            (scan.server_beads, "set_metadata"): {"side_effect": record("source_metadata")},
+            (scan.server_beads, "unset_metadata"): {"side_effect": record("source_unset")},
+            (scan.server_beads, "release"): {"side_effect": lambda *a: self.calls.append(("release", a, {})) or True},
+            (scan.view_registry, "record_alert"): {},
+            (scan, "open_bead_pull"): {"return_value": None},
+            (scan, "stop_and_revoke"): {"side_effect": record("stop")},
+            (scan.recovery, "copy_remote_ref"): {"side_effect": record("copy")},
+        }
+        for (owner, name), kwargs in patches.items():
+            patcher = patch.object(owner, name, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        printer = patch("builtins.print")
+        printer.start()
+        self.addCleanup(printer.stop)
+
+    def hold(self, row):
+        self.rows = [row]
+        scan.hold_released_beads("token")
+        return [call[0] for call in self.calls]
+
+    def note(self):
+        return next(call[1][2] for call in self.calls if call[0] == "note")
+
+    def test_a_queued_bead_is_handed_back_with_nothing_to_save(self):
+        row = mirror(status="open", phase="queued")
+        names = self.hold(row)
+        self.assertNotIn("copy", names)
+        self.assertLess(names.index("note"), names.index("close"))
+        self.assertLess(names.index("close"), names.index("release"))  # closed first: no pass sees a lost claim
+        self.assertIn("before any work", self.note())
+        self.assertEqual(row["metadata"]["phase"], scan.PHASE_HELD)
+        self.assertEqual(row["metadata"]["held_released"], "1")
+        self.calls.clear()
+        self.assertEqual(self.hold(row), [])  # done: nothing again
+
+    def test_a_usage_paused_beads_saved_work_goes_to_a_released_branch(self):
+        row = usage_wait_bead()
+        self.hold(row)
+        copy = next(call for call in self.calls if call[0] == "copy")
+        self.assertEqual(copy[1][1:], ("refs/vapula/wip/bead-vap-1/conv-7", "wipsha",
+                                       "refs/heads/vapula/released/vap-1"))
+        self.assertIn("vapula/released/vap-1", self.note())
+        self.assertEqual(row["metadata"]["released_branches"], "vapula/released/vap-1")
+        source = next(call for call in self.calls if call[0] == "source_metadata")
+        self.assertEqual(source[2]["fleet_released_branch"], "vapula/released/vap-1")
+
+    def test_a_running_bead_is_stopped_and_its_checkout_pushed(self):
+        workspace = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+        row = mirror(phase=scan.PHASE_RUNNING, worker_container="fleet-w1", candidate_workspace=str(workspace),
+                     candidate_branch="bead/vap-1", starting_sha="base")
+        candidate = SimpleNamespace(workspace=str(workspace))
+        with patch.object(scan.recovery, "import_candidate", return_value=candidate) as imported, \
+                patch.object(scan.recovery, "save_wip", return_value="abc123def4567") as save:
+            names = self.hold(row)
+        self.assertLess(names.index("stop"), names.index("close"))
+        self.assertEqual(imported.call_args.kwargs["starting_sha"], "base")
+        self.assertEqual(save.call_args.args[1], "refs/heads/vapula/released/vap-1")
+        self.assertIn("abc123def456", self.note())
+
+    def test_a_failed_push_keeps_the_claim_and_is_retried(self):
+        row = usage_wait_bead()
+        with patch.object(scan.recovery, "copy_remote_ref", side_effect=RuntimeError("remote down")):
+            names = self.hold(row)
+        for kept in ("close", "release", "note"):
+            self.assertNotIn(kept, names)
+        self.assertEqual((row["metadata"]["phase"], row["metadata"]["held_failures"]), (scan.PHASE_HELD, 1))
+        self.assertIn(scan.HELD_MIRROR_LABEL, next(c for c in self.calls if c[0] == "set_labels")[1][1])
+        self.calls.clear()
+        self.held = set()  # the owner may even give it back meanwhile: a started hold still finishes
+        names = self.hold(row)
+        self.assertIn("release", names)
+        self.assertEqual(row["metadata"]["held_error"], "")
+
+    def test_an_open_pull_request_is_left_open_and_noted(self):
+        row = mirror(phase=scan.PHASE_AWAITING_CI)
+        with patch.object(scan, "open_bead_pull",
+                          return_value={"number": 7, "html_url": "https://g/o/r/pulls/7"}), \
+                patch.object(scan, "gitea") as gitea:
+            names = self.hold(row)
+        gitea.assert_not_called()  # neither merged nor closed
+        self.assertNotIn("copy", names)
+        self.assertIn("https://g/o/r/pulls/7", self.note())
+        self.assertIn("not merge", self.note())
+        self.assertIn("release", names)
+
+    def test_beads_not_held_merged_or_with_the_owner_are_left_alone(self):
+        for row in (mirror(phase=scan.PHASE_RUNNING, source_bead="vap-2"),
+                    mirror(phase=scan.PHASE_STUCK, bead_give_up="needs the owner"),
+                    mirror(status="closed")):
+            with self.subTest(row=row["metadata"]):
+                self.calls.clear()
+                self.assertEqual(self.hold(row), [])
+
+    def test_other_passes_leave_a_held_mirror_alone(self):
+        row = mirror(phase=scan.PHASE_HELD, conversation_id="c-1")
+        with patch.object(scan.beads, "list_all", return_value=[row]), \
+                patch.object(scan, "finalize_terminal_candidate") as finalize:
+            scan.reconcile("token")
+            scan.recover_ci_candidates("token")
+        finalize.assert_not_called()
+        exclude = []
+        with patch.object(scan.beads, "ready_claim", side_effect=lambda **kw: exclude.append(kw["exclude_labels"])):
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used={})
+        self.assertTrue(exclude and all(scan.HELD_MIRROR_LABEL in labels for labels in exclude))
+        paused = usage_wait_bead(phase=scan.PHASE_HELD, usage_wait_until=scan._usage_iso(NOW - 1))
+        with patch.object(scan.beads, "list_all", return_value=[paused]), \
+                patch.object(scan, "_wake_usage_wait") as wake, \
+                patch.object(scan.server_beads, "handoff") as walk:
+            scan.wake_usage_waits({}, "token", now=NOW)
+        wake.assert_not_called()
+        walk.assert_not_called()
+
+    def test_a_held_mirrors_pull_request_is_never_merged(self):
+        owner = mirror(phase=scan.PHASE_HELD)
+        index = {scan.bead_work.external_ref("o/r", "vap-1"): owner}
+        pull = {"number": 7, "user": {"login": "bot"}, "base": {"ref": "integration"}, "body": "",
+                "head": {"sha": "abc", "ref": "bead/vap-1"}, "title": "vap-1: Add X"}
+        with patch.object(scan.beads, "index_by_external_ref", return_value=index), \
+                patch.object(scan.bead_work, "pull_bead_id", return_value="vap-1"), \
+                patch.object(scan.server_beads, "held", return_value=True), \
+                patch.object(scan, "gitea", side_effect=[[pull], {"statuses": []}]) as gitea:
+            self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "bot", "token"), 0)
+        self.assertEqual(gitea.call_count, 1)
+
+    def test_a_requeued_bead_starts_without_its_old_hold(self):
+        for field in ("held_from", "held_saved", "held_noted", "held_closed", "held_released", "held_failures"):
+            self.assertIn(field, scan.FRESH_ATTEMPT_FIELDS)
+        self.assertNotIn("released_branches", scan.FRESH_ATTEMPT_FIELDS)  # released branches stay recorded
+
+
+class HandOffPinTests(unittest.TestCase):
+    """A hand-off moves queued and usage-paused mirrors to the source's new pin, with
+    their agent-qualified usage labels; running work finishes on the old agent."""
+
+    setUp = AgentPinTests.setUp
+
+    def refresh(self, rows, mark, override=None):
+        with patch.object(scan.beads, "list_all", return_value=rows), \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata"), patch.object(scan.beads, "reopen"), \
+                patch.object(scan.server_beads, "handoff", return_value=(mark, override)) as walk, \
+                patch.object(scan.server_beads, "note"), patch.object(scan.server_beads, "set_metadata"), \
+                patch.object(scan.server_beads, "unset_metadata"), \
+                patch.object(scan.view_registry, "record_alert"), patch("builtins.print"):
+            scan.wake_usage_waits({}, "token", now=NOW)
+        return set_labels, walk
+
+    def queued(self, labels, status="open", **metadata):
+        row = mirror(status=status, **metadata)
+        row["labels"] = labels
+        return row
+
+    def test_a_queued_mirror_moves_to_the_new_agent_with_its_usage_labels(self):
+        row = self.queued(["tier:frontier", "agent:claude", "usage:past-gate:claude"])
+        set_labels, walk = self.refresh([row], ("agent", "codex"), "past-gate")
+        set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:codex", "usage:past-gate:codex"])
+        self.assertEqual(walk.call_args.args, ("vap", "vap-1"))
+
+    def test_a_hand_off_to_a_local_agent_drops_the_frontier_labels(self):
+        row = self.queued(["tier:frontier", "agent:frontier", "usage:gated:frontier", "usage-avoid:claude:frontier"],
+                          usage_avoid_provider="claude", usage_avoid_until=scan._usage_iso(NOW + 600))
+        set_labels, _ = self.refresh([row], ("agent", "local"), "gated")
+        set_labels.assert_called_once_with("fleet-9", ["tier:local", "agent:local"])
+
+    def test_a_hand_off_to_an_auto_agent_carries_the_avoided_provider(self):
+        row = self.queued(["tier:frontier", "agent:claude", scan.USAGE_WAIT_LABEL],
+                          usage_avoid_provider="claude", usage_avoid_until=scan._usage_iso(NOW + 600))
+        set_labels, _ = self.refresh([row], ("agent", "frontier"))
+        set_labels.assert_called_once_with(
+            "fleet-9", ["tier:frontier", "agent:frontier", scan.USAGE_WAIT_LABEL, "usage-avoid:claude:frontier"])
+
+    def test_an_unpinned_mirror_takes_a_new_pin(self):
+        row = self.queued(["tier:local"])
+        set_labels, _ = self.refresh([row], ("agent", "claude"))
+        set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:claude"])
+
+    def test_no_usable_pin_leaves_the_mirror_as_it_is(self):
+        for mark in (("agent", "old"), ("agent", "nobody"), ("team", "docs"), None):
+            with self.subTest(mark=mark):
+                set_labels, _ = self.refresh([self.queued(["tier:local", "agent:local"])], mark)
+                set_labels.assert_not_called()
+
+    def test_running_work_finishes_on_the_old_agent(self):
+        row = self.queued(["tier:frontier", "agent:claude"], status="in_progress", phase=scan.PHASE_RUNNING)
+        set_labels, walk = self.refresh([row], ("agent", "codex"))
+        walk.assert_not_called()
+        set_labels.assert_not_called()

@@ -678,6 +678,20 @@ class RecoveryTests(unittest.TestCase):
         recovery.delete_wip_refs(str(bare), [present, gone], token="tok")
         self.assertEqual(self._remote_refs(bare, "refs/vapula/wip"), [])
 
+    def test_copy_remote_ref_puts_a_saved_wip_on_a_branch(self):
+        workspace, bare = self._wip_workspace()
+        (workspace / "paused.txt").write_text("half done\n")
+        ref = recovery.wip_bead_ref("vap-1", "run-a")
+        sha = recovery.save_wip(workspace, ref, "wip", token="tok", remote_url=str(bare))
+        recovery.copy_remote_ref(str(bare), ref, sha, "refs/heads/vapula/released/vap-1", token="tok")
+        self.assertIn(f"{sha} refs/heads/vapula/released/vap-1", self._remote_refs(bare, "refs/heads"))
+        recovery.copy_remote_ref(str(bare), ref, sha, "refs/heads/vapula/released/vap-1", token="tok")  # again: fine
+        with self.assertRaises(RuntimeError):
+            recovery.copy_remote_ref(str(bare), recovery.wip_bead_ref("vap-1", "gone"), sha,
+                                     "refs/heads/vapula/released/vap-2", token="tok")
+        with self.assertRaises(ValueError):
+            recovery.copy_remote_ref(str(bare), ref, sha, "refs/heads/integration", token="tok")
+
     def test_delete_wip_refs_with_nothing_to_delete_makes_no_call(self):
         with patch("fleet.recovery.subprocess.run") as run:
             recovery.delete_wip_refs("https://g/o/r.git", [], token="tok")
