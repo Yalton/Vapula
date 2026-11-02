@@ -1,6 +1,6 @@
 import { FormEvent, ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
-import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, ExternalLink, Gauge, LoaderCircle, MessagesSquare, RotateCcw, Square, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, ExternalLink, Gauge, GitBranch, LoaderCircle, MessagesSquare, RotateCcw, Square, Trash2, UserRoundCog, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Activity, api, ApiError, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, PastGate, stream, Thread } from "./api";
@@ -9,6 +9,7 @@ import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { PieceGraph } from "./PieceGraph";
 import { ImagePreview } from "#/components/features/images/image-preview";
 import { ChangeTeam, stateLabel } from "./TeamJobs";
+import { tierOf } from "./TeamForm";
 import { type Actor, AGENT_MESSAGE, addressLabel, contactFor, eventActor, latestSnapshots, messageTouches, nestChildren, pieceOpen, toolSummary } from "./timeline";
 import { clockTime, duration, fullTime, shortDuration, when } from "./time";
 
@@ -294,7 +295,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const [sending, setSending] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState("");
-  const [chatAction, setChatAction] = useState<"stop" | "delete" | null>(null);
+  const [chatAction, setChatAction] = useState<"stop" | "delete" | "release" | null>(null);
   const [chatActionError, setChatActionError] = useState("");
   const [savingGate, setSavingGate] = useState(false);
   const [gateNote, setGateNote] = useState("");
@@ -476,6 +477,16 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       .finally(() => setChatAction(null));
   };
 
+  const release = () => {
+    if (!window.confirm("Release this chat? It ends here, and its unpublished work is pushed to a new branch "
+      + "you can pull and continue yourself. No pull request is opened.")) return;
+    setChatAction("release");
+    setChatActionError("");
+    api.release(threadId).then((t) => setThread((prev) => ({ ...prev, ...t })))
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setChatActionError(err.message); })
+      .finally(() => setChatAction(null));
+  };
+
   const deleteChat = () => {
     const question = thread?.kind === "team"
       ? "Delete this team job, its history and local workspaces? Repositories, branches and pull requests will remain."
@@ -539,6 +550,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
     epicGraphReviews.push({ ...selectedEpicReview, kind: "final" });
   const wholeReview = (thread.reviews ?? []).filter((r) => r.kind === "final").at(-1);
   const latestRisk = (thread.reviews ?? []).filter((r) => r.risk).at(-1);
+  // A paused, stalled or stopped chat with no worker running: the owner may release it or hand it off.
+  const settled = thread.kind === "direct" && ["usage-wait", "stalled", "stopped"].includes(thread.state) && !thread.released_branch;
+  const releasedUrl = thread.released_branch && thread.repo_url
+    ? `${thread.repo_url}/src/branch/${thread.released_branch.split("/").map(encodeURIComponent).join("/")}` : null;
   return (
     <main className="flex h-full min-h-0 flex-col bg-(--surface-main)">
       <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-(--surface-panel) px-5">
@@ -574,7 +589,18 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             className="max-w-48 rounded-xl border border-white/10 bg-(--surface-input) px-2 py-2 text-xs text-slate-200 outline-none focus:border-violet-300/50 disabled:opacity-50" />
         </label>}
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
-        {(thread.state === "stalled" || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you" || thread.state === "usage-wait") && <button onClick={retry} disabled={retrying} aria-label={thread.state === "usage-wait" ? "Resume now" : "Retry"} className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{thread.state === "usage-wait" ? "Resume now" : retrying ? "Retrying…" : "Retry"}</span></button>}
+        {thread.released_branch && <span data-testid="released-branch" title="The unpublished work was pushed here; pull it to continue"
+          className="inline-flex min-w-0 max-w-64 items-center gap-1 rounded-xl border border-emerald-300/25 px-3 py-2 text-xs text-emerald-200">
+          <GitBranch size={13} className="shrink-0" />{releasedUrl
+            ? <a className="truncate hover:underline" href={releasedUrl} target="_blank" rel="noreferrer">{thread.released_branch}</a>
+            : <span className="truncate select-all">{thread.released_branch}</span>}</span>}
+        {settled && <HandOff thread={thread} contacts={contacts} disabled={chatAction !== null} onAuthLost={onAuthLost}
+          onDone={(t) => setThread((prev) => ({ ...prev, ...t }))} />}
+        {settled && <button onClick={release} disabled={chatAction !== null} aria-label="Release chat"
+          title="End this chat and push its unpublished work to a branch you can pull"
+          className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5">
+          <GitBranch size={14} /><span className="max-sm:hidden">{chatAction === "release" ? "Releasing…" : "Release"}</span></button>}
+        {!thread.released_branch && (thread.state === "stalled" || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you" || thread.state === "usage-wait") && <button onClick={retry} disabled={retrying} aria-label={thread.state === "usage-wait" ? "Resume now" : "Retry"} className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{thread.state === "usage-wait" ? "Resume now" : retrying ? "Retrying…" : "Retry"}</span></button>}
         {thread.kind === "direct" && !["merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null} aria-label="Stop chat" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"><Square size={13} />Stop</button>}
         {thread.kind === "team" && !["merged", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null}
           aria-label={thread.state === "stopping" ? "Retry Stop job" : "Stop job"}
@@ -816,4 +842,62 @@ function CreatedRepo({ thread }: { thread: Thread }) {
       ? <a className="inline-flex items-center gap-1 text-emerald-200 underline decoration-emerald-300/40 underline-offset-2 hover:text-white" href={thread.repo_url} target="_blank" rel="noreferrer">{name}<ExternalLink size={12} aria-hidden="true" /></a>
       : name}</span>
   </div>;
+}
+
+/** Hand a paused, stalled or stopped chat to another agent; it continues from the saved work. */
+function HandOff({ thread, contacts, disabled, onDone, onAuthLost }: { thread: Thread; contacts: Contact[];
+  disabled: boolean; onDone: (t: Thread) => void; onAuthLost: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [chosen, setChosen] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const selectId = useId();
+  // The agents that take direct tasks (the server checks again), other than the chat's own.
+  const choices = contacts.filter((c) => !c.archived && c.modes.includes("direct") && c.id !== thread.contact);
+  useEffect(() => {
+    if (open && dialogRef.current && !dialogRef.current.open) dialogRef.current.showModal();
+  }, [open]);
+  const start = () => {
+    setChosen(choices[0]?.id ?? "");
+    setError("");
+    setOpen(true);
+  };
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const target = choices.find((c) => c.id === chosen);
+    if (!target) return;
+    if (!window.confirm(`Hand this chat to ${target.name}? It continues from the saved work as a new attempt, `
+      + `on ${target.name}'s own usage limits.`)) return;
+    setSaving(true);
+    setError("");
+    api.handoff(thread.id, target.id).then((t) => { onDone(t); dialogRef.current?.close(); })
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setError(err.message); })
+      .finally(() => setSaving(false));
+  };
+  return <>
+    <button ref={buttonRef} onClick={start} disabled={disabled || choices.length === 0} aria-label="Hand off chat"
+      title={choices.length ? "Continue this chat on another agent" : "No other agent takes direct tasks"}
+      className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5">
+      <UserRoundCog size={14} /><span className="max-sm:hidden">Hand off</span></button>
+    {open && <dialog ref={dialogRef} onClose={() => { setOpen(false); requestAnimationFrame(() => buttonRef.current?.focus()); }} aria-label="Hand off chat"
+      className="m-auto max-h-[calc(100dvh-2rem)] w-[min(28rem,calc(100vw-2rem))] overflow-y-auto rounded-3xl border border-white/10 bg-(--surface-dialog) p-6 text-slate-100 shadow-2xl shadow-black/50 backdrop:bg-(--scrim)/80 backdrop:backdrop-blur-sm">
+      <div className="mb-5 flex items-center justify-between"><div><div className="text-xs uppercase tracking-[.15em] text-violet-300">This chat only</div><h2 className="mt-1 text-xl font-semibold">Hand off</h2></div>
+        <button onClick={() => dialogRef.current?.close()} aria-label="Close hand off" className="rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-white"><X size={18} /></button></div>
+      <form onSubmit={submit} className="space-y-4">
+        <div>
+          <label htmlFor={selectId} className="block text-xs font-medium text-slate-300">Continue on</label>
+          <select id={selectId} value={chosen} onChange={(e) => setChosen(e.target.value)}
+            className="mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50">
+            {choices.map((c) => <option key={c.id} value={c.id}>{c.name} ({tierOf(c)})</option>)}
+          </select>
+          <p className="mt-2 text-xs text-slate-400">The agent picks up the saved work. If its usage is over the gate, the chat waits for it.</p>
+        </div>
+        {error && <p className="text-sm text-rose-300" role="alert">{error}</p>}
+        <button disabled={saving || !chosen} className="flex h-11 w-full items-center justify-center rounded-xl bg-violet-400 font-semibold text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-50">
+          {saving ? "Handing off…" : "Hand off"}</button>
+      </form>
+    </dialog>}
+  </>;
 }
