@@ -51,6 +51,23 @@ export type ProjectView = {
   state: ProjectRunState; usage_wait_until: string | null; epics: ProjectEpic[]; beads: ProjectBead[];
   agents: string[]; needs_owner: ProjectBead[]; assumptions: ProjectBead[];
 };
+/** inherit: the agent's own past_usage_gate setting; on/off: this project's override (usage labels on its epics). */
+export type ProjectUsageGate = "inherit" | "on" | "off";
+/** A project: the owner's choices, stored by Vapula. labels says whether its labels reached the epics. */
+export type Project = {
+  id: string; repo: string; database: string; epics: string[]; agent: string; past_gate: ProjectUsageGate;
+  needs_approval: boolean; source: string; state: string;
+  labels: "pending" | "applied" | "partial"; labels_failed: { epic: string; error: string }[];
+  /** state: "active", "releasing" (cancelled; its labels are coming off and it still holds its epics) or "released".
+   * writing: a label write is queued or running. */
+  writing: boolean;
+  created_at: string; updated_at: string;
+  /** Live, from the cached beads read; null while the beads server cannot be read. */
+  run?: { state: ProjectRunState; usage_wait_until: string | null; needs_owner: number } | null;
+};
+export type ProjectPin = { id: string; epic: string; agent: string | null; team: string | null };
+export type ProjectEpicPin = { epic: string; agent: string };
+export type ProjectStartReply = { project: Project; replaced: ProjectEpicPin[]; other_pins: ProjectPin[] };
 /** state: "ok", "no-config" (.fleet.json names no beads database), "not-enrolled" or "unavailable". */
 export type ProjectRepo = {
   repo: string; database: string | null; state: "ok" | "no-config" | "not-enrolled" | "unavailable";
@@ -194,16 +211,19 @@ export type ModelOption = { id: string; name: string };
 export type ModelsReply = { models: ModelOption[]; error: string };
 export type AvatarReply = { avatar: string; version: number };
 
-/** A refused request: *field* names the bad value (400), *version* is the file's current one (409). */
+/** A refused request: *field* names the bad value (400), *version* is the file's current one (409);
+ * *detail* is the whole reply body. */
 export class ApiError extends Error {
   status: number;
   field: string;
   version: number | null;
-  constructor(message: string, status: number, field = "", version: number | null = null) {
+  detail: Record<string, unknown>;
+  constructor(message: string, status: number, field = "", version: number | null = null, detail: Record<string, unknown> = {}) {
     super(message);
     this.status = status;
     this.field = field;
     this.version = version;
+    this.detail = detail;
   }
 }
 
@@ -213,7 +233,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new ApiError(body.error ?? `HTTP ${res.status}`, res.status, typeof body.field === "string" ? body.field : "",
-      typeof body.version === "number" ? body.version : null);
+      typeof body.version === "number" ? body.version : null, body && typeof body === "object" ? body : {});
   }
   return body as T;
 }
@@ -227,6 +247,15 @@ export const api = {
   repoBeads: (repo: string) => call<{ repositories: RepoBeads[] }>(
     `/api/coordination/beads?repo=${encodeURIComponent(repo)}&all=1`),
   projectRepo: (repo: string) => call<ProjectRepo>(`/api/projects/repo?repo=${encodeURIComponent(repo)}`),
+  projects: (repo: string) => call<{ projects: Project[] }>(`/api/projects?repo=${encodeURIComponent(repo)}`),
+  startProject: (body: { repo: string; epics: string[]; agent: string; past_usage_gate: ProjectUsageGate; replace?: boolean }) =>
+    call<ProjectStartReply>("/api/projects", { method: "POST", body: JSON.stringify(body) }),
+  retryProjectLabels: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/labels`,
+    { method: "POST", body: "{}" }),
+  setProjectUsageGate: (id: string, value: ProjectUsageGate) => call<{ project: Project }>(
+    `/api/projects/${encodeURIComponent(id)}/usage-gate`, { method: "PUT", body: JSON.stringify({ past_usage_gate: value }) }),
+  cancelProject: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/cancel`,
+    { method: "POST", body: "{}" }),
   maintenanceRepos: () => call<{ repos: Record<string, MaintainedRepo>; gitea_url: string }>("/api/maintenance/repos"),
   maintenancePreview: (repo: string) => call<MaintenancePreview>(
     `/api/maintenance/repos/preview?repo=${encodeURIComponent(repo)}`),

@@ -1143,3 +1143,89 @@ class ConnectionPoolTests(unittest.TestCase):
         with closing(self.store._connect()) as db:  # a closed Store still answers, one connection per call
             db.execute("SELECT 1")
         self.assertFalse(Path(f"{self.path}-wal").exists())
+
+
+class ProjectStoreTests(unittest.TestCase):
+    """Projects (vap-a2dx.6 slice C): the owner's choices; bead state is never stored."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "m.db")
+
+    def create(self, epics=("w-1",), **kwargs):
+        return self.store.create_project(**{"repo": "o/r", "database": "watch", "epics": list(epics),
+                                            "agent": "claude", "past_gate": "inherit", **kwargs})
+
+    def test_a_project_keeps_the_owners_choices(self):
+        row = self.create(["w-1", "w-2"], past_gate="on")
+        self.assertRegex(row["id"], r"^p-[0-9a-f]{12}$")
+        self.assertEqual({k: row[k] for k in ("repo", "database", "epics", "agent", "past_gate", "needs_approval",
+                                              "source", "state", "labels", "labels_failed", "epic_labels")},
+                         {"repo": "o/r", "database": "watch", "epics": ["w-1", "w-2"], "agent": "claude",
+                          "past_gate": "on", "needs_approval": False, "source": "beads", "state": "active",
+                          "labels": "pending", "labels_failed": [],
+                          "epic_labels": {"w-1": {"replace": None, "agent": False, "usage": None},
+                                          "w-2": {"replace": None, "agent": False, "usage": None}}})
+        taken = self.create(["w-9"], replace={"w-9": "local"})
+        self.assertEqual(taken["epic_labels"]["w-9"]["replace"], "local")
+        self.assertEqual(self.store.project(row["id"]), row)
+        self.assertIsNone(self.store.project("p-nope"))
+
+    def test_projects_list_newest_first_and_by_repository(self):
+        first = self.create(["w-1"])
+        second = self.create(["w-2"], repo="o/s")
+        self.assertEqual([p["id"] for p in self.store.projects()], [second["id"], first["id"]])
+        self.assertEqual([p["id"] for p in self.store.projects(repo="o/r")], [first["id"]])
+
+    def test_an_epic_belongs_to_one_live_project(self):
+        first = self.create(["w-1", "w-2"])
+        with self.assertRaises(store_module.ProjectEpicTaken) as refused:
+            self.create(["w-3", "w-2"])
+        self.assertEqual((refused.exception.epic, refused.exception.project_id), ("w-2", first["id"]))
+        self.assertEqual(len(self.store.projects()), 1)  # nothing half-written
+        self.create(["w-2"], database="other")  # another database's w-2 is another bead
+        releasing = self.store.release_project(first["id"])
+        self.assertEqual((releasing["state"], releasing["labels"]), ("releasing", "pending"))
+        with self.assertRaises(store_module.ProjectEpicTaken):
+            self.create(["w-2"])  # held until its labels are off the epics
+        self.assertTrue(self.store.set_project_labels(first["id"], [], wrote=("releasing", "inherit")))
+        self.assertEqual(self.store.project(first["id"])["state"], "released")
+        self.create(["w-2"])  # a released project's epics are free again
+        self.assertIsNone(self.store.release_project("p-000000000000"))
+
+    def test_label_results_and_usage_gate_are_recorded(self):
+        row = self.create(["w-1", "w-2"])
+        self.store.set_project_labels(row["id"], [{"epic": "w-2", "error": "bd timed out"}])
+        got = self.store.project(row["id"])
+        self.assertEqual((got["labels"], got["labels_failed"]), ("partial", [{"epic": "w-2", "error": "bd timed out"}]))
+        self.store.set_project_labels(row["id"], [])
+        self.assertEqual(self.store.project(row["id"])["labels"], "applied")
+        self.assertTrue(self.store.set_project_past_gate(row["id"], "off"))
+        got = self.store.project(row["id"])
+        self.assertEqual((got["past_gate"], got["labels"]), ("off", "pending"))
+        self.store.release_project(row["id"])
+        self.assertFalse(self.store.set_project_past_gate(row["id"], "on"))  # only an active project
+        self.assertEqual(self.store.project(row["id"])["past_gate"], "off")
+        with self.assertRaises(ValueError):
+            self.store.set_project_past_gate(row["id"], "maybe")
+
+    def test_a_label_write_is_recorded_only_for_the_choices_it_wrote(self):
+        row = self.create(["w-1"])
+        self.store.set_project_past_gate(row["id"], "on")  # changed while an inherit write ran
+        self.assertFalse(self.store.set_project_labels(row["id"], [], wrote=("active", "inherit")))
+        self.assertEqual(self.store.project(row["id"])["labels"], "pending")
+        self.assertTrue(self.store.set_project_labels(row["id"], [], wrote=("active", "on")))
+        self.assertEqual(self.store.project(row["id"])["labels"], "applied")
+        self.store.release_project(row["id"])
+        self.assertFalse(self.store.set_project_labels(row["id"], [], wrote=("active", "on")))
+        self.assertTrue(self.store.set_project_labels(row["id"], [{"epic": "w-1", "error": "x"}],
+                                                      wrote=("releasing", "on")))
+        self.assertEqual(self.store.project(row["id"])["state"], "releasing")  # still holds its epics
+
+    def test_what_a_write_added_is_recorded_per_epic(self):
+        row = self.create(["w-1", "w-2"], replace={"w-2": "local"})
+        self.store.record_project_epic_labels(row["id"], {"w-1": {"agent": True, "usage": "usage:gated"}})
+        got = self.store.project(row["id"])["epic_labels"]
+        self.assertEqual(got, {"w-1": {"replace": None, "agent": True, "usage": "usage:gated"},
+                               "w-2": {"replace": "local", "agent": False, "usage": None}})

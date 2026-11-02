@@ -32,7 +32,7 @@ from fleet import maintenance_view, project, server_beads, usage, view_registry
 from vapula import avatars, capacity, config, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
 from vapula.http_errors import BadInput
-from vapula.store import TEAM_FINISHED, JobLimit, Store
+from vapula.store import TEAM_FINISHED, JobLimit, ProjectEpicTaken, Store
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
@@ -207,6 +207,13 @@ class App(job_api.JobApiRoutes):
         self.coord_clock = coord_clock
         self.project_beads = projects.BeadsCache(
             lambda database: server_beads.run_existing_json(database, ["list", "--all", "--limit", "0"]))
+        # Project label writes (up to two bd calls per epic) run off the request thread, one
+        # project at a time under its own lock; the page polls while any is queued.
+        self.project_writes = {}  # project id -> "queued", "running", or "again" (changed while running)
+        self._project_locks = {}
+        self._project_guard = threading.Lock()
+        self.run_project_write = lambda work: threading.Thread(target=work, name="vapula-project-labels",
+                                                               daemon=True).start()
         self.handoff = handoff
         if handoff is not None:
             handoff.app = self
@@ -283,6 +290,12 @@ class App(job_api.JobApiRoutes):
             ("DELETE", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", self._maintenance_unenroll),
             ("GET", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues", self._maintenance_issues),
             ("GET", r"/api/projects/repo", self._project_repo),
+            ("GET", r"/api/projects", self._projects),
+            ("POST", r"/api/projects", self._start_project),
+            ("GET", r"/api/projects/(p-[0-9a-f]{12})", self._project),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/labels", self._project_labels),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/cancel", self._cancel_project),
+            ("PUT", r"/api/projects/(p-[0-9a-f]{12})/usage-gate", self._project_usage_gate),
             ("GET", r"/api/repositories/resolve", self._resolve_repository),
             ("POST", r"/api/repositories", self._create_repository),
             ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
@@ -1294,6 +1307,204 @@ class App(job_api.JobApiRoutes):
             print(f"vapula: project view of {repo} failed ({exc})", file=sys.stderr)
             return self._json(200, {**reply, "state": "unavailable"})
         return self._json(200, {**reply, "state": "ok", "view": view})
+
+    # -- projects from existing epics (vap-a2dx.6 slice C); owner routes only
+    def _project_database(self, repo):
+        """The beads database .fleet.json names for *repo*; BadInput when none, or a 502 reply."""
+        try:
+            settings = self.engine.git.settings(repo)
+        except GiteaError:
+            return None, self._json(502, {"error": "Could not read the repository's .fleet.json from Gitea."})
+        database = project.beads_database(settings) if isinstance(settings, dict) else None
+        if not database:
+            raise BadInput("repo", f"{repo}'s .fleet.json names no beads database; enroll it first.")
+        return database, None
+
+    def _project_run(self, row):
+        """(beads state, the project's narrowed view or None) from the cached database read."""
+        try:
+            rows = self.project_beads.rows(row["database"])
+            links = projects.ticket_links(self.store.ticket_threads(row["repo"]), self.cfg.all_contacts)
+            return "ok", projects.project_view(projects.repo_view(rows, links), row["epics"])
+        except server_beads.NotEnrolled:
+            return "not-enrolled", None
+        except Exception as exc:  # noqa: BLE001 - an outage is shown as one
+            print(f"vapula: project {row['id']} read failed ({exc})", file=sys.stderr)
+            return "unavailable", None
+
+    def _project_reply(self, row):
+        """*row* as the page shows it: writing says a label write is queued or running."""
+        with self._project_guard:
+            return {**row, "writing": row["id"] in self.project_writes}
+
+    def _projects(self, payload=None, query=None):
+        values = (query or {}).get("repo") or []
+        repo = values[0].strip() if len(values) == 1 else None
+        if repo is not None and not config.REPO.fullmatch(repo):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        listed = []
+        for row in self.store.projects(repo):
+            _, view = self._project_run(row)
+            listed.append({**self._project_reply(row), "run": None if view is None else {
+                "state": view["state"], "usage_wait_until": view["usage_wait_until"],
+                "needs_owner": len(view["needs_owner"])}})
+        return self._json(200, {"projects": listed})
+
+    def _project(self, project_id, payload=None, query=None):
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        state, view = self._project_run(row)
+        return self._json(200, {"project": self._project_reply(row), "state": state, "view": view})
+
+    def _project_lock(self, project_id):
+        with self._project_guard:
+            return self._project_locks.setdefault(project_id, threading.Lock())
+
+    def _queue_project_labels(self, project_id):
+        """Write the project's labels in the background: what its stored choices say now.
+
+        At most one write per project is queued or running: a change while one is queued
+        needs nothing more (it reads the project when it starts), and a change while one
+        runs makes it go once more. Each write holds the project's lock while it reads the
+        project, writes the labels and records the outcome. A write whose project changed
+        meanwhile records nothing but its labels; the next pass records. A crash leaves
+        labels "pending", shown with a retry.
+        """
+        with self._project_guard:
+            if project_id in self.project_writes:
+                if self.project_writes[project_id] == "running":
+                    self.project_writes[project_id] = "again"
+                return
+            self.project_writes[project_id] = "queued"
+        lock = self._project_lock(project_id)
+
+        def work():
+            while True:
+                with self._project_guard:
+                    self.project_writes[project_id] = "running"
+                try:
+                    with lock:
+                        self._write_project_labels(project_id)
+                except Exception as exc:  # noqa: BLE001 - labels stay pending and the page offers a retry
+                    print(f"vapula: project {project_id}: label write failed ({exc})", file=sys.stderr)
+                with self._project_guard:
+                    if self.project_writes.get(project_id) != "again":
+                        self.project_writes.pop(project_id, None)
+                        return
+
+        try:
+            self.run_project_write(work)
+        except Exception as exc:  # noqa: BLE001 - no thread: labels stay pending, shown with a retry
+            with self._project_guard:
+                self.project_writes.pop(project_id, None)
+            print(f"vapula: project {project_id}: label write not started ({exc})", file=sys.stderr)
+
+    def _write_project_labels(self, project_id):
+        row = self.store.project(project_id)
+        if row is None or row["state"] == "released":
+            return
+        if row["state"] == "releasing":
+            result = projects.remove_labels(row["database"], row["epics"], row["agent"], row["epic_labels"])
+        else:
+            result = projects.apply_labels(row["database"], row["epics"], row["agent"], row["past_gate"],
+                                           row["epic_labels"])
+        # What reached the epics is recorded whatever changed since: a cancel takes off only that.
+        self.store.record_project_epic_labels(project_id, result["wrote"])
+        self.store.set_project_labels(project_id, result["failed"], wrote=(row["state"], row["past_gate"]))
+        self.project_beads.forget(row["database"])
+        for replaced in result.get("replaced", []):
+            print(f"vapula: project {project_id}: {replaced['epic']} taken over from agent {replaced['agent']}",
+                  file=sys.stderr)
+        for failure in result["failed"]:
+            print(f"vapula: project {project_id}: labels on {failure['epic']} not written ({failure['error']})",
+                  file=sys.stderr)
+
+    def _start_project(self, payload=None, query=None):
+        """Start a project from a repository's existing epics: pin them to one agent.
+
+        The project is stored first and its labels are written in the background, so a
+        write that fails part way is recorded on it (labels "partial", with each failed
+        epic) and shown, never lost; POST .../labels writes what is missing. An epic pinned
+        to another agent is taken over only with replace: true; without it, 409 lists them.
+        """
+        body = payload if isinstance(payload, dict) else {}
+        repo = body.get("repo").strip() if isinstance(body.get("repo"), str) else ""
+        if not config.REPO.fullmatch(repo):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        past_gate = self._past_gate_input(body)
+        if body.get("approval") not in (None, False):
+            raise BadInput("approval", "Plan approval is for a planned breakdown; existing beads are already your plan.")
+        replace = body.get("replace", False)
+        if not isinstance(replace, bool):
+            raise BadInput("replace", "replace must be true or false.")
+        try:
+            agent = projects.check_agent(fleet_settings.current(self.settings_path), body.get("agent"))
+        except projects.StartRefused as exc:
+            raise BadInput(exc.field, exc.message)
+        database, failed = self._project_database(repo)
+        if failed:
+            return failed
+        try:
+            view = projects.repo_view(self.project_beads.rows(database))
+        except server_beads.NotEnrolled:
+            raise BadInput("repo", f"The beads database {database} is not on the shared beads server.")
+        except Exception as exc:  # noqa: BLE001 - nothing is stored or written
+            print(f"vapula: project start for {repo} could not read beads ({exc})", file=sys.stderr)
+            return self._json(503, {"error": "The shared beads server could not be read; nothing was started."})
+        try:
+            epics = projects.check_epics(view, body.get("epics"))
+        except projects.StartRefused as exc:
+            raise BadInput(exc.field, exc.message)
+        pins = projects.epic_pins(view, epics, agent.id)
+        others = projects.other_pins(view, epics, agent.id)
+        if pins and not replace:
+            names = ", ".join(f"{pin['epic']} ({pin['agent']})" for pin in pins)
+            return self._json(409, {"error": f"Already pinned to another agent: {names}. Start again to take them over.",
+                                    "field": "replace", "pins": pins, "other_pins": others})
+        try:
+            row = self.store.create_project(repo=repo, database=database, epics=epics, agent=agent.id,
+                                            past_gate=past_gate,
+                                            replace={pin["epic"]: pin["agent"] for pin in pins} if replace else None)
+        except ProjectEpicTaken as exc:
+            return self._json(409, {"error": str(exc), "field": "epics", "project": exc.project_id})
+        self._queue_project_labels(row["id"])
+        return self._json(201, {"project": self._project_reply(self.store.project(row["id"])), "replaced": pins,
+                                "other_pins": others})
+
+    def _project_labels(self, project_id, payload=None, query=None):
+        """Write the project's labels again: a retry after a partial start or change. For a
+        cancelled project, take them off again."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        if row["state"] != "released":
+            self._queue_project_labels(project_id)
+        return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
+
+    def _project_usage_gate(self, project_id, payload=None, query=None):
+        """Change the project's usage override (inherit, on, off) on its epics."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        if not isinstance(payload, dict) or "past_usage_gate" not in payload:
+            raise BadInput("past_usage_gate", "past_usage_gate is required.")
+        if not self.store.set_project_past_gate(project_id, self._past_gate_input(payload)):
+            return self._json(409, {"error": "This project is cancelled."})
+        self._queue_project_labels(project_id)
+        return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
+
+    def _cancel_project(self, project_id, payload=None, query=None):
+        """Cancel a project: it is releasing while Vapula takes off the agent and usage labels
+        it added to its epics (only those, only while still there), and released, its epics
+        free, once they are off. Beads already running are not held or saved; that is the
+        full release (vap-a2dx.6 slice D)."""
+        if self.store.project(project_id) is None:
+            return self._json(404, {"error": "no such project"})
+        row = self.store.release_project(project_id)
+        if row["state"] == "releasing":
+            self._queue_project_labels(project_id)
+        return self._json(200, {"project": self._project_reply(row)})
 
     def _resolve_repository(self, payload=None, query=None):
         values = (query or {}).get("q") or []

@@ -185,18 +185,40 @@ def existing_stub(database):
     return path
 
 
-def run_existing(database, args, *, actor=None, stdin=None):
-    """Run against an existing enrolled database; missing databases stay missing."""
-    command = [beads.BD_BIN, "-C", str(existing_stub(database))]
+def _run_in(path, args, *, actor=None, stdin=None):
+    command = [beads.BD_BIN, "-C", str(path)]
     if actor:
         command += ["--actor", actor]
     return subprocess.run(command + args, capture_output=True, text=True, check=True,
                           timeout=beads.TIMEOUT_SECONDS, input=stdin).stdout
 
 
-def run_existing_json(database, args, *, actor=None):
-    out = run_existing(database, args + ["--json"], actor=actor).strip()
+def _json_out(out):
+    out = out.strip()
     return json.loads(out) if out else []
+
+
+def run_existing(database, args, *, actor=None, stdin=None):
+    """Run against an existing enrolled database; missing databases stay missing."""
+    return _run_in(existing_stub(database), args, actor=actor, stdin=stdin)
+
+
+def run_existing_json(database, args, *, actor=None):
+    return _json_out(run_existing(database, args + ["--json"], actor=actor))
+
+
+def attached(database):
+    """(run, run_json) for a batch of calls on the enrolled *database*: it is checked
+    (server reachable, database enrolled) once here, not again on every call."""
+    path = existing_stub(database)
+
+    def run(args, *, actor=None, stdin=None):
+        return _run_in(path, args, actor=actor, stdin=stdin)
+
+    def run_json(args, *, actor=None):
+        return _json_out(run(args + ["--json"], actor=actor))
+
+    return run, run_json
 
 
 def claim_receipt(database, request_token):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -241,6 +242,14 @@ class EnrollHintTests(unittest.TestCase):
 
 
 class BeadsCacheTests(unittest.TestCase):
+    def test_forget_reloads_one_database_on_the_next_read(self):
+        calls = []
+        cache = projects.BeadsCache(lambda database: calls.append(database) or [], ttl=15, clock=lambda: 0.0)
+        cache.rows("a"), cache.rows("b")
+        cache.forget("a")
+        cache.rows("a"), cache.rows("b")
+        self.assertEqual(calls, ["a", "b", "a"])
+
     def test_reads_once_per_database_within_the_ttl(self):
         now = [100.0]
         calls = []
@@ -310,3 +319,167 @@ class BeadsCacheTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StartProjectTests(unittest.TestCase):
+    """Starting a project from existing epics (vap-a2dx.6 slice C)."""
+
+    ROWS = [bead("w-1", kind="epic"), bead("w-1.1", parent="w-1"),
+            bead("w-1.2", parent="w-1", labels=["agent:codex"]),
+            bead("w-2", kind="epic", labels=["agent:local"]), bead("w-2.1", parent="w-2"),
+            bead("w-2.2", parent="w-2", labels=["agent:local"]),
+            bead("w-3", kind="epic", labels=["team:reporting"]),
+            bead("w-4", kind="epic", status="closed"),
+            bead("w-1.3", parent="w-1", kind="epic"), bead("w-1.3.1", parent="w-1.3", labels=["team:docs"])]
+
+    def settings(self):
+        from fleet import settings as fleet_settings
+        from settings_fixture import sample
+        raw = sample()
+        raw["agents"][2]["archived"] = True  # codex
+        return fleet_settings.validate(raw)
+
+    def refused(self, call, field):
+        with self.assertRaises(projects.StartRefused) as caught:
+            call()
+        self.assertEqual(caught.exception.field, field)
+        return caught.exception.message
+
+    def test_the_agent_must_be_an_active_settings_agent(self):
+        settings = self.settings()
+        self.assertEqual(projects.check_agent(settings, "claude").id, "claude")
+        self.assertIn("archived", self.refused(lambda: projects.check_agent(settings, "codex"), "agent"))
+        for bad in ("nobody", "", None, 3):
+            with self.subTest(agent=bad):
+                self.refused(lambda: projects.check_agent(settings, bad), "agent")
+
+    def test_epics_must_be_open_lane_epics_without_a_team(self):
+        view = projects.repo_view(self.ROWS)
+        self.assertEqual(projects.check_epics(view, ["w-2", "w-1"]), ["w-2", "w-1"])
+        for epics, says in (([], "at least one"), ("w-1", "list"), (["w-1", "w-1"], "twice"), ([3], "epic id"),
+                            (["w-9"], "not an open epic"), (["w-4"], "not an open epic"),
+                            (["w-1.1"], "not an open epic"), (["w-1.3"], "not an open epic"),
+                            (["w-3"], "team reporting"), ([f"w-{i}" for i in range(60)], "at most")):
+            with self.subTest(epics=epics):
+                self.assertIn(says, self.refused(lambda: projects.check_epics(view, epics), "epics"))
+
+    def test_beads_pinned_elsewhere_are_reported_not_changed(self):
+        view = projects.repo_view(self.ROWS)
+        # w-2.2 carries its own agent:local, the pin w-2 loses: it keeps running on local.
+        self.assertEqual(projects.other_pins(view, ["w-1", "w-2"], "claude"),
+                         [{"id": "w-1.2", "epic": "w-1", "agent": "codex", "team": None},
+                          {"id": "w-1.3.1", "epic": "w-1", "agent": None, "team": "docs"},
+                          {"id": "w-2.2", "epic": "w-2", "agent": "local", "team": None}])
+        self.assertEqual(projects.other_pins(view, ["w-1"], "codex"),
+                         [{"id": "w-1.3.1", "epic": "w-1", "agent": None, "team": "docs"}])
+        self.assertEqual(projects.other_pins(view, ["w-2"], "local"), [])
+
+    def test_epics_pinned_to_another_agent_are_named(self):
+        view = projects.repo_view(self.ROWS)
+        self.assertEqual(projects.epic_pins(view, ["w-1", "w-2"], "claude"), [{"epic": "w-2", "agent": "local"}])
+        self.assertEqual(projects.epic_pins(view, ["w-2"], "local"), [])
+
+    def apply(self, labels, past_gate="inherit", epics=("w-1",), fail=None, record=None, marks=None, remove=False):
+        shown = {epic: {"id": epic, "issue_type": "epic", "status": "open", "labels": list(labels.get(epic, []))}
+                 for epic in epics}
+        shown.update(record or {})
+        writes = []
+
+        def read(args, actor=None):
+            self.assertEqual(args[0], "show")
+            if fail and args[1] in fail:
+                raise fail[args[1]]
+            return [shown[args[1]]] if shown.get(args[1]) else []
+
+        def run(args, actor=None):
+            writes.append(("watch", args, actor))
+            return ""
+
+        attached = []
+
+        def attach(database):
+            attached.append(database)
+            return run, read
+
+        with patch.object(projects.server_beads, "attached", side_effect=attach):
+            if remove:
+                result = projects.remove_labels("watch", list(epics), "claude", marks or {})
+            else:
+                result = projects.apply_labels("watch", list(epics), "claude", past_gate, marks or {})
+        self.assertEqual(attached, ["watch"])  # the database is checked once per write, not per bd call
+        return result, writes
+
+    def test_labels_are_written_as_vapula_and_only_what_changes(self):
+        agreed = {"w-1": {"replace": "local", "agent": False, "usage": None}}
+        result, writes = self.apply({"w-1": ["agent:local", "size:l", "usage:gated"]}, past_gate="on", marks=agreed)
+        self.assertEqual(writes, [("watch", ["update", "w-1", "--add-label", "agent:claude",
+                                             "--add-label", "usage:past-gate", "--remove-label", "agent:local",
+                                             "--remove-label", "usage:gated"], "vapula")])
+        self.assertEqual(result, {"failed": [], "replaced": [{"epic": "w-1", "agent": "local"}],
+                                  "wrote": {"w-1": {"agent": True, "usage": "usage:past-gate"}}})
+        _, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate"]}, past_gate="on")
+        self.assertEqual(writes, [])  # already right: a retry writes nothing
+        result, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate"]}, past_gate="inherit",
+                                    marks={"w-1": {"replace": None, "agent": True, "usage": "usage:past-gate"}})
+        self.assertEqual(writes[0][1], ["update", "w-1", "--remove-label", "usage:past-gate"])
+        self.assertEqual(result["wrote"], {"w-1": {"agent": True, "usage": None}})
+        result, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate", "usage:gated"]}, past_gate="off")
+        self.assertEqual(writes[0][1], ["update", "w-1", "--remove-label", "usage:past-gate"])
+        self.assertEqual(result["wrote"], {"w-1": {"agent": False, "usage": None}})  # both were the owner's
+
+    def test_only_the_pin_the_owner_agreed_to_is_taken_over(self):
+        result, writes = self.apply({"w-1": ["agent:local"]})
+        self.assertEqual(writes, [])  # no agreement: the epic fails
+        self.assertEqual((result["failed"], result["wrote"]), ([{"epic": "w-1", "error": "w-1 is pinned to agent local"}], {}))
+        agreed = {"w-1": {"replace": "local", "agent": True, "usage": None}}
+        result, writes = self.apply({"w-1": ["agent:codex"]}, marks=agreed)  # pinned to another since
+        self.assertEqual((writes, result["failed"]), ([], [{"epic": "w-1", "error": "w-1 is pinned to agent codex"}]))
+        result, writes = self.apply({"w-1": ["agent:local", "agent:codex"]}, marks=agreed)
+        self.assertEqual(writes, [])
+
+    def test_each_epics_failure_is_returned_and_the_rest_still_written(self):
+        import subprocess
+        result, writes = self.apply({}, epics=("w-1", "w-2", "w-3", "w-4"),
+                                    fail={"w-1": subprocess.CalledProcessError(1, ["bd"], stderr="Error: boom\n")},
+                                    record={"w-2": None, "w-3": {"id": "w-3", "issue_type": "epic", "status": "closed"},
+                                            "w-4": {"id": "w-4", "issue_type": "epic", "status": "open",
+                                                    "labels": ["team:x"]}})
+        self.assertEqual([w[1][1] for w in writes], [])
+        self.assertEqual(result["failed"], [{"epic": "w-1", "error": "bd failed: Error: boom"},
+                                            {"epic": "w-2", "error": "w-2 was not found"},
+                                            {"epic": "w-3", "error": "w-3 is closed"},
+                                            {"epic": "w-4", "error": "w-4 is handed to team x"}])
+
+    def test_a_project_view_holds_its_own_epics_only(self):
+        view = projects.repo_view(self.ROWS)
+        mine = projects.project_view(view, ["w-2"])
+        self.assertEqual([epic["id"] for epic in mine["epics"]], ["w-2"])
+        self.assertEqual({item["epic"] for item in mine["beads"]}, {"w-2"})
+        self.assertEqual(mine["state"], "queued")
+        gone = projects.project_view(view, ["w-9"])
+        self.assertEqual((gone["epics"], gone["state"], gone["missing"]), ([], "empty", ["w-9"]))
+
+    def test_a_cancel_takes_off_only_what_vapula_wrote_and_is_still_there(self):
+        ours = {"w-1": {"replace": None, "agent": True, "usage": "usage:past-gate"}}
+        result, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate", "size:l"]}, marks=ours, remove=True)
+        self.assertEqual(writes, [("watch", ["update", "w-1", "--remove-label", "agent:claude",
+                                             "--remove-label", "usage:past-gate"], "vapula")])
+        self.assertEqual(result, {"failed": [], "wrote": {"w-1": {"agent": False, "usage": None}}})
+        _, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate"]}, remove=True,
+                               marks={"w-1": {"replace": None, "agent": False, "usage": None}})
+        self.assertEqual(writes, [])  # the owner's own labels: left alone
+        _, writes = self.apply({"w-1": ["agent:claude"]}, marks=ours, remove=True)
+        self.assertEqual(writes[0][1], ["update", "w-1", "--remove-label", "agent:claude"])  # usage already gone
+        result, writes = self.apply({}, epics=("w-1", "w-2"), remove=True,
+                                    marks={**ours, "w-2": {"replace": None, "agent": True, "usage": None}},
+                                    record={"w-2": None, "w-1": {"id": "w-1", "issue_type": "epic",
+                                                                 "status": "closed", "labels": ["agent:claude"]}})
+        self.assertEqual(([w[1] for w in writes], result["failed"]),
+                         ([["update", "w-1", "--remove-label", "agent:claude"]], []))  # gone or closed: fine
+
+    def test_an_unreachable_database_fails_every_epic_once(self):
+        with patch.object(projects.server_beads, "attached", side_effect=RuntimeError("no route")) as attach:
+            result = projects.apply_labels("watch", ["w-1", "w-2"], "claude", "inherit", {})
+        self.assertEqual(attach.call_count, 1)
+        self.assertEqual(result["failed"], [{"epic": "w-1", "error": "no route"}, {"epic": "w-2", "error": "no route"}])
+

@@ -201,6 +201,21 @@ CREATE TABLE IF NOT EXISTS coordination_claims (
   PRIMARY KEY (principal_id, client_ref));
 CREATE UNIQUE INDEX IF NOT EXISTS coordination_claim_pending
   ON coordination_claims (principal_id) WHERE state = 'pending';
+-- Projects page (vap-a2dx.6): the owner's choices for a run of a repository's epics. Bead
+-- state is read live from the beads server, never stored. labels: whether the agent and
+-- usage-override labels are on the epics ('pending' until written, 'partial' when an
+-- epic failed: labels_failed_json says which and why, 'applied').
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY, repo TEXT NOT NULL, database_name TEXT NOT NULL, agent TEXT NOT NULL,
+  past_gate TEXT NOT NULL DEFAULT 'inherit', needs_approval INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'beads', state TEXT NOT NULL,
+  labels TEXT NOT NULL DEFAULT 'pending', labels_failed_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS project_epics (
+  project_id TEXT NOT NULL, database_name TEXT NOT NULL, epic_id TEXT NOT NULL, position INTEGER NOT NULL,
+  replace_from TEXT, wrote_agent INTEGER NOT NULL DEFAULT 0, wrote_usage TEXT,
+  PRIMARY KEY (project_id, epic_id));
+CREATE INDEX IF NOT EXISTS project_epics_bead ON project_epics (database_name, epic_id);
 """
 MIGRATIONS = {
     # The shared-server Beads database a session says its repository uses (vap-fywr).

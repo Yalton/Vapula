@@ -1331,5 +1331,243 @@ class ProjectsApiTests(unittest.TestCase):
         self.assertIn("Gitea", body["error"])
 
 
+
+class ProjectStartApiTests(unittest.TestCase):
+    """Projects from existing epics (vap-a2dx.6 slice C): owner routes that write agent and
+    usage labels on the chosen epics as Vapula, and record what did not get written."""
+    call, json = ServerTests.call, ServerTests.json
+
+    ROWS = [{"id": "w-1", "title": "Parser", "status": "open", "issue_type": "epic"},
+            {"id": "w-1.1", "title": "Lexer", "status": "open", "issue_type": "task", "parent": "w-1",
+             "labels": ["agent:codex"]},
+            {"id": "w-2", "title": "Docs", "status": "open", "issue_type": "epic", "labels": ["agent:local"]},
+            {"id": "w-3", "title": "Team", "status": "open", "issue_type": "epic", "labels": ["team:docs"]}]
+
+    def setUp(self):
+        ServerTests.setUp(self)
+        self.addCleanup(self.dir.cleanup)
+        from fleet import settings as fleet_settings
+        from settings_fixture import sample
+        raw = sample()
+        raw["agents"][2]["archived"] = True  # codex
+        path = Path(self.dir.name) / "fleet-settings.json"
+        path.write_text(json.dumps(fleet_settings.validate(raw).to_json()))
+        self.app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=None, settings_path=path)
+        status, headers, _ = self.call("POST", "/login", {"password": "pw"}, auth=False)
+        self.cookie = headers["Set-Cookie"].split(";")[0]
+        self.engine.git.settings.return_value = {"beads": {"database": "watch"}}
+        self.labels = {row["id"]: list(row.get("labels") or []) for row in self.ROWS}
+        self.writes, self.failing, self.after_write = [], set(), lambda: None
+
+        def read(database, args, actor=None):
+            if args[0] == "list":
+                return [{**row, "labels": self.labels[row["id"]]} for row in self.ROWS]
+            if args[1] in self.failing:
+                raise RuntimeError("bd timed out")
+            row = next(row for row in self.ROWS if row["id"] == args[1])
+            return [{**row, "labels": self.labels[row["id"]]}]
+
+        def run(database, args, actor=None):
+            self.writes.append((database, args, actor))
+            self.after_write()
+            for flag, label in zip(args[2::2], args[3::2]):
+                if flag == "--add-label":
+                    self.labels[args[1]].append(label)
+                else:
+                    self.labels[args[1]].remove(label)
+            return ""
+
+        self.attached = []
+
+        def attached(database):
+            self.attached.append(database)
+            return (lambda args, actor=None: run(database, args, actor)), (lambda args, actor=None: read(database, args))
+
+        for name, fake in (("run_existing_json", read), ("attached", attached)):
+            patcher = patch(f"vapula.server.server_beads.{name}", side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # Label writes run off the request thread; here they wait until drain() runs them.
+        self.queued = []
+        self.app.run_project_write = self.queued.append
+
+    def drain(self):
+        while self.queued:
+            self.queued.pop(0)()
+
+    def start(self, drain=True, **body):
+        reply = self.json("POST", "/api/projects", {"repo": "o/r", "epics": ["w-1"], "agent": "claude", **body})
+        if drain:
+            self.drain()
+        return reply
+
+    def project(self, project_id):
+        return next(p for p in self.json("GET", "/api/projects")[1]["projects"] if p["id"] == project_id)
+
+    def test_owner_session_and_csrf_are_required(self):
+        for method, path in (("GET", "/api/projects"), ("POST", "/api/projects"),
+                             ("GET", "/api/projects/p-000000000000"),
+                             ("POST", "/api/projects/p-000000000000/labels"),
+                             ("POST", "/api/projects/p-000000000000/cancel"),
+                             ("PUT", "/api/projects/p-000000000000/usage-gate")):
+            with self.subTest(path=path):
+                self.assertEqual(self.call(method, path, {}, auth=False)[0], 401)
+        status, _, _ = self.app.handle("POST", "/api/projects", {"Cookie": self.cookie, "Content-Type": "text/plain"},
+                                       b"{}")
+        self.assertEqual(status, 415)
+
+    def test_a_start_pins_the_epics_to_the_agent_as_vapula(self):
+        status, body = self.start(drain=False, epics=["w-1"], past_usage_gate="on")
+        self.assertEqual(status, 201, body)
+        project = body["project"]
+        self.assertEqual({k: project[k] for k in ("repo", "database", "epics", "agent", "past_gate", "labels",
+                                                  "writing")},
+                         {"repo": "o/r", "database": "watch", "epics": ["w-1"], "agent": "claude",
+                          "past_gate": "on", "labels": "pending", "writing": True})
+        self.assertEqual(self.writes, [])  # written in the background, not on the request
+        self.assertEqual(body["other_pins"], [{"id": "w-1.1", "epic": "w-1", "agent": "codex", "team": None}])
+        self.drain()
+        self.assertEqual(self.writes, [
+            ("watch", ["update", "w-1", "--add-label", "agent:claude", "--add-label", "usage:past-gate"], "vapula")])
+        self.assertEqual(self.attached, ["watch"])
+        self.assertEqual((self.project(project["id"])["labels"], self.project(project["id"])["writing"]),
+                         ("applied", False))
+        # The page reads the new labels at once, not after the cache runs out.
+        _, page = self.json("GET", "/api/projects/repo?repo=o/r")
+        self.assertEqual(page["view"]["epics"][0]["agent"], "claude")
+
+    def test_an_epic_pinned_to_another_agent_is_taken_over_only_when_asked(self):
+        status, body = self.start(epics=["w-1", "w-2"])
+        self.assertEqual((status, body["field"], body["pins"]), (409, "replace", [{"epic": "w-2", "agent": "local"}]))
+        self.assertEqual((self.writes, self.store.projects()), ([], []))
+        self.assertEqual(self.start(epics=["w-2"], replace="yes")[1]["field"], "replace")
+        status, body = self.start(epics=["w-1", "w-2"], replace=True)
+        self.assertEqual((status, body["replaced"]), (201, [{"epic": "w-2", "agent": "local"}]))
+        self.assertEqual(self.writes[-1], ("watch", ["update", "w-2", "--add-label", "agent:claude",
+                                                     "--remove-label", "agent:local"], "vapula"))
+        project_id = body["project"]["id"]
+        self.assertEqual(self.project(project_id)["labels"], "applied")
+        # The owner pins w-2 to codex later: a retry does not take it over again.
+        self.labels["w-2"] = ["agent:codex"]
+        self.json("POST", f"/api/projects/{project_id}/labels", {})
+        self.drain()
+        got = self.project(project_id)
+        self.assertEqual((got["labels"], got["labels_failed"]),
+                         ("partial", [{"epic": "w-2", "error": "w-2 is pinned to agent codex"}]))
+        self.assertEqual(self.labels["w-2"], ["agent:codex"])
+
+    def test_refusals_name_the_field(self):
+        for body, field in (({"repo": "nope"}, "repo"), ({"agent": "codex"}, "agent"), ({"agent": "ghost"}, "agent"),
+                            ({"epics": []}, "epics"), ({"epics": ["w-9"]}, "epics"), ({"epics": ["w-3"]}, "epics"),
+                            ({"past_usage_gate": "maybe"}, "past_usage_gate"), ({"approval": True}, "approval")):
+            with self.subTest(body=body):
+                status, reply = self.start(**body)
+                self.assertEqual((status, reply.get("field")), (400, field), reply)
+        self.assertEqual((self.writes, self.store.projects()), ([], []))
+        self.engine.git.settings.return_value = {}
+        self.assertEqual(self.start()[1]["field"], "repo")
+
+    def test_an_epic_in_another_project_is_a_conflict(self):
+        _, first = self.start()
+        status, body = self.start(epics=["w-2", "w-1"], replace=True)
+        self.assertEqual((status, body["project"]), (409, first["project"]["id"]))
+        self.assertEqual(len(self.store.projects()), 1)
+
+    def test_a_partial_start_is_recorded_shown_and_retried(self):
+        self.failing = {"w-2"}
+        status, body = self.start(epics=["w-1", "w-2"], replace=True)
+        self.assertEqual(status, 201)
+        project = self.project(body["project"]["id"])
+        self.assertEqual((project["labels"], project["labels_failed"]),
+                         ("partial", [{"epic": "w-2", "error": "bd timed out"}]))
+        _, listed = self.json("GET", "/api/projects?repo=o/r")
+        self.assertEqual(listed["projects"][0]["labels"], "partial")
+        self.failing = set()
+        status, body = self.json("POST", f"/api/projects/{project['id']}/labels", {})
+        self.assertEqual((status, body["project"]["labels"], body["project"]["writing"]), (200, "partial", True))
+        self.drain()
+        self.assertEqual(self.project(project["id"])["labels"], "applied")
+        self.assertEqual(self.labels["w-2"], ["agent:claude"])
+        self.assertEqual(self.json("POST", "/api/projects/p-000000000000/labels", {})[0], 404)
+
+    def test_the_usage_gate_is_changed_on_the_epics(self):
+        _, body = self.start(epics=["w-1"], past_usage_gate="on")
+        project_id = body["project"]["id"]
+        status, body = self.json("PUT", f"/api/projects/{project_id}/usage-gate", {"past_usage_gate": "off"})
+        self.assertEqual((status, body["project"]["past_gate"], body["project"]["labels"]), (200, "off", "pending"))
+        self.drain()
+        self.assertEqual(self.project(project_id)["labels"], "applied")
+        self.assertEqual(self.labels["w-1"], ["agent:claude", "usage:gated"])
+        self.assertEqual(self.json("PUT", f"/api/projects/{project_id}/usage-gate", {"past_usage_gate": 1})[0], 400)
+        self.assertEqual(self.json("PUT", "/api/projects/p-000000000000/usage-gate",
+                                   {"past_usage_gate": "on"})[0], 404)
+
+    def test_a_gate_change_during_a_write_is_written_after_it(self):
+        _, body = self.start(drain=False, epics=["w-1"], past_usage_gate="on")
+        project_id = body["project"]["id"]
+        seen = []
+
+        def during_write():  # the owner changes the gate while the "on" write runs
+            seen.append(self.app._project_lock(project_id).locked())
+            if len(seen) == 1:
+                self.json("PUT", f"/api/projects/{project_id}/usage-gate", {"past_usage_gate": "off"})
+                self.assertEqual(self.project(project_id)["writing"], True)
+        self.after_write = during_write
+        self.assertEqual(len(self.queued), 1)
+        self.queued.pop(0)()  # the one write goes again for the change; no second thread
+        self.assertEqual(self.queued, [])
+        got = self.project(project_id)
+        self.assertEqual((got["past_gate"], got["labels"], got["writing"]), ("off", "applied", False))
+        self.assertEqual(self.labels["w-1"], ["agent:claude", "usage:gated"])
+        self.assertEqual(seen, [True, True])  # each write holds the project's lock
+
+    def test_writes_for_one_project_are_coalesced(self):
+        _, body = self.start(drain=False, epics=["w-1"])
+        project_id = body["project"]["id"]
+        for value in ("on", "off", "inherit"):
+            self.json("PUT", f"/api/projects/{project_id}/usage-gate", {"past_usage_gate": value})
+        self.json("POST", f"/api/projects/{project_id}/labels", {})
+        self.assertEqual(len(self.queued), 1)  # one queued write reads the latest choices
+        self.drain()
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.project(project_id)["labels"], "applied")
+
+    def test_a_cancel_takes_off_only_its_own_labels_then_frees_the_epics(self):
+        self.labels["w-1"].append("usage:gated")  # the owner's own label, replaced by the "on" override
+        _, body = self.start(epics=["w-1"], past_usage_gate="on")
+        project_id = body["project"]["id"]
+        self.labels["w-1"].append("size:l")
+        _, other = self.start(epics=["w-2"], agent="local")  # w-2 already carried agent:local
+        status, body = self.json("POST", f"/api/projects/{project_id}/cancel", {})
+        self.assertEqual((status, body["project"]["state"], body["project"]["labels"]), (200, "releasing", "pending"))
+        self.assertEqual(self.json("PUT", f"/api/projects/{project_id}/usage-gate", {"past_usage_gate": "off"})[0], 409)
+        self.assertEqual(self.start(drain=False, epics=["w-1"], agent="local")[0], 409)  # held until the labels are off
+        self.drain()
+        self.assertEqual(self.labels["w-1"], ["size:l"])
+        got = self.project(project_id)
+        self.assertEqual((got["state"], got["labels"]), ("released", "applied"))
+        self.assertEqual(self.json("POST", f"/api/projects/{project_id}/cancel", {})[1]["project"]["state"], "released")
+        self.assertEqual(self.queued, [])  # nothing left to take off
+        self.assertEqual(self.start(epics=["w-1"], agent="local")[0], 201)  # free for another project
+        self.json("POST", f"/api/projects/{other['project']['id']}/cancel", {})
+        self.drain()
+        self.assertEqual(self.labels["w-2"], ["agent:local"])  # the owner's pin, not Vapula's: kept
+        self.assertEqual(self.json("POST", "/api/projects/p-000000000000/cancel", {})[0], 404)
+
+    def test_a_project_reads_its_own_epics_live(self):
+        _, body = self.start(epics=["w-1"])
+        project_id = body["project"]["id"]
+        status, body = self.json("GET", f"/api/projects/{project_id}")
+        self.assertEqual((status, body["state"]), (200, "ok"))
+        self.assertEqual([epic["id"] for epic in body["view"]["epics"]], ["w-1"])
+        _, listed = self.json("GET", "/api/projects")
+        self.assertEqual(listed["projects"][0]["run"], {"state": "queued", "usage_wait_until": None, "needs_owner": 0})
+        self.app.project_beads = server.projects.BeadsCache(lambda database: (_ for _ in ()).throw(RuntimeError("down")))
+        status, body = self.json("GET", f"/api/projects/{project_id}")
+        self.assertEqual((status, body["state"], body["view"]), (200, "unavailable", None))
+        self.assertIsNone(self.json("GET", "/api/projects")[1]["projects"][0]["run"])
+        self.assertEqual(self.json("GET", "/api/projects/p-000000000000")[0], 404)
+
+
 if __name__ == "__main__":
     unittest.main()
