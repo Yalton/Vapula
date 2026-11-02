@@ -13,7 +13,7 @@ from dataclasses import replace
 
 from fleet import settings as fleet_settings
 from fleet import view_registry
-from vapula.config import Contact
+from vapula.config import PAST_GATE, Contact  # noqa: F401 - PAST_GATE is part of this module's API
 
 
 def contact(agent, label=None) -> Contact:
@@ -30,10 +30,6 @@ def contact(agent, label=None) -> Contact:
                    agent.engine.summary(label), agent.archived, bool(agent.engine.fallback_model),
                    agent.engine.fallback_model, agent.engine.model_for(), agent.past_usage_gate)
 
-
-# A job's "allowed past the usage gate" override: inherit the agent's setting, or on / off whatever
-# the agent says. Stored as is in threads.past_gate.
-PAST_GATE = ("inherit", "on", "off")
 
 
 def job_contact(contact, override):

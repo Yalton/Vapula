@@ -53,6 +53,11 @@ COORD_SCOPES = {"register", "discover", "message", "message:any-repo", "beads:cl
 # mailed by, any other such session by session id whatever repository either is in (or with none).
 
 
+# A job's "allowed past the usage gate" override (threads.past_gate): inherit the agent's
+# setting, or on / off whatever the agent says (vapula.agents.job_contact).
+PAST_GATE = ("inherit", "on", "off")
+
+
 class ConfigError(ValueError):
     pass
 

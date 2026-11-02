@@ -359,6 +359,53 @@ class UsageWaitTests(unittest.TestCase):
         self.assertEqual(thread["reason"], "codex at 7d 80% (gate 70%)")
         self.assertFalse(thread["held"])
 
+    def over_the_gate(self, seven_day=85):
+        """Real admission: codex at *seven_day*% weekly against the 70% gate, resetting at RESET."""
+        window = {"five_hour": 10, "seven_day": seven_day, "resets_at": {"seven_day": RESET}}
+        self.eng.capacity = capacity.Capacity(
+            status=lambda: {"claude": {"state": "ok", "window": {"five_hour": 1, "seven_day": 1}},
+                            "codex": {"state": "ok", "window": window}},
+            threshold=lambda: 70, clock=lambda: NOW)
+
+    def test_a_job_allowed_past_the_gate_launches_over_it(self):
+        self.over_the_gate()
+        tid = self.store.create_direct("codex", "o/r", "build it", past_gate="on")
+        _, _, start = self.launch(tid)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[2], "codex")
+
+    def test_a_job_past_the_gate_still_pauses_at_the_vendor_limit(self):
+        self.over_the_gate(seven_day=100)
+        tid = self.store.create_direct("codex", "o/r", "build it", past_gate="on")
+        _, _, start = self.launch(tid)
+        start.assert_not_called()
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["resume_at"]), ("usage-wait", iso(RESET)))
+        self.assertIn("gate 100%", thread["reason"])
+
+    def test_a_job_switched_off_waits_although_its_agent_may_pass_the_gate(self):
+        from dataclasses import replace
+        self.eng.cfg = EngineConfig((replace(CODEX, past_gate=True),), ("o/r",), "x:y", 1)
+        self.over_the_gate()
+        inherit = self.store.create_direct("codex", "o/r", "build it")
+        off = self.store.create_direct("codex", "o/r", "build it", past_gate="off")
+        _, _, start = self.launch(off)
+        start.assert_not_called()
+        self.assertEqual(self.store.thread(off)["state"], "usage-wait")
+        _, _, start = self.launch(inherit)
+        start.assert_called_once()
+
+    def test_turning_the_override_on_rechecks_a_waiting_job_now(self):
+        self.over_the_gate()
+        tid = self.store.create_direct("codex", "o/r", "build it")
+        self.launch(tid)
+        self.assertEqual(self.store.thread(tid)["resume_at"], iso(RESET))
+        self.store.set_past_gate(tid, "on")
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["past_gate"], thread["resume_at"]), ("on", ""))
+        self.eng.step(thread)
+        self.assertEqual(self.store.thread(tid)["state"], "queued")
+
     def test_gate_refusal_without_reset_time_stays_held(self):
         self.cap.decide.return_value = (None, "broker unavailable (connection refused)")
         self.cap.blocked_until.return_value = None

@@ -410,6 +410,32 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         thread = store_module.Store(path).thread("d-old")
         self.assertEqual((thread["repo"], thread["state"], thread["repo_created"]), ("o/r", "merged", 0))
 
+    def test_a_direct_thread_keeps_its_usage_gate_override(self):
+        default = self.store.create_direct("local", "o/r", "x")
+        self.assertEqual(self.store.thread(default)["past_gate"], "inherit")
+        on = self.store.create_direct("local", "o/r", "x", past_gate="on")
+        self.assertEqual(self.store.thread(on)["past_gate"], "on")
+        job, _ = self.store.create_job("svc", "ref-1", "local", "o/r", "x", past_gate="off")
+        self.assertEqual(self.store.thread(job)["past_gate"], "off")
+        before = self.store.thread(default)["version"]
+        self.store.set_past_gate(default, "off")
+        self.assertEqual(self.store.thread(default)["past_gate"], "off")
+        self.assertGreater(self.store.thread(default)["version"], before)
+        with self.assertRaises(ValueError):
+            self.store.set_past_gate(default, "maybe")
+
+    def test_old_rows_inherit_the_usage_gate(self):
+        import sqlite3
+        path = Path(self.dir.name) / "old-gate.db"
+        db = sqlite3.connect(path)
+        db.executescript(SCHEMA_WITHOUT_REPO_CREATED)
+        db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, created_at,"
+                   " updated_at, version) VALUES ('d-old', 'direct', 'local', 'o/r', 'x', 'merged',"
+                   " 't', 't', 1)")
+        db.commit()
+        db.close()
+        self.assertEqual(store_module.Store(path).thread("d-old")["past_gate"], "inherit")
+
     def test_attempts_record_their_model_and_agent(self):
         tid = self.store.create_direct("local", "yalt/lab", "x")
         aid = self.store.new_attempt(tid, "b", "/w", "local", model="qwen3-coder:30b", agent="forge")
