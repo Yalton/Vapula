@@ -614,6 +614,38 @@ class PlannerUsageWaitTests(unittest.TestCase):
         self.assertTrue(args[1].endswith(engine.USAGE_CONTINUE), args[1][-300:])
         self.assertEqual(self.store.attempt(first["id"])["status"], "continued")
 
+    def test_planner_paused_on_codex_resumes_on_claude_when_it_is_free(self):
+        first = self.plan_until_limit()
+        self.assertEqual(self.thread()["state"], "usage-wait", self.thread()["reason"])
+        self.now = RESET + 1
+        self.cap.decide.return_value = None
+        self.cap.decide.side_effect = lambda c: (("claude", "") if c.provider is None
+                                                 else (None, f"{c.provider} at 5h 100%"))
+        self.cap.blocked_until.side_effect = lambda c: RESET + 5 * 3600 if c.provider == "codex" else None
+        self.step()  # usage-wait -> queued
+        self.assertEqual(self.thread()["state"], "queued", self.thread()["reason"])
+        self.step()  # queued -> planning on claude
+        self.assertEqual(self.thread()["state"], "planning", self.thread()["reason"])
+        second = self.store.current_attempt(self.tid)
+        self.assertEqual((second["provider"], second["bead_seq"], second["continuation_of"]),
+                         ("claude", 0, first["id"]))
+        args, _ = self.start.call_args
+        self.assertEqual(args[2], "claude")
+        self.assertTrue(args[1].endswith(engine.USAGE_CONTINUE), args[1][-300:])
+
+    def test_paused_planner_still_waits_when_no_provider_is_free(self):
+        first = self.plan_until_limit()
+        self.now = RESET + 1
+        later = RESET + 3600
+        self.cap.decide.return_value = (None, "no frontier provider under the usage gate")
+        self.cap.blocked_until.return_value = later
+        self.step()
+        self.assertEqual((self.thread()["state"], self.thread()["resume_at"]), ("usage-wait", iso(later)))
+        self.store.set_state(self.tid, "queued", "restarted while planning", resume_at="")
+        self.step()
+        self.assertEqual((self.thread()["state"], self.thread()["resume_at"]), ("usage-wait", iso(later)))
+        self.assertEqual(self.store.current_attempt(self.tid)["id"], first["id"])
+
     def test_repeated_suspicious_planner_pauses_stall(self):
         for n in range(engine.USAGE_PAUSE_LIMIT):
             self.cap.decide.return_value = ("codex", "")

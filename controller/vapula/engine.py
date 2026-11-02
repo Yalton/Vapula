@@ -530,9 +530,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         else:
             # A local continuation takes the local model; a usage pause resumes on the provider it paused on.
             provider, reason = (("local", "") if quota_prior and quota_prior["status"] != "usage-wait"
-                                else self.capacity.decide(contact))
+                                else self.capacity.decide(self._usage_contact(thread, contact)))
         if provider is None:
-            until = None if contact.tier in usage.LOCAL_TIERS else self._blocked_until(contact)
+            until = (None if contact.tier in usage.LOCAL_TIERS
+                     else self._blocked_until(self._usage_contact(thread, contact)))
             if until is not None:
                 self.store.set_state(thread["id"], "usage-wait", reason, resume_at=self._recheck_at(until))
                 return
@@ -882,7 +883,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
         The worker checkout stays on disk for the resume; the WIP ref is the copy off this machine.
         A failed save is reported as an event and the job still pauses. *contact* overrides the
-        thread's (a planner waits on its own provider); *save* False keeps only the local checkout."""
+        thread's (a planner waits on the planner's Auto contact); *save* False keeps only the local checkout."""
         contact = contact or self.cfg.contact(thread["contact"])
         sha = self._save_usage_wip(thread, attempt) if save else ""
         self.capacity.refresh()
@@ -943,6 +944,14 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 print(f"vapula: {thread['id']} could not remove {wip_dir}: {self._clean(exc)}", file=sys.stderr)
         return sha
 
+    def _usage_contact(self, thread, contact):
+        """The contact whose usage a paused thread waits on: the planner's for a paused planner."""
+        if self.beaded(thread) and thread["bead_seq"] == 0:
+            source = self.store.continuation_source(thread["id"], thread["followups"], 0)
+            if source is not None and source["status"] == "usage-wait":
+                return PLANNER_CONTACT
+        return contact
+
     # usage-wait -> queued
     def _on_usage_wait(self, thread):
         due = _epoch(thread["resume_at"])
@@ -952,6 +961,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if contact is None:
             self.store.set_state(thread["id"], "queued", "usage wait ended", resume_at="")
             return  # _on_queued fails a thread whose contact is gone
+        contact = self._usage_contact(thread, contact)
         self.capacity.refresh()
         provider, _ = self.capacity.decide(contact)
         # A local pick (an Auto contact that falls back) never waits for frontier usage.
@@ -1090,14 +1100,19 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         quota_source = self.store.continuation_source(thread["id"], thread["followups"], 0)
         usage_resume = quota_source is not None and quota_source["status"] == "usage-wait"
         if usage_resume:
-            # A planner paused at a usage limit plans again on the provider it paused on.
-            planner = quota_source["provider"]
-            planner_contact = replace(PLANNER_CONTACT, provider=planner)
-            available, why = self.capacity.decide(planner_contact)
-            blocked = self._blocked_until(planner_contact)
-            if available is None or (blocked is not None and blocked > self.clock()):
+            # A paused planner resumes on whichever frontier provider is free, as an Auto build does.
+            planner, why = self.capacity.decide(PLANNER_CONTACT)
+            if planner is None:
+                blocked = self._blocked_until(PLANNER_CONTACT)
+            elif planner == quota_source["provider"]:
+                # Admission ignores Codex's five_hour window: wait for the reset that still blocks it.
+                blocked = self._blocked_until(replace(PLANNER_CONTACT, provider=planner))
+                blocked = blocked if blocked is not None and blocked > self.clock() else None
+            else:
+                blocked = None
+            if planner is None or blocked is not None:
                 self.store.set_state(thread["id"], "usage-wait",
-                                     f"{planner} hit its usage limit; waiting for usage reset"
+                                     f"{quota_source['provider']} hit its usage limit; waiting for usage reset"
                                      + (f" ({why})" if isinstance(why, str) and why else ""),
                                      resume_at=self._recheck_at(blocked))
                 return
@@ -1215,10 +1230,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if (status != "FINISHED" and not switched and attempt["provider"] in usage.PROVIDERS
                 and contact is not None and contact.tier not in usage.LOCAL_TIERS
                 and self.usage_limit_hit(attempt)):
-            # Wait on the planner's own provider. Its checkout holds at most a partial plan
-            # file and stays on disk for the resume, so no WIP ref is pushed.
-            return self._pause_for_usage(thread, attempt, contact=replace(contact, provider=attempt["provider"]),
-                                         save=False)
+            # The planner's Auto contact decides when it resumes. Its checkout holds at most a
+            # partial plan file and stays on disk for the resume, so no WIP ref is pushed.
+            return self._pause_for_usage(thread, attempt, contact=PLANNER_CONTACT, save=False)
         self.store.update_attempt(attempt["id"], status="quota-switch" if switched else status,
                                   detail="frontier usage exhausted; continuing planner locally" if switched
                                   else attempt["detail"], finished_at=now())
