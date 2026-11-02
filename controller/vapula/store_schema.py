@@ -229,7 +229,9 @@ MIGRATIONS = {
                 "merge_review": "INTEGER NOT NULL DEFAULT 0",
                 # The integration commit, per repository, the latest final review checked out; merge_review
                 # merges only that commit. merged_at: when the job reached merged (merge_review's CI wait).
-                "reviewed_shas_json": "TEXT NOT NULL DEFAULT '{}'", "merged_at": "TEXT NOT NULL DEFAULT ''"},
+                "reviewed_shas_json": "TEXT NOT NULL DEFAULT '{}'", "merged_at": "TEXT NOT NULL DEFAULT ''",
+                # usage-wait: when (UTC ISO) to re-check usage and resume; '' = unknown, check now.
+                "resume_at": "TEXT NOT NULL DEFAULT ''"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # Written before each OpenCode prompt submission so a new process can observe,
@@ -250,7 +252,9 @@ MIGRATIONS = {
                  "continuation_of": "INTEGER NOT NULL DEFAULT 0",
                  "cleanup_done": "INTEGER NOT NULL DEFAULT 0", "review_scope_hash": "TEXT NOT NULL DEFAULT ''",
                  # SHA-256 of the team worker's /team-mcp token; '' once revoked. The token itself is kept nowhere.
-                 "team_token_hash": "TEXT NOT NULL DEFAULT ''"},
+                 "team_token_hash": "TEXT NOT NULL DEFAULT ''",
+                 # A usage-wait attempt's work as pushed to refs/vapula/wip/...; '' when not saved off this machine.
+                 "wip_sha": "TEXT NOT NULL DEFAULT ''"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
     "messages": {"delivery_kind": "TEXT NOT NULL DEFAULT ''"},

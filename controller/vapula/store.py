@@ -38,10 +38,12 @@ TEAM_STATES = {"queued", "leading", "running", "final-review", "epic-final-pendi
                "merged", "failed"}
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation",
                   "opencode_turn_id", "opencode_user_id", "opencode_started_ms", "starting_sha", "stage",
-                  "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent", "repo_shas_json"}
+                  "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent", "repo_shas_json",
+                  "wip_sha"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
-                 "stop_message_id", "completion_summary", "review_pull", "reviewed_shas_json", "merged_at"}
+                 "stop_message_id", "completion_summary", "review_pull", "reviewed_shas_json", "merged_at",
+                 "resume_at"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
                 "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed", "last_failure"}
@@ -1159,8 +1161,16 @@ class Store:
             db.execute("UPDATE threads SET updated_at = ?, version = ? WHERE id = ?", (now(), v, thread_id))
 
     def request_retry(self, thread_id, reason):
-        """Mark a stalled or stopped direct thread for retry, atomically."""
+        """Mark a stalled or stopped direct thread for retry, atomically.
+
+        A thread in usage-wait instead re-checks usage on its next step: its resume_at is cleared."""
         with closing(self._connect()) as db, db:
+            if db.execute("SELECT 1 FROM threads WHERE id = ? AND kind = 'direct' AND state = 'usage-wait'",
+                          (thread_id,)).fetchone():
+                v = self._bump(db)
+                db.execute("UPDATE threads SET resume_at = '', updated_at = ?, version = ? WHERE id = ?"
+                           " AND state = 'usage-wait'", (now(), v, thread_id))
+                return True
             if not db.execute("SELECT 1 FROM threads WHERE id = ? AND kind = 'direct'"
                               " AND state IN ('stalled', 'stopped')",
                               (thread_id,)).fetchone():
@@ -1240,7 +1250,7 @@ class Store:
                           " AND role = ? AND piece_id = ? ORDER BY id DESC",
                           (thread_id, series, bead_seq, role, piece_id))
         for attempt in rows:
-            if attempt["status"] in {"quota-switch", "quota-resume"}:
+            if attempt["status"] in {"quota-switch", "quota-resume", "usage-wait"}:
                 return attempt
             if attempt["status"] == "launch-failed" and attempt["continuation_of"]:
                 continue

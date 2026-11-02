@@ -10,6 +10,7 @@ import collections
 from dataclasses import replace
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -69,6 +70,8 @@ NO_CHANGE = "the agent finished with no change"
 Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pending", defaults=(False,))
 VERIFYING = "verifying the candidate"
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
+USAGE_CONTINUE = ("\n\nContinue where you left off. Your previous session stopped when its usage limit ran "
+                  "out; the work so far is in this workspace.")
 CLAUDE_FOLLOW_UP = ("The owner sent these messages while you worked (newest last). "
                     "Apply them to the same task, then finish as before:\n")
 
@@ -220,6 +223,19 @@ def _remove_tree(path):
     elif path.is_dir():
         recovery.make_writable(path)
         shutil.rmtree(path)
+
+
+def _iso(epoch):
+    """Epoch seconds as a stored UTC ISO time, as vapula.store.now() writes them."""
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds")
+
+
+def _epoch(text):
+    """A stored ISO time as epoch seconds; None when empty or unreadable."""
+    try:
+        return datetime.fromisoformat(text).timestamp() if text else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _no_change(workspace, starting_sha):
@@ -510,8 +526,14 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 return
             provider = current
         else:
-            provider, reason = ("local", "") if quota_prior else self.capacity.decide(contact)
+            # A local continuation takes the local model; a usage pause resumes on the provider it paused on.
+            provider, reason = (("local", "") if quota_prior and quota_prior["status"] != "usage-wait"
+                                else self.capacity.decide(contact))
         if provider is None:
+            until = None if contact.tier in usage.LOCAL_TIERS else self._blocked_until(contact)
+            if until is not None:
+                self.store.set_state(thread["id"], "usage-wait", reason, resume_at=_iso(until))
+                return
             self._wait(thread, reason)
             return
         if self.beaded(thread) and thread["bead_seq"] == 0:
@@ -615,7 +637,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         is_help = self.store.coordination_help_reservation(thread["id"]) is not None
         quota_source = (None if is_help else
                         self.store.continuation_source(thread["id"], thread["followups"], thread["bead_seq"]))
-        if quota_source is not None:
+        usage_resume = quota_source is not None and quota_source["status"] == "usage-wait"
+        if quota_source is not None and not usage_resume:
             provider = "local"
         # Tell a retry why its predecessor was refused; launch failures say nothing useful to an agent.
         previous_failure = (previous["detail"] if previous and previous["detail"] and not previous["commit_sha"]
@@ -630,7 +653,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             workdir = self.workspace_root / f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
             if quota_source is not None:
                 workdir = self.workspace_root / (f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
-                                                 f"-local-{self.store.attempt_count(thread['id'], 0) + 1}")
+                                                 f"-{'resume' if usage_resume else 'local'}-"
+                                                 f"{self.store.attempt_count(thread['id'], 0) + 1}")
             clone, source = self.git.clone_url(repo), base
         else:
             # A fresh worker per bead, on the thread repository's latest verified commit.
@@ -713,7 +737,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                      workspace=workdir)
             if not is_help:
                 prompt += screenshot_instruction(attempt_id)
-            if quota_source is not None:
+            if usage_resume:
+                prompt += USAGE_CONTINUE
+            elif quota_source is not None:
                 prompt += ("\n\nThe frontier subscription reached its usage limit. Continue this same task "
                            "from the files already present in this workspace. Check the existing edits and "
                            "finish the unfinished work; do not repeat completed beads.")
@@ -743,7 +769,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.mark_delivered(message["id"], attempt_id, via="prompt")
         if not use_opencode:
             self.record_worker(attempt_id, worker)
-        if quota_source is not None:
+        if usage_resume:
+            self.store.update_attempt(quota_source["id"], status="continued",
+                                      detail=f"continued on {provider} after its usage reset")
+            self.store.add_events(thread["id"], [{"id": f"usage-resume-{attempt_id}", "timestamp": now(),
+                                                   "type": "fleet.say",
+                                                   "text": f"Usage available again; {provider} continues where "
+                                                           "the paused session stopped."}],
+                                  bead_seq=n, series=thread["followups"])
+        elif quota_source is not None:
             self.store.update_attempt(quota_source["id"], status="continued",
                                       detail=f"continued on local model {model}")
             self.store.add_events(thread["id"], [{"id": f"quota-switch-{attempt_id}", "timestamp": now(),
@@ -790,16 +824,89 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if (attempt["provider"] not in usage.PROVIDERS or contact is None
                 or not contact.local_fallback):
             return False
-        signs = ("usage limit", "usage cap", "subscription limit", "quota exhausted", "hit your limit")
-        events = self.store.attempt_events_saying(attempt, "limit")
-        events += self.store.attempt_events_saying(attempt, "quota")
-        events += self.store.attempt_events_saying(attempt, "cap")
-        if not any(e.get("type") == "error" and any(s in re.sub(r"\s+", " ", str(e.get("error", "")).lower())
-                                                    for s in signs) for e in events):
+        if not self.usage_limit_hit(attempt):
             return False
         self.capacity.refresh()
         provider, _ = self.capacity.decide(contact)
         return provider == "local"
+
+    def usage_limit_hit(self, attempt):
+        """True when the attempt's own events carry a subscription usage-limit error."""
+        signs = ("usage limit", "usage cap", "subscription limit", "quota exhausted", "hit your limit")
+        events = self.store.attempt_events_saying(attempt, "limit")
+        events += self.store.attempt_events_saying(attempt, "quota")
+        events += self.store.attempt_events_saying(attempt, "cap")
+        return any(e.get("type") == "error" and any(s in re.sub(r"\s+", " ", str(e.get("error", "")).lower())
+                                                    for s in signs) for e in events)
+
+    def _blocked_until(self, contact):
+        """capacity.blocked_until as a finite epoch, or None (unknown, unblocked, or not a number)."""
+        until = self.capacity.blocked_until(contact)
+        if isinstance(until, bool) or not isinstance(until, (int, float)) or not math.isfinite(until):
+            return None
+        return float(until)
+
+    def _resume_at(self, contact):
+        """When a usage-wait thread should next check usage: the reset, else a recheck interval from now."""
+        until = self._blocked_until(contact) if contact is not None else None
+        return _iso(until if until is not None else self.clock() + capacity.USAGE_RECHECK_SECONDS)
+
+    def _pause_for_usage(self, thread, attempt):
+        """Save a frontier attempt that hit its usage limit to its WIP ref and wait for the reset.
+
+        The worker checkout stays on disk for the resume; the WIP ref is the copy off this machine.
+        A failed save is reported as an event and the job still pauses."""
+        contact = self.cfg.contact(thread["contact"])
+        ref = recovery.wip_ref(thread["id"], attempt["id"])
+        wip_dir = Path(attempt["workspace"] + "-wip")
+        sha = ""
+        try:
+            clone = (str(self.thread_repo(thread)) if self.beaded(thread) and attempt["bead_seq"] >= 1
+                     else self.git.clone_url(thread["repo"]))
+            candidate = recovery.import_candidate(attempt["workspace"], wip_dir, clone, attempt["branch"],
+                                                  token=self.token, starting_sha=attempt["starting_sha"])
+            if candidate is None:
+                raise RuntimeError("the worker checkout is missing")
+            sha = recovery.save_wip(Path(candidate.workspace), ref,
+                                    f"Vapula: work paused at a usage limit (attempt {attempt['id']})",
+                                    token=self.token, remote_url=self.git.clone_url(thread["repo"]))
+        except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
+            self.store.add_events(thread["id"], [{"id": f"wip-unsaved-{attempt['id']}", "timestamp": now(),
+                                                   "type": "fleet.say",
+                                                   "text": "The paused work was not saved off this machine "
+                                                           f"({self._clean(exc, 200)}); it stays in the local "
+                                                           "workspace."}],
+                                  bead_seq=attempt["bead_seq"], series=attempt["series"])
+        finally:
+            try:
+                _remove_tree(wip_dir)  # the ref holds the commit; the worker checkout is what resumes
+            except OSError as exc:
+                print(f"vapula: {thread['id']} could not remove {wip_dir}: {self._clean(exc)}", file=sys.stderr)
+        self.store.update_attempt(attempt["id"], status="usage-wait", wip_sha=sha, finished_at=now())
+        self.capacity.refresh()
+        _, why = self.capacity.decide(contact) if contact is not None else (None, "")
+        reason = f"{attempt['provider']} hit its usage limit; waiting for usage reset"
+        if isinstance(why, str) and why:
+            reason += f" ({why})"
+        self.store.set_state(thread["id"], "usage-wait", reason, resume_at=self._resume_at(contact))
+
+    # usage-wait -> queued
+    def _on_usage_wait(self, thread):
+        due = _epoch(thread["resume_at"])
+        if due is not None and due > self.clock():
+            return
+        contact = self.cfg.contact(thread["contact"])
+        if contact is None:
+            self.store.set_state(thread["id"], "queued", "usage wait ended", resume_at="")
+            return  # _on_queued fails a thread whose contact is gone
+        self.capacity.refresh()
+        provider, _ = self.capacity.decide(contact)
+        if provider is not None:
+            self.store.set_state(thread["id"], "queued", "usage available again; resuming", resume_at="")
+            return
+        resume_at = self._resume_at(contact)
+        if resume_at != thread["resume_at"]:
+            self.store.set_state(thread["id"], "usage-wait", thread["reason"], resume_at=resume_at)
 
     def _existing_work(self, thread):
         """True for a created repository whose main holds more than its initial commit:
@@ -1094,12 +1201,16 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.update_attempt(attempt["id"], status=self._restart_status(attempt), finished_at=now())
         self.store.set_state(thread["id"], "queued", "restarted before launch")
 
-    @staticmethod
-    def _restart_status(attempt):
+    def _restart_status(self, attempt):
         """A durable imported checkout can continue; an incomplete import falls back to its parent."""
+        imported = bool(attempt["starting_sha"]) and Path(attempt["workspace"]).is_dir()
         if attempt["continuation_of"] and attempt["provider"] == "local":
-            return ("quota-resume" if attempt["starting_sha"] and Path(attempt["workspace"]).is_dir()
-                    else "launch-failed")
+            return "quota-resume" if imported else "launch-failed"
+        if attempt["continuation_of"] and attempt["provider"] in usage.PROVIDERS:
+            source = self.store.attempt(attempt["continuation_of"])
+            if source is not None and source["status"] == "usage-wait":
+                # The parent still holds its own checkout and WIP ref, so a failed import resumes from it.
+                return "usage-wait" if imported else "launch-failed"
         return "interrupted"
 
     def _worker_outcome(self, worker):
@@ -1350,6 +1461,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.set_state(thread["id"], "queued",
                                  "frontier usage exhausted; continuing on local fallback")
             return
+        if attempt["status"] == "usage-wait" and attempt["finished_at"]:
+            # Paused before a restart could move the thread: finish the move.
+            contact = self.cfg.contact(thread["contact"])
+            self.store.set_state(thread["id"], "usage-wait",
+                                 f"{attempt['provider']} hit its usage limit; waiting for usage reset",
+                                 resume_at=self._resume_at(contact))
+            return
         if attempt["finished_at"] and attempt["status"] == "FINISHED":
             self.store.set_state(thread["id"], "publishing")
             return
@@ -1381,6 +1499,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 self.store.set_state(thread["id"], "queued",
                                      "frontier usage exhausted; continuing on local fallback")
                 return
+            if attempt["provider"] in usage.PROVIDERS and self.usage_limit_hit(attempt):
+                return self._pause_for_usage(thread, self.store.attempt(attempt["id"]))
             return self._fail_attempt(thread, self.store.attempt(attempt["id"]), f"the agent ended {status}")
         self.store.set_state(thread["id"], "publishing")
 
