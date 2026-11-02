@@ -1189,7 +1189,7 @@ class Store:
                            " AND state = 'usage-wait'", (now(), v, thread_id))
                 return True
             if not db.execute("SELECT 1 FROM threads WHERE id = ? AND kind = 'direct'"
-                              " AND state IN ('stalled', 'stopped')",
+                              " AND state IN ('stalled', 'stopped') AND released_branch = ''",
                               (thread_id,)).fetchone():
                 return False
             v = self._bump(db)

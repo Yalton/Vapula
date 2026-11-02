@@ -336,11 +336,25 @@ class ServerTests(unittest.TestCase):
         self.engine.release.assert_called_once_with(tid)
         self.engine.release.side_effect = ValueError("this chat was already released to b")
         self.assertEqual(self.json("POST", f"/api/threads/{tid}/release"), (409, {"error": "this chat was already released to b"}))
-        self.engine.release.side_effect = RuntimeError("push refused")
-        status, body = self.json("POST", f"/api/threads/{tid}/release")
+        self.engine.release.side_effect = RuntimeError("push refused for SECRET")
+        self.engine._clean.side_effect = lambda exc, limit=500: str(exc).replace("SECRET", "[redacted]")
+        with patch("sys.stderr") as err:
+            status, body = self.json("POST", f"/api/threads/{tid}/release")
         self.assertEqual(status, 503)
         self.assertNotIn("push refused", body["error"])
+        logged = "".join(str(c.args[0]) for c in err.write.call_args_list)
+        self.assertIn("[redacted]", logged)
+        self.assertNotIn("SECRET", logged)
         self.assertEqual(self.json("POST", "/api/threads/nope/release")[0], 404)
+
+    def test_a_released_chat_refuses_messages_and_retries_with_409(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.store.set_state(tid, "stopped", "Released to branch b", released_branch="b")
+        self.engine.post_message.side_effect = PermissionError("this chat has finished: it was released to b")
+        self.assertEqual(self.json("POST", f"/api/threads/{tid}/messages", {"text": "more"}),
+                         (409, {"error": "this chat has finished: it was released to b"}))
+        self.engine.retry.side_effect = ValueError("this chat has finished: it was released to b")
+        self.assertEqual(self.json("POST", f"/api/threads/{tid}/retry")[0], 409)
 
     def test_handoff_route_moves_the_thread_to_the_chosen_agent(self):
         tid = self.store.create_direct("local", "o/r", "x")

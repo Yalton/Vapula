@@ -1876,7 +1876,7 @@ class App(job_api.JobApiRoutes):
         except KeyError:
             return self._json(404, {"error": "no such thread"})
         except PermissionError as exc:
-            return self._json(409 if "job has finished" in str(exc) else 403, {"error": str(exc)})
+            return self._json(409 if "has finished" in str(exc) else 403, {"error": str(exc)})
         except ValueError as exc:
             return self._json(400, {"error": str(exc)})
         self.wake.set()
@@ -1954,7 +1954,8 @@ class App(job_api.JobApiRoutes):
         except ValueError as exc:
             return self._json(409, {"error": str(exc)})
         except Exception as exc:  # noqa: BLE001 - a failed push leaves the chat as it was
-            print(f"vapula: could not release {thread_id}: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(f"vapula: could not release {thread_id}: {type(exc).__name__}: {self.engine._clean(exc, 300)}",
+                  file=sys.stderr)
             return self._json(503, {"error": "Could not push the work to a branch; nothing changed. Retry Release."})
         return self._json(200, self._thread_data(self.store.thread(thread_id)))
 

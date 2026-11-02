@@ -24,7 +24,8 @@ CODEX = Contact("codex", "Codex", "frontier", "codex", ("direct",))
 CLAUDE = Contact("claude", "Claude", "frontier", "claude", ("direct",))
 LOCAL = Contact("local", "Local", "local", None, ("direct",))
 TICKETS = Contact("scanner", "Scanner", "local", None, ("tickets",))
-CFG = EngineConfig((CODEX, CLAUDE, LOCAL, TICKETS), ("o/r",), "x:y", 1)
+RETIRED = Contact("retired", "Retired", "frontier", "claude", ("direct",), archived=True)
+CFG = EngineConfig((CODEX, CLAUDE, LOCAL, TICKETS, RETIRED), ("o/r",), "x:y", 1)
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
             "broker_budget": 10, "broker_deadline_seconds": 60}
 NOW = 1_800_000_000.0
@@ -130,6 +131,61 @@ class ReleaseTests(unittest.TestCase):
         self.store.request_retry(tid, engine.RETRY_REQUESTED)
         thread = self.store.thread(tid)
         self.assertIsNone(self.eng._carry_over(thread, 0, self.root / "ws" / "next", str(self.bare), f"direct/{tid}"))
+
+    def test_a_released_chat_refuses_messages_and_retries(self):
+        tid, _ = self.worked()
+        branch = self.eng.release(tid)
+        with self.assertRaisesRegex(PermissionError, f"released to {branch}"):
+            self.eng.post_message(tid, "keep going")
+        self.assertEqual(self.store.messages(tid), [])
+        with self.assertRaisesRegex(ValueError, f"released to {branch}"):
+            self.eng.retry(tid)
+        self.assertFalse(self.store.request_retry(tid, engine.RETRY_REQUESTED))
+
+    def test_a_message_that_raced_the_release_never_restarts_it(self):
+        tid, _ = self.worked(state="stopped")
+        self.eng.release(tid)
+        self.store.add_message(tid, "sent while releasing")  # past the post_message check
+        self.eng._start_follow_ups()
+        self.assertEqual(self.store.thread(tid)["state"], "stopped")
+
+    def test_release_finds_older_work_behind_a_later_empty_attempt(self):
+        tid, first = self.worked()
+        empty = self.root / "ws" / f"o-r-{tid}-1-again"
+        recovery.prepare(empty, str(self.bare), f"direct/{tid}", token="T", source=self.base)
+        later = self.store.new_attempt(tid, f"direct/{tid}", str(empty), "codex")
+        self.store.update_attempt(later, starting_sha=self.base, status="ERROR", finished_at=now())
+        branch = self.eng.release(tid)
+        self.assertEqual(git(self.bare, "show", f"{branch}:app.py"), "print('v2')")
+        self.assertEqual(self.store.attempt(first)["status"], "released")
+
+    def test_release_rechecks_the_chat_after_pushing(self):
+        tid, _ = self.worked()
+        real_push = recovery.push
+
+        def push(*args, **kwargs):
+            real_push(*args, **kwargs)
+            self.store.set_state(tid, "queued", "retry requested")  # the chat moved on meanwhile
+
+        with patch("fleet.recovery.push", side_effect=push):
+            with self.assertRaisesRegex(ValueError, "changed while"):
+                self.eng.release(tid)
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["released_branch"]), ("queued", ""))
+
+    def test_release_pushes_without_holding_the_engine_lock(self):
+        tid, _ = self.worked()
+        held = []
+        real_push = recovery.push
+
+        def push(*args, **kwargs):
+            acquired = self.eng.lock._is_owned()
+            held.append(acquired)
+            real_push(*args, **kwargs)
+
+        with patch("fleet.recovery.push", side_effect=push):
+            self.eng.release(tid)
+        self.assertEqual(held, [False])
 
     def test_release_of_a_stopped_job_keeps_later_messages_from_restarting_it(self):
         tid, _ = self.worked(state="stopped")
@@ -297,13 +353,29 @@ class HandoffTests(unittest.TestCase):
 
     def test_handoff_is_refused_for_a_bad_agent_or_state(self):
         tid, _ = self.paused()
-        for contact, problem in (("nobody", "no agent"), ("codex", "already"), ("scanner", "direct")):
+        for contact, problem in (("nobody", "no agent"), ("codex", "already"), ("scanner", "direct"),
+                                 ("retired", "archived")):
             with self.subTest(contact=contact), self.assertRaisesRegex(ValueError, problem):
                 self.eng.handoff(tid, contact)
         self.assertEqual(self.store.thread(tid)["contact"], "codex")
         self.store.set_state(tid, "running")
         with self.assertRaisesRegex(ValueError, "paused, stalled or stopped"):
             self.eng.handoff(tid, "claude")
+
+    def test_handoff_keeps_the_jobs_usage_gate_override(self):
+        tid, _ = self.paused()
+        self.store.set_past_gate(tid, "on")
+        self.eng.handoff(tid, "claude")
+        self.assertEqual(self.store.thread(tid)["past_gate"], "on")
+
+    def test_handoff_with_an_open_pull_request_is_refused(self):
+        tid = self.store.create_direct("codex", "o/r", "build it")
+        self.store.set_state(tid, "stalled", "CI failed on pull request #5", pr_number=5)
+        with self.assertRaisesRegex(ValueError, "pull request #5"):
+            self.eng.handoff(tid, "claude")
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["contact"], thread["state"], thread["pr_number"]), ("codex", "stalled", 5))
+        self.git.close_pull.assert_not_called()
 
     def test_a_released_job_cannot_be_handed_off(self):
         tid, _ = self.paused()
