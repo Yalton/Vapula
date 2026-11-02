@@ -67,6 +67,19 @@ class ValidationTests(unittest.TestCase):
         raw["agents"][3]["engine"]["fallback_model"] = " bad "
         self.assertEqual(field_of(raw), "agents.3.engine.fallback_model")
 
+    def test_past_usage_gate_is_off_by_default_and_round_trips_when_on(self):
+        raw = sample()
+        self.assertFalse(fleet_settings.validate(raw).agent("claude").past_usage_gate)
+        self.assertNotIn("past_usage_gate", fleet_settings.validate(raw).to_json()["agents"][1])
+        raw["agents"][1]["past_usage_gate"] = True
+        settings = fleet_settings.validate(raw)
+        self.assertTrue(settings.agent(raw["agents"][1]["id"]).past_usage_gate)
+        self.assertEqual(settings.to_json(), raw)
+        raw["agents"][1]["past_usage_gate"] = False
+        self.assertFalse(fleet_settings.validate(raw).agents[1].past_usage_gate)
+        raw["agents"][1]["past_usage_gate"] = "yes"
+        self.assertEqual(field_of(raw), "agents.1.past_usage_gate")
+
     def test_team_round_trips_and_is_required(self):
         raw = sample()
         self.assertEqual(fleet_settings.validate(raw).to_json()["team"], raw["team"])

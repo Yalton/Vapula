@@ -9,6 +9,8 @@ clients) is config.json's.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from fleet import settings as fleet_settings
 from fleet import view_registry
 from vapula.config import Contact
@@ -26,7 +28,19 @@ def contact(agent, label=None) -> Contact:
         tier, pinned = "frontier", provider
     return Contact(agent.id, agent.name, tier, pinned, agent.modes, agent.handle, agent.avatar,
                    agent.engine.summary(label), agent.archived, bool(agent.engine.fallback_model),
-                   agent.engine.fallback_model, agent.engine.model_for())
+                   agent.engine.fallback_model, agent.engine.model_for(), agent.past_usage_gate)
+
+
+# A job's "allowed past the usage gate" override: inherit the agent's setting, or on / off whatever
+# the agent says. Stored as is in threads.past_gate.
+PAST_GATE = ("inherit", "on", "off")
+
+
+def job_contact(contact, override):
+    """*contact* as one job sees it: the job's on/off override wins over the agent's setting."""
+    if contact is None or override not in ("on", "off"):
+        return contact
+    return replace(contact, past_gate=override == "on")
 
 
 class LiveConfig:

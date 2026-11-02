@@ -72,6 +72,9 @@ class Contact:
     local_fallback: bool = False  # Auto agents only; used after both frontier usage windows exceed the gate
     fallback_model: str = ""  # Shown before a team starts so the owner can see model overlap.
     engine_model: str = ""  # The configured model id for a pinned or local agent.
+    # Allowed past the usage gate: admitted until a window reaches the vendor limit (100%), not the
+    # fleet threshold. The agent's setting, or a job's override (vapula.agents.job_contact).
+    past_gate: bool = False
 
 
 @dataclass(frozen=True)

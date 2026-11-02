@@ -35,3 +35,14 @@ class UsageTests(unittest.TestCase):
     def test_excludes_frontier_only_when_both_unavailable(self):
         self.assertEqual(usage.unavailable_tiers({"claude": window(0, 75), "codex": window(0, 10)}), [])
         self.assertEqual(usage.unavailable_tiers({"claude": None, "codex": window(0, 70)}), ["tier:frontier"])
+    def test_past_the_gate_runs_to_the_vendor_limit(self):
+        self.assertEqual(usage.VENDOR_LIMIT, 100.0)
+        self.assertEqual(usage.gate(True, 70), 100.0)
+        self.assertEqual(usage.gate(False, 70), 70)
+        self.assertIsNone(usage.gate(False))
+        self.assertTrue(usage.available("claude", window(99.9, 95), usage.gate(True)))
+        self.assertFalse(usage.available("claude", window(100, 10), usage.gate(True)))
+        self.assertFalse(usage.available("codex", window(0, 100), usage.gate(True)))
+        self.assertEqual(usage.choose_provider({"claude": window(0, 90), "codex": window(0, 95)},
+                                               threshold=usage.gate(True)), "claude")
+

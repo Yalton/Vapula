@@ -64,6 +64,8 @@ TEAM_BUILDERS = 8
 TEAM_PARALLEL = 8
 TIER_COST = {"local": 1, "codex": 2, "claude": 2, "frontier": 3}
 AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
+# Optional agent keys: a settings file written before them stays valid.
+AGENT_OPTIONAL_KEYS = {"past_usage_gate"}
 FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint"}
 # Optional fleet keys: a settings file written before them stays valid.
 FLEET_OPTIONAL_KEYS = {"trusted_labelers", "repo_trusted_labelers", "bot_grant_skip"}
@@ -147,10 +149,16 @@ class Agent:
     engine: Engine
     modes: tuple[str, ...]
     archived: bool = False
+    # Allowed past the usage gate: this agent's work ignores fleet.usage_threshold and runs until
+    # the vendor refuses (fleet.usage.VENDOR_LIMIT). A job may override it either way.
+    past_usage_gate: bool = False
 
     def to_json(self):
-        return {"id": self.id, "name": self.name, "handle": self.handle, "avatar": self.avatar,
+        data = {"id": self.id, "name": self.name, "handle": self.handle, "avatar": self.avatar,
                 "engine": self.engine.to_json(), "modes": list(self.modes), "archived": self.archived}
+        if self.past_usage_gate:
+            data["past_usage_gate"] = True
+        return data
 
 
 @dataclass(frozen=True)
@@ -356,7 +364,7 @@ def _endpoint(value, field):
 
 
 def _agent(item, field):
-    _object(item, AGENT_KEYS, field)
+    _object(item, AGENT_KEYS, field, AGENT_OPTIONAL_KEYS)
     agent_id = item["id"]
     if not isinstance(agent_id, str) or not ID.fullmatch(agent_id):
         raise SettingsError("id must be a-z, 0-9 and -, starting with a letter, at most 32", f"{field}.id")
@@ -375,7 +383,10 @@ def _agent(item, field):
     archived = item["archived"]
     if not isinstance(archived, bool):
         raise SettingsError("archived must be true or false", f"{field}.archived")
-    return Agent(agent_id, name, handle, avatar, engine, tuple(modes), archived)
+    past_gate = item.get("past_usage_gate", False)
+    if not isinstance(past_gate, bool):
+        raise SettingsError("past_usage_gate must be true or false", f"{field}.past_usage_gate")
+    return Agent(agent_id, name, handle, avatar, engine, tuple(modes), archived, past_gate)
 
 
 def _team(raw, agent_ids, field="team"):
