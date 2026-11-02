@@ -2230,28 +2230,95 @@ def bead_work_over(metadata):
     return bool(bead_source(metadata)) and (completed_by_merge(metadata) or bool(metadata.get("bead_give_up")))
 
 
-def clean_bead_leftovers(token):
-    """Delete the hidden refs a finished bead's paused runs left on its repo.
+def bead_finished_for_good(bead, metadata):
+    """Whether the bead merged or was closed, so nothing waits on its needs-owner work.
 
-    Failures are logged, never raised, and retried next scan: the mirror is
-    marked only after the remote confirmed.
+    A bead handed to a human stays open on the server until someone answers
+    it, and the owner may still want the branch: only the server's own status
+    says it is over. Any doubt reads as not finished.
     """
-    for bead in beads.list_all():
+    if completed_by_merge(metadata):
+        return True
+    if not metadata.get("bead_give_up"):
+        return False
+    database, bead_id = bead_source(metadata)
+    return server_beads.status(database, bead_id) == "closed"
+
+
+def needs_owner_branches(repo, bead_id, token, rivals=()):
+    """The bead's needs-owner/<bead>-<run> branches on *repo*.
+
+    *rivals* are other beads' ids: needs-owner/vap-1-2-x belongs to vap-1-2,
+    not to vap-1 plus a run called "2-x".
+    """
+    prefix = f"needs-owner/{bead_id}-"
+    others = tuple(f"needs-owner/{other}-" for other in rivals if other.startswith(f"{bead_id}-"))
+    found = []
+    for page in range(1, MAX_BRANCH_PAGES + 1):
+        rows = gitea(f"/repos/{repo}/branches?limit=50&page={page}", token) or []
+        found += [row["name"] for row in rows
+                  if row.get("name", "").startswith(prefix) and not row["name"].startswith(others)]
+        if len(rows) < 50:
+            break
+    return found
+
+
+MAX_BRANCH_PAGES = 40
+
+
+def delete_needs_owner_branches(repo, bead_id, token, rivals=()):
+    """Delete the bead's needs-owner branches; True only when none is left behind."""
+    clean = True
+    for branch in needs_owner_branches(repo, bead_id, token, rivals):
+        try:
+            gitea(f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}", token, "DELETE")
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one branch must not keep the rest
+            clean = False
+            print(f"  {repo}: could not delete {branch} ({one_line(exc, token)})", file=sys.stderr)
+    return clean
+
+
+def clean_bead_leftovers(token):
+    """Delete what a finished bead's runs left on its repo.
+
+    The hidden WIP refs of paused runs go once the work merged or was handed
+    to a human; the needs-owner branches go only once the bead merged or was
+    closed. Failures are logged, never raised, and retried next scan: a
+    mirror is marked only after the remote confirmed.
+    """
+    rows = beads.list_all()
+    sources = {bead_source(row.get("metadata") or {})[1] for row in rows
+               if bead_source(row.get("metadata") or {})}
+    for bead in rows:
         metadata = bead.get("metadata") or {}
-        if not bead_work_over(metadata) or metadata.get("bead_wip_cleaned"):
+        if not bead_work_over(metadata):
             continue
         _, source_id = bead_source(metadata)
+        remote = repo_url(metadata["repo"])
+        if not metadata.get("bead_wip_cleaned"):
+            try:
+                refs = recovery.list_bead_wip_refs(remote, source_id, token=token)
+                if refs:
+                    recovery.delete_wip_refs(remote, refs, token=token)
+                beads.set_metadata(bead["id"], bead_wip_cleaned="1")
+            except ScanTimeout:
+                raise
+            except Exception as exc:  # noqa: BLE001 - cleanup must never stop the scan
+                print(f"  {work_name(metadata)}: could not delete its WIP refs ({one_line(exc, token)}); "
+                      "retrying next scan", file=sys.stderr)
+        if metadata.get("bead_branches_cleaned"):
+            continue
         try:
-            remote = repo_url(metadata["repo"])
-            refs = recovery.list_bead_wip_refs(remote, source_id, token=token)
-            if refs:
-                recovery.delete_wip_refs(remote, refs, token=token)
-            beads.set_metadata(bead["id"], bead_wip_cleaned="1")
+            if bead_finished_for_good(bead, metadata) and delete_needs_owner_branches(
+                    metadata["repo"], source_id, token, sources):
+                beads.set_metadata(bead["id"], bead_branches_cleaned="1")
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - cleanup must never stop the scan
-            print(f"  {work_name(metadata)}: could not delete its WIP refs ({one_line(exc, token)}); "
-                  "retrying next scan", file=sys.stderr)
+            print(f"  {work_name(metadata)}: could not clean its needs-owner branches "
+                  f"({one_line(exc, token)}); retrying next scan", file=sys.stderr)
 
 
 def finish_merged_mirrors(token):
@@ -3981,7 +4048,7 @@ FRESH_ATTEMPT_FIELDS = {
     "recovery_result": "", "stuck_reason": "", "conflict_finalize_failures": 0,
     "verify_infra_failures": 0, "candidate_commit": "", "publication_state": "",
     "merge_commit_sha": "", "bead_needs_owner": "", "needs_owner_question": "", "needs_owner_kept": "",
-    "issue_assumptions": "", "bead_wip_cleaned": "",
+    "issue_assumptions": "", "bead_wip_cleaned": "", "bead_branches_cleaned": "",
     **{attempts_key(t): 0 for t in project.TIERS}}
 
 
