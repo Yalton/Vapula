@@ -314,6 +314,15 @@ class UsageWaitTests(unittest.TestCase):
                          ("queued", "broker unavailable (connection refused)"))
         self.assertTrue(thread["held"])
 
+    def test_a_failing_usage_wait_step_keeps_the_reset_time(self):
+        due = iso(NOW - 60)
+        tid, _ = self.paused(due)
+        self.cap.decide.side_effect = RuntimeError("broker down")
+        self.eng.step(self.store.thread(tid))
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["resume_at"]), ("usage-wait", due))
+        self.assertIn("broker down", thread["reason"])
+
     def test_stop_from_usage_wait(self):
         tid, aid = self.paused(iso(NOW + 60))
         with patch("fleet.isolation.container_state", return_value=""), \
