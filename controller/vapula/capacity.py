@@ -8,7 +8,6 @@ Frontier contact takes whichever provider has room. Usage polling is slow
 from __future__ import annotations
 
 import time
-import math
 import json
 import http.client
 import sys
@@ -20,11 +19,7 @@ from fleet import broker_client, subscription, usage
 USAGE_STEP = 5  # a gate reason shows usage to this many percent, so a poll rewrites it only per step
 LOCAL_SLOT_WAIT = "waiting for a free model slot"
 USAGE_RECHECK_SECONDS = 900  # how often a usage pause re-reads usage when no reset time is known
-
-
-def _number(value):
-    """A finite real int or float (bool is not a number here)."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+_number = usage._number  # a finite real number, as usage.clears_at reads windows
 
 
 class CapacityUnavailable(RuntimeError):
@@ -130,27 +125,11 @@ class Capacity:
 
     @staticmethod
     def _measured(window, provider="claude"):
-        required = ("seven_day",) if provider == "codex" else ("five_hour", "seven_day")
-        return isinstance(window, dict) and all(_number(window.get(key)) for key in required)
+        return usage.measured(window, provider)
 
     def _provider_clears_at(self, provider, window, gate):
-        """Epoch seconds when every window blocking *provider* has reset, or None.
-
-        Codex's five_hour is optional and admission ignores it, but a full one still makes Codex
-        refuse, so it blocks here whenever it is reported."""
-        if not self._measured(window, provider):
-            return None
-        resets = window.get("resets_at")
-        resets = resets if isinstance(resets, dict) else {}
-        times = []
-        for key in ("five_hour", "seven_day"):  # _measured guarantees each provider's required ones
-            if not _number(window.get(key)) or window[key] < gate:
-                continue
-            value = resets.get(key)
-            if not _number(value):
-                return None
-            times.append(float(value))
-        return max(times) if times else None
+        """Epoch seconds when every window blocking *provider* has reset, or None (usage.clears_at)."""
+        return usage.clears_at(provider, window, gate)
 
     def over_fleet_gate(self, provider):
         """True when a measured window of *provider* is at or over the fleet usage gate.

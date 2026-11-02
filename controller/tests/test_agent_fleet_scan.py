@@ -6243,6 +6243,395 @@ class BeadWorkerTests(unittest.TestCase):
         self.assertIn("o/r vap-1: could not resolve its tier", err.getvalue())
 
 
+LIMIT_EVENTS = [{"type": "token", "content": "working"},
+                {"type": "error", "error": "Claude AI usage limit reached|1767225600"}]
+NOW = 1_800_000_000.0
+
+
+def usage_wait_bead(agent="claude", **metadata):
+    """An open mirror paused at a usage limit, as pause_for_usage leaves it."""
+    row = mirror(status="open", **{
+        "phase": scan.PHASE_USAGE_WAIT, "usage_wait_provider": agent if agent in ("claude", "codex") else "codex",
+        "usage_wip_ref": "refs/vapula/wip/bead-vap-1/conv-7", "usage_wip_sha": "wipsha",
+        "usage_wip_base": "base", "usage_wait_until": "", "candidate_workspace": "/nonexistent/ws",
+        "candidate_branch": "bead/vap-1", "starting_sha": "base", **metadata})
+    row["labels"] = ["tier:frontier", *([f"agent:{agent}"] if agent else []), scan.USAGE_WAIT_LABEL]
+    return row
+
+
+class UsageLimitPauseTests(unittest.TestCase):
+    """A frontier bead run refused at a usage limit pauses, saves its work and resumes (vap-a2dx.2)."""
+
+    def setUp(self):
+        AgentPinTests.setUp(self)
+
+    def running(self, directory, runtime="claude-code", agent="claude", **extra):
+        row = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace=directory,
+                     candidate_branch="bead/vap-1", starting_sha="base", worker_runtime=runtime,
+                     **worker_metadata(conversation="conv-7"), **extra)
+        row["labels"] = ["tier:frontier", *([f"agent:{agent}"] if agent else [])]
+        return row
+
+    @contextmanager
+    def finalizing(self, events, save=None):
+        candidate = SimpleNamespace(workspace=Path("/nonexistent/wip"))
+        with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                patch.object(scan.isolation, "stop_worker"), \
+                patch.object(scan.isolation, "reclaim_candidate"), \
+                patch.object(scan.server_beads, "held", return_value=True), \
+                patch.object(scan.worker_events, "fetch_events", return_value=events), \
+                patch.object(scan, "project_settings", return_value={}), \
+                patch.object(scan.recovery, "import_candidate", return_value=candidate) as imported, \
+                patch.object(scan.recovery, "save_wip", side_effect=save, return_value="wipsha") as saved, \
+                patch.object(scan, "_remove_workspace"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan, "requeue_unchanged_normal_worker") as requeue, \
+                patch.object(scan, "queue_retained_repair") as repair, \
+                patch.object(scan, "verify_candidate") as verify, \
+                patch("builtins.print"):
+            yield SimpleNamespace(imported=imported, saved=saved, set_metadata=set_metadata,
+                                  set_labels=set_labels, reopen=reopen, requeue=requeue,
+                                  repair=repair, verify=verify)
+
+    @staticmethod
+    def written(mock):
+        merged = {}
+        for c in mock.call_args_list:
+            merged.update(c.kwargs)
+        return merged
+
+    def test_a_limit_hit_saves_wip_and_waits_without_counting_an_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bead = self.running(directory)
+            with self.finalizing(LIMIT_EVENTS) as m:
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        self.assertEqual(m.saved.call_args.args[1], "refs/vapula/wip/bead-vap-1/conv-7")
+        self.assertEqual(m.imported.call_args.args[0], directory)
+        self.assertEqual(m.imported.call_args.kwargs["starting_sha"], "base")
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["phase"], scan.PHASE_USAGE_WAIT)
+        self.assertEqual(written["usage_wip_sha"], "wipsha")
+        self.assertEqual(written["usage_wip_base"], "base")
+        self.assertEqual(written["usage_wait_provider"], "claude")
+        self.assertFalse([key for key in written if key.startswith("attempts_")])
+        self.assertIn(scan.USAGE_WAIT_LABEL, m.set_labels.call_args.args[1])
+        self.assertIn("agent:claude", m.set_labels.call_args.args[1])
+        m.reopen.assert_called_once_with("fleet-9")
+        for effect in (m.requeue, m.repair, m.verify):
+            effect.assert_not_called()
+
+    def test_a_codex_worker_on_opencode_pauses_too(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.finalizing(LIMIT_EVENTS) as m:
+                scan.finalize_terminal_candidate(self.running(directory, runtime="opencode", agent="codex"), "token")
+        self.assertEqual(self.written(m.set_metadata)["usage_wait_provider"], "codex")
+        m.reopen.assert_called_once_with("fleet-9")
+
+    def test_an_unsaved_wip_still_pauses_and_keeps_the_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.finalizing(LIMIT_EVENTS, save=RuntimeError("push refused")) as m:
+                self.assertTrue(scan.finalize_terminal_candidate(self.running(directory), "token"))
+            self.assertTrue(Path(directory).is_dir())
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["phase"], scan.PHASE_USAGE_WAIT)
+        self.assertEqual(written.get("usage_wip_sha", ""), "")
+        self.assertIn("push refused", written["usage_wip_error"])
+        m.reopen.assert_called_once_with("fleet-9")
+        m.requeue.assert_not_called()
+
+    def test_other_errors_and_local_workers_take_todays_path(self):
+        for events, runtime, agent in (([{"type": "error", "error": "model crashed"}], "claude-code", "claude"),
+                                       (LIMIT_EVENTS, "opencode", "local")):
+            with self.subTest(runtime=runtime, agent=agent), tempfile.TemporaryDirectory() as directory:
+                bead = self.running(directory, runtime=runtime, agent=agent)
+                if agent == "local":
+                    bead["labels"] = ["tier:local", "agent:local"]
+                with self.finalizing(events) as m:
+                    m.imported.return_value = None
+                    scan.finalize_terminal_candidate(bead, "token")
+                m.saved.assert_not_called()
+                m.requeue.assert_called_once()
+
+    def test_a_run_that_ends_without_a_limit_resets_the_suspicious_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.finalizing([]) as m:
+                m.imported.return_value = None
+                scan.finalize_terminal_candidate(self.running(directory, usage_pauses=2), "token")
+        self.assertEqual(self.written(m.set_metadata).get("usage_pauses"), 0)
+
+    def test_reconcile_finishes_a_pause_interrupted_before_the_reopen(self):
+        bead = usage_wait_bead()
+        bead["status"] = "in_progress"
+        bead["labels"] = ["tier:frontier", "agent:claude"]
+        bead["metadata"].update(worker_metadata(conversation="conv-7"))
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan, "finalize_terminal_candidate") as finalize, \
+                patch("builtins.print"):
+            scan.reconcile("token")
+        finalize.assert_not_called()
+        reopen.assert_called_once_with("fleet-9")
+        self.assertIn(scan.USAGE_WAIT_LABEL, set_labels.call_args.args[1])
+        self.assertFalse([k for c in set_metadata.call_args_list for k in c.kwargs if k.startswith("attempts_")])
+
+    # The wait: decided from the windows the scan already read, then released at the reset.
+
+    def wake(self, rows, used, now=NOW, save=None):
+        with patch.object(scan.beads, "list_all", return_value=rows), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "reopen"), \
+                patch.object(scan.server_beads, "note") as note, \
+                patch.object(scan.view_registry, "record_alert"), \
+                patch.object(scan, "save_usage_wip", side_effect=save) as retried, \
+                patch("builtins.print"):
+            scan.wake_usage_waits(used, "token", now=now)
+        return SimpleNamespace(set_metadata=set_metadata, set_labels=set_labels, note=note, retried=retried)
+
+    def test_the_wait_runs_to_the_blocking_windows_reset_and_is_noted_once(self):
+        used = {"claude": {"five_hour": 100, "seven_day": 30, "resets_at": {"five_hour": NOW + 3600}},
+                "codex": {"seven_day": 10}}
+        m = self.wake([usage_wait_bead()], used)
+        until = scan._usage_iso(NOW + 3600)
+        self.assertEqual(self.written(m.set_metadata)["usage_wait_until"], until)
+        self.assertNotIn("usage_pauses", self.written(m.set_metadata))
+        m.set_labels.assert_not_called()  # a pinned Claude bead never moves to Codex or local
+        m.note.assert_called_once()
+        self.assertEqual(m.note.call_args.args[:2], ("vap", "vap-1"))
+        self.assertIn("refs/vapula/wip/bead-vap-1/conv-7", m.note.call_args.args[2])
+        self.assertIn(until, m.note.call_args.args[2])
+
+        noted = usage_wait_bead(usage_wait_until=until, usage_wait_noted=until)
+        m = self.wake([noted], used)
+        m.set_metadata.assert_not_called()
+        m.note.assert_not_called()
+
+    def test_at_the_reset_with_usage_back_the_bead_is_released_for_dispatch(self):
+        used = {"claude": {"five_hour": 5, "seven_day": 30}, "codex": {"seven_day": 10}}
+        due = usage_wait_bead(usage_wait_until=scan._usage_iso(NOW - 1), usage_wait_noted="x")
+        m = self.wake([due], used)
+        self.assertEqual(m.set_labels.call_args.args, ("fleet-9", ["tier:frontier", "agent:claude"]))
+
+    def test_at_the_reset_still_blocked_waits_for_the_next_reset(self):
+        used = {"claude": {"five_hour": 10, "seven_day": 100, "resets_at": {"seven_day": NOW + 86400}}}
+        due = usage_wait_bead(usage_wait_until=scan._usage_iso(NOW - 1), usage_wait_noted="x")
+        m = self.wake([due], used)
+        m.set_labels.assert_not_called()
+        self.assertEqual(self.written(m.set_metadata)["usage_wait_until"], scan._usage_iso(NOW + 86400))
+
+    def test_an_unpinned_frontier_bead_resumes_at_once_on_a_free_provider(self):
+        used = {"claude": {"five_hour": 5, "seven_day": 10}, "codex": {"seven_day": 100}}
+        m = self.wake([usage_wait_bead(agent=None)], used)
+        self.assertEqual(m.set_labels.call_args.args, ("fleet-9", ["tier:frontier"]))
+        self.assertNotIn("usage_pauses", self.written(m.set_metadata))
+
+    def test_a_limit_while_usage_reads_available_is_suspicious_and_rechecked(self):
+        used = {"claude": {"five_hour": 5, "seven_day": 10}}
+        m = self.wake([usage_wait_bead()], used)
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["usage_pauses"], 1)
+        self.assertEqual(written["usage_wait_until"],
+                         scan._usage_iso(NOW + scan.capacity.USAGE_RECHECK_SECONDS))
+        m.set_labels.assert_not_called()
+
+    def test_repeated_suspicious_pauses_hand_the_bead_to_a_human(self):
+        used = {"claude": {"five_hour": 5, "seven_day": 10}}
+        m = self.wake([usage_wait_bead(usage_pauses=scan.USAGE_PAUSE_LIMIT - 1)], used)
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["phase"], scan.PHASE_STUCK)
+        self.assertIn("usage-limit error while its usage read as available", written["bead_give_up"])
+        self.assertIn("refs/vapula/wip/bead-vap-1/conv-7", written["bead_give_up"])
+        self.assertEqual(m.set_labels.call_args.args[1], ["tier:frontier", scan.STUCK_LABEL, "agent:claude"])
+
+    def test_unsaved_work_is_saved_before_the_bead_can_resume(self):
+        used = {"claude": {"five_hour": 5, "seven_day": 30}}
+        with tempfile.TemporaryDirectory() as directory:
+            unsaved = usage_wait_bead(usage_wip_sha="", usage_wait_until=scan._usage_iso(NOW - 1),
+                                      usage_wait_noted="x", candidate_workspace=directory)
+            # The checkout on this host is the only copy: it never resumes until it is saved.
+            m = self.wake([copy.deepcopy(unsaved)], used, save=lambda bead, token: False)
+            m.retried.assert_called_once()
+            m.set_labels.assert_not_called()
+
+            m = self.wake([copy.deepcopy(unsaved)], used, save=lambda bead, token: True)
+            self.assertEqual(m.set_labels.call_args.args, ("fleet-9", ["tier:frontier", "agent:claude"]))
+
+    def test_a_past_gate_agent_resumes_under_its_own_gate(self):
+        # Allowed past the gate: its five_hour reset frees it although the week reads 85%.
+        raw = scan.FLEET_SETTINGS.to_json()
+        for agent in raw["agents"]:
+            if agent["id"] == "claude":
+                agent["past_usage_gate"] = True
+        used = {"claude": {"five_hour": 5, "seven_day": 85, "resets_at": {"seven_day": NOW + 5 * 86400}}}
+        due = usage_wait_bead(usage_wait_until=scan._usage_iso(NOW - 1), usage_wait_noted="x")
+        with patch.object(scan, "FLEET_SETTINGS", scan.fleet_settings.validate(raw)):
+            m = self.wake([due], used)
+        self.assertEqual(m.set_labels.call_args.args, ("fleet-9", ["tier:frontier", "agent:claude"]))
+
+    def test_an_auto_bead_released_to_another_provider_keeps_off_the_refusing_one(self):
+        # Codex refused on a full five_hour window that admission ignores: Claude is free,
+        # so the bead resumes, but never on Codex again before that window resets.
+        used = {"claude": {"five_hour": 5, "seven_day": 60},
+                "codex": {"five_hour": 100, "seven_day": 10, "resets_at": {"five_hour": NOW + 3600}}}
+        m = self.wake([usage_wait_bead(agent=None)], used)
+        self.assertEqual(m.set_labels.call_args.args, ("fleet-9", ["tier:frontier"]))
+        written = self.written(m.set_metadata)
+        self.assertEqual((written["usage_avoid_provider"], written["usage_avoid_until"]),
+                         ("codex", scan._usage_iso(NOW + 3600)))
+        released = mirror(usage_avoid_provider="codex",
+                          usage_avoid_until=scan._usage_iso(time.time() + 3600))
+        released["labels"] = ["tier:frontier"]
+        self.assertEqual(scan.launch_tier(released, "frontier", used), "claude")
+        released["metadata"]["usage_avoid_until"] = scan._usage_iso(time.time() - 1)
+        self.assertEqual(scan.launch_tier(released, "frontier", used), "codex")
+
+    def test_a_failing_save_is_noted_once(self):
+        used = {"claude": {"five_hour": 100, "seven_day": 30, "resets_at": {"five_hour": NOW + 60}}}
+        with tempfile.TemporaryDirectory() as directory:
+            unsaved = usage_wait_bead(usage_wip_sha="", usage_wip_failures=1, candidate_workspace=directory,
+                                      usage_wait_until=scan._usage_iso(NOW - 1), usage_wait_noted="earlier")
+            m = self.wake([unsaved], used, save=lambda bead, token: False)
+        m.note.assert_not_called()
+
+    def test_a_save_that_keeps_failing_goes_to_a_human_and_keeps_the_checkout(self):
+        used = {"claude": {"five_hour": 100, "seven_day": 30}}
+        with tempfile.TemporaryDirectory() as directory:
+            unsaved = usage_wait_bead(usage_wip_sha="", usage_wip_failures=scan.USAGE_WIP_SAVE_LIMIT,
+                                      usage_wip_error="push refused", candidate_workspace=directory)
+            m = self.wake([unsaved], used, save=lambda bead, token: False)
+            self.assertTrue(Path(directory).is_dir())
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["phase"], scan.PHASE_STUCK)
+        self.assertIn("push refused", written["bead_give_up"])
+        self.assertIn(directory, written["bead_give_up"])
+        self.assertIn(scan.STUCK_LABEL, m.set_labels.call_args.args[1])
+
+    def test_a_failed_save_is_counted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.finalizing(LIMIT_EVENTS, save=RuntimeError("push refused")) as m:
+                scan.finalize_terminal_candidate(self.running(directory), "token")
+        self.assertEqual(self.written(m.set_metadata)["usage_wip_failures"], 1)
+
+    def test_the_limit_is_recorded_before_the_worker_stops(self):
+        order = []
+        with tempfile.TemporaryDirectory() as directory:
+            with self.finalizing(LIMIT_EVENTS) as m:
+                m.set_metadata.side_effect = lambda _id, **kw: order.append(("meta", kw))
+                with patch.object(scan, "stop_and_revoke", side_effect=lambda *a, **k: order.append(("stop",))):
+                    scan.finalize_terminal_candidate(self.running(directory), "token")
+        stop = order.index(("stop",))
+        self.assertTrue(any(entry[0] == "meta" and entry[1].get("usage_limited") == "claude"
+                            for entry in order[:stop]))
+
+    def test_a_recorded_limit_pauses_even_when_the_events_are_gone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.finalizing([]) as m:
+                with patch.object(scan.worker_events, "fetch_events", side_effect=RuntimeError("gone")):
+                    scan.finalize_terminal_candidate(self.running(directory, usage_limited="claude"), "token")
+        self.assertEqual(self.written(m.set_metadata)["phase"], scan.PHASE_USAGE_WAIT)
+        self.assertEqual(self.written(m.set_metadata)["usage_limited"], "")
+        m.requeue.assert_not_called()
+
+    def test_a_child_session_refusal_does_not_pause_a_finished_run(self):
+        events = [{"type": "error", "error": "usage limit reached", "childSessionId": "ses_c"},
+                  {"type": "token", "content": "Done."}]
+        with tempfile.TemporaryDirectory() as directory:
+            with self.finalizing(events) as m:
+                m.imported.return_value = None
+                scan.finalize_terminal_candidate(self.running(directory), "token")
+        m.saved.assert_not_called()
+        m.requeue.assert_called_once()
+
+    # The resume: the same agent, from the saved work, told to continue.
+
+    def test_dispatch_never_claims_a_waiting_bead(self):
+        empty_precheck(self)
+        with patch.object(scan.beads, "ready_claim", return_value=None) as claim, patch("builtins.print"):
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used={})
+        self.assertIn(scan.USAGE_WAIT_LABEL, claim.call_args.kwargs["exclude_labels"])
+
+    def test_dispatch_resumes_from_the_wip_and_then_forgets_it(self):
+        empty_precheck(self)
+        bead = usage_wait_bead(usage_wait_until="", usage_pauses=1)
+        bead["labels"] = ["tier:frontier", "agent:claude"]
+        used = {"claude": {"five_hour": 5, "seven_day": 30}, "codex": {"seven_day": 10}}
+        with patch.object(scan.beads, "ready_claim", side_effect=[bead, None]), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "gitea"), \
+                patch.object(scan.recovery, "remote_ref_exists", return_value=True), \
+                patch.object(scan, "project_settings", return_value=BeadWorkerTests.SETTINGS), \
+                patch.object(scan, "spawn", return_value=(worker("conv-8"), "/w", "base")) as spawn, \
+                patch("builtins.print"):
+            self.assertEqual(scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=used), 1)
+        self.assertEqual(spawn.call_args.kwargs["resume"],
+                         {"ref": "refs/vapula/wip/bead-vap-1/conv-7", "sha": "wipsha", "base": "base"})
+        written = self.written(set_metadata)
+        self.assertEqual((written["usage_wip_ref"], written["usage_wip_sha"]), ("", ""))
+        self.assertNotIn("usage_pauses", written)  # kept until a run ends without a limit
+
+    def dispatch_resume(self, bead, exists, save=None):
+        empty_precheck(self)
+        used = {"claude": {"five_hour": 5, "seven_day": 30}, "codex": {"seven_day": 10}}
+        with patch.object(scan.beads, "ready_claim", side_effect=[bead, None]), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "gitea"), \
+                patch.object(scan.recovery, "remote_ref_exists", return_value=exists), \
+                patch.object(scan, "save_usage_wip", side_effect=save) as resaved, \
+                patch.object(scan.server_beads, "note") as note, \
+                patch.object(scan, "project_settings", return_value=BeadWorkerTests.SETTINGS), \
+                patch.object(scan, "spawn", return_value=(worker("conv-8"), "/w", "base")) as spawn, \
+                patch("builtins.print"):
+            self.assertEqual(scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=used), 1)
+        return SimpleNamespace(set_metadata=set_metadata, resaved=resaved, note=note, spawn=spawn)
+
+    def released(self, **metadata):
+        bead = usage_wait_bead(usage_wait_until="", **metadata)
+        bead["labels"] = ["tier:frontier", "agent:claude"]
+        return bead
+
+    def test_a_vanished_wip_ref_is_saved_again_from_the_paused_checkout(self):
+        def save(bead, token):
+            bead["metadata"]["usage_wip_sha"] = "again"
+            return True
+        m = self.dispatch_resume(self.released(), exists=False, save=save)
+        m.resaved.assert_called_once()
+        self.assertEqual(m.spawn.call_args.kwargs["resume"]["sha"], "again")
+
+    def test_a_vanished_wip_ref_with_no_checkout_starts_over_with_a_note(self):
+        m = self.dispatch_resume(self.released(), exists=False, save=lambda bead, token: False)
+        self.assertIsNone(m.spawn.call_args.kwargs["resume"])
+        written = self.written(m.set_metadata)
+        self.assertEqual((written["usage_wip_ref"], written["usage_wip_sha"]), ("", ""))
+        self.assertIn("refs/vapula/wip/bead-vap-1/conv-7", m.note.call_args.args[2])
+        self.assertIn("starts over", m.note.call_args.args[2])
+
+    def test_spawn_resumes_the_saved_work_with_a_continue_line(self):
+        with patch.object(scan, "project_settings", return_value=BeadWorkerTests.SETTINGS), \
+                patch.object(scan.server_beads, "memories", return_value=""), \
+                patch.object(scan, "prepare_worker_workspace") as fresh, \
+                patch.object(scan.recovery, "prepare_resume", return_value=(None, "base")) as resume, \
+                patch.object(scan, "start_isolated", return_value=worker()) as start:
+            scan.spawn("o/r", {"number": None, "bead": "vap-1", "title": "Add X", "body": "Do X."},
+                       "bot", "token", False, base="integration", tier="local", used={},
+                       resume={"ref": "refs/vapula/wip/bead-vap-1/conv-7", "sha": "wipsha", "base": "base"})
+        fresh.assert_not_called()
+        self.assertEqual(resume.call_args.args[2], "bead/vap-1")
+        self.assertEqual(resume.call_args.kwargs, {"token": "token", "base": "base",
+                                                   "wip_ref": "refs/vapula/wip/bead-vap-1/conv-7",
+                                                   "wip_sha": "wipsha"})
+        self.assertIn("Continue where you left off", start.call_args.args[1])
+
+    def test_a_pinned_claude_bead_never_resolves_to_local(self):
+        bead = usage_wait_bead()
+        out = {"claude": {"five_hour": 100, "seven_day": 30}, "codex": {"seven_day": 10}}
+        self.assertIsNone(scan.launch_tier(bead, "frontier", out))
+
+
 class BeadPullTests(unittest.TestCase):
     def bead_pull(self, number=7, state="open", merged=False, sha="c1", merged_at=None):
         return {"number": number, "user": {"login": "bot"}, "state": state, "merged": merged,

@@ -702,6 +702,44 @@ class RecoveryTests(unittest.TestCase):
             recovery.prepare(Path(self.tempdir.name) / "resumed", str(bare), "fix/issue-1",
                              token="tok", source=sha)
 
+    def test_wip_bead_ref_names_bead_and_run(self):
+        self.assertEqual(recovery.wip_bead_ref("vap-a2dx.2", "ses_1"), "refs/vapula/wip/bead-vap-a2dx.2/ses_1")
+        self.assertEqual(recovery.wip_bead_ref("vap-1", "a b/../c"), "refs/vapula/wip/bead-vap-1/a-b-..-c")
+
+    def test_remote_ref_exists_tells_a_missing_wip_ref_from_a_present_one(self):
+        workspace, bare = self._wip_workspace()
+        ref = recovery.wip_bead_ref("vap-1", "run-1")
+        self.assertFalse(recovery.remote_ref_exists(str(bare), ref, token="tok"))
+        recovery.save_wip(workspace, ref, "wip", token="tok", remote_url=str(bare))
+        self.assertTrue(recovery.remote_ref_exists(str(bare), ref, token="tok"))
+        with self.assertRaises(subprocess.CalledProcessError):  # unreachable is not "missing"
+            recovery.remote_ref_exists(str(Path(self.tempdir.name) / "nope.git"), ref, token="tok")
+
+    def test_prepare_resume_lays_the_wip_tree_over_its_base_uncommitted(self):
+        workspace, bare = self._wip_workspace()
+        base = subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"],
+                              check=True, text=True, capture_output=True).stdout.strip()
+        tracked = subprocess.run(["git", "-C", str(workspace), "ls-files"],
+                                 check=True, text=True, capture_output=True).stdout.split()[0]
+        (workspace / tracked).unlink()
+        (workspace / "paused.txt").write_text("half done\n")
+        ref = recovery.wip_bead_ref("vap-1", "run-1")
+        sha = recovery.save_wip(workspace, ref, "wip: paused", token="tok", remote_url=str(bare))
+        resumed, head = recovery.prepare_resume(Path(self.tempdir.name) / "resumed", str(bare),
+                                                "bead/vap-1", token="tok", base=base,
+                                                wip_ref=ref, wip_sha=sha)
+        # The base stays HEAD, so the published candidate never carries the WIP commit.
+        self.assertEqual(head, base)
+        self.assertEqual((resumed / "paused.txt").read_text(), "half done\n")
+        self.assertFalse((resumed / tracked).exists())
+        branch = subprocess.run(["git", "-C", str(resumed), "symbolic-ref", "--short", "HEAD"],
+                                check=True, text=True, capture_output=True).stdout.strip()
+        self.assertEqual(branch, "bead/vap-1")
+        status = subprocess.run(["git", "-C", str(resumed), "status", "--porcelain"],
+                                check=True, text=True, capture_output=True).stdout
+        self.assertIn("?? paused.txt", status)
+        self.assertIn(f" D {tracked}", status)
+
     @needs_worker_image
     def test_verifier_never_inherits_controller_token(self):
         candidate = recovery.Candidate(self.repo, "head", True, "candidate")

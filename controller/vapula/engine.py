@@ -853,12 +853,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
     def usage_limit_hit(self, attempt):
         """True when the attempt's own events carry a subscription usage-limit error."""
-        signs = ("usage limit", "usage cap", "subscription limit", "quota exhausted", "hit your limit")
         events = self.store.attempt_events_saying(attempt, "limit")
         events += self.store.attempt_events_saying(attempt, "quota")
         events += self.store.attempt_events_saying(attempt, "cap")
-        return any(e.get("type") == "error" and any(s in re.sub(r"\s+", " ", str(e.get("error", "")).lower())
-                                                    for s in signs) for e in events)
+        return usage.limit_hit(events)
 
     def _job_contact(self, thread):
         """The thread's agent as its usage gate sees it: the job's past_gate override wins."""

@@ -347,6 +347,40 @@ def wip_ref(thread_id: str, attempt_id: int) -> str:
     return f"refs/vapula/wip/{thread_id}/{attempt_id}"
 
 
+def wip_bead_ref(bead_id: str, run_id: str) -> str:
+    """The hidden ref that holds a scanner bead run's paused work: one per bead and worker run."""
+    def part(value):
+        return re.sub(r"[^A-Za-z0-9._-]+", "-", str(value)).strip("-.") or "run"
+    return f"refs/vapula/wip/bead-{part(bead_id)}/{part(run_id)}"
+
+
+def remote_ref_exists(clean_url: str, ref: str, *, token: str) -> bool:
+    """Whether *ref* is on the remote; an unreachable remote raises rather than reading as missing."""
+    listed = subprocess.run(["git", "-c", "maintenance.auto=false", "ls-remote", "--exit-code", clean_url, ref],
+                            text=True, capture_output=True, env=_credential_env(token, clean_url))
+    if listed.returncode == 2:  # --exit-code: the remote answered and has no such ref
+        return False
+    if listed.returncode:
+        raise subprocess.CalledProcessError(listed.returncode, listed.args, listed.stdout, listed.stderr)
+    return True
+
+
+def prepare_resume(workdir: str | Path, clean_url: str, branch: str, *, token: str, base: str,
+                   wip_ref: str, wip_sha: str) -> tuple[Path, str]:
+    """A fresh worker checkout at *base* with a saved WIP commit's tree laid over it uncommitted.
+
+    HEAD (and the returned starting SHA) stays *base*, so the candidate later
+    imported against it is the whole change and never carries the WIP commit.
+    The WIP ref is fetched first: its commit, and the base it was made on, may be
+    reachable from nothing else on origin.
+    """
+    workspace, head = prepare(workdir, clean_url, branch, token=token, source=base, fetch_ref=wip_ref)
+    _git(workspace, "read-tree", "-u", "--reset", wip_sha)
+    _git(workspace, "reset", "-q")
+    isolation.make_worker_writable(workspace)
+    return workspace, head
+
+
 def save_wip(workspace: Path, ref: str, message: str, *, token: str, remote_url: str) -> str:
     """Commit everything in a controller-owned *workspace* and force-push it to *ref*.
 
