@@ -22,11 +22,11 @@ from contextlib import closing, redirect_stdout
 from io import StringIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 
-from fleet.opencode_docker import start_opencode_worker
 from vapula import config, coordmetrics, coordtoken, gitea, handoff_service, server
 from vapula.config import Config, CoordinationConfig, CoordinationPrincipal
 from vapula.store import Store
@@ -1231,17 +1231,42 @@ class DelegationOfferTests(unittest.TestCase):
                          "RECIPIENT_PROMPT_UNCERTAIN")
 
     def test_legacy_text_only_open_code_admission_survives_store_upgrade(self):
-        image = "vapula-opencode-handoff:v2.0.32"
-        if not shutil.which("docker") or subprocess.run(
-                ["docker", "image", "inspect", image], capture_output=True, timeout=15).returncode:
-            self.skipTest("local pinned OpenCode v2 handoff image required")
+        # Fake OpenCode worker: in-memory API behind a MockTransport, so no Docker
+        # container is started and the test does not depend on the host.
         workspace = Path(self.tmp.name) / "legacy-worker"
         workspace.mkdir()
         workspace.chmod(0o755)
         Path(self.tmp.name).chmod(0o755)
-        worker = asyncio.run(start_opencode_worker(workspace, "{}", image=image, network="bridge"))
-        self.addCleanup(asyncio.run, worker.stop())
-        with httpx.Client(auth=("opencode", worker.password), timeout=15) as http:
+        worker = SimpleNamespace(endpoint="http://opencode.invalid", password="worker-pass",
+                                 stop=AsyncMock())
+        inbox_items = []
+
+        def opencode(request):
+            path = request.url.path
+            if request.method == "POST" and path == "/api/session":
+                return httpx.Response(200, json={"data": {"id": "ses_legacy"}})
+            if request.method == "POST" and path.endswith("/prompt"):
+                body = json.loads(request.content)
+                if "id" in body:
+                    raise AssertionError("legacy prompt must not be resubmitted")
+                item = {"id": "msg_opencode_assigned_legacy", "type": "user",
+                        "sessionID": "ses_legacy", "payload": {"text": body["text"]}}
+                inbox_items.append(item)
+                return httpx.Response(200, json={"data": item})
+            if request.method == "GET" and path.endswith("/inbox"):
+                return httpx.Response(200, json={"data": list(inbox_items)})
+            if request.method == "GET" and path.endswith("/message"):
+                return httpx.Response(200, json={"data": [],
+                                                  "cursor": {"previous": None, "next": None}})
+            raise AssertionError(request)
+
+        client = httpx.Client
+        fake_client = patch("vapula.handoff_service.httpx.Client",
+                            side_effect=lambda **kw: client(transport=httpx.MockTransport(opencode), **kw))
+        fake_client.start()
+        self.addCleanup(fake_client.stop)
+        with client(auth=("opencode", worker.password), timeout=15,
+                    transport=httpx.MockTransport(opencode)) as http:
             created = http.post(worker.endpoint + "/api/session", json={})
             created.raise_for_status()
             session = created.json()["data"]["id"]
