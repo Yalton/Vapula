@@ -22,6 +22,11 @@ LOCAL_SLOT_WAIT = "waiting for a free model slot"
 USAGE_RECHECK_SECONDS = 900  # how often a usage pause re-reads usage when no reset time is known
 
 
+def _number(value):
+    """A finite real int or float (bool is not a number here)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 class CapacityUnavailable(RuntimeError):
     """Strict managed-help admission cannot prove that a local slot is free."""
 
@@ -123,23 +128,23 @@ class Capacity:
     @staticmethod
     def _measured(window, provider="claude"):
         required = ("seven_day",) if provider == "codex" else ("five_hour", "seven_day")
-        return isinstance(window, dict) and all(
-            isinstance(window.get(key), (int, float)) and not isinstance(window.get(key), bool)
-            and math.isfinite(window[key]) for key in required)
+        return isinstance(window, dict) and all(_number(window.get(key)) for key in required)
 
     def _provider_clears_at(self, provider, window, gate):
-        """Epoch seconds when every window blocking *provider* has reset, or None."""
-        if not self._measured(window, provider) or usage.available(provider, window, gate):
+        """Epoch seconds when every window blocking *provider* has reset, or None.
+
+        Codex's five_hour is optional and admission ignores it, but a full one still makes Codex
+        refuse, so it blocks here whenever it is reported."""
+        if not self._measured(window, provider):
             return None
         resets = window.get("resets_at")
         resets = resets if isinstance(resets, dict) else {}
-        keys = ("seven_day",) if provider == "codex" else ("five_hour", "seven_day")
         times = []
-        for key in keys:
-            if window[key] < gate:
+        for key in ("five_hour", "seven_day"):  # _measured guarantees each provider's required ones
+            if not _number(window.get(key)) or window[key] < gate:
                 continue
             value = resets.get(key)
-            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+            if not _number(value):
                 return None
             times.append(float(value))
         return max(times) if times else None

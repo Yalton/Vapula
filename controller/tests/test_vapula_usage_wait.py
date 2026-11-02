@@ -130,6 +130,7 @@ class UsageWaitTests(unittest.TestCase):
         self.finish(tid)
         thread = self.store.thread(tid)
         self.assertEqual((thread["state"], thread["resume_at"]), ("usage-wait", ""))
+        self.cap.blocked_until.return_value = None  # claude is free, so the Auto contact is not blocked
         self.eng.step(self.store.thread(tid))
         self.assertEqual(self.store.thread(tid)["state"], "queued")
 
@@ -147,6 +148,7 @@ class UsageWaitTests(unittest.TestCase):
 
     def test_repeated_pauses_while_usage_reads_available_stall(self):
         self.cap.decide.return_value = ("codex", "")
+        self.cap.blocked_until.return_value = None
         tid, _ = self.running()
         self.finish(tid)
         self.assertEqual(self.store.thread(tid)["state"], "usage-wait")
@@ -166,8 +168,34 @@ class UsageWaitTests(unittest.TestCase):
             self.assertEqual(self.store.thread(tid)["state"], "usage-wait")
         self.assertEqual(self.store.thread(tid)["usage_pauses"], 0)
 
+    def test_codex_five_hour_limit_waits_for_its_reset_and_never_stalls(self):
+        # usage.available ignores Codex's five_hour, so decide still admits codex; blocked_until does not.
+        self.cap.decide.return_value = ("codex", "")
+        self.cap.blocked_until.return_value = RESET
+        tid, _ = self.running()
+        self.finish(tid)
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["resume_at"], thread["usage_pauses"]),
+                         ("usage-wait", iso(RESET), 0))
+        for _ in range(3):
+            self.pause_again(tid)
+            thread = self.store.thread(tid)
+            self.assertEqual((thread["state"], thread["resume_at"], thread["usage_pauses"]),
+                             ("usage-wait", iso(RESET), 0))
+
+    def test_auto_contact_waits_when_the_free_pick_is_the_blocked_provider(self):
+        self.eng.cfg = EngineConfig((Contact("codex", "Nova", "frontier", None, ("direct",)),), ("o/r",), "x:y", 1)
+        self.cap.decide.return_value = ("codex", "")
+        self.cap.blocked_until.side_effect = lambda c: RESET if c.provider == "codex" else None
+        tid, _ = self.running()
+        self.finish(tid)
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["resume_at"], thread["usage_pauses"]),
+                         ("usage-wait", iso(RESET), 0))
+
     def test_finished_attempt_resets_the_pause_count(self):
         self.cap.decide.return_value = ("codex", "")
+        self.cap.blocked_until.return_value = None
         tid, _ = self.running()
         self.finish(tid)
         self.assertEqual(self.store.thread(tid)["usage_pauses"], 1)
@@ -221,6 +249,7 @@ class UsageWaitTests(unittest.TestCase):
     def test_usage_wait_resumes_on_same_provider(self):
         tid, aid = self.paused(iso(NOW - 60))
         self.cap.decide.return_value = ("codex", "")
+        self.cap.blocked_until.return_value = None
         self.eng.step(self.store.thread(tid))
         thread = self.store.thread(tid)
         self.assertEqual((thread["state"], thread["resume_at"]), ("queued", ""))
@@ -237,6 +266,7 @@ class UsageWaitTests(unittest.TestCase):
     def resume_without_workspace(self, tid):
         """Let a paused thread whose workspace is gone reach its relaunch."""
         self.cap.decide.return_value = ("codex", "")
+        self.cap.blocked_until.return_value = None
         self.eng.step(self.store.thread(tid))
         self.assertEqual(self.store.thread(tid)["state"], "queued")
         return self.launch(tid)
@@ -293,6 +323,14 @@ class UsageWaitTests(unittest.TestCase):
         self.assertEqual(thread["state"], "usage-wait")
         self.assertEqual(thread["resume_at"], iso(NOW + capacity.USAGE_RECHECK_SECONDS))
 
+    def test_usage_wait_past_resume_at_waits_for_a_still_blocked_window(self):
+        tid, _ = self.paused(iso(NOW - 60))
+        self.cap.decide.return_value = ("codex", "")  # admission ignores Codex's five_hour
+        self.cap.blocked_until.return_value = NOW + 1800
+        self.eng.step(self.store.thread(tid))
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["resume_at"]), ("usage-wait", iso(NOW + 1800)))
+
     def test_gate_refusal_enters_usage_wait(self):
         self.cap.decide.return_value = (None, "codex at 7d 80% (gate 70%)")
         tid = self.store.create_direct("codex", "o/r", "build it")
@@ -342,6 +380,7 @@ class UsageWaitTests(unittest.TestCase):
         thread = self.store.thread(tid)
         self.assertEqual((thread["state"], thread["resume_at"]), ("usage-wait", ""))
         self.cap.decide.return_value = ("codex", "")
+        self.cap.blocked_until.return_value = None
         self.eng.step(self.store.thread(tid))
         self.cap.decide.assert_called_once()
         self.assertEqual(self.store.thread(tid)["state"], "queued")
@@ -402,6 +441,7 @@ class BeadedUsageWaitTests(BeadFixture, unittest.TestCase):
 
         self.eng.retry(self.tid)  # re-check now rather than at the reset
         self.cap.decide.return_value = ("claude", "")
+        self.cap.blocked_until.return_value = None
         self.step()  # usage-wait -> queued
         self.assertEqual(self.thread()["state"], "queued")
         self.step()  # queued -> running bead 1 again
@@ -439,6 +479,7 @@ class BeadedUsageWaitTests(BeadFixture, unittest.TestCase):
 
         self.eng.retry(self.tid)
         self.cap.decide.return_value = ("claude", "")
+        self.cap.blocked_until.return_value = None
         self.step()  # usage-wait -> queued
         calls = self.import_candidate.call_count
         with patch("fleet.recovery.prepare", wraps=recovery.prepare) as prep:

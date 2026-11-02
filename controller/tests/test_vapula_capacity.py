@@ -101,6 +101,23 @@ class CapacityTests(unittest.TestCase):
         cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": {"state": "ok", "window": window}})
         self.assertEqual(cap.blocked_until(contact("frontier", "codex")), 900.0)
 
+    def test_blocked_until_codex_waits_for_a_full_five_hour_window(self):
+        window = {"five_hour": 100, "seven_day": 40, "resets_at": {"five_hour": 1234.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": {"state": "ok", "window": window}},
+                                threshold=lambda: 70)
+        self.assertEqual(cap.decide(contact("frontier", "codex")), ("codex", ""))  # admission unchanged
+        self.assertEqual(cap.blocked_until(contact("frontier", "codex")), 1234.0)
+        weekly_only = {"seven_day": 40, "resets_at": {"five_hour": 1234.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": {"state": "ok", "window": weekly_only}},
+                                threshold=lambda: 70)
+        self.assertIsNone(cap.blocked_until(contact("frontier", "codex")))
+
+    def test_blocked_until_codex_waits_for_the_later_of_both_windows(self):
+        window = {"five_hour": 100, "seven_day": 95, "resets_at": {"five_hour": 1234.0, "seven_day": 900.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": {"state": "ok", "window": window}},
+                                threshold=lambda: 70)
+        self.assertEqual(cap.blocked_until(contact("frontier", "codex")), 1234.0)
+
     def test_blocked_until_auto_is_earliest_provider_and_none_if_one_is_free(self):
         def blocked(reset):
             return {"state": "ok", "window": {"five_hour": 95, "seven_day": 95, "resets_at": {"five_hour": reset, "seven_day": reset}}}

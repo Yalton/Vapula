@@ -910,9 +910,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 print(f"vapula: {thread['id']} could not remove {wip_dir}: {self._clean(exc)}", file=sys.stderr)
         self.capacity.refresh()
         available, why = self.capacity.decide(contact) if contact is not None else (None, "")
-        # The provider refused with a limit error although its usage reads as available: a few
-        # of these in a row mean waiting will not help, so the owner is asked instead.
-        pauses = thread["usage_pauses"] + (1 if available == attempt["provider"] else 0)
+        # Admission ignores Codex's five_hour window, so decide can admit a provider that a full
+        # window still blocks; blocked_until sees every blocking window.
+        blocked = (self._blocked_until(replace(contact, provider=attempt["provider"]))
+                   if contact is not None and attempt["provider"] in usage.PROVIDERS else None)
+        # The provider refused with a limit error although no window blocks it: a few of these
+        # in a row mean waiting will not help, so the owner is asked instead.
+        pauses = thread["usage_pauses"] + (1 if available == attempt["provider"] and blocked is None else 0)
         if pauses >= USAGE_PAUSE_LIMIT:
             reason = (f"{attempt['provider']} kept refusing with a usage-limit error while its usage read "
                       "as available")
@@ -924,8 +928,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         reason = f"{attempt['provider']} hit its usage limit; waiting for usage reset"
         if isinstance(why, str) and why:
             reason += f" ({why})"
-        if contact is not None and not contact.provider and available in usage.PROVIDERS:
+        if (contact is not None and not contact.provider and available in usage.PROVIDERS
+                and not (available == attempt["provider"] and blocked is not None)):
             resume_at = ""  # an Auto contact resumes at once on whichever provider is free
+        elif contact is not None and not contact.provider and available == attempt["provider"]:
+            resume_at = self._recheck_at(blocked)  # the only pick is the provider still blocked
         else:
             resume_at = self._resume_at(contact)
         self.store.set_state(thread["id"], "usage-wait", reason, resume_at=resume_at, usage_pauses=pauses)
@@ -941,10 +948,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return  # _on_queued fails a thread whose contact is gone
         self.capacity.refresh()
         provider, _ = self.capacity.decide(contact)
-        if provider is not None:
+        blocked = self._blocked_until(contact) if provider is not None else None
+        if provider is not None and (blocked is None or blocked <= self.clock()):
             self.store.set_state(thread["id"], "queued", "usage available again; resuming", resume_at="")
             return
-        resume_at = self._resume_at(contact)
+        resume_at = self._recheck_at(blocked) if provider is not None else self._resume_at(contact)
         if resume_at != thread["resume_at"]:
             self.store.set_state(thread["id"], "usage-wait", thread["reason"], resume_at=resume_at)
 
