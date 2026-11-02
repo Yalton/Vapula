@@ -19,6 +19,7 @@ from fleet import broker_client, subscription, usage
 
 USAGE_STEP = 5  # a gate reason shows usage to this many percent, so a poll rewrites it only per step
 LOCAL_SLOT_WAIT = "waiting for a free model slot"
+USAGE_RECHECK_SECONDS = 900  # how often a usage pause re-reads usage when no reset time is known
 
 
 class CapacityUnavailable(RuntimeError):
@@ -125,6 +126,39 @@ class Capacity:
         return isinstance(window, dict) and all(
             isinstance(window.get(key), (int, float)) and not isinstance(window.get(key), bool)
             and math.isfinite(window[key]) for key in required)
+
+    def _provider_clears_at(self, provider, window, gate):
+        """Epoch seconds when every window blocking *provider* has reset, or None."""
+        if not self._measured(window, provider) or usage.available(provider, window, gate):
+            return None
+        resets = window.get("resets_at")
+        resets = resets if isinstance(resets, dict) else {}
+        keys = ("seven_day",) if provider == "codex" else ("five_hour", "seven_day")
+        times = []
+        for key in keys:
+            if window[key] < gate:
+                continue
+            value = resets.get(key)
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+                return None
+            times.append(float(value))
+        return max(times) if times else None
+
+    def blocked_until(self, contact):
+        """Epoch seconds when this frontier contact is no longer blocked by usage, or None.
+
+        None when the contact is local, not blocked, or a blocking window has no reset time.
+        A contact without a fixed provider clears when the earlier provider does.
+        """
+        if contact.tier in usage.LOCAL_TIERS:
+            return None
+        used, error = self._usage()
+        if error:
+            return None
+        gate = self._gate()
+        providers = (contact.provider,) if contact.provider else usage.PROVIDERS
+        times = [self._provider_clears_at(name, used.get(name), gate) for name in providers]
+        return None if any(t is None for t in times) else min(times)
 
     def decide(self, contact):
         if contact.tier in usage.LOCAL_TIERS:
