@@ -706,6 +706,15 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(recovery.wip_bead_ref("vap-a2dx.2", "ses_1"), "refs/vapula/wip/bead-vap-a2dx.2/ses_1")
         self.assertEqual(recovery.wip_bead_ref("vap-1", "a b/../c"), "refs/vapula/wip/bead-vap-1/a-b-..-c")
 
+    def test_remote_ref_exists_tells_a_missing_wip_ref_from_a_present_one(self):
+        workspace, bare = self._wip_workspace()
+        ref = recovery.wip_bead_ref("vap-1", "run-1")
+        self.assertFalse(recovery.remote_ref_exists(str(bare), ref, token="tok"))
+        recovery.save_wip(workspace, ref, "wip", token="tok", remote_url=str(bare))
+        self.assertTrue(recovery.remote_ref_exists(str(bare), ref, token="tok"))
+        with self.assertRaises(subprocess.CalledProcessError):  # unreachable is not "missing"
+            recovery.remote_ref_exists(str(Path(self.tempdir.name) / "nope.git"), ref, token="tok")
+
     def test_prepare_resume_lays_the_wip_tree_over_its_base_uncommitted(self):
         workspace, bare = self._wip_workspace()
         base = subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"],

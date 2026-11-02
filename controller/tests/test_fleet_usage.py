@@ -71,3 +71,21 @@ class ClearsAtTests(unittest.TestCase):
         self.assertIsNone(usage.clears_at("claude", window(10, 10), 70))
         self.assertIsNone(usage.clears_at("claude", window(100, 10), 70))
         self.assertIsNone(usage.clears_at("codex", None, 70))
+
+
+class FinalLimitHitTests(unittest.TestCase):
+    """The scanner pauses only a run whose top-level session ended on a limit refusal."""
+
+    LIMIT = {"type": "error", "error": "usage limit reached"}
+
+    def test_a_final_top_level_limit_error_is_a_hit(self):
+        self.assertTrue(usage.final_limit_hit([{"type": "token", "content": "x"}, self.LIMIT,
+                                               {"type": "status", "status": "idle"}]))
+
+    def test_a_run_that_went_on_after_the_refusal_is_not(self):
+        self.assertFalse(usage.final_limit_hit([self.LIMIT, {"type": "token", "content": "done"}]))
+        self.assertFalse(usage.final_limit_hit([self.LIMIT, {"type": "error", "error": "model crashed"}]))
+
+    def test_child_session_refusals_do_not_count(self):
+        self.assertFalse(usage.final_limit_hit([{**self.LIMIT, "childSessionId": "ses_child"}]))
+        self.assertFalse(usage.final_limit_hit([]))

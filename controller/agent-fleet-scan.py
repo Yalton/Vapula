@@ -1177,11 +1177,14 @@ USAGE_WAIT_LABEL = "usage-wait"
 # Consecutive limit refusals while usage read as available before a human is asked,
 # as in Vapula's engine: a misread refusal must not pause and resume forever.
 USAGE_PAUSE_LIMIT = 3
+# Failed pushes of a paused run's work before a human is asked; the checkout is kept.
+USAGE_WIP_SAVE_LIMIT = 3
 USAGE_CONTINUE = ("\n\nContinue where you left off. Your previous session stopped when its usage limit ran "
                   "out; the work so far is in this workspace as uncommitted changes. Check it and finish "
                   "the task; do not start over.\n")
 USAGE_WAIT_CLEARED = {"usage_wip_ref": "", "usage_wip_sha": "", "usage_wip_base": "", "usage_wip_error": "",
-                      "usage_wait_until": "", "usage_wait_noted": ""}
+                      "usage_wip_failures": 0, "usage_wait_until": "", "usage_wait_noted": "",
+                      "usage_limited": ""}
 
 
 def _usage_iso(epoch):
@@ -1202,9 +1205,9 @@ def run_provider(bead, worker):
 
 
 def worker_usage_limited(worker):
-    """True when the worker's own events carry a vendor usage-limit error."""
+    """True when the worker's top-level session ended on a vendor usage-limit error."""
     try:
-        return usage.limit_hit(worker_events.fetch_events(worker, None))
+        return usage.final_limit_hit(worker_events.fetch_events(worker, None))
     except Exception as exc:  # noqa: BLE001 - unreadable events: today's failed-attempt path
         print(f"  {worker.container}: events unavailable for the usage-limit check "
               f"({type(exc).__name__})", file=sys.stderr)
@@ -1219,6 +1222,17 @@ def usage_wait_providers(bead):
     if agent is not None and agent.engine.provider in usage.PROVIDERS:
         return (agent.engine.provider,)
     return usage.PROVIDERS
+
+
+def avoided_providers(bead, now=None):
+    """A provider a released Auto or unpinned bead must not resume on yet: the one that
+    refused it, until its blocking window resets. Admission ignores Codex's five_hour
+    window, so without this the usage gate could pick the refusing provider again."""
+    metadata = (bead or {}).get("metadata") or {}
+    provider = metadata.get("usage_avoid_provider")
+    until = _usage_epoch(metadata.get("usage_avoid_until"))
+    now = time.time() if now is None else now
+    return (provider,) if provider and until is not None and until > now else ()
 
 
 def pause_for_usage(bead, provider, token):
@@ -1268,8 +1282,9 @@ def save_usage_wip(bead, token):
                                 token=token, remote_url=repo_url(metadata["repo"]))
     except (RuntimeError, subprocess.CalledProcessError, OSError, KeyError) as exc:
         detail = one_line(exc, token)[:500]
-        beads.set_metadata(bead["id"], usage_wip_error=detail)
-        metadata["usage_wip_error"] = detail
+        failures = int(metadata.get("usage_wip_failures") or 0) + 1
+        beads.set_metadata(bead["id"], usage_wip_error=detail, usage_wip_failures=failures)
+        metadata.update(usage_wip_error=detail, usage_wip_failures=failures)
         print(f"  {work_name(metadata)}: paused work not saved off this host ({detail})", file=sys.stderr)
         return False
     finally:
@@ -1279,9 +1294,33 @@ def save_usage_wip(bead, token):
             except (OSError, subprocess.CalledProcessError) as exc:
                 print(f"  {work_name(metadata)}: could not remove {controller_workspace} ({exc})",
                       file=sys.stderr)
-    beads.set_metadata(bead["id"], usage_wip_sha=sha, usage_wip_error="")
-    metadata.update(usage_wip_sha=sha, usage_wip_error="")
+    beads.set_metadata(bead["id"], usage_wip_sha=sha, usage_wip_error="", usage_wip_failures=0)
+    metadata.update(usage_wip_sha=sha, usage_wip_error="", usage_wip_failures=0)
     return True
+
+
+def checked_usage_resume(bead, token):
+    """usage_resume, after making sure its WIP ref is still on origin.
+
+    A vanished ref is pushed again from the paused checkout when this host still
+    has it; otherwise the bead starts over, said on the source bead.
+    """
+    metadata = bead.setdefault("metadata", {})
+    resume = usage_resume(metadata)
+    if resume is None or recovery.remote_ref_exists(repo_url(metadata["repo"]), resume["ref"], token=token):
+        return resume
+    if save_usage_wip(bead, token):
+        return usage_resume(metadata)
+    beads.set_metadata(bead["id"], **USAGE_WAIT_CLEARED)
+    metadata.update(USAGE_WAIT_CLEARED)
+    source = bead_source(metadata)
+    try:
+        server_beads.note(source[0], source[1], f"Fleet could not find the paused work at {resume['ref']} "
+                                                "and no copy is left on the fleet host; the bead starts over.")
+    except Exception as exc:  # noqa: BLE001 - the fresh start goes ahead
+        print(f"  {work_name(metadata)}: could not note the fresh start ({exc})", file=sys.stderr)
+    print(f"  {work_name(metadata)}: WIP {resume['ref']} is gone; starting over")
+    return None
 
 
 def usage_resume(metadata):
@@ -1336,6 +1375,11 @@ def _wake_usage_wait(bead, used, token, now):
         if not save_usage_wip(bead, token):
             workspace = metadata.get("candidate_workspace")
             held = bool(workspace) and Path(workspace).is_dir()
+            if held and int(metadata.get("usage_wip_failures") or 0) >= USAGE_WIP_SAVE_LIMIT:
+                give_up_usage_wait(bead, f"the paused work could not be saved to {metadata['usage_wip_ref']} "
+                                         f"({metadata.get('usage_wip_error') or 'unknown error'}); it is kept "
+                                         f"on the fleet host at {workspace}", token)
+                return
             if not held:
                 # Nothing left to save: the bead starts over rather than wait forever.
                 beads.set_metadata(bead["id"], usage_wip_ref="")
@@ -1363,7 +1407,9 @@ def _wake_usage_wait(bead, used, token, now):
             until = _usage_clears(providers, used, now)
     if until <= now and (run_free or others_free) and not held:
         beads.set_labels(bead["id"], [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL])
-        beads.set_metadata(bead["id"], usage_wait_until="", usage_wait_noted="")
+        avoid = ({"usage_avoid_provider": run, "usage_avoid_until": _usage_iso(run_block)}
+                 if not run_free and run_block is not None and run_block > now else {})
+        beads.set_metadata(bead["id"], usage_wait_until="", usage_wait_noted="", **avoid)
         print(f"  {work_name(metadata)}: usage available again; resuming")
         return
     if until <= now:
@@ -1373,8 +1419,9 @@ def _wake_usage_wait(bead, used, token, now):
     if metadata.get("usage_wait_until") != stamp:
         beads.set_metadata(bead["id"], usage_wait_until=stamp)
         metadata["usage_wait_until"] = stamp
-    if metadata.get("usage_wait_noted") != stamp:
-        note_usage_wait(bead, stamp)
+    unsaved = metadata.get("usage_wip_ref") and not metadata.get("usage_wip_sha")
+    if metadata.get("usage_wait_noted") != stamp and not (unsaved and metadata.get("usage_wait_noted")):
+        note_usage_wait(bead, stamp)  # an unsaved wait is said once; its recheck times are not news
 
 
 def note_usage_wait(bead, stamp):
@@ -2728,7 +2775,8 @@ def launch_tier(bead, tier, used):
     if agent is not None and agent.engine.provider in usage.PROVIDERS:
         provider = agent.engine.provider
         return provider if usage.available(provider, (used or {}).get(provider), gate) else None
-    return usage.choose_provider(used or {}, threshold=gate)
+    return usage.choose_provider(used or {}, threshold=gate, allowed=tuple(
+        name for name in usage.PROVIDERS if name not in avoided_providers(bead)))
 
 
 def wait_for_ticket_agent(bead, tier, *, dry_run=False):
@@ -3719,7 +3767,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                            if maintenance.is_maintenance_issue(issue.get("body"))
                            and (maintenance.target_from_issue(issue.get("body")) or {}).get("kind")
                            in OWNER_REVIEW_KINDS else settings["integration_branch"])
-            resume = usage_resume(metadata)
+            resume = checked_usage_resume(bead, token)
             worker, workspace, starting_sha = spawn(
                 repo, issue, bot, token, False, base=destination,
                 tier=current_tier(bead), used=used, bead=bead, resume=resume,
@@ -5492,7 +5540,11 @@ def _finalize_terminal_candidate(bead, token):
     limited = None
     if normal and metadata.get("attempt_kind") == "normal" and bead_source(metadata):
         provider = run_provider(bead, worker)
-        limited = provider if provider and worker_usage_limited(worker) else None
+        limited = metadata.get("usage_limited") or (
+            provider if provider and worker_usage_limited(worker) else None)
+        if limited and not metadata.get("usage_limited"):
+            # Durable before the stop: a crash after it must not read as a failed attempt.
+            beads.set_metadata(bead["id"], usage_limited=limited)
     settings = project_settings(metadata["repo"], token)
     review_fields = {}
     if settings.get("publication_review"):

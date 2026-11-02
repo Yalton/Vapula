@@ -62,6 +62,19 @@ def limit_hit(events):
                for event in events or ())
 
 
+
+def final_limit_hit(events):
+    """True when the top-level session's last error names a usage limit and the session
+    said nothing after it: a refusal it recovered from, or a child session's, never counts."""
+    for event in reversed(list(events or ())):
+        if not isinstance(event, dict) or event.get("childSessionId"):
+            continue
+        if event.get("type") == "token":
+            return False
+        if event.get("type") == "error":
+            return limit_error(event.get("error"))
+    return False
+
 def _number(value):
     """A finite real int or float (bool is not a number here)."""
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
