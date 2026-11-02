@@ -104,6 +104,7 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs \
 | `instruction` | yes | 1-8000 characters |
 | `client_ref` | no | Your own id, up to 200 printable characters. Resubmitting the same `client_ref` returns the existing job with 200 instead of 201, so a retried POST is safe. |
 | `callback_url` | no | An http(s) URL with no credentials, inside `callback_hosts` |
+| `past_usage_gate` | no | `inherit` (default), `on` or `off`. Whether this job may run past the fleet usage gate (`usage_threshold`, 70% by default). `inherit` uses the agent's own "allowed past the usage gate" setting; `on` and `off` win over it in either direction. A job past the gate starts and keeps going until a usage window reaches 100% or the vendor refuses with a usage-limit error; then it pauses in `usage-wait` like any other job. Direct jobs only: a team job with `on` or `off` gets 400. The owner can change it later from the job page. |
 
 Validation is the same as the owner's New task form. Scope checks run before the Gitea write check, so a client cannot use the API to probe repositories outside its scope.
 
@@ -151,6 +152,8 @@ curl -sS http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04 -H "Authorization: Beare
   "updated_at": "2026-10-04T10:21:13+00:00",
   "done": false,
   "outcome": null,
+  "resume_at": null,
+  "past_usage_gate": "inherit",
   "url": "http://devhost:8800/?contact=local&thread=d-3f2a9c1b7e04"
 }
 ```
@@ -168,6 +171,7 @@ Each run of a job is a series: the first is series 0, and every follow-up messag
 - `pr_state` is the current PR's `state` from `prs` (`open`, `merged` or `closed`), or null when `pr_number` is.
 - `branch` is the branch the current series pushes to, taken from its latest attempt: `direct/<id>` for series 0, `direct/<id>-<n+1>` for series n, or `main` for a created repository. It is null before the series' first launch and for team jobs, whose pieces each have a branch.
 - `summary` is a team job's closing summary, else null.
+- `past_usage_gate` is a direct job's usage gate override: `inherit`, `on` or `off` (see POST). Team jobs have no such field.
 
 Jobs from before PR history was kept list only the PR they had at upgrade time.
 
@@ -229,7 +233,7 @@ Every tool calls the same code as the matching route, so its checks and results 
 
 | Tool | Route | Arguments | Returns |
 | --- | --- | --- | --- |
-| `submit_job` | POST /api/v1/jobs | Direct: `task`, `repo` or `new_repo: true`, and `contact` or `tier`. Team: `kind: "team"`, `task`, and `repos`; optional `team`, `epic_mode`, `standing_team_id`, `merge_review`, `client_ref`, `callback_url` | `{"created": bool, "job": <job body>}`. `created` is false when `client_ref` named an existing job. Team job bodies include `branches`, one entry per piece with its `name`, `branch`, `pr_url`, and `state`. |
+| `submit_job` | POST /api/v1/jobs | Direct: `task`, `repo` or `new_repo: true`, and `contact` or `tier`; optional `past_usage_gate`. Team: `kind: "team"`, `task`, and `repos`; optional `team`, `epic_mode`, `standing_team_id`, `merge_review`, `client_ref`, `callback_url` | `{"created": bool, "job": <job body>}`. `created` is false when `client_ref` named an existing job. Team job bodies include `branches`, one entry per piece with its `name`, `branch`, `pr_url`, and `state`. |
 | `job_status` | GET /api/v1/jobs/{id} | `job_id` | The job body: `state`, `done`, `reason`, `summary`, `url` (the thread link), `branch`, `pr_url`, `pr_state`, `prs`; team jobs include per-piece `branches` |
 | `wait_for_job` | GET /api/v1/jobs/{id} | `job_id`, `timeout_seconds` (default 60, at most 300) | The job body plus `timed_out` |
 | `send_message` | POST /api/v1/jobs/{id}/messages | `job_id`, `text` | `{"job_id", "result": "delivered" or "queued"}` |

@@ -79,6 +79,9 @@ class JobApiRoutes:
             return self._json(400, {"error": "merge_review must be true or false"})
         if merge_review and not (team_job and client.may_merge_review):
             return self._json(403, {"error": "merge_review needs a team job and may_merge_review"})
+        past_gate = self._past_gate_input(payload)
+        if team_job and past_gate != "inherit":
+            raise BadInput("past_usage_gate", "past_usage_gate applies to direct jobs only")
         if not team_job and not isinstance(contact_id, str):
             return self._json(400, {"error": "contact must be a string"})
         if not isinstance(ref, str) or len(ref) > jobs.CLIENT_REF_LIMIT or not ref.isprintable():
@@ -110,7 +113,7 @@ class JobApiRoutes:
         repo, instruction = checked
         try:
             tid, created = self.store.create_job(client.name, ref, contact_id, repo, instruction, callback,
-                                                 max_open=client.max_open_jobs)
+                                                 max_open=client.max_open_jobs, past_gate=past_gate)
         except JobLimit as exc:
             return self._job_limit(exc)
         if created:

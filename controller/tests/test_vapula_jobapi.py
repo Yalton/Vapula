@@ -268,8 +268,22 @@ class JobApiTests(unittest.TestCase):
             "id": row["id"], "state": "queued", "reason": "", "held": False, "contact": "local",
             "repo": "yalt/lab", "repo_url": "https://repo.example/yalt/lab", "pr_number": None, "pr_url": None,
             "pr_state": None, "prs": [], "branch": None, "summary": None, "client_ref": "ticket-7", "created_at": row["created_at"], "updated_at": row["updated_at"],
-            "done": False, "outcome": None, "resume_at": None, "url": f"http://devhost:8800/?contact=local&thread={row['id']}"})
+            "done": False, "outcome": None, "resume_at": None, "past_usage_gate": "inherit",
+            "url": f"http://devhost:8800/?contact=local&thread={row['id']}"})
         self.assertNotIn("callback_url", job)
+
+    def test_a_job_may_override_its_agents_usage_gate(self):
+        status, job, _ = self.submit(contact="claude", past_usage_gate="on")
+        self.assertEqual((status, job["past_usage_gate"]), (201, "on"))
+        self.assertEqual(self.store.thread(job["id"])["past_gate"], "on")
+        for bad in ("yes", True, None, 1):
+            with self.subTest(bad=bad):
+                status, body, _ = self.submit(past_usage_gate=bad)
+                self.assertEqual((status, body.get("field")), (400, "past_usage_gate"))
+        status, body, _ = self.call("POST", "/api/v1/jobs", {"kind": "team", "instruction": "x",
+                                                             "repos": ["yalt/lab"], "past_usage_gate": "on"})
+        self.assertEqual(status, 400)
+        self.assertIn("past_usage_gate", body["error"])
 
     def test_the_ui_sees_which_client_made_a_thread(self):
         _, job, _ = self.submit()
