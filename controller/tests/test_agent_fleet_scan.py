@@ -9975,3 +9975,66 @@ class ProjectRunFlagTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BeadLeftoverCleanupTests(unittest.TestCase):
+    """Scanner WIP refs go once the bead's work is over (vap-a2dx.10)."""
+
+    WIP = ["refs/vapula/wip/bead-vap-1/run-a", "refs/vapula/wip/bead-vap-1/run-b"]
+
+    def sweep(self, rows, listed=None, delete=None):
+        with patch.object(scan.beads, "list_all", return_value=rows), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.recovery, "list_bead_wip_refs",
+                             side_effect=listed or (lambda *a, **k: list(self.WIP))) as list_refs, \
+                patch.object(scan.recovery, "delete_wip_refs", side_effect=delete) as delete_refs, \
+                patch("builtins.print") as printed:
+            scan.clean_bead_leftovers("token")
+        return list_refs, delete_refs, set_metadata, printed
+
+    def test_a_merged_bead_loses_its_wip_refs_once(self):
+        row = mirror("closed", completion_pr=4, publication_state=scan.PUBLICATION_MERGED)
+        list_refs, delete_refs, set_metadata, _ = self.sweep([row])
+        delete_refs.assert_called_once_with(scan.repo_url("o/r"), self.WIP, token="token")
+        set_metadata.assert_called_once_with("fleet-9", bead_wip_cleaned="1")
+        row["metadata"]["bead_wip_cleaned"] = "1"
+        list_refs, delete_refs, *_ = self.sweep([row])
+        list_refs.assert_not_called()
+        delete_refs.assert_not_called()
+
+    def test_a_bead_handed_to_a_human_loses_its_wip_refs(self):
+        for extra in ({"bead_give_up": "gave up"}, {"bead_give_up": "ask", "bead_needs_owner": "q"}):
+            _, delete_refs, set_metadata, _ = self.sweep([mirror("closed", **extra)])
+            delete_refs.assert_called_once()
+            set_metadata.assert_called_once()
+
+    def test_a_bead_still_in_flight_keeps_its_wip_refs(self):
+        list_refs, delete_refs, set_metadata, _ = self.sweep(
+            [mirror(usage_wip_ref=self.WIP[0], usage_wip_sha="abc")])
+        list_refs.assert_not_called()
+        delete_refs.assert_not_called()
+        set_metadata.assert_not_called()
+
+    def test_an_issue_run_is_left_alone(self):
+        row = {"id": "fleet-3", "status": "closed", "labels": [],
+               "metadata": {"repo": "o/r", "issue": 4, "completion_pr": 5}}
+        list_refs, *_ = self.sweep([row])
+        list_refs.assert_not_called()
+
+    def test_a_failed_delete_is_logged_and_retried_next_scan(self):
+        row = mirror("closed", completion_pr=4)
+        for failure in (RuntimeError("refused"), subprocess.CalledProcessError(1, "git")):
+            _, delete_refs, set_metadata, printed = self.sweep([row], delete=failure)
+            delete_refs.assert_called_once()
+            set_metadata.assert_not_called()
+        _, _, set_metadata, _ = self.sweep(
+            [row], listed=OSError("unreachable"))
+        set_metadata.assert_not_called()
+
+    def test_no_refs_still_marks_the_bead_cleaned(self):
+        _, delete_refs, set_metadata, _ = self.sweep([mirror("closed", completion_pr=4)], listed=lambda *a, **k: [])
+        delete_refs.assert_not_called()
+        set_metadata.assert_called_once()
+
+    def test_a_requeued_bead_starts_with_nothing_cleaned(self):
+        self.assertEqual(scan.FRESH_ATTEMPT_FIELDS["bead_wip_cleaned"], "")

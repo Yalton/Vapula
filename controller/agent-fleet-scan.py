@@ -2225,6 +2225,35 @@ def merged_candidate_pull(metadata, token, pages=None):
     return None
 
 
+def bead_work_over(metadata):
+    """Whether a repo bead's work has merged or been handed to a human (vap-a2dx.10)."""
+    return bool(bead_source(metadata)) and (completed_by_merge(metadata) or bool(metadata.get("bead_give_up")))
+
+
+def clean_bead_leftovers(token):
+    """Delete the hidden refs a finished bead's paused runs left on its repo.
+
+    Failures are logged, never raised, and retried next scan: the mirror is
+    marked only after the remote confirmed.
+    """
+    for bead in beads.list_all():
+        metadata = bead.get("metadata") or {}
+        if not bead_work_over(metadata) or metadata.get("bead_wip_cleaned"):
+            continue
+        _, source_id = bead_source(metadata)
+        try:
+            remote = repo_url(metadata["repo"])
+            refs = recovery.list_bead_wip_refs(remote, source_id, token=token)
+            if refs:
+                recovery.delete_wip_refs(remote, refs, token=token)
+            beads.set_metadata(bead["id"], bead_wip_cleaned="1")
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - cleanup must never stop the scan
+            print(f"  {work_name(metadata)}: could not delete its WIP refs ({one_line(exc, token)}); "
+                  "retrying next scan", file=sys.stderr)
+
+
 def finish_merged_mirrors(token):
     """Finish closing every mirror whose completion PR merged.
 
@@ -3952,7 +3981,7 @@ FRESH_ATTEMPT_FIELDS = {
     "recovery_result": "", "stuck_reason": "", "conflict_finalize_failures": 0,
     "verify_infra_failures": 0, "candidate_commit": "", "publication_state": "",
     "merge_commit_sha": "", "bead_needs_owner": "", "needs_owner_question": "", "needs_owner_kept": "",
-    "issue_assumptions": "",
+    "issue_assumptions": "", "bead_wip_cleaned": "",
     **{attempts_key(t): 0 for t in project.TIERS}}
 
 
@@ -8228,6 +8257,7 @@ def _main():
         phase("merged-reconcile")
         deferred_repos = set(reconcile_known_merges(repos, bot, token) or ())
         finish_merged_mirrors(token)
+        clean_bead_leftovers(token)
         phase("reconcile")
         if deferred_repos:
             reconcile(token, deferred_repos)

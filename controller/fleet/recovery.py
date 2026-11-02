@@ -403,6 +403,22 @@ def save_wip(workspace: Path, ref: str, message: str, *, token: str, remote_url:
     return sha
 
 
+def list_bead_wip_refs(remote_url: str, bead_id: str, *, token: str) -> list[str]:
+    """Every scanner WIP ref the remote holds for *bead_id*, sorted.
+
+    Only the latest ref is recorded on a paused bead, so earlier pauses are
+    found by asking the remote. Raises RuntimeError when it cannot be asked.
+    """
+    prefix = wip_bead_ref(bead_id, "run").rsplit("/", 1)[0] + "/"
+    with tempfile.TemporaryDirectory(prefix="vapula-wip-") as scratch:
+        listed = _git(Path(scratch), "ls-remote", remote_url, f"{prefix}*",
+                      check=False, token=token, remote_url=remote_url)
+    if listed.returncode:
+        raise RuntimeError(f"could not list WIP refs on the remote: {listed.stderr.strip()}")
+    refs = (line.split("\t", 1)[1].strip() for line in listed.stdout.splitlines() if "\t" in line)
+    return sorted(ref for ref in refs if ref.startswith(prefix))
+
+
 def delete_wip_refs(remote_url: str, refs, *, token: str) -> None:
     """Delete WIP *refs* on *remote_url* in one push; refs already gone count as deleted.
 

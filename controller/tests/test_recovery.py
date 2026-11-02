@@ -658,6 +658,18 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual([line.split()[1] for line in self._remote_refs(bare, "refs/vapula/wip")], [keep])
         self.assertEqual(self._remote_refs(bare, "refs/heads"), heads_before)
 
+    def test_list_bead_wip_refs_returns_only_that_beads_refs(self):
+        workspace, bare = self._wip_workspace()
+        mine = [recovery.wip_bead_ref("vap-1", "run-a"), recovery.wip_bead_ref("vap-1", "run-b")]
+        for ref in (*mine, recovery.wip_bead_ref("vap-10", "run-a"), recovery.wip_ref("t1", 1)):
+            recovery.save_wip(workspace, ref, "wip", token="tok", remote_url=str(bare))
+        self.assertEqual(recovery.list_bead_wip_refs(str(bare), "vap-1", token="tok"), sorted(mine))
+        self.assertEqual(recovery.list_bead_wip_refs(str(bare), "vap-2", token="tok"), [])
+
+    def test_list_bead_wip_refs_raises_when_the_remote_is_unreachable(self):
+        with self.assertRaises(RuntimeError):
+            recovery.list_bead_wip_refs(str(Path(self.tempdir.name) / "nope.git"), "vap-1", token="tok")
+
     def test_delete_wip_refs_tolerates_refs_already_gone(self):
         workspace, bare = self._wip_workspace()
         present, gone = recovery.wip_ref("t1", 1), recovery.wip_ref("t1", 9)
