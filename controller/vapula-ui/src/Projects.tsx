@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { FolderKanban, RefreshCw } from "lucide-react";
-import { api, Contact, isAuthLost, ProjectBead, ProjectEpic, ProjectRepo, ProjectRunState } from "./api";
+import { FolderKanban, Plus, RefreshCw } from "lucide-react";
+import { api, ApiError, Contact, isAuthLost, Project, ProjectBead, ProjectEpic, ProjectRepo, ProjectRunState,
+  ProjectStartReply, ProjectUsageGate } from "./api";
 import { agentIdentity } from "./AgentIdentity";
 import { BeadGraph, beadStatus } from "./BeadGraph";
 import { clockTime, fullTime, when } from "./time";
@@ -39,6 +40,10 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
   selectedRef.current = selected;
   const [name, setName] = useState("");
   const [data, setData] = useState<ProjectRepo | null>(null);
+  const [list, setList] = useState<Project[]>([]);
+  const [shown, setShown] = useState<string | null>(null);  // a project whose epics alone are drawn
+  const [starting, setStarting] = useState(false);
+  const [started, setStarted] = useState<ProjectStartReply | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   // One request per repository at a time: while the beads server stalls, polls are skipped rather than piled up.
@@ -48,15 +53,17 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
     if (!repo || inFlight.current.has(repo)) return;
     inFlight.current.add(repo);
     setLoading(true);
-    api.projectRepo(repo).then((reply) => {
-      if (selectedRef.current === repo) { setData(reply); setError(""); }
+    // The project list is a convenience beside the beads view: its failure never hides the beads.
+    Promise.all([api.projectRepo(repo), api.projects(repo).catch((err) => { if (isAuthLost(err)) throw err; return null; })])
+      .then(([reply, projects]) => {
+      if (selectedRef.current === repo) { setData(reply); if (projects) setList(projects.projects); setError(""); }
     }).catch((err) => {
       if (selectedRef.current !== repo) return;
       if (isAuthLost(err)) onAuthLost(); else setError(err instanceof Error ? err.message : "Could not load the project.");
     }).finally(() => { inFlight.current.delete(repo); if (selectedRef.current === repo) setLoading(false); });
   };
   useEffect(() => {
-    setData(null); setError("");
+    setData(null); setList([]); setShown(null); setStarting(false); setStarted(null); setError("");
     if (!selected) return;
     load(selected);
     const timer = window.setInterval(() => load(selected), REFRESH_MS);
@@ -76,6 +83,12 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
     return c ? agentIdentity(c).name : id;
   };
   const openRun = (b: ProjectBead) => { if (b.ticket?.contact) onOpenThread(b.ticket.contact, b.ticket.thread_id); };
+  const fail = (err: unknown) => {
+    if (isAuthLost(err)) onAuthLost(); else setError(err instanceof Error ? err.message : "The request failed.");
+  };
+  const replace = (project: Project) => setList((rows) => rows.map((row) => row.id === project.id ? { ...row, ...project } : row));
+  const project = list.find((row) => row.id === shown) ?? null;
+  const epics = data?.view ? data.view.epics.filter((epic) => !project || project.epics.includes(epic.id)) : [];
 
   return <div className="col-span-2 flex min-h-0 min-w-0 bg-(--surface-main) max-sm:col-span-1 max-sm:flex-col">
     <section className="flex w-[22rem] shrink-0 flex-col border-r border-white/8 bg-(--surface-band) max-sm:h-60 max-sm:w-full max-sm:border-b" aria-label="Project repositories">
@@ -119,12 +132,133 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
           testId="needs-owner" beads={data.view.needs_owner} onOpen={openRun} />}
         {data.view.assumptions.length > 0 && <BeadList title={`Assumptions to review (${data.view.assumptions.length})`}
           testId="assumptions" beads={data.view.assumptions} onOpen={openRun} />}
+        <ProjectList projects={list} shown={shown} onShow={setShown} agentName={agentName}
+          onRetry={(row) => api.retryProjectLabels(row.id).then((reply) => replace(reply.project)).catch(fail)}
+          onGate={(row, value) => api.setProjectUsageGate(row.id, value).then((reply) => replace(reply.project)).catch(fail)} />
+        {started && <StartedNote reply={started} agentName={agentName} onClose={() => setStarted(null)} />}
+        {!starting && <button type="button" onClick={() => setStarting(true)}
+          className="mb-6 inline-flex items-center gap-1.5 rounded-xl bg-violet-400/15 px-3 py-2 text-sm font-medium text-violet-100 hover:bg-violet-400/25">
+          <Plus size={16} aria-hidden="true" />New project</button>}
+        {starting && <StartProject repo={selected} epics={data.view.epics} projects={list}
+          contacts={contacts.filter((c) => !c.archived)} onCancel={() => setStarting(false)} onAuthLost={onAuthLost}
+          onStarted={(reply) => { setStarting(false); setStarted(reply); setList((rows) => [reply.project, ...rows]); load(selected); }} />}
         {data.view.epics.length === 0 && <p className="text-sm text-slate-400">No open epics in this repository.</p>}
-        {data.view.epics.map((epic) => <EpicLane key={epic.id} epic={epic} agentName={agentName} onOpen={openRun}
+        {epics.map((epic) => <EpicLane key={epic.id} epic={epic} agentName={agentName} onOpen={openRun}
           beads={data.view!.beads.filter((b) => b.epic === epic.id && b.id !== epic.id)} />)}
       </>}
     </main>
   </div>;
+}
+
+const GATE_LABEL: Record<ProjectUsageGate, string> = {
+  inherit: "Agent's own setting", on: "Allow past the usage gate", off: "Hold at the usage gate",
+};
+
+function ProjectList({ projects, shown, onShow, agentName, onRetry, onGate }: {
+  projects: Project[]; shown: string | null; onShow: (id: string | null) => void; agentName: (id: string | null) => string;
+  onRetry: (p: Project) => void; onGate: (p: Project, value: ProjectUsageGate) => void;
+}) {
+  if (projects.length === 0) return null;
+  return <section className="mb-6 space-y-2" aria-label="Projects in this repository">
+    {projects.map((p) => <div key={p.id} data-testid="project" className={`rounded-2xl border px-4 py-3 text-sm ${shown === p.id ? "border-violet-300/30 bg-violet-300/8" : "border-white/8 bg-white/3"}`}>
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <span className="font-semibold text-white">{agentName(p.agent)}</span>
+        <span className="font-mono text-xs text-violet-300">{p.epics.join(", ")}</span>
+        <span className="text-xs text-slate-400" data-testid="project-run">{p.run ? runState(p.run.state, p.run.usage_wait_until) : "Beads not readable now"}
+          {p.run && p.run.needs_owner > 0 && ` · ${p.run.needs_owner} waiting on you`}</span>
+        <span className="flex-1" />
+        <button type="button" onClick={() => onShow(shown === p.id ? null : p.id)} className="text-xs text-violet-200 hover:underline">
+          {shown === p.id ? "Show all epics" : "Show only this project"}</button>
+      </div>
+      <label className="mt-2 flex items-center gap-2 text-xs text-slate-400">Usage gate
+        <select aria-label={`Usage gate for ${p.id}`} value={p.past_gate} onChange={(e) => onGate(p, e.target.value as ProjectUsageGate)}
+          className="rounded-lg border border-white/10 bg-black/20 px-2 py-1 text-xs text-slate-100">
+          {(Object.keys(GATE_LABEL) as ProjectUsageGate[]).map((v) => <option key={v} value={v}>{GATE_LABEL[v]}</option>)}
+        </select></label>
+      {p.labels !== "applied" && <div role="alert" data-testid="project-labels" className="mt-2 rounded-lg bg-amber-300/10 px-3 py-2 text-xs text-amber-100">
+        {p.labels === "pending" ? "The agent and usage labels are not written on the epics yet; the fleet does not know about this project."
+          : <>Not every epic got its labels, so the fleet does not run all of this project:
+            <ul className="mt-1 list-disc pl-5">{p.labels_failed.map((f) => <li key={f.epic}><span className="font-mono">{f.epic}</span>: {f.error}</li>)}</ul></>}
+        <button type="button" onClick={() => onRetry(p)} className="mt-1 font-semibold text-amber-50 underline">Write the labels again</button>
+      </div>}
+    </div>)}
+  </section>;
+}
+
+function StartedNote({ reply, agentName, onClose }: { reply: ProjectStartReply; agentName: (id: string | null) => string; onClose: () => void }) {
+  if (reply.replaced.length === 0 && reply.other_pins.length === 0) return null;
+  return <section data-testid="project-started" className="mb-6 rounded-2xl border border-white/8 bg-white/3 px-4 py-3 text-sm text-slate-300">
+    {reply.replaced.map((r) => <p key={r.epic}><span className="font-mono text-violet-300">{r.epic}</span> was pinned to {agentName(r.agent)}; it is now {agentName(reply.project.agent)}'s.</p>)}
+    {reply.other_pins.length > 0 && <>
+      <p className="mt-1">These beads keep their own pin and do not run on {agentName(reply.project.agent)}:</p>
+      <ul className="list-disc pl-5">{reply.other_pins.map((pin) => <li key={pin.id}><span className="font-mono text-violet-300">{pin.id}</span>: {pin.team ? `team ${pin.team}` : agentName(pin.agent)}</li>)}</ul>
+    </>}
+    <button type="button" onClick={onClose} className="mt-2 text-xs text-violet-200 hover:underline">Dismiss</button>
+  </section>;
+}
+
+function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, onAuthLost }: {
+  repo: string; epics: ProjectEpic[]; projects: Project[]; contacts: Contact[];
+  onCancel: () => void; onStarted: (reply: ProjectStartReply) => void; onAuthLost: () => void;
+}) {
+  const taken = new Map(projects.filter((p) => p.state !== "released").flatMap((p) => p.epics.map((e) => [e, p] as const)));
+  const choices = epics.filter((epic) => !epic.closed);
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [agent, setAgent] = useState(contacts[0]?.id ?? "");
+  const [gate, setGate] = useState<ProjectUsageGate>("inherit");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const toggle = (id: string) => setChosen((list) => list.includes(id) ? list.filter((e) => e !== id) : [...list, id]);
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (chosen.length === 0) { setError("Choose at least one epic."); return; }
+    setBusy(true); setError("");
+    api.startProject({ repo, epics: chosen, agent, past_usage_gate: gate }).then(onStarted).catch((err) => {
+      if (isAuthLost(err)) onAuthLost();
+      else setError(err instanceof ApiError || err instanceof Error ? err.message : "Could not start the project.");
+    }).finally(() => setBusy(false));
+  };
+  return <form onSubmit={submit} data-testid="start-project" aria-label="New project"
+    className="mb-7 rounded-2xl border border-violet-300/20 bg-violet-300/5 px-5 py-4 text-sm text-slate-200">
+    <h3 className="text-base font-semibold text-white">New project</h3>
+    <fieldset className="mt-3"><legend className="text-xs font-semibold uppercase tracking-wider text-slate-400">Source</legend>
+      <label className="mr-4"><input type="radio" checked readOnly className="mr-1.5" />Existing beads</label>
+      <label className="text-slate-500" title="Comes with the planning chat"><input type="radio" disabled className="mr-1.5" />Spec or concept (coming)</label>
+    </fieldset>
+    <fieldset className="mt-3"><legend className="text-xs font-semibold uppercase tracking-wider text-slate-400">Epics</legend>
+      {choices.length === 0 && <p className="text-slate-400">No open epics to start.</p>}
+      {choices.map((epic) => {
+        const owner = taken.get(epic.id);
+        const why = epic.team ? `team ${epic.team} has it` : owner ? "in another project" : "";
+        return <label key={epic.id} className={`flex items-baseline gap-2 py-0.5 ${why ? "text-slate-500" : ""}`}>
+          <input type="checkbox" disabled={!!why} checked={chosen.includes(epic.id)} onChange={() => toggle(epic.id)}
+            aria-label={`Epic ${epic.id}`} />
+          <span className="font-mono text-xs text-violet-300">{epic.id}</span><span className="min-w-0 flex-1 truncate">{epic.title}</span>
+          <span className="shrink-0 text-xs text-slate-400">{epic.counts.total} beads{epic.agent ? ` · now ${epic.agent}` : ""}{why ? ` · ${why}` : ""}</span>
+        </label>;
+      })}
+    </fieldset>
+    <label className="mt-3 block"><span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Agent</span>
+      <select aria-label="Agent" value={agent} onChange={(e) => setAgent(e.target.value)}
+        className="mt-1 block rounded-lg border border-white/10 bg-black/20 px-2 py-1.5 text-slate-100">
+        {contacts.map((c) => <option key={c.id} value={c.id}>{agentIdentity(c).name}</option>)}
+      </select></label>
+    <label className="mt-3 block"><span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Usage gate</span>
+      <select aria-label="Usage gate" value={gate} onChange={(e) => setGate(e.target.value as ProjectUsageGate)}
+        className="mt-1 block rounded-lg border border-white/10 bg-black/20 px-2 py-1.5 text-slate-100">
+        {(Object.keys(GATE_LABEL) as ProjectUsageGate[]).map((v) => <option key={v} value={v}>{GATE_LABEL[v]}</option>)}
+      </select>
+      <span className="mt-1 block text-xs text-slate-400">Allowing past the gate still stops at the vendor's limit.</span></label>
+    <label className="mt-3 flex items-center gap-2 text-slate-500">
+      <input type="checkbox" disabled aria-label="Wait for plan approval" />Wait for my approval of the plan
+      <span className="text-xs">(for a planned breakdown; existing beads are already your plan)</span></label>
+    {error && <p role="alert" className="mt-3 rounded-lg bg-red-400/10 px-3 py-2 text-red-200">{error}</p>}
+    <div className="mt-4 flex gap-2">
+      <button type="submit" disabled={busy || !agent} className="rounded-xl bg-violet-400/25 px-3 py-2 font-medium text-violet-50 hover:bg-violet-400/35 disabled:opacity-50">
+        {busy ? "Starting…" : "Start"}</button>
+      <button type="button" onClick={onCancel} className="rounded-xl px-3 py-2 text-slate-300 hover:bg-white/5">Cancel</button>
+    </div>
+  </form>;
 }
 
 function EpicLane({ epic, beads, agentName, onOpen }:

@@ -97,3 +97,82 @@ test("polls wait for a stalled request instead of piling up", async ({ page }) =
   answer!();
   await expect(page.getByTestId("project-state")).toContainText("Waiting on you");
 });
+
+const ENROLLED = { prefix: "watchtower", database: "watch", command: null, fleet_json: null };
+const TWO_EPICS = {
+  ...VIEW,
+  epics: [...VIEW.epics, { id: "w-2", title: "Docs", priority: 2, agent: null, team: null, state: "not-started",
+    usage_wait_until: null, agents: [], counts: { total: 2, done: 0, in_progress: 0, needs_owner: 0 } },
+  { id: "w-3", title: "Site", priority: 2, agent: null, team: "web", state: "queued",
+    usage_wait_until: null, agents: [], counts: { total: 1, done: 0, in_progress: 0, needs_owner: 0 } }],
+};
+const project = (extra: Record<string, unknown> = {}) => ({
+  id: "p-0123456789ab", repo: "yalt/watchtower", database: "watch", epics: ["w-2"], agent: "local",
+  past_gate: "on", needs_approval: false, source: "beads", state: "active", labels: "applied", labels_failed: [],
+  created_at: "2026-11-02T18:00:00+00:00", updated_at: "2026-11-02T18:00:00+00:00",
+  run: { state: "queued", usage_wait_until: null, needs_owner: 0 }, ...extra,
+});
+
+test("a project starts from chosen epics, and a partial label write is shown and retried", async ({ page }) => {
+  let listed: unknown[] = [project({ id: "p-aaaaaaaaaaaa", epics: ["w-1"], agent: "frontier", past_gate: "inherit" })];
+  const posted: Record<string, unknown>[] = [];
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, async (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { projects: listed } });
+    posted.push(route.request().postDataJSON());
+    const started = project({ agent: posted[0].agent, labels: "partial",
+      labels_failed: [{ epic: "w-2", error: "bd timed out" }] });
+    listed = [started, ...listed];
+    return route.fulfill({ status: 201, json: { project: started, replaced: [],
+      other_pins: [{ id: "w-2.1", epic: "w-2", agent: null, team: "docs" }] } });
+  });
+  let retried = 0;
+  await page.route("**/api/projects/p-0123456789ab/labels", (route) => {
+    retried += 1;
+    listed = listed.map((row) => (row as { id: string }).id === "p-0123456789ab" ? { ...(row as object), labels: "applied", labels_failed: [] } : row);
+    return route.fulfill({ json: { project: listed[0] } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await expect(page.getByTestId("project")).toHaveCount(1);
+  await page.getByRole("button", { name: "New project" }).click();
+  const form = page.getByTestId("start-project");
+  await expect(form.getByLabel("Epic w-1")).toBeDisabled();  // in the listed project
+  await expect(form.getByLabel("Epic w-3")).toBeDisabled();  // a team holds it
+  await expect(form.getByLabel("Wait for plan approval")).toBeDisabled();
+  await form.getByLabel("Epic w-2").check();
+  const agent = await form.getByLabel("Agent").inputValue();
+  await form.getByLabel("Usage gate").selectOption("on");
+  await form.getByRole("button", { name: "Start" }).click();
+  await expect(form).toHaveCount(0);
+  expect(posted).toEqual([{ repo: "yalt/watchtower", epics: ["w-2"], agent, past_usage_gate: "on" }]);
+  await expect(page.getByTestId("project-started")).toContainText("w-2.1");
+  const labels = page.getByTestId("project-labels");
+  await expect(labels).toContainText("w-2: bd timed out");
+  await labels.getByRole("button", { name: "Write the labels again" }).click();
+  await expect(page.getByTestId("project-labels")).toHaveCount(0);
+  expect(retried).toBe(1);
+  // One project's epics alone.
+  await page.getByTestId("project").filter({ hasText: "w-2" }).getByRole("button", { name: "Show only this project" }).click();
+  await expect(page.getByTestId("epic-lane")).toHaveCount(1);
+  await expect(page.getByTestId("epic-lane")).toContainText("Docs");
+});
+
+test("a project's usage gate is changed from its card", async ({ page }) => {
+  const puts: unknown[] = [];
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [project()] } }));
+  await page.route("**/api/projects/p-0123456789ab/usage-gate", (route) => {
+    puts.push(route.request().postDataJSON());
+    return route.fulfill({ json: { project: project({ past_gate: "off" }) } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await page.getByLabel("Usage gate for p-0123456789ab").selectOption("off");
+  await expect.poll(() => puts).toEqual([{ past_usage_gate: "off" }]);
+  await expect(page.getByLabel("Usage gate for p-0123456789ab")).toHaveValue("off");
+});
