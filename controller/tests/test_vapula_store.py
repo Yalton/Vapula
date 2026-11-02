@@ -1143,3 +1143,57 @@ class ConnectionPoolTests(unittest.TestCase):
         with closing(self.store._connect()) as db:  # a closed Store still answers, one connection per call
             db.execute("SELECT 1")
         self.assertFalse(Path(f"{self.path}-wal").exists())
+
+
+class ProjectStoreTests(unittest.TestCase):
+    """Projects (vap-a2dx.6 slice C): the owner's choices; bead state is never stored."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "m.db")
+
+    def create(self, epics=("w-1",), **kwargs):
+        return self.store.create_project(**{"repo": "o/r", "database": "watch", "epics": list(epics),
+                                            "agent": "claude", "past_gate": "inherit", **kwargs})
+
+    def test_a_project_keeps_the_owners_choices(self):
+        row = self.create(["w-1", "w-2"], past_gate="on")
+        self.assertRegex(row["id"], r"^p-[0-9a-f]{12}$")
+        self.assertEqual({k: row[k] for k in ("repo", "database", "epics", "agent", "past_gate", "needs_approval",
+                                              "source", "state", "labels", "labels_failed")},
+                         {"repo": "o/r", "database": "watch", "epics": ["w-1", "w-2"], "agent": "claude",
+                          "past_gate": "on", "needs_approval": False, "source": "beads", "state": "active",
+                          "labels": "pending", "labels_failed": []})
+        self.assertEqual(self.store.project(row["id"]), row)
+        self.assertIsNone(self.store.project("p-nope"))
+
+    def test_projects_list_newest_first_and_by_repository(self):
+        first = self.create(["w-1"])
+        second = self.create(["w-2"], repo="o/s")
+        self.assertEqual([p["id"] for p in self.store.projects()], [second["id"], first["id"]])
+        self.assertEqual([p["id"] for p in self.store.projects(repo="o/r")], [first["id"]])
+
+    def test_an_epic_belongs_to_one_live_project(self):
+        first = self.create(["w-1", "w-2"])
+        with self.assertRaises(store_module.ProjectEpicTaken) as refused:
+            self.create(["w-3", "w-2"])
+        self.assertEqual((refused.exception.epic, refused.exception.project_id), ("w-2", first["id"]))
+        self.assertEqual(len(self.store.projects()), 1)  # nothing half-written
+        self.create(["w-2"], database="other")  # another database's w-2 is another bead
+        with closing(self.store._connect()) as db, db:
+            db.execute("UPDATE projects SET state = 'released' WHERE id = ?", (first["id"],))
+        self.create(["w-2"])  # a released project's epics are free again
+
+    def test_label_results_and_usage_gate_are_recorded(self):
+        row = self.create(["w-1", "w-2"])
+        self.store.set_project_labels(row["id"], [{"epic": "w-2", "error": "bd timed out"}])
+        got = self.store.project(row["id"])
+        self.assertEqual((got["labels"], got["labels_failed"]), ("partial", [{"epic": "w-2", "error": "bd timed out"}]))
+        self.store.set_project_labels(row["id"], [])
+        self.assertEqual(self.store.project(row["id"])["labels"], "applied")
+        self.store.set_project_past_gate(row["id"], "off")
+        got = self.store.project(row["id"])
+        self.assertEqual((got["past_gate"], got["labels"]), ("off", "pending"))
+        with self.assertRaises(ValueError):
+            self.store.set_project_past_gate(row["id"], "maybe")

@@ -32,7 +32,7 @@ from fleet import maintenance_view, project, server_beads, usage, view_registry
 from vapula import avatars, capacity, config, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
 from vapula.http_errors import BadInput
-from vapula.store import TEAM_FINISHED, JobLimit, Store
+from vapula.store import TEAM_FINISHED, JobLimit, ProjectEpicTaken, Store
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
@@ -283,6 +283,11 @@ class App(job_api.JobApiRoutes):
             ("DELETE", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", self._maintenance_unenroll),
             ("GET", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues", self._maintenance_issues),
             ("GET", r"/api/projects/repo", self._project_repo),
+            ("GET", r"/api/projects", self._projects),
+            ("POST", r"/api/projects", self._start_project),
+            ("GET", r"/api/projects/(p-[0-9a-f]{12})", self._project),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/labels", self._project_labels),
+            ("PUT", r"/api/projects/(p-[0-9a-f]{12})/usage-gate", self._project_usage_gate),
             ("GET", r"/api/repositories/resolve", self._resolve_repository),
             ("POST", r"/api/repositories", self._create_repository),
             ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
@@ -1294,6 +1299,120 @@ class App(job_api.JobApiRoutes):
             print(f"vapula: project view of {repo} failed ({exc})", file=sys.stderr)
             return self._json(200, {**reply, "state": "unavailable"})
         return self._json(200, {**reply, "state": "ok", "view": view})
+
+    # -- projects from existing epics (vap-a2dx.6 slice C); owner routes only
+    def _project_database(self, repo):
+        """The beads database .fleet.json names for *repo*; BadInput when none, or a 502 reply."""
+        try:
+            settings = self.engine.git.settings(repo)
+        except GiteaError:
+            return None, self._json(502, {"error": "Could not read the repository's .fleet.json from Gitea."})
+        database = project.beads_database(settings) if isinstance(settings, dict) else None
+        if not database:
+            raise BadInput("repo", f"{repo}'s .fleet.json names no beads database; enroll it first.")
+        return database, None
+
+    def _project_run(self, row):
+        """(beads state, the project's narrowed view or None) from the cached database read."""
+        try:
+            rows = self.project_beads.rows(row["database"])
+            links = projects.ticket_links(self.store.ticket_threads(row["repo"]), self.cfg.all_contacts)
+            return "ok", projects.project_view(projects.repo_view(rows, links), row["epics"])
+        except server_beads.NotEnrolled:
+            return "not-enrolled", None
+        except Exception as exc:  # noqa: BLE001 - an outage is shown as one
+            print(f"vapula: project {row['id']} read failed ({exc})", file=sys.stderr)
+            return "unavailable", None
+
+    def _projects(self, payload=None, query=None):
+        values = (query or {}).get("repo") or []
+        repo = values[0].strip() if len(values) == 1 else None
+        if repo is not None and not config.REPO.fullmatch(repo):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        listed = []
+        for row in self.store.projects(repo):
+            _, view = self._project_run(row)
+            listed.append({**row, "run": None if view is None else {
+                "state": view["state"], "usage_wait_until": view["usage_wait_until"],
+                "needs_owner": len(view["needs_owner"])}})
+        return self._json(200, {"projects": listed})
+
+    def _project(self, project_id, payload=None, query=None):
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        state, view = self._project_run(row)
+        return self._json(200, {"project": row, "state": state, "view": view})
+
+    def _write_project_labels(self, row):
+        """Write *row*'s labels on its epics, record the outcome, and return the write's result."""
+        result = projects.apply_labels(row["database"], row["epics"], row["agent"], row["past_gate"])
+        self.store.set_project_labels(row["id"], result["failed"])
+        self.project_beads.forget(row["database"])
+        for failure in result["failed"]:
+            print(f"vapula: project {row['id']}: labels on {failure['epic']} not written ({failure['error']})",
+                  file=sys.stderr)
+        return result
+
+    def _start_project(self, payload=None, query=None):
+        """Start a project from a repository's existing epics: pin them to one agent.
+
+        The project is stored before any label is written, so a write that fails part way
+        is recorded on it (labels "partial", with each failed epic) and shown, never lost;
+        POST .../labels writes what is missing.
+        """
+        body = payload if isinstance(payload, dict) else {}
+        repo = body.get("repo").strip() if isinstance(body.get("repo"), str) else ""
+        if not config.REPO.fullmatch(repo):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        past_gate = self._past_gate_input(body)
+        if body.get("approval") not in (None, False):
+            raise BadInput("approval", "Plan approval is for a planned breakdown; existing beads are already your plan.")
+        try:
+            agent = projects.check_agent(fleet_settings.current(self.settings_path), body.get("agent"))
+        except projects.StartRefused as exc:
+            raise BadInput(exc.field, exc.message)
+        database, failed = self._project_database(repo)
+        if failed:
+            return failed
+        try:
+            view = projects.repo_view(self.project_beads.rows(database))
+        except server_beads.NotEnrolled:
+            raise BadInput("repo", f"The beads database {database} is not on the shared beads server.")
+        except Exception as exc:  # noqa: BLE001 - nothing is stored or written
+            print(f"vapula: project start for {repo} could not read beads ({exc})", file=sys.stderr)
+            return self._json(503, {"error": "The shared beads server could not be read; nothing was started."})
+        try:
+            epics = projects.check_epics(view, body.get("epics"))
+        except projects.StartRefused as exc:
+            raise BadInput(exc.field, exc.message)
+        try:
+            row = self.store.create_project(repo=repo, database=database, epics=epics, agent=agent.id,
+                                            past_gate=past_gate)
+        except ProjectEpicTaken as exc:
+            return self._json(409, {"error": str(exc), "field": "epics", "project": exc.project_id})
+        result = self._write_project_labels(row)
+        return self._json(201, {"project": self.store.project(row["id"]), "replaced": result["replaced"],
+                                "other_pins": projects.other_pins(view, epics, agent.id)})
+
+    def _project_labels(self, project_id, payload=None, query=None):
+        """Write the project's labels again: a retry after a partial start or change."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        result = self._write_project_labels(row)
+        return self._json(200, {"project": self.store.project(project_id), "replaced": result["replaced"]})
+
+    def _project_usage_gate(self, project_id, payload=None, query=None):
+        """Change the project's usage override (inherit, on, off) on its epics."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        if not isinstance(payload, dict) or "past_usage_gate" not in payload:
+            raise BadInput("past_usage_gate", "past_usage_gate is required.")
+        self.store.set_project_past_gate(project_id, self._past_gate_input(payload))
+        result = self._write_project_labels(self.store.project(project_id))
+        return self._json(200, {"project": self.store.project(project_id), "replaced": result["replaced"]})
 
     def _resolve_repository(self, payload=None, query=None):
         values = (query or {}).get("q") or []

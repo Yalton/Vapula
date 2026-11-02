@@ -56,6 +56,11 @@ class BeadsCache:
             raise cached[2]
         return cached[1]
 
+    def forget(self, database):
+        """Drop *database*'s entry: the next read loads it again (after Vapula wrote to it)."""
+        with self._lock:
+            self._entries.pop(database, None)
+
 
 def check_rows(rows):
     """*rows* when they are a list of beads, else ValueError."""
@@ -257,3 +262,140 @@ def repo_view(rows, tickets=None):
         "needs_owner": sorted((item for item in beads if item["state"] in ("needs-owner", "failed")), key=rank),
         "assumptions": sorted((item for item in beads if item["assumed"]), key=rank),
     }
+
+
+# -- starting a project from existing epics (slice C) -------------------------------------
+# Vapula writes the labels the scanner obeys; the bead history shows the web UI did it.
+ACTOR = "vapula"
+EPIC_LIMIT = 50
+USAGE_LABELS = {"on": ([server_beads.PAST_GATE_LABEL], [server_beads.GATED_LABEL]),
+                "off": ([server_beads.GATED_LABEL], [server_beads.PAST_GATE_LABEL]),
+                "inherit": ([], [server_beads.PAST_GATE_LABEL, server_beads.GATED_LABEL])}
+
+
+class StartRefused(ValueError):
+    """A project start the owner must change: *field* names what to fix."""
+
+    def __init__(self, field, message):
+        super().__init__(message)
+        self.field, self.message = field, message
+
+
+def check_agent(settings, agent_id):
+    """The settings agent *agent_id* when it can work pinned beads: it exists and is not
+    archived. The scanner runs a pin on any such agent's engine, tickets mode or not."""
+    agent = settings.agent(agent_id) if isinstance(agent_id, str) and agent_id else None
+    if agent is None:
+        raise StartRefused("agent", f"No agent {agent_id!r} in the fleet settings.")
+    if agent.archived:
+        raise StartRefused("agent", f"Agent {agent_id} is archived; restore it or choose another.")
+    return agent
+
+
+def check_epics(view, epics):
+    """*epics* when each is an open top-level epic (a lane) of *view* that no team holds."""
+    if not isinstance(epics, list):
+        raise StartRefused("epics", "epics must be a list of epic ids.")
+    if not epics:
+        raise StartRefused("epics", "Choose at least one epic.")
+    if len(epics) > EPIC_LIMIT:
+        raise StartRefused("epics", f"A project holds at most {EPIC_LIMIT} epics.")
+    lanes = {epic["id"]: epic for epic in view["epics"] if not epic["closed"]}
+    seen = set()
+    for epic in epics:
+        if not isinstance(epic, str) or not epic:
+            raise StartRefused("epics", "Each epic must be an epic id.")
+        if epic in seen:
+            raise StartRefused("epics", f"{epic} is listed twice.")
+        seen.add(epic)
+        lane = lanes.get(epic)
+        if lane is None:
+            raise StartRefused("epics", f"{epic} is not an open epic at the top of this repository's beads.")
+        if lane["team"]:
+            raise StartRefused("epics", f"{epic} is handed to team {lane['team']}; remove its team: label first.")
+    return epics
+
+
+def other_pins(view, epics, agent_id):
+    """Beads under *epics* whose own nearer mark names another agent or a team: kept as the
+    owner set them, and listed so the start screen can say so."""
+    heads = {epic["id"]: (epic["agent"], epic["team"]) for epic in view["epics"]}
+    found = []
+    for item in view["beads"]:
+        if item["epic"] not in epics or item["id"] == item["epic"]:
+            continue
+        mark = (item["agent"], item["team"])
+        if mark != (None, None) and mark != heads.get(item["epic"]) and mark != (agent_id, None):
+            found.append({"id": item["id"], "epic": item["epic"], "agent": item["agent"], "team": item["team"]})
+    return found
+
+
+def _first(rows):
+    if isinstance(rows, list):
+        return rows[0] if rows and isinstance(rows[0], dict) else None
+    return rows if isinstance(rows, dict) else None
+
+
+def _failure(exc):
+    stderr = (getattr(exc, "stderr", None) or "").strip()
+    text = f"bd failed: {stderr.splitlines()[-1]}" if stderr else (str(exc) or type(exc).__name__)
+    return text[:300]
+
+
+def apply_labels(database, epics, agent_id, past_gate, *, read=None, run=None):
+    """Put agent:<agent_id> and the usage override for *past_gate* on each epic, as Vapula.
+
+    Idempotent: each epic is read fresh and only the difference is written, so a retry
+    after a partial failure writes what is missing. Another agent's pin on the epic is
+    replaced (and reported); beads under it keep their own pins. Every epic is tried;
+    {"failed": [{epic, error}], "replaced": [{epic, agent}]}.
+    """
+    read = read or server_beads.run_existing_json
+    run = run or server_beads.run_existing
+    add_usage, drop_usage = USAGE_LABELS[past_gate]
+    failed, replaced = [], []
+    for epic in epics:
+        try:
+            record = _first(read(database, ["show", epic]))
+            if record is None:
+                raise StartRefused("epics", f"{epic} was not found")
+            if record.get("status") == "closed":
+                raise StartRefused("epics", f"{epic} is closed")
+            labels = _labels(record)
+            team = server_beads.team_label(labels)
+            if team:
+                raise StartRefused("epics", f"{epic} is handed to team {team}")
+            pin = f"{server_beads.AGENT_LABEL}{agent_id}"
+            others = [label for label in labels if label.startswith(server_beads.AGENT_LABEL) and label != pin]
+            add = [label for label in [pin, *add_usage] if label not in labels]
+            drop = others + [label for label in drop_usage if label in labels]
+            if add or drop:
+                args = ["update", epic]
+                for label in add:
+                    args += ["--add-label", label]
+                for label in drop:
+                    args += ["--remove-label", label]
+                run(database, args, actor=ACTOR)
+            replaced += [{"epic": epic, "agent": label[len(server_beads.AGENT_LABEL):]} for label in others]
+        except StartRefused as exc:
+            failed.append({"epic": epic, "error": exc.message})
+        except Exception as exc:  # noqa: BLE001 - recorded on the project and shown; the rest still written
+            failed.append({"epic": epic, "error": _failure(exc)})
+    return {"failed": failed, "replaced": replaced}
+
+
+def project_view(view, epics):
+    """*view* (repo_view) narrowed to a project's *epics*, its run state summed again.
+    missing: project epics that are no lane now (closed with nothing open under them, or gone)."""
+    lanes = [epic for epic in view["epics"] if epic["id"] in epics]
+    ids = {epic["id"] for epic in lanes}
+    beads = [item for item in view["beads"] if item["epic"] in ids]
+    states = {epic["state"] for epic in lanes}
+    waits = sorted(epic["usage_wait_until"] for epic in lanes if epic["state"] == "usage-wait")
+    return {"state": next((state for state in RUN_STATES if state in states), "empty"),
+            "usage_wait_until": waits[0] if "running" not in states and waits else None,
+            "epics": lanes, "beads": beads,
+            "agents": sorted({agent for epic in lanes for agent in epic["agents"]}),
+            "needs_owner": [item for item in view["needs_owner"] if item["epic"] in ids],
+            "assumptions": [item for item in view["assumptions"] if item["epic"] in ids],
+            "missing": [epic for epic in epics if epic not in ids]}

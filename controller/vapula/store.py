@@ -203,6 +203,14 @@ class _Pool:
             db.close()
 
 
+class ProjectEpicTaken(ValueError):
+    """An epic is already in another project that has not been released."""
+
+    def __init__(self, epic, project_id):
+        super().__init__(f"{epic} is already in project {project_id}")
+        self.epic, self.project_id = epic, project_id
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -1016,6 +1024,68 @@ class Store:
     def thread(self, thread_id):
         rows = self._rows("SELECT * FROM threads WHERE id = ?", (thread_id,))
         return rows[0] if rows else None
+
+    # -- projects (vap-a2dx.6): the owner's choices only; bead state is read live
+    def create_project(self, *, repo, database, epics, agent, past_gate, needs_approval=False, source="beads",
+                       state="active"):
+        """Store a new project; ProjectEpicTaken (and nothing stored) when one of *epics* is
+        already in a project of the same database that is not released."""
+        if past_gate not in PAST_GATE:
+            raise ValueError(f"past_gate must be one of {PAST_GATE}")
+        project_id = f"p-{secrets.token_hex(6)}"
+        at = now()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for epic in epics:
+                taken = db.execute("SELECT p.id FROM project_epics e JOIN projects p ON p.id = e.project_id "
+                                   "WHERE e.database_name = ? AND e.epic_id = ? AND p.state != 'released' LIMIT 1",
+                                   (database, epic)).fetchone()
+                if taken:
+                    raise ProjectEpicTaken(epic, taken[0])
+            db.execute("INSERT INTO projects (id, repo, database_name, agent, past_gate, needs_approval, source, "
+                       "state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (project_id, repo, database, agent, past_gate, int(bool(needs_approval)), source, state,
+                        at, at))
+            db.executemany("INSERT INTO project_epics (project_id, database_name, epic_id, position) "
+                           "VALUES (?, ?, ?, ?)", [(project_id, database, epic, i) for i, epic in enumerate(epics)])
+        return self.project(project_id)
+
+    def _project_rows(self, where, args):
+        rows = self._rows(f"SELECT * FROM projects {where} ORDER BY created_at DESC, rowid DESC", args)
+        if not rows:
+            return []
+        marks = ",".join("?" for _ in rows)
+        epics = {}
+        for row in self._rows(f"SELECT project_id, epic_id FROM project_epics WHERE project_id IN ({marks}) "
+                              "ORDER BY position", [row["id"] for row in rows]):
+            epics.setdefault(row["project_id"], []).append(row["epic_id"])
+        return [{"id": row["id"], "repo": row["repo"], "database": row["database_name"],
+                 "epics": epics.get(row["id"], []), "agent": row["agent"], "past_gate": row["past_gate"],
+                 "needs_approval": bool(row["needs_approval"]), "source": row["source"], "state": row["state"],
+                 "labels": row["labels"], "labels_failed": json.loads(row["labels_failed_json"] or "[]"),
+                 "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
+
+    def project(self, project_id):
+        rows = self._project_rows("WHERE id = ?", (project_id,))
+        return rows[0] if rows else None
+
+    def projects(self, repo=None):
+        """Every project, newest first; only *repo*'s when given."""
+        return self._project_rows("WHERE repo = ?", (repo,)) if repo else self._project_rows("", ())
+
+    def set_project_labels(self, project_id, failed):
+        """Record a label write: 'applied' when no epic failed, else 'partial' with *failed*."""
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE projects SET labels = ?, labels_failed_json = ?, updated_at = ? WHERE id = ?",
+                       ("partial" if failed else "applied", json.dumps(list(failed)), now(), project_id))
+
+    def set_project_past_gate(self, project_id, past_gate):
+        """Change the usage override; its labels are pending until written again."""
+        if past_gate not in PAST_GATE:
+            raise ValueError(f"past_gate must be one of {PAST_GATE}")
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE projects SET past_gate = ?, labels = 'pending', updated_at = ? WHERE id = ?",
+                       (past_gate, now(), project_id))
 
     def ticket_threads(self, repo):
         """*repo*'s scanner runs (ticket threads), newest first."""
