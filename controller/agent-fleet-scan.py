@@ -3948,6 +3948,7 @@ FRESH_ATTEMPT_FIELDS = {
     "recovery_result": "", "stuck_reason": "", "conflict_finalize_failures": 0,
     "verify_infra_failures": 0, "candidate_commit": "", "publication_state": "",
     "merge_commit_sha": "", "bead_needs_owner": "", "needs_owner_question": "", "needs_owner_kept": "",
+    "issue_assumptions": "",
     **{attempts_key(t): 0 for t in project.TIERS}}
 
 
@@ -5537,20 +5538,26 @@ def take_worker_notes(bead, metadata, candidate, workspace, normal, review_field
     names = [name for name in (publication_review.ASSUMPTIONS, bead_work.NEEDS_OWNER_FILE)
              if ((trusted / name).exists() or (trusted / name).is_symlink())
              and not recovery.tracked(trusted, metadata["starting_sha"], name)]
+    run = metadata.get(active_conversation_key(metadata)) or "run"
     if not names:
+        if (not bead_source(metadata) and metadata.get("issue_assumptions")
+                and metadata.get("assumptions_run") != run):
+            # A new attempt wrote none: the PR body must not show an earlier attempt's.
+            beads.set_metadata(bead["id"], issue_assumptions="", assumptions_run=run)
+            metadata = {**metadata, "issue_assumptions": "", "assumptions_run": run}
         return candidate, metadata
     assumptions = publication_review.read_note(trusted, publication_review.ASSUMPTIONS) \
         if publication_review.ASSUMPTIONS in names else ""
     question = publication_review.read_note(trusted, bead_work.NEEDS_OWNER_FILE) \
         if bead_work.NEEDS_OWNER_FILE in names else ""
-    run = metadata.get(active_conversation_key(metadata)) or "run"
     fields = {}
+    if not bead_source(metadata) and metadata.get("assumptions_run") != run:
+        # pull_request_payload shows them; set per attempt, so a retry never shows old ones.
+        fields.update(issue_assumptions=assumptions, assumptions_run=run)
     if assumptions:
         if review_fields.get("review_enabled") == "yes":
             review_fields["review_assumptions"] = assumptions
-        if not bead_source(metadata):
-            fields["issue_assumptions"] = assumptions  # pull_request_payload shows them
-        elif metadata.get("assumptions_run") != run:
+        if bead_source(metadata) and metadata.get("assumptions_run") != run:
             # project_bead_status writes them to the source bead and flags it.
             pending = "\n".join(part for part in (metadata.get("bead_assumptions"), assumptions) if part)
             fields.update(bead_assumptions=pending[-BEAD_ASSUMPTIONS_LIMIT:], assumptions_run=run)
@@ -5595,8 +5602,7 @@ def hand_to_owner(bead, metadata, candidate, token):
     """
     _, source_id = bead_source(metadata)
     workspace = metadata.get("candidate_workspace") or ""
-    run = re.sub(r"[^A-Za-z0-9._-]+", "-",
-                 str(metadata.get(active_conversation_key(metadata)) or "run")).strip("-.") or "run"
+    run = bead_work.run_ref_part(metadata.get(active_conversation_key(metadata)) or "run")
     branch = bead_work.needs_owner_branch(source_id, run)
     if candidate is None:
         kept = metadata.get("needs_owner_kept")

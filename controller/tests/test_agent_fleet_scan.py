@@ -9763,6 +9763,57 @@ class ProjectRunFlagTests(unittest.TestCase):
                             scan.bead_work.needs_owner_branch("vap-1", "conv-8"))
         self.assertEqual(scan.bead_work.needs_owner_branch("vap-1", "a/b c"), "needs-owner/vap-1-a-b-c")
 
+    def test_needs_owner_run_ids_always_make_a_valid_short_ref(self):
+        for run in ("a..b", "x" * 23 + ".lock", "x" * 23 + ".-", "abc.lock", "...", "", "-/-", "a" * 80,
+                    "0123456789abcdef0123456.lockzzz"):
+            with self.subTest(run=run):
+                part = scan.bead_work.run_ref_part(run)
+                self.assertTrue(part)
+                self.assertLessEqual(len(part), 24)
+                self.assertNotIn("..", part)
+                self.assertFalse(part.endswith((".", "-", ".lock")))
+                self.assertFalse(part.startswith((".", "-")))
+                branch = scan.bead_work.needs_owner_branch("vap-1", run)
+                self.assertEqual(branch, f"needs-owner/vap-1-{part}")
+                checked = subprocess.run(["git", "check-ref-format", f"refs/heads/{branch}"])
+                self.assertEqual(checked.returncode, 0, branch)
+        self.assertNotEqual(scan.bead_work.run_ref_part(""), scan.bead_work.run_ref_part("..."))
+
+    def test_the_aside_path_uses_the_short_run_id(self):
+        run = "conv/" + "x" * 200
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {
+                "app.py": "x = 1\n", scan.bead_work.NEEDS_OWNER_FILE: "Which API?\n"})
+            bead = self.running(work, base, conversation_id=run)
+            with self.finalizing(trusted, save=RuntimeError("push refused")) as m:
+                scan.finalize_terminal_candidate(bead, "token")
+        kept = self.written(m.set_metadata)["needs_owner_kept"]
+        self.assertEqual(kept, f"{work}.needs-owner-{scan.bead_work.run_ref_part(run)}")
+
+    def test_a_retried_issue_run_does_not_carry_old_assumptions(self):
+        self.assertEqual(scan.FRESH_ATTEMPT_FIELDS["issue_assumptions"], "")
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {"app.py": "x = 1\n"})
+            bead = self.running(work, base, issue_assumptions="Old guess.", assumptions_run="conv-6")
+            bead["metadata"] = {k: v for k, v in bead["metadata"].items()
+                                if k not in ("source_bead", "source_database")}
+            bead["metadata"]["issue"] = 4
+            with self.finalizing(trusted) as m:
+                scan.finalize_terminal_candidate(bead, "token")
+        written = self.written(m.set_metadata)
+        self.assertEqual((written["issue_assumptions"], written["assumptions_run"]), ("", "conv-7"))
+
+    def test_a_replayed_issue_run_keeps_its_assumptions(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {"app.py": "x = 1\n"})
+            bead = self.running(work, base, issue_assumptions="Guess.", assumptions_run="conv-7")
+            bead["metadata"] = {k: v for k, v in bead["metadata"].items()
+                                if k not in ("source_bead", "source_database")}
+            bead["metadata"]["issue"] = 4
+            with self.finalizing(trusted) as m:
+                scan.finalize_terminal_candidate(bead, "token")
+        self.assertNotIn("issue_assumptions", self.written(m.set_metadata))
+
     def test_the_question_is_saved_before_the_file_is_removed(self):
         with tempfile.TemporaryDirectory() as root:
             trusted, work, base = self.checkouts(root, {}, {scan.bead_work.NEEDS_OWNER_FILE: "Which API?\n"})
