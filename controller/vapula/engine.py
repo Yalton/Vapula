@@ -911,17 +911,31 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         saved = [a for a in self.store.attempts(thread["id"]) if a["wip_sha"]]
         if not saved:
             return False
-        refs = [recovery.wip_ref(thread["id"], a["id"]) for a in saved]
-        try:
-            # The same remote _pause_for_usage saved to, also for beaded threads.
-            recovery.delete_wip_refs(self.git.clone_url(thread["repo"]), refs, token=self.token)
-        except Exception as exc:  # noqa: BLE001 - cleanup never blocks the state change
-            print(f"vapula: {thread['id']} could not delete {len(refs)} WIP ref(s): {self._clean(exc)}",
-                  file=sys.stderr)
-            return False
+        by_repo = {}
         for attempt in saved:
-            self.store.update_attempt(attempt["id"], wip_sha="")
-        return True
+            by_repo.setdefault(self.wip_repo(thread, attempt), []).append(attempt)
+        dropped = True
+        for repo, attempts in by_repo.items():
+            refs = [recovery.wip_ref(thread["id"], a["id"]) for a in attempts]
+            try:
+                # The same remote the pause saved to, also for beaded threads and team pieces.
+                recovery.delete_wip_refs(self.git.clone_url(repo), refs, token=self.token)
+            except Exception as exc:  # noqa: BLE001 - cleanup never blocks the state change
+                print(f"vapula: {thread['id']} could not delete {len(refs)} WIP ref(s) on {repo}: "
+                      f"{self._clean(exc)}", file=sys.stderr)
+                dropped = False
+                continue
+            for attempt in attempts:
+                self.store.update_attempt(attempt["id"], wip_sha="")
+        return dropped
+
+    def wip_repo(self, thread, attempt):
+        """The repository a paused attempt's WIP ref lives in: a team piece's own, else the thread's."""
+        if thread["kind"] == "team" and attempt["piece_id"]:
+            piece = self.store.piece(thread["id"], attempt["piece_id"])
+            if piece is not None:
+                return piece["repo"]
+        return thread["repo"]
 
     def _pause_for_usage(self, thread, attempt, contact=None, save=True):
         """Save a frontier attempt that hit its usage limit to its WIP ref and wait for the reset.
