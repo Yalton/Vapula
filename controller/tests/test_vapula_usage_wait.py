@@ -427,6 +427,7 @@ class UsageWaitTests(unittest.TestCase):
         tid, aid = self.paused(iso(NOW + 60))
         self.store.set_state(tid, "stopped", "Stopped by owner", resume_at="")
         with patch("fleet.launch.stop_and_revoke"), \
+             patch("vapula.engine.isolation.container_states", return_value={}), \
              patch("fleet.recovery.delete_wip_refs") as delete:
             self.eng.delete(tid)
         self.assertIsNone(self.store.thread(tid))
@@ -436,6 +437,7 @@ class UsageWaitTests(unittest.TestCase):
         tid, _ = self.paused(iso(NOW + 60))
         self.store.set_state(tid, "stopped", "Stopped by owner", resume_at="")
         with patch("fleet.launch.stop_and_revoke"), \
+             patch("vapula.engine.isolation.container_states", return_value={}), \
              patch("fleet.recovery.delete_wip_refs", side_effect=RuntimeError("refused")):
             self.eng.delete(tid)
         self.assertIsNone(self.store.thread(tid))
