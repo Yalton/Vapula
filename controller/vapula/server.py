@@ -1292,7 +1292,6 @@ class App(job_api.JobApiRoutes):
             return self._json(200, {**reply, "state": "not-enrolled"})
         except Exception as exc:  # noqa: BLE001 - an outage is shown as one, never as no beads
             print(f"vapula: project view of {repo} failed ({exc})", file=sys.stderr)
-            self.project_beads.clear()
             return self._json(200, {**reply, "state": "unavailable"})
         return self._json(200, {**reply, "state": "ok", "view": view})
 

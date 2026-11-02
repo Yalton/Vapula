@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -118,10 +119,56 @@ class RepoViewTests(unittest.TestCase):
         self.assertEqual(state(wait, {}), ("usage-wait", "usage-wait"))
         self.assertEqual(state({"status": "closed"}, {}), ("queued", "queued"))
         self.assertEqual(state({}, labels=()), ("not-started", "not-started"))
-        self.assertEqual(state({"status": "closed"}, {"labels": ["human"]}), ("finished", "finished"))
+        self.assertEqual(state({"status": "closed"}, {"labels": ["human"]}), ("needs-owner", "needs-owner"))
         self.assertEqual(state({"status": "closed"}), ("finished", "finished"))
-        self.assertEqual(state({"labels": ["fleet:failed", "human"]}), ("finished", "finished"))
+        self.assertEqual(state({"labels": ["fleet:failed", "human"]}), ("needs-owner", "needs-owner"))
         self.assertEqual(projects.repo_view([])["state"], "empty")
+
+    def test_the_headline_never_says_finished_while_beads_wait_on_the_owner(self):
+        rows = [bead("p-1", kind="epic", labels=["agent:claude"]), bead("p-1.1", parent="p-1", status="closed"),
+                bead("p-2", kind="epic", labels=["agent:claude"]), bead("p-2.1", parent="p-2", labels=["human"])]
+        view = projects.repo_view(rows)
+        self.assertEqual([epic["state"] for epic in view["epics"]], ["finished", "needs-owner"])
+        self.assertEqual(view["state"], "needs-owner")
+        rows.append(bead("p-2.2", parent="p-2", status="in_progress"))
+        self.assertEqual(projects.repo_view(rows)["state"], "running")  # work still going outranks it
+
+    def test_a_bad_reset_time_does_not_break_the_view(self):
+        rows = [bead("p-1", kind="epic"),
+                bead("p-1.1", parent="p-1", status="in_progress", metadata={"fleet_usage_wait_until": 5}),
+                bead("p-1.2", parent="p-1", status="in_progress",
+                     metadata={"fleet_usage_wait_until": "2026-11-02T22:00:00Z"})]
+        view = projects.repo_view(rows)
+        self.assertEqual(by_id(view["beads"])["p-1.1"]["usage_wait_until"], "5")
+        self.assertEqual(view["state"], "usage-wait")
+
+    def test_an_open_epic_under_a_closed_epic_gets_its_own_lane(self):
+        rows = [bead("p-1", kind="epic", status="closed"),
+                bead("p-1.1", parent="p-1", status="closed"),
+                bead("p-1.2", kind="epic", parent="p-1", labels=["agent:claude"]),
+                bead("p-1.2.1", parent="p-1.2"),
+                bead("p-3", kind="epic", status="closed"),
+                bead("p-3.1", kind="epic", parent="p-3", status="closed"),
+                bead("p-3.1.1", parent="p-3.1")]  # open, but every epic above it is closed
+        view = projects.repo_view(rows)
+        lanes = by_id(view["epics"])
+        self.assertEqual(set(lanes), {"p-1.2", "p-3"})
+        self.assertFalse(lanes["p-1.2"]["closed"])
+        self.assertTrue(lanes["p-3"]["closed"])  # kept as a lane so the stranded bead shows
+        beads = by_id(view["beads"])
+        self.assertEqual(beads["p-1.2.1"]["epic"], "p-1.2")
+        self.assertIsNone(beads["p-1.2"]["parent"])
+        self.assertEqual(beads["p-3.1.1"]["epic"], "p-3")
+        self.assertNotIn("p-1.1", beads)  # closed work under a closed epic is history
+        self.assertEqual(lanes["p-3"]["counts"]["total"], 1)
+
+    def test_deep_nesting_is_never_dropped(self):
+        rows = [bead("p-0", kind="epic", labels=["agent:claude"])]
+        for depth in range(1, 15):
+            rows.append(bead(f"p-{depth}", kind="epic" if depth < 14 else "task", parent=f"p-{depth - 1}"))
+        beads = by_id(projects.repo_view(rows)["beads"])
+        self.assertEqual(beads["p-14"]["epic"], "p-0")
+        self.assertEqual(beads["p-14"]["agent"], "claude")
 
     def test_usage_wait_reports_the_earliest_reset(self):
         rows = [bead("p-1", kind="epic", labels=["agent:codex"]),
@@ -142,9 +189,10 @@ class RepoViewTests(unittest.TestCase):
                     projects.repo_view(rows)
 
     def test_a_parent_cycle_does_not_hang(self):
-        rows = [bead("p-1", kind="epic", parent="p-2"), bead("p-2", kind="epic", parent="p-1")]
+        rows = [bead("p-1", kind="epic", parent="p-2"), bead("p-2", kind="epic", parent="p-1"),
+                bead("p-1.1", parent="p-1")]
         view = projects.repo_view(rows)
-        self.assertEqual(set(by_id(view["beads"])), set())  # neither is a top-level epic
+        self.assertEqual(set(by_id(view["beads"])), {"p-1", "p-2", "p-1.1"})  # each shown once
 
     def test_ticket_threads_link_their_beads(self):
         rows = [bead("p-1", kind="epic"), bead("p-1.1", parent="p-1", status="in_progress")]
@@ -209,7 +257,8 @@ class BeadsCacheTests(unittest.TestCase):
         cache.rows("a")
         self.assertEqual(calls, ["a", "b", "a"])
 
-    def test_a_failure_is_not_cached(self):
+    def test_a_failure_is_cached_for_the_ttl_too(self):
+        now = [0.0]
         outcomes = [RuntimeError("down"), [bead("a-1")]]
 
         def load(database):
@@ -218,10 +267,45 @@ class BeadsCacheTests(unittest.TestCase):
                 raise outcome
             return outcome
 
-        cache = projects.BeadsCache(load, ttl=15, clock=lambda: 0.0)
-        with self.assertRaises(RuntimeError):
-            cache.rows("a")
+        cache = projects.BeadsCache(load, ttl=15, clock=lambda: now[0])
+        for _ in range(2):  # a stalled server is asked once per ttl, not once per poll
+            with self.assertRaises(RuntimeError):
+                cache.rows("a")
+        now[0] += 15.1
         self.assertEqual(cache.rows("a")[0]["id"], "a-1")
+
+    def test_rows_that_are_not_beads_fail_inside_the_cache(self):
+        calls = []
+        cache = projects.BeadsCache(lambda database: calls.append(database) or [{"title": "no id"}],
+                                    ttl=15, clock=lambda: 0.0)
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                cache.rows("a")
+        self.assertEqual(calls, ["a"])
+
+    def test_one_load_per_database_at_a_time(self):
+        started, release, calls = threading.Event(), threading.Event(), []
+
+        def load(database):
+            calls.append(database)
+            if database == "a":
+                started.set()
+                release.wait(5)
+            return [bead(f"{database}-1")]
+
+        cache = projects.BeadsCache(load, ttl=15, clock=lambda: 0.0)
+        results = []
+        first = threading.Thread(target=lambda: results.append(cache.rows("a")))
+        first.start()
+        self.assertTrue(started.wait(5))
+        second = threading.Thread(target=lambda: results.append(cache.rows("a")))
+        second.start()
+        self.assertEqual(cache.rows("b")[0]["id"], "b-1")  # another database is not held up
+        release.set()
+        first.join(5)
+        second.join(5)
+        self.assertEqual(calls, ["a", "b"])
+        self.assertIs(results[0], results[1])
 
 
 if __name__ == "__main__":

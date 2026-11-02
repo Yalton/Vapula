@@ -1316,7 +1316,7 @@ class ProjectsApiTests(unittest.TestCase):
                                (RuntimeError("bd broke"), "unavailable"),
                                ([{"title": "no id"}], "unavailable")):
             with self.subTest(failure=failure):
-                self.app.project_beads.clear()
+                self.app.project_beads = server.projects.BeadsCache(self.app.project_beads.load)
                 kwargs = ({"return_value": failure} if isinstance(failure, list) else {"side_effect": failure})
                 with patch("vapula.server.server_beads.run_existing_json", **kwargs):
                     status, body = self.json("GET", "/api/projects/repo?repo=o/r")

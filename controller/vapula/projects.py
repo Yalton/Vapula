@@ -21,33 +21,48 @@ CACHE_SECONDS = 15  # the page polls; one bd list per database per this long
 ASSUMED_LABEL = "assumed"  # agent-fleet-scan.ASSUMED_LABEL: went ahead on recorded assumptions
 USAGE_WAIT_UNTIL = "fleet_usage_wait_until"  # source-bead metadata the scanner sets while paused
 USAGE_WAIT_PROVIDER = "fleet_usage_wait_provider"
-# How an epic's run state ranks when the page sums several epics into one.
-RUN_STATES = ("running", "usage-wait", "queued", "not-started", "finished")
+# How an epic's run state ranks when the page sums several epics into one. needs-owner:
+# nothing left the agent can do, but beads wait on the owner; never shown as finished.
+RUN_STATES = ("running", "usage-wait", "queued", "not-started", "needs-owner", "finished")
 ENROLL_PREFIX = re.compile(r"^[A-Za-z]([A-Za-z0-9_-]*[A-Za-z0-9_])?$")  # bin/beads-enroll's PREFIX rule
 TICKET_BEAD = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9.]+) ")
 
 
 class BeadsCache:
-    """Rows per database, reloaded after *ttl* seconds; a failed load is never cached."""
+    """Checked rows per database, reloaded after *ttl* seconds.
+
+    A failure (bd error, outage, rows that are not beads) is kept for the ttl too, and
+    each database loads under its own lock, so a stalled beads server is asked once per
+    ttl however many pages poll it, and one database's stall never holds up another.
+    """
 
     def __init__(self, load, *, ttl=CACHE_SECONDS, clock=time.monotonic):
         self.load, self.ttl, self.clock = load, ttl, clock
-        self._rows, self._lock = {}, threading.Lock()
+        self._entries, self._locks, self._lock = {}, {}, threading.Lock()
 
     def rows(self, database):
-        now = self.clock()
         with self._lock:
-            cached = self._rows.get(database)
-            if cached and now - cached[0] < self.ttl:
-                return cached[1]
-        rows = self.load(database)
-        with self._lock:
-            self._rows[database] = (now, rows)
-        return rows
+            loading = self._locks.setdefault(database, threading.Lock())
+        with loading:
+            now = self.clock()
+            cached = self._entries.get(database)
+            if cached is None or now - cached[0] >= self.ttl:
+                try:
+                    cached = (now, check_rows(self.load(database)), None)
+                except Exception as exc:  # noqa: BLE001 - re-raised to every caller until the ttl ends
+                    cached = (now, None, exc)
+                self._entries[database] = cached
+        if cached[2] is not None:
+            raise cached[2]
+        return cached[1]
 
-    def clear(self):
-        with self._lock:
-            self._rows.clear()
+
+def check_rows(rows):
+    """*rows* when they are a list of beads, else ValueError."""
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                                         for row in rows):
+        raise ValueError("bd list did not return beads")
+    return rows
 
 
 def enroll_hint(repo, database=None):
@@ -103,7 +118,7 @@ def _labels(row):
 def _bead_state(row, labels, metadata, rows):
     status = row.get("status")
     if row.get("issue_type") == "epic":
-        return "epic"
+        return "done" if status == "closed" else "epic"
     if status == "closed":
         return "done"
     if server_beads.FAILED_LABEL in labels:
@@ -122,10 +137,11 @@ def _bead_state(row, labels, metadata, rows):
 
 
 def _epic_state(items):
-    work = [item for item in items if item["state"] != "epic"]
+    work = [item for item in items if item["issue_type"] != "epic"]
     open_work = [item for item in work if item["state"] not in ("done", "needs-owner", "failed")]
     if not open_work:
-        return "finished", None
+        owner = any(item["state"] in ("needs-owner", "failed") for item in work)
+        return ("needs-owner" if owner else "finished"), None
     waits = sorted(item["usage_wait_until"] for item in open_work if item["state"] == "usage-wait")
     if any(item["state"] == "in-progress" for item in open_work):
         return "running", None
@@ -136,64 +152,94 @@ def _epic_state(items):
     return "not-started", None
 
 
+def _ancestors(by_id):
+    """{bead id: its ancestors nearest first}. A parent chain that loops stops at the loop:
+    a bead on the loop has no ancestors, one below it stops at the first loop bead."""
+    parents = {bead_id: parent for bead_id, row in by_id.items()
+               if (parent := _parent(row)) in by_id and parent != bead_id}
+    looped = set()
+    for bead_id in parents:
+        seen, here = set(), bead_id
+        while here in parents and here not in seen:
+            seen.add(here)
+            here = parents[here]
+        if here == bead_id:
+            looped.add(bead_id)
+    chains = {}
+    for bead_id in by_id:
+        chain, here = [], bead_id
+        while here not in looped and here in parents and parents[here] not in chain:
+            here = parents[here]
+            chain.append(here)
+        chains[bead_id] = chain
+    return chains
+
+
 def repo_view(rows, tickets=None):
     """What the Projects page draws for one database's *rows* (`bd list --all --json`).
 
-    Every open epic that has no epic above it is a project lane; its descendants (to
-    server_beads.PIN_DEPTH levels) are its beads. Beads under no epic belong to no
-    project and are left out. ValueError when *rows* is not a list of beads.
+    Each bead belongs to the lane of its highest open epic, closed epics in between
+    skipped, however deep it is nested; an open epic with none above it is a lane. An
+    open bead with no open epic above it, but a closed one, belongs to the lane of its
+    highest closed epic (marked closed), so it is never hidden. Beads under no epic belong
+    to no project and are left out, as is closed work under no open epic.
+    ValueError when *rows* is not a list of beads.
     """
-    if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
-                                         for row in rows):
-        raise ValueError("bd list did not return beads")
+    check_rows(rows)
     tickets = tickets or {}
     by_id = {row["id"]: row for row in rows}
-    children = {}
-    for row in rows:
-        parent = _parent(row)
-        if parent in by_id and parent != row["id"]:
-            children.setdefault(parent, []).append(row["id"])
-
-    def top_epic(row):
-        return (row.get("issue_type") == "epic" and row.get("status") != "closed"
-                and _parent(row) not in by_id)
-
+    chains = _ancestors(by_id)
+    is_epic = lambda bead_id: by_id[bead_id].get("issue_type") == "epic"
+    is_open = lambda bead_id: by_id[bead_id].get("status") != "closed"
+    lane_of = {}
+    for bead_id, chain in chains.items():
+        line = [bead_id, *chain]  # nearest first
+        open_epics = [other for other in line if is_epic(other) and is_open(other)]
+        if open_epics:
+            lane_of[bead_id] = open_epics[-1]
+        elif is_open(bead_id) and not is_epic(bead_id) and any(is_epic(other) for other in chain):
+            lane_of[bead_id] = [other for other in chain if is_epic(other)][-1]
+    for top in set(lane_of.values()):
+        lane_of[top] = top  # a closed lane top is its own lane's header
     beads, epics = [], []
-    for epic in sorted((row for row in rows if top_epic(row)), key=lambda row: row["id"]):
-        lane, seen = [], set()
-        stack = [(epic["id"], 0, None, None)]  # id, depth, inherited agent, inherited team
-        while stack:
-            bead_id, depth, agent, team = stack.pop(0)
-            if bead_id in seen or depth > server_beads.PIN_DEPTH:
-                continue
-            seen.add(bead_id)
+    for top in sorted(set(lane_of.values())):
+        members = [bead_id for bead_id, lane in lane_of.items() if lane == top]
+        depth = lambda bead_id: 0 if bead_id == top else (chains[bead_id].index(top) + 1
+                                                         if top in chains[bead_id] else len(chains[bead_id]))
+        members.sort(key=lambda bead_id: (depth(bead_id), bead_id))
+        lane = []
+        for bead_id in members:
             row = by_id[bead_id]
-            labels, metadata = _labels(row), row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-            own_agent, own_team = server_beads.agent_label(labels), server_beads.team_label(labels)
-            if own_agent or own_team:
-                agent, team = own_agent, own_team
+            labels = _labels(row)
+            metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+            agent = team = None
+            for other in [bead_id, *chains[bead_id]]:  # the nearest mark, as server_beads.handoff_mark
+                found = _labels(by_id[other])
+                agent, team = server_beads.agent_label(found), server_beads.team_label(found)
+                if agent or team:
+                    break
+            wait = metadata.get(USAGE_WAIT_UNTIL)
             lane.append({
                 "id": bead_id, "title": row.get("title") or "", "status": row.get("status"),
                 "issue_type": row.get("issue_type"), "priority": row.get("priority"),
                 "assignee": row.get("assignee"), "labels": labels,
-                "parent": _parent(row) if bead_id != epic["id"] else None, "epic": epic["id"],
-                "depends_on": [other for other in server_beads.blockers_of(row) if other in by_id],
-                "agent": agent, "team": team,
+                "parent": _parent(row) if bead_id != top else None, "epic": top,
+                "depends_on": [], "agent": agent, "team": team,
                 "state": _bead_state(row, labels, metadata, by_id),
                 "assumed": ASSUMED_LABEL in labels,
-                "usage_wait_until": metadata.get(USAGE_WAIT_UNTIL) or None,
-                "usage_wait_provider": metadata.get(USAGE_WAIT_PROVIDER) or None,
+                "usage_wait_until": str(wait) if wait else None,
+                "usage_wait_provider": str(metadata.get(USAGE_WAIT_PROVIDER) or "") or None,
                 "ticket": tickets.get(bead_id),
             })
-            stack += [(child, depth + 1, agent, team) for child in sorted(children.get(bead_id, ()))]
-        known = {item["id"] for item in lane}
+        known = set(members)
         for item in lane:
-            item["depends_on"] = [other for other in item["depends_on"] if other in known]
+            item["depends_on"] = [other for other in server_beads.blockers_of(by_id[item["id"]]) if other in known]
         state, wait = _epic_state(lane)
-        work = [item for item in lane if item["state"] != "epic"]
-        epics.append({"id": epic["id"], "title": epic.get("title") or "", "priority": epic.get("priority"),
-                      "agent": lane[0]["agent"], "team": lane[0]["team"], "state": state,
-                      "usage_wait_until": wait,
+        work = [item for item in lane if item["issue_type"] != "epic"]
+        head = by_id[top]
+        epics.append({"id": top, "title": head.get("title") or "", "priority": head.get("priority"),
+                      "closed": not is_open(top), "agent": lane[0]["agent"], "team": lane[0]["team"],
+                      "state": state, "usage_wait_until": wait,
                       "agents": sorted({item["agent"] for item in lane if item["agent"]}),
                       "counts": {"total": len(work),
                                  "done": sum(item["state"] == "done" for item in work),
