@@ -210,7 +210,11 @@ CREATE TABLE IF NOT EXISTS projects (
   past_gate TEXT NOT NULL DEFAULT 'inherit', needs_approval INTEGER NOT NULL DEFAULT 0,
   source TEXT NOT NULL DEFAULT 'beads', state TEXT NOT NULL,
   labels TEXT NOT NULL DEFAULT 'pending', labels_failed_json TEXT NOT NULL DEFAULT '[]',
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  -- slice D: fleet:held taken off the work under its epics once per start or hand-off
+  -- (unheld_json: the beads given back), and the agents it was handed off from.
+  unhold_pending INTEGER NOT NULL DEFAULT 1, unheld_json TEXT NOT NULL DEFAULT '[]',
+  previous_agents TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS project_epics (
   project_id TEXT NOT NULL, database_name TEXT NOT NULL, epic_id TEXT NOT NULL, position INTEGER NOT NULL,
   replace_from TEXT, wrote_agent INTEGER NOT NULL DEFAULT 0, wrote_usage TEXT,
@@ -218,6 +222,8 @@ CREATE TABLE IF NOT EXISTS project_epics (
 CREATE INDEX IF NOT EXISTS project_epics_bead ON project_epics (database_name, epic_id);
 """
 MIGRATIONS = {
+    "projects": {"unhold_pending": "INTEGER NOT NULL DEFAULT 1", "unheld_json": "TEXT NOT NULL DEFAULT '[]'",
+                 "previous_agents": "TEXT NOT NULL DEFAULT ''"},
     # The shared-server Beads database a session says its repository uses (vap-fywr).
     "coordination_sessions": {"beads_database": "TEXT NOT NULL DEFAULT ''"},
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",

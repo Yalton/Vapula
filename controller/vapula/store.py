@@ -1068,7 +1068,9 @@ class Store:
                  "epics": epics.get(row["id"], []), "agent": row["agent"], "past_gate": row["past_gate"],
                  "needs_approval": bool(row["needs_approval"]), "source": row["source"], "state": row["state"],
                  "labels": row["labels"], "labels_failed": json.loads(row["labels_failed_json"] or "[]"),
-                 "epic_labels": labels.get(row["id"], {}), "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
+                 "epic_labels": labels.get(row["id"], {}), "unhold_pending": bool(row["unhold_pending"]),
+                 "unheld": json.loads(row["unheld_json"] or "[]"), "previous_agents": row["previous_agents"].split(),
+                 "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
 
     def project(self, project_id):
         rows = self._project_rows("WHERE id = ?", (project_id,))
@@ -1122,8 +1124,9 @@ class Store:
             if row is None:
                 return False
             old = row[0]
-            db.execute("UPDATE projects SET agent = ?, labels = 'pending', updated_at = ? WHERE id = ?",
-                       (agent, now(), project_id))
+            db.execute("UPDATE projects SET agent = ?, labels = 'pending', unhold_pending = 1, updated_at = ?, "
+                       "previous_agents = TRIM(previous_agents || ' ' || ?) WHERE id = ?",
+                       (agent, now(), old, project_id))
             for epic, replace in db.execute("SELECT epic_id, replace_from FROM project_epics WHERE project_id = ?",
                                             (project_id,)).fetchall():
                 agents = (replace or "").split()
@@ -1131,6 +1134,18 @@ class Store:
                     db.execute("UPDATE project_epics SET replace_from = ? WHERE project_id = ? AND epic_id = ?",
                                (" ".join([*agents, old]), project_id, epic))
         return True
+
+    def record_project_unheld(self, project_id, bead_ids):
+        """fleet:held is off *bead_ids*, the held work under the project's epics: recorded,
+        and not taken off again until the next start or hand-off."""
+        with closing(self._connect()) as db, db:
+            row = db.execute("SELECT unheld_json FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if row is None:
+                return
+            unheld = json.loads(row[0] or "[]")
+            unheld += [bead_id for bead_id in bead_ids if bead_id not in unheld]
+            db.execute("UPDATE projects SET unhold_pending = 0, unheld_json = ? WHERE id = ?",
+                       (json.dumps(unheld), project_id))
 
     def set_project_past_gate(self, project_id, past_gate):
         """Change an active project's usage override; its labels are pending until written

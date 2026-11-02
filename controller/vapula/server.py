@@ -1410,14 +1410,24 @@ class App(job_api.JobApiRoutes):
             # Held first: a bead loses its pin only once the fleet will no longer claim it.
             self.project_beads.forget(row["database"])
             view = projects.repo_view(self.project_beads.rows(row["database"]))
-            failed = projects.hold_beads(row["database"], projects.hold_targets(view, row["epics"], row["agent"]))
+            failed = projects.hold_beads(row["database"], projects.hold_targets(
+                view, row["epics"], row["agent"], previous=row["previous_agents"]))
             if failed:
                 result = {"failed": failed, "wrote": {}}
             else:
-                result = projects.remove_labels(row["database"], row["epics"], row["agent"], row["epic_labels"])
+                result = projects.remove_labels(row["database"], row["epics"], row["agent"], row["epic_labels"],
+                                                previous=row["previous_agents"])
         else:
             result = projects.apply_labels(row["database"], row["epics"], row["agent"], row["past_gate"],
                                            row["epic_labels"])
+            if row["unhold_pending"] and not result["failed"]:
+                # A start or hand-off gives the held work under its epics back to the fleet, once.
+                self.project_beads.forget(row["database"])
+                unheld = projects.held_under(projects.repo_view(self.project_beads.rows(row["database"])),
+                                             row["epics"])
+                result["failed"] = projects.unhold_beads(row["database"], unheld)
+                if not result["failed"]:
+                    self.store.record_project_unheld(project_id, unheld)
         # What reached the epics is recorded whatever changed since: a cancel takes off only that.
         self.store.record_project_epic_labels(project_id, result["wrote"])
         self.store.set_project_labels(project_id, result["failed"], wrote=(row["state"], row["past_gate"], row["agent"]))

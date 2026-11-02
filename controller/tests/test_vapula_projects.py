@@ -509,6 +509,31 @@ class StartProjectTests(unittest.TestCase):
         # Its own pin elsewhere (w-1.2 codex, w-1.3.1 team) runs on there; closed work and epics are left.
         self.assertEqual(projects.hold_targets(with_pin, ["w-1"], "claude"), ["w-1.1", "w-1.5"])
 
+    def test_a_release_after_a_half_done_hand_off_holds_the_old_agents_work_too(self):
+        rows = [bead("w-1", kind="epic", labels=["agent:local"]), bead("w-1.1", parent="w-1"),
+                bead("w-1.2", parent="w-1", labels=["agent:local"]),
+                bead("w-2", kind="epic", labels=["agent:claude"]), bead("w-2.1", parent="w-2")]
+        view = projects.repo_view(rows)
+        # Handed from local to claude, w-1's write failed: its inherited work still runs on local.
+        self.assertEqual(projects.hold_targets(view, ["w-1", "w-2"], "claude", previous=["local"]), ["w-1.1", "w-2.1"])
+        self.assertEqual(projects.hold_targets(view, ["w-1", "w-2"], "claude"), ["w-2.1"])
+
+    def test_a_start_finds_the_held_beads_under_its_epics(self):
+        rows = [bead("w-1", kind="epic", labels=["fleet:held"]), bead("w-1.1", parent="w-1", labels=["fleet:held"]),
+                bead("w-1.2", parent="w-1", status="closed", labels=["fleet:held"]), bead("w-1.3", parent="w-1"),
+                bead("w-2", kind="epic"), bead("w-2.1", parent="w-2", labels=["fleet:held"])]
+        self.assertEqual(projects.held_under(projects.repo_view(rows), ["w-1"]), ["w-1.1"])
+
+    def test_unhold_beads_takes_fleet_held_off_as_vapula(self):
+        shown = {"w-1.1": {"id": "w-1.1", "status": "open", "labels": ["fleet:held"]},
+                 "w-1.2": {"id": "w-1.2", "status": "open", "labels": []}}
+        writes = []
+        with patch.object(projects.server_beads, "attached",
+                          return_value=(lambda args, actor=None: writes.append((args, actor)),
+                                        lambda args, actor=None: [shown[args[1]]])):
+            self.assertEqual(projects.unhold_beads("watch", ["w-1.1", "w-1.2"]), [])
+        self.assertEqual(writes, [(["update", "w-1.1", "--remove-label", "fleet:held"], "vapula")])
+
     def test_hold_beads_adds_fleet_held_as_vapula(self):
         shown = {"w-1.1": {"id": "w-1.1", "status": "open", "labels": ["size:l"]},
                  "w-1.2": {"id": "w-1.2", "status": "in_progress", "labels": ["fleet:held"]},

@@ -428,9 +428,10 @@ def apply_labels(database, epics, agent_id, past_gate, marks):
     return {"failed": failed, "replaced": replaced, "wrote": wrote}
 
 
-def remove_labels(database, epics, agent_id, marks):
+def remove_labels(database, epics, agent_id, marks, previous=()):
     """Take a cancelled project's labels off its epics, as Vapula: only the ones *marks*
-    says Vapula added, each only while it is still there; a missing epic is skipped.
+    says Vapula added (its pin: of *agent_id* or, after a hand-off that did not reach the
+    epic, of a *previous* agent), each only while it is still there; a missing epic is skipped.
     {"failed": [{epic, error}], "wrote": {epic: {agent, usage}}}."""
     pin = f"{server_beads.AGENT_LABEL}{agent_id}"
     wrote = {}
@@ -440,20 +441,43 @@ def remove_labels(database, epics, agent_id, marks):
         record = _first(read(["show", epic]))
         if record is not None:
             labels = _labels(record)
-            ours = ([pin] if mark["agent"] else []) + ([mark["usage"]] if mark["usage"] else [])
+            pins = [pin, *(f"{server_beads.AGENT_LABEL}{agent}" for agent in previous)]
+            ours = (pins if mark["agent"] else []) + ([mark["usage"]] if mark["usage"] else [])
             _update(run, epic, [], [label for label in ours if label in labels])
         wrote[epic] = {"agent": False, "usage": None}
 
     return {"failed": _each_epic(database, epics, write), "wrote": wrote}
 
 
-def hold_targets(view, epics, agent_id):
+def _open_work(view, epics):
+    return [item for item in view["beads"]
+            if item["epic"] in epics and item["issue_type"] != "epic" and item["status"] != "closed"]
+
+
+def hold_targets(view, epics, agent_id, previous=()):
     """Open work under *epics* that runs on the project's agent *agent_id* (its nearest
-    pin): what a release holds. Beads with their own pin elsewhere, epics and closed
-    work are left; so is everything under an epic the project's pin never reached."""
-    return [item["id"] for item in view["beads"]
-            if item["epic"] in epics and item["issue_type"] != "epic" and item["status"] != "closed"
-            and item["agent"] == agent_id and not item["team"]]
+    pin), or inherits an epic pin of an agent the project was handed off from (*previous*:
+    a hand-off whose write did not reach that epic): what a release holds. Beads with their
+    own pin elsewhere, epics and closed work are left; so is everything under an epic the
+    project's pin never reached."""
+    return [item["id"] for item in _open_work(view, epics) if not item["team"] and (
+        item["agent"] == agent_id
+        or (item["agent"] in previous and not server_beads.agent_label(item["labels"])))]
+
+
+def held_under(view, epics):
+    """Open work under *epics* labelled fleet:held: what a start or hand-off gives back."""
+    return [item["id"] for item in _open_work(view, epics) if server_beads.HELD_LABEL in item["labels"]]
+
+
+def unhold_beads(database, bead_ids):
+    """Take fleet:held off each of *bead_ids*, as Vapula; [{epic: bead id, error}] for failures."""
+    def write(bead_id, run, read):
+        record = _first(read(["show", bead_id]))
+        if record is not None and server_beads.HELD_LABEL in _labels(record):
+            _update(run, bead_id, [], [server_beads.HELD_LABEL])
+
+    return _each_epic(database, bead_ids, write) if bead_ids else []
 
 
 def hold_beads(database, bead_ids):
@@ -467,7 +491,7 @@ def hold_beads(database, bead_ids):
         if server_beads.HELD_LABEL not in _labels(record):
             _update(run, bead_id, [server_beads.HELD_LABEL], [])
 
-    return _each_epic(database, bead_ids, write)
+    return _each_epic(database, bead_ids, write) if bead_ids else []
 
 
 def project_view(view, epics):

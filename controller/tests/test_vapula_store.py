@@ -1240,6 +1240,18 @@ class ProjectStoreTests(unittest.TestCase):
         self.assertFalse(self.store.hand_off_project(row["id"], "local"))
         self.assertFalse(self.store.hand_off_project("p-000000000000", "local"))
 
+    def test_held_beads_are_given_back_once_per_start_or_hand_off(self):
+        row = self.create(["w-1"])
+        self.assertEqual((row["unhold_pending"], row["unheld"], row["previous_agents"]), (True, [], []))
+        self.store.record_project_unheld(row["id"], ["w-1.1"])
+        got = self.store.project(row["id"])
+        self.assertEqual((got["unhold_pending"], got["unheld"]), (False, ["w-1.1"]))
+        self.store.hand_off_project(row["id"], "codex")
+        got = self.store.project(row["id"])
+        self.assertEqual((got["unhold_pending"], got["previous_agents"]), (True, ["claude"]))
+        self.store.record_project_unheld(row["id"], ["w-1.1", "w-1.2"])
+        self.assertEqual(self.store.project(row["id"])["unheld"], ["w-1.1", "w-1.2"])
+
     def test_what_a_write_added_is_recorded_per_epic(self):
         row = self.create(["w-1", "w-2"], replace={"w-2": "local"})
         self.store.record_project_epic_labels(row["id"], {"w-1": {"agent": True, "usage": "usage:gated"}})
