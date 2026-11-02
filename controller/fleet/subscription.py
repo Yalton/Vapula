@@ -129,9 +129,20 @@ def claude_window(home, http, now):
         raise PollError(f"usage endpoint returned {status}")
     values = _json(body)
     try:
-        return {"five_hour": float((values.get("five_hour") or {})["utilization"]), "seven_day": float((values.get("seven_day") or {})["utilization"])}
+        windows = {"five_hour": float((values.get("five_hour") or {})["utilization"]), "seven_day": float((values.get("seven_day") or {})["utilization"])}
     except (KeyError, TypeError, ValueError) as exc:
         raise PollError(f"invalid usage response: {exc.__class__.__name__}") from None
+    resets = {}
+    for name in ("five_hour", "seven_day"):
+        try:
+            stamp = _parse_rfc3339((values.get(name) or {}).get("resets_at"))
+        except (AttributeError, TypeError):
+            stamp = None  # a reset time is advisory
+        if stamp is not None:
+            resets[name] = stamp
+    if resets:
+        windows["resets_at"] = resets
+    return windows
 
 
 def _parse_rfc3339(stamp):
@@ -169,6 +180,18 @@ def _codex_usage(http, tokens):
     return http("GET", CODEX_USAGE_URL, {"Authorization": f"Bearer {tokens['access_token']}", "ChatGPT-Account-Id": tokens.get("account_id") or ""}, None)
 
 
+def _codex_reset(window, now):
+    """Epoch reset time of a Codex window: ``reset_at`` wins over ``reset_after_seconds``."""
+    try:
+        if window.get("reset_at") is not None:
+            return float(window["reset_at"])
+        if window.get("reset_after_seconds") is not None:
+            return float(now) + float(window["reset_after_seconds"])
+    except (TypeError, ValueError):
+        pass  # a reset time is advisory
+    return None
+
+
 def codex_window(home, http, now):
     path = Path(home) / "auth.json"
     data = _read_json(path)
@@ -188,6 +211,7 @@ def codex_window(home, http, now):
         raise PollError(f"usage endpoint returned {status}")
     values = (_json(body).get("rate_limit") or {})
     windows = {}
+    resets = {}
     # Codex does not guarantee that “primary” means five hours or that a
     # secondary window exists. The current Pro payload exposes only a
     # 604800-second weekly primary window.
@@ -209,8 +233,13 @@ def codex_window(home, http, now):
         else:
             continue
         windows[name] = used
+        reset = _codex_reset(window, now)
+        if reset is not None:
+            resets[name] = reset
     if "seven_day" not in windows:
         raise PollError("invalid usage response: missing weekly window")
+    if resets:
+        windows["resets_at"] = resets
     return windows
 
 

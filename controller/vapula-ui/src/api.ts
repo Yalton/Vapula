@@ -25,7 +25,9 @@ export type RepoBeads = {
 export type Thread = {
   id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
-  instruction: string | null; state: string; reason: string; pr_number: number | null; pr_url: string | null;
+  instruction: string | null; state: string; reason: string;
+  /** A usage-wait thread's expected restart (UTC ISO); empty when unknown. */
+  resume_at?: string | null; pr_number: number | null; pr_url: string | null;
   followups: number; repo_created: boolean; created_at: string; updated_at: string; readonly: boolean;
   planner: string; bead_seq: number; beads: Bead[]; bead_plans?: BeadPlan[];
   /** The job API client that submitted this thread; null for the owner's own. */

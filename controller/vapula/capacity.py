@@ -19,6 +19,12 @@ from fleet import broker_client, subscription, usage
 
 USAGE_STEP = 5  # a gate reason shows usage to this many percent, so a poll rewrites it only per step
 LOCAL_SLOT_WAIT = "waiting for a free model slot"
+USAGE_RECHECK_SECONDS = 900  # how often a usage pause re-reads usage when no reset time is known
+
+
+def _number(value):
+    """A finite real int or float (bool is not a number here)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 class CapacityUnavailable(RuntimeError):
@@ -122,9 +128,42 @@ class Capacity:
     @staticmethod
     def _measured(window, provider="claude"):
         required = ("seven_day",) if provider == "codex" else ("five_hour", "seven_day")
-        return isinstance(window, dict) and all(
-            isinstance(window.get(key), (int, float)) and not isinstance(window.get(key), bool)
-            and math.isfinite(window[key]) for key in required)
+        return isinstance(window, dict) and all(_number(window.get(key)) for key in required)
+
+    def _provider_clears_at(self, provider, window, gate):
+        """Epoch seconds when every window blocking *provider* has reset, or None.
+
+        Codex's five_hour is optional and admission ignores it, but a full one still makes Codex
+        refuse, so it blocks here whenever it is reported."""
+        if not self._measured(window, provider):
+            return None
+        resets = window.get("resets_at")
+        resets = resets if isinstance(resets, dict) else {}
+        times = []
+        for key in ("five_hour", "seven_day"):  # _measured guarantees each provider's required ones
+            if not _number(window.get(key)) or window[key] < gate:
+                continue
+            value = resets.get(key)
+            if not _number(value):
+                return None
+            times.append(float(value))
+        return max(times) if times else None
+
+    def blocked_until(self, contact):
+        """Epoch seconds when this frontier contact is no longer blocked by usage, or None.
+
+        None when the contact is local, not blocked, or a blocking window has no reset time.
+        A contact without a fixed provider clears when the earlier provider does.
+        """
+        if contact.tier in usage.LOCAL_TIERS:
+            return None
+        used, error = self._usage()
+        if error:
+            return None
+        gate = self._gate()
+        providers = (contact.provider,) if contact.provider else usage.PROVIDERS
+        times = [self._provider_clears_at(name, used.get(name), gate) for name in providers]
+        return None if any(t is None for t in times) else min(times)
 
     def decide(self, contact):
         if contact.tier in usage.LOCAL_TIERS:

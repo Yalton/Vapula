@@ -77,6 +77,7 @@ summary::-webkit-details-marker { display: none; }
 .state-stopping { background: var(--pill-bad-bg); color: var(--pill-bad-ink); }
 .state-leading { background: var(--pill-lead-bg); color: var(--pill-lead-ink); }
 .state-final-review { background: var(--pill-active-bg); color: var(--pill-active-ink); }
+.state-usage-wait { background: var(--pill-wait-bg); color: var(--pill-wait-ink); }
 .state-needs-you { background: var(--pill-wait-bg); color: var(--pill-wait-ink); }
 
 /* Piece graph boxes: the state-pill palette, on the app's surface. */

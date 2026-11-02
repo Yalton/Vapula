@@ -9,7 +9,9 @@ const input = "w-full rounded-xl border border-white/10 bg-(--surface-input) px-
 
 const titleOf = (t: Thread) => (t.instruction ?? "").split("\n")[0];
 /** "needs-you" reads "needs you"; direct thread states use underscores, team job states hyphens. */
-export function stateLabel(state: string) { return state.replace(/[-_]/g, " "); }
+export function stateLabel(state: string) {
+  return state === "usage-wait" ? "waiting for usage reset" : state.replace(/[-_]/g, " ");
+}
 
 /** The first selected repository is the job's main checkout; the rest extend its scope. */
 function RepoChoice({ chosen, onChosen, onBusyChange, error, onAuthLost, maxRepos }: { chosen: string[];

@@ -269,8 +269,12 @@ def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url:
 
 
 def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
-            source: str | None = None) -> tuple[Path, str]:
-    """Controller-only clone; the worker sees a usable repo with no credential."""
+            source: str | None = None, fetch_ref: str | None = None) -> tuple[Path, str]:
+    """Controller-only clone; the worker sees a usable repo with no credential.
+
+    *fetch_ref* names a ref outside the default refspec (a WIP ref) to fetch
+    from origin first, so a *source* SHA that only it reaches can be checked out.
+    """
     workspace = Path(workdir)
     if workspace.exists():
         try:
@@ -298,6 +302,8 @@ def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
     # SHA and must retain that exact source instead.
     if source and not source.startswith("origin/") and not all(char in "0123456789abcdef" for char in source.lower()):
         source_ref = f"origin/{source}"
+    if fetch_ref is not None:
+        _git(workspace, "fetch", "origin", fetch_ref, token=token, remote_url=clean_url)
     _git(workspace, "checkout", "-B", branch, source_ref)
     with (workspace / ".git" / "info" / "exclude").open("a") as exclude:
         exclude.write(f"\n/{TOOL_CACHE}/\n")
@@ -336,15 +342,26 @@ def make_writable(workspace: str | Path) -> None:
     root.chmod(root.stat().st_mode | 0o200)
 
 
-def publish(candidate: Candidate, branch: str, message: str, *, token: str) -> str:
-    """Commit uncommitted work and non-force push *branch*; return pushed SHA."""
-    _stage_evidence(candidate.workspace)
-    status = _git(candidate.workspace, "status", "--porcelain=v1").stdout.strip()
-    if status:
-        _git(candidate.workspace, "add", "-A")
-        _git(candidate.workspace, "commit", "-m", message)
-    _git(candidate.workspace, "push", "origin", f"HEAD:{branch}", token=token)
-    return _git(candidate.workspace, "rev-parse", "HEAD").stdout.strip()
+def wip_ref(thread_id: str, attempt_id: int) -> str:
+    """The hidden ref that holds a paused attempt's work; no branch, so no CI."""
+    return f"refs/vapula/wip/{thread_id}/{attempt_id}"
+
+
+def save_wip(workspace: Path, ref: str, message: str, *, token: str, remote_url: str) -> str:
+    """Commit everything in a controller-owned *workspace* and force-push it to *ref*.
+
+    The commit is allowed to be empty so a paused attempt with no changes still
+    records a ref at its starting point.  Returns the pushed SHA.
+    """
+    _stage_evidence(workspace)
+    _git(workspace, "add", "-A")
+    _git(workspace, "commit", "--allow-empty", "-m", message)
+    sha = _git(workspace, "rev-parse", "HEAD").stdout.strip()
+    try:
+        _git(workspace, "push", "--force", remote_url, f"{sha}:{ref}", token=token, remote_url=remote_url)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"could not save work to {ref}: {exc.stderr.strip()}") from exc
+    return sha
 
 
 def _stage_evidence(workspace: Path) -> None:

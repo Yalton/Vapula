@@ -70,6 +70,62 @@ class CapacityTests(unittest.TestCase):
                              [{"id": 0, "is_processing": False}])
         request.assert_called_once_with("http://llmhost:8080/slots?model=ornith-1.5-q4", timeout=2)
 
+    def test_blocked_until_is_latest_blocking_window_reset(self):
+        window = {"five_hour": 95, "seven_day": 80, "resets_at": {"five_hour": 100.0, "seven_day": 500.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": {"state": "ok", "window": window}, "codex": LOW},
+                                threshold=lambda: 70)
+        self.assertEqual(cap.blocked_until(contact("frontier", "claude")), 500.0)
+
+    def test_blocked_until_ignores_windows_under_gate(self):
+        window = {"five_hour": 95, "seven_day": 10, "resets_at": {"five_hour": 100.0, "seven_day": 500.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": {"state": "ok", "window": window}, "codex": LOW},
+                                threshold=lambda: 70)
+        self.assertEqual(cap.blocked_until(contact("frontier", "claude")), 100.0)
+
+    def test_blocked_until_none_without_reset_times(self):
+        for resets in ({}, {"seven_day": 500.0}, {"five_hour": float("nan")}):
+            with self.subTest(resets=resets):
+                window = {"five_hour": 95, "seven_day": 10, "resets_at": resets}
+                cap = capacity.Capacity(status=lambda: {"claude": {"state": "ok", "window": window}, "codex": LOW})
+                self.assertIsNone(cap.blocked_until(contact("frontier", "claude")))
+        self.assertIsNone(capacity.Capacity(status=lambda: {"claude": HIGH, "codex": LOW}
+                                            ).blocked_until(contact("frontier", "claude")))
+
+    def test_blocked_until_none_when_available(self):
+        cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": LOW})
+        self.assertIsNone(cap.blocked_until(contact("frontier", "claude")))
+        self.assertIsNone(cap.blocked_until(contact("local")))
+
+    def test_blocked_until_codex_uses_weekly_only(self):
+        window = {"seven_day": 92.0, "resets_at": {"seven_day": 900.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": {"state": "ok", "window": window}})
+        self.assertEqual(cap.blocked_until(contact("frontier", "codex")), 900.0)
+
+    def test_blocked_until_codex_waits_for_a_full_five_hour_window(self):
+        window = {"five_hour": 100, "seven_day": 40, "resets_at": {"five_hour": 1234.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": {"state": "ok", "window": window}},
+                                threshold=lambda: 70)
+        self.assertEqual(cap.decide(contact("frontier", "codex")), ("codex", ""))  # admission unchanged
+        self.assertEqual(cap.blocked_until(contact("frontier", "codex")), 1234.0)
+        weekly_only = {"seven_day": 40, "resets_at": {"five_hour": 1234.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": {"state": "ok", "window": weekly_only}},
+                                threshold=lambda: 70)
+        self.assertIsNone(cap.blocked_until(contact("frontier", "codex")))
+
+    def test_blocked_until_codex_waits_for_the_later_of_both_windows(self):
+        window = {"five_hour": 100, "seven_day": 95, "resets_at": {"five_hour": 1234.0, "seven_day": 900.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": {"state": "ok", "window": window}},
+                                threshold=lambda: 70)
+        self.assertEqual(cap.blocked_until(contact("frontier", "codex")), 1234.0)
+
+    def test_blocked_until_auto_is_earliest_provider_and_none_if_one_is_free(self):
+        def blocked(reset):
+            return {"state": "ok", "window": {"five_hour": 95, "seven_day": 95, "resets_at": {"five_hour": reset, "seven_day": reset}}}
+        both = capacity.Capacity(status=lambda: {"claude": blocked(700.0), "codex": blocked(300.0)})
+        self.assertEqual(both.blocked_until(contact("frontier")), 300.0)
+        one_free = capacity.Capacity(status=lambda: {"claude": blocked(700.0), "codex": LOW})
+        self.assertIsNone(one_free.blocked_until(contact("frontier")))
+
     def test_local_needs_no_usage(self):
         cap = capacity.Capacity(status=lambda: (_ for _ in ()).throw(AssertionError("no call")))
         self.assertEqual(cap.decide(contact("local")), ("local", ""))

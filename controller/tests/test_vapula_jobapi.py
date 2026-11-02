@@ -268,7 +268,7 @@ class JobApiTests(unittest.TestCase):
             "id": row["id"], "state": "queued", "reason": "", "held": False, "contact": "local",
             "repo": "yalt/lab", "repo_url": "https://repo.example/yalt/lab", "pr_number": None, "pr_url": None,
             "pr_state": None, "prs": [], "branch": None, "summary": None, "client_ref": "ticket-7", "created_at": row["created_at"], "updated_at": row["updated_at"],
-            "done": False, "outcome": None, "url": f"http://devhost:8800/?contact=local&thread={row['id']}"})
+            "done": False, "outcome": None, "resume_at": None, "url": f"http://devhost:8800/?contact=local&thread={row['id']}"})
         self.assertNotIn("callback_url", job)
 
     def test_the_ui_sees_which_client_made_a_thread(self):
@@ -672,6 +672,29 @@ class JobApiTests(unittest.TestCase):
         row = {"id": "d-1", "contact": "local", "state": "merged", "followups": 1, "pr_number": 9, "pr_url": "u"}
         self.assertEqual(jobs.view(row)["prs"], [{"series": 1, "pr_number": 9, "pr_url": "u", "state": "merged"}])
         self.assertEqual(jobs.view({"id": "d-1", "state": "queued"})["prs"], [])
+
+    def test_usage_wait_job_is_not_done_and_shows_its_reset_time(self):
+        _, job, _ = self.submit()
+        self.store.set_state(job["id"], "usage-wait", "usage limit", resume_at="2026-11-02T20:00:00+00:00")
+        row = self.store.thread(job["id"])
+        body = jobs.view(row)
+        self.assertEqual((body["state"], body["done"], body["outcome"]), ("usage-wait", False, None))
+        self.assertEqual(body["resume_at"], "2026-11-02T20:00:00+00:00")
+        self.assertEqual(server.public_thread(row)["resume_at"], "2026-11-02T20:00:00+00:00")
+
+    def test_leaving_usage_wait_drops_the_reset_time(self):
+        _, job, _ = self.submit()
+        self.store.set_state(job["id"], "usage-wait", "usage limit", resume_at="2026-11-02T20:00:00+00:00")
+        self.store.set_state(job["id"], "stopped", "Stopped by owner")
+        row = self.store.thread(job["id"])
+        self.assertEqual(row["resume_at"], "")
+        self.assertIsNone(jobs.view(row)["resume_at"])
+        self.assertIsNone(jobs.view({"id": "d-1", "state": "stopped", "resume_at": "stale"})["resume_at"])
+
+    def test_usage_wait_with_unknown_reset_reports_null(self):
+        _, job, _ = self.submit()
+        self.store.set_state(job["id"], "usage-wait", "usage limit", resume_at="")
+        self.assertIsNone(jobs.view(self.store.thread(job["id"]))["resume_at"])
 
     def test_link_is_relative_without_public_url(self):
         row = {"id": "d-1", "contact": "local", "state": "queued"}

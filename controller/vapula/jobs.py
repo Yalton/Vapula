@@ -42,6 +42,8 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
     stalled one (needs-you for a team job) waits for a message or a retry and
     becomes not-done again if it gets one. held: queued and waiting for room
     (usage gate, worker limit). repos and team: a team job's only.
+    resume_at: a usage-wait job's expected restart (UTC ISO), null when unknown
+    or not waiting.
     pr_number/pr_url: the current series' PR, null again once a follow-up
     starts; pr_state: that PR's open, merged or closed; prs: every PR the job
     has opened, from row["prs"] (Store.pulls). branch: where the current
@@ -70,6 +72,7 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
         "updated_at": row.get("updated_at"),
         "done": state in JOB_DONE,
         "outcome": state if state in JOB_DONE else None,
+        "resume_at": (row.get("resume_at") or None) if state == "usage-wait" else None,
         "url": thread_link(public_url, row),
     }
     if row.get("kind") == "team":

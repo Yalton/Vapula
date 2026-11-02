@@ -583,6 +583,87 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(commit, remote_sha)
         self.assertNotIn("not-in-worktree", (workspace / ".git/config").read_text())
 
+    def _wip_workspace(self):
+        bare = Path(self.tempdir.name) / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        self._git("branch", "-M", "integration")
+        self._git("remote", "add", "origin", str(bare))
+        self._git("push", "-u", "origin", "integration")
+        workspace, _ = recovery.prepare(
+            Path(self.tempdir.name) / "wip", str(bare), "fix/issue-1",
+            token="", source="origin/integration")
+        return workspace, bare
+
+    @staticmethod
+    def _remote_refs(bare, pattern):
+        out = subprocess.run(["git", "--git-dir", str(bare), "for-each-ref", "--format=%(objectname) %(refname)", pattern],
+                             check=True, text=True, capture_output=True).stdout
+        return out.splitlines()
+
+    def test_wip_ref_names_thread_and_attempt(self):
+        self.assertEqual(recovery.wip_ref("t1", 7), "refs/vapula/wip/t1/7")
+
+    def test_save_wip_pushes_dirty_tree_to_hidden_ref(self):
+        workspace, bare = self._wip_workspace()
+        heads_before = self._remote_refs(bare, "refs/heads")
+        (workspace / "paused.txt").write_text("half done\n")
+        sha = recovery.save_wip(workspace, recovery.wip_ref("t1", 7), "wip: paused",
+                                token="tok", remote_url=str(bare))
+        listed = subprocess.run(["git", "ls-remote", str(bare), "refs/vapula/wip/t1/7"],
+                                check=True, text=True, capture_output=True).stdout.split()
+        self.assertEqual(listed[0], sha)
+        shown = subprocess.run(["git", "--git-dir", str(bare), "show", f"{sha}:paused.txt"],
+                               check=True, text=True, capture_output=True).stdout
+        self.assertEqual(shown, "half done\n")
+        self.assertEqual(self._remote_refs(bare, "refs/heads"), heads_before)
+
+    def test_save_wip_twice_overwrites_ref(self):
+        workspace, bare = self._wip_workspace()
+        ref = recovery.wip_ref("t1", 7)
+        (workspace / "a.txt").write_text("one\n")
+        first = recovery.save_wip(workspace, ref, "wip", token="tok", remote_url=str(bare))
+        subprocess.run(["git", "-C", str(workspace), "reset", "--hard", "origin/integration"],
+                       check=True, capture_output=True)
+        (workspace / "b.txt").write_text("two\n")
+        second = recovery.save_wip(workspace, ref, "wip", token="tok", remote_url=str(bare))
+        self.assertNotEqual(first, second)
+        self.assertEqual(self._remote_refs(bare, "refs/vapula/wip"), [f"{second} {ref}"])
+
+    def test_save_wip_with_no_changes_records_the_starting_point(self):
+        workspace, bare = self._wip_workspace()
+        sha = recovery.save_wip(workspace, recovery.wip_ref("t2", 1), "wip",
+                                token="tok", remote_url=str(bare))
+        self.assertEqual(self._remote_refs(bare, "refs/vapula/wip"), [f"{sha} refs/vapula/wip/t2/1"])
+
+    def test_save_wip_refused_raises(self):
+        workspace, _ = self._wip_workspace()
+        (workspace / "x.txt").write_text("x\n")
+        missing = str(Path(self.tempdir.name) / "nope.git")
+        with self.assertRaises(RuntimeError):
+            recovery.save_wip(workspace, recovery.wip_ref("t1", 7), "wip",
+                              token="tok", remote_url=missing)
+
+    def test_prepare_from_wip_ref(self):
+        workspace, bare = self._wip_workspace()
+        (workspace / "paused.txt").write_text("half done\n")
+        ref = recovery.wip_ref("t", 1)
+        sha = recovery.save_wip(workspace, ref, "wip: paused", token="tok", remote_url=str(bare))
+        resumed, head = recovery.prepare(Path(self.tempdir.name) / "resumed", str(bare), "fix/issue-1",
+                                         token="tok", source=sha, fetch_ref=ref)
+        self.assertEqual(head, sha)
+        branch = subprocess.run(["git", "-C", str(resumed), "symbolic-ref", "--short", "HEAD"],
+                                check=True, text=True, capture_output=True).stdout.strip()
+        self.assertEqual(branch, "fix/issue-1")
+        self.assertEqual((resumed / "paused.txt").read_text(), "half done\n")
+
+    def test_prepare_without_fetch_ref_cannot_reach_a_wip_only_commit(self):
+        workspace, bare = self._wip_workspace()
+        (workspace / "paused.txt").write_text("half done\n")
+        sha = recovery.save_wip(workspace, recovery.wip_ref("t", 1), "wip", token="tok", remote_url=str(bare))
+        with self.assertRaises(subprocess.CalledProcessError):
+            recovery.prepare(Path(self.tempdir.name) / "resumed", str(bare), "fix/issue-1",
+                             token="tok", source=sha)
+
     @needs_worker_image
     def test_verifier_never_inherits_controller_token(self):
         candidate = recovery.Candidate(self.repo, "head", True, "candidate")
