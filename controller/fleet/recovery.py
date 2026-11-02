@@ -336,15 +336,26 @@ def make_writable(workspace: str | Path) -> None:
     root.chmod(root.stat().st_mode | 0o200)
 
 
-def publish(candidate: Candidate, branch: str, message: str, *, token: str) -> str:
-    """Commit uncommitted work and non-force push *branch*; return pushed SHA."""
-    _stage_evidence(candidate.workspace)
-    status = _git(candidate.workspace, "status", "--porcelain=v1").stdout.strip()
-    if status:
-        _git(candidate.workspace, "add", "-A")
-        _git(candidate.workspace, "commit", "-m", message)
-    _git(candidate.workspace, "push", "origin", f"HEAD:{branch}", token=token)
-    return _git(candidate.workspace, "rev-parse", "HEAD").stdout.strip()
+def wip_ref(thread_id: str, attempt_id: int) -> str:
+    """The hidden ref that holds a paused attempt's work; no branch, so no CI."""
+    return f"refs/vapula/wip/{thread_id}/{attempt_id}"
+
+
+def save_wip(workspace: Path, ref: str, message: str, *, token: str, remote_url: str) -> str:
+    """Commit everything in a controller-owned *workspace* and force-push it to *ref*.
+
+    The commit is allowed to be empty so a paused attempt with no changes still
+    records a ref at its starting point.  Returns the pushed SHA.
+    """
+    _stage_evidence(workspace)
+    _git(workspace, "add", "-A")
+    _git(workspace, "commit", "--allow-empty", "-m", message)
+    sha = _git(workspace, "rev-parse", "HEAD").stdout.strip()
+    try:
+        _git(workspace, "push", "--force", remote_url, f"{sha}:{ref}", token=token, remote_url=remote_url)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"could not save work to {ref}: {exc.stderr.strip()}") from exc
+    return sha
 
 
 def _stage_evidence(workspace: Path) -> None:
