@@ -133,6 +133,37 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(body["state"], "queued")
         self.assertTrue(self.wake.is_set())
 
+    def test_a_direct_thread_takes_a_usage_gate_override_at_submit_and_later(self):
+        status, body = self.json("POST", "/api/contacts/local/threads",
+                                 {"repo": "o/r", "instruction": "do X", "past_usage_gate": "on"})
+        self.assertEqual(status, 201)
+        self.assertEqual(body["past_usage_gate"], "on")
+        tid = body["id"]
+        self.assertEqual(self.store.thread(tid)["past_gate"], "on")
+        status, body = self.json("GET", f"/api/threads/{tid}")
+        self.assertEqual((body["past_usage_gate"], body["agent_past_usage_gate"]), ("on", False))
+        self.wake.clear()
+        status, body = self.json("PUT", f"/api/threads/{tid}/usage-gate", {"past_usage_gate": "off"})
+        self.assertEqual((status, body["past_usage_gate"]), (200, "off"))
+        self.assertEqual(self.store.thread(tid)["past_gate"], "off")
+        self.assertTrue(self.wake.is_set())
+        status, body = self.json("POST", "/api/contacts/local/threads", {"repo": "o/r", "instruction": "do X"})
+        self.assertEqual(body["past_usage_gate"], "inherit")
+
+    def test_a_bad_usage_gate_override_is_refused(self):
+        status, body = self.json("POST", "/api/contacts/local/threads",
+                                 {"repo": "o/r", "instruction": "do X", "past_usage_gate": True})
+        self.assertEqual((status, body["field"]), (400, "past_usage_gate"))
+        self.assertEqual(self.store.open_direct(), [])
+        tid = self.store.create_direct("local", "o/r", "x")
+        status, body = self.json("PUT", f"/api/threads/{tid}/usage-gate", {"past_usage_gate": "maybe"})
+        self.assertEqual(status, 400)
+        status, _ = self.json("PUT", "/api/threads/d-missing/usage-gate", {"past_usage_gate": "on"})
+        self.assertEqual(status, 404)
+        team = self.store.create_team("o/r", "x", {"lead": "local", "builders": ["local"]}, ["o/r"])
+        status, _ = self.json("PUT", f"/api/threads/{team}/usage-gate", {"past_usage_gate": "on"})
+        self.assertEqual(status, 404)
+
     def test_empty_repo_creates_a_new_repo_thread(self):
         for body in ({"repo": "", "instruction": "make a calculator"}, {"instruction": "make a calculator"}):
             with self.subTest(body=body):

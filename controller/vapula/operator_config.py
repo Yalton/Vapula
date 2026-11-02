@@ -16,7 +16,8 @@ from pathlib import Path
 from vapula import config
 
 EDITABLE = {"repos", "new_repo_org", "public_url", "team", "mcp_origins", "api_clients", "coordination"}
-CLIENT_FIELDS = {"name", "contacts", "repos", "may_create_repo", "may_merge_review", "callback_hosts", "max_open_jobs"}
+CLIENT_FIELDS = {"name", "contacts", "repos", "may_create_repo", "may_merge_review", "may_pass_usage_gate",
+                 "callback_hosts", "max_open_jobs"}
 PRINCIPAL_FIELDS = {"id", "repos", "scopes", "contacts", "beads_actor"}
 
 

@@ -359,6 +359,84 @@ class UsageWaitTests(unittest.TestCase):
         self.assertEqual(thread["reason"], "codex at 7d 80% (gate 70%)")
         self.assertFalse(thread["held"])
 
+    def over_the_gate(self, seven_day=85):
+        """Real admission: codex at *seven_day*% weekly against the 70% gate, resetting at RESET."""
+        window = {"five_hour": 10, "seven_day": seven_day, "resets_at": {"seven_day": RESET}}
+        self.eng.capacity = capacity.Capacity(
+            status=lambda: {"claude": {"state": "ok", "window": {"five_hour": 1, "seven_day": 1}},
+                            "codex": {"state": "ok", "window": window}},
+            threshold=lambda: 70, clock=lambda: NOW)
+
+    def test_a_job_allowed_past_the_gate_launches_over_it(self):
+        self.over_the_gate()
+        tid = self.store.create_direct("codex", "o/r", "build it", past_gate="on")
+        _, _, start = self.launch(tid)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[2], "codex")
+
+    def test_a_job_past_the_gate_still_pauses_at_the_vendor_limit(self):
+        self.over_the_gate(seven_day=100)
+        tid = self.store.create_direct("codex", "o/r", "build it", past_gate="on")
+        _, _, start = self.launch(tid)
+        start.assert_not_called()
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["resume_at"]), ("usage-wait", iso(RESET)))
+        self.assertIn("gate 100%", thread["reason"])
+
+    def test_a_job_switched_off_waits_although_its_agent_may_pass_the_gate(self):
+        from dataclasses import replace
+        self.eng.cfg = EngineConfig((replace(CODEX, past_gate=True),), ("o/r",), "x:y", 1)
+        self.over_the_gate()
+        inherit = self.store.create_direct("codex", "o/r", "build it")
+        off = self.store.create_direct("codex", "o/r", "build it", past_gate="off")
+        _, _, start = self.launch(off)
+        start.assert_not_called()
+        self.assertEqual(self.store.thread(off)["state"], "usage-wait")
+        _, _, start = self.launch(inherit)
+        start.assert_called_once()
+
+    def test_a_job_past_the_gate_refused_just_under_100_waits_for_the_reset_and_never_stalls(self):
+        self.over_the_gate(seven_day=99)  # the vendor refuses; the poll lags or rounds below 100
+        tid, _ = self.running()
+        self.store.set_past_gate(tid, "on")
+        self.finish(tid)
+        for _ in range(4):
+            thread = self.store.thread(tid)
+            self.assertEqual((thread["state"], thread["resume_at"], thread["usage_pauses"]),
+                             ("usage-wait", iso(RESET), 0))
+            self.pause_again(tid)
+        self.assertEqual(self.store.thread(tid)["state"], "usage-wait")
+
+    def test_a_job_past_the_gate_refused_without_a_reset_time_rechecks_later(self):
+        self.over_the_gate(seven_day=99)
+        self.eng.capacity._status = lambda: {
+            "claude": {"state": "ok", "window": {"five_hour": 1, "seven_day": 1}},
+            "codex": {"state": "ok", "window": {"five_hour": 10, "seven_day": 99}}}
+        tid, _ = self.running()
+        self.store.set_past_gate(tid, "on")
+        self.finish(tid)
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["resume_at"], thread["usage_pauses"]),
+                         ("usage-wait", iso(NOW + capacity.USAGE_RECHECK_SECONDS), 0))
+
+    def test_a_job_past_the_gate_refused_under_the_fleet_gate_still_counts(self):
+        self.over_the_gate(seven_day=20)
+        tid, _ = self.running()
+        self.store.set_past_gate(tid, "on")
+        self.finish(tid)
+        self.assertEqual(self.store.thread(tid)["usage_pauses"], 1)
+
+    def test_turning_the_override_on_rechecks_a_waiting_job_now(self):
+        self.over_the_gate()
+        tid = self.store.create_direct("codex", "o/r", "build it")
+        self.launch(tid)
+        self.assertEqual(self.store.thread(tid)["resume_at"], iso(RESET))
+        self.store.set_past_gate(tid, "on")
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["past_gate"], thread["resume_at"]), ("on", ""))
+        self.eng.step(thread)
+        self.assertEqual(self.store.thread(tid)["state"], "queued")
+
     def test_gate_refusal_without_reset_time_stays_held(self):
         self.cap.decide.return_value = (None, "broker unavailable (connection refused)")
         self.cap.blocked_until.return_value = None
@@ -631,6 +709,43 @@ class PlannerUsageWaitTests(unittest.TestCase):
         self.cap.decide.return_value = (None, "codex at 5h 100% / 7d 40% (gate 70%)")
         self.step("ERROR")
         return first
+
+    def real_capacity(self, seven_day):
+        """Real admission: claude full, codex weekly at *seven_day*% against the 70% gate."""
+        window = {"five_hour": 10, "seven_day": seven_day, "resets_at": {"seven_day": RESET}}
+        self.cap = self.eng.capacity = capacity.Capacity(
+            status=lambda: {"claude": {"state": "ok", "window": {"five_hour": 100, "seven_day": 100}},
+                            "codex": {"state": "ok", "window": window}},
+            threshold=lambda: 70, clock=lambda: self.now)
+        return window
+
+    def test_a_past_gate_jobs_planner_plans_and_waits_only_at_the_vendor_limit(self):
+        self.store.set_past_gate(self.tid, "on")
+        window = self.real_capacity(seven_day=99)  # claude full, codex over the fleet gate
+        self.step()  # queued -> planning: past the gate, codex at 99% still admits
+        self.assertEqual(self.thread()["state"], "planning", self.thread()["reason"])
+        first = self.store.current_attempt(self.tid)
+        self.assertEqual(first["provider"], "codex")
+        self.store.add_events(self.tid, [{"id": "planner-limit", "type": "error",
+                                          "error": "You've hit your usage limit"}])
+        self.step("ERROR")  # refused at 99%: a vendor limit, not a mystery
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["resume_at"], thread["usage_pauses"]),
+                         ("usage-wait", iso(RESET), 0), thread["reason"])
+        self.now = RESET + 1
+        window["seven_day"] = 85  # reset, still over the fleet gate: the job's allowance holds
+        self.cap.refresh()
+        self.step()  # usage-wait -> queued
+        self.assertEqual(self.thread()["state"], "queued", self.thread()["reason"])
+        self.step()  # queued -> planning again on codex
+        self.assertEqual(self.thread()["state"], "planning", self.thread()["reason"])
+        self.assertEqual(self.store.current_attempt(self.tid)["provider"], "codex")
+
+    def test_a_gated_jobs_planner_waits_at_the_fleet_gate(self):
+        self.real_capacity(seven_day=85)
+        self.step()
+        self.assertNotEqual(self.store.current_attempt(self.tid) and
+                            self.store.current_attempt(self.tid)["provider"], "codex")
 
     def test_planner_limit_error_enters_usage_wait(self):
         first = self.plan_until_limit()

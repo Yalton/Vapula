@@ -100,7 +100,10 @@ class Capacity:
         self._slot_reservations[key] = self._slot_reservations.get(key, 0) + 1
         return None
 
-    def _gate(self):
+    def _gate(self, contact=None):
+        """The usage gate for *contact*: the vendor limit when it is allowed past the gate."""
+        if contact is not None and contact.past_gate:
+            return usage.VENDOR_LIMIT
         value = self._threshold() if self._threshold is not None else None
         return usage.THRESHOLD if value is None else float(value)
 
@@ -149,6 +152,18 @@ class Capacity:
             times.append(float(value))
         return max(times) if times else None
 
+    def over_fleet_gate(self, provider):
+        """True when a measured window of *provider* is at or over the fleet usage gate.
+
+        A contact past the gate is admitted until 100%, so a vendor refusal just under 100
+        (rounding, poll lag) reads as available; a window over the fleet gate makes it plausible."""
+        used, error = self._usage()
+        window = used.get(provider) if not error else None
+        if not self._measured(window, provider):
+            return False
+        gate = self._gate()
+        return any(_number(window.get(key)) and window[key] >= gate for key in ("five_hour", "seven_day"))
+
     def blocked_until(self, contact):
         """Epoch seconds when this frontier contact is no longer blocked by usage, or None.
 
@@ -160,7 +175,7 @@ class Capacity:
         used, error = self._usage()
         if error:
             return None
-        gate = self._gate()
+        gate = self._gate(contact)
         providers = (contact.provider,) if contact.provider else usage.PROVIDERS
         times = [self._provider_clears_at(name, used.get(name), gate) for name in providers]
         return None if any(t is None for t in times) else min(times)
@@ -171,7 +186,7 @@ class Capacity:
         used, error = self._usage()
         if error:
             return None, error
-        gate = self._gate()
+        gate = self._gate(contact)
         if contact.provider:
             window = used.get(contact.provider)
             if usage.available(contact.provider, window, gate):

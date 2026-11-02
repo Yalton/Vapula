@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS threads (
   bd_parent TEXT NOT NULL DEFAULT '', bd_closed INTEGER NOT NULL DEFAULT 0,
   epic_mode INTEGER NOT NULL DEFAULT 0, standing_team_id TEXT NOT NULL DEFAULT '',
   context_json TEXT NOT NULL DEFAULT '[]', completion_summary TEXT NOT NULL DEFAULT '',
+  past_gate TEXT NOT NULL DEFAULT 'inherit',
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS team_specs (
   thread_id TEXT PRIMARY KEY, docs_json TEXT NOT NULL,
@@ -233,7 +234,9 @@ MIGRATIONS = {
                 # usage-wait: when (UTC ISO) to re-check usage and resume; '' = unknown, check now.
                 "resume_at": "TEXT NOT NULL DEFAULT ''",
                 # Consecutive usage-limit pauses while usage read as available; the third stalls the thread.
-                "usage_pauses": "INTEGER NOT NULL DEFAULT 0"},
+                "usage_pauses": "INTEGER NOT NULL DEFAULT 0",
+                # A direct job's "allowed past the usage gate": 'inherit' its agent's setting, 'on' or 'off'.
+                "past_gate": "TEXT NOT NULL DEFAULT 'inherit'"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # Written before each OpenCode prompt submission so a new process can observe,

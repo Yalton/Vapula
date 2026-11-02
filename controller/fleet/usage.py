@@ -7,6 +7,14 @@ PROVIDERS = ("claude", "codex")
 # Ticket tiers (and settings providers) that run OpenCode on a fleet endpoint: never usage-gated.
 LOCAL_TIERS = ("local",)
 THRESHOLD = float(os.environ.get("FLEET_USAGE_THRESHOLD", "70"))
+# Work allowed past the usage gate (an agent's past_usage_gate, or a job's override) runs until the
+# vendor itself refuses: a window at 100% blocks it, anything under admits it.
+VENDOR_LIMIT = 100.0
+
+
+def gate(past_gate, threshold=None):
+    """The threshold for work that is (or is not) allowed past the usage gate."""
+    return VENDOR_LIMIT if past_gate else threshold
 
 
 def available(name, window, threshold=None):

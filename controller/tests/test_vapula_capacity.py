@@ -70,6 +70,34 @@ class CapacityTests(unittest.TestCase):
                              [{"id": 0, "is_processing": False}])
         request.assert_called_once_with("http://llmhost:8080/slots?model=ornith-1.5-q4", timeout=2)
 
+    def test_a_contact_past_the_gate_runs_until_the_vendor_limit(self):
+        from dataclasses import replace
+        window = {"five_hour": 95, "seven_day": 90, "resets_at": {"five_hour": 100.0, "seven_day": 500.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": {"state": "ok", "window": window}, "codex": LOW},
+                                threshold=lambda: 70)
+        gated = contact("frontier", "claude")
+        past = replace(gated, past_gate=True)
+        self.assertIsNone(cap.decide(gated)[0])
+        self.assertEqual(cap.blocked_until(gated), 500.0)
+        self.assertEqual(cap.decide(past), ("claude", ""))
+        self.assertIsNone(cap.blocked_until(past))
+        window["seven_day"] = 100
+        cap.refresh()
+        provider, reason = cap.decide(past)
+        self.assertIsNone(provider)
+        self.assertIn("gate 100%", reason)
+        self.assertEqual(cap.blocked_until(past), 500.0)
+
+    def test_an_auto_contact_past_the_gate_takes_a_provider_over_the_gate(self):
+        from dataclasses import replace
+        over = {"state": "ok", "window": {"five_hour": 10, "seven_day": 85}}
+        cap = capacity.Capacity(status=lambda: {"claude": over, "codex": over}, threshold=lambda: 70)
+        auto = contact("frontier")
+        self.assertIsNone(cap.decide(auto)[0])
+        self.assertEqual(cap.decide(replace(auto, past_gate=True))[0], "claude")
+        # Past the gate, a measured window under 100% never sends the job to the local fallback.
+        self.assertEqual(cap.decide(replace(auto_fallback(), past_gate=True))[0], "claude")
+
     def test_blocked_until_is_latest_blocking_window_reset(self):
         window = {"five_hour": 95, "seven_day": 80, "resets_at": {"five_hour": 100.0, "seven_day": 500.0}}
         cap = capacity.Capacity(status=lambda: {"claude": {"state": "ok", "window": window}, "codex": LOW},

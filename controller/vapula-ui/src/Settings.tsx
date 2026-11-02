@@ -13,7 +13,7 @@ const LOCAL_PROVIDERS: string[] = ["local"];
 const isLocal = (provider: string): provider is LocalProvider => LOCAL_PROVIDERS.includes(provider);
 const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
-  "engine.fallback_model", "modes", "archived"];
+  "engine.fallback_model", "modes", "archived", "past_usage_gate"];
 const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.usage_threshold", "fleet.local_endpoint"];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", other: "Other configuration" } as const;
@@ -433,6 +433,15 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             listing={models[draft.engine.provider as ModelProvider]}
             error={<FieldMessage error={error} field={at("engine.model")} name="model" />}
             onChange={(value) => update({ engine: { ...draft.engine, model: value } })} />}
+        {!isLocal(draft.engine.provider) && <div>
+          <label className="flex items-center gap-2 text-sm text-slate-200">
+            <input type="checkbox" checked={Boolean(draft.past_usage_gate)}
+              onChange={(e) => update({ past_usage_gate: e.target.checked })} />
+            Allowed past the usage gate
+          </label>
+          <p className="mt-1 text-xs text-slate-500">Its jobs keep running above the fleet usage gate until the vendor refuses. A job can override this.</p>
+          <FieldMessage error={error} field={at("past_usage_gate")} name="past_usage_gate" />
+        </div>}
         <fieldset>
           <legend className={label}>Works on</legend>
           <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">

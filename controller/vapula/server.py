@@ -133,6 +133,7 @@ def public_thread(row):
     data["planner"] = row.get("planner", "")
     data["bead_seq"] = row.get("bead_seq", 0)
     data["api_client"] = row.get("api_client") or None
+    data["past_usage_gate"] = row.get("past_gate") or "inherit"
     data["beads"] = []
     return data
 
@@ -289,6 +290,7 @@ class App(job_api.JobApiRoutes):
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)", self._thread),
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)/screenshots/([0-9]+)", self._screenshot),
             ("PUT", r"/api/threads/([A-Za-z0-9_.-]+)/team", self._change_team),
+            ("PUT", r"/api/threads/([A-Za-z0-9_.-]+)/usage-gate", self._set_usage_gate),
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)/events", self._events),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/messages", self._message),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/agent-messages", self._agent_message),
@@ -1131,7 +1133,8 @@ class App(job_api.JobApiRoutes):
                                  "modes": list(c.modes), "handle": c.handle or c.id,
                                  "avatar": f"/avatars/{c.avatar}" if c.avatar else "",
                                  "engine": c.engine, "archived": c.archived,
-                                 "fallback_model": c.fallback_model, "engine_model": c.engine_model}
+                                 "fallback_model": c.fallback_model, "engine_model": c.engine_model,
+                                 "past_usage_gate": c.past_gate}
                                 for c in self.cfg.all_contacts])
 
     def _alerts(self, payload=None, query=None):
@@ -1233,13 +1236,27 @@ class App(job_api.JobApiRoutes):
         ]} for r in rows])
 
     def _create(self, contact_id, payload=None, query=None):
+        past_gate = self._past_gate_input(payload)
         checked = self._direct_task(contact_id, payload)
         if not isinstance(checked[1], str):
             return checked  # an error response
         repo, instruction = checked
-        tid = self.store.create_direct(contact_id, repo, instruction)
+        tid = self.store.create_direct(contact_id, repo, instruction, past_gate=past_gate)
         self.wake.set()
         return self._json(201, public_thread(self.store.thread(tid)))
+
+    def _set_usage_gate(self, thread_id, payload=None, query=None):
+        """Change a direct job's "allowed past the usage gate" override from its page."""
+        with self.engine.lock:
+            row = self.store.thread(thread_id)
+            if row is None or row["kind"] != "direct":
+                return self._json(404, {"error": "no such direct thread"})
+            payload = payload if isinstance(payload, dict) else {}
+            if "past_usage_gate" not in payload:
+                raise BadInput("past_usage_gate", "past_usage_gate is required.")
+            self.store.set_past_gate(thread_id, self._past_gate_input(payload))
+        self.wake.set()
+        return self._json(200, self._thread_data(self.store.thread(thread_id)))
 
     # -- team jobs (chats start from a contact; team jobs from these routes)
     def _resolve_repository(self, payload=None, query=None):
@@ -1713,6 +1730,14 @@ class App(job_api.JobApiRoutes):
             return self._json(400, {"error": "instruction must be 1-8000 characters"})
         return repo, instruction
 
+    @staticmethod
+    def _past_gate_input(payload):
+        """A direct job's past_usage_gate: inherit (default), on or off; anything else is refused."""
+        value = payload.get("past_usage_gate", "inherit") if isinstance(payload, dict) else "inherit"
+        if not isinstance(value, str) or value not in config.PAST_GATE:
+            raise BadInput("past_usage_gate", "past_usage_gate must be inherit, on or off.")
+        return value
+
     def _thread(self, thread_id, payload=None, query=None):
         row = self.store.thread(thread_id)
         if row is None:
@@ -1736,6 +1761,10 @@ class App(job_api.JobApiRoutes):
         # A team job runs many attempts at once; its pieces and reviews say what each is doing.
         attempt = self.store.current_attempt(row["id"]) if row.get("kind") == "direct" else None
         data["model"] = attempt["model"] if attempt else ""
+        if row.get("kind") == "direct":
+            # What "inherit" means for this job: its agent's own usage gate setting.
+            agent = self.cfg.contact(row["contact"])
+            data["agent_past_usage_gate"] = bool(agent and agent.past_gate)
         data["stage"] = attempt["stage"] if attempt else ""
         data["verify_command"] = self._verify_command(row, attempt)
         try:

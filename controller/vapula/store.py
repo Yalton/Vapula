@@ -25,7 +25,7 @@ from pathlib import Path
 
 from fleet.opencode_config import TEAM_MCP_NAME, TEAM_TOOLS
 from vapula import pieces as pieces_mod, store_schema
-from vapula.config import TEAM_LIMITS
+from vapula.config import PAST_GATE, TEAM_LIMITS
 
 FINAL = {"merged", "stalled", "failed", "stopped"}
 TEAM_FINISHED = {"merged", "failed", "stopping", "stopped"}  # rejects new owner work
@@ -915,20 +915,33 @@ class Store:
                         at, at + 120))
             return "created", thread_id
 
-    def create_direct(self, contact, repo, instruction, *, api_client="", client_ref="", callback_url=""):
+    def create_direct(self, contact, repo, instruction, *, api_client="", client_ref="", callback_url="",
+                      past_gate="inherit"):
         with closing(self._connect()) as db, db:
-            return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url)
+            return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url,
+                                       past_gate)
 
-    def _insert_direct(self, db, contact, repo, instruction, api_client, client_ref, callback_url):
+    def _insert_direct(self, db, contact, repo, instruction, api_client, client_ref, callback_url,
+                       past_gate="inherit"):
+        if past_gate not in PAST_GATE:
+            raise ValueError(f"past_gate must be one of {', '.join(PAST_GATE)}")
         tid = f"d-{secrets.token_hex(6)}"
         v, at = self._bump(db), now()
         db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, api_client,"
-                   " client_ref, callback_url, created_at, updated_at, version)"
-                   " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
-                   (tid, contact, repo, instruction, api_client, client_ref, callback_url, at, at, v))
+                   " client_ref, callback_url, past_gate, created_at, updated_at, version)"
+                   " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+                   (tid, contact, repo, instruction, api_client, client_ref, callback_url, past_gate, at, at, v))
         return tid
 
-    def create_job(self, api_client, client_ref, contact, repo, instruction, callback_url="", max_open=None):
+    def set_past_gate(self, thread_id, value):
+        """A job's usage gate override. A job waiting for usage checks again on the next tick."""
+        if value not in PAST_GATE:
+            raise ValueError(f"past_gate must be one of {', '.join(PAST_GATE)}")
+        self._touch(thread_id, "past_gate = ?, resume_at = CASE WHEN state = 'usage-wait' THEN '' ELSE resume_at END",
+                    (value,))
+
+    def create_job(self, api_client, client_ref, contact, repo, instruction, callback_url="", max_open=None,
+                   past_gate="inherit"):
         """A direct thread for an API client: (id, True), or (existing id, False) when
         the client already has a job under *client_ref*. Raises JobLimit when the
         client already has *max_open* jobs that are not done.
@@ -941,7 +954,8 @@ class Store:
             existing = self._claim_job(db, api_client, client_ref, max_open)
             if existing is not None:
                 return existing, False
-            return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url), True
+            return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url,
+                                       past_gate), True
 
     @staticmethod
     def _claim_job(db, api_client, client_ref, max_open):

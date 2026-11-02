@@ -53,6 +53,11 @@ COORD_SCOPES = {"register", "discover", "message", "message:any-repo", "beads:cl
 # mailed by, any other such session by session id whatever repository either is in (or with none).
 
 
+# A job's "allowed past the usage gate" override (threads.past_gate): inherit the agent's
+# setting, or on / off whatever the agent says (vapula.agents.job_contact).
+PAST_GATE = ("inherit", "on", "off")
+
+
 class ConfigError(ValueError):
     pass
 
@@ -72,6 +77,9 @@ class Contact:
     local_fallback: bool = False  # Auto agents only; used after both frontier usage windows exceed the gate
     fallback_model: str = ""  # Shown before a team starts so the owner can see model overlap.
     engine_model: str = ""  # The configured model id for a pinned or local agent.
+    # Allowed past the usage gate: admitted until a window reaches the vendor limit (100%), not the
+    # fleet threshold. The agent's setting, or a job's override (vapula.agents.job_contact).
+    past_gate: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,6 +100,9 @@ class ApiClient:
     # Team jobs may ask Vapula to merge their review pull request once the final review
     # approves and CI passes (merge_review); off unless the owner grants it.
     may_merge_review: bool = False
+    # Direct jobs may set past_usage_gate "on" (run past the fleet usage gate); off unless the
+    # owner grants it. "off" and "inherit" need no grant: they never spend more usage.
+    may_pass_usage_gate: bool = False
 
     def may_use_repo(self, repo):
         return any(fnmatchcase(repo, pattern) for pattern in self.repos)
@@ -242,6 +253,9 @@ def _api_client(raw, contact_ids) -> ApiClient:
     may_merge = raw.get("may_merge_review", False)
     if not isinstance(may_merge, bool):
         raise ConfigError(f"api client {name}: may_merge_review must be true or false")
+    may_pass_gate = raw.get("may_pass_usage_gate", False)
+    if not isinstance(may_pass_gate, bool):
+        raise ConfigError(f"api client {name}: may_pass_usage_gate must be true or false")
     hosts = raw.get("callback_hosts", [])
     if not isinstance(hosts, list) or any(not isinstance(h, str) or not HOST.match(h) for h in hosts):
         raise ConfigError(f"api client {name}: callback_hosts must be a list of lowercase host or host:port")
@@ -251,7 +265,8 @@ def _api_client(raw, contact_ids) -> ApiClient:
     cap = raw.get("max_open_jobs", MAX_OPEN_JOBS)
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
         raise ConfigError(f"api client {name}: max_open_jobs must be a positive integer")
-    return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap, may_merge)
+    return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap, may_merge,
+                     may_pass_gate)
 
 
 def _coordination(raw) -> CoordinationConfig:

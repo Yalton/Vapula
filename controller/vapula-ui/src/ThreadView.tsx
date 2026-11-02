@@ -3,7 +3,8 @@ import { EventMessage, shouldRenderEvent } from "#/components/conversation-event
 import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, ExternalLink, Gauge, LoaderCircle, MessagesSquare, RotateCcw, Square, Trash2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Activity, api, ApiError, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
+import { Activity, api, ApiError, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, PastGate, stream, Thread } from "./api";
+import { PastGateSelect } from "./NewTask";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { PieceGraph } from "./PieceGraph";
 import { ImagePreview } from "#/components/features/images/image-preview";
@@ -295,6 +296,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const [retryError, setRetryError] = useState("");
   const [chatAction, setChatAction] = useState<"stop" | "delete" | null>(null);
   const [chatActionError, setChatActionError] = useState("");
+  const [savingGate, setSavingGate] = useState(false);
+  const [gateNote, setGateNote] = useState("");
   const [disconnected, setDisconnected] = useState(false);
   // A team job's piece the timeline is narrowed to.
   const [piece, setPiece] = useState<string | null>(null);
@@ -450,6 +453,21 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       .finally(() => setRetrying(false));
   };
 
+  const changePastGate = (value: PastGate) => {
+    setSavingGate(true);
+    setChatActionError("");
+    setGateNote("");
+    const live = thread !== null && ["starting", "planning", "running"].includes(thread.state);
+    const allowed = value === "on" || (value === "inherit" && Boolean(thread?.agent_past_usage_gate));
+    api.setPastGate(threadId, value).then((t) => {
+      setThread((prev) => ({ ...prev, ...t }));
+      // A worker already running keeps its grant; the gate is checked again at the next launch.
+      if (live && !allowed) setGateNote("The running worker continues until it stops; the usage gate applies from the next attempt.");
+    })
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setChatActionError(err.message); })
+      .finally(() => setSavingGate(false));
+  };
+
   const stop = () => {
     setChatAction("stop");
     setChatActionError("");
@@ -548,6 +566,13 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
         </div>
         {thread.kind === "team" && thread.team && !["merged", "failed", "stopping", "stopped"].includes(thread.state) && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
           onSaved={(saved) => setThread((prev) => ({ ...prev, ...saved }))} />}
+        {thread.kind === "direct" && typeof agent !== "string" && agent.tier !== "local"
+          && !["merged", "failed", "stopped"].includes(thread.state) && <label className="flex items-center gap-1.5 text-xs text-slate-400" title="Whether this job may use frontier usage past the fleet usage gate">
+          <Gauge size={14} aria-hidden="true" /><span className="sr-only">Usage gate</span>
+          <PastGateSelect id="thread-usage-gate" value={thread.past_usage_gate ?? "inherit"} agentAllows={Boolean(thread.agent_past_usage_gate)}
+            onChange={changePastGate} disabled={savingGate}
+            className="max-w-48 rounded-xl border border-white/10 bg-(--surface-input) px-2 py-2 text-xs text-slate-200 outline-none focus:border-violet-300/50 disabled:opacity-50" />
+        </label>}
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
         {(thread.state === "stalled" || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you" || thread.state === "usage-wait") && <button onClick={retry} disabled={retrying} aria-label={thread.state === "usage-wait" ? "Resume now" : "Retry"} className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{thread.state === "usage-wait" ? "Resume now" : retrying ? "Retrying…" : "Retry"}</span></button>}
         {thread.kind === "direct" && !["merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null} aria-label="Stop chat" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"><Square size={13} />Stop</button>}
@@ -563,6 +588,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       {disconnected && <div className="px-5 py-2 text-sm text-amber-300">Disconnected · reconnecting</div>}
       {retryError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{retryError}</div>}
       {chatActionError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{chatActionError}</div>}
+      {gateNote && <div className="px-5 py-2 text-xs text-slate-400" role="status" data-testid="usage-gate-note">{gateNote}</div>}
       {thread.reason && <div data-testid="thread-reason" className="border-b border-amber-400/15 bg-amber-400/8 px-5 py-2 text-sm text-amber-200">{thread.reason}</div>}
       {thread.kind === "team" && ["stopping", "stopped"].includes(thread.state) &&
         <div className="border-b border-white/8 bg-(--surface-panel) px-6 py-3 text-center text-sm text-slate-400">

@@ -43,7 +43,8 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
     becomes not-done again if it gets one. held: queued and waiting for room
     (usage gate, worker limit). repos and team: a team job's only.
     resume_at: a usage-wait job's expected restart (UTC ISO), null when unknown
-    or not waiting.
+    or not waiting. past_usage_gate: a direct job's usage gate override,
+    inherit (its agent's setting), on or off.
     pr_number/pr_url: the current series' PR, null again once a follow-up
     starts; pr_state: that PR's open, merged or closed; prs: every PR the job
     has opened, from row["prs"] (Store.pulls). branch: where the current
@@ -75,6 +76,8 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
         "resume_at": (row.get("resume_at") or None) if state == "usage-wait" else None,
         "url": thread_link(public_url, row),
     }
+    if row.get("kind") == "direct":
+        body["past_usage_gate"] = row.get("past_gate") or "inherit"
     if row.get("kind") == "team":
         body.update(repos=Store.repos(row), team=Store.team(row),
                     branches=[{"name": piece["id"], "branch": piece.get("branch") or None,

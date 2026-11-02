@@ -69,6 +69,10 @@ TOOLS = [
                                                            "review pull request into the default branch (needs "
                                                            "may_merge_review)"},
          "standing_team_id": {"type": "string"},
+         "past_usage_gate": {"type": "string", "enum": ["inherit", "on", "off"],
+                             "description": "Direct jobs only: run past the fleet usage gate (on) until the "
+                                            "vendor refuses (needs may_pass_usage_gate), or not (off); "
+                                            "inherit (default) uses the agent's setting"},
          "new_repo": {"type": "boolean", "description": "Create a new repository instead of repo (needs "
                                                         "may_create_repo)"},
          "contact": {"type": "string", "description": "Agent id, within this token's contacts"},
@@ -369,7 +373,7 @@ class Server(Transport):
             instruction = f"{title}\n\n{task.strip()}"  # the engine titles the PR with the first line
         payload = {"contact": contact if contact is not None else self._contact_for(client, tier),
                    "instruction": instruction}
-        for key in ("repo", "new_repo", "merge_review", "client_ref", "callback_url"):
+        for key in ("repo", "new_repo", "merge_review", "client_ref", "callback_url", "past_usage_gate"):
             if key in arguments:
                 payload[key] = arguments[key]
         status, job = self._create(client, payload)

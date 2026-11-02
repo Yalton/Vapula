@@ -8621,6 +8621,50 @@ class PinnedDispatchTests(unittest.TestCase):
         self.assertIn("agent:claude", claim.call_args.kwargs["exclude_labels"])
         self.assertNotIn("agent:codex", claim.call_args.kwargs["exclude_labels"])
 
+    def allow_past_gate(self, *agent_ids):
+        raw = scan.FLEET_SETTINGS.to_json()
+        for agent in raw["agents"]:
+            if agent["id"] in agent_ids:
+                agent["past_usage_gate"] = True
+        patcher = patch.object(scan, "FLEET_SETTINGS", scan.fleet_settings.validate(raw))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_pin_to_an_agent_past_the_gate_runs_until_the_vendor_limit(self):
+        over = {"claude": {"five_hour": 85, "seven_day": 85}, "codex": {"seven_day": 85}}
+        full = {"claude": {"five_hour": 100, "seven_day": 85}, "codex": {"seven_day": 100}}
+        self.assertEqual(scan.pins_without_usage(over), ["agent:claude", "agent:codex", "agent:frontier"])
+        self.allow_past_gate("claude", "frontier")
+        self.assertTrue(scan.past_usage_gate(scan.FLEET_SETTINGS.agent("claude")))
+        self.assertFalse(scan.past_usage_gate(scan.FLEET_SETTINGS.agent("codex")))
+        self.assertFalse(scan.past_usage_gate(None))
+        self.assertEqual(scan.pins_without_usage(over), ["agent:codex"])
+        self.assertEqual(scan.launch_tier(self.bead("claude", "frontier"), "frontier", over), "claude")
+        self.assertEqual(scan.launch_tier(self.bead("frontier", "frontier"), "frontier", over), "claude")
+        self.assertIsNone(scan.launch_tier(self.bead("codex", "frontier"), "frontier", over))
+        self.assertIsNone(scan.launch_tier(mirror(), "frontier", over))  # unpinned: the fleet gate
+        self.assertEqual(scan.pins_without_usage(full), ["agent:claude", "agent:codex", "agent:frontier"])
+        self.assertIsNone(scan.launch_tier(self.bead("claude", "frontier"), "frontier", full))
+
+    def test_pins_past_the_gate_are_claimed_while_the_frontier_tier_is_gated(self):
+        over = {"claude": {"five_hour": 85, "seven_day": 85}, "codex": {"seven_day": 85}}
+        with patch.object(scan.beads, "ready_claim", return_value=None) as claim, patch("builtins.print"):
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=over)
+        self.assertEqual(claim.call_count, 1)  # nobody may pass the gate: no pinned pass
+        self.allow_past_gate("claude")
+        with patch.object(scan.beads, "ready_claim", return_value=None) as claim, patch("builtins.print"):
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=over)
+        first, pinned = (c.kwargs for c in claim.call_args_list)
+        self.assertIn("tier:frontier", first["exclude_labels"])
+        self.assertNotIn("tier:frontier", pinned["exclude_labels"])
+        self.assertEqual(pinned["label_pattern"], "agent:*")
+        self.assertNotIn("agent:claude", pinned["exclude_labels"])
+        self.assertIn("agent:codex", pinned["exclude_labels"])
+        self.assertIn("agent:frontier", pinned["exclude_labels"])
+        count, spawn, reopen, _ = self.dispatch(self.bead("claude", "frontier"), used=over)
+        self.assertEqual(count, 1)
+        reopen.assert_not_called()
+
     def test_usage_running_out_after_the_excludes_hands_the_claim_back(self):
         out = {"claude": {"five_hour": 99, "seven_day": 99}, "codex": {"seven_day": 10}}
         with patch.object(scan, "pins_without_usage", return_value=[]):

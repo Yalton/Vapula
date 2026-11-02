@@ -64,6 +64,22 @@ class ContactTests(unittest.TestCase):
                          ("Forge", "forge", "local-3f9a1c0b2d4e.webp", ("direct", "tickets"), False))
         self.assertEqual(local.engine, "OpenCode · local · ornith-1.5-q4")
 
+    def test_the_usage_gate_setting_reaches_the_contact_and_a_job_can_override_it(self):
+        raw = sample()
+        raw["agents"][1]["past_usage_gate"] = True
+        settings = fleet_settings.validate(raw)
+        allowed = agents.contact(settings.agents[1])
+        gated = agents.contact(settings.agents[2])
+        self.assertTrue(allowed.past_gate)
+        self.assertFalse(gated.past_gate)
+        self.assertEqual(agents.PAST_GATE, ("inherit", "on", "off"))
+        self.assertTrue(agents.job_contact(allowed, "inherit").past_gate)
+        self.assertTrue(agents.job_contact(allowed, "").past_gate)
+        self.assertFalse(agents.job_contact(allowed, "off").past_gate)
+        self.assertTrue(agents.job_contact(gated, "on").past_gate)
+        self.assertFalse(agents.job_contact(gated, None).past_gate)
+        self.assertIsNone(agents.job_contact(None, "on"))
+
     def test_labels_use_display_names_where_known_and_raw_ids_otherwise(self):
         settings = fleet_settings.validate(sample())
 

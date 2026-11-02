@@ -41,6 +41,8 @@ def main(argv=None, path=None) -> None:
     parser.add_argument("--may-create-repo", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--may-merge-review", action=argparse.BooleanOptionalAction, default=None,
                         help="team jobs may ask Vapula to merge their review pull request (default off)")
+    parser.add_argument("--may-pass-usage-gate", action=argparse.BooleanOptionalAction, default=None,
+                        help="direct jobs may set past_usage_gate on and run past the usage gate (default off)")
     parser.add_argument("--callback-host", action="append", default=None,
                         help="host or host:port callbacks may go to (repeatable; none: no callbacks)")
     parser.add_argument("--max-open-jobs", type=int, default=None,
@@ -68,6 +70,7 @@ def main(argv=None, path=None) -> None:
         clients.append(entry)
     for key, value in (("contacts", args.contact), ("repos", args.repo),
                        ("may_create_repo", args.may_create_repo), ("may_merge_review", args.may_merge_review),
+                       ("may_pass_usage_gate", args.may_pass_usage_gate),
                        ("callback_hosts", args.callback_host),
                        ("max_open_jobs", args.max_open_jobs)):
         if value is not None:
@@ -76,6 +79,7 @@ def main(argv=None, path=None) -> None:
     entry.setdefault("repos", [])
     entry.setdefault("may_create_repo", False)
     entry.setdefault("may_merge_review", False)
+    entry.setdefault("may_pass_usage_gate", False)
     token, entry["token_sha256"] = config.new_token()
     secret = None
     if args.rotate_secret or not entry.get("callback_secret"):

@@ -112,6 +112,13 @@ class PlanningTests(unittest.TestCase):
         self.step()
         self.assertEqual(self.start.call_args.args[2], "local")
 
+    def test_planner_runs_past_the_gate_when_its_job_may(self):
+        self.cap.decide.side_effect = lambda c: (("claude", "") if c.past_gate else (None, "over gate")) \
+            if c.tier == "frontier" else ("local", "")
+        self.store.set_past_gate(self.tid, "on")
+        self.step()
+        self.assertEqual(self.start.call_args.args[2], "claude")
+
     def test_planner_quota_handoff_preserves_partial_plan(self):
         class AutoConfig(Config):
             def planner_engine(self, provider, contact_id=None):

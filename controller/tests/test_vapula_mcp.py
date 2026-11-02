@@ -279,6 +279,20 @@ class McpTests(unittest.TestCase):
         self.assertFalse(started["isError"], started)
         self.assertEqual(started["structuredContent"]["job"]["team"], team)
 
+    def test_submit_passes_the_usage_gate_override(self):
+        self.app.settings_path = Path(self.dir.name) / "fleet.json"
+        write_settings(self.app.settings_path)
+        self.assertIn("may_pass_usage_gate", self.refused("submit_job", contact="local", repo="yalt/lab",
+                                                          task="x", past_usage_gate="on"))
+        self.app.cfg = dataclasses.replace(self.cfg, api_clients=(
+            client(contacts=("local", "claude", "frontier"), may_pass_usage_gate=True),))
+        job = self.tool("submit_job", contact="local", repo="yalt/lab", task="x",
+                        past_usage_gate="on")["structuredContent"]["job"]
+        self.assertEqual(job["past_usage_gate"], "on")
+        self.assertEqual(self.store.thread(job["id"])["past_gate"], "on")
+        self.assertIn("past_usage_gate", self.refused("submit_job", contact="local", repo="yalt/lab", task="x",
+                                                      past_usage_gate="maybe"))
+
     def test_submit_merge_review_needs_team_and_scope(self):
         self.app.settings_path = Path(self.dir.name) / "fleet.json"
         write_settings(self.app.settings_path)
