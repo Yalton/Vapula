@@ -91,6 +91,10 @@ STUCK_LABEL = "agent-stuck"
 # stops for a human rather than consuming the GPU indefinitely.
 MAX_CI_FIXES = 3
 CI_MARKER = "<!-- agent-ci-fix -->"
+# Hands back the attempt a CI fix refused at a vendor usage limit consumed
+# (vap-a2dx.11). Followed by the run's conversation id, so a replayed refund
+# is counted once.
+CI_REFUND_MARKER = "<!-- agent-ci-fix-refund:"
 
 # The merge gate fails closed on "no checks", and a candidate at awaiting-ci is
 # never touched by reconcile. Together those let a repository with no workflow
@@ -105,13 +109,15 @@ WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
 PHASE_RUNNING = "running"
 PHASE_CI_RUNNING = "ci-running"
 PHASE_CI_PREPARING = "ci-preparing"
+# A CI fix paused at a usage limit, released to be launched again (vap-a2dx.11).
+PHASE_CI_RESUME = "ci-resume"
 PHASE_VERIFYING = "verifying"
 PHASE_PUBLICATION_REVIEW = "publication-review"
 PHASE_AWAITING_CI = "awaiting-ci"
 PHASE_STUCK = "stuck"
 # Retained-repair phases with no worker running. A bead here that is waiting
 # for provider usage (capacity_wait_reason) is parked, not busy (vap-lqtc).
-CAPACITY_PARKED_PHASES = {"verification-failed", "ci-failed"}
+CAPACITY_PARKED_PHASES = {"verification-failed", "ci-failed", PHASE_CI_RESUME}
 # publication_state once the completion PR merged. Written before any close, so
 # a failed close can never read as a dead worker to requeue (vap-uyy).
 PUBLICATION_MERGED = "merged"
@@ -1184,7 +1190,7 @@ USAGE_CONTINUE = ("\n\nContinue where you left off. Your previous session stoppe
                   "the task; do not start over.\n")
 USAGE_WAIT_CLEARED = {"usage_wip_ref": "", "usage_wip_sha": "", "usage_wip_base": "", "usage_wip_error": "",
                       "usage_wip_failures": 0, "usage_wait_until": "", "usage_wait_noted": "",
-                      "usage_limited": ""}
+                      "usage_limited": "", "usage_wait_kind": ""}
 
 
 def _usage_iso(epoch):
@@ -1198,9 +1204,9 @@ def _usage_epoch(text):
         return None
 
 
-def run_provider(bead, worker):
-    """The subscription provider a finished normal run used, or None for a local run."""
-    provider = publication_review_tier(bead, worker, False)
+def run_provider(bead, worker, ci=False):
+    """The subscription provider a finished run used, or None for a local run."""
+    provider = publication_review_tier(bead, worker, ci)
     return provider if provider in usage.PROVIDERS else None
 
 
@@ -1259,6 +1265,59 @@ def finish_usage_pause(bead):
     labels = [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL]
     beads.set_labels(bead["id"], [*labels, USAGE_WAIT_LABEL])
     beads.reopen(bead["id"])
+
+
+# Repair and CI-fix runs refused at a usage limit (vap-a2dx.11) keep their claim:
+# the bead stays in_progress in usage-wait, with usage_wait_kind saying which run
+# to launch again once wake_usage_waits releases it. A repair works in place in
+# the retained checkout, which stays on this host as it does between any two
+# repairs, so nothing is pushed. A CI fix's attempt marker is refunded; its
+# partial edits are dropped, since the next fix starts from the pull request head.
+RETAINED_USAGE_KINDS = ("repair", "ci")
+RETAINED_USAGE_RESUME = {"repair": "verification-failed", "ci": PHASE_CI_RESUME}
+
+
+def retained_usage_wait(bead):
+    """The run kind an in_progress bead waits to resume, or None."""
+    metadata = bead.get("metadata") or {}
+    kind = metadata.get("usage_wait_kind")
+    if (bead.get("status") == "in_progress" and metadata.get("phase") == PHASE_USAGE_WAIT
+            and kind in RETAINED_USAGE_KINDS):
+        return kind
+    return None
+
+
+def pause_retained_for_usage(bead, provider, kind, token):
+    """Park a repair or CI-fix run its vendor refused at a usage limit; no attempt is counted."""
+    metadata = bead.get("metadata") or {}
+    run = metadata.get(active_conversation_key(metadata)) or "run"
+    fields = {**USAGE_WAIT_CLEARED, "phase": PHASE_USAGE_WAIT, "usage_wait_provider": provider,
+              "usage_wait_kind": kind, "usage_ci_refund": run if kind == "ci" else ""}
+    beads.set_metadata(bead["id"], **fields)  # durable first: a replay finds the refund still owed
+    paused = {**bead, "metadata": {**metadata, **fields}}
+    labels = [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL]
+    beads.set_labels(bead["id"], [*labels, USAGE_WAIT_LABEL])
+    try:
+        refund_paused_ci_attempt(paused, token)
+    except Exception as exc:  # noqa: BLE001 - wake_usage_waits replays it before the resume
+        print(f"  {work_name(metadata)}: CI attempt refund deferred ({one_line(exc, token)})", file=sys.stderr)
+    print(f"  {work_name(metadata)}: {provider} hit its usage limit in a {kind} run; "
+          "paused without counting an attempt")
+
+
+def refund_paused_ci_attempt(bead, token):
+    """Post the refund a paused CI fix still owes, then forget it."""
+    metadata = bead.setdefault("metadata", {})
+    run = metadata.get("usage_ci_refund")
+    if not run:
+        return
+    if metadata.get("ci_pull"):
+        refund_ci_fix_attempt(metadata["repo"], metadata["ci_pull"], run, token)
+    else:
+        print(f"  {work_name(metadata)}: CI fix launched before its pull was recorded; "
+              "its attempt stays counted", file=sys.stderr)
+    beads.set_metadata(bead["id"], usage_ci_refund="")
+    metadata["usage_ci_refund"] = ""
 
 
 def save_usage_wip(bead, token):
@@ -1463,7 +1522,8 @@ def wake_usage_waits(used, token, now=None):
             except Exception as exc:  # noqa: BLE001 - the labels stay as they were
                 print(f"  {work_name(bead.get('metadata') or {})}: usage override check deferred "
                       f"({one_line(exc, token)})", file=sys.stderr)
-        if bead.get("status") != "open" or USAGE_WAIT_LABEL not in (bead.get("labels") or []):
+        queued = bead.get("status") == "open" and USAGE_WAIT_LABEL in (bead.get("labels") or [])
+        if not (queued or retained_usage_wait(bead)):
             if (bead.get("metadata") or {}).get("usage_wait_mirrored"):
                 clear_usage_wait_mirror(bead)  # the wait ended without clearing the source
             continue
@@ -1479,6 +1539,8 @@ def wake_usage_waits(used, token, now=None):
 def _wake_usage_wait(bead, used, token, now):
     metadata = bead.setdefault("metadata", {})
     held = False
+    kind = retained_usage_wait(bead)
+    refund_paused_ci_attempt(bead, token)  # owed before the fix can launch again
     if metadata.get("usage_wip_ref") and not metadata.get("usage_wip_sha"):
         if not save_usage_wip(bead, token):
             workspace = metadata.get("candidate_workspace")
@@ -1520,11 +1582,16 @@ def _wake_usage_wait(bead, used, token, now):
         avoid = ({"usage_avoid_provider": run, "usage_avoid_until": _usage_iso(run_block)}
                  if not run_free and run_block is not None and run_block > now else {})
         metadata.update(avoid)
+        # A retained run goes back to the phase that launches it again, in this
+        # same write, parked so it waits for its repository's maintenance turn.
+        resume = ({"phase": RETAINED_USAGE_RESUME[kind], "usage_wait_kind": "",
+                   "capacity_wait_reason": f"resuming after a {run} usage limit"} if kind else {})
         beads.set_labels(bead["id"], with_usage_labels(
             bead, [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL], now=now))
-        beads.set_metadata(bead["id"], usage_wait_until="", usage_wait_noted="", **avoid)
+        beads.set_metadata(bead["id"], usage_wait_until="", usage_wait_noted="", **avoid, **resume)
         clear_usage_wait_mirror(bead)
-        print(f"  {work_name(metadata)}: usage available again; resuming")
+        print(f"  {work_name(metadata)}: usage available again; resuming"
+              + (f" the {kind} run" if kind else ""))
         return
     if until <= now:
         until = (now + capacity.USAGE_RECHECK_SECONDS if run_free or others_free
@@ -1542,9 +1609,17 @@ def _wake_usage_wait(bead, used, token, now):
 def note_usage_wait(bead, stamp):
     """Say on the source bead (once per wait time) why it waits, until when, and where its work is."""
     metadata = bead.get("metadata") or {}
-    database, source_id = bead_source(metadata)
+    source = bead_source(metadata)
+    if not source:
+        return  # a Gitea issue's work: the scan journal is its record
+    database, source_id = source
     ref, sha = metadata.get("usage_wip_ref"), metadata.get("usage_wip_sha")
-    saved = (f"The work so far is saved on origin at {ref} ({sha[:12]})." if ref and sha else
+    kind = metadata.get("usage_wait_kind")
+    saved = ("The repair's work so far stays in the retained checkout on the fleet host, "
+             "and the repair continues there; it is not counted as a failed attempt." if kind == "repair" else
+             "The CI fix is not counted as an attempt; it starts again from the pull request branch, "
+             "which holds the published work." if kind == "ci" else
+             f"The work so far is saved on origin at {ref} ({sha[:12]})." if ref and sha else
              f"The work so far is still only on the fleet host ({metadata.get('usage_wip_error') or 'not saved yet'}); "
              "the fleet keeps trying to save it." if ref else "No earlier work was saved; it starts over.")
     text = (f"Fleet paused this bead: {metadata.get('usage_wait_provider') or 'the frontier provider'} hit its "
@@ -3569,8 +3644,9 @@ def reconcile(token, deferred_repos=()):
             requeue_unchanged_normal_worker(bead, token)
             continue
         if metadata.get("phase") == PHASE_USAGE_WAIT:
-            finish_usage_pause(bead)  # paused, but the hand-back did not land
-            continue
+            if metadata.get("usage_wait_kind") not in RETAINED_USAGE_KINDS:
+                finish_usage_pause(bead)  # paused, but the hand-back did not land
+            continue  # a paused repair or CI fix keeps its claim; wake_usage_waits resumes it
         repo, number = metadata.get("repo"), metadata.get("issue")
         conversation = metadata.get(active_conversation_key(metadata))
         if metadata.get("phase") == "preparing" and not conversation:
@@ -3716,6 +3792,8 @@ def capacity_parked(bead):
     from freeing a repository whose repair is running again.
     """
     metadata = bead.get("metadata") or {}
+    if retained_usage_wait(bead):
+        return True  # a repair or CI fix waiting out a usage limit (vap-a2dx.11)
     return (bool(metadata.get("capacity_wait_reason"))
             and metadata.get("phase") in CAPACITY_PARKED_PHASES)
 
@@ -5067,6 +5145,7 @@ def ci_fix_attempts(repo, number, token):
     """
     seen = set()
     attempts = 0
+    refunded = set()
     for page in range(1, MAX_COMMENT_PAGES + 1):
         comments = gitea(
             f"/repos/{repo}/issues/{number}/comments?limit=50&page={page}", token
@@ -5078,7 +5157,9 @@ def ci_fix_attempts(repo, number, token):
             break  # empty page, or a server that is repeating itself
         seen.update((c.get("id"), c.get("body")) for c in fresh)
         attempts += sum(1 for c in fresh if (c.get("body") or "").startswith(CI_MARKER))
-    return attempts
+        refunded.update((c.get("body") or "")[len(CI_REFUND_MARKER):].split(" ", 1)[0]
+                        for c in fresh if (c.get("body") or "").startswith(CI_REFUND_MARKER))
+    return max(0, attempts - len(refunded))
 
 
 def record_ci_fix_attempt(repo, number, token):
@@ -5092,6 +5173,20 @@ def record_ci_fix_attempt(repo, number, token):
         token,
         "POST",
         {"body": f"{CI_MARKER}\nScanner queued CI remediation."},
+    )
+
+
+def refund_ci_fix_attempt(repo, number, run, token):
+    """Hand back the attempt a CI fix paused at a usage limit consumed (vap-a2dx.11).
+
+    Keyed on the run, so posting it again after a crash refunds nothing more.
+    """
+    return gitea(
+        f"/repos/{repo}/issues/{number}/comments",
+        token,
+        "POST",
+        {"body": f"{CI_REFUND_MARKER}{run} -->\nScanner CI remediation stopped at a provider usage limit; "
+                 "this attempt is not counted and the fix runs again after the reset."},
     )
 
 
@@ -5565,7 +5660,7 @@ def ci_phase_allows_retry(bead, pull):
     if retained_repair_owns(metadata):
         return False
     phase = metadata.get("phase")
-    if phase in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_PUBLICATION_REVIEW, PHASE_STUCK,
+    if phase in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_PUBLICATION_REVIEW, PHASE_STUCK, PHASE_USAGE_WAIT,
                  PHASE_CONFLICT_PREPARING, PHASE_CONFLICT_RUNNING, PHASE_CONFLICT_VERIFYING,
                  PHASE_AWAITING_LIVE_PROOF, PHASE_QUIESCENCE_PENDING, PHASE_QUIESCENCE_BLOCKED}:
         return False
@@ -5969,8 +6064,9 @@ def _finalize_terminal_candidate(bead, token):
     if verify_deferred(bead, token):
         return True
     limited = None
-    if normal and metadata.get("attempt_kind") == "normal" and bead_source(metadata):
-        provider = run_provider(bead, worker)
+    kind = metadata.get("attempt_kind")
+    if kind in RETAINED_USAGE_KINDS or (kind == "normal" and normal and bead_source(metadata)):
+        provider = run_provider(bead, worker, ci)
         limited = metadata.get("usage_limited") or (
             provider if provider and worker_usage_limited(worker) else None)
         if limited and not metadata.get("usage_limited"):
@@ -5990,6 +6086,11 @@ def _finalize_terminal_candidate(bead, token):
                          if "publication_review" in settings or metadata.get("review_enabled") else {})
     stop_and_revoke(bead, worker, status=status)
     isolation.reclaim_candidate(workspace)
+    if limited and kind in RETAINED_USAGE_KINDS:
+        pause_retained_for_usage(bead, limited, kind, token)
+        note_view_result(worker.container, f"Paused: {limited} hit its usage limit. The {kind} run "
+                         "is not counted and starts again after the reset.")
+        return True
     if limited:
         pause_for_usage(bead, limited, token)
         note_view_result(worker.container, f"Paused: {limited} hit its usage limit. The work is saved and "
@@ -7660,7 +7761,7 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
 
             def name_worker(name, bead_id=bead["id"]):
                 beads.set_metadata(
-                    bead_id, worker_container=name, phase=PHASE_CI_PREPARING, capacity_wait_reason="",
+                    bead_id, worker_container=name, phase=PHASE_CI_PREPARING, capacity_wait_reason="", ci_pull=pr_number,
                     candidate_workspace=str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-pr-{pr_number}-cifix-{attempts + 1}"),
                     candidate_branch=(pr.get("head") or {}).get("ref", ""),
                     destination_branch=(pr.get("base") or {}).get("ref", ""),
@@ -7687,7 +7788,7 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                           candidate_workspace=workdir, starting_sha=starting_sha,
                           candidate_branch=(pr.get("head") or {}).get("ref", ""),
                           destination_branch=(pr.get("base") or {}).get("ref", ""),
-                          ci_attempts=attempts + 1, ci_tier=tier,
+                          ci_attempts=attempts + 1, ci_tier=tier, ci_pull=pr_number,
                           ci_attempt_tier=current_tier(bead),
                           attempt_kind="ci",
                           publication_state="prepared")
