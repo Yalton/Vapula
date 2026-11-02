@@ -9,11 +9,13 @@ const W = 216, H = 72, GX = 48, GY = 14;
 const STATE_CLASS: Record<ProjectBeadState, string> = {
   epic: "piece-lead", done: "piece-merged", "in-progress": "piece-building", "usage-wait": "piece-awaiting-ci",
   "needs-owner": "piece-stuck", failed: "piece-stuck", blocked: "piece-cancelled", deferred: "piece-cancelled", ready: "",
+  held: "piece-cancelled",
 };
 
 export const BEAD_STATE_LABEL: Record<ProjectBeadState, string> = {
   epic: "epic", done: "done", "in-progress": "in progress", "usage-wait": "waiting for usage reset",
   "needs-owner": "waiting on you", failed: "failed, waiting on you", blocked: "blocked", deferred: "deferred", ready: "ready",
+  held: "handed back to you",
 };
 
 /** What a box says under its title: the state, with the reset time while it waits for usage. */

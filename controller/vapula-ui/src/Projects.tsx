@@ -25,7 +25,7 @@ function saveRecent(list: string[]) {
 
 export const RUN_STATE_LABEL: Record<ProjectRunState, string> = {
   running: "Running", "usage-wait": "Waiting for usage reset", queued: "Queued for the fleet",
-  "not-started": "Not started: no agent pinned", "needs-owner": "Waiting on you", finished: "Finished", empty: "No open epics",
+  "not-started": "Not started: no agent pinned", "needs-owner": "Waiting on you", held: "Handed back to you", finished: "Finished", empty: "No open epics",
 };
 
 function runState(state: ProjectRunState, wait: string | null) {
@@ -150,12 +150,22 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
               + "It still stops at the vendor's limit.")) return;
             api.setProjectUsageGate(row.id, value).then((reply) => replace(reply.project)).catch(fail);
           }}
-          onCancel={(row) => {
-            if (!window.confirm(`Cancel this project? Vapula takes agent:${row.agent} and its usage label off ${row.epics.join(", ")} `
-              + "where they are still as it wrote them, and the epics are free for another project. Beads already running "
-              + "are not held and their work is not saved; that comes with the full release later.")) return;
-            api.cancelProject(row.id).then((reply) => replace(reply.project)).catch(fail);
+          agents={contacts.filter((c) => !c.archived)}
+          onRelease={(row) => {
+            if (!window.confirm(`Release this project? The fleet stops ${agentName(row.agent)}'s work on ${row.epics.join(", ")}: `
+              + "each bead it holds is labelled fleet:held, its work is pushed to a vapula/released/ branch (an open pull "
+              + "request is left open, never merged), and it is handed back to you. Vapula then takes off the labels it "
+              + "wrote and the epics are free. Remove fleet:held from a bead to let the fleet take it again.")) return;
+            api.releaseProject(row.id).then((reply) => replace(reply.project)).catch(fail);
+          }}
+          onHandOff={(row, agent) => {
+            if (!window.confirm(`Hand this project from ${agentName(row.agent)} to ${agentName(agent)}? Queued and paused `
+              + `beads move to ${agentName(agent)}; a bead already running finishes on ${agentName(row.agent)}.`)) return;
+            api.handOffProject(row.id, agent).then((reply) => replace(reply.project)).catch(fail);
           }} />
+        {data.view.beads.some((b) => b.state === "held") && <BeadList title="Handed back to you" testId="held"
+          beads={data.view.beads.filter((b) => b.state === "held"
+            && (!project || project.epics.includes(b.epic)))} onOpen={openRun} />}
         {started && <StartedNote reply={started} agentName={agentName} onClose={() => setStarted(null)} />}
         {!starting && <button type="button" onClick={() => setStarting(true)}
           className="mb-6 inline-flex items-center gap-1.5 rounded-xl bg-violet-400/15 px-3 py-2 text-sm font-medium text-violet-100 hover:bg-violet-400/25">
@@ -175,9 +185,10 @@ const GATE_LABEL: Record<ProjectUsageGate, string> = {
   inherit: "Agent's own setting", on: "Allow past the usage gate", off: "Hold at the usage gate",
 };
 
-function ProjectList({ projects, shown, onShow, agentName, onRetry, onGate, onCancel }: {
+function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGate, onRelease, onHandOff }: {
   projects: Project[]; shown: string | null; onShow: (id: string | null) => void; agentName: (id: string | null) => string;
-  onRetry: (p: Project) => void; onGate: (p: Project, value: ProjectUsageGate) => void; onCancel: (p: Project) => void;
+  agents: Contact[]; onRetry: (p: Project) => void; onGate: (p: Project, value: ProjectUsageGate) => void;
+  onRelease: (p: Project) => void; onHandOff: (p: Project, agent: string) => void;
 }) {
   if (projects.length === 0) return null;
   return <section className="mb-6 space-y-2" aria-label="Projects in this repository">
@@ -186,7 +197,7 @@ function ProjectList({ projects, shown, onShow, agentName, onRetry, onGate, onCa
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <span className="font-semibold text-white">{agentName(p.agent)}</span>
         <span className="font-mono text-xs text-violet-300">{p.epics.join(", ")}</span>
-        <span className="text-xs text-slate-400" data-testid="project-run">{cancelled ? (p.state === "releasing" ? "Cancelling: its epics are held until its labels are off" : "Cancelled")
+        <span className="text-xs text-slate-400" data-testid="project-run">{cancelled ? (p.state === "releasing" ? "Releasing: holding its beads, then taking its labels off" : "Released")
           : p.run ? runState(p.run.state, p.run.usage_wait_until) : "Beads not readable now"}
           {!cancelled && p.run && p.run.needs_owner > 0 && ` · ${p.run.needs_owner} waiting on you`}</span>
         <span className="flex-1" />
@@ -200,17 +211,23 @@ function ProjectList({ projects, shown, onShow, agentName, onRetry, onGate, onCa
             {(Object.keys(GATE_LABEL) as ProjectUsageGate[]).map((v) => <option key={v} value={v}>{GATE_LABEL[v]}</option>)}
           </select></label>
         <span className="flex-1" />
-        <button type="button" onClick={() => onCancel(p)} className="text-xs text-slate-300 hover:text-red-200 hover:underline">Cancel project</button>
+        <label className="flex items-center gap-2 text-xs text-slate-400">Hand off to
+          <select aria-label={`Hand off ${p.id}`} value="" onChange={(e) => e.target.value && onHandOff(p, e.target.value)}
+            className="rounded-lg border border-white/10 bg-black/20 px-2 py-1 text-xs text-slate-100">
+            <option value="">Choose an agent</option>
+            {agents.filter((c) => c.id !== p.agent).map((c) => <option key={c.id} value={c.id}>{agentIdentity(c).name}</option>)}
+          </select></label>
+        <button type="button" onClick={() => onRelease(p)} className="text-xs text-slate-300 hover:text-red-200 hover:underline">Release project</button>
       </div>}
       {p.writing ? <p role="status" data-testid="project-writing" className="mt-2 text-xs text-slate-400">
-        {cancelled ? "Taking the labels off the epics…" : "Writing the agent and usage labels on the epics…"}</p>
+        {cancelled ? "Holding its beads and taking the labels off the epics…" : "Writing the agent and usage labels on the epics…"}</p>
       : p.labels !== "applied" && <div role="alert" data-testid="project-labels" className="mt-2 rounded-lg bg-amber-300/10 px-3 py-2 text-xs text-amber-100">
-        {cancelled ? (p.labels === "pending" ? "The labels are not taken off the epics yet."
-            : <>Not every epic had its labels taken off:<FailedEpics project={p} /></>)
+        {cancelled ? (p.labels === "pending" ? "Its beads are not held and the labels are not taken off the epics yet."
+            : <>Not every bead was held or epic cleared; the labels stay on until all are:<FailedEpics project={p} /></>)
           : p.labels === "pending" ? "The agent and usage labels are not written on the epics yet; the fleet does not know about this project."
           : <>Not every epic got its labels, so the fleet does not run all of this project:<FailedEpics project={p} /></>}
         <button type="button" onClick={() => onRetry(p)} className="mt-1 font-semibold text-amber-50 underline">
-          {cancelled ? "Take the labels off again" : "Write the labels again"}</button>
+          {cancelled ? "Try the release again" : "Write the labels again"}</button>
       </div>}
     </div>; })}
   </section>;
@@ -333,6 +350,7 @@ function BeadList({ title, testId, beads, onOpen }:
       <span className="font-mono text-xs text-violet-300">{b.id}</span>
       <span className="min-w-0 flex-1 truncate text-slate-200">{b.title}</span>
       <span className="shrink-0 text-xs text-slate-400">{beadStatus(b)}</span>
+      {b.released_branch && <span className="shrink-0 font-mono text-xs text-slate-300" data-testid="released-branch">{b.released_branch}</span>}
       {b.ticket?.contact && <button type="button" onClick={() => onOpen(b)} className="shrink-0 text-xs text-violet-200 hover:underline">Open run</button>}
     </li>)}</ul>
   </section>;
