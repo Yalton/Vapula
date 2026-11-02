@@ -124,6 +124,34 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(subscription.summary({"claude": {"five_hour": 12, "seven_day": 41}, "codex": None}), "usage: claude 5h 12% / 7d 41%; codex unknown")
 
 
+class ResetTimeTests(unittest.TestCase):
+    def test_claude_reset_times_parsed(self):
+        body = {"five_hour": {"utilization": 12, "resets_at": "2026-11-02T20:00:00Z"},
+                "seven_day": {"utilization": 41, "resets_at": "2026-11-06T15:30:00.123456+00:00"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("GET", subscription.CLAUDE_USAGE_URL): (200, body)})
+            window = subscription.claude_window(claude_home(tmp), http, NOW)
+        self.assertEqual(window["five_hour"], 12.0)
+        self.assertEqual(window["resets_at"]["five_hour"], datetime(2026, 11, 2, 20, tzinfo=timezone.utc).timestamp())
+        self.assertIn("seven_day", window["resets_at"])
+
+    def test_codex_reset_times_parsed_from_reset_at_and_reset_after(self):
+        body = {"rate_limit": {"primary_window": {"used_percent": 30, "limit_window_seconds": 18000, "reset_after_seconds": 600},
+                               "secondary_window": {"used_percent": 55, "limit_window_seconds": 604800, "reset_at": CODEX_NOW + 86400}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("GET", subscription.CODEX_USAGE_URL): (200, body)})
+            window = subscription.codex_window(codex_home(tmp), http, CODEX_NOW)
+        self.assertEqual(window["resets_at"], {"five_hour": CODEX_NOW + 600, "seven_day": CODEX_NOW + 86400})
+
+    def test_payload_without_reset_times_has_no_resets_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("GET", subscription.CLAUDE_USAGE_URL): (200, claude_usage())})
+            self.assertNotIn("resets_at", subscription.claude_window(claude_home(tmp), http, NOW))
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("GET", subscription.CODEX_USAGE_URL): (200, codex_usage())})
+            self.assertNotIn("resets_at", subscription.codex_window(codex_home(tmp), http, CODEX_NOW))
+
+
 class PublicRefreshTests(unittest.TestCase):
     def test_refresh_claude_rewrites_credentials(self):
         with tempfile.TemporaryDirectory() as home:
