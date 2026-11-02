@@ -321,6 +321,45 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.json("POST", f"/api/threads/{tid}/retry")[0], 202)
         self.engine.retry.assert_called_once_with(tid)
 
+    def test_release_route_returns_the_released_thread(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.store.set_state(tid, "stalled", "worker failed")
+
+        def release(thread_id):
+            self.store.set_state(thread_id, "stopped", "Released to branch b", released_branch="b")
+            return "b"
+
+        self.engine.release.side_effect = release
+        self.assertEqual(self.call("POST", f"/api/threads/{tid}/release", auth=False)[0], 401)
+        status, body = self.json("POST", f"/api/threads/{tid}/release")
+        self.assertEqual((status, body["state"], body["released_branch"]), (200, "stopped", "b"))
+        self.engine.release.assert_called_once_with(tid)
+        self.engine.release.side_effect = ValueError("this chat was already released to b")
+        self.assertEqual(self.json("POST", f"/api/threads/{tid}/release"), (409, {"error": "this chat was already released to b"}))
+        self.engine.release.side_effect = RuntimeError("push refused")
+        status, body = self.json("POST", f"/api/threads/{tid}/release")
+        self.assertEqual(status, 503)
+        self.assertNotIn("push refused", body["error"])
+        self.assertEqual(self.json("POST", "/api/threads/nope/release")[0], 404)
+
+    def test_handoff_route_moves_the_thread_to_the_chosen_agent(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.store.set_state(tid, "usage-wait", "waiting")
+        self.engine.handoff.side_effect = lambda thread_id, contact: self.store.set_state(
+            thread_id, "queued", "handed off", contact=contact)
+        self.assertEqual(self.call("POST", f"/api/threads/{tid}/handoff", {"contact": "frontier"}, auth=False)[0], 401)
+        for body in (None, {}, {"contact": ""}, {"contact": 3}, ["frontier"]):
+            with self.subTest(body=body):
+                self.assertEqual(self.json("POST", f"/api/threads/{tid}/handoff", body)[0], 400)
+        self.engine.handoff.assert_not_called()
+        status, body = self.json("POST", f"/api/threads/{tid}/handoff", {"contact": "frontier"})
+        self.assertEqual((status, body["contact"], body["state"]), (200, "frontier", "queued"))
+        self.engine.handoff.assert_called_once_with(tid, "frontier")
+        self.assertTrue(self.wake.is_set())
+        self.engine.handoff.side_effect = ValueError("Frontier cannot take direct tasks")
+        self.assertEqual(self.json("POST", f"/api/threads/{tid}/handoff", {"contact": "frontier"})[0], 409)
+        self.assertEqual(self.json("POST", "/api/threads/nope/handoff", {"contact": "frontier"})[0], 404)
+
     def test_stop_and_delete_routes_require_a_direct_chat(self):
         tid = self.store.create_direct("local", "o/r", "x")
         self.engine.stop.side_effect = ValueError("only direct chats can be stopped")
