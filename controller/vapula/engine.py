@@ -878,6 +878,33 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         """When a usage-wait thread should next check usage: the reset, else a recheck interval from now."""
         return self._recheck_at(self._blocked_until(contact) if contact is not None else None)
 
+    def _merged(self, thread, reason="", **fields):
+        """Mark *thread* merged, then delete the WIP refs its paused attempts left on Gitea."""
+        self.store.set_state(thread["id"], "merged", reason, **fields)
+        self._drop_wip_refs(thread)
+
+    def _drop_wip_refs(self, thread):
+        """Delete the WIP refs of *thread*'s attempts that saved one, and forget their wip_sha.
+
+        Only for threads that will not resume from them (merged, deleted, released): a cleared
+        wip_sha keeps a later launch from fetching a ref that is gone. Without WIP attempts
+        there is no network call. A failure is logged and never raised: the refs only waste
+        space, and the next drop for this thread tries again."""
+        saved = [a for a in self.store.attempts(thread["id"]) if a["wip_sha"]]
+        if not saved:
+            return False
+        refs = [recovery.wip_ref(thread["id"], a["id"]) for a in saved]
+        try:
+            # The same remote _pause_for_usage saved to, also for beaded threads.
+            recovery.delete_wip_refs(self.git.clone_url(thread["repo"]), refs, token=self.token)
+        except Exception as exc:  # noqa: BLE001 - cleanup never blocks the state change
+            print(f"vapula: {thread['id']} could not delete {len(refs)} WIP ref(s): {self._clean(exc)}",
+                  file=sys.stderr)
+            return False
+        for attempt in saved:
+            self.store.update_attempt(attempt["id"], wip_sha="")
+        return True
+
     def _pause_for_usage(self, thread, attempt, contact=None, save=True):
         """Save a frontier attempt that hit its usage limit to its WIP ref and wait for the reset.
 
@@ -1647,8 +1674,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 self.store.set_state(thread["id"], "failed", "managed helper returned no answer")
                 return
             self.store.update_attempt(attempt["id"], stage="help-complete")
-            self.store.set_state(thread["id"], "merged", "managed help complete",
-                                 completion_summary=answer)
+            self._merged(thread, "managed help complete", completion_summary=answer)
             return
         repo, branch = thread["repo"], attempt["branch"]
         settings = self._settings(thread)
@@ -1704,7 +1730,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.update_attempt(attempt["id"], stage="pushed")
             attempt = self.store.attempt(attempt["id"])
         if thread["repo_created"] and attempt["stage"] == "pushed":
-            self.store.set_state(thread["id"], "merged", self._apply_name(thread, trusted))
+            self._merged(thread, self._apply_name(thread, trusted))
             return
         # "pr" with the state still publishing: the state write after open_pull
         # failed. open_pull returns the existing pull request.
@@ -2150,7 +2176,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         pull = self.git.pull(repo, number)
         if pull.get("merged"):
             # The scanner merges every green bot PR into integration and may win.
-            self.store.set_state(thread["id"], "merged")
+            self._merged(thread)
             return
         if pull.get("state") == "closed":
             self.store.set_state(thread["id"], "stalled", f"pull request #{number} was closed unmerged",
@@ -2175,7 +2201,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 return
             self._unmergeable.pop(thread["id"], None)
             self.git.merge(repo, number)
-            self.store.set_state(thread["id"], "merged")
+            self._merged(thread)
 
     def _conflict_confirmed(self, thread, sha):
         """Gitea reports false while it is still checking: believe it only when
@@ -2309,6 +2335,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 self.store.delete_thread(thread_id)
                 return
             self._remove_workspaces(thread)
+            self._drop_wip_refs(thread)
             if thread["kind"] == "team":
                 self.team.forget(thread_id)  # before its attempts are gone: it reads their ids
             self.store.delete_thread(thread_id)

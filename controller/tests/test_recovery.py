@@ -643,6 +643,44 @@ class RecoveryTests(unittest.TestCase):
             recovery.save_wip(workspace, recovery.wip_ref("t1", 7), "wip",
                               token="tok", remote_url=missing)
 
+    def test_delete_wip_refs_removes_them_in_one_push(self):
+        workspace, bare = self._wip_workspace()
+        one, two = recovery.wip_ref("t1", 1), recovery.wip_ref("t1", 2)
+        keep = recovery.wip_ref("t2", 1)
+        for ref in (one, two, keep):
+            recovery.save_wip(workspace, ref, "wip", token="tok", remote_url=str(bare))
+        heads_before = self._remote_refs(bare, "refs/heads")
+        with patch("fleet.recovery.subprocess.run", wraps=subprocess.run) as run:
+            recovery.delete_wip_refs(str(bare), [one, two], token="tok")
+        pushes = [c for c in run.call_args_list if "push" in c.args[0]]
+        self.assertEqual(len(pushes), 1)
+        self.assertNotIn("tok", " ".join(pushes[0].args[0]))
+        self.assertEqual([line.split()[1] for line in self._remote_refs(bare, "refs/vapula/wip")], [keep])
+        self.assertEqual(self._remote_refs(bare, "refs/heads"), heads_before)
+
+    def test_delete_wip_refs_tolerates_refs_already_gone(self):
+        workspace, bare = self._wip_workspace()
+        present, gone = recovery.wip_ref("t1", 1), recovery.wip_ref("t1", 9)
+        recovery.save_wip(workspace, present, "wip", token="tok", remote_url=str(bare))
+        recovery.delete_wip_refs(str(bare), [present, gone], token="tok")
+        recovery.delete_wip_refs(str(bare), [present, gone], token="tok")
+        self.assertEqual(self._remote_refs(bare, "refs/vapula/wip"), [])
+
+    def test_delete_wip_refs_with_nothing_to_delete_makes_no_call(self):
+        with patch("fleet.recovery.subprocess.run") as run:
+            recovery.delete_wip_refs("https://g/o/r.git", [], token="tok")
+        run.assert_not_called()
+
+    def test_delete_wip_refs_refused_raises_without_the_token(self):
+        missing = str(Path(self.tempdir.name) / "nope.git")
+        with self.assertRaises(RuntimeError) as caught:
+            recovery.delete_wip_refs(missing, [recovery.wip_ref("t1", 1)], token="sekrit")
+        self.assertNotIn("sekrit", str(caught.exception))
+
+    def test_delete_wip_refs_refuses_anything_but_a_wip_ref(self):
+        with self.assertRaises(ValueError):
+            recovery.delete_wip_refs("https://g/o/r.git", ["refs/heads/main"], token="tok")
+
     def test_prepare_from_wip_ref(self):
         workspace, bare = self._wip_workspace()
         (workspace / "paused.txt").write_text("half done\n")

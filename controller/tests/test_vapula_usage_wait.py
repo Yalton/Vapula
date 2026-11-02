@@ -392,6 +392,54 @@ class UsageWaitTests(unittest.TestCase):
         save.assert_not_called()
         self.assertFalse([c for c in self.git.mock_calls if "delete" in str(c[0])])
 
+    def merge_with_wip(self, wip=True):
+        """A thread whose WIP-saving attempt later finished; its pull request is now merged."""
+        tid, aid = self.paused(iso(NOW + 60))
+        if not wip:
+            self.store.update_attempt(aid, wip_sha="")
+        self.store.set_state(tid, "awaiting-ci", "", pr_number=5, resume_at="")
+        self.git.pull.return_value = {"merged": True}
+        return tid, aid
+
+    def test_merged_thread_deletes_its_wip_refs_and_forgets_them(self):
+        tid, aid = self.merge_with_wip()
+        with patch("fleet.recovery.delete_wip_refs") as delete:
+            self.eng.step(self.store.thread(tid))
+        self.assertEqual(self.store.thread(tid)["state"], "merged")
+        delete.assert_called_once_with("https://g/o/r.git", [recovery.wip_ref(tid, aid)], token="T")
+        self.assertEqual(self.store.attempt(aid)["wip_sha"], "")
+
+    def test_merged_thread_without_wip_makes_no_delete_call(self):
+        tid, _ = self.merge_with_wip(wip=False)
+        with patch("fleet.recovery.delete_wip_refs") as delete:
+            self.eng.step(self.store.thread(tid))
+        self.assertEqual(self.store.thread(tid)["state"], "merged")
+        delete.assert_not_called()
+
+    def test_wip_delete_failure_still_merges(self):
+        tid, aid = self.merge_with_wip()
+        with patch("fleet.recovery.delete_wip_refs", side_effect=RuntimeError("refused")):
+            self.eng.step(self.store.thread(tid))
+        self.assertEqual(self.store.thread(tid)["state"], "merged")
+        self.assertEqual(self.store.attempt(aid)["wip_sha"], "wipsha")  # a later pass may try again
+
+    def test_deleting_a_thread_deletes_its_wip_refs(self):
+        tid, aid = self.paused(iso(NOW + 60))
+        self.store.set_state(tid, "stopped", "Stopped by owner", resume_at="")
+        with patch("fleet.launch.stop_and_revoke"), \
+             patch("fleet.recovery.delete_wip_refs") as delete:
+            self.eng.delete(tid)
+        self.assertIsNone(self.store.thread(tid))
+        delete.assert_called_once_with("https://g/o/r.git", [recovery.wip_ref(tid, aid)], token="T")
+
+    def test_wip_delete_failure_still_deletes_the_thread(self):
+        tid, _ = self.paused(iso(NOW + 60))
+        self.store.set_state(tid, "stopped", "Stopped by owner", resume_at="")
+        with patch("fleet.launch.stop_and_revoke"), \
+             patch("fleet.recovery.delete_wip_refs", side_effect=RuntimeError("refused")):
+            self.eng.delete(tid)
+        self.assertIsNone(self.store.thread(tid))
+
     def test_retry_from_usage_wait_rechecks_now(self):
         tid, _ = self.paused(iso(NOW + 3600))
         self.eng.retry(tid)
