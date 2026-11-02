@@ -831,7 +831,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         sources = [a for a in reversed(self.store.attempts(thread["id"]))
                    if a["series"] == thread["followups"] and a["bead_seq"] == n and not a["role"]
                    and not a["commit_sha"] and a["starting_sha"]
-                   and a["status"] not in {"launch-failed", "continued"} and Path(a["workspace"]).is_dir()]
+                   and a["status"] not in {"launch-failed", "continued", "released"}
+                   and Path(a["workspace"]).is_dir()]
         for source in sources[:CARRY_LOOKBACK]:
             try:
                 candidate = recovery.import_candidate(source["workspace"], workdir, clone, branch,

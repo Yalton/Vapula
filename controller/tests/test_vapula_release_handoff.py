@@ -124,6 +124,13 @@ class ReleaseTests(unittest.TestCase):
         thread = self.store.thread(tid)
         self.assertEqual((thread["state"], thread["released_branch"]), ("stopped", branch))
 
+    def test_a_retry_after_release_starts_afresh_instead_of_carrying_the_released_work(self):
+        tid, aid = self.worked()
+        self.eng.release(tid)
+        self.store.request_retry(tid, engine.RETRY_REQUESTED)
+        thread = self.store.thread(tid)
+        self.assertIsNone(self.eng._carry_over(thread, 0, self.root / "ws" / "next", str(self.bare), f"direct/{tid}"))
+
     def test_release_of_a_stopped_job_keeps_later_messages_from_restarting_it(self):
         tid, _ = self.worked(state="stopped")
         self.store.add_message(tid, "an old note")
