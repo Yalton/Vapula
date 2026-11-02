@@ -1027,9 +1027,10 @@ class Store:
 
     # -- projects (vap-a2dx.6): the owner's choices only; bead state is read live
     def create_project(self, *, repo, database, epics, agent, past_gate, needs_approval=False, source="beads",
-                       state="active"):
+                       state="active", replace=False):
         """Store a new project; ProjectEpicTaken (and nothing stored) when one of *epics* is
-        already in a project of the same database that is not released."""
+        already in a project of the same database that is not released. *replace*: the owner
+        agreed to take over epics pinned to another agent."""
         if past_gate not in PAST_GATE:
             raise ValueError(f"past_gate must be one of {PAST_GATE}")
         project_id = f"p-{secrets.token_hex(6)}"
@@ -1042,10 +1043,10 @@ class Store:
                                    (database, epic)).fetchone()
                 if taken:
                     raise ProjectEpicTaken(epic, taken[0])
-            db.execute("INSERT INTO projects (id, repo, database_name, agent, past_gate, needs_approval, source, "
-                       "state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       (project_id, repo, database, agent, past_gate, int(bool(needs_approval)), source, state,
-                        at, at))
+            db.execute("INSERT INTO projects (id, repo, database_name, agent, past_gate, needs_approval, "
+                       "replace_pins, source, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (project_id, repo, database, agent, past_gate, int(bool(needs_approval)),
+                        int(bool(replace)), source, state, at, at))
             db.executemany("INSERT INTO project_epics (project_id, database_name, epic_id, position) "
                            "VALUES (?, ?, ?, ?)", [(project_id, database, epic, i) for i, epic in enumerate(epics)])
         return self.project(project_id)
@@ -1063,7 +1064,7 @@ class Store:
                  "epics": epics.get(row["id"], []), "agent": row["agent"], "past_gate": row["past_gate"],
                  "needs_approval": bool(row["needs_approval"]), "source": row["source"], "state": row["state"],
                  "labels": row["labels"], "labels_failed": json.loads(row["labels_failed_json"] or "[]"),
-                 "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
+                 "replace": bool(row["replace_pins"]), "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
 
     def project(self, project_id):
         rows = self._project_rows("WHERE id = ?", (project_id,))
@@ -1073,11 +1074,28 @@ class Store:
         """Every project, newest first; only *repo*'s when given."""
         return self._project_rows("WHERE repo = ?", (repo,)) if repo else self._project_rows("", ())
 
-    def set_project_labels(self, project_id, failed):
-        """Record a label write: 'applied' when no epic failed, else 'partial' with *failed*."""
+    def set_project_labels(self, project_id, failed, *, wrote=None):
+        """Record a label write: 'applied' when no epic failed, else 'partial' with *failed*.
+
+        *wrote*: the (state, past_gate) the write was for. When the project changed since,
+        nothing is recorded (False): its labels stay pending for the write that follows.
+        """
+        where, args = "WHERE id = ?", [project_id]
+        if wrote is not None:
+            where += " AND state = ? AND past_gate = ?"
+            args += list(wrote)
         with closing(self._connect()) as db, db:
-            db.execute("UPDATE projects SET labels = ?, labels_failed_json = ?, updated_at = ? WHERE id = ?",
-                       ("partial" if failed else "applied", json.dumps(list(failed)), now(), project_id))
+            return db.execute(f"UPDATE projects SET labels = ?, labels_failed_json = ?, updated_at = ? {where}",
+                              ("partial" if failed else "applied", json.dumps(list(failed)), now(), *args)
+                              ).rowcount > 0
+
+    def release_project(self, project_id):
+        """Mark a project released: its epics are free for another project, and its labels are
+        pending until Vapula has taken them off the epics. None when there is no such project."""
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE projects SET state = 'released', labels = 'pending', labels_failed_json = '[]', "
+                       "updated_at = ? WHERE id = ?", (now(), project_id))
+        return self.project(project_id)
 
     def set_project_past_gate(self, project_id, past_gate):
         """Change the usage override; its labels are pending until written again."""

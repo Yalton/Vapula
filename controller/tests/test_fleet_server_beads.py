@@ -382,6 +382,18 @@ class PortFileTests(ServerBeadsTestCase):
 
 
 class CommandTests(ServerBeadsTestCase):
+    def test_attached_checks_the_database_once_for_a_batch_of_calls(self):
+        done = subprocess.CompletedProcess([], 0, stdout='[{"id": "w-1"}]\n', stderr="")
+        with patch.object(server_beads, "existing_stub", return_value=Path("/stub")) as stub, \
+                patch.object(server_beads.subprocess, "run", return_value=done) as run:
+            run_at, read_at = server_beads.attached("watch")
+            self.assertEqual(read_at(["show", "w-1"]), [{"id": "w-1"}])
+            run_at(["update", "w-1", "--add-label", "x"], actor="vapula")
+        stub.assert_called_once_with("watch")
+        self.assertEqual([call.args[0][1:] for call in run.call_args_list],
+                         [["-C", "/stub", "show", "w-1", "--json"],
+                          ["-C", "/stub", "--actor", "vapula", "update", "w-1", "--add-label", "x"]])
+
     def test_claim_is_atomic_as_fleet_and_skips_failed_and_human_beads(self):
         fake = self.bd(answers={"ready": json.dumps([{"id": "vap-1", "assignee": "fleet"}])})
         claimed = server_beads.claim("vap")

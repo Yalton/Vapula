@@ -1161,10 +1161,11 @@ class ProjectStoreTests(unittest.TestCase):
         row = self.create(["w-1", "w-2"], past_gate="on")
         self.assertRegex(row["id"], r"^p-[0-9a-f]{12}$")
         self.assertEqual({k: row[k] for k in ("repo", "database", "epics", "agent", "past_gate", "needs_approval",
-                                              "source", "state", "labels", "labels_failed")},
+                                              "source", "state", "labels", "labels_failed", "replace")},
                          {"repo": "o/r", "database": "watch", "epics": ["w-1", "w-2"], "agent": "claude",
                           "past_gate": "on", "needs_approval": False, "source": "beads", "state": "active",
-                          "labels": "pending", "labels_failed": []})
+                          "labels": "pending", "labels_failed": [], "replace": False})
+        self.assertTrue(self.create(["w-9"], replace=True)["replace"])
         self.assertEqual(self.store.project(row["id"]), row)
         self.assertIsNone(self.store.project("p-nope"))
 
@@ -1181,9 +1182,10 @@ class ProjectStoreTests(unittest.TestCase):
         self.assertEqual((refused.exception.epic, refused.exception.project_id), ("w-2", first["id"]))
         self.assertEqual(len(self.store.projects()), 1)  # nothing half-written
         self.create(["w-2"], database="other")  # another database's w-2 is another bead
-        with closing(self.store._connect()) as db, db:
-            db.execute("UPDATE projects SET state = 'released' WHERE id = ?", (first["id"],))
+        released = self.store.release_project(first["id"])
+        self.assertEqual((released["state"], released["labels"]), ("released", "pending"))
         self.create(["w-2"])  # a released project's epics are free again
+        self.assertIsNone(self.store.release_project("p-000000000000"))
 
     def test_label_results_and_usage_gate_are_recorded(self):
         row = self.create(["w-1", "w-2"])
@@ -1197,3 +1199,14 @@ class ProjectStoreTests(unittest.TestCase):
         self.assertEqual((got["past_gate"], got["labels"]), ("off", "pending"))
         with self.assertRaises(ValueError):
             self.store.set_project_past_gate(row["id"], "maybe")
+
+    def test_a_label_write_is_recorded_only_for_the_choices_it_wrote(self):
+        row = self.create(["w-1"])
+        self.store.set_project_past_gate(row["id"], "on")  # changed while an inherit write ran
+        self.assertFalse(self.store.set_project_labels(row["id"], [], wrote=("active", "inherit")))
+        self.assertEqual(self.store.project(row["id"])["labels"], "pending")
+        self.assertTrue(self.store.set_project_labels(row["id"], [], wrote=("active", "on")))
+        self.assertEqual(self.store.project(row["id"])["labels"], "applied")
+        self.store.release_project(row["id"])
+        self.assertFalse(self.store.set_project_labels(row["id"], [], wrote=("active", "on")))
+        self.assertTrue(self.store.set_project_labels(row["id"], [], wrote=("released", "on")))

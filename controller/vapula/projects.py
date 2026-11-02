@@ -317,17 +317,24 @@ def check_epics(view, epics):
 
 
 def other_pins(view, epics, agent_id):
-    """Beads under *epics* whose own nearer mark names another agent or a team: kept as the
-    owner set them, and listed so the start screen can say so."""
-    heads = {epic["id"]: (epic["agent"], epic["team"]) for epic in view["epics"]}
+    """Beads under *epics* that carry their own pin to another agent or a team: kept as the
+    owner set them, and listed so the start screen can say so. A bead's own labels count,
+    not the mark it inherits: one that names the epic's old agent keeps running there."""
     found = []
     for item in view["beads"]:
         if item["epic"] not in epics or item["id"] == item["epic"]:
             continue
-        mark = (item["agent"], item["team"])
-        if mark != (None, None) and mark != heads.get(item["epic"]) and mark != (agent_id, None):
-            found.append({"id": item["id"], "epic": item["epic"], "agent": item["agent"], "team": item["team"]})
+        agent, team = server_beads.agent_label(item["labels"]), server_beads.team_label(item["labels"])
+        if team or (agent and agent != agent_id):
+            found.append({"id": item["id"], "epic": item["epic"], "agent": agent, "team": team})
     return found
+
+
+def epic_pins(view, epics, agent_id):
+    """[{epic, agent}] for each of *epics* pinned to an agent other than *agent_id*: a
+    start takes these over only when the owner agrees."""
+    return [{"epic": epic["id"], "agent": epic["agent"]} for epic in view["epics"]
+            if epic["id"] in epics and epic["agent"] and epic["agent"] != agent_id]
 
 
 def _first(rows):
@@ -342,46 +349,86 @@ def _failure(exc):
     return text[:300]
 
 
-def apply_labels(database, epics, agent_id, past_gate, *, read=None, run=None):
-    """Put agent:<agent_id> and the usage override for *past_gate* on each epic, as Vapula.
-
-    Idempotent: each epic is read fresh and only the difference is written, so a retry
-    after a partial failure writes what is missing. Another agent's pin on the epic is
-    replaced (and reported); beads under it keep their own pins. Every epic is tried;
-    {"failed": [{epic, error}], "replaced": [{epic, agent}]}.
-    """
-    read = read or server_beads.run_existing_json
-    run = run or server_beads.run_existing
-    add_usage, drop_usage = USAGE_LABELS[past_gate]
-    failed, replaced = [], []
+def _each_epic(database, epics, write):
+    """Run *write(epic, run, read)* for every epic with one attachment to *database*.
+    Every epic is tried; returns [{epic, error}] for the ones that failed."""
+    try:
+        run, read = server_beads.attached(database)
+    except Exception as exc:  # noqa: BLE001 - recorded on the project and shown
+        return [{"epic": epic, "error": _failure(exc)} for epic in epics]
+    failed = []
     for epic in epics:
         try:
-            record = _first(read(database, ["show", epic]))
-            if record is None:
-                raise StartRefused("epics", f"{epic} was not found")
-            if record.get("status") == "closed":
-                raise StartRefused("epics", f"{epic} is closed")
-            labels = _labels(record)
-            team = server_beads.team_label(labels)
-            if team:
-                raise StartRefused("epics", f"{epic} is handed to team {team}")
-            pin = f"{server_beads.AGENT_LABEL}{agent_id}"
-            others = [label for label in labels if label.startswith(server_beads.AGENT_LABEL) and label != pin]
-            add = [label for label in [pin, *add_usage] if label not in labels]
-            drop = others + [label for label in drop_usage if label in labels]
-            if add or drop:
-                args = ["update", epic]
-                for label in add:
-                    args += ["--add-label", label]
-                for label in drop:
-                    args += ["--remove-label", label]
-                run(database, args, actor=ACTOR)
-            replaced += [{"epic": epic, "agent": label[len(server_beads.AGENT_LABEL):]} for label in others]
+            write(epic, run, read)
         except StartRefused as exc:
             failed.append({"epic": epic, "error": exc.message})
         except Exception as exc:  # noqa: BLE001 - recorded on the project and shown; the rest still written
             failed.append({"epic": epic, "error": _failure(exc)})
+    return failed
+
+
+def _update(run, epic, add, drop):
+    if add or drop:
+        args = ["update", epic]
+        for label in add:
+            args += ["--add-label", label]
+        for label in drop:
+            args += ["--remove-label", label]
+        run(args, actor=ACTOR)
+
+
+def apply_labels(database, epics, agent_id, past_gate, *, replace=False):
+    """Put agent:<agent_id> and the usage override for *past_gate* on each epic, as Vapula.
+
+    Idempotent: each epic is read fresh and only the difference is written, so a retry
+    after a partial failure writes what is missing. Another agent's pin on an epic is
+    replaced (and reported) only with *replace*; otherwise that epic fails. Beads under
+    the epics keep their own pins. {"failed": [{epic, error}], "replaced": [{epic, agent}]}.
+    """
+    add_usage, drop_usage = USAGE_LABELS[past_gate]
+    pin = f"{server_beads.AGENT_LABEL}{agent_id}"
+    replaced = []
+
+    def write(epic, run, read):
+        record = _first(read(["show", epic]))
+        if record is None:
+            raise StartRefused("epics", f"{epic} was not found")
+        if record.get("status") == "closed":
+            raise StartRefused("epics", f"{epic} is closed")
+        labels = _labels(record)
+        team = server_beads.team_label(labels)
+        if team:
+            raise StartRefused("epics", f"{epic} is handed to team {team}")
+        others = [label for label in labels if label.startswith(server_beads.AGENT_LABEL) and label != pin]
+        if others and not replace:
+            names = ", ".join(label[len(server_beads.AGENT_LABEL):] for label in others)
+            raise StartRefused("epics", f"{epic} is pinned to agent {names}")
+        _update(run, epic, [label for label in [pin, *add_usage] if label not in labels],
+                others + [label for label in drop_usage if label in labels])
+        replaced.extend({"epic": epic, "agent": label[len(server_beads.AGENT_LABEL):]} for label in others)
+
+    failed = _each_epic(database, epics, write)
     return {"failed": failed, "replaced": replaced}
+
+
+def remove_labels(database, epics, agent_id, past_gate):
+    """Take a cancelled project's labels off its epics, as Vapula: agent:<agent_id> and the
+    usage label *past_gate* put there, each only while it is still there. An epic pinned
+    to another agent since is left alone, its usage label too; a missing epic is skipped.
+    {"failed": [{epic, error}]}."""
+    pin = f"{server_beads.AGENT_LABEL}{agent_id}"
+    usage = USAGE_LABELS[past_gate][0]
+
+    def write(epic, run, read):
+        record = _first(read(["show", epic]))
+        if record is None:
+            return
+        labels = _labels(record)
+        if any(label.startswith(server_beads.AGENT_LABEL) and label != pin for label in labels):
+            return
+        _update(run, epic, [], [label for label in [pin, *usage] if label in labels])
+
+    return {"failed": _each_epic(database, epics, write)}
 
 
 def project_view(view, epics):

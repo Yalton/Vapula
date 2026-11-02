@@ -208,7 +208,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS coordination_claim_pending
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY, repo TEXT NOT NULL, database_name TEXT NOT NULL, agent TEXT NOT NULL,
   past_gate TEXT NOT NULL DEFAULT 'inherit', needs_approval INTEGER NOT NULL DEFAULT 0,
-  source TEXT NOT NULL DEFAULT 'beads', state TEXT NOT NULL,
+  replace_pins INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'beads', state TEXT NOT NULL,
   labels TEXT NOT NULL DEFAULT 'pending', labels_failed_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS project_epics (
