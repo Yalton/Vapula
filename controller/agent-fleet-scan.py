@@ -45,7 +45,7 @@ from pathlib import Path
 
 from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
-from vapula import publication_review, review, worker_events
+from vapula import capacity, publication_review, review, worker_events
 from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
 
 # Configuration comes from the environment when present, so tests and the host
@@ -1165,6 +1165,235 @@ def requeue_unchanged_normal_worker(bead, token):
     print(f" {work_name(metadata)}: unchanged worker returned queue "
           f"(attempt {attempts} {tier})")
     return True
+
+
+# A repo-bead run that a vendor refused at its usage limit (vap-a2dx.2) is not a
+# failed attempt: its work goes to a hidden WIP ref on origin, the mirror waits
+# (open, labelled usage-wait) until the blocking window resets, and the same
+# agent then resumes from that ref. A pinned claude or codex bead waits for its
+# own provider; launch_tier never resolves it to local.
+PHASE_USAGE_WAIT = "usage-wait"
+USAGE_WAIT_LABEL = "usage-wait"
+# Consecutive limit refusals while usage read as available before a human is asked,
+# as in Vapula's engine: a misread refusal must not pause and resume forever.
+USAGE_PAUSE_LIMIT = 3
+USAGE_CONTINUE = ("\n\nContinue where you left off. Your previous session stopped when its usage limit ran "
+                  "out; the work so far is in this workspace as uncommitted changes. Check it and finish "
+                  "the task; do not start over.\n")
+USAGE_WAIT_CLEARED = {"usage_wip_ref": "", "usage_wip_sha": "", "usage_wip_base": "", "usage_wip_error": "",
+                      "usage_wait_until": "", "usage_wait_noted": ""}
+
+
+def _usage_iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds")
+
+
+def _usage_epoch(text):
+    try:
+        return datetime.fromisoformat(text).timestamp() if text else None
+    except (TypeError, ValueError):
+        return None
+
+
+def run_provider(bead, worker):
+    """The subscription provider a finished normal run used, or None for a local run."""
+    provider = publication_review_tier(bead, worker, False)
+    return provider if provider in usage.PROVIDERS else None
+
+
+def worker_usage_limited(worker):
+    """True when the worker's own events carry a vendor usage-limit error."""
+    try:
+        return usage.limit_hit(worker_events.fetch_events(worker, None))
+    except Exception as exc:  # noqa: BLE001 - unreadable events: today's failed-attempt path
+        print(f"  {worker.container}: events unavailable for the usage-limit check "
+              f"({type(exc).__name__})", file=sys.stderr)
+        return False
+
+
+def usage_wait_providers(bead):
+    """The providers a paused bead may resume on: its pinned claude or codex agent's
+    own, else (an Auto agent or the ticket agent) whichever frontier provider is free."""
+    pinned = pinned_agent_id(bead)
+    agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
+    if agent is not None and agent.engine.provider in usage.PROVIDERS:
+        return (agent.engine.provider,)
+    return usage.PROVIDERS
+
+
+def pause_for_usage(bead, provider, token):
+    """Park a bead run its vendor refused at a usage limit; no attempt is counted.
+
+    The wait is durable before any effect: a crash after it is finished by
+    reconcile (finish_usage_pause) and an unsaved WIP by wake_usage_waits.
+    """
+    metadata = bead.get("metadata") or {}
+    _, source_id = bead_source(metadata)
+    run = metadata.get(active_conversation_key(metadata)) or "run"
+    fields = {**USAGE_WAIT_CLEARED, "phase": PHASE_USAGE_WAIT, "usage_wait_provider": provider,
+              "usage_wip_ref": recovery.wip_bead_ref(source_id, run),
+              "usage_wip_base": metadata.get("starting_sha") or ""}
+    beads.set_metadata(bead["id"], **fields)
+    paused = {**bead, "metadata": {**metadata, **fields}}
+    save_usage_wip(paused, token)
+    finish_usage_pause(paused)
+    print(f"  {work_name(metadata)}: {provider} hit its usage limit; paused without counting an attempt")
+
+
+def finish_usage_pause(bead):
+    """Hand a paused bead back to the queue, held by its usage-wait label."""
+    labels = [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL]
+    beads.set_labels(bead["id"], [*labels, USAGE_WAIT_LABEL])
+    beads.reopen(bead["id"])
+
+
+def save_usage_wip(bead, token):
+    """Push the paused worker checkout to its hidden WIP ref; True once saved.
+
+    A failure leaves the checkout on this host for the next scan to retry;
+    the bead never resumes from a fresh clone while it is the only copy.
+    """
+    metadata = bead.setdefault("metadata", {})
+    workspace = metadata.get("candidate_workspace") or ""
+    controller_workspace = Path(workspace).with_name(Path(workspace).name + "-controller")
+    _, source_id = bead_source(metadata)
+    try:
+        candidate = recovery.import_candidate(
+            workspace, controller_workspace, repo_url(metadata["repo"]), metadata["candidate_branch"],
+            token=token, starting_sha=metadata["usage_wip_base"])
+        if candidate is None:
+            raise RuntimeError("the worker checkout is missing")
+        sha = recovery.save_wip(Path(candidate.workspace), metadata["usage_wip_ref"],
+                                f"Fleet: work on {source_id} paused at a usage limit",
+                                token=token, remote_url=repo_url(metadata["repo"]))
+    except (RuntimeError, subprocess.CalledProcessError, OSError, KeyError) as exc:
+        detail = one_line(exc, token)[:500]
+        beads.set_metadata(bead["id"], usage_wip_error=detail)
+        metadata["usage_wip_error"] = detail
+        print(f"  {work_name(metadata)}: paused work not saved off this host ({detail})", file=sys.stderr)
+        return False
+    finally:
+        if workspace and controller_workspace.exists():
+            try:
+                _remove_workspace(controller_workspace)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                print(f"  {work_name(metadata)}: could not remove {controller_workspace} ({exc})",
+                      file=sys.stderr)
+    beads.set_metadata(bead["id"], usage_wip_sha=sha, usage_wip_error="")
+    metadata.update(usage_wip_sha=sha, usage_wip_error="")
+    return True
+
+
+def usage_resume(metadata):
+    """Where a released bead resumes: its saved WIP, or None for a fresh start."""
+    if metadata.get("usage_wip_ref") and metadata.get("usage_wip_sha") and metadata.get("usage_wip_base"):
+        return {"ref": metadata["usage_wip_ref"], "sha": metadata["usage_wip_sha"],
+                "base": metadata["usage_wip_base"]}
+    return None
+
+
+def _usage_clears(providers, used, now):
+    """When the earliest of *providers* clears, or a recheck interval from *now* when unknown or past."""
+    times = [usage.clears_at(name, used.get(name)) for name in providers]
+    until = min(times) if times and all(t is not None for t in times) else None
+    return until if until is not None and until > now else now + capacity.USAGE_RECHECK_SECONDS
+
+
+def give_up_usage_wait(bead, reason, token):
+    """Hand a bead whose limit refusals do not look like real limits to a human."""
+    beads.set_labels(bead["id"], stuck_labels(bead))
+    set_phase(bead, PHASE_STUCK, stuck_reason=reason)
+    report_work(bead, reason, token, give_up=True)
+    print(f"  {work_name(bead.get('metadata') or {})}: {reason}; handed to a human")
+
+
+def wake_usage_waits(used, token, now=None):
+    """Decide, note and end each usage wait from the windows this scan read.
+
+    The first look after a pause sets the wait: the blocking window's reset,
+    else a recheck interval. A refusal while the run's provider reads available
+    and unblocked is suspicious; USAGE_PAUSE_LIMIT of them in a row go to a
+    human. A wait that is due ends when a provider the bead may run on is free:
+    the label goes and dispatch claims the bead this same scan.
+    """
+    now = time.time() if now is None else now
+    for bead in beads.list_all():
+        if bead.get("status") != "open" or USAGE_WAIT_LABEL not in (bead.get("labels") or []):
+            continue
+        try:
+            _wake_usage_wait(bead, used or {}, token, now)
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one bead must not stop the others
+            print(f"  {work_name(bead.get('metadata') or {})}: usage wait check deferred "
+                  f"({one_line(exc, token)})", file=sys.stderr)
+
+
+def _wake_usage_wait(bead, used, token, now):
+    metadata = bead.setdefault("metadata", {})
+    held = False
+    if metadata.get("usage_wip_ref") and not metadata.get("usage_wip_sha"):
+        if not save_usage_wip(bead, token):
+            workspace = metadata.get("candidate_workspace")
+            held = bool(workspace) and Path(workspace).is_dir()
+            if not held:
+                # Nothing left to save: the bead starts over rather than wait forever.
+                beads.set_metadata(bead["id"], usage_wip_ref="")
+                metadata["usage_wip_ref"] = ""
+    run = metadata.get("usage_wait_provider")
+    providers = usage_wait_providers(bead)
+    free = [name for name in providers if usage.available(name, used.get(name))]
+    run_block = usage.clears_at(run, used.get(run)) if run in usage.PROVIDERS else None
+    run_free = run in free and (run_block is None or run_block <= now)
+    others_free = [name for name in free if name != run]
+    until = _usage_epoch(metadata.get("usage_wait_until"))
+    if until is None:
+        if run_free:
+            pauses = int(metadata.get("usage_pauses") or 0) + 1
+            if pauses >= USAGE_PAUSE_LIMIT:
+                give_up_usage_wait(bead, f"{run} kept refusing with a usage-limit error while its usage "
+                                         f"read as available; the work so far is saved at "
+                                         f"{metadata.get('usage_wip_ref') or 'the fleet host'}", token)
+                return
+            beads.set_metadata(bead["id"], usage_pauses=pauses)
+            until = now + capacity.USAGE_RECHECK_SECONDS
+        elif others_free:
+            until = now
+        else:
+            until = _usage_clears(providers, used, now)
+    if until <= now and (run_free or others_free) and not held:
+        beads.set_labels(bead["id"], [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL])
+        beads.set_metadata(bead["id"], usage_wait_until="", usage_wait_noted="")
+        print(f"  {work_name(metadata)}: usage available again; resuming")
+        return
+    if until <= now:
+        until = (now + capacity.USAGE_RECHECK_SECONDS if run_free or others_free
+                 else _usage_clears(providers, used, now))
+    stamp = _usage_iso(until)
+    if metadata.get("usage_wait_until") != stamp:
+        beads.set_metadata(bead["id"], usage_wait_until=stamp)
+        metadata["usage_wait_until"] = stamp
+    if metadata.get("usage_wait_noted") != stamp:
+        note_usage_wait(bead, stamp)
+
+
+def note_usage_wait(bead, stamp):
+    """Say on the source bead (once per wait time) why it waits, until when, and where its work is."""
+    metadata = bead.get("metadata") or {}
+    database, source_id = bead_source(metadata)
+    ref, sha = metadata.get("usage_wip_ref"), metadata.get("usage_wip_sha")
+    saved = (f"The work so far is saved on origin at {ref} ({sha[:12]})." if ref and sha else
+             f"The work so far is still only on the fleet host ({metadata.get('usage_wip_error') or 'not saved yet'}); "
+             "the fleet keeps trying to save it." if ref else "No earlier work was saved; it starts over.")
+    text = (f"Fleet paused this bead: {metadata.get('usage_wait_provider') or 'the frontier provider'} hit its "
+            f"usage limit. {saved} The same agent resumes it after {stamp} (UTC).")
+    try:
+        server_beads.note(database, source_id, text)
+        view_registry.record_alert(f"{work_name(metadata)}: waiting for usage reset until {stamp}")
+    except Exception as exc:  # noqa: BLE001 - the wait itself is durable in the queue
+        print(f"  {work_name(metadata)}: could not note the usage wait ({exc})", file=sys.stderr)
+        return
+    beads.set_metadata(bead["id"], usage_wait_noted=stamp)
 
 
 ISSUE_REF = re.compile(r"#(\d+)(?!\d)")
@@ -3035,6 +3264,9 @@ def reconcile(token, deferred_repos=()):
         if metadata.get("phase") == PHASE_RETRY_PENDING:
             requeue_unchanged_normal_worker(bead, token)
             continue
+        if metadata.get("phase") == PHASE_USAGE_WAIT:
+            finish_usage_pause(bead)  # paused, but the hand-back did not land
+            continue
         repo, number = metadata.get("repo"), metadata.get("issue")
         conversation = metadata.get(active_conversation_key(metadata))
         if metadata.get("phase") == "preparing" and not conversation:
@@ -3293,7 +3525,8 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     blocked = usage.unavailable_tiers(used) + missing + pins_without_usage(used)
     exclude = (blocked
                + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL,
-                  sync.WAITING_LABEL, sync.EDITED_LABEL, MAINTENANCE_WAIT_LABEL, TEAM_MIRROR_LABEL])
+                  sync.WAITING_LABEL, sync.EDITED_LABEL, MAINTENANCE_WAIT_LABEL, TEAM_MIRROR_LABEL,
+                  USAGE_WAIT_LABEL])
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
@@ -3486,9 +3719,10 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                            if maintenance.is_maintenance_issue(issue.get("body"))
                            and (maintenance.target_from_issue(issue.get("body")) or {}).get("kind")
                            in OWNER_REVIEW_KINDS else settings["integration_branch"])
+            resume = usage_resume(metadata)
             worker, workspace, starting_sha = spawn(
                 repo, issue, bot, token, False, base=destination,
-                tier=current_tier(bead), used=used, bead=bead,
+                tier=current_tier(bead), used=used, bead=bead, resume=resume,
                 on_worker=lambda name, bead_id=bead["id"]: beads.set_metadata(
                     bead_id, worker_container=name),
                 view={"repo": repo, "issue": number, "title": issue.get("title", ""),
@@ -3516,7 +3750,8 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                            maintenance_target_component=(maintenance.target_from_issue(issue.get("body")) or {}).get("component", ""),
                            maintenance_ecosystem=ecosystem,
                            attempt_kind="normal",
-                           publication_state="prepared")
+                           publication_state="prepared",
+                           **(USAGE_WAIT_CLEARED if resume else {}))
         set_phase(bead, PHASE_RUNNING, publication_state="running")
         if busy_maintenance is not None and _is_maintenance_bead(bead):
             busy_maintenance.add(repo)
@@ -5254,6 +5489,10 @@ def _finalize_terminal_candidate(bead, token):
         return True
     if verify_deferred(bead, token):
         return True
+    limited = None
+    if normal and metadata.get("attempt_kind") == "normal" and bead_source(metadata):
+        provider = run_provider(bead, worker)
+        limited = provider if provider and worker_usage_limited(worker) else None
     settings = project_settings(metadata["repo"], token)
     review_fields = {}
     if settings.get("publication_review"):
@@ -5268,6 +5507,13 @@ def _finalize_terminal_candidate(bead, token):
                          if "publication_review" in settings or metadata.get("review_enabled") else {})
     stop_and_revoke(bead, worker, status=status)
     isolation.reclaim_candidate(workspace)
+    if limited:
+        pause_for_usage(bead, limited, token)
+        note_view_result(worker.container, f"Paused: {limited} hit its usage limit. The work is saved and "
+                         "the same agent resumes it after the reset.")
+        return True
+    if int(metadata.get("usage_pauses") or 0):
+        beads.set_metadata(bead["id"], usage_pauses=0)  # a run past the limit: the next refusal starts over
     if settings.get("publication_review"):
         review_fields["review_assumptions"] = publication_review.take_assumptions(workspace)
 
@@ -6790,7 +7036,9 @@ def maintenance_step(body, metadata=None):
 
 
 def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
-          on_worker=None, view=None, bead=None):
+          on_worker=None, view=None, bead=None, resume=None):
+    """Prepare a worker checkout and start the worker; *resume* (usage_resume) starts
+    it from a usage pause's saved WIP with a continue line instead of from *base*."""
     number = issue["number"]
     bead_id = issue.get("bead")
     workdir = work_workspace(repo, number, bead_id)
@@ -6819,7 +7067,13 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         label = f"{repo} {bead_id}" if bead_id else f"{repo}#{number}"
         print(f"    would spawn agent for {label} in {workdir}")
         return None
-    _, starting_sha = prepare_worker_workspace(workdir, repo, work_branch(number, bead_id), bot, token, base)
+    if resume:
+        _, starting_sha = recovery.prepare_resume(
+            workdir, repo_url(repo), work_branch(number, bead_id), token=token, base=resume["base"],
+            wip_ref=resume["ref"], wip_sha=resume["sha"])
+        prompt += USAGE_CONTINUE
+    else:
+        _, starting_sha = prepare_worker_workspace(workdir, repo, work_branch(number, bead_id), bot, token, base)
     # Resolve frontier to a concrete provider once: the agent configuration and
     # the proxy environment must agree on which vendor is being called.
     resolved_tier = launch_tier(bead, tier, used)
@@ -7806,6 +8060,14 @@ def _main():
 
     spawned = review_spawns
     used = provider_usage()
+    if not args.dry_run and not deferred_repos:
+        phase("usage-waits")
+        try:
+            wake_usage_waits(used, token)
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the waits stay; the next scan rechecks
+            print(f"usage wait pass failed ({one_line(exc, token)})", file=sys.stderr)
     if not args.dry_run:
         phase("conflict-recovery")
         spawned += recover_merge_conflicts(healthy_enrolled, bot,
