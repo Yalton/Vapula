@@ -17,6 +17,8 @@ VENDOR_LIMIT = 100.0
 def gate(past_gate, threshold=None):
     """The threshold for work that is (or is not) allowed past the usage gate."""
     return VENDOR_LIMIT if past_gate else threshold
+
+
 # Text a vendor's refusal carries when a subscription window is spent. Vapula's
 # engine and the fleet scanner both read worker error events against this list.
 LIMIT_SIGNS = ("usage limit", "usage cap", "subscription limit", "quota exhausted", "hit your limit")
@@ -62,7 +64,6 @@ def limit_hit(events):
                for event in events or ())
 
 
-
 def final_limit_hit(events):
     """True when the top-level session's last error names a usage limit and the session
     said nothing after it: a refusal it recovered from, or a child session's, never counts."""
@@ -74,6 +75,7 @@ def final_limit_hit(events):
         if event.get("type") == "error":
             return limit_error(event.get("error"))
     return False
+
 
 def _number(value):
     """A finite real int or float (bool is not a number here)."""

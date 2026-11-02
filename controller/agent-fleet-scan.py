@@ -1331,9 +1331,9 @@ def usage_resume(metadata):
     return None
 
 
-def _usage_clears(providers, used, now):
+def _usage_clears(providers, used, now, gate=None):
     """When the earliest of *providers* clears, or a recheck interval from *now* when unknown or past."""
-    times = [usage.clears_at(name, used.get(name)) for name in providers]
+    times = [usage.clears_at(name, used.get(name), gate) for name in providers]
     until = min(times) if times and all(t is not None for t in times) else None
     return until if until is not None and until > now else now + capacity.USAGE_RECHECK_SECONDS
 
@@ -1386,8 +1386,11 @@ def _wake_usage_wait(bead, used, token, now):
                 metadata["usage_wip_ref"] = ""
     run = metadata.get("usage_wait_provider")
     providers = usage_wait_providers(bead)
-    free = [name for name in providers if usage.available(name, used.get(name))]
-    run_block = usage.clears_at(run, used.get(run)) if run in usage.PROVIDERS else None
+    pinned = pinned_agent_id(bead)
+    agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
+    gate = agent_gate(agent, metadata.get("repo")) if agent is not None else None  # as launch_tier
+    free = [name for name in providers if usage.available(name, used.get(name), gate)]
+    run_block = usage.clears_at(run, used.get(run), gate) if run in usage.PROVIDERS else None
     run_free = run in free and (run_block is None or run_block <= now)
     others_free = [name for name in free if name != run]
     until = _usage_epoch(metadata.get("usage_wait_until"))
@@ -1404,7 +1407,7 @@ def _wake_usage_wait(bead, used, token, now):
         elif others_free:
             until = now
         else:
-            until = _usage_clears(providers, used, now)
+            until = _usage_clears(providers, used, now, gate)
     if until <= now and (run_free or others_free) and not held:
         beads.set_labels(bead["id"], [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL])
         avoid = ({"usage_avoid_provider": run, "usage_avoid_until": _usage_iso(run_block)}
@@ -1414,7 +1417,7 @@ def _wake_usage_wait(bead, used, token, now):
         return
     if until <= now:
         until = (now + capacity.USAGE_RECHECK_SECONDS if run_free or others_free
-                 else _usage_clears(providers, used, now))
+                 else _usage_clears(providers, used, now, gate))
     stamp = _usage_iso(until)
     if metadata.get("usage_wait_until") != stamp:
         beads.set_metadata(bead["id"], usage_wait_until=stamp)

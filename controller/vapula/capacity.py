@@ -19,6 +19,7 @@ from fleet import broker_client, subscription, usage
 USAGE_STEP = 5  # a gate reason shows usage to this many percent, so a poll rewrites it only per step
 LOCAL_SLOT_WAIT = "waiting for a free model slot"
 USAGE_RECHECK_SECONDS = 900  # how often a usage pause re-reads usage when no reset time is known
+_number = usage._number  # a finite real number, as usage.clears_at reads windows
 
 
 class CapacityUnavailable(RuntimeError):

@@ -6461,6 +6461,18 @@ class UsageLimitPauseTests(unittest.TestCase):
             m = self.wake([copy.deepcopy(unsaved)], used, save=lambda bead, token: True)
             self.assertEqual(m.set_labels.call_args.args, ("fleet-9", ["tier:frontier", "agent:claude"]))
 
+    def test_a_past_gate_agent_resumes_under_its_own_gate(self):
+        # Allowed past the gate: its five_hour reset frees it although the week reads 85%.
+        raw = scan.FLEET_SETTINGS.to_json()
+        for agent in raw["agents"]:
+            if agent["id"] == "claude":
+                agent["past_usage_gate"] = True
+        used = {"claude": {"five_hour": 5, "seven_day": 85, "resets_at": {"seven_day": NOW + 5 * 86400}}}
+        due = usage_wait_bead(usage_wait_until=scan._usage_iso(NOW - 1), usage_wait_noted="x")
+        with patch.object(scan, "FLEET_SETTINGS", scan.fleet_settings.validate(raw)):
+            m = self.wake([due], used)
+        self.assertEqual(m.set_labels.call_args.args, ("fleet-9", ["tier:frontier", "agent:claude"]))
+
     def test_an_auto_bead_released_to_another_provider_keeps_off_the_refusing_one(self):
         # Codex refused on a full five_hour window that admission ignores: Claude is free,
         # so the bead resumes, but never on Codex again before that window resets.
