@@ -1415,8 +1415,7 @@ class App(job_api.JobApiRoutes):
             if failed:
                 result = {"failed": failed, "wrote": {}}
             else:
-                result = projects.remove_labels(row["database"], row["epics"], row["agent"], row["epic_labels"],
-                                                previous=row["previous_agents"])
+                result = projects.remove_labels(row["database"], row["epics"], row["agent"], row["epic_labels"])
         else:
             result = projects.apply_labels(row["database"], row["epics"], row["agent"], row["past_gate"],
                                            row["epic_labels"])

@@ -10718,6 +10718,8 @@ class HeldBeadTests(unittest.TestCase):
     def setUp(self):
         AgentPinTests.setUp(self)
         self.calls = []
+        self.remote = {}
+        self.addCleanup(scan.HOLD_UNKNOWN_DATABASES.clear)
         self.held = {"vap-1"}
         self.rows = []
         self.meta = {}
@@ -10747,7 +10749,7 @@ class HeldBeadTests(unittest.TestCase):
             (scan, "open_bead_pull"): {"return_value": None},
             (scan, "stop_and_revoke"): {"side_effect": record("stop")},
             (scan.recovery, "copy_remote_ref"): {"side_effect": record("copy")},
-            (scan.recovery, "remote_ref_exists"): {"return_value": False},
+            (scan.recovery, "remote_ref_sha"): {"side_effect": lambda url, ref, token: self.remote.get(ref)},
             (scan, "report_work"): {"side_effect": record("report")},
             (scan.server_beads, "held"): {"return_value": True},
         }
@@ -10820,11 +10822,34 @@ class HeldBeadTests(unittest.TestCase):
 
     def test_a_branch_already_pushed_by_this_hold_is_not_pushed_again(self):
         row = usage_wait_bead()
-        with patch.object(scan.recovery, "remote_ref_exists", return_value=True):
-            names = self.hold(row)
+        self.remote["refs/heads/vapula/released/vap-1-1"] = "wipsha"  # this hold's commit: pushed before a crash
+        names = self.hold(row)
         self.assertNotIn("copy", names)
         self.assertIn("vapula/released/vap-1-1", self.note())
         self.assertIn("release", names)
+        self.assertEqual(row["metadata"]["held_commit"], "wipsha")
+
+    def test_someone_elses_branch_of_that_name_is_never_taken_for_this_holds_work(self):
+        row = usage_wait_bead()
+        self.remote["refs/heads/vapula/released/vap-1-1"] = "ownerssha"  # an old mirror's count, or the owner's
+        self.remote["refs/heads/vapula/released/vap-1-2"] = "othersha"
+        self.hold(row)
+        self.assertEqual(next(c for c in self.calls if c[0] == "copy")[1][3], "refs/heads/vapula/released/vap-1-3")
+        self.assertEqual((row["metadata"]["held_branch"], row["metadata"]["held_count"]),
+                         ("vapula/released/vap-1-3", 3))
+        self.assertIn("vapula/released/vap-1-3", self.note())
+
+    def test_a_pushed_checkout_is_recognised_only_by_its_recorded_commit(self):
+        workspace = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+        row = mirror(phase=scan.PHASE_RUNNING, candidate_workspace=str(workspace), candidate_branch="bead/vap-1",
+                     starting_sha="base")
+        self.remote["refs/heads/vapula/released/vap-1-1"] = "unknownsha"
+        with patch.object(scan.recovery, "import_candidate", return_value=SimpleNamespace(workspace=str(workspace))), \
+                patch.object(scan.recovery, "save_wip", return_value="abc123def4567") as save:
+            self.hold(row)
+        self.assertEqual(save.call_args.args[1], "refs/heads/vapula/released/vap-1-2")
+        self.assertEqual(row["metadata"]["held_commit"], "abc123def4567")
 
     def test_a_hold_whose_work_cannot_be_pushed_goes_to_a_human_with_its_work_kept(self):
         row = usage_wait_bead(held_failures=scan.HELD_SAVE_LIMIT - 1)
@@ -10860,13 +10885,31 @@ class HeldBeadTests(unittest.TestCase):
         self.assertIn("https://g/o/r/pulls/7", self.note())
         self.assertIn("vapula/released/vap-1-1", self.note())
 
-    def test_an_unreadable_held_list_holds_that_databases_queue_back(self):
+    def test_an_unreadable_held_list_stops_that_databases_work_for_the_scan(self):
         queued = mirror(status="open", phase="queued")
         queued["labels"] = ["tier:local"]
+        with patch.object(scan.server_beads, "run_json", side_effect=RuntimeError("server down")), \
+                patch.object(scan.beads, "set_labels", side_effect=RuntimeError("db locked")):
+            self.hold(queued)
+        self.assertNotIn("release", [c[0] for c in self.calls])
+        # Fail closed, whatever the label write did: no dispatch, and no resume of its retained runs.
+        self.assertEqual(scan.HOLD_UNKNOWN_DATABASES, {"vap"})
+        with patch.object(scan.beads, "ready_claim") as claim:
+            self.assertEqual(scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used={}), 0)
+        claim.assert_not_called()
+        paused = usage_wait_bead(usage_wait_until=scan._usage_iso(NOW - 1))
+        retained = mirror(phase="verification-failed", conversation_id="c-1")
+        with patch.object(scan.beads, "list_all", return_value=[paused, retained]), \
+                patch.object(scan, "_wake_usage_wait") as wake, patch.object(scan.server_beads, "handoff") as walk, \
+                patch.object(scan, "finalize_terminal_candidate") as finalize:
+            scan.wake_usage_waits({}, "token", now=NOW)
+            scan.recover_ci_candidates("token")
+        wake.assert_not_called()
+        walk.assert_not_called()
+        finalize.assert_not_called()
         with patch.object(scan.server_beads, "run_json", side_effect=RuntimeError("server down")):
             self.hold(queued)
         self.assertIn(scan.HOLD_UNKNOWN_LABEL, queued["labels"])
-        self.assertNotIn("release", [c[0] for c in self.calls])
         self.held = set()
         self.hold(queued)
         self.assertNotIn(scan.HOLD_UNKNOWN_LABEL, queued["labels"])

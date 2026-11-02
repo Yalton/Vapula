@@ -1582,8 +1582,8 @@ def wake_usage_waits(used, token, now=None):
     now = time.time() if now is None else now
     walks = {}
     for bead in beads.list_all():
-        if (bead.get("metadata") or {}).get("phase") == PHASE_HELD:
-            continue  # hold_released_beads hands it back; it never wakes
+        if (bead.get("metadata") or {}).get("phase") == PHASE_HELD or hold_unknown(bead.get("metadata")):
+            continue  # held, or maybe held: hold_released_beads decides; it never wakes
         if bead.get("status") == "open":
             try:
                 refresh_usage_labels(bead, walks, now)
@@ -2581,7 +2581,15 @@ HELD_MIRROR_LABEL = "fleet-held"
 HOLD_UNKNOWN_LABEL = "fleet-hold-unknown"
 HELD_SAVE_LIMIT = USAGE_WIP_SAVE_LIMIT
 HELD_FIELDS = {"held_from": "", "held_saved": "", "held_note": "", "held_noted": "", "held_closed": "",
-               "held_released": "", "held_failures": 0, "held_error": "", "held_branch": ""}
+               "held_released": "", "held_failures": 0, "held_error": "", "held_branch": "", "held_commit": ""}
+# Databases whose held beads could not be listed this scan: nothing of theirs is
+# dispatched, woken or resumed until a listing says whether it is held.
+HOLD_UNKNOWN_DATABASES = set()
+
+
+def hold_unknown(metadata):
+    source = bead_source(metadata or {})
+    return bool(source) and source[0] in HOLD_UNKNOWN_DATABASES
 
 
 def released_branch(source_id, count):
@@ -2612,6 +2620,7 @@ def _mark_hold_unknown(bead, unknown):
 def hold_released_beads(token):
     """Hand back every mirror whose source bead the owner holds, its work saved first."""
     held = {}
+    HOLD_UNKNOWN_DATABASES.clear()
     for bead in beads.list_all():
         metadata = bead.get("metadata") or {}
         source = bead_source(metadata)
@@ -2635,6 +2644,7 @@ def hold_released_beads(token):
                 print(f"  {database}: could not list held beads ({one_line(exc, token)}); "
                       "its queued beads wait a scan", file=sys.stderr)
                 held[database] = None
+                HOLD_UNKNOWN_DATABASES.add(database)
         try:
             if bead.get("status") == "open":
                 _mark_hold_unknown(bead, held[database] is None)
@@ -2736,32 +2746,56 @@ def give_up_held(bead, detail, token):
     print(f"  {work_name(metadata)}: {reason}; handed to a human")
 
 
+def _free_held_branch(bead, source_id, remote, token, expected):
+    """(branch, pushed): this hold's branch, moved on to the next free name while one
+    is there that is not this hold's own push of *expected* (an older mirror's count,
+    or a branch the owner made). pushed: the branch already holds *expected*."""
+    metadata = bead.get("metadata") or {}
+    count = int(metadata.get("held_count") or 1)
+    branch = metadata.get("held_branch") or released_branch(source_id, count)
+    while True:
+        there = recovery.remote_ref_sha(remote, f"refs/heads/{branch}", token=token)
+        if there is None:
+            return branch, False
+        if expected and there == expected:
+            return branch, True
+        count += 1
+        branch = released_branch(source_id, count)
+        _held_fields(bead, held_count=count, held_branch=branch, held_commit="")
+
+
 def save_held_work(bead, token):
     """(note text, released branch or None): where the held bead's work now is.
-    Raises when it could not be pushed; nothing is released then. The branch is
-    this hold's own and is never overwritten: one already there is this hold's
-    earlier push, whose record a crash lost."""
+    Raises when it could not be pushed; nothing is released then. Every push goes
+    to a branch not there before, recorded with its commit first when known, so
+    neither a later hold nor someone else's branch is ever taken for this work."""
     metadata = bead.get("metadata") or {}
     _, source_id = bead_source(metadata)
     repo = metadata["repo"]
-    branch = metadata.get("held_branch") or released_branch(source_id, int(metadata.get("held_count") or 1))
     remote = repo_url(repo)
     pull = open_bead_pull(repo, source_id, token)
     kept = (f"Its pull request #{pull['number']} ({pull.get('html_url') or ''}) is left open; "
             "the fleet will not merge it.") if pull else ""
-    if recovery.remote_ref_exists(remote, f"refs/heads/{branch}", token=token):
-        return " ".join(filter(None, [kept, f"Its unfinished work is on branch {branch}; it was not merged."])), branch
     if not pull and metadata.get("usage_wip_ref") and metadata.get("usage_wip_sha"):
         sha = metadata["usage_wip_sha"]
-        recovery.copy_remote_ref(remote, metadata["usage_wip_ref"], sha, f"refs/heads/{branch}", token=token)
+        branch, pushed = _free_held_branch(bead, source_id, remote, token, sha)
+        _held_fields(bead, held_commit=sha)
+        if not pushed:
+            recovery.copy_remote_ref(remote, metadata["usage_wip_ref"], sha, f"refs/heads/{branch}", token=token)
         return f"Its unfinished work is on branch {branch} ({sha[:12]}); it was not merged.", branch
     if not pull and metadata.get("publication_state") in {"committed", "pushed"} and metadata.get("candidate_commit"):
         sha = metadata["candidate_commit"]
-        recovery.push(Path(metadata["publication_workspace"]), branch, token=token, remote_url=remote, sha=sha)
+        branch, pushed = _free_held_branch(bead, source_id, remote, token, sha)
+        _held_fields(bead, held_commit=sha)
+        if not pushed:
+            recovery.push(Path(metadata["publication_workspace"]), branch, token=token, remote_url=remote, sha=sha)
         return f"Its finished but unmerged work is on branch {branch} ({sha[:12]}).", branch
-    sha = _save_held_checkout(metadata, source_id, branch, remote, token)
+    # The checkout's commit is made at push time: only a recorded one is recognised.
+    branch, pushed = _free_held_branch(bead, source_id, remote, token, metadata.get("held_commit"))
+    sha = metadata["held_commit"] if pushed else _save_held_checkout(metadata, source_id, branch, remote, token)
     if sha is None:
         return kept or "It was handed back before any work was saved.", None
+    _held_fields(bead, held_commit=sha)
     changes = "Its unpublished changes" if pull else "Its unfinished work"
     return " ".join(filter(None, [kept, f"{changes} are on branch {branch} ({sha[:12]}); not merged."])), branch
 
@@ -4198,6 +4232,10 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     code here. A claim that cannot be turned into a running worker is handed back
     immediately rather than left in_progress with nothing working it.
     """
+    if HOLD_UNKNOWN_DATABASES and not dry_run:
+        # Fail closed: a bead of those databases may be held by its owner.
+        print(f"  held beads unreadable in {', '.join(sorted(HOLD_UNKNOWN_DATABASES))}; nothing dispatched this scan")
+        return 0
     used = provider_usage() if used is None else used
     missing = tiers_without_agent()
     for label in missing:
@@ -7238,8 +7276,8 @@ def recover_ci_candidates(token, deferred_repos=(), *, max_review_spawns=0, used
             continue
         if completed_by_merge(metadata):
             continue  # merged: no repair, retry or republication
-        if metadata.get("phase") == PHASE_HELD:
-            continue  # held by the owner: never republished
+        if metadata.get("phase") == PHASE_HELD or hold_unknown(metadata):
+            continue  # held (or maybe held) by the owner: never resumed or republished
         if legacy_canvas_claim(metadata):
             continue  # reconcile reports it.
         if (metadata.get("phase") in {PHASE_VERIFYING, PHASE_PUBLICATION_REVIEW}
@@ -8027,8 +8065,8 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                 continue
             metadata = bead.get("metadata") or {}
             phase_name = metadata.get("phase")
-            if phase_name == PHASE_HELD:
-                print(f"  {work_name(metadata)}: CI red, but the bead is held by its owner")
+            if phase_name == PHASE_HELD or hold_unknown(metadata):
+                print(f"  {work_name(metadata)}: CI red, but the bead is or may be held by its owner")
                 continue
             if phase_name == PHASE_OWNER_REVIEW or owner_review(metadata):
                 print(f"  {work_name(metadata)}: CI red on an owner-review pull request; "

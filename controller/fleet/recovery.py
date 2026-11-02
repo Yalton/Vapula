@@ -359,6 +359,18 @@ def wip_bead_ref(bead_id: str, run_id: str) -> str:
     return f"refs/vapula/wip/bead-{part(bead_id)}/{part(run_id)}"
 
 
+def remote_ref_sha(clean_url: str, ref: str, *, token: str) -> str | None:
+    """The commit *ref* names on the remote, or None when it is not there; an
+    unreachable remote raises rather than reading as missing."""
+    listed = subprocess.run(["git", "-c", "maintenance.auto=false", "ls-remote", "--exit-code", clean_url, ref],
+                            text=True, capture_output=True, env=_credential_env(token, clean_url))
+    if listed.returncode == 2:  # --exit-code: the remote answered and has no such ref
+        return None
+    if listed.returncode:
+        raise subprocess.CalledProcessError(listed.returncode, listed.args, listed.stdout, listed.stderr)
+    return listed.stdout.split()[0]
+
+
 def remote_ref_exists(clean_url: str, ref: str, *, token: str) -> bool:
     """Whether *ref* is on the remote; an unreachable remote raises rather than reading as missing."""
     listed = subprocess.run(["git", "-c", "maintenance.auto=false", "ls-remote", "--exit-code", clean_url, ref],

@@ -696,6 +696,14 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             recovery.copy_remote_ref(str(bare), ref, sha, "refs/heads/integration", token="tok")
 
+    def test_remote_ref_sha_reads_a_branch_or_none(self):
+        workspace, bare = self._wip_workspace()
+        sha = recovery.save_wip(workspace, "refs/heads/vapula/released/vap-1-1", "wip", token="tok", remote_url=str(bare))
+        self.assertEqual(recovery.remote_ref_sha(str(bare), "refs/heads/vapula/released/vap-1-1", token="tok"), sha)
+        self.assertIsNone(recovery.remote_ref_sha(str(bare), "refs/heads/vapula/released/vap-1-2", token="tok"))
+        with self.assertRaises(subprocess.CalledProcessError):
+            recovery.remote_ref_sha(str(Path(self.tempdir.name) / "nope.git"), "refs/heads/x", token="tok")
+
     def test_delete_wip_refs_with_nothing_to_delete_makes_no_call(self):
         with patch("fleet.recovery.subprocess.run") as run:
             recovery.delete_wip_refs("https://g/o/r.git", [], token="tok")

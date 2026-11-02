@@ -1045,7 +1045,7 @@ class Store:
                 if taken:
                     raise ProjectEpicTaken(epic, taken[0])
             db.execute("INSERT INTO projects (id, repo, database_name, agent, past_gate, needs_approval, "
-                       "source, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       "source, state, created_at, updated_at, unhold_pending) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
                        (project_id, repo, database, agent, past_gate, int(bool(needs_approval)), source, state,
                         at, at))
             db.executemany("INSERT INTO project_epics (project_id, database_name, epic_id, position, replace_from) "
@@ -1063,7 +1063,8 @@ class Store:
                               "ORDER BY position", [row["id"] for row in rows]):
             epics.setdefault(row["project_id"], []).append(row["epic_id"])
             labels.setdefault(row["project_id"], {})[row["epic_id"]] = {
-                "replace": row["replace_from"], "agent": bool(row["wrote_agent"]), "usage": row["wrote_usage"]}
+                "replace": row["replace_from"], "agent": bool(row["wrote_agent"]), "usage": row["wrote_usage"],
+                "pin": row["wrote_pin"]}
         return [{"id": row["id"], "repo": row["repo"], "database": row["database_name"],
                  "epics": epics.get(row["id"], []), "agent": row["agent"], "past_gate": row["past_gate"],
                  "needs_approval": bool(row["needs_approval"]), "source": row["source"], "state": row["state"],
@@ -1101,9 +1102,10 @@ class Store:
         """Record which labels Vapula itself put on each epic: *wrote* is {epic: {agent: bool,
         usage: label or None}}. A cancel takes off only these."""
         with closing(self._connect()) as db, db:
-            db.executemany("UPDATE project_epics SET wrote_agent = ?, wrote_usage = ? WHERE project_id = ? AND "
-                           "epic_id = ?", [(int(bool(mark["agent"])), mark["usage"], project_id, epic)
-                                           for epic, mark in wrote.items()])
+            db.executemany("UPDATE project_epics SET wrote_agent = ?, wrote_usage = ?, wrote_pin = ? "
+                           "WHERE project_id = ? AND epic_id = ?",
+                           [(int(bool(mark["agent"])), mark["usage"], mark.get("pin"), project_id, epic)
+                            for epic, mark in wrote.items()])
 
     def release_project(self, project_id):
         """Start releasing an active project: it keeps holding its epics until Vapula has taken
