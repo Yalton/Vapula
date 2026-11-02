@@ -109,6 +109,7 @@ const TWO_EPICS = {
 const project = (extra: Record<string, unknown> = {}) => ({
   id: "p-0123456789ab", repo: "yalt/watchtower", database: "watch", epics: ["w-2"], agent: "local",
   past_gate: "on", needs_approval: false, source: "beads", state: "active", labels: "applied", labels_failed: [],
+  replace: false, writing: false,
   created_at: "2026-11-02T18:00:00+00:00", updated_at: "2026-11-02T18:00:00+00:00",
   run: { state: "queued", usage_wait_until: null, needs_owner: 0 }, ...extra,
 });
@@ -116,15 +117,21 @@ const project = (extra: Record<string, unknown> = {}) => ({
 test("a project starts from chosen epics, and a partial label write is shown and retried", async ({ page }) => {
   let listed: unknown[] = [project({ id: "p-aaaaaaaaaaaa", epics: ["w-1"], agent: "frontier", past_gate: "inherit" })];
   const posted: Record<string, unknown>[] = [];
+  const asked: string[] = [];
+  page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.accept(); });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
     repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, async (route) => {
     if (route.request().method() === "GET") return route.fulfill({ json: { projects: listed } });
     posted.push(route.request().postDataJSON());
-    const started = project({ agent: posted[0].agent, labels: "partial",
-      labels_failed: [{ epic: "w-2", error: "bd timed out" }] });
-    listed = [started, ...listed];
-    return route.fulfill({ status: 201, json: { project: started, replaced: [],
+    if (posted.length === 1) {
+      return route.fulfill({ status: 409, json: { error: "Already pinned", field: "replace",
+        pins: [{ epic: "w-2", agent: "codex" }], other_pins: [] } });
+    }
+    const started = project({ agent: posted[0].agent, labels: "pending", writing: true, replace: true });
+    // The write finishes in the background: the next read of the list shows how it went.
+    listed = [{ ...started, writing: false, labels: "partial", labels_failed: [{ epic: "w-2", error: "bd timed out" }] }, ...listed];
+    return route.fulfill({ status: 201, json: { project: started, replaced: [{ epic: "w-2", agent: "codex" }],
       other_pins: [{ id: "w-2.1", epic: "w-2", agent: null, team: "docs" }] } });
   });
   let retried = 0;
@@ -147,8 +154,11 @@ test("a project starts from chosen epics, and a partial label write is shown and
   await form.getByLabel("Usage gate").selectOption("on");
   await form.getByRole("button", { name: "Start" }).click();
   await expect(form).toHaveCount(0);
-  expect(posted).toEqual([{ repo: "yalt/watchtower", epics: ["w-2"], agent, past_usage_gate: "on" }]);
+  const first = { repo: "yalt/watchtower", epics: ["w-2"], agent, past_usage_gate: "on" };
+  expect(posted).toEqual([first, { ...first, replace: true }]);
+  expect(asked[0]).toContain("w-2 is pinned to Vector");
   await expect(page.getByTestId("project-started")).toContainText("w-2.1");
+  await expect(page.getByTestId("project-started")).toContainText("w-2 was pinned to Vector");
   const labels = page.getByTestId("project-labels");
   await expect(labels).toContainText("w-2: bd timed out");
   await labels.getByRole("button", { name: "Write the labels again" }).click();
@@ -175,4 +185,76 @@ test("a project's usage gate is changed from its card", async ({ page }) => {
   await page.getByLabel("Usage gate for p-0123456789ab").selectOption("off");
   await expect.poll(() => puts).toEqual([{ past_usage_gate: "off" }]);
   await expect(page.getByLabel("Usage gate for p-0123456789ab")).toHaveValue("off");
+});
+
+test("taking over pinned epics waits for the owner's yes", async ({ page }) => {
+  const posted: unknown[] = [];
+  page.on("dialog", (dialog) => void dialog.dismiss());
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { projects: [] } });
+    posted.push(route.request().postDataJSON());
+    return route.fulfill({ status: 409, json: { error: "Already pinned", field: "replace",
+      pins: [{ epic: "w-1", agent: "claude" }], other_pins: [] } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await page.getByRole("button", { name: "New project" }).click();
+  const form = page.getByTestId("start-project");
+  await form.getByLabel("Epic w-1").check();
+  await form.getByRole("button", { name: "Start" }).click();
+  await expect(form.getByRole("alert")).toContainText("Not started");
+  expect(posted).toHaveLength(1);
+});
+
+test("allowing a project past the usage gate is confirmed first", async ({ page }) => {
+  const puts: unknown[] = [];
+  let answer = false;
+  page.on("dialog", (dialog) => void (answer ? dialog.accept() : dialog.dismiss()));
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [project({ past_gate: "off" })] } }));
+  await page.route("**/api/projects/p-0123456789ab/usage-gate", (route) => {
+    puts.push(route.request().postDataJSON());
+    return route.fulfill({ json: { project: project({ past_gate: "on" }) } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const gate = page.getByLabel("Usage gate for p-0123456789ab");
+  await gate.selectOption("on");
+  await expect(gate).toHaveValue("off");
+  expect(puts).toEqual([]);
+  answer = true;
+  await gate.selectOption("on");
+  await expect.poll(() => puts).toEqual([{ past_usage_gate: "on" }]);
+  await expect(gate).toHaveValue("on");
+});
+
+test("a project is cancelled after a confirm, and its label removal is followed", async ({ page }) => {
+  let listed = [project()];
+  const asked: string[] = [];
+  page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.accept(); });
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: listed } }));
+  await page.route("**/api/projects/p-0123456789ab/cancel", (route) => {
+    const cancelled = project({ state: "released", labels: "pending", writing: true });
+    listed = [{ ...cancelled, writing: false, labels: "applied" }];
+    return route.fulfill({ json: { project: cancelled } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const card = page.getByTestId("project");
+  await card.getByRole("button", { name: "Cancel project" }).click();
+  expect(asked[0]).toContain("full release later");
+  await expect(card.getByTestId("project-run")).toHaveText("Cancelled");
+  await expect(card.getByTestId("project-writing")).toContainText("Taking the labels off");
+  await expect(card.getByTestId("project-writing")).toHaveCount(0);  // the poll sees the write finish
+  await expect(card.getByTestId("project-labels")).toHaveCount(0);
+  await expect(card.getByRole("button", { name: "Cancel project" })).toHaveCount(0);
+  await expect(card.getByLabel("Usage gate for p-0123456789ab")).toHaveCount(0);
 });

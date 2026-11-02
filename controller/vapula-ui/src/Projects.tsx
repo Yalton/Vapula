@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { FolderKanban, Plus, RefreshCw } from "lucide-react";
-import { api, ApiError, Contact, isAuthLost, Project, ProjectBead, ProjectEpic, ProjectRepo, ProjectRunState,
-  ProjectStartReply, ProjectUsageGate } from "./api";
+import { api, ApiError, Contact, isAuthLost, Project, ProjectBead, ProjectEpic, ProjectEpicPin, ProjectPin, ProjectRepo,
+  ProjectRunState, ProjectStartReply, ProjectUsageGate } from "./api";
 import { agentIdentity } from "./AgentIdentity";
 import { BeadGraph, beadStatus } from "./BeadGraph";
 import { clockTime, fullTime, when } from "./time";
@@ -9,6 +9,7 @@ import { clockTime, fullTime, when } from "./time";
 const RECENT_KEY = "vapula.projects.recent";
 const RECENT_LIMIT = 8;
 const REFRESH_MS = 15_000;
+const WRITING_MS = 2_000;  // while label writes run in the background, the project list is read this often
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 function loadRecent(): string[] {
@@ -69,6 +70,16 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
     const timer = window.setInterval(() => load(selected), REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [selected]);
+  const writing = list.some((p) => p.writing);
+  useEffect(() => {
+    if (!selected || !writing) return;
+    const repo = selected;
+    const timer = window.setInterval(() => {
+      api.projects(repo).then((reply) => { if (selectedRef.current === repo) setList(reply.projects); })
+        .catch((err) => { if (isAuthLost(err)) onAuthLost(); });
+    }, WRITING_MS);
+    return () => window.clearInterval(timer);
+  }, [selected, writing]);
 
   const open = (event: FormEvent) => {
     event.preventDefault();
@@ -134,7 +145,17 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
           testId="assumptions" beads={data.view.assumptions} onOpen={openRun} />}
         <ProjectList projects={list} shown={shown} onShow={setShown} agentName={agentName}
           onRetry={(row) => api.retryProjectLabels(row.id).then((reply) => replace(reply.project)).catch(fail)}
-          onGate={(row, value) => api.setProjectUsageGate(row.id, value).then((reply) => replace(reply.project)).catch(fail)} />
+          onGate={(row, value) => {
+            if (value === "on" && !window.confirm(`Let ${agentName(row.agent)} keep working this project past the usage gate? `
+              + "It still stops at the vendor's limit.")) return;
+            api.setProjectUsageGate(row.id, value).then((reply) => replace(reply.project)).catch(fail);
+          }}
+          onCancel={(row) => {
+            if (!window.confirm(`Cancel this project? Vapula takes agent:${row.agent} and its usage label off ${row.epics.join(", ")} `
+              + "where they are still as it wrote them, and the epics are free for another project. Beads already running "
+              + "are not held and their work is not saved; that comes with the full release later.")) return;
+            api.cancelProject(row.id).then((reply) => replace(reply.project)).catch(fail);
+          }} />
         {started && <StartedNote reply={started} agentName={agentName} onClose={() => setStarted(null)} />}
         {!starting && <button type="button" onClick={() => setStarting(true)}
           className="mb-6 inline-flex items-center gap-1.5 rounded-xl bg-violet-400/15 px-3 py-2 text-sm font-medium text-violet-100 hover:bg-violet-400/25">
@@ -154,41 +175,55 @@ const GATE_LABEL: Record<ProjectUsageGate, string> = {
   inherit: "Agent's own setting", on: "Allow past the usage gate", off: "Hold at the usage gate",
 };
 
-function ProjectList({ projects, shown, onShow, agentName, onRetry, onGate }: {
+function ProjectList({ projects, shown, onShow, agentName, onRetry, onGate, onCancel }: {
   projects: Project[]; shown: string | null; onShow: (id: string | null) => void; agentName: (id: string | null) => string;
-  onRetry: (p: Project) => void; onGate: (p: Project, value: ProjectUsageGate) => void;
+  onRetry: (p: Project) => void; onGate: (p: Project, value: ProjectUsageGate) => void; onCancel: (p: Project) => void;
 }) {
   if (projects.length === 0) return null;
   return <section className="mb-6 space-y-2" aria-label="Projects in this repository">
-    {projects.map((p) => <div key={p.id} data-testid="project" className={`rounded-2xl border px-4 py-3 text-sm ${shown === p.id ? "border-violet-300/30 bg-violet-300/8" : "border-white/8 bg-white/3"}`}>
+    {projects.map((p) => { const cancelled = p.state === "released"; return <div key={p.id} data-testid="project"
+      className={`rounded-2xl border px-4 py-3 text-sm ${shown === p.id ? "border-violet-300/30 bg-violet-300/8" : "border-white/8 bg-white/3"} ${cancelled ? "opacity-70" : ""}`}>
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <span className="font-semibold text-white">{agentName(p.agent)}</span>
         <span className="font-mono text-xs text-violet-300">{p.epics.join(", ")}</span>
-        <span className="text-xs text-slate-400" data-testid="project-run">{p.run ? runState(p.run.state, p.run.usage_wait_until) : "Beads not readable now"}
-          {p.run && p.run.needs_owner > 0 && ` · ${p.run.needs_owner} waiting on you`}</span>
+        <span className="text-xs text-slate-400" data-testid="project-run">{cancelled ? "Cancelled"
+          : p.run ? runState(p.run.state, p.run.usage_wait_until) : "Beads not readable now"}
+          {!cancelled && p.run && p.run.needs_owner > 0 && ` · ${p.run.needs_owner} waiting on you`}</span>
         <span className="flex-1" />
         <button type="button" onClick={() => onShow(shown === p.id ? null : p.id)} className="text-xs text-violet-200 hover:underline">
           {shown === p.id ? "Show all epics" : "Show only this project"}</button>
       </div>
-      <label className="mt-2 flex items-center gap-2 text-xs text-slate-400">Usage gate
-        <select aria-label={`Usage gate for ${p.id}`} value={p.past_gate} onChange={(e) => onGate(p, e.target.value as ProjectUsageGate)}
-          className="rounded-lg border border-white/10 bg-black/20 px-2 py-1 text-xs text-slate-100">
-          {(Object.keys(GATE_LABEL) as ProjectUsageGate[]).map((v) => <option key={v} value={v}>{GATE_LABEL[v]}</option>)}
-        </select></label>
-      {p.labels !== "applied" && <div role="alert" data-testid="project-labels" className="mt-2 rounded-lg bg-amber-300/10 px-3 py-2 text-xs text-amber-100">
-        {p.labels === "pending" ? "The agent and usage labels are not written on the epics yet; the fleet does not know about this project."
-          : <>Not every epic got its labels, so the fleet does not run all of this project:
-            <ul className="mt-1 list-disc pl-5">{p.labels_failed.map((f) => <li key={f.epic}><span className="font-mono">{f.epic}</span>: {f.error}</li>)}</ul></>}
-        <button type="button" onClick={() => onRetry(p)} className="mt-1 font-semibold text-amber-50 underline">Write the labels again</button>
+      {!cancelled && <div className="mt-2 flex flex-wrap items-center gap-3">
+        <label className="flex items-center gap-2 text-xs text-slate-400">Usage gate
+          <select aria-label={`Usage gate for ${p.id}`} value={p.past_gate} onChange={(e) => onGate(p, e.target.value as ProjectUsageGate)}
+            className="rounded-lg border border-white/10 bg-black/20 px-2 py-1 text-xs text-slate-100">
+            {(Object.keys(GATE_LABEL) as ProjectUsageGate[]).map((v) => <option key={v} value={v}>{GATE_LABEL[v]}</option>)}
+          </select></label>
+        <span className="flex-1" />
+        <button type="button" onClick={() => onCancel(p)} className="text-xs text-slate-300 hover:text-red-200 hover:underline">Cancel project</button>
       </div>}
-    </div>)}
+      {p.writing ? <p role="status" data-testid="project-writing" className="mt-2 text-xs text-slate-400">
+        {cancelled ? "Taking the labels off the epics…" : "Writing the agent and usage labels on the epics…"}</p>
+      : p.labels !== "applied" && <div role="alert" data-testid="project-labels" className="mt-2 rounded-lg bg-amber-300/10 px-3 py-2 text-xs text-amber-100">
+        {cancelled ? (p.labels === "pending" ? "The labels are not taken off the epics yet."
+            : <>Not every epic had its labels taken off:<FailedEpics project={p} /></>)
+          : p.labels === "pending" ? "The agent and usage labels are not written on the epics yet; the fleet does not know about this project."
+          : <>Not every epic got its labels, so the fleet does not run all of this project:<FailedEpics project={p} /></>}
+        <button type="button" onClick={() => onRetry(p)} className="mt-1 font-semibold text-amber-50 underline">
+          {cancelled ? "Take the labels off again" : "Write the labels again"}</button>
+      </div>}
+    </div>; })}
   </section>;
+}
+
+function FailedEpics({ project }: { project: Project }) {
+  return <ul className="mt-1 list-disc pl-5">{project.labels_failed.map((f) => <li key={f.epic}><span className="font-mono">{f.epic}</span>: {f.error}</li>)}</ul>;
 }
 
 function StartedNote({ reply, agentName, onClose }: { reply: ProjectStartReply; agentName: (id: string | null) => string; onClose: () => void }) {
   if (reply.replaced.length === 0 && reply.other_pins.length === 0) return null;
   return <section data-testid="project-started" className="mb-6 rounded-2xl border border-white/8 bg-white/3 px-4 py-3 text-sm text-slate-300">
-    {reply.replaced.map((r) => <p key={r.epic}><span className="font-mono text-violet-300">{r.epic}</span> was pinned to {agentName(r.agent)}; it is now {agentName(reply.project.agent)}'s.</p>)}
+    {reply.replaced.map((r) => <p key={r.epic}><span className="font-mono text-violet-300">{r.epic}</span> was pinned to {agentName(r.agent)}; it goes to {agentName(reply.project.agent)}.</p>)}
     {reply.other_pins.length > 0 && <>
       <p className="mt-1">These beads keep their own pin and do not run on {agentName(reply.project.agent)}:</p>
       <ul className="list-disc pl-5">{reply.other_pins.map((pin) => <li key={pin.id}><span className="font-mono text-violet-300">{pin.id}</span>: {pin.team ? `team ${pin.team}` : agentName(pin.agent)}</li>)}</ul>
@@ -209,14 +244,28 @@ function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, on
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const toggle = (id: string) => setChosen((list) => list.includes(id) ? list.filter((e) => e !== id) : [...list, id]);
+  const agentLabel = (id: string) => { const c = contacts.find((contact) => contact.id === id); return c ? agentIdentity(c).name : id; };
+  const send = (replace: boolean): Promise<void> => {
+    setBusy(true); setError("");
+    return api.startProject({ repo, epics: chosen, agent, past_usage_gate: gate, ...(replace ? { replace } : {}) }).then(onStarted).catch((err) => {
+      if (isAuthLost(err)) { onAuthLost(); return; }
+      if (!replace && err instanceof ApiError && err.status === 409 && err.field === "replace") {
+        const pins = (err.detail.pins ?? []) as ProjectEpicPin[];
+        const kept = (err.detail.other_pins ?? []) as ProjectPin[];
+        const question = `${pins.map((pin) => `${pin.epic} is pinned to ${agentLabel(pin.agent)}`).join("; ")}. `
+          + `Take ${pins.length === 1 ? "it" : "them"} over for ${agentLabel(agent)}?`
+          + (kept.length ? ` ${kept.length} bead${kept.length === 1 ? "" : "s"} under them keep their own pin.` : "");
+        if (window.confirm(question)) return send(true);
+        setError("Not started: choose other epics or agree to take them over.");
+        return;
+      }
+      setError(err instanceof ApiError || err instanceof Error ? err.message : "Could not start the project.");
+    }).finally(() => setBusy(false));
+  };
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (chosen.length === 0) { setError("Choose at least one epic."); return; }
-    setBusy(true); setError("");
-    api.startProject({ repo, epics: chosen, agent, past_usage_gate: gate }).then(onStarted).catch((err) => {
-      if (isAuthLost(err)) onAuthLost();
-      else setError(err instanceof ApiError || err instanceof Error ? err.message : "Could not start the project.");
-    }).finally(() => setBusy(false));
+    send(false);
   };
   return <form onSubmit={submit} data-testid="start-project" aria-label="New project"
     className="mb-7 rounded-2xl border border-violet-300/20 bg-violet-300/5 px-5 py-4 text-sm text-slate-200">
