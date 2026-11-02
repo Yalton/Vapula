@@ -23,7 +23,7 @@ function saveRecent(list: string[]) {
 
 export const RUN_STATE_LABEL: Record<ProjectRunState, string> = {
   running: "Running", "usage-wait": "Waiting for usage reset", queued: "Queued for the fleet",
-  "not-started": "Not started: no agent pinned", finished: "Finished", empty: "No open epics",
+  "not-started": "Not started: no agent pinned", "needs-owner": "Waiting on you", finished: "Finished", empty: "No open epics",
 };
 
 function runState(state: ProjectRunState, wait: string | null) {
@@ -41,16 +41,19 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
   const [data, setData] = useState<ProjectRepo | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  // One request per repository at a time: while the beads server stalls, polls are skipped rather than piled up.
+  const inFlight = useRef(new Set<string>());
 
   const load = (repo: string) => {
-    if (!repo) return;
+    if (!repo || inFlight.current.has(repo)) return;
+    inFlight.current.add(repo);
     setLoading(true);
     api.projectRepo(repo).then((reply) => {
       if (selectedRef.current === repo) { setData(reply); setError(""); }
     }).catch((err) => {
       if (selectedRef.current !== repo) return;
       if (isAuthLost(err)) onAuthLost(); else setError(err instanceof Error ? err.message : "Could not load the project.");
-    }).finally(() => { if (selectedRef.current === repo) setLoading(false); });
+    }).finally(() => { inFlight.current.delete(repo); if (selectedRef.current === repo) setLoading(false); });
   };
   useEffect(() => {
     setData(null); setError("");
@@ -128,7 +131,8 @@ function EpicLane({ epic, beads, agentName, onOpen }:
   { epic: ProjectEpic; beads: ProjectBead[]; agentName: (id: string | null) => string; onOpen: (b: ProjectBead) => void }) {
   const who = epic.team ? `team ${epic.team}` : agentName(epic.agent);
   return <section className="mb-7" aria-label={`Epic ${epic.id}`} data-testid="epic-lane">
-    <h3 className="text-sm font-semibold text-white"><span className="mr-2 font-mono text-xs text-violet-300">{epic.id}</span>{epic.title}</h3>
+    <h3 className="text-sm font-semibold text-white"><span className="mr-2 font-mono text-xs text-violet-300">{epic.id}</span>{epic.title}
+      {epic.closed && <span data-testid="epic-closed" className="ml-2 text-xs font-normal text-amber-200">closed epic with open beads left under it</span>}</h3>
     <p className="mb-3 mt-1 text-xs text-slate-400" data-testid="epic-state">
       {runState(epic.state, epic.usage_wait_until)} · {who} · {epic.counts.done}/{epic.counts.total} done
       {epic.counts.needs_owner > 0 && ` · ${epic.counts.needs_owner} waiting on you`}</p>

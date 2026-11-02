@@ -75,3 +75,25 @@ test("a beads server outage is said, never shown as an empty project", async ({ 
   await expect(page.getByTestId("enroll")).toContainText("could not be read");
   await expect(page.getByText("No open epics")).toHaveCount(0);
 });
+
+test("polls wait for a stalled request instead of piling up", async ({ page }) => {
+  await page.clock.install();
+  let asks = 0;
+  let answer: (() => void) | null = null;
+  await page.route("**/api/projects/repo**", async (route) => {
+    asks += 1;
+    await new Promise<void>((resolve) => { answer = resolve; });
+    await route.fulfill({ json: { repo: "yalt/watchtower", database: "watch", state: "ok",
+      view: { ...VIEW, state: "needs-owner" },
+      enroll: { prefix: "watchtower", database: "watch", command: null, fleet_json: null } } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await expect.poll(() => asks).toBe(1);
+  await page.clock.runFor(60_000);  // four poll ticks while the first request hangs
+  await page.getByRole("button", { name: "Refresh" }).click();
+  expect(asks).toBe(1);
+  answer!();
+  await expect(page.getByTestId("project-state")).toContainText("Waiting on you");
+});

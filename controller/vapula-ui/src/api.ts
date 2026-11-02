@@ -38,9 +38,12 @@ export type ProjectBead = {
   /** The newest scanner run of this bead, and the agent whose list shows it. */
   ticket: { thread_id: string; contact: string | null; state: string } | null;
 };
-export type ProjectRunState = "running" | "usage-wait" | "queued" | "not-started" | "finished" | "empty";
+/** needs-owner: nothing left the agent can do, but beads wait on the owner. */
+export type ProjectRunState = "running" | "usage-wait" | "queued" | "not-started" | "needs-owner" | "finished" | "empty";
 export type ProjectEpic = {
   id: string; title: string; priority: number | null; agent: string | null; team: string | null;
+  /** A closed epic kept as a lane only because open beads under it have no open epic above them. */
+  closed: boolean;
   state: ProjectRunState; usage_wait_until: string | null; agents: string[];
   counts: { total: number; done: number; in_progress: number; needs_owner: number };
 };
