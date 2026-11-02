@@ -17,11 +17,13 @@ class UsageCase(TeamCase):
         super().setUp()
         self.blocked = {"codex": None, "claude": None}  # provider -> reset epoch while blocked
         self.cap.decide.side_effect = self.decide
-        self.cap.blocked_until.side_effect = lambda c: (self.blocked.get(c.provider) if c.provider
-                                                         else self.blocked.get("claude"))
+        # self.blocked holds windows over the fleet gate but under 100%: a past-gate agent is not blocked.
+        self.cap.blocked_until.side_effect = lambda c: None if c.past_gate else (
+            self.blocked.get(c.provider) if c.provider else self.blocked.get("claude"))
         self.cap.over_fleet_gate.return_value = False
         self.saved = MagicMock(side_effect=lambda workspace, ref, message, **kw: "wipsha")
-        for p in (patch("fleet.recovery.save_wip", self.saved),
+        for p in (patch("fleet.recovery.prepare", side_effect=self.prepared),
+                  patch("fleet.recovery.save_wip", self.saved),
                   patch("fleet.recovery.import_candidate", side_effect=self.imported),
                   patch("fleet.recovery.prepare_resume", side_effect=_prepared),
                   patch("fleet.recovery.delete_wip_refs")):
@@ -33,6 +35,12 @@ class UsageCase(TeamCase):
                 self.resumed_from = started
 
     @staticmethod
+    def prepared(workdir, *args, source=None, **kwargs):
+        """A checkout's starting sha is the commit it checked out, as with a real clone."""
+        _, sha = _prepared(workdir)
+        return Path(workdir), source if source and source != "integration" else sha
+
+    @staticmethod
     def imported(source, workdir, *args, **kwargs):
         _prepared(workdir)
         return MagicMock(workspace=Path(workdir), changed=True)
@@ -41,7 +49,7 @@ class UsageCase(TeamCase):
         if contact.tier == "local":
             return "local", ""
         provider = contact.provider or "claude"
-        if self.blocked.get(provider):
+        if self.blocked.get(provider) and not contact.past_gate:
             return None, f"{provider} at 7d 100% (gate 70%)"
         return provider, ""
 
@@ -105,7 +113,7 @@ class BuilderPauseTests(UsageCase):
         self.assertEqual((resumed["agent"], resumed["provider"]), ("codex", "codex"))
         self.assertEqual(resumed["continuation_of"], first["id"])
         self.assertIn("Continue where you left off", self.launch.call_args.args[1])
-        self.assertEqual(self.store.attempt(first["id"])["status"], "continued")
+        self.assertEqual(self.store.attempt(first["id"])["status"], "usage-wait")  # superseded by its successor
         self.assertNotEqual(self.thread()["state"], "usage-wait")
         self.assertEqual(self.thread()["resume_at"], "")
 
@@ -190,6 +198,101 @@ class BuilderPauseTests(UsageCase):
             self.tick()
         self.assertEqual(self.store.attempt(attempt["id"])["status"], "quota-switch")
         self.saved.assert_not_called()
+
+
+class ReviewFollowUpTests(UsageCase):
+    def change_agent(self, agent_id, **fields):
+        import json
+        raw = json.loads((self.root / "fleet.json").read_text())
+        next(a for a in raw["agents"] if a["id"] == agent_id).update(fields)
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+
+    def test_a_past_gate_refusal_under_100_waits_for_the_fleet_gate_reset_instead_of_relaunching(self):
+        self.change_agent("codex", past_usage_gate=True)
+        self.plan(piece("p1", builder="codex"))
+        reset = time.time() + 3600
+        self.blocked["codex"] = reset  # over the fleet gate, under 100%: the agent is still admitted
+        self.cap.over_fleet_gate.return_value = True
+        first = self.hit_limit("builder", "p1")
+        self.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "usage-wait")
+        for _ in range(3):
+            self.tick()
+            self.assertIsNone(self.live("builder", "p1"))
+        self.assertEqual(self.thread()["state"], "usage-wait")
+        self.assertEqual(self.thread()["resume_at"], engine._iso(reset))
+        self.blocked["codex"] = None  # the fleet gate's window reset, hours after the pause
+        self.store.update_attempt(first["id"], finished_at=engine._iso(time.time() - 3 * 3600))
+        self.tick()
+        self.assertIsNotNone(self.live("builder", "p1"))
+
+    def test_a_paused_review_of_an_older_commit_is_dropped_for_a_fresh_review(self):
+        self.plan(piece("p1"))
+        self.finish("builder", "p1")
+        self.tick()
+        review = self.live("piece-review", "p1")
+        self.blocked["claude"] = time.time() + 3600
+        self.hit_limit("piece-review", "p1")
+        self.tick()
+        self.store.update_piece(self.job, "p1", commit_sha="newer-commit")
+        self.blocked["claude"] = None
+        self.tick()
+        fresh = self.live("piece-review", "p1")
+        self.assertIsNotNone(fresh)
+        self.assertEqual(fresh["continuation_of"], 0)
+        self.assertEqual(fresh["starting_sha"], "newer-commit")
+        self.assertEqual(self.store.attempt(review["id"])["status"], "superseded")
+
+    def test_reassigning_a_paused_piece_drops_the_old_builders_pause(self):
+        self.plan(piece("p1", builder="codex"))
+        self.blocked["codex"] = time.time() + 3600
+        first = self.hit_limit("builder", "p1")
+        self.tick()
+        self.store.add_checkpoint(self.job, "owner-message")
+        self.tick()
+        self.store.update_piece(self.job, "p1", state="stuck")  # the lead reassigns only pending or stuck pieces
+        self.lead_says({"reassign": {"p1": "local"}})
+        self.assertEqual(self.store.attempt(first["id"])["status"], "superseded")
+        built = self.live("builder", "p1")
+        self.assertIsNotNone(built)
+        self.assertEqual((built["agent"], built["continuation_of"]), ("local", 0))
+
+    def test_cancelling_a_paused_piece_drops_its_pause(self):
+        self.plan(piece("p1", builder="codex"))
+        self.blocked["codex"] = time.time() + 3600
+        first = self.hit_limit("builder", "p1")
+        self.tick()
+        self.store.add_checkpoint(self.job, "owner-message")
+        self.tick()
+        self.lead_says({"cancel_pieces": ["p1"], "why": "not needed"})
+        self.assertEqual(self.store.attempt(first["id"])["status"], "superseded")
+
+    def test_a_resumed_lead_cut_off_by_a_restart_resumes_again(self):
+        self.tick()
+        self.blocked["claude"] = time.time() + 3600
+        first = self.hit_limit("lead")
+        self.tick()
+        self.blocked["claude"] = None
+        self.tick()
+        resumed = self.live("lead")
+        self.assertEqual(resumed["continuation_of"], first["id"])
+        self.store.update_attempt(resumed["id"], endpoint="")  # a half-started worker at the restart
+        self.eng.team.recover()
+        self.tick()
+        again = self.live("lead")
+        self.assertIsNotNone(again)
+        self.assertNotEqual(again["id"], resumed["id"])
+        self.assertEqual(again["provider"], "claude")
+
+    def test_a_paused_piece_does_not_hold_a_parallel_slot(self):
+        self.store.set_team(self.job, dict(TEAM, max_parallel=1), ["o/r", "o/kit"])
+        self.plan(piece("p1", builder="codex"), piece("p2", builder="local"))
+        self.assertIsNotNone(self.live("builder", "p1"))
+        self.blocked["codex"] = time.time() + 3600
+        self.hit_limit("builder", "p1")
+        self.tick()
+        self.tick()
+        self.assertIsNotNone(self.live("builder", "p2"))
 
 
 class LeadAndReviewPauseTests(UsageCase):

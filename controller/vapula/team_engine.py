@@ -55,6 +55,9 @@ OUTSIDE_NOTE = "branch changed outside the fleet"  # starts the note of a piece 
 # usage read as available then: a few such pauses in a row mean waiting will not help (vap-6e0u).
 USAGE_PAUSED = "paused at its usage limit"
 USAGE_MISREAD = "paused at a usage limit while usage read as available"
+# A past-gate member refused while a window read over the fleet gate but under 100% (poll lag,
+# rounding): it waits for that window's reset as the fleet gate sees it.
+USAGE_NEAR_LIMIT = "paused at a usage limit while usage read just under it"
 USAGE_WAIT = "waiting for usage reset"
 
 
@@ -617,7 +620,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             self.store.update_attempt(attempt["id"], detail=reason, wip_sha=sha)
             return reason
         self.store.update_attempt(attempt["id"], status="usage-wait", wip_sha=sha,
-                                  detail=USAGE_MISREAD if misread else USAGE_PAUSED)
+                                  detail=(USAGE_MISREAD if misread else USAGE_NEAR_LIMIT if near_limit
+                                          else USAGE_PAUSED))
         self.store.add_events(job["id"], [{"id": f"usage-pause-{attempt['id']}", "timestamp": now(),
                                             "type": SAY_TYPE,
                                             "text": f"{who.capitalize()} hit the {attempt['provider']} usage limit"
@@ -677,13 +681,24 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         blocked = self.e._blocked_until(contact)
         clock = self.e.clock()
         until = blocked if blocked is not None and blocked > clock else None
+        recheck = (base._epoch(prior["finished_at"]) or clock) + capacity_gate.USAGE_RECHECK_SECONDS
+        not_before = 0
         if prior["detail"] == USAGE_MISREAD:
-            not_before = (base._epoch(prior["finished_at"]) or clock) + capacity_gate.USAGE_RECHECK_SECONDS
-            if not_before > clock:
-                until = max(until or 0, not_before)
+            not_before = recheck
+        elif prior["detail"] == USAGE_NEAR_LIMIT:
+            # The agent's own gate is 100% and reads as free: wait for the fleet gate's reset instead.
+            not_before = self.e._blocked_until(replace(contact, past_gate=False)) or recheck
+        if not_before > clock:
+            until = max(until or 0, not_before)
         if provider is not None and (until is None or provider not in usage.PROVIDERS):
             return provider, None
         return None, until
+
+    def _supersede_paused(self, job, pid, why):
+        """The piece's paused members never resume: it was reassigned or cancelled."""
+        for attempt in self.store.attempts(job["id"]):
+            if attempt["piece_id"] == pid and attempt["status"] == "usage-wait":
+                self.store.update_attempt(attempt["id"], status="superseded", detail=f"piece {why}")
 
     @staticmethod
     def _usage_note(prior, until):
@@ -1001,8 +1016,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                                                 "text": f"Frontier usage exhausted; {role} continues on local model {model}."}],
                                   piece_id=piece_id, role=role)
         if usage_prior is not None:
-            # Its detail stays: _misread_pauses counts the lineage's pauses from it.
-            self.store.update_attempt(usage_prior["id"], status="continued")
+            # The paused attempt stays usage-wait, as a direct job's does: this successor supersedes it
+            # (continuation_source), and a restart that cuts the successor off resumes from it again.
             self.store.add_events(job["id"], [{"id": f"usage-resume-{attempt_id}", "timestamp": now(),
                                                 "type": SAY_TYPE,
                                                 "text": f"Usage is available again; {role} continues on {provider}."}],
@@ -1297,6 +1312,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                           attempt["id"])
             elif "reassign" in action:
                 for pid, agent in action["reassign"].items():
+                    self._supersede_paused(job, pid, f"reassigned to {agent}")
                     self._close_open_pull(job, self.store.piece(job["id"], pid),
                                           f"Reassigned to {agent} by the team lead; the piece is rebuilt.")
                     self.store.update_piece(job["id"], pid, builder=agent, state="pending", note="", failures=0,
@@ -1396,7 +1412,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         rows = self.store.pieces(job["id"])
         startable = self._startable(job, rows)
         limit = settings_doc.fleet.max_direct_workers
-        free = min(team_rules.effective_parallel(team, limit) - len(pieces.active(rows)),
+        working = [p for p in pieces.active(rows) if not self._piece_paused(job, p)]
+        free = min(team_rules.effective_parallel(team, limit) - len(working),
                    limit - self.e.running_count())
         for p in startable[:max(0, free)]:
             self._start_build(job, p, team)
@@ -1404,6 +1421,12 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             note = f"waiting for a free worker (fleet limit {limit})"
             if p["note"] != note:
                 self.store.update_piece(job["id"], p["id"], note=note)
+
+    def _piece_paused(self, job, p):
+        """Whether the piece's current worker waits for a usage reset (it holds no parallel slot)."""
+        role = {"building": "builder", "reviewing": "piece-review"}.get(p["state"])
+        prior = self._quota_prior(job, role, p["id"]) if role else None
+        return prior is not None and prior["status"] == "usage-wait"
 
     def _startable(self, job, rows):
         team = Store.team(job)
@@ -1592,6 +1615,12 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         builder_models = self._builder_models(job, p["id"])
         same_model = ""  # set when the review runs on the builder's own model
         quota_prior = self._quota_prior(job, "piece-review", p["id"])
+        if (quota_prior is not None and quota_prior["status"] == "usage-wait"
+                and quota_prior["starting_sha"] != p["commit_sha"]):
+            # It paused reviewing an older commit: its verdict must not land on this one.
+            self.store.update_attempt(quota_prior["id"], status="superseded",
+                                      detail="the piece changed while the review waited")
+            quota_prior = None
         if quota_prior is not None and quota_prior["status"] == "usage-wait":
             reviewer = quota_prior["agent"] or reviewer  # the same reviewer, back on its own provider
             provider, until = self._usage_ready(job, quota_prior, reviewer)
@@ -2013,6 +2042,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         """Stop the piece's live workers and close its open pull request."""
         p = self.store.piece(job["id"], pid)
         self._forget_conflict(job, p)
+        self._supersede_paused(job, pid, "cancelled")
         self._stop_live(job, lambda attempt: attempt["piece_id"] == pid, why)
         if p["state"] != "merged":
             self._close_open_pull(job, p, f"Cancelled by the team lead: {why}")
