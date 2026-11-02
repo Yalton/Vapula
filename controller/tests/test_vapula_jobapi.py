@@ -281,7 +281,7 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(job, {
             "id": row["id"], "state": "queued", "reason": "", "held": False, "contact": "local",
             "repo": "yalt/lab", "repo_url": "https://repo.example/yalt/lab", "pr_number": None, "pr_url": None,
-            "pr_state": None, "prs": [], "branch": None, "summary": None, "client_ref": "ticket-7", "created_at": row["created_at"], "updated_at": row["updated_at"],
+            "pr_state": None, "prs": [], "branch": None, "released_branch": None, "summary": None, "client_ref": "ticket-7", "created_at": row["created_at"], "updated_at": row["updated_at"],
             "done": False, "outcome": None, "resume_at": None, "past_usage_gate": "inherit",
             "url": f"http://devhost:8800/?contact=local&thread={row['id']}"})
         self.assertNotIn("callback_url", job)
@@ -684,6 +684,14 @@ class JobApiTests(unittest.TestCase):
         self.store.set_state(tid, "queued", "follow-up requested", followups=1, pr_number=None, pr_url=None)
         _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
         self.assertEqual((got["branch"], got["pr_state"]), (None, None))
+
+    def test_a_released_job_names_its_released_branch(self):
+        _, job, _ = self.submit()
+        tid = job["id"]
+        self.store.set_state(tid, "stopped", "Released to branch vapula/released/x",
+                             released_branch="vapula/released/x")
+        _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
+        self.assertEqual((got["state"], got["released_branch"]), ("stopped", "vapula/released/x"))
 
     def test_list_shows_only_the_clients_own_jobs(self):
         _, first, _ = self.submit()

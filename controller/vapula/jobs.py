@@ -49,7 +49,8 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
     starts; pr_state: that PR's open, merged or closed; prs: every PR the job
     has opened, from row["prs"] (Store.pulls). branch: where the current
     series pushes, from row["branch"] (Store.job_details); null for a team job
-    and before the first launch. summary: a team job's closing summary.
+    and before the first launch. released_branch: where the owner's Release pushed the
+    job's unpublished work (the job is then stopped), else null. summary: a team job's closing summary.
     """
     state, repo = row["state"], row.get("repo") or ""
     pulls = prs(row)
@@ -67,6 +68,7 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
         "pr_state": current["state"] if current else None,
         "prs": pulls,
         "branch": row.get("branch") or None,
+        "released_branch": row.get("released_branch") or None,
         "summary": row.get("completion_summary") or None,
         "client_ref": row.get("client_ref") or None,
         "created_at": row.get("created_at"),

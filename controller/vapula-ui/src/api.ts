@@ -32,6 +32,8 @@ export type Thread = {
   instruction: string | null; state: string; reason: string;
   /** A usage-wait thread's expected restart (UTC ISO); empty when unknown. */
   resume_at?: string | null; pr_number: number | null; pr_url: string | null;
+  /** The branch the owner's Release pushed the chat's unpublished work to; empty when never released. */
+  released_branch?: string;
   followups: number; repo_created: boolean; created_at: string; updated_at: string; readonly: boolean;
   planner: string; bead_seq: number; beads: Bead[]; bead_plans?: BeadPlan[];
   /** The job API client that submitted this thread; null for the owner's own. */
@@ -221,6 +223,9 @@ export const api = {
     call<AgentMessageResult>(`/api/threads/${id}/agent-messages`, { method: "POST", body: JSON.stringify({ to, text, urgent }) }),
   retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
   stop: (id: string) => call<Thread>(`/api/threads/${id}/stop`, { method: "POST", body: "{}" }),
+  release: (id: string) => call<Thread>(`/api/threads/${id}/release`, { method: "POST", body: "{}" }),
+  handoff: (id: string, contact: string) =>
+    call<Thread>(`/api/threads/${id}/handoff`, { method: "POST", body: JSON.stringify({ contact }) }),
   deleteThread: (id: string) => call<{ ok: true }>(`/api/threads/${id}`, { method: "DELETE" }),
   settings: () => settingsReply().then((reply) => reply.settings),
   settingsDetail: () => settingsReply(),

@@ -51,6 +51,10 @@ PR_BODY = ".fleet-pr-body.md"  # pre-upgrade location, inside the checkout
 NAME_ATTEMPTS = 3
 PUSH_REJECTED = ("[rejected]", "non-fast-forward", "fetch first")
 RETRY_REQUESTED = "retry requested"
+# Direct states the owner may release or hand off from: the chat waits on usage or on its owner.
+RELEASABLE = {"usage-wait", "stalled", "stopped"}
+# Released work goes to its own branch: never the PR branch, so no pull request or merge follows it.
+RELEASE_PREFIX = "vapula/released"
 # Earlier unpublished attempts an owner-requested relaunch looks through for work to carry over.
 CARRY_LOOKBACK = 3
 # Verifier output meaning the agent's tests were not where the verify command looks.
@@ -225,6 +229,11 @@ def _remove_tree(path):
     elif path.is_dir():
         recovery.make_writable(path)
         shutil.rmtree(path)
+
+
+def release_branch(thread_id, sha):
+    """The branch Release pushes *thread_id*'s work at *sha* to."""
+    return f"{RELEASE_PREFIX}/{thread_id}-{sha[:8]}"
 
 
 def _iso(epoch):
@@ -822,7 +831,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         sources = [a for a in reversed(self.store.attempts(thread["id"]))
                    if a["series"] == thread["followups"] and a["bead_seq"] == n and not a["role"]
                    and not a["commit_sha"] and a["starting_sha"]
-                   and a["status"] not in {"launch-failed", "continued"} and Path(a["workspace"]).is_dir()]
+                   and a["status"] not in {"launch-failed", "continued", "released"}
+                   and Path(a["workspace"]).is_dir()]
         for source in sources[:CARRY_LOOKBACK]:
             try:
                 candidate = recovery.import_candidate(source["workspace"], workdir, clone, branch,
@@ -2252,6 +2262,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             raise PermissionError("ticket threads are read-only; use the Gitea issue")
         if thread["kind"] == "team" and thread["state"] in TEAM_FINISHED:
             raise PermissionError("this job has finished")  # nothing would ever read it
+        if thread["kind"] == "direct" and thread["released_branch"]:
+            raise PermissionError(f"this chat has finished: it was released to {thread['released_branch']}")
         text = (text or "").strip()
         if not text or len(text) > MESSAGE_LIMIT:
             raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")
@@ -2274,8 +2286,164 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         thread = self.store.thread(thread_id)
         if thread and thread["kind"] == "team" and self.store.request_team_retry(thread_id):
             self._wake()
+        elif thread and thread["kind"] == "direct" and thread["released_branch"]:
+            raise ValueError(f"this chat has finished: it was released to {thread['released_branch']}")
         elif thread and thread["kind"] == "direct" and self.store.request_retry(thread_id, RETRY_REQUESTED):
             self._wake()
+
+    def _settled_direct(self, thread_id):
+        """A direct thread that waits on its owner (RELEASABLE) with no worker running, else ValueError."""
+        thread = self.store.thread(thread_id)
+        if thread is None:
+            raise KeyError(thread_id)
+        if thread["kind"] != "direct" or thread["state"] not in RELEASABLE:
+            raise ValueError("only a paused, stalled or stopped chat can be released or handed off")
+        if thread["released_branch"]:
+            raise ValueError(f"this chat was already released to {thread['released_branch']}")
+        if self.store.live_attempts(thread_id):
+            raise ValueError("a worker is still running; stop it first")
+        return thread
+
+    def release(self, thread_id):
+        """End a paused, stalled or stopped chat and push its unpublished work to a plain branch.
+
+        The branch (RELEASE_PREFIX/<thread>-<sha>) is never the PR branch and gets no pull
+        request, so nothing merges it; only the repository's own CI may run on the push.
+        The push runs outside the engine lock; the chat is checked again under it before it
+        ends, and one that moved on meanwhile raises ValueError and keeps running (the branch
+        stays). Returns the branch name. Raises ValueError when there is nothing to release;
+        a failed push raises and leaves the chat as it was. Once released the chat is
+        terminal for the bot: messages and retries are refused."""
+        with self.lock:
+            thread = self._settled_direct(thread_id)
+            seen = self._release_mark(thread)
+        scratch = self.workspace_root / f"{thread_id}-release-{secrets.token_hex(4)}"
+        try:
+            sha, sources = self._push_release(thread, scratch)
+        finally:
+            if scratch.exists() or scratch.is_symlink():
+                _remove_tree(scratch)
+        branch = release_branch(thread_id, sha)
+        changed = f"the chat changed while its work was pushed to {branch}; it was not released"
+        with self.lock:
+            try:
+                thread = self._settled_direct(thread_id)
+            except ValueError:
+                raise ValueError(changed) from None
+            if self._release_mark(thread) != seen:
+                raise ValueError(changed)
+            self._drop_wip_refs(thread)
+            for attempt in sources:  # nothing resumes released work: continuation_source skips these
+                self.store.update_attempt(attempt["id"], status="released",
+                                          detail=f"released to branch {branch}")
+            self.store.add_events(thread_id, [{"id": f"released-{sha[:12]}", "timestamp": now(),
+                                               "type": "fleet.say",
+                                               "text": f"Released: the unpublished work is on branch {branch}."}],
+                                  bead_seq=thread["bead_seq"], series=thread["followups"])
+            self.store.set_state(thread_id, "stopped", f"Released to branch {branch}", resume_at="",
+                                 released_branch=branch, usage_pauses=0,
+                                 stop_message_id=self.store.latest_message_id(thread_id))
+            self._failures.pop(thread_id, None)
+            self._launch_failures.pop(thread_id, None)
+            return branch
+
+    def _release_mark(self, thread):
+        """What must not change while a release pushes: the chat's state, series, bead and newest attempt."""
+        attempts = self.store.attempts(thread["id"])
+        return (thread["state"], thread["followups"], thread["bead_seq"], attempts[-1]["id"] if attempts else 0)
+
+    def _push_release(self, thread, scratch):
+        """Push *thread*'s newest unpublished work to its release branch: (sha, attempts it came from).
+
+        Up to CARRY_LOOKBACK unpublished attempts of the current series (and bead), newest
+        first, each by its WIP ref, its local workspace, then a continuation ancestor's WIP
+        ref; then for a beaded chat the thread repository's verified beads."""
+        remote = self.git.clone_url(thread["repo"])
+        mine = [a for a in reversed(self.store.attempts(thread["id"]))
+                if a["series"] == thread["followups"] and not a["role"]]
+        bead = mine[0]["bead_seq"] if mine else 0
+        unpublished = [a for a in mine if a["bead_seq"] == bead and not a["commit_sha"] and a["starting_sha"]
+                       and a["status"] not in {"launch-failed", "continued", "released"}]
+        if not (mine and mine[0]["commit_sha"]):  # a committed bead ends the search: its work is in the thread repo
+            for work in unpublished[:CARRY_LOOKBACK]:
+                pushed = self._push_attempt(thread, work, scratch, remote)
+                if pushed is not None:
+                    return pushed
+        repo = self.thread_repo(thread)
+        if (self.beaded(thread) and (repo / ".git").is_dir()
+                and any(b["state"] == "done" for b in self.store.plan(thread["id"], thread["followups"]))):
+            sha = self._head(repo)
+            recovery.push(repo, release_branch(thread["id"], sha), token=self.token, remote_url=remote, sha=sha)
+            return sha, []
+        raise ValueError("this chat has no unpublished work to release")
+
+    def _push_attempt(self, thread, work, scratch, remote):
+        """Push *work*'s saved changes to its release branch: (sha, attempts), or None when it has none."""
+        if work["wip_sha"]:
+            return self._push_wip(thread, work, scratch, remote), [work]
+        if Path(work["workspace"]).is_dir():
+            clone = (str(self.thread_repo(thread)) if self.beaded(thread) and work["bead_seq"] >= 1 else remote)
+            candidate = recovery.import_candidate(work["workspace"], scratch, clone, work["branch"],
+                                                  token=self.token, starting_sha=work["starting_sha"])
+            if candidate is not None and candidate.changed:
+                sha = recovery.commit(candidate, f"Vapula: unpublished work of {thread['id']} "
+                                                 f"(attempt {work['id']})")
+                recovery.push(candidate.workspace, release_branch(thread["id"], sha), token=self.token,
+                              remote_url=remote, sha=sha)
+                return sha, [work]
+            if scratch.exists() or scratch.is_symlink():
+                _remove_tree(scratch)
+        ancestor = self._paused_with_wip(work)
+        if ancestor is not None and ancestor["id"] != work["id"]:
+            return self._push_wip(thread, ancestor, scratch, remote), [work, ancestor]
+        return None
+
+    def _push_wip(self, thread, attempt, scratch, remote):
+        """Push the commit of *attempt*'s WIP ref to its release branch; its sha."""
+        sha = attempt["wip_sha"]
+        branch = release_branch(thread["id"], sha)
+        recovery.prepare(scratch, remote, branch, token=self.token, source=sha,
+                         fetch_ref=recovery.wip_ref(thread["id"], attempt["id"]))
+        recovery.push(scratch, branch, token=self.token, remote_url=remote, sha=sha)
+        return sha
+
+    def handoff(self, thread_id, contact_id):
+        """Continue a paused, stalled or stopped chat on another agent, from its saved work.
+
+        The owner's explicit choice, so a Local agent may take over a frontier chat. The new
+        agent's own usage gate applies: _on_queued waits (usage-wait or held) while it is over.
+        A usage-wait chat resumes from its paused attempt (WIP ref or workspace); a stalled or
+        stopped one relaunches as an owner retry, which carries its unpublished work over."""
+        with self.lock:
+            thread = self._settled_direct(thread_id)
+            contact = self.cfg.contact(contact_id) if contact_id else None
+            if contact is None:
+                raise ValueError(f"no agent {contact_id!r}")
+            if contact.id == thread["contact"]:
+                raise ValueError(f"this chat is already with {contact.name}")
+            if contact.archived:
+                raise ValueError(f"{contact.name} is archived")
+            if "direct" not in contact.modes:
+                raise ValueError(f"{contact.name} cannot take direct tasks")
+            if thread["pr_number"]:
+                # A relaunch would close it and start a new series from the base, not from the saved work.
+                raise ValueError(f"this chat has pull request #{thread['pr_number']}; use Retry to continue it")
+            before = self.cfg.contact(thread["contact"])
+            self.store.add_events(thread_id, [{"id": f"handoff-{secrets.token_hex(4)}", "timestamp": now(),
+                                               "type": "fleet.say",
+                                               "text": f"Handed off from {before.name if before else thread['contact']} "
+                                                       f"to {contact.name}; it continues from the saved work."}],
+                                  bead_seq=thread["bead_seq"], series=thread["followups"])
+            if thread["state"] == "usage-wait":
+                self.store.set_state(thread_id, "queued", f"handed off to {contact.name}", contact=contact.id,
+                                     resume_at="", usage_pauses=0, retries_used=0)
+                self._launch_failures.pop(thread_id, None)
+            else:
+                self.store.set_state(thread_id, thread["state"], thread["reason"], contact=contact.id,
+                                     usage_pauses=0)
+                self._requeue_stalled(self.store.thread(thread_id), RETRY_REQUESTED)
+            self._failures.pop(thread_id, None)
+        self._wake()
 
     def stop(self, thread_id):
         """Stop a direct chat or cancel a team job without discarding its history."""
@@ -2478,6 +2646,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
     def _start_follow_ups(self):
         for thread in self.store.direct_threads_in({"merged", "stalled", "stopped"}):
+            if thread["released_branch"]:
+                continue  # released: the owner continues it; the bot never restarts it
             if self.store.coordination_help_reservation(thread["id"]):
                 continue
             pending = self.store.pending_messages(thread["id"])

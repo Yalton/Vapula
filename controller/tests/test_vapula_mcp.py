@@ -491,6 +491,13 @@ class McpTests(unittest.TestCase):
         self.assertIn("1-8000 characters (HTTP 400)", self.refused("send_message", job_id=tid, text=""))
         self.assertEqual(self.engine.post_message.call_count, 2)
 
+    def test_send_message_to_a_released_job_is_refused_as_finished(self):
+        tid = self.submit()["job"]["id"]
+        self.engine.post_message.side_effect = PermissionError(
+            "this chat has finished: it was released to vapula/released/x")
+        self.assertIn("released to vapula/released/x (HTTP 409)",
+                      self.refused("send_message", job_id=tid, text="keep going"))
+
     def test_stop_job(self):
         tid = self.submit()["job"]["id"]
         self.assertIn("no such job", self.refused("stop_job", job_id=tid, token=OTHER_TOKEN))

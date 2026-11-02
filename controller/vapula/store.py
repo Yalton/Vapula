@@ -43,7 +43,7 @@ ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", 
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
                  "stop_message_id", "completion_summary", "review_pull", "reviewed_shas_json", "merged_at",
-                 "resume_at", "usage_pauses"}
+                 "resume_at", "usage_pauses", "released_branch", "contact"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
                 "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed", "last_failure"}
@@ -1189,7 +1189,7 @@ class Store:
                            " AND state = 'usage-wait'", (now(), v, thread_id))
                 return True
             if not db.execute("SELECT 1 FROM threads WHERE id = ? AND kind = 'direct'"
-                              " AND state IN ('stalled', 'stopped')",
+                              " AND state IN ('stalled', 'stopped') AND released_branch = ''",
                               (thread_id,)).fetchone():
                 return False
             v = self._bump(db)

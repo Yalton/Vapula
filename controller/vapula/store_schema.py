@@ -236,7 +236,9 @@ MIGRATIONS = {
                 # Consecutive usage-limit pauses while usage read as available; the third stalls the thread.
                 "usage_pauses": "INTEGER NOT NULL DEFAULT 0",
                 # A direct job's "allowed past the usage gate": 'inherit' its agent's setting, 'on' or 'off'.
-                "past_gate": "TEXT NOT NULL DEFAULT 'inherit'"},
+                "past_gate": "TEXT NOT NULL DEFAULT 'inherit'",
+                # The branch Release pushed the job's unpublished work to; '' when never released.
+                "released_branch": "TEXT NOT NULL DEFAULT ''"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # Written before each OpenCode prompt submission so a new process can observe,

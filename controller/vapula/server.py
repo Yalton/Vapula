@@ -36,7 +36,7 @@ from vapula.store import TEAM_FINISHED, JobLimit, Store
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
-                 "created_at", "updated_at", "epic_mode", "standing_team_id", "resume_at")
+                 "created_at", "updated_at", "epic_mode", "standing_team_id", "resume_at", "released_branch")
 COOKIE = "fm_session"
 DRAIN_TIMEOUT = 2  # seconds a refused request may take to hand over its unread body
 MAX_BODY = 65536
@@ -296,6 +296,8 @@ class App(job_api.JobApiRoutes):
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/agent-messages", self._agent_message),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/retry", self._retry),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/stop", self._stop),
+            ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/release", self._release),
+            ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/handoff", self._handoff),
             ("DELETE", r"/api/threads/([A-Za-z0-9_.-]+)", self._delete_thread),
         ]
         for verb, pattern, handler in routes:
@@ -1874,7 +1876,7 @@ class App(job_api.JobApiRoutes):
         except KeyError:
             return self._json(404, {"error": "no such thread"})
         except PermissionError as exc:
-            return self._json(409 if "job has finished" in str(exc) else 403, {"error": str(exc)})
+            return self._json(409 if "has finished" in str(exc) else 403, {"error": str(exc)})
         except ValueError as exc:
             return self._json(400, {"error": str(exc)})
         self.wake.set()
@@ -1939,6 +1941,38 @@ class App(job_api.JobApiRoutes):
             if self.store.thread(thread_id)["state"] == "stopping":
                 return self._json(503, {"error": "Job cleanup is still pending. Retry Stop."})
             return self._json(503, {"error": "Could not stop the worker; the chat is still active. Retry Stop."})
+        return self._json(200, self._thread_data(self.store.thread(thread_id)))
+
+    def _release(self, thread_id, payload=None, query=None):
+        """End a paused, stalled or stopped chat onto a plain branch the owner can pull."""
+        if self.store.thread(thread_id) is None:
+            return self._json(404, {"error": "no such thread"})
+        try:
+            self.engine.release(thread_id)
+        except KeyError:
+            return self._json(404, {"error": "no such thread"})
+        except ValueError as exc:
+            return self._json(409, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 - a failed push leaves the chat as it was
+            print(f"vapula: could not release {thread_id}: {type(exc).__name__}: {self.engine._clean(exc, 300)}",
+                  file=sys.stderr)
+            return self._json(503, {"error": "Could not push the work to a branch; nothing changed. Retry Release."})
+        return self._json(200, self._thread_data(self.store.thread(thread_id)))
+
+    def _handoff(self, thread_id, payload=None, query=None):
+        """Continue a paused, stalled or stopped chat on another agent."""
+        if self.store.thread(thread_id) is None:
+            return self._json(404, {"error": "no such thread"})
+        contact = payload.get("contact") if isinstance(payload, dict) else None
+        if not isinstance(contact, str) or not contact.strip():
+            raise BadInput("contact", "choose an agent to hand the chat to")
+        try:
+            self.engine.handoff(thread_id, contact.strip())
+        except KeyError:
+            return self._json(404, {"error": "no such thread"})
+        except ValueError as exc:
+            return self._json(409, {"error": str(exc)})
+        self.wake.set()
         return self._json(200, self._thread_data(self.store.thread(thread_id)))
 
     def _delete_thread(self, thread_id, payload=None, query=None):
