@@ -1,0 +1,228 @@
+"""The Projects page's read-only view over a repository's beads (vap-a2dx.6, slice A)."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from vapula import projects
+from vapula.config import Contact
+
+
+def bead(bead_id, *, status="open", kind="task", parent=None, labels=None, blocks=(), metadata=None,
+         title=None, priority=2, assignee=None):
+    deps = [{"issue_id": bead_id, "depends_on_id": parent, "type": "parent-child"}] if parent else []
+    deps += [{"issue_id": bead_id, "depends_on_id": other, "type": "blocks"} for other in blocks]
+    row = {"id": bead_id, "title": title or f"Title {bead_id}", "status": status, "issue_type": kind,
+           "priority": priority, "dependencies": deps}
+    if parent:
+        row["parent"] = parent
+    if labels:
+        row["labels"] = labels
+    if metadata:
+        row["metadata"] = metadata
+    if assignee:
+        row["assignee"] = assignee
+    return row
+
+
+def by_id(items):
+    return {item["id"]: item for item in items}
+
+
+class RepoViewTests(unittest.TestCase):
+    def test_epics_hold_their_descendants_with_blocking_edges_only(self):
+        rows = [
+            bead("p-1", kind="epic", labels=["agent:claude"]),
+            bead("p-1.1", parent="p-1", status="closed"),
+            bead("p-1.2", parent="p-1", blocks=["p-1.1"]),
+            bead("p-1.3", kind="epic", parent="p-1"),
+            bead("p-1.3.1", parent="p-1.3", blocks=["p-1.2", "elsewhere-9"]),
+            bead("p-9"),  # under no epic: not part of any project
+            bead("p-2", kind="epic", status="closed"),
+            bead("p-2.1", parent="p-2", status="closed"),
+        ]
+        view = projects.repo_view(rows)
+        self.assertEqual([epic["id"] for epic in view["epics"]], ["p-1"])  # closed epics are history
+        beads = by_id(view["beads"])
+        self.assertEqual(set(beads), {"p-1", "p-1.1", "p-1.2", "p-1.3", "p-1.3.1"})
+        self.assertEqual(beads["p-1.2"]["depends_on"], ["p-1.1"])
+        self.assertEqual(beads["p-1.3.1"]["depends_on"], ["p-1.2"])  # outside the view: not drawn
+        self.assertEqual(beads["p-1.3.1"]["epic"], "p-1")
+        self.assertEqual(beads["p-1.3.1"]["parent"], "p-1.3")
+        self.assertEqual(beads["p-1.3.1"]["agent"], "claude")  # inherited from the nearest pin
+        epic = view["epics"][0]
+        self.assertEqual(epic["agent"], "claude")
+        self.assertEqual(epic["counts"], {"total": 3, "done": 1, "in_progress": 0, "needs_owner": 0})
+
+    def test_parent_is_read_from_the_parent_child_dependency_when_the_field_is_missing(self):
+        child = bead("p-1.1", parent="p-1")
+        del child["parent"]
+        view = projects.repo_view([bead("p-1", kind="epic"), child])
+        self.assertEqual(by_id(view["beads"])["p-1.1"]["epic"], "p-1")
+
+    def test_a_nearer_pin_wins_over_the_epic(self):
+        rows = [bead("p-1", kind="epic", labels=["agent:claude"]),
+                bead("p-1.1", parent="p-1", labels=["agent:codex"]),
+                bead("p-1.2", parent="p-1", labels=["team:core"])]
+        beads = by_id(projects.repo_view(rows)["beads"])
+        self.assertEqual(beads["p-1.1"]["agent"], "codex")
+        self.assertIsNone(beads["p-1.2"]["agent"])
+        self.assertEqual(beads["p-1.2"]["team"], "core")
+
+    def test_bead_states(self):
+        rows = [
+            bead("p-1", kind="epic", labels=["agent:claude"]),
+            bead("p-1.1", parent="p-1", status="closed", labels=["assumed"]),
+            bead("p-1.2", parent="p-1", status="in_progress", assignee="fleet"),
+            bead("p-1.3", parent="p-1", status="in_progress", assignee="fleet",
+                 metadata={"fleet_usage_wait_until": "2026-11-02T20:00:00+00:00"}),
+            bead("p-1.4", parent="p-1", labels=["human"]),
+            bead("p-1.5", parent="p-1", labels=["human", "fleet:failed"]),
+            bead("p-1.6", parent="p-1", blocks=["p-1.4"]),
+            bead("p-1.7", parent="p-1"),
+            bead("p-1.8", parent="p-1", labels=["fleet:waiting"]),
+            bead("p-1.9", parent="p-1", status="blocked"),
+            bead("p-1.10", parent="p-1", status="deferred"),
+        ]
+        states = {item["id"]: item["state"] for item in projects.repo_view(rows)["beads"]}
+        self.assertEqual(states, {
+            "p-1": "epic", "p-1.1": "done", "p-1.2": "in-progress", "p-1.3": "usage-wait",
+            "p-1.4": "needs-owner", "p-1.5": "failed", "p-1.6": "blocked", "p-1.7": "ready",
+            "p-1.8": "blocked", "p-1.9": "blocked", "p-1.10": "deferred"})
+
+    def test_needs_owner_and_assumption_lists(self):
+        rows = [bead("p-1", kind="epic"),
+                bead("p-1.1", parent="p-1", status="closed", labels=["assumed"]),
+                bead("p-1.2", parent="p-1", labels=["human"], priority=0),
+                bead("p-1.3", parent="p-1", labels=["human", "fleet:failed"], priority=1),
+                bead("p-1.4", parent="p-1", status="closed", labels=["human"]),  # answered and done
+                bead("p-9", labels=["human"])]  # not under an epic
+        view = projects.repo_view(rows)
+        self.assertEqual([(item["id"], item["state"]) for item in view["needs_owner"]],
+                         [("p-1.2", "needs-owner"), ("p-1.3", "failed")])
+        self.assertEqual([item["id"] for item in view["assumptions"]], ["p-1.1"])
+
+    def test_epic_and_overall_run_state(self):
+        def state(*children, labels=("agent:claude",)):
+            rows = [bead("p-1", kind="epic", labels=list(labels))]
+            rows += [bead(f"p-1.{n}", parent="p-1", **spec) for n, spec in enumerate(children, 1)]
+            view = projects.repo_view(rows)
+            return view["epics"][0]["state"], view["state"]
+
+        wait = {"status": "in_progress", "metadata": {"fleet_usage_wait_until": "2026-11-02T20:00:00Z"}}
+        self.assertEqual(state({"status": "in_progress"}, {}), ("running", "running"))
+        self.assertEqual(state({"status": "in_progress"}, wait), ("running", "running"))
+        self.assertEqual(state(wait, {}), ("usage-wait", "usage-wait"))
+        self.assertEqual(state({"status": "closed"}, {}), ("queued", "queued"))
+        self.assertEqual(state({}, labels=()), ("not-started", "not-started"))
+        self.assertEqual(state({"status": "closed"}, {"labels": ["human"]}), ("finished", "finished"))
+        self.assertEqual(state({"status": "closed"}), ("finished", "finished"))
+        self.assertEqual(state({"labels": ["fleet:failed", "human"]}), ("finished", "finished"))
+        self.assertEqual(projects.repo_view([])["state"], "empty")
+
+    def test_usage_wait_reports_the_earliest_reset(self):
+        rows = [bead("p-1", kind="epic", labels=["agent:codex"]),
+                bead("p-1.1", parent="p-1", status="in_progress",
+                     metadata={"fleet_usage_wait_until": "2026-11-03T01:00:00Z",
+                               "fleet_usage_wait_provider": "codex"}),
+                bead("p-1.2", parent="p-1", status="in_progress",
+                     metadata={"fleet_usage_wait_until": "2026-11-02T22:00:00Z"})]
+        view = projects.repo_view(rows)
+        self.assertEqual(view["usage_wait_until"], "2026-11-02T22:00:00Z")
+        self.assertEqual(view["epics"][0]["usage_wait_until"], "2026-11-02T22:00:00Z")
+        self.assertEqual(by_id(view["beads"])["p-1.1"]["usage_wait_provider"], "codex")
+
+    def test_rows_that_are_not_beads_are_refused(self):
+        for rows in ({"id": "x"}, [{"title": "no id"}], ["p-1"], [{"id": 3}]):
+            with self.subTest(rows=rows):
+                with self.assertRaises(ValueError):
+                    projects.repo_view(rows)
+
+    def test_a_parent_cycle_does_not_hang(self):
+        rows = [bead("p-1", kind="epic", parent="p-2"), bead("p-2", kind="epic", parent="p-1")]
+        view = projects.repo_view(rows)
+        self.assertEqual(set(by_id(view["beads"])), set())  # neither is a top-level epic
+
+    def test_ticket_threads_link_their_beads(self):
+        rows = [bead("p-1", kind="epic"), bead("p-1.1", parent="p-1", status="in_progress")]
+        links = {"p-1.1": {"thread_id": "t-fleet-1", "contact": "frontier", "state": "running"}}
+        beads = by_id(projects.repo_view(rows, tickets=links)["beads"])
+        self.assertEqual(beads["p-1.1"]["ticket"], links["p-1.1"])
+        self.assertIsNone(beads["p-1"]["ticket"])
+
+
+class TicketLinkTests(unittest.TestCase):
+    def test_newest_ticket_per_bead_with_the_contact_that_lists_it(self):
+        contacts = (Contact("local", "Local", "local", None, ("tickets",)),
+                    Contact("frontier", "Frontier", "frontier", None, ("tickets",)),
+                    Contact("claude", "Claude", "frontier", "claude", ("direct",)))
+        threads = [  # newest first, as the store returns them
+            {"id": "t-c3", "title": "p-1.1 Again", "tier": "frontier", "state": "running"},
+            {"id": "t-c2", "title": "p-1.1 First go", "tier": "local", "state": "finished"},
+            {"id": "t-c1", "title": "p-1.10 Other", "tier": "local", "state": "finished"},
+            {"id": "t-c0", "title": "Fix #4", "tier": "local", "state": "finished"},
+            {"id": "t-c9", "title": "p-1.2 Nobody lists", "tier": "gpu", "state": "running"},
+        ]
+        links = projects.ticket_links(threads, contacts)
+        self.assertEqual(links["p-1.1"], {"thread_id": "t-c3", "contact": "frontier", "state": "running"})
+        self.assertEqual(links["p-1.10"]["thread_id"], "t-c1")
+        self.assertIsNone(links["p-1.2"]["contact"])
+        self.assertNotIn("Fix", links)
+
+
+class EnrollHintTests(unittest.TestCase):
+    def test_command_and_config_from_the_repository_name(self):
+        hint = projects.enroll_hint("yalt/Ancilla-Suite")
+        self.assertEqual(hint["prefix"], "Ancilla-Suite")
+        self.assertEqual(hint["database"], "Ancilla_Suite")
+        self.assertEqual(hint["command"], "beads-enroll Ancilla-Suite")
+        self.assertEqual(hint["fleet_json"], {"beads": {"database": "Ancilla_Suite"}})
+
+    def test_an_enrolled_database_is_kept(self):
+        self.assertEqual(projects.enroll_hint("yalt/vapula", "vap")["fleet_json"], {"beads": {"database": "vap"}})
+
+    def test_a_name_beads_enroll_would_refuse_gets_no_command(self):
+        for repo in ("yalt/1st", "yalt/.hidden", "yalt/trailing-"):
+            with self.subTest(repo=repo):
+                hint = projects.enroll_hint(repo)
+                self.assertIsNone(hint["command"])
+                self.assertIsNone(hint["fleet_json"])
+
+
+class BeadsCacheTests(unittest.TestCase):
+    def test_reads_once_per_database_within_the_ttl(self):
+        now = [100.0]
+        calls = []
+
+        def load(database):
+            calls.append(database)
+            return [bead(f"{database}-{len(calls)}")]
+
+        cache = projects.BeadsCache(load, ttl=15, clock=lambda: now[0])
+        first = cache.rows("a")
+        self.assertIs(cache.rows("a"), first)
+        cache.rows("b")
+        now[0] += 15.1
+        cache.rows("a")
+        self.assertEqual(calls, ["a", "b", "a"])
+
+    def test_a_failure_is_not_cached(self):
+        outcomes = [RuntimeError("down"), [bead("a-1")]]
+
+        def load(database):
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        cache = projects.BeadsCache(load, ttl=15, clock=lambda: 0.0)
+        with self.assertRaises(RuntimeError):
+            cache.rows("a")
+        self.assertEqual(cache.rows("a")[0]["id"], "a-1")
+
+
+if __name__ == "__main__":
+    unittest.main()

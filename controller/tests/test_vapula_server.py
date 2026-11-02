@@ -1254,5 +1254,82 @@ class WorkerServerTests(unittest.TestCase):
         self.assertEqual((status, json.loads(payload)), (500, {"error": "internal error"}))
 
 
+class ProjectsApiTests(unittest.TestCase):
+    """GET /api/projects/repo: one repository's epics and beads from the shared beads server."""
+    setUp, tearDown, call, json = ServerTests.setUp, ServerTests.tearDown, ServerTests.call, ServerTests.json
+
+    ROWS = [{"id": "w-1", "title": "Parser", "status": "open", "issue_type": "epic", "labels": ["agent:claude"]},
+            {"id": "w-1.1", "title": "Lexer", "status": "in_progress", "issue_type": "task", "parent": "w-1",
+             "assignee": "fleet"},
+            {"id": "w-1.2", "title": "Ask", "status": "open", "issue_type": "task", "parent": "w-1",
+             "labels": ["human"]}]
+
+    def test_owner_session_required(self):
+        self.assertEqual(self.call("GET", "/api/projects/repo?repo=o/r", auth=False)[0], 401)
+
+    def test_repository_must_be_owner_slash_name(self):
+        for query in ("", "?repo=", "?repo=nope", "?repo=a/b/c", "?repo=o/r&repo=o/s"):
+            with self.subTest(query=query):
+                status, body = self.json("GET", f"/api/projects/repo{query}")
+                self.assertEqual((status, body["field"]), (400, "repo"))
+
+    def test_view_of_an_enrolled_repository(self):
+        self.engine.git.settings.return_value = {"beads": {"database": "watch"}}
+        self.store.upsert_ticket("t-fleet-1", contact_tier="local", repo="o/r", title="w-1.1 Lexer", issue=None,
+                                 container="fleet-1", started_at="2026-11-02T09:00:00Z", stopped_at=None)
+        self.store.upsert_ticket("t-fleet-2", contact_tier="local", repo="o/other", title="w-1.2 Ask",
+                                 issue=None, container="fleet-2", started_at="2026-11-02T09:00:00Z",
+                                 stopped_at=None)
+        with patch("vapula.server.server_beads.run_existing_json", return_value=self.ROWS) as read:
+            status, body = self.json("GET", "/api/projects/repo?repo=o/r")
+            self.json("GET", "/api/projects/repo?repo=o/r")
+        self.assertEqual(status, 200)
+        read.assert_called_once_with("watch", ["list", "--all", "--limit", "0"])  # cached between polls
+        self.assertEqual((body["repo"], body["database"], body["state"]), ("o/r", "watch", "ok"))
+        self.engine.git.settings.assert_called_with("o/r")
+        view = body["view"]
+        self.assertEqual(view["state"], "running")
+        self.assertEqual([epic["id"] for epic in view["epics"]], ["w-1"])
+        beads = {item["id"]: item for item in view["beads"]}
+        self.assertEqual(beads["w-1.1"]["ticket"], {"thread_id": "t-fleet-1", "contact": "local",
+                                                    "state": "running"})
+        self.assertIsNone(beads["w-1.2"]["ticket"])  # another repository's run
+        self.assertEqual([item["id"] for item in view["needs_owner"]], ["w-1.2"])
+
+    def test_repository_without_a_beads_database_gets_enrollment_steps(self):
+        for settings in ({}, {"beads": None}, None):
+            with self.subTest(settings=settings):
+                self.engine.git.settings.return_value = settings
+                with patch("vapula.server.server_beads.run_existing_json") as read:
+                    status, body = self.json("GET", "/api/projects/repo?repo=yalt/My-Tool")
+                read.assert_not_called()
+                self.assertEqual((status, body["state"], body["database"], body["view"]),
+                                 (200, "no-config", None, None))
+                self.assertEqual(body["enroll"]["command"], "beads-enroll My-Tool")
+                self.assertEqual(body["enroll"]["fleet_json"], {"beads": {"database": "My_Tool"}})
+
+    def test_database_not_on_the_server_or_server_down(self):
+        self.engine.git.settings.return_value = {"beads": {"database": "watch"}}
+        for failure, state in ((server.server_beads.NotFound("no"), "not-enrolled"),
+                               (server.server_beads.NotEnrolled("bad stub"), "not-enrolled"),
+                               (server.server_beads.Unreachable("down"), "unavailable"),
+                               (RuntimeError("bd broke"), "unavailable"),
+                               ([{"title": "no id"}], "unavailable")):
+            with self.subTest(failure=failure):
+                self.app.project_beads.clear()
+                kwargs = ({"return_value": failure} if isinstance(failure, list) else {"side_effect": failure})
+                with patch("vapula.server.server_beads.run_existing_json", **kwargs):
+                    status, body = self.json("GET", "/api/projects/repo?repo=o/r")
+                self.assertEqual((status, body["state"], body["view"]), (200, state, None))
+                self.assertEqual(body["enroll"]["fleet_json"], {"beads": {"database": "watch"}})
+
+    def test_gitea_failure_is_a_bad_gateway(self):
+        from vapula.gitea import GiteaError
+        self.engine.git.settings.side_effect = GiteaError(500, "down")
+        status, body = self.json("GET", "/api/projects/repo?repo=o/r")
+        self.assertEqual(status, 502)
+        self.assertIn("Gitea", body["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

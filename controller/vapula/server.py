@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import maintenance_view, project, server_beads, usage, view_registry
-from vapula import avatars, capacity, config, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, spec_uploads, team, team_messages, tickets
+from vapula import avatars, capacity, config, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
 from vapula.http_errors import BadInput
 from vapula.store import TEAM_FINISHED, JobLimit, Store
@@ -205,6 +205,8 @@ class App(job_api.JobApiRoutes):
         self.can_write = can_write
         self.resolve_coord_repo = resolve_coord_repo
         self.coord_clock = coord_clock
+        self.project_beads = projects.BeadsCache(
+            lambda database: server_beads.run_existing_json(database, ["list", "--all", "--limit", "0"]))
         self.handoff = handoff
         if handoff is not None:
             handoff.app = self
@@ -280,6 +282,7 @@ class App(job_api.JobApiRoutes):
             ("POST", r"/api/maintenance/repos", self._maintenance_enroll),
             ("DELETE", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", self._maintenance_unenroll),
             ("GET", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues", self._maintenance_issues),
+            ("GET", r"/api/projects/repo", self._project_repo),
             ("GET", r"/api/repositories/resolve", self._resolve_repository),
             ("POST", r"/api/repositories", self._create_repository),
             ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
@@ -1261,6 +1264,38 @@ class App(job_api.JobApiRoutes):
         return self._json(200, self._thread_data(self.store.thread(thread_id)))
 
     # -- team jobs (chats start from a contact; team jobs from these routes)
+    def _project_repo(self, payload=None, query=None):
+        """One repository's epics and beads on the shared beads server, for the Projects page.
+
+        A repository the page cannot show still answers 200 with a state and the
+        enrollment steps, never an empty view: "no-config" (.fleet.json names no beads
+        database), "not-enrolled" (the database is not on the server) or "unavailable".
+        """
+        values = (query or {}).get("repo") or []
+        repo = values[0].strip() if len(values) == 1 else ""
+        if not config.REPO.fullmatch(repo):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        try:
+            settings = self.engine.git.settings(repo)
+        except GiteaError:
+            return self._json(502, {"error": "Could not read the repository's .fleet.json from Gitea."})
+        database = project.beads_database(settings) if isinstance(settings, dict) else None
+        reply = {"repo": repo, "database": database, "state": "no-config", "view": None,
+                 "enroll": projects.enroll_hint(repo, database)}
+        if not database:
+            return self._json(200, reply)
+        try:
+            rows = self.project_beads.rows(database)
+            links = projects.ticket_links(self.store.ticket_threads(repo), self.cfg.all_contacts)
+            view = projects.repo_view(rows, links)
+        except server_beads.NotEnrolled:
+            return self._json(200, {**reply, "state": "not-enrolled"})
+        except Exception as exc:  # noqa: BLE001 - an outage is shown as one, never as no beads
+            print(f"vapula: project view of {repo} failed ({exc})", file=sys.stderr)
+            self.project_beads.clear()
+            return self._json(200, {**reply, "state": "unavailable"})
+        return self._json(200, {**reply, "state": "ok", "view": view})
+
     def _resolve_repository(self, payload=None, query=None):
         values = (query or {}).get("q") or []
         name = values[0].strip() if len(values) == 1 else ""

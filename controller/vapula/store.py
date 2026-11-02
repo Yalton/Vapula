@@ -1017,6 +1017,11 @@ class Store:
         rows = self._rows("SELECT * FROM threads WHERE id = ?", (thread_id,))
         return rows[0] if rows else None
 
+    def ticket_threads(self, repo):
+        """*repo*'s scanner runs (ticket threads), newest first."""
+        return self._rows("SELECT id, title, issue, tier, state FROM threads WHERE kind = 'ticket' AND repo = ?"
+                          " ORDER BY created_at DESC, version DESC", (repo,))
+
     def ticket_for(self, repo, issue):
         """The newest ticket thread for *repo*#*issue*, or None."""
         rows = self._rows("SELECT * FROM threads WHERE kind = 'ticket' AND repo = ? AND issue = ?"
