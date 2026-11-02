@@ -1027,10 +1027,11 @@ class Store:
 
     # -- projects (vap-a2dx.6): the owner's choices only; bead state is read live
     def create_project(self, *, repo, database, epics, agent, past_gate, needs_approval=False, source="beads",
-                       state="active", replace=False):
+                       state="active", replace=None):
         """Store a new project; ProjectEpicTaken (and nothing stored) when one of *epics* is
-        already in a project of the same database that is not released. *replace*: the owner
-        agreed to take over epics pinned to another agent."""
+        already in a project of the same database that is not released (a releasing one
+        still holds them). *replace*: {epic: agent} pins the owner agreed to take over."""
+        replace = replace or {}
         if past_gate not in PAST_GATE:
             raise ValueError(f"past_gate must be one of {PAST_GATE}")
         project_id = f"p-{secrets.token_hex(6)}"
@@ -1044,11 +1045,12 @@ class Store:
                 if taken:
                     raise ProjectEpicTaken(epic, taken[0])
             db.execute("INSERT INTO projects (id, repo, database_name, agent, past_gate, needs_approval, "
-                       "replace_pins, source, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       (project_id, repo, database, agent, past_gate, int(bool(needs_approval)),
-                        int(bool(replace)), source, state, at, at))
-            db.executemany("INSERT INTO project_epics (project_id, database_name, epic_id, position) "
-                           "VALUES (?, ?, ?, ?)", [(project_id, database, epic, i) for i, epic in enumerate(epics)])
+                       "source, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (project_id, repo, database, agent, past_gate, int(bool(needs_approval)), source, state,
+                        at, at))
+            db.executemany("INSERT INTO project_epics (project_id, database_name, epic_id, position, replace_from) "
+                           "VALUES (?, ?, ?, ?, ?)",
+                           [(project_id, database, epic, i, replace.get(epic)) for i, epic in enumerate(epics)])
         return self.project(project_id)
 
     def _project_rows(self, where, args):
@@ -1056,15 +1058,17 @@ class Store:
         if not rows:
             return []
         marks = ",".join("?" for _ in rows)
-        epics = {}
-        for row in self._rows(f"SELECT project_id, epic_id FROM project_epics WHERE project_id IN ({marks}) "
+        epics, labels = {}, {}
+        for row in self._rows(f"SELECT * FROM project_epics WHERE project_id IN ({marks}) "
                               "ORDER BY position", [row["id"] for row in rows]):
             epics.setdefault(row["project_id"], []).append(row["epic_id"])
+            labels.setdefault(row["project_id"], {})[row["epic_id"]] = {
+                "replace": row["replace_from"], "agent": bool(row["wrote_agent"]), "usage": row["wrote_usage"]}
         return [{"id": row["id"], "repo": row["repo"], "database": row["database_name"],
                  "epics": epics.get(row["id"], []), "agent": row["agent"], "past_gate": row["past_gate"],
                  "needs_approval": bool(row["needs_approval"]), "source": row["source"], "state": row["state"],
                  "labels": row["labels"], "labels_failed": json.loads(row["labels_failed_json"] or "[]"),
-                 "replace": bool(row["replace_pins"]), "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
+                 "epic_labels": labels.get(row["id"], {}), "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
 
     def project(self, project_id):
         rows = self._project_rows("WHERE id = ?", (project_id,))
@@ -1079,31 +1083,43 @@ class Store:
 
         *wrote*: the (state, past_gate) the write was for. When the project changed since,
         nothing is recorded (False): its labels stay pending for the write that follows.
+        A releasing project whose labels all came off is released: its epics are free.
         """
         where, args = "WHERE id = ?", [project_id]
         if wrote is not None:
             where += " AND state = ? AND past_gate = ?"
             args += list(wrote)
         with closing(self._connect()) as db, db:
-            return db.execute(f"UPDATE projects SET labels = ?, labels_failed_json = ?, updated_at = ? {where}",
-                              ("partial" if failed else "applied", json.dumps(list(failed)), now(), *args)
-                              ).rowcount > 0
+            return db.execute("UPDATE projects SET labels = ?, labels_failed_json = ?, updated_at = ?, "
+                              "state = CASE WHEN state = 'releasing' AND ? THEN 'released' ELSE state END "
+                              f"{where}", ("partial" if failed else "applied", json.dumps(list(failed)), now(),
+                                           int(not failed), *args)).rowcount > 0
+
+    def record_project_epic_labels(self, project_id, wrote):
+        """Record which labels Vapula itself put on each epic: *wrote* is {epic: {agent: bool,
+        usage: label or None}}. A cancel takes off only these."""
+        with closing(self._connect()) as db, db:
+            db.executemany("UPDATE project_epics SET wrote_agent = ?, wrote_usage = ? WHERE project_id = ? AND "
+                           "epic_id = ?", [(int(bool(mark["agent"])), mark["usage"], project_id, epic)
+                                           for epic, mark in wrote.items()])
 
     def release_project(self, project_id):
-        """Mark a project released: its epics are free for another project, and its labels are
-        pending until Vapula has taken them off the epics. None when there is no such project."""
+        """Start releasing an active project: it keeps holding its epics until Vapula has taken
+        its labels off them (set_project_labels then marks it released). None when there is
+        no such project; a releasing or released one is returned unchanged."""
         with closing(self._connect()) as db, db:
-            db.execute("UPDATE projects SET state = 'released', labels = 'pending', labels_failed_json = '[]', "
-                       "updated_at = ? WHERE id = ?", (now(), project_id))
+            db.execute("UPDATE projects SET state = 'releasing', labels = 'pending', labels_failed_json = '[]', "
+                       "updated_at = ? WHERE id = ? AND state = 'active'", (now(), project_id))
         return self.project(project_id)
 
     def set_project_past_gate(self, project_id, past_gate):
-        """Change the usage override; its labels are pending until written again."""
+        """Change an active project's usage override; its labels are pending until written
+        again. False when the project is not active (releasing, released or missing)."""
         if past_gate not in PAST_GATE:
             raise ValueError(f"past_gate must be one of {PAST_GATE}")
         with closing(self._connect()) as db, db:
-            db.execute("UPDATE projects SET past_gate = ?, labels = 'pending', updated_at = ? WHERE id = ?",
-                       (past_gate, now(), project_id))
+            return db.execute("UPDATE projects SET past_gate = ?, labels = 'pending', updated_at = ? "
+                              "WHERE id = ? AND state = 'active'", (past_gate, now(), project_id)).rowcount > 0
 
     def ticket_threads(self, repo):
         """*repo*'s scanner runs (ticket threads), newest first."""

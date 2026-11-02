@@ -1161,11 +1161,14 @@ class ProjectStoreTests(unittest.TestCase):
         row = self.create(["w-1", "w-2"], past_gate="on")
         self.assertRegex(row["id"], r"^p-[0-9a-f]{12}$")
         self.assertEqual({k: row[k] for k in ("repo", "database", "epics", "agent", "past_gate", "needs_approval",
-                                              "source", "state", "labels", "labels_failed", "replace")},
+                                              "source", "state", "labels", "labels_failed", "epic_labels")},
                          {"repo": "o/r", "database": "watch", "epics": ["w-1", "w-2"], "agent": "claude",
                           "past_gate": "on", "needs_approval": False, "source": "beads", "state": "active",
-                          "labels": "pending", "labels_failed": [], "replace": False})
-        self.assertTrue(self.create(["w-9"], replace=True)["replace"])
+                          "labels": "pending", "labels_failed": [],
+                          "epic_labels": {"w-1": {"replace": None, "agent": False, "usage": None},
+                                          "w-2": {"replace": None, "agent": False, "usage": None}}})
+        taken = self.create(["w-9"], replace={"w-9": "local"})
+        self.assertEqual(taken["epic_labels"]["w-9"]["replace"], "local")
         self.assertEqual(self.store.project(row["id"]), row)
         self.assertIsNone(self.store.project("p-nope"))
 
@@ -1182,8 +1185,12 @@ class ProjectStoreTests(unittest.TestCase):
         self.assertEqual((refused.exception.epic, refused.exception.project_id), ("w-2", first["id"]))
         self.assertEqual(len(self.store.projects()), 1)  # nothing half-written
         self.create(["w-2"], database="other")  # another database's w-2 is another bead
-        released = self.store.release_project(first["id"])
-        self.assertEqual((released["state"], released["labels"]), ("released", "pending"))
+        releasing = self.store.release_project(first["id"])
+        self.assertEqual((releasing["state"], releasing["labels"]), ("releasing", "pending"))
+        with self.assertRaises(store_module.ProjectEpicTaken):
+            self.create(["w-2"])  # held until its labels are off the epics
+        self.assertTrue(self.store.set_project_labels(first["id"], [], wrote=("releasing", "inherit")))
+        self.assertEqual(self.store.project(first["id"])["state"], "released")
         self.create(["w-2"])  # a released project's epics are free again
         self.assertIsNone(self.store.release_project("p-000000000000"))
 
@@ -1194,9 +1201,12 @@ class ProjectStoreTests(unittest.TestCase):
         self.assertEqual((got["labels"], got["labels_failed"]), ("partial", [{"epic": "w-2", "error": "bd timed out"}]))
         self.store.set_project_labels(row["id"], [])
         self.assertEqual(self.store.project(row["id"])["labels"], "applied")
-        self.store.set_project_past_gate(row["id"], "off")
+        self.assertTrue(self.store.set_project_past_gate(row["id"], "off"))
         got = self.store.project(row["id"])
         self.assertEqual((got["past_gate"], got["labels"]), ("off", "pending"))
+        self.store.release_project(row["id"])
+        self.assertFalse(self.store.set_project_past_gate(row["id"], "on"))  # only an active project
+        self.assertEqual(self.store.project(row["id"])["past_gate"], "off")
         with self.assertRaises(ValueError):
             self.store.set_project_past_gate(row["id"], "maybe")
 
@@ -1209,4 +1219,13 @@ class ProjectStoreTests(unittest.TestCase):
         self.assertEqual(self.store.project(row["id"])["labels"], "applied")
         self.store.release_project(row["id"])
         self.assertFalse(self.store.set_project_labels(row["id"], [], wrote=("active", "on")))
-        self.assertTrue(self.store.set_project_labels(row["id"], [], wrote=("released", "on")))
+        self.assertTrue(self.store.set_project_labels(row["id"], [{"epic": "w-1", "error": "x"}],
+                                                      wrote=("releasing", "on")))
+        self.assertEqual(self.store.project(row["id"])["state"], "releasing")  # still holds its epics
+
+    def test_what_a_write_added_is_recorded_per_epic(self):
+        row = self.create(["w-1", "w-2"], replace={"w-2": "local"})
+        self.store.record_project_epic_labels(row["id"], {"w-1": {"agent": True, "usage": "usage:gated"}})
+        got = self.store.project(row["id"])["epic_labels"]
+        self.assertEqual(got, {"w-1": {"replace": None, "agent": True, "usage": "usage:gated"},
+                               "w-2": {"replace": "local", "agent": False, "usage": None}})

@@ -209,7 +209,7 @@ class App(job_api.JobApiRoutes):
             lambda database: server_beads.run_existing_json(database, ["list", "--all", "--limit", "0"]))
         # Project label writes (up to two bd calls per epic) run off the request thread, one
         # project at a time under its own lock; the page polls while any is queued.
-        self.project_writes = {}  # project id -> label writes queued or running
+        self.project_writes = {}  # project id -> "queued", "running", or "again" (changed while running)
         self._project_locks = {}
         self._project_guard = threading.Lock()
         self.run_project_write = lambda work: threading.Thread(target=work, name="vapula-project-labels",
@@ -1335,7 +1335,7 @@ class App(job_api.JobApiRoutes):
     def _project_reply(self, row):
         """*row* as the page shows it: writing says a label write is queued or running."""
         with self._project_guard:
-            return {**row, "writing": self.project_writes.get(row["id"], 0) > 0}
+            return {**row, "writing": row["id"] in self.project_writes}
 
     def _projects(self, payload=None, query=None):
         values = (query or {}).get("repo") or []
@@ -1364,47 +1364,53 @@ class App(job_api.JobApiRoutes):
     def _queue_project_labels(self, project_id):
         """Write the project's labels in the background: what its stored choices say now.
 
-        Each write holds the project's lock while it reads the project, writes the labels,
-        and records the outcome, so writes for one project never interleave. A write whose
-        project changed meanwhile (gate, cancel) records nothing; the write queued by that
-        change follows it. A crash leaves labels "pending", shown with a retry.
+        At most one write per project is queued or running: a change while one is queued
+        needs nothing more (it reads the project when it starts), and a change while one
+        runs makes it go once more. Each write holds the project's lock while it reads the
+        project, writes the labels and records the outcome. A write whose project changed
+        meanwhile records nothing but its labels; the next pass records. A crash leaves
+        labels "pending", shown with a retry.
         """
-        lock = self._project_lock(project_id)
         with self._project_guard:
-            self.project_writes[project_id] = self.project_writes.get(project_id, 0) + 1
-
-        def done():
-            with self._project_guard:
-                left = self.project_writes.get(project_id, 0) - 1
-                if left > 0:
-                    self.project_writes[project_id] = left
-                else:
-                    self.project_writes.pop(project_id, None)
+            if project_id in self.project_writes:
+                if self.project_writes[project_id] == "running":
+                    self.project_writes[project_id] = "again"
+                return
+            self.project_writes[project_id] = "queued"
+        lock = self._project_lock(project_id)
 
         def work():
-            try:
-                with lock:
-                    self._write_project_labels(project_id)
-            except Exception as exc:  # noqa: BLE001 - labels stay pending and the page offers a retry
-                print(f"vapula: project {project_id}: label write failed ({exc})", file=sys.stderr)
-            finally:
-                done()
+            while True:
+                with self._project_guard:
+                    self.project_writes[project_id] = "running"
+                try:
+                    with lock:
+                        self._write_project_labels(project_id)
+                except Exception as exc:  # noqa: BLE001 - labels stay pending and the page offers a retry
+                    print(f"vapula: project {project_id}: label write failed ({exc})", file=sys.stderr)
+                with self._project_guard:
+                    if self.project_writes.get(project_id) != "again":
+                        self.project_writes.pop(project_id, None)
+                        return
 
         try:
             self.run_project_write(work)
         except Exception as exc:  # noqa: BLE001 - no thread: labels stay pending, shown with a retry
-            done()
+            with self._project_guard:
+                self.project_writes.pop(project_id, None)
             print(f"vapula: project {project_id}: label write not started ({exc})", file=sys.stderr)
 
     def _write_project_labels(self, project_id):
         row = self.store.project(project_id)
-        if row is None:
+        if row is None or row["state"] == "released":
             return
-        if row["state"] == "released":
-            result = projects.remove_labels(row["database"], row["epics"], row["agent"], row["past_gate"])
+        if row["state"] == "releasing":
+            result = projects.remove_labels(row["database"], row["epics"], row["agent"], row["epic_labels"])
         else:
             result = projects.apply_labels(row["database"], row["epics"], row["agent"], row["past_gate"],
-                                           replace=row["replace"])
+                                           row["epic_labels"])
+        # What reached the epics is recorded whatever changed since: a cancel takes off only that.
+        self.store.record_project_epic_labels(project_id, result["wrote"])
         self.store.set_project_labels(project_id, result["failed"], wrote=(row["state"], row["past_gate"]))
         self.project_beads.forget(row["database"])
         for replaced in result.get("replaced", []):
@@ -1458,7 +1464,8 @@ class App(job_api.JobApiRoutes):
                                     "field": "replace", "pins": pins, "other_pins": others})
         try:
             row = self.store.create_project(repo=repo, database=database, epics=epics, agent=agent.id,
-                                            past_gate=past_gate, replace=replace)
+                                            past_gate=past_gate,
+                                            replace={pin["epic"]: pin["agent"] for pin in pins} if replace else None)
         except ProjectEpicTaken as exc:
             return self._json(409, {"error": str(exc), "field": "epics", "project": exc.project_id})
         self._queue_project_labels(row["id"])
@@ -1468,9 +1475,11 @@ class App(job_api.JobApiRoutes):
     def _project_labels(self, project_id, payload=None, query=None):
         """Write the project's labels again: a retry after a partial start or change. For a
         cancelled project, take them off again."""
-        if self.store.project(project_id) is None:
+        row = self.store.project(project_id)
+        if row is None:
             return self._json(404, {"error": "no such project"})
-        self._queue_project_labels(project_id)
+        if row["state"] != "released":
+            self._queue_project_labels(project_id)
         return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
 
     def _project_usage_gate(self, project_id, payload=None, query=None):
@@ -1478,22 +1487,23 @@ class App(job_api.JobApiRoutes):
         row = self.store.project(project_id)
         if row is None:
             return self._json(404, {"error": "no such project"})
-        if row["state"] == "released":
-            return self._json(409, {"error": "This project is cancelled."})
         if not isinstance(payload, dict) or "past_usage_gate" not in payload:
             raise BadInput("past_usage_gate", "past_usage_gate is required.")
-        self.store.set_project_past_gate(project_id, self._past_gate_input(payload))
+        if not self.store.set_project_past_gate(project_id, self._past_gate_input(payload)):
+            return self._json(409, {"error": "This project is cancelled."})
         self._queue_project_labels(project_id)
         return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
 
     def _cancel_project(self, project_id, payload=None, query=None):
-        """Cancel a project: mark it released, which frees its epics, and take its agent and
-        usage labels off them where they are still as it wrote them. Beads already running
-        are not held or saved; that is the full release (vap-a2dx.6 slice D)."""
+        """Cancel a project: it is releasing while Vapula takes off the agent and usage labels
+        it added to its epics (only those, only while still there), and released, its epics
+        free, once they are off. Beads already running are not held or saved; that is the
+        full release (vap-a2dx.6 slice D)."""
         if self.store.project(project_id) is None:
             return self._json(404, {"error": "no such project"})
         row = self.store.release_project(project_id)
-        self._queue_project_labels(project_id)
+        if row["state"] == "releasing":
+            self._queue_project_labels(project_id)
         return self._json(200, {"project": self._project_reply(row)})
 
     def _resolve_repository(self, payload=None, query=None):

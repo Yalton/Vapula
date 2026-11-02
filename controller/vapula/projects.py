@@ -377,19 +377,26 @@ def _update(run, epic, add, drop):
         run(args, actor=ACTOR)
 
 
-def apply_labels(database, epics, agent_id, past_gate, *, replace=False):
+NO_MARK = {"replace": None, "agent": False, "usage": None}
+
+
+def apply_labels(database, epics, agent_id, past_gate, marks):
     """Put agent:<agent_id> and the usage override for *past_gate* on each epic, as Vapula.
 
+    *marks* is the project's per-epic record ({epic: {replace, agent, usage}}): the one
+    pin the owner agreed to take over at start, and which labels Vapula itself added.
     Idempotent: each epic is read fresh and only the difference is written, so a retry
-    after a partial failure writes what is missing. Another agent's pin on an epic is
-    replaced (and reported) only with *replace*; otherwise that epic fails. Beads under
-    the epics keep their own pins. {"failed": [{epic, error}], "replaced": [{epic, agent}]}.
+    after a partial failure writes what is missing. An epic pinned to any other agent
+    fails; beads under the epics keep their own pins.
+    {"failed": [{epic, error}], "replaced": [{epic, agent}], "wrote": {epic: {agent, usage}}}
+    with wrote the updated record for each epic written.
     """
     add_usage, drop_usage = USAGE_LABELS[past_gate]
     pin = f"{server_beads.AGENT_LABEL}{agent_id}"
-    replaced = []
+    replaced, wrote = [], {}
 
     def write(epic, run, read):
+        mark = marks.get(epic) or NO_MARK
         record = _first(read(["show", epic]))
         if record is None:
             raise StartRefused("epics", f"{epic} was not found")
@@ -400,35 +407,38 @@ def apply_labels(database, epics, agent_id, past_gate, *, replace=False):
         if team:
             raise StartRefused("epics", f"{epic} is handed to team {team}")
         others = [label for label in labels if label.startswith(server_beads.AGENT_LABEL) and label != pin]
-        if others and not replace:
+        if others and others != [f"{server_beads.AGENT_LABEL}{mark['replace']}"]:
             names = ", ".join(label[len(server_beads.AGENT_LABEL):] for label in others)
             raise StartRefused("epics", f"{epic} is pinned to agent {names}")
-        _update(run, epic, [label for label in [pin, *add_usage] if label not in labels],
-                others + [label for label in drop_usage if label in labels])
+        add = [label for label in [pin, *add_usage] if label not in labels]
+        drop = others + [label for label in drop_usage if label in labels]
+        _update(run, epic, add, drop)
+        usage = None if mark["usage"] in drop else mark["usage"]
+        usage = next((label for label in add_usage if label in add), usage)
+        wrote[epic] = {"agent": mark["agent"] or pin in add, "usage": usage}
         replaced.extend({"epic": epic, "agent": label[len(server_beads.AGENT_LABEL):]} for label in others)
 
     failed = _each_epic(database, epics, write)
-    return {"failed": failed, "replaced": replaced}
+    return {"failed": failed, "replaced": replaced, "wrote": wrote}
 
 
-def remove_labels(database, epics, agent_id, past_gate):
-    """Take a cancelled project's labels off its epics, as Vapula: agent:<agent_id> and the
-    usage label *past_gate* put there, each only while it is still there. An epic pinned
-    to another agent since is left alone, its usage label too; a missing epic is skipped.
-    {"failed": [{epic, error}]}."""
+def remove_labels(database, epics, agent_id, marks):
+    """Take a cancelled project's labels off its epics, as Vapula: only the ones *marks*
+    says Vapula added, each only while it is still there; a missing epic is skipped.
+    {"failed": [{epic, error}], "wrote": {epic: {agent, usage}}}."""
     pin = f"{server_beads.AGENT_LABEL}{agent_id}"
-    usage = USAGE_LABELS[past_gate][0]
+    wrote = {}
 
     def write(epic, run, read):
+        mark = marks.get(epic) or NO_MARK
         record = _first(read(["show", epic]))
-        if record is None:
-            return
-        labels = _labels(record)
-        if any(label.startswith(server_beads.AGENT_LABEL) and label != pin for label in labels):
-            return
-        _update(run, epic, [], [label for label in [pin, *usage] if label in labels])
+        if record is not None:
+            labels = _labels(record)
+            ours = ([pin] if mark["agent"] else []) + ([mark["usage"]] if mark["usage"] else [])
+            _update(run, epic, [], [label for label in ours if label in labels])
+        wrote[epic] = {"agent": False, "usage": None}
 
-    return {"failed": _each_epic(database, epics, write)}
+    return {"failed": _each_epic(database, epics, write), "wrote": wrote}
 
 
 def project_view(view, epics):
