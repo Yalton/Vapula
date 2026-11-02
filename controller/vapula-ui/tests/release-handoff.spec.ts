@@ -27,6 +27,9 @@ test("release a stopped chat and see its branch", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Release chat" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Hand off chat" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Retry" })).toHaveCount(0);
+  // Released is terminal for the bot: no composer, and the note names the branch to pull.
+  await expect(page.getByLabel("Message")).toHaveCount(0);
+  await expect(page.getByTestId("released-note")).toContainText("vapula/released/x-1234abcd");
 });
 
 test("hand a stopped chat to another agent", async ({ page }) => {

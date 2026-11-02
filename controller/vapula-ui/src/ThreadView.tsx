@@ -751,6 +751,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       </div>
       {thread.kind === "team" && ["stopping", "stopped"].includes(thread.state) ? null : thread.readonly ? (
         <div className="border-t border-white/8 bg-(--surface-panel) px-6 py-4 text-center text-sm text-slate-500">Ticket thread · discuss on the Gitea issue</div>
+      ) : thread.released_branch ? (
+        // Released is terminal for the bot: the owner continues the work from the branch.
+        <div data-testid="released-note" className="border-t border-white/8 bg-(--surface-panel) px-6 py-4 text-center text-sm text-slate-400">
+          Released · continue from branch <span className="select-all font-mono text-slate-200">{thread.released_branch}</span>; this chat takes no more messages</div>
       ) : (
         <form onSubmit={send} className="border-t border-white/8 bg-(--surface-panel) px-4 py-4 sm:px-7">
           <div className="mx-auto max-w-4xl">
