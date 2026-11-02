@@ -72,6 +72,8 @@ VERIFYING = "verifying the candidate"
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
 USAGE_CONTINUE = ("\n\nContinue where you left off. Your previous session stopped when its usage limit ran "
                   "out; the work so far is in this workspace.")
+# Consecutive usage-limit pauses, while usage read as available, before a thread stalls instead.
+USAGE_PAUSE_LIMIT = 3
 CLAUDE_FOLLOW_UP = ("The owner sent these messages while you worked (newest last). "
                     "Apply them to the same task, then finish as before:\n")
 
@@ -532,7 +534,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if provider is None:
             until = None if contact.tier in usage.LOCAL_TIERS else self._blocked_until(contact)
             if until is not None:
-                self.store.set_state(thread["id"], "usage-wait", reason, resume_at=_iso(until))
+                self.store.set_state(thread["id"], "usage-wait", reason, resume_at=self._recheck_at(until))
                 return
             self._wait(thread, reason)
             return
@@ -846,10 +848,16 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return None
         return float(until)
 
+    def _recheck_at(self, until):
+        """*until* as a stored time, or a recheck interval from now when it is unknown or already past.
+
+        A vendor's stale reset time must not make every tick poll usage again."""
+        now_ = self.clock()
+        return _iso(until if until is not None and until > now_ else now_ + capacity.USAGE_RECHECK_SECONDS)
+
     def _resume_at(self, contact):
         """When a usage-wait thread should next check usage: the reset, else a recheck interval from now."""
-        until = self._blocked_until(contact) if contact is not None else None
-        return _iso(until if until is not None else self.clock() + capacity.USAGE_RECHECK_SECONDS)
+        return self._recheck_at(self._blocked_until(contact) if contact is not None else None)
 
     def _pause_for_usage(self, thread, attempt):
         """Save a frontier attempt that hit its usage limit to its WIP ref and wait for the reset.
@@ -882,13 +890,27 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 _remove_tree(wip_dir)  # the ref holds the commit; the worker checkout is what resumes
             except OSError as exc:
                 print(f"vapula: {thread['id']} could not remove {wip_dir}: {self._clean(exc)}", file=sys.stderr)
-        self.store.update_attempt(attempt["id"], status="usage-wait", wip_sha=sha, finished_at=now())
         self.capacity.refresh()
-        _, why = self.capacity.decide(contact) if contact is not None else (None, "")
+        available, why = self.capacity.decide(contact) if contact is not None else (None, "")
+        # The provider refused with a limit error although its usage reads as available: a few
+        # of these in a row mean waiting will not help, so the owner is asked instead.
+        pauses = thread["usage_pauses"] + (1 if available == attempt["provider"] else 0)
+        if pauses >= USAGE_PAUSE_LIMIT:
+            reason = (f"{attempt['provider']} kept refusing with a usage-limit error while its usage read "
+                      "as available")
+            self.store.update_attempt(attempt["id"], status="usage-wait", wip_sha=sha, detail=reason,
+                                      finished_at=now())
+            self.store.set_state(thread["id"], "stalled", reason, resume_at="", usage_pauses=0)
+            return
+        self.store.update_attempt(attempt["id"], status="usage-wait", wip_sha=sha, finished_at=now())
         reason = f"{attempt['provider']} hit its usage limit; waiting for usage reset"
         if isinstance(why, str) and why:
             reason += f" ({why})"
-        self.store.set_state(thread["id"], "usage-wait", reason, resume_at=self._resume_at(contact))
+        if contact is not None and not contact.provider and available in usage.PROVIDERS:
+            resume_at = ""  # an Auto contact resumes at once on whichever provider is free
+        else:
+            resume_at = self._resume_at(contact)
+        self.store.set_state(thread["id"], "usage-wait", reason, resume_at=resume_at, usage_pauses=pauses)
 
     # usage-wait -> queued
     def _on_usage_wait(self, thread):
@@ -1469,7 +1491,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                  resume_at=self._resume_at(contact))
             return
         if attempt["finished_at"] and attempt["status"] == "FINISHED":
-            self.store.set_state(thread["id"], "publishing")
+            self.store.set_state(thread["id"], "publishing", usage_pauses=0)
             return
         if self.continuation_interrupted(attempt):
             self.finish_worker(thread, attempt, "quota-resume")
@@ -1502,7 +1524,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if attempt["provider"] in usage.PROVIDERS and self.usage_limit_hit(attempt):
                 return self._pause_for_usage(thread, self.store.attempt(attempt["id"]))
             return self._fail_attempt(thread, self.store.attempt(attempt["id"]), f"the agent ended {status}")
-        self.store.set_state(thread["id"], "publishing")
+        self.store.set_state(thread["id"], "publishing", usage_pauses=0)
 
     def _resume_claude(self, thread, attempt):
         """Run the owner's queued messages as the next turn of a finished Claude Code session.

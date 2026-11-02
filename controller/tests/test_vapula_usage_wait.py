@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +16,7 @@ from fleet.isolation import Worker
 from vapula import capacity, engine
 from vapula.config import Contact
 from settings_fixture import EngineConfig
+from test_vapula_engine_beads import BeadFixture
 from vapula.store import Store, now
 
 CODEX = Contact("codex", "Codex", "frontier", "codex", ("direct",))
@@ -106,6 +109,72 @@ class UsageWaitTests(unittest.TestCase):
         self.assertEqual(imp.call_args.args[0], attempt["workspace"])
         self.assertEqual(imp.call_args.kwargs["starting_sha"], "sha0")
         self.assertEqual(self.eng.running_count(), 0)
+
+    def test_past_reset_time_rechecks_later_not_every_tick(self):
+        self.cap.blocked_until.return_value = NOW - 600  # a stale resets_at from the vendor
+        tid, _ = self.running()
+        self.finish(tid)
+        self.assertEqual(self.store.thread(tid)["resume_at"], iso(NOW + capacity.USAGE_RECHECK_SECONDS))
+        fresh = self.store.create_direct("codex", "o/r", "build it")
+        self.launch(fresh)
+        thread = self.store.thread(fresh)
+        self.assertEqual((thread["state"], thread["resume_at"]),
+                         ("usage-wait", iso(NOW + capacity.USAGE_RECHECK_SECONDS)))
+
+    def test_auto_contact_resumes_at_once_on_the_other_provider(self):
+        self.eng.cfg = EngineConfig((Contact("codex", "Nova", "frontier", None, ("direct",)),), ("o/r",), "x:y", 1)
+        self.cap.decide.return_value = ("claude", "")
+        tid, _ = self.running()
+        self.finish(tid)
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["resume_at"]), ("usage-wait", ""))
+        self.eng.step(self.store.thread(tid))
+        self.assertEqual(self.store.thread(tid)["state"], "queued")
+
+    def pause_again(self, tid):
+        """Run the paused thread's next attempt and have it hit the limit again."""
+        attempt = self.store.current_attempt(tid)
+        aid = self.store.new_attempt(tid, f"direct/{tid}", attempt["workspace"], "codex",
+                                     continuation_of=attempt["id"])
+        self.store.update_attempt(attempt["id"], status="continued")
+        self.store.update_attempt(aid, container=NAME, endpoint="http://e", key="k", conversation="c",
+                                  starting_sha="sha0")
+        self.store.add_events(tid, [{"id": f"e{aid}", "type": "error", "error": "You've hit your usage limit"}])
+        self.store.set_state(tid, "running")
+        self.finish(tid)
+
+    def test_repeated_pauses_while_usage_reads_available_stall(self):
+        self.cap.decide.return_value = ("codex", "")
+        tid, _ = self.running()
+        self.finish(tid)
+        self.assertEqual(self.store.thread(tid)["state"], "usage-wait")
+        self.pause_again(tid)
+        self.assertEqual(self.store.thread(tid)["state"], "usage-wait")
+        self.pause_again(tid)
+        thread = self.store.thread(tid)
+        self.assertEqual(thread["state"], "stalled")
+        self.assertIn("usage-limit error while its usage read as available", thread["reason"])
+        self.assertEqual(thread["retries_used"], 0)
+
+    def test_pauses_while_usage_reads_blocked_never_stall(self):
+        tid, _ = self.running()
+        self.finish(tid)
+        for _ in range(4):
+            self.pause_again(tid)
+            self.assertEqual(self.store.thread(tid)["state"], "usage-wait")
+        self.assertEqual(self.store.thread(tid)["usage_pauses"], 0)
+
+    def test_finished_attempt_resets_the_pause_count(self):
+        self.cap.decide.return_value = ("codex", "")
+        tid, _ = self.running()
+        self.finish(tid)
+        self.assertEqual(self.store.thread(tid)["usage_pauses"], 1)
+        attempt = self.store.current_attempt(tid)
+        self.store.update_attempt(attempt["id"], status="FINISHED")
+        self.store.set_state(tid, "running")
+        self.eng.step(self.store.thread(tid))
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["usage_pauses"]), ("publishing", 0))
 
     def test_non_limit_error_still_retries(self):
         tid, _ = self.running(error="segfault")
@@ -234,6 +303,57 @@ class UsageWaitTests(unittest.TestCase):
                                  "usage-wait" if imported else "launch-failed")
                 self.assertEqual(self.store.continuation_source(tid, 0)["id"], child if imported else parent)
                 self.assertEqual(self.store.thread(tid)["state"], "queued")
+
+
+class BeadedUsageWaitTests(BeadFixture, unittest.TestCase):
+    """Production runs beaded: a bead attempt pauses into the thread repository and resumes as the bead."""
+
+    CONTACT = "claude"
+
+    def test_bead_pauses_and_resumes_on_the_same_provider(self):
+        reset = time.time() + 3600
+        self.cap.decide.return_value = ("claude", "")
+        self.cap.blocked_until.return_value = reset
+        self.step()  # queued -> running bead 1
+        first = self.store.current_attempt(self.tid)
+        self.assertEqual((first["provider"], first["bead_seq"]), ("claude", 1))
+        (Path(first["workspace"]) / "calc.py").write_text("partial implementation\n")
+        self.store.add_events(self.tid, [{"id": "limit-1", "type": "error",
+                                          "error": "You've hit your usage limit"}], bead_seq=1)
+        self.cap.decide.return_value = (None, "claude at 5h 100% / 7d 40% (gate 70%)")
+        saved = {}
+
+        def save(workspace, ref, message, **kwargs):
+            saved.update(ref=ref, calc=(Path(workspace) / "calc.py").read_text(), **kwargs)
+            return "wipsha"
+
+        with patch.object(engine.Engine, "_worker_outcome", return_value="ERROR"), \
+             patch("fleet.recovery.save_wip", side_effect=save):
+            self.step()
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["resume_at"]), ("usage-wait", iso(reset)))
+        self.assertEqual(self.store.attempt(first["id"])["wip_sha"], "wipsha")
+        self.assertEqual(self.import_candidate.call_args.args[2], str(self.repo))
+        self.assertEqual(saved["ref"], f"refs/vapula/wip/{self.tid}/{first['id']}")
+        self.assertEqual(saved["calc"], "partial implementation\n")
+        self.assertEqual(saved["remote_url"], "https://g/o/r.git")
+        self.assertFalse(Path(first["workspace"] + "-wip").exists())
+
+        self.eng.retry(self.tid)  # re-check now rather than at the reset
+        self.cap.decide.return_value = ("claude", "")
+        self.step()  # usage-wait -> queued
+        self.assertEqual(self.thread()["state"], "queued")
+        self.step()  # queued -> running bead 1 again
+        second = self.store.current_attempt(self.tid)
+        self.assertEqual(self.thread()["state"], "running", self.thread()["reason"])
+        self.assertEqual((second["provider"], second["bead_seq"], second["continuation_of"]),
+                         ("claude", 1, first["id"]))
+        self.assertEqual(Path(second["workspace"]).name, f"{self.tid}-1-bead1-2")
+        self.assertEqual((Path(second["workspace"]) / "calc.py").read_text(), "partial implementation\n")
+        prompt = self.start.call_args.args[1]
+        self.assertIn("add calc.add", prompt)
+        self.assertTrue(prompt.endswith(engine.USAGE_CONTINUE), prompt[-300:])
+        self.assertEqual(self.store.attempt(first["id"])["status"], "continued")
 
 
 if __name__ == "__main__":

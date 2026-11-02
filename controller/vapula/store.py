@@ -43,7 +43,7 @@ ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", 
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
                  "stop_message_id", "completion_summary", "review_pull", "reviewed_shas_json", "merged_at",
-                 "resume_at"}
+                 "resume_at", "usage_pauses"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
                 "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed", "last_failure"}

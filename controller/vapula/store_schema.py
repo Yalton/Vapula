@@ -231,7 +231,9 @@ MIGRATIONS = {
                 # merges only that commit. merged_at: when the job reached merged (merge_review's CI wait).
                 "reviewed_shas_json": "TEXT NOT NULL DEFAULT '{}'", "merged_at": "TEXT NOT NULL DEFAULT ''",
                 # usage-wait: when (UTC ISO) to re-check usage and resume; '' = unknown, check now.
-                "resume_at": "TEXT NOT NULL DEFAULT ''"},
+                "resume_at": "TEXT NOT NULL DEFAULT ''",
+                # Consecutive usage-limit pauses while usage read as available; the third stalls the thread.
+                "usage_pauses": "INTEGER NOT NULL DEFAULT 0"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # Written before each OpenCode prompt submission so a new process can observe,
