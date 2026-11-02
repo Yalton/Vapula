@@ -2442,28 +2442,64 @@ def engine_provider(agent, tier):
     return agent.engine.provider
 
 
+def past_usage_gate(agent, repo=None):
+    """True when *agent*'s pinned work may run past the fleet usage gate, up to
+    the vendor limit (fleet.usage.VENDOR_LIMIT).
+
+    The one place the scanner decides it: today the agent's own
+    past_usage_gate setting. *repo* is where the per-project override for
+    scanner runs (vap-a2dx.6) plugs in; it wins over the agent's setting in
+    both directions once it exists.
+    """
+    return bool(agent is not None and agent.past_usage_gate)
+
+
+def agent_gate(agent, repo=None):
+    """The usage threshold for *agent*'s pinned work: the vendor limit when it
+    may pass the gate, else None (the fleet's usage.THRESHOLD)."""
+    return usage.gate(past_usage_gate(agent, repo))
+
+
+def _agent_has_usage(agent, used):
+    """Whether a frontier agent's pinned work may start now under its own gate."""
+    gate = agent_gate(agent)
+    if agent.engine.provider in usage.PROVIDERS:
+        return usage.available(agent.engine.provider, (used or {}).get(agent.engine.provider), gate)
+    return usage.choose_provider(used or {}, threshold=gate) is not None
+
+
 def pins_without_usage(used):
-    """agent:<id> labels of claude or codex agents whose provider has no usage
-    left: their pinned beads stay unclaimed rather than block the queue."""
+    """agent:<id> labels of frontier agents (claude, codex or auto) with no usage
+    left under their own gate: their pinned beads stay unclaimed rather than
+    block the queue. An agent allowed past the gate has usage until a window is full."""
     if FLEET_SETTINGS is None:
         return []
     return [f"{server_beads.AGENT_LABEL}{agent.id}" for agent in FLEET_SETTINGS.agents
-            if agent.engine.provider in usage.PROVIDERS
-            and not usage.available(agent.engine.provider, (used or {}).get(agent.engine.provider))]
+            if agent.engine.provider in (*usage.PROVIDERS, "frontier") and not _agent_has_usage(agent, used)]
+
+
+def pins_past_the_gate():
+    """Active frontier agents whose pinned beads may run past the fleet usage gate."""
+    if FLEET_SETTINGS is None:
+        return []
+    return [agent for agent in FLEET_SETTINGS.active()
+            if agent.engine.provider in (*usage.PROVIDERS, "frontier") and past_usage_gate(agent)]
 
 
 def launch_tier(bead, tier, used):
     """The concrete tier one launch of *bead* runs on, or None when its provider
     has no usage left. Frontier resolves through the usage gate, except that a
-    bead pinned to a claude or codex agent waits for that provider only."""
+    bead pinned to a claude or codex agent waits for that provider only, and a
+    pin to an agent allowed past the gate runs until the vendor limit."""
     if tier != "frontier":
         return tier
     pinned = pinned_agent_id(bead)
     agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
+    gate = agent_gate(agent, (bead.get("metadata") or {}).get("repo")) if agent is not None else None
     if agent is not None and agent.engine.provider in usage.PROVIDERS:
         provider = agent.engine.provider
-        return provider if usage.available(provider, (used or {}).get(provider)) else None
-    return usage.choose_provider(used or {})
+        return provider if usage.available(provider, (used or {}).get(provider), gate) else None
+    return usage.choose_provider(used or {}, threshold=gate)
 
 
 def wait_for_ticket_agent(bead, tier, *, dry_run=False):
@@ -3334,7 +3370,13 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     # A tier no default ticket agent takes is excluded above, but a bead pinned
     # to its own agent never needs one (vap-hfi5): once the ordinary claims run
     # dry, pinned beads are claimed again without those tiers' excludes.
-    pin_exclude = [label for label in exclude if label not in missing]
+    # Likewise a gated frontier tier holds back only the default ticket agents:
+    # pins to an agent allowed past the gate run on (the pins out of usage stay
+    # excluded by their agent:<id> labels).
+    gated = set(missing)
+    if "tier:frontier" in blocked and pins_past_the_gate():
+        gated.add("tier:frontier")
+    pin_exclude = [label for label in exclude if label not in gated]
     pinned_pass = False
     spawned = 0
     while spawned < max_spawn:
@@ -3343,7 +3385,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                                      label_pattern=f"{server_beads.AGENT_LABEL}*")
         else:
             bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=exclude)
-        if not bead and missing and not pinned_pass:
+        if not bead and pin_exclude != exclude and not pinned_pass:
             pinned_pass = True
             continue
         if not bead:
