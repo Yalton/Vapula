@@ -948,7 +948,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return  # _on_queued fails a thread whose contact is gone
         self.capacity.refresh()
         provider, _ = self.capacity.decide(contact)
-        blocked = self._blocked_until(contact) if provider is not None else None
+        # A local pick (an Auto contact that falls back) never waits for frontier usage.
+        blocked = self._blocked_until(contact) if provider in usage.PROVIDERS else None
         if provider is not None and (blocked is None or blocked <= self.clock()):
             self.store.set_state(thread["id"], "queued", "usage available again; resuming", resume_at="")
             return

@@ -323,6 +323,24 @@ class UsageWaitTests(unittest.TestCase):
         self.assertEqual(thread["state"], "usage-wait")
         self.assertEqual(thread["resume_at"], iso(NOW + capacity.USAGE_RECHECK_SECONDS))
 
+    def test_usage_wait_with_a_stale_reset_time_resumes(self):
+        tid, _ = self.paused(iso(NOW - 60))
+        self.cap.decide.return_value = ("codex", "")
+        self.cap.blocked_until.return_value = NOW - 30  # the window's reset already passed
+        self.eng.step(self.store.thread(tid))
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["resume_at"]), ("queued", ""))
+
+    def test_usage_wait_falls_back_to_local_when_the_contact_allows_it(self):
+        self.eng.cfg = EngineConfig((Contact("codex", "Nova", "frontier", None, ("direct",), local_fallback=True),),
+                                    ("o/r",), "x:y", 1)
+        tid, _ = self.paused(iso(NOW - 60))
+        self.cap.decide.return_value = ("local", "")
+        self.cap.blocked_until.return_value = RESET  # both frontier providers are still blocked
+        self.eng.step(self.store.thread(tid))
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["resume_at"]), ("queued", ""))
+
     def test_usage_wait_past_resume_at_waits_for_a_still_blocked_window(self):
         tid, _ = self.paused(iso(NOW - 60))
         self.cap.decide.return_value = ("codex", "")  # admission ignores Codex's five_hour
