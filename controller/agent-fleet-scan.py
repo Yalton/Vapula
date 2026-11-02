@@ -1293,6 +1293,9 @@ def pause_retained_for_usage(bead, provider, kind, token):
     run = metadata.get(active_conversation_key(metadata)) or "run"
     fields = {**USAGE_WAIT_CLEARED, "phase": PHASE_USAGE_WAIT, "usage_wait_provider": provider,
               "usage_wait_kind": kind, "usage_ci_refund": run if kind == "ci" else ""}
+    if kind == "ci":
+        # The only refunds ci_fix_attempts honours: a forged comment names no run here.
+        fields["ci_refunded_runs"] = " ".join(dict.fromkeys([*ci_refunded_runs(metadata), run]))
     beads.set_metadata(bead["id"], **fields)  # durable first: a replay finds the refund still owed
     paused = {**bead, "metadata": {**metadata, **fields}}
     labels = [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL]
@@ -1303,6 +1306,42 @@ def pause_retained_for_usage(bead, provider, kind, token):
         print(f"  {work_name(metadata)}: CI attempt refund deferred ({one_line(exc, token)})", file=sys.stderr)
     print(f"  {work_name(metadata)}: {provider} hit its usage limit in a {kind} run; "
           "paused without counting an attempt")
+
+
+def ci_refunded_runs(metadata):
+    return (metadata.get("ci_refunded_runs") or "").split()
+
+
+def settle_resumed_ci_fixes(repos, token):
+    """Hand a released CI fix whose pull request is no longer red to the merge gate.
+
+    remediate_ci_failures only sees red heads, so a pull that went green (or is
+    running CI again) during the wait would otherwise leave the bead in
+    ci-resume forever. A closed pull is left to reconcile, as before.
+    """
+    for bead in beads.list_all():
+        metadata = bead.get("metadata") or {}
+        if (bead.get("status") != "in_progress" or metadata.get("phase") != PHASE_CI_RESUME
+                or metadata.get("repo") not in repos or not metadata.get("ci_pull")):
+            continue
+        try:
+            pull = gitea(f"/repos/{metadata['repo']}/pulls/{metadata['ci_pull']}", token) or {}
+            head = (pull.get("head") or {}).get("sha")
+            if pull.get("state") != "open" or not head:
+                continue
+            status = commit_status(metadata["repo"], head, token)
+            if not status or status.get("state") == "failure":
+                continue  # red: remediate_ci_failures launches the fix again; unread: next scan
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one pull must not stop the others
+            print(f"  {work_name(metadata)}: resumed CI fix check deferred ({one_line(exc, token)})",
+                  file=sys.stderr)
+            continue
+        set_phase(bead, PHASE_AWAITING_CI, candidate_commit=head, capacity_wait_reason="",
+                  publication_state="pr-created")
+        print(f"  {work_name(metadata)}: pull request #{metadata['ci_pull']} no longer fails CI; "
+              "the paused fix is not needed, waiting for CI")
 
 
 def refund_paused_ci_attempt(bead, token):
@@ -5134,8 +5173,12 @@ def commit_status(repo, sha, token):
 MAX_COMMENT_PAGES = 20
 
 
-def ci_fix_attempts(repo, number, token):
+def ci_fix_attempts(repo, number, token, bot, refunds=()):
     """How many remediation attempts the scanner has durably recorded.
+
+    Only *bot*'s comments count, and a refund only for a run in *refunds*,
+    the runs the bead itself recorded pausing: anyone can comment on a pull
+    request, and a forged refund would buy unlimited paid CI fixes.
 
     Counts distinct comment ids, and stops as soon as a page contributes
     nothing new. Verified on Gitea 1.25.5: `?page=99` returns the same single
@@ -5156,10 +5199,12 @@ def ci_fix_attempts(repo, number, token):
         if not fresh:
             break  # empty page, or a server that is repeating itself
         seen.update((c.get("id"), c.get("body")) for c in fresh)
-        attempts += sum(1 for c in fresh if (c.get("body") or "").startswith(CI_MARKER))
-        refunded.update((c.get("body") or "")[len(CI_REFUND_MARKER):].split(" ", 1)[0]
-                        for c in fresh if (c.get("body") or "").startswith(CI_REFUND_MARKER))
-    return max(0, attempts - len(refunded))
+        mine = [c.get("body") or "" for c in fresh
+                if ((c.get("user") or {}).get("login") or "").lower() == bot.lower()]
+        attempts += sum(1 for body in mine if body.startswith(CI_MARKER))
+        refunded.update(body[len(CI_REFUND_MARKER):].split(" ", 1)[0]
+                        for body in mine if body.startswith(CI_REFUND_MARKER))
+    return max(0, attempts - len(refunded & set(refunds)))
 
 
 def record_ci_fix_attempt(repo, number, token):
@@ -7729,7 +7774,7 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                 set_phase(bead, "ci-failed", recovery_result="published candidate CI failed")
             if not ci_phase_allows_retry(bead, pr):
                 continue
-            attempts = ci_fix_attempts(repo, pr_number, token)
+            attempts = ci_fix_attempts(repo, pr_number, token, bot, refunds=set(ci_refunded_runs(metadata)))
             if attempts >= MAX_CI_FIXES:
                 handle_ci_exhaustion(bead, attempts, token, dry_run)
                 continue
@@ -8673,6 +8718,8 @@ def _main():
         phase("issue-health")
         project_issue_health(healthy_enrolled, token)
     phase("ci-remediation")
+    if not args.dry_run:
+        settle_resumed_ci_fixes([repo for repo in repos if repo in healthy_repos], token)
     spawned += remediate_ci_failures([repo for repo in repos if repo in healthy_repos],
                                     bot, token, args.dry_run,
                                     args.max_spawn - spawned, used)
