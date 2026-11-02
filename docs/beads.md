@@ -197,6 +197,12 @@ By default the fleet takes every ready bead in the database. To hand off only so
 
 A bead labelled both `agent:<id>` and `team:<name>` is handed to a human rather than guessed at.
 
+Labels that apply whatever the intake mode:
+
+- `plan:pending`: filed by a planning chat and not started yet. The fleet never claims it until the label is removed.
+- `fleet:held`: the owner held the bead back. The fleet never claims it until the label is removed.
+- `usage:past-gate` and `usage:gated`: this project's override of the pinned agent's own `past_usage_gate` setting, on a bead or on an epic above it. They matter only for beads pinned with `agent:<id>` to a frontier agent. `usage:past-gate` lets that agent work the project's beads past the fleet usage gate (70%), up to the vendor limit, and never past 100%. `usage:gated` holds them at the gate even when the agent is allowed past it. The label on the bead itself, or on the nearest epic above it, wins. A bead that carries both counts as `usage:gated`, and the scan journal says so. The fleet reads the label when it claims the bead and copies it onto its queue entry as `usage:past-gate:<id>` or `usage:gated:<id>`. A label changed later reaches a bead the fleet already holds only when the bead is claimed again.
+
 A misspelled key or value under `beads` turns intake off for the repository, and the scan journal says why. It never falls back to taking every bead.
 
 Agents in these runs never ask questions mid-run. What the scanner does with what they leave:
@@ -204,7 +210,7 @@ Agents in these runs never ask questions mid-run. What the scanner does with wha
 - `assumed`: the agent made a judgement call and recorded it in `.fleet-assumptions.md`. The scanner removes that file from the change (it is never committed), writes its lines to the bead as a note, and adds `assumed`. The bead still runs, merges and closes as usual; the label only marks it for the owner to review, for example `bd list --label assumed --status closed`.
 - `human` with a "needs the owner" note: the agent found no safe assumption and wrote its question to `.fleet-needs-owner.md` instead of finishing. The scanner does not verify, publish or merge that work. Any change is pushed to a branch `needs-owner/<bead-id>-<run>`, one per run, with no pull request, and the note says where it is. If the push fails, or the change is one publication refuses, the checkout is moved aside on the fleet host as `<checkout>.needs-owner-<run>` and the note gives that path. The bead is released with `human` only (not `fleet:failed`), so the run moves on to other ready beads, and beads that depend on it stay blocked. Answer in the bead, then remove `human` to let the fleet try again; it starts fresh, so merge or copy anything you want kept from the `needs-owner/` branch first. The scanner deletes the `needs-owner/` branches it pushed (recorded in `needs_owner_branches`, never matched by name) only after the bead merged or was closed on the server, never while it is open with `human`; it also deletes the hidden `refs/vapula/wip/bead-<bead>/<run>` refs of usage-paused runs once the bead merges or is handed to a human. Assumptions the agent wrote before stopping are noted on the bead without the `assumed` label.
 - `fleet:failed` and `human`: the fleet gave up, for example a pull request still failing CI or review after the repair attempts. Other ready beads, including ones under the same epic, are still worked.
-- `usage-wait` (on the fleet's own queue, not the server bead): a run stopped at a subscription usage limit. It is not a failure and never counts as an attempt; the same agent resumes the bead after the limit resets.
+- `usage-wait` (on the fleet's own queue, not the server bead): a run stopped at a subscription usage limit. It is not a failure and never counts as an attempt; the same agent resumes the bead after the limit resets. While it waits, the server bead carries the metadata `fleet_usage_wait_until` (UTC) and `fleet_usage_wait_provider`, which Vapula's Projects page shows. The fleet removes both when the wait ends.
 
 Both files count only when the repository does not track them: a committed `.fleet-assumptions.md` or `.fleet-needs-owner.md` is ordinary project content and is left alone. A Gitea issue run's assumptions go into its pull request body instead.
 
