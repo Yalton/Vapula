@@ -329,13 +329,14 @@ class FailingBotPrsTests(unittest.TestCase):
         self.assertEqual([pr["number"] for pr, _ in eligible], [1])
 
     def test_ci_fix_attempts_counts_only_marker_comments(self):
-        first_page = [{"body": "ordinary comment"}] * 48 + [
-            {"body": scan.CI_MARKER + " fixed import"},
-            {"body": "Please " + scan.CI_MARKER},
+        bot = {"login": "openhands-bot"}
+        first_page = [{"body": "ordinary comment", "user": bot}] * 48 + [
+            {"body": scan.CI_MARKER + " fixed import", "user": bot},
+            {"body": "Please " + scan.CI_MARKER, "user": bot},
         ]
-        second_page = [{"body": scan.CI_MARKER + " second try"}]
+        second_page = [{"body": scan.CI_MARKER + " second try", "user": {"login": "OpenHands-Bot"}}]
         with patch.object(scan, "gitea", side_effect=[first_page, second_page, []]) as gitea:
-            attempts = scan.ci_fix_attempts("acme/widget", 7, "token")
+            attempts = scan.ci_fix_attempts("acme/widget", 7, "token", "openhands-bot")
         self.assertEqual(attempts, 2)
         self.assertEqual(gitea.call_count, 3)
 
@@ -3853,7 +3854,7 @@ class CiFixAttemptPagingTests(unittest.TestCase):
     forever. It ran before dispatch, so the whole fleet stopped for 15 hours."""
 
     def test_a_server_that_ignores_page_still_terminates(self):
-        marker = {"id": 1, "body": scan.CI_MARKER + " queued"}
+        marker = {"id": 1, "user": {"login": "openhands-bot"}, "body": scan.CI_MARKER + " queued"}
         calls = []
 
         def fake_gitea(path, token, method="GET", payload=None):
@@ -3861,15 +3862,15 @@ class CiFixAttemptPagingTests(unittest.TestCase):
             return [marker]  # same page forever, exactly as Gitea behaves
 
         with patch.object(scan, "gitea", side_effect=fake_gitea):
-            attempts = scan.ci_fix_attempts("o/r", 23, "t")
+            attempts = scan.ci_fix_attempts("o/r", 23, "t", "openhands-bot")
 
         self.assertEqual(attempts, 1)
         self.assertLessEqual(len(calls), scan.MAX_COMMENT_PAGES)
 
     def test_genuine_pagination_still_accumulates(self):
         pages = [
-            [{"id": 1, "body": scan.CI_MARKER + " a"}],
-            [{"id": 2, "body": scan.CI_MARKER + " b"}],
+            [{"id": 1, "user": {"login": "openhands-bot"}, "body": scan.CI_MARKER + " a"}],
+            [{"id": 2, "user": {"login": "openhands-bot"}, "body": scan.CI_MARKER + " b"}],
             [],
         ]
 
@@ -3877,17 +3878,17 @@ class CiFixAttemptPagingTests(unittest.TestCase):
             return pages.pop(0) if pages else []
 
         with patch.object(scan, "gitea", side_effect=fake_gitea):
-            self.assertEqual(scan.ci_fix_attempts("o/r", 23, "t"), 2)
+            self.assertEqual(scan.ci_fix_attempts("o/r", 23, "t", "openhands-bot"), 2)
 
     def test_a_comment_is_never_counted_twice(self):
-        repeated = [{"id": 7, "body": scan.CI_MARKER + " once"}]
+        repeated = [{"id": 7, "user": {"login": "openhands-bot"}, "body": scan.CI_MARKER + " once"}]
 
         with patch.object(scan, "gitea", return_value=repeated):
-            self.assertEqual(scan.ci_fix_attempts("o/r", 23, "t"), 1)
+            self.assertEqual(scan.ci_fix_attempts("o/r", 23, "t", "openhands-bot"), 1)
 
     def test_no_comments_is_no_attempts(self):
         with patch.object(scan, "gitea", return_value=[]):
-            self.assertEqual(scan.ci_fix_attempts("o/r", 23, "t"), 0)
+            self.assertEqual(scan.ci_fix_attempts("o/r", 23, "t", "openhands-bot"), 0)
 
 
 class BrokerLaunchTests(unittest.TestCase):
@@ -6696,6 +6697,293 @@ class UsageLimitPauseTests(unittest.TestCase):
         bead = usage_wait_bead()
         out = {"claude": {"five_hour": 100, "seven_day": 30}, "codex": {"seven_day": 10}}
         self.assertIsNone(scan.launch_tier(bead, "frontier", out))
+
+
+def retained_usage_wait(kind="repair", agent="claude", **metadata):
+    """An in_progress mirror whose repair or CI-fix run paused at a usage limit (vap-a2dx.11)."""
+    row = mirror(status="in_progress", **{
+        "phase": scan.PHASE_USAGE_WAIT, "usage_wait_kind": kind,
+        "usage_wait_provider": agent if agent in ("claude", "codex") else "codex",
+        "usage_wait_until": "", "candidate_workspace": "/nonexistent/ws",
+        "candidate_branch": "bead/vap-1", "starting_sha": "base",
+        "recovery_result": "tests failed", **metadata})
+    row["labels"] = ["tier:frontier", *([f"agent:{agent}"] if agent else []), scan.USAGE_WAIT_LABEL]
+    return row
+
+
+class RetainedUsagePauseTests(unittest.TestCase):
+    """Repair and CI-fix runs refused at a usage limit wait and resume the same run kind (vap-a2dx.11)."""
+
+    def setUp(self):
+        AgentPinTests.setUp(self)
+        self.harness = UsageLimitPauseTests()
+
+    written = staticmethod(UsageLimitPauseTests.written)
+
+    def repair_run(self, directory, runtime="claude-code", agent="claude", tier="frontier", **extra):
+        row = mirror(phase=scan.PHASE_RUNNING, attempt_kind="repair", repair_origin_kind="normal",
+                     repair_tier=tier, candidate_workspace=directory, candidate_branch="bead/vap-1",
+                     starting_sha="base", worker_runtime=runtime, conversation_id="conv-7",
+                     **worker_metadata("repair_conversation_id", "conv-r"),
+                     **{scan.attempts_key(tier): scan.MAX_ATTEMPTS_PER_TIER - 1}, **extra)
+        row["labels"] = [f"tier:{tier}", *([f"agent:{agent}"] if agent else [])]
+        return row
+
+    def ci_run(self, directory, **extra):
+        row = mirror(phase=scan.PHASE_CI_RUNNING, attempt_kind="ci", ci_attempt_tier="frontier",
+                     ci_pull=11, candidate_workspace=directory, candidate_branch="bead/vap-1",
+                     starting_sha="head", worker_runtime="claude-code",
+                     **worker_metadata("ci_conversation_id", "ci-7"), **extra)
+        row["labels"] = ["tier:frontier", "agent:claude"]
+        return row
+
+    # The pause: no attempt, no tier advance, the claim and checkout kept.
+
+    def test_a_limited_repair_waits_in_place_without_counting_an_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.harness.finalizing(LIMIT_EVENTS) as m, \
+                    patch.object(scan, "advance_retained_tier") as advance, \
+                    patch.object(scan, "mark_repair_stuck") as stuck:
+                self.assertTrue(scan.finalize_terminal_candidate(self.repair_run(directory), "token"))
+            self.assertTrue(Path(directory).is_dir())
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["phase"], scan.PHASE_USAGE_WAIT)
+        self.assertEqual(written["usage_wait_kind"], "repair")
+        self.assertEqual(written["usage_wait_provider"], "claude")
+        self.assertFalse([key for key in written if key.startswith("attempts_")])
+        self.assertIn(scan.USAGE_WAIT_LABEL, m.set_labels.call_args.args[1])
+        self.assertIn("agent:claude", m.set_labels.call_args.args[1])
+        m.reopen.assert_not_called()  # the claim and retained checkout stay with this bead
+        m.saved.assert_not_called()  # the in-place checkout is what the next repair continues
+        for effect in (m.repair, m.verify, m.requeue, advance, stuck):
+            effect.assert_not_called()
+
+    def test_a_limited_ci_fix_refunds_its_attempt_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.harness.finalizing(LIMIT_EVENTS) as m, patch.object(scan, "gitea") as gitea:
+                self.assertTrue(scan.finalize_terminal_candidate(self.ci_run(directory), "token"))
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["phase"], scan.PHASE_USAGE_WAIT)
+        self.assertEqual(written["usage_wait_kind"], "ci")
+        self.assertEqual(written["usage_ci_refund"], "")  # posted, then cleared
+        path, _, method, body = gitea.call_args.args
+        self.assertEqual((path, method), ("/repos/o/r/issues/11/comments", "POST"))
+        self.assertTrue(body["body"].startswith(scan.CI_REFUND_MARKER + "ci-7"))
+        self.assertFalse(body["body"].startswith(scan.CI_MARKER))
+        m.reopen.assert_not_called()
+        m.repair.assert_not_called()
+
+    def test_the_refund_is_recorded_before_it_is_posted(self):
+        order = []
+        with tempfile.TemporaryDirectory() as directory:
+            with self.harness.finalizing(LIMIT_EVENTS) as m, \
+                    patch.object(scan, "gitea", side_effect=lambda *a: order.append(("post",))):
+                m.set_metadata.side_effect = lambda _id, **kw: order.append(("meta", kw))
+                scan.finalize_terminal_candidate(self.ci_run(directory), "token")
+        post = order.index(("post",))
+        self.assertTrue(any(entry[0] == "meta" and entry[1].get("usage_ci_refund") == "ci-7"
+                            and entry[1].get("phase") == scan.PHASE_USAGE_WAIT for entry in order[:post]))
+
+    def test_ci_fix_attempts_subtract_each_refunded_run_once(self):
+        bot = {"login": "bot"}
+        comments = [{"id": 1, "user": bot, "body": scan.CI_MARKER + "\nqueued"},
+                    {"id": 2, "user": bot, "body": scan.CI_MARKER + "\nqueued"},
+                    {"id": 3, "user": bot, "body": scan.CI_REFUND_MARKER + "ci-7 -->\npaused"},
+                    {"id": 4, "user": bot, "body": scan.CI_REFUND_MARKER + "ci-7 -->\npaused"}]
+        with patch.object(scan, "gitea", side_effect=[comments, []]):
+            self.assertEqual(scan.ci_fix_attempts("o/r", 11, "token", "bot", refunds={"ci-7"}), 1)
+
+    def test_only_the_bots_markers_and_the_beads_own_refunds_count(self):
+        bot, someone = {"login": "bot"}, {"login": "mallory"}
+        comments = [{"id": 1, "user": bot, "body": scan.CI_MARKER + "\nqueued"},
+                    {"id": 2, "user": bot, "body": scan.CI_MARKER + "\nqueued"},
+                    {"id": 3, "user": someone, "body": scan.CI_MARKER + "\nfake"},
+                    {"id": 4, "user": someone, "body": scan.CI_REFUND_MARKER + "ci-7 -->"},
+                    {"id": 5, "user": someone, "body": scan.CI_REFUND_MARKER + "x -->"},
+                    {"id": 6, "user": bot, "body": scan.CI_REFUND_MARKER + "ci-9 -->"}]
+        with patch.object(scan, "gitea", side_effect=[comments, []]):
+            # ci-7 was refunded only by someone else; ci-9 is not a run this bead paused.
+            self.assertEqual(scan.ci_fix_attempts("o/r", 11, "token", "bot", refunds={"ci-7"}), 2)
+
+    def test_a_paused_ci_fix_records_its_refunded_run_on_the_bead(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.harness.finalizing(LIMIT_EVENTS) as m, patch.object(scan, "gitea"):
+                scan.finalize_terminal_candidate(self.ci_run(directory, ci_refunded_runs="ci-3"), "token")
+        self.assertEqual(self.written(m.set_metadata)["ci_refunded_runs"], "ci-3 ci-7")
+
+    def test_a_local_repair_takes_todays_failed_attempt_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bead = self.repair_run(directory, runtime="opencode", agent=None, tier="local")
+            with self.harness.finalizing(LIMIT_EVENTS) as m:
+                m.imported.return_value = None
+                scan.finalize_terminal_candidate(bead, "token")
+        m.repair.assert_called_once()
+        self.assertNotEqual(self.written(m.set_metadata).get("phase"), scan.PHASE_USAGE_WAIT)
+
+    def test_a_repair_that_ends_without_a_limit_is_still_counted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.harness.finalizing([{"type": "error", "error": "model crashed"}]) as m:
+                m.imported.return_value = None
+                scan.finalize_terminal_candidate(self.repair_run(directory), "token")
+        m.repair.assert_called_once()
+
+    def test_reconcile_leaves_a_waiting_repair_claimed(self):
+        for kind in ("repair", "ci"):
+            with self.subTest(kind=kind):
+                bead = retained_usage_wait(kind, **worker_metadata(conversation="conv-7"))
+                with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                        patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                        patch.object(scan.beads, "set_metadata"), patch.object(scan.beads, "set_labels"), \
+                        patch.object(scan.beads, "reopen") as reopen, \
+                        patch.object(scan, "finalize_terminal_candidate") as finalize, \
+                        patch("builtins.print"):
+                    scan.reconcile("token")
+                reopen.assert_not_called()
+                finalize.assert_not_called()
+
+    def test_a_waiting_run_is_not_a_ci_retry_and_does_not_hold_the_maintenance_turn(self):
+        self.assertFalse(scan.ci_phase_allows_retry(retained_usage_wait("ci"), pull(11)))
+        self.assertTrue(scan.capacity_parked(retained_usage_wait("repair")))
+        resumed = retained_usage_wait("ci", phase=scan.PHASE_CI_RESUME)
+        self.assertTrue(scan.ci_phase_allows_retry(resumed, pull(11)))
+        self.assertFalse(scan.retained_repair_owns(resumed["metadata"]))
+
+    # The wait and the resume.
+
+    def wake(self, rows, used, now=NOW, gitea=None):
+        with patch.object(scan.beads, "list_all", return_value=rows), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan.server_beads, "note") as note, \
+                patch.object(scan.server_beads, "set_metadata"), \
+                patch.object(scan.server_beads, "unset_metadata"), \
+                patch.object(scan.server_beads, "usage_override", return_value=None), \
+                patch.object(scan.view_registry, "record_alert"), \
+                patch.object(scan, "gitea", side_effect=gitea) as posted, \
+                patch.object(scan, "save_usage_wip") as saved, \
+                patch("builtins.print"):
+            scan.wake_usage_waits(used, "token", now=now)
+        return SimpleNamespace(set_metadata=set_metadata, set_labels=set_labels, reopen=reopen,
+                               note=note, posted=posted, saved=saved)
+
+    def test_a_blocked_repair_waits_for_the_reset_and_says_where_its_work_is(self):
+        used = {"claude": {"five_hour": 100, "seven_day": 30, "resets_at": {"five_hour": NOW + 3600}}}
+        m = self.wake([retained_usage_wait("repair")], used)
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["usage_wait_until"], scan._usage_iso(NOW + 3600))
+        self.assertNotIn("phase", written)
+        m.set_labels.assert_not_called()
+        m.saved.assert_not_called()
+        self.assertIn("retained checkout", m.note.call_args.args[2])
+
+    def test_a_due_repair_resumes_as_a_repair_on_the_same_agent(self):
+        used = {"claude": {"five_hour": 5, "seven_day": 30}, "codex": {"seven_day": 10}}
+        due = retained_usage_wait("repair", usage_wait_until=scan._usage_iso(NOW - 1), usage_wait_noted="x")
+        m = self.wake([due], used)
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["phase"], "verification-failed")
+        self.assertEqual(written["usage_wait_kind"], "")
+        self.assertFalse([key for key in written if key.startswith("attempts_")])
+        self.assertEqual(m.set_labels.call_args.args, ("fleet-9", ["tier:frontier", "agent:claude"]))
+        m.reopen.assert_not_called()
+
+    def test_a_due_ci_fix_replays_its_refund_then_resumes_as_a_ci_fix(self):
+        used = {"claude": {"five_hour": 5, "seven_day": 30}}
+        due = retained_usage_wait("ci", usage_wait_until=scan._usage_iso(NOW - 1), usage_wait_noted="x",
+                                  usage_ci_refund="ci-7", ci_pull=11)
+        m = self.wake([due], used)
+        self.assertTrue(m.posted.call_args.args[3]["body"].startswith(scan.CI_REFUND_MARKER + "ci-7"))
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["usage_ci_refund"], "")
+        self.assertEqual(written["phase"], scan.PHASE_CI_RESUME)
+        m.reopen.assert_not_called()
+
+    def test_a_ci_fix_whose_refund_fails_keeps_waiting(self):
+        used = {"claude": {"five_hour": 5, "seven_day": 30}}
+        due = retained_usage_wait("ci", usage_wait_until=scan._usage_iso(NOW - 1), usage_wait_noted="x",
+                                  usage_ci_refund="ci-7", ci_pull=11)
+        m = self.wake([due], used, gitea=RuntimeError("gitea down"))
+        self.assertNotIn("phase", self.written(m.set_metadata))
+        m.set_labels.assert_not_called()
+
+    def test_an_auto_repair_resumes_on_the_free_provider_and_avoids_the_refusing_one(self):
+        used = {"claude": {"five_hour": 5, "seven_day": 60},
+                "codex": {"five_hour": 100, "seven_day": 10, "resets_at": {"five_hour": NOW + 3600}}}
+        m = self.wake([retained_usage_wait("repair", agent=None)], used)
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["phase"], "verification-failed")
+        self.assertEqual((written["usage_avoid_provider"], written["usage_avoid_until"]),
+                         ("codex", scan._usage_iso(NOW + 3600)))
+
+    def test_repeated_suspicious_repair_pauses_go_to_a_human(self):
+        used = {"claude": {"five_hour": 5, "seven_day": 10}}
+        m = self.wake([retained_usage_wait("repair", usage_pauses=scan.USAGE_PAUSE_LIMIT - 1)], used)
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["phase"], scan.PHASE_STUCK)
+        self.assertIn("usage-limit error while its usage read as available", written["bead_give_up"])
+        self.assertNotIn(scan.USAGE_WAIT_LABEL, m.set_labels.call_args.args[1])
+
+    def test_a_gitea_issue_repair_waits_without_a_source_note(self):
+        bead = retained_usage_wait("repair")
+        for key in ("source_bead", "source_database"):
+            bead["metadata"].pop(key)
+        bead["metadata"]["issue"] = 4
+        used = {"claude": {"five_hour": 100, "seven_day": 30, "resets_at": {"five_hour": NOW + 3600}}}
+        m = self.wake([bead], used)
+        self.assertEqual(self.written(m.set_metadata)["usage_wait_until"], scan._usage_iso(NOW + 3600))
+        m.note.assert_not_called()
+
+    def test_ci_launch_records_the_pull_it_fixes(self):
+        bead = {"id": "fleet-1", "status": "in_progress", "labels": ["tier:claude"],
+                "metadata": {"phase": scan.PHASE_CI_RESUME}}
+        pr = pull(11)
+        pr["body"] = "Closes #1"
+        writes = []
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#1": bead}), \
+                patch.object(scan, "failing_bot_prs", return_value=[(pr, {"statuses": [{"state": "failure"}]})]), \
+                patch.object(scan, "ci_fix_attempts", return_value=0) as counted, \
+                patch.object(scan, "commit_status", return_value={"state": "failure"}), \
+                patch.object(scan, "spawn_ci_fix", return_value=(worker("ci-8"), "/w", "head")) as spawn, \
+                patch.object(scan.beads, "set_metadata", side_effect=lambda _id, **kw: writes.append(kw)), \
+                patch("builtins.print"):
+            scan.remediate_ci_failures(["o/r"], "bot", "token", False, 5,
+                                       {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None})
+        spawn.assert_called_once()
+        self.assertTrue(any(w.get("ci_pull") == 11 and w.get("attempt_kind") == "ci" for w in writes))
+        self.assertEqual(counted.call_args.args, ("o/r", 11, "token", "bot"))
+        self.assertEqual(counted.call_args.kwargs, {"refunds": set()})
+
+    def resumed_ci(self, **metadata):
+        bead = retained_usage_wait("ci", phase=scan.PHASE_CI_RESUME, ci_pull=11,
+                                   capacity_wait_reason="resuming after a claude usage limit", **metadata)
+        bead["labels"] = ["tier:frontier", "agent:claude"]
+        return bead
+
+    def settle(self, bead, pr, status):
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan, "gitea", return_value=pr), \
+                patch.object(scan, "commit_status", return_value=status), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch("builtins.print"):
+            scan.settle_resumed_ci_fixes(["o/r"], "token")
+        return set_metadata
+
+    def test_a_resumed_ci_fix_whose_pull_went_green_waits_for_the_merge_gate(self):
+        pr = {**pull(11, head_sha="green-head"), "state": "open"}
+        for state in ("success", "pending"):
+            with self.subTest(state=state):
+                written = self.written(self.settle(self.resumed_ci(), pr, {"state": state}))
+                self.assertEqual(written["phase"], scan.PHASE_AWAITING_CI)
+                self.assertEqual(written["candidate_commit"], "green-head")
+                self.assertEqual(written["capacity_wait_reason"], "")
+
+    def test_a_resumed_ci_fix_on_a_red_or_closed_pull_is_left_alone(self):
+        red = {**pull(11, head_sha="red-head"), "state": "open"}
+        self.settle(self.resumed_ci(), red, {"state": "failure"}).assert_not_called()
+        self.settle(self.resumed_ci(), red, None).assert_not_called()  # status unreadable this scan
+        closed = {**pull(11, head_sha="h"), "state": "closed"}
+        self.settle(self.resumed_ci(), closed, {"state": "success"}).assert_not_called()
 
 
 class BeadPullTests(unittest.TestCase):
