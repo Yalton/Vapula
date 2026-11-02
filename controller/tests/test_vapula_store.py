@@ -1223,6 +1223,23 @@ class ProjectStoreTests(unittest.TestCase):
                                                       wrote=("releasing", "on")))
         self.assertEqual(self.store.project(row["id"])["state"], "releasing")  # still holds its epics
 
+    def test_a_hand_off_moves_an_active_project_to_another_agent(self):
+        row = self.create(["w-1", "w-2"], replace={"w-2": "local"})
+        self.store.set_project_labels(row["id"], [])
+        self.assertTrue(self.store.hand_off_project(row["id"], "codex"))
+        got = self.store.project(row["id"])
+        self.assertEqual((got["agent"], got["labels"]), ("codex", "pending"))
+        # Each epic may still carry any agent the project had: the write takes it over.
+        self.assertEqual({epic: mark["replace"] for epic, mark in got["epic_labels"].items()},
+                         {"w-1": "claude", "w-2": "local claude"})
+        self.assertFalse(self.store.set_project_labels(row["id"], [], wrote=("active", "inherit", "claude")))
+        self.assertTrue(self.store.set_project_labels(row["id"], [], wrote=("active", "inherit", "codex")))
+        self.store.hand_off_project(row["id"], "claude")
+        self.assertEqual(self.store.project(row["id"])["epic_labels"]["w-1"]["replace"], "claude codex")
+        self.store.release_project(row["id"])
+        self.assertFalse(self.store.hand_off_project(row["id"], "local"))
+        self.assertFalse(self.store.hand_off_project("p-000000000000", "local"))
+
     def test_what_a_write_added_is_recorded_per_epic(self):
         row = self.create(["w-1", "w-2"], replace={"w-2": "local"})
         self.store.record_project_epic_labels(row["id"], {"w-1": {"agent": True, "usage": "usage:gated"}})

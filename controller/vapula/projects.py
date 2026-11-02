@@ -21,9 +21,10 @@ CACHE_SECONDS = 15  # the page polls; one bd list per database per this long
 ASSUMED_LABEL = "assumed"  # agent-fleet-scan.ASSUMED_LABEL: went ahead on recorded assumptions
 USAGE_WAIT_UNTIL = "fleet_usage_wait_until"  # source-bead metadata the scanner sets while paused
 USAGE_WAIT_PROVIDER = "fleet_usage_wait_provider"
+RELEASED_BRANCH = "fleet_released_branch"  # where the scanner pushed a held bead's work
 # How an epic's run state ranks when the page sums several epics into one. needs-owner:
 # nothing left the agent can do, but beads wait on the owner; never shown as finished.
-RUN_STATES = ("running", "usage-wait", "queued", "not-started", "needs-owner", "finished")
+RUN_STATES = ("running", "usage-wait", "queued", "not-started", "needs-owner", "held", "finished")
 ENROLL_PREFIX = re.compile(r"^[A-Za-z]([A-Za-z0-9_-]*[A-Za-z0-9_])?$")  # bin/beads-enroll's PREFIX rule
 TICKET_BEAD = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9.]+) ")
 
@@ -126,6 +127,8 @@ def _bead_state(row, labels, metadata, rows):
         return "done" if status == "closed" else "epic"
     if status == "closed":
         return "done"
+    if server_beads.HELD_LABEL in labels:
+        return "held"  # taken back by the owner; the fleet hands it back with its work saved
     if server_beads.FAILED_LABEL in labels:
         return "failed"
     if server_beads.HUMAN_LABEL in labels:
@@ -143,10 +146,11 @@ def _bead_state(row, labels, metadata, rows):
 
 def _epic_state(items):
     work = [item for item in items if item["issue_type"] != "epic"]
-    open_work = [item for item in work if item["state"] not in ("done", "needs-owner", "failed")]
+    open_work = [item for item in work if item["state"] not in ("done", "needs-owner", "failed", "held")]
     if not open_work:
-        owner = any(item["state"] in ("needs-owner", "failed") for item in work)
-        return ("needs-owner" if owner else "finished"), None
+        if any(item["state"] in ("needs-owner", "failed") for item in work):
+            return "needs-owner", None
+        return ("held" if any(item["state"] == "held" for item in work) else "finished"), None
     waits = sorted(item["usage_wait_until"] for item in open_work if item["state"] == "usage-wait")
     if any(item["state"] == "in-progress" for item in open_work):
         return "running", None
@@ -234,6 +238,7 @@ def repo_view(rows, tickets=None):
                 "assumed": ASSUMED_LABEL in labels,
                 "usage_wait_until": str(wait) if wait else None,
                 "usage_wait_provider": str(metadata.get(USAGE_WAIT_PROVIDER) or "") or None,
+                "released_branch": str(metadata.get(RELEASED_BRANCH) or "") or None,
                 "ticket": tickets.get(bead_id),
             })
         known = set(members)
@@ -407,7 +412,8 @@ def apply_labels(database, epics, agent_id, past_gate, marks):
         if team:
             raise StartRefused("epics", f"{epic} is handed to team {team}")
         others = [label for label in labels if label.startswith(server_beads.AGENT_LABEL) and label != pin]
-        if others and others != [f"{server_beads.AGENT_LABEL}{mark['replace']}"]:
+        agreed = {f"{server_beads.AGENT_LABEL}{agent}" for agent in (mark["replace"] or "").split()}
+        if others and (len(others) > 1 or others[0] not in agreed):
             names = ", ".join(label[len(server_beads.AGENT_LABEL):] for label in others)
             raise StartRefused("epics", f"{epic} is pinned to agent {names}")
         add = [label for label in [pin, *add_usage] if label not in labels]
@@ -439,6 +445,29 @@ def remove_labels(database, epics, agent_id, marks):
         wrote[epic] = {"agent": False, "usage": None}
 
     return {"failed": _each_epic(database, epics, write), "wrote": wrote}
+
+
+def hold_targets(view, epics, agent_id):
+    """Open work under *epics* that runs on the project's agent *agent_id* (its nearest
+    pin): what a release holds. Beads with their own pin elsewhere, epics and closed
+    work are left; so is everything under an epic the project's pin never reached."""
+    return [item["id"] for item in view["beads"]
+            if item["epic"] in epics and item["issue_type"] != "epic" and item["status"] != "closed"
+            and item["agent"] == agent_id and not item["team"]]
+
+
+def hold_beads(database, bead_ids):
+    """Label each of *bead_ids* fleet:held, as Vapula: the fleet stops it and hands it
+    back with its work pushed to a branch, and claims it no more. Closed beads and beads
+    already held are skipped. Returns [{epic: bead id, error}] for the ones that failed."""
+    def write(bead_id, run, read):
+        record = _first(read(["show", bead_id]))
+        if record is None or record.get("status") == "closed":
+            return
+        if server_beads.HELD_LABEL not in _labels(record):
+            _update(run, bead_id, [server_beads.HELD_LABEL], [])
+
+    return _each_epic(database, bead_ids, write)
 
 
 def project_view(view, epics):

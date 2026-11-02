@@ -1081,13 +1081,13 @@ class Store:
     def set_project_labels(self, project_id, failed, *, wrote=None):
         """Record a label write: 'applied' when no epic failed, else 'partial' with *failed*.
 
-        *wrote*: the (state, past_gate) the write was for. When the project changed since,
+        *wrote*: the (state, past_gate[, agent]) the write was for. When the project changed since,
         nothing is recorded (False): its labels stay pending for the write that follows.
         A releasing project whose labels all came off is released: its epics are free.
         """
         where, args = "WHERE id = ?", [project_id]
         if wrote is not None:
-            where += " AND state = ? AND past_gate = ?"
+            where += " AND state = ? AND past_gate = ?" + (" AND agent = ?" if len(wrote) > 2 else "")
             args += list(wrote)
         with closing(self._connect()) as db, db:
             return db.execute("UPDATE projects SET labels = ?, labels_failed_json = ?, updated_at = ?, "
@@ -1111,6 +1111,26 @@ class Store:
             db.execute("UPDATE projects SET state = 'releasing', labels = 'pending', labels_failed_json = '[]', "
                        "updated_at = ? WHERE id = ? AND state = 'active'", (now(), project_id))
         return self.project(project_id)
+
+    def hand_off_project(self, project_id, agent):
+        """Move an active project to *agent*; its labels are pending until written again.
+        Each epic's agreed takeover gains the agent handed off from, so the write may
+        replace whichever pin of the project an epic still carries. False when the
+        project is not active or missing."""
+        with closing(self._connect()) as db, db:
+            row = db.execute("SELECT agent FROM projects WHERE id = ? AND state = 'active'", (project_id,)).fetchone()
+            if row is None:
+                return False
+            old = row[0]
+            db.execute("UPDATE projects SET agent = ?, labels = 'pending', updated_at = ? WHERE id = ?",
+                       (agent, now(), project_id))
+            for epic, replace in db.execute("SELECT epic_id, replace_from FROM project_epics WHERE project_id = ?",
+                                            (project_id,)).fetchall():
+                agents = (replace or "").split()
+                if old not in agents:
+                    db.execute("UPDATE project_epics SET replace_from = ? WHERE project_id = ? AND epic_id = ?",
+                               (" ".join([*agents, old]), project_id, epic))
+        return True
 
     def set_project_past_gate(self, project_id, past_gate):
         """Change an active project's usage override; its labels are pending until written
