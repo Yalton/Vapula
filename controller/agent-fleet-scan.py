@@ -2225,6 +2225,89 @@ def merged_candidate_pull(metadata, token, pages=None):
     return None
 
 
+def bead_work_over(metadata):
+    """Whether a repo bead's work has merged or been handed to a human (vap-a2dx.10)."""
+    return bool(bead_source(metadata)) and (completed_by_merge(metadata) or bool(metadata.get("bead_give_up")))
+
+
+def bead_finished_for_good(bead, metadata):
+    """Whether the bead merged or was closed, so nothing waits on its needs-owner work.
+
+    A bead handed to a human stays open on the server until someone answers
+    it, and the owner may still want the branch: only the server's own status
+    says it is over. Any doubt reads as not finished.
+    """
+    if completed_by_merge(metadata):
+        return True
+    if not metadata.get("bead_give_up"):
+        return False
+    database, bead_id = bead_source(metadata)
+    return server_beads.status(database, bead_id) == "closed"
+
+
+def recorded_needs_owner_branches(metadata):
+    """The needs-owner branches the scanner itself pushed for this bead, in push order."""
+    return str(metadata.get("needs_owner_branches") or "").split()
+
+
+def delete_needs_owner_branches(repo, branches, token):
+    """Delete exactly the recorded *branches*; True only when none is left behind."""
+    clean = True
+    for branch in branches:
+        try:
+            gitea(f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}", token, "DELETE")
+        except ScanTimeout:
+            raise
+        except GiteaHTTPError as exc:
+            if exc.status != 404:  # already gone counts as deleted
+                clean = False
+                print(f"  {repo}: could not delete {branch} ({one_line(exc, token)})", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001 - one branch must not keep the rest
+            clean = False
+            print(f"  {repo}: could not delete {branch} ({one_line(exc, token)})", file=sys.stderr)
+    return clean
+
+
+def clean_bead_leftovers(token):
+    """Delete what a finished bead's runs left on its repo.
+
+    The hidden WIP refs of paused runs go once the work merged or was handed
+    to a human; the needs-owner branches go only once the bead merged or was
+    closed. Failures are logged, never raised, and retried next scan: a
+    mirror is marked only after the remote confirmed.
+    """
+    for bead in beads.list_all():
+        metadata = bead.get("metadata") or {}
+        if not bead_work_over(metadata):
+            continue
+        _, source_id = bead_source(metadata)
+        remote = repo_url(metadata["repo"])
+        if not metadata.get("bead_wip_cleaned"):
+            try:
+                refs = recovery.list_bead_wip_refs(remote, source_id, token=token)
+                if refs:
+                    recovery.delete_wip_refs(remote, refs, token=token)
+                beads.set_metadata(bead["id"], bead_wip_cleaned="1")
+            except ScanTimeout:
+                raise
+            except Exception as exc:  # noqa: BLE001 - cleanup must never stop the scan
+                print(f"  {work_name(metadata)}: could not delete its WIP refs ({one_line(exc, token)}); "
+                      "retrying next scan", file=sys.stderr)
+        if metadata.get("bead_branches_cleaned"):
+            continue
+        try:
+            recorded = recorded_needs_owner_branches(metadata)
+            if recorded and not bead_finished_for_good(bead, metadata):
+                continue
+            if delete_needs_owner_branches(metadata["repo"], recorded, token):
+                beads.set_metadata(bead["id"], bead_branches_cleaned="1")
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - cleanup must never stop the scan
+            print(f"  {work_name(metadata)}: could not clean its needs-owner branches "
+                  f"({one_line(exc, token)}); retrying next scan", file=sys.stderr)
+
+
 def finish_merged_mirrors(token):
     """Finish closing every mirror whose completion PR merged.
 
@@ -3578,6 +3661,16 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL,
                   sync.WAITING_LABEL, sync.EDITED_LABEL, MAINTENANCE_WAIT_LABEL, TEAM_MIRROR_LABEL,
                   USAGE_WAIT_LABEL])
+    # A tier no default ticket agent takes is excluded above, but a bead pinned
+    # to its own agent never needs one (vap-hfi5): once the ordinary claims run
+    # dry, pinned beads are claimed again without those tiers' excludes.
+    # Likewise a gated frontier tier holds back only the default ticket agents:
+    # pins to an agent allowed past the gate run on (the pins out of usage stay
+    # excluded by their agent:<id> labels).
+    gated = set(missing)
+    if "tier:frontier" in blocked and pins_past_the_gate():
+        gated.add("tier:frontier")
+    pin_exclude = [label for label in exclude if label not in gated]
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
@@ -3597,9 +3690,13 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
             maintenance_held = (_is_maintenance_bead(bead) and
                                 (busy_maintenance is None or
                                  _maintenance_waits(bead, busy_maintenance, preferred)))
+            labels = bead.get("labels") or []
+            # The real dispatch claims a pinned bead in the pinned pass, which
+            # lifts the tiers a pin never needs: preview it the same way.
+            held_by = (pin_exclude if any(label.startswith(server_beads.AGENT_LABEL) for label in labels)
+                       else exclude)
             if (maintenance_held or
-                    any(label != MAINTENANCE_WAIT_LABEL and label in exclude
-                        for label in bead.get("labels") or [])
+                    any(label != MAINTENANCE_WAIT_LABEL and label in held_by for label in labels)
                     or (blocked and not has_tier_label(bead)
                         and _held_tier(bead, blocked, token))):
                 print(f"  {work_name(metadata)}: held by capacity/policy gate")
@@ -3651,16 +3748,6 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         print(f"  maintenance concurrency gate failed ({one_line(exc, token)}); "
               "holding maintenance this scan", file=sys.stderr)
 
-    # A tier no default ticket agent takes is excluded above, but a bead pinned
-    # to its own agent never needs one (vap-hfi5): once the ordinary claims run
-    # dry, pinned beads are claimed again without those tiers' excludes.
-    # Likewise a gated frontier tier holds back only the default ticket agents:
-    # pins to an agent allowed past the gate run on (the pins out of usage stay
-    # excluded by their agent:<id> labels).
-    gated = set(missing)
-    if "tier:frontier" in blocked and pins_past_the_gate():
-        gated.add("tier:frontier")
-    pin_exclude = [label for label in exclude if label not in gated]
     pinned_pass = False
     spawned = 0
     while spawned < max_spawn:
@@ -3948,7 +4035,7 @@ FRESH_ATTEMPT_FIELDS = {
     "recovery_result": "", "stuck_reason": "", "conflict_finalize_failures": 0,
     "verify_infra_failures": 0, "candidate_commit": "", "publication_state": "",
     "merge_commit_sha": "", "bead_needs_owner": "", "needs_owner_question": "", "needs_owner_kept": "",
-    "issue_assumptions": "",
+    "issue_assumptions": "", "bead_wip_cleaned": "", "bead_branches_cleaned": "",
     **{attempts_key(t): 0 for t in project.TIERS}}
 
 
@@ -5621,6 +5708,10 @@ def hand_to_owner(bead, metadata, candidate, token):
                      + keep_needs_owner_aside(bead, workspace, run))
         else:
             where = f"The unfinished work is on branch {branch} ({sha[:12]}); it was not merged."
+            # Recorded so cleanup deletes exactly what was pushed, never a lookalike name.
+            recorded = recorded_needs_owner_branches(metadata)
+            beads.set_metadata(bead["id"], needs_owner_branches=" ".join([*recorded, branch]
+                                                                          if branch not in recorded else recorded))
     note = f"{metadata['needs_owner_question'].strip()}\n\n{where}"
     reason = "the agent found no safe assumption and needs the owner"
     beads.set_labels(bead["id"], stuck_labels(bead))
@@ -8224,6 +8315,7 @@ def _main():
         phase("merged-reconcile")
         deferred_repos = set(reconcile_known_merges(repos, bot, token) or ())
         finish_merged_mirrors(token)
+        clean_bead_leftovers(token)
         phase("reconcile")
         if deferred_repos:
             reconcile(token, deferred_repos)

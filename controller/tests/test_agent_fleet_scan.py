@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from contextlib import nullcontext
@@ -9054,6 +9055,20 @@ class PinnedDispatchTests(unittest.TestCase):
         self.assertEqual(count, 1)
         reopen.assert_not_called()
 
+    def test_dry_run_previews_a_past_gate_pin_as_spawnable(self):
+        over = {"claude": {"five_hour": 85, "seven_day": 85}, "codex": {"seven_day": 85}}
+        self.allow_past_gate("claude")
+        pinned, plain = self.bead("claude", "frontier"), self.bead("local", "frontier")
+        plain["labels"] = ["tier:frontier"]
+        plain["id"], plain["metadata"] = "fleet-2", {**plain["metadata"], "issue": 2}
+        with patch.object(scan.beads, "ready", return_value=[pinned, plain]), \
+                patch.object(scan.beads, "list_all", return_value=[]), \
+                patch("builtins.print") as printed:
+            scan.dispatch("token", "bot", max_spawn=2, dry_run=True, used=over)
+        lines = [call.args[0] for call in printed.call_args_list if call.args]
+        self.assertEqual([line for line in lines if "would spawn" in line], ["  o/r#1: would spawn"])
+        self.assertEqual([line for line in lines if "held by" in line], ["  o/r#2: held by capacity/policy gate"])
+
     def test_usage_running_out_after_the_excludes_hands_the_claim_back(self):
         out = {"claude": {"five_hour": 99, "seven_day": 99}, "codex": {"seven_day": 10}}
         with patch.object(scan, "pins_without_usage", return_value=[]):
@@ -9754,6 +9769,7 @@ class ProjectRunFlagTests(unittest.TestCase):
         self.assertIn("Postgres or SQLite?", written["needs_owner_question"])
         self.assertIn("Postgres or SQLite?", written["bead_needs_owner"])
         self.assertIn("needs-owner/vap-1-conv-7", written["bead_needs_owner"])
+        self.assertEqual(written["needs_owner_branches"], "needs-owner/vap-1-conv-7")
         self.assertTrue(written["bead_give_up"])
         self.assertEqual(written["phase"], scan.PHASE_STUCK)
         self.assertIn(scan.STUCK_LABEL, m.set_labels.call_args.args[1])
@@ -9898,6 +9914,9 @@ class ProjectRunFlagTests(unittest.TestCase):
         server.release.assert_called_once()
         close.assert_called_once_with("fleet-9")
 
+    def test_a_requeued_needs_owner_bead_keeps_its_earlier_branches_on_record(self):
+        self.assertNotIn("needs_owner_branches", scan.FRESH_ATTEMPT_FIELDS)
+
     def test_a_requeued_needs_owner_bead_starts_fresh(self):
         for key in ("bead_needs_owner", "needs_owner_question", "needs_owner_kept"):
             self.assertEqual(scan.FRESH_ATTEMPT_FIELDS[key], "")
@@ -9961,3 +9980,148 @@ class ProjectRunFlagTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BeadLeftoverCleanupTests(unittest.TestCase):
+    """Scanner WIP refs go once the bead's work is over (vap-a2dx.10)."""
+
+    WIP = ["refs/vapula/wip/bead-vap-1/run-a", "refs/vapula/wip/bead-vap-1/run-b"]
+
+    def sweep(self, rows, listed=None, delete=None):
+        with patch.object(scan.beads, "list_all", return_value=rows), \
+                patch.object(scan.server_beads, "status", return_value="open"), \
+                patch.object(scan, "gitea", return_value=[]), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.recovery, "list_bead_wip_refs",
+                             side_effect=listed or (lambda *a, **k: list(self.WIP))) as list_refs, \
+                patch.object(scan.recovery, "delete_wip_refs", side_effect=delete) as delete_refs, \
+                patch("builtins.print") as printed:
+            scan.clean_bead_leftovers("token")
+        return list_refs, delete_refs, set_metadata, printed
+
+    def test_a_merged_bead_loses_its_wip_refs_once(self):
+        row = mirror("closed", completion_pr=4, publication_state=scan.PUBLICATION_MERGED, bead_branches_cleaned="1")
+        list_refs, delete_refs, set_metadata, _ = self.sweep([row])
+        delete_refs.assert_called_once_with(scan.repo_url("o/r"), self.WIP, token="token")
+        set_metadata.assert_called_once_with("fleet-9", bead_wip_cleaned="1")
+        row["metadata"]["bead_wip_cleaned"] = "1"
+        list_refs, delete_refs, *_ = self.sweep([row])
+        list_refs.assert_not_called()
+        delete_refs.assert_not_called()
+
+    def test_a_bead_handed_to_a_human_loses_its_wip_refs(self):
+        for extra in ({"bead_give_up": "gave up"}, {"bead_give_up": "ask", "bead_needs_owner": "q"}):
+            _, delete_refs, set_metadata, _ = self.sweep([mirror("closed", bead_branches_cleaned="1", **extra)])
+            delete_refs.assert_called_once()
+            set_metadata.assert_called_once()
+
+    def test_a_bead_still_in_flight_keeps_its_wip_refs(self):
+        list_refs, delete_refs, set_metadata, _ = self.sweep(
+            [mirror(usage_wip_ref=self.WIP[0], usage_wip_sha="abc")])
+        list_refs.assert_not_called()
+        delete_refs.assert_not_called()
+        set_metadata.assert_not_called()
+
+    def test_an_issue_run_is_left_alone(self):
+        row = {"id": "fleet-3", "status": "closed", "labels": [],
+               "metadata": {"repo": "o/r", "issue": 4, "completion_pr": 5}}
+        list_refs, *_ = self.sweep([row])
+        list_refs.assert_not_called()
+
+    def test_a_failed_delete_is_logged_and_retried_next_scan(self):
+        row = mirror("closed", completion_pr=4, bead_branches_cleaned="1")
+        for failure in (RuntimeError("refused"), subprocess.CalledProcessError(1, "git")):
+            _, delete_refs, set_metadata, printed = self.sweep([row], delete=failure)
+            delete_refs.assert_called_once()
+            set_metadata.assert_not_called()
+        _, _, set_metadata, _ = self.sweep(
+            [row], listed=OSError("unreachable"))
+        set_metadata.assert_not_called()
+
+    def test_no_refs_still_marks_the_bead_cleaned(self):
+        _, delete_refs, set_metadata, _ = self.sweep([mirror("closed", completion_pr=4, bead_branches_cleaned="1")], listed=lambda *a, **k: [])
+        delete_refs.assert_not_called()
+        set_metadata.assert_called_once()
+
+    def test_a_requeued_bead_starts_with_nothing_cleaned(self):
+        self.assertEqual(scan.FRESH_ATTEMPT_FIELDS["bead_wip_cleaned"], "")
+
+
+class NeedsOwnerBranchCleanupTests(unittest.TestCase):
+    """Recorded needs-owner branches go once the bead merged or closed (vap-a2dx.12)."""
+
+    RECORDED = "needs-owner/vap-1-run-a needs-owner/vap-1-run-b"
+
+    def sweep(self, rows, server="open", fail=()):
+        deleted = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            self.assertEqual(method, "DELETE")
+            if any(name in path for name in fail):
+                raise RuntimeError("refused")
+            deleted.append(urllib.parse.unquote(path.split("/branches/", 1)[1]))
+
+        with patch.object(scan.beads, "list_all", return_value=rows), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.server_beads, "status", return_value=server) as status, \
+                patch.object(scan.recovery, "list_bead_wip_refs", return_value=[]), \
+                patch.object(scan, "gitea", side_effect=fake_gitea) as api, \
+                patch("builtins.print"):
+            scan.clean_bead_leftovers("token")
+        return deleted, set_metadata, status, api
+
+    def row(self, **extra):
+        return mirror("closed", completion_pr=4, bead_wip_cleaned="1",
+                      needs_owner_branches=self.RECORDED, **extra)
+
+    def owner_hold(self):
+        return mirror("closed", bead_give_up="ask", bead_needs_owner="q", bead_released=1,
+                      bead_wip_cleaned="1", needs_owner_branches=self.RECORDED)
+
+    def test_a_merged_bead_loses_exactly_its_recorded_branches(self):
+        deleted, set_metadata, status, _ = self.sweep([self.row()])
+        self.assertEqual(deleted, self.RECORDED.split())
+        set_metadata.assert_called_once_with("fleet-9", bead_branches_cleaned="1")
+        status.assert_not_called()
+
+    def test_an_unrecorded_branch_is_never_touched(self):
+        _, set_metadata, _, api = self.sweep([mirror("closed", completion_pr=4, bead_wip_cleaned="1")])
+        api.assert_not_called()
+        set_metadata.assert_called_once_with("fleet-9", bead_branches_cleaned="1")
+
+    def test_a_bead_still_open_with_human_keeps_its_branches(self):
+        deleted, set_metadata, status, api = self.sweep([self.owner_hold()], server="open")
+        status.assert_called_once_with("vap", "vap-1")
+        api.assert_not_called()
+        set_metadata.assert_not_called()
+
+    def test_a_bead_closed_on_the_server_after_the_handoff_loses_them(self):
+        deleted, *_ = self.sweep([self.owner_hold()], server="closed")
+        self.assertEqual(deleted, self.RECORDED.split())
+
+    def test_a_cleaned_bead_is_not_visited_again(self):
+        _, set_metadata, status, api = self.sweep([self.row(bead_branches_cleaned="1")])
+        api.assert_not_called()
+        status.assert_not_called()
+        set_metadata.assert_not_called()
+
+    def test_a_failed_delete_is_tolerated_and_not_marked(self):
+        deleted, set_metadata, _, _ = self.sweep([self.row()], fail=("run-a",))
+        self.assertEqual(deleted, ["needs-owner/vap-1-run-b"])
+        set_metadata.assert_not_called()
+
+    def test_an_already_gone_branch_counts_as_deleted(self):
+        err = scan.GiteaHTTPError("gone", 404)
+        with patch.object(scan, "gitea", side_effect=err):
+            self.assertTrue(scan.delete_needs_owner_branches("o/r", ["needs-owner/vap-1-a"], "t"))
+
+    def test_an_unreachable_server_status_is_tolerated(self):
+        with patch.object(scan.beads, "list_all", return_value=[self.owner_hold()]), \
+                patch.object(scan.server_beads, "status", side_effect=RuntimeError("down")), \
+                patch.object(scan.recovery, "list_bead_wip_refs", return_value=[]), \
+                patch.object(scan, "gitea") as api, patch("builtins.print"):
+            scan.clean_bead_leftovers("token")
+        api.assert_not_called()
+
+    def test_a_requeued_bead_may_clean_again_but_keeps_the_record(self):
+        self.assertEqual(scan.FRESH_ATTEMPT_FIELDS["bead_branches_cleaned"], "")
