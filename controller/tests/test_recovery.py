@@ -686,6 +686,10 @@ class RecoveryTests(unittest.TestCase):
         recovery.copy_remote_ref(str(bare), ref, sha, "refs/heads/vapula/released/vap-1", token="tok")
         self.assertIn(f"{sha} refs/heads/vapula/released/vap-1", self._remote_refs(bare, "refs/heads"))
         recovery.copy_remote_ref(str(bare), ref, sha, "refs/heads/vapula/released/vap-1", token="tok")  # again: fine
+        (workspace / "more.txt").write_text("more\n")
+        other = recovery.save_wip(workspace, ref, "wip", token="tok", remote_url=str(bare))
+        with self.assertRaises(RuntimeError):  # never over another hold's work
+            recovery.copy_remote_ref(str(bare), ref, other, "refs/heads/vapula/released/vap-1", token="tok")
         with self.assertRaises(RuntimeError):
             recovery.copy_remote_ref(str(bare), recovery.wip_bead_ref("vap-1", "gone"), sha,
                                      "refs/heads/vapula/released/vap-2", token="tok")

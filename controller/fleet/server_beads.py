@@ -549,9 +549,12 @@ def status(database, bead_id):
     return (beads._first(run_json(database, ["show", bead_id])) or {}).get("status")
 
 
-def held(database, bead_id):
-    """Whether the live server record is still an open fleet claim."""
+def held(database, bead_id, *, merging=False):
+    """Whether the live server record is still an open fleet claim. *merging*: and the
+    owner has not taken it back (fleet:held), so the fleet may merge its work."""
     row = beads._first(run_json(database, ["show", bead_id])) or {}
+    if merging and HELD_LABEL in (row.get("labels") or []):
+        return False
     return row.get("status") == "in_progress" and row.get("assignee") == ACTOR
 
 

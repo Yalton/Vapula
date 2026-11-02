@@ -452,7 +452,7 @@ RELEASED_BRANCH_PREFIX = "refs/heads/vapula/released/"
 def copy_remote_ref(remote_url: str, source_ref: str, sha: str, ref: str, *, token: str) -> None:
     """Point *ref* on the remote at *sha*, fetched from *source_ref* there: a saved WIP
     commit put on a released-work branch without a worker checkout. Only released-work
-    branches are written. Raises RuntimeError when the fetch or the push fails."""
+    branches are written, and never forced: another commit already there is refused. Raises RuntimeError when the fetch or the push fails."""
     if not ref.startswith(RELEASED_BRANCH_PREFIX):
         raise ValueError(f"not a released-work branch: {ref}")
     with tempfile.TemporaryDirectory(prefix="vapula-release-") as scratch:
@@ -461,7 +461,13 @@ def copy_remote_ref(remote_url: str, source_ref: str, sha: str, ref: str, *, tok
         fetched = _git(workspace, "fetch", "-q", remote_url, source_ref, check=False, token=token, remote_url=remote_url)
         if fetched.returncode or _git(workspace, "rev-parse", "FETCH_HEAD", check=False).stdout.strip() != sha:
             raise RuntimeError(f"could not read {source_ref} at {sha[:12]}: {fetched.stderr.strip()}")
-        pushed = _git(workspace, "push", "--force", remote_url, f"{sha}:{ref}",
+        there = _git(workspace, "ls-remote", remote_url, ref, check=False, token=token, remote_url=remote_url)
+        if there.returncode:
+            raise RuntimeError(f"could not read {ref}: {there.stderr.strip()}")
+        if there.stdout.split()[:1] == [sha]:
+            return  # pushed already
+        # Expected absent: whatever is there, even a descendant, is never moved.
+        pushed = _git(workspace, "push", f"--force-with-lease={ref}:", remote_url, f"{sha}:{ref}",
                       check=False, token=token, remote_url=remote_url)
         if pushed.returncode:
             raise RuntimeError(f"could not push {ref}: {pushed.stderr.strip()}")
