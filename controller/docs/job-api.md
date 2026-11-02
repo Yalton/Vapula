@@ -22,6 +22,7 @@ Each client is an entry in `~/.config/vapula/config.json` under `api_clients`:
       "repos": ["example-owner/*", "fleet/agent-integration-lab"],
       "may_create_repo": false,
       "may_merge_review": false,
+      "may_pass_usage_gate": false,
       "callback_hosts": ["ancilla.lan", "hooks.lan:9000"],
       "max_open_jobs": 10
     }
@@ -38,6 +39,7 @@ Each client is an entry in `~/.config/vapula/config.json` under `api_clients`:
 | `repos` | `owner/name` globs (`fnmatch`, case-sensitive) the client may work in. |
 | `may_create_repo` | Whether `new_repo: true` is allowed. Default false. |
 | `may_merge_review` | Whether a team job may set `merge_review: true`. Default false; `--may-merge-review` grants it. |
+| `may_pass_usage_gate` | Whether a direct job may set `past_usage_gate: "on"` and run past the fleet usage gate. Default false; `--may-pass-usage-gate` grants it. `"off"` and `"inherit"` need no grant. |
 | `callback_hosts` | Required for callbacks. A callback URL's host must be one of these: either a bare `host` (any port) or `host:port`. When empty, the client cannot use `callback_url`; this allowlist is the SSRF control. |
 | `max_open_jobs` | Optional positive integer, default 10. How many of the client's jobs may be not done (any state but `merged`, `stalled` or `failed`) at once. A POST past the cap gets 429. This bounds what a leaked or looping token can queue. |
 | `public_url` | Top-level and optional. Vapula address used to build each job's `url`. Without it, `url` is a relative path. Its origin is also the one browser origin `/mcp` accepts by default. |
@@ -77,7 +79,7 @@ Errors are JSON `{"error": "..."}`:
 | Status | When |
 | --- | --- |
 | 401 | Token missing or wrong (with `WWW-Authenticate: Bearer`) |
-| 403 | Repo outside `repos`, `new_repo` without `may_create_repo`, an agent that only works tickets, an archived agent, or the bot cannot write to the repo |
+| 403 | Repo outside `repos`, `new_repo` without `may_create_repo`, `past_usage_gate: "on"` without `may_pass_usage_gate`, an agent that only works tickets, an archived agent, or the bot cannot write to the repo |
 | 404 | Unknown route, a contact outside `contacts`, or a job that is not yours |
 | 400 | Invalid body |
 | 415 | POST without a JSON content type |
@@ -104,7 +106,7 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs \
 | `instruction` | yes | 1-8000 characters |
 | `client_ref` | no | Your own id, up to 200 printable characters. Resubmitting the same `client_ref` returns the existing job with 200 instead of 201, so a retried POST is safe. |
 | `callback_url` | no | An http(s) URL with no credentials, inside `callback_hosts` |
-| `past_usage_gate` | no | `inherit` (default), `on` or `off`. Whether this job may run past the fleet usage gate (`usage_threshold`, 70% by default). `inherit` uses the agent's own "allowed past the usage gate" setting; `on` and `off` win over it in either direction. A job past the gate starts and keeps going until a usage window reaches 100% or the vendor refuses with a usage-limit error; then it pauses in `usage-wait` like any other job. Direct jobs only: a team job with `on` or `off` gets 400. The owner can change it later from the job page. |
+| `past_usage_gate` | no | `inherit` (default), `on` or `off`. Whether this job may run past the fleet usage gate (`usage_threshold`, 70% by default). `inherit` uses the agent's own "allowed past the usage gate" setting; `on` and `off` win over it in either direction. `on` needs the client's `may_pass_usage_gate` (otherwise 403 `past_usage_gate on needs may_pass_usage_gate`); `off` and `inherit` are open to every client. A job past the gate starts and keeps going until a usage window reaches 100% or the vendor refuses with a usage-limit error; then it pauses in `usage-wait` like any other job. Direct jobs only: a team job with `on` or `off` gets 400. The owner can change it later from the job page. |
 
 Validation is the same as the owner's New task form. Scope checks run before the Gitea write check, so a client cannot use the API to probe repositories outside its scope.
 

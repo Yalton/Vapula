@@ -82,6 +82,8 @@ class JobApiRoutes:
         past_gate = self._past_gate_input(payload)
         if team_job and past_gate != "inherit":
             raise BadInput("past_usage_gate", "past_usage_gate applies to direct jobs only")
+        if past_gate == "on" and not client.may_pass_usage_gate:
+            return self._json(403, {"error": "past_usage_gate on needs may_pass_usage_gate"})
         if not team_job and not isinstance(contact_id, str):
             return self._json(400, {"error": "contact must be a string"})
         if not isinstance(ref, str) or len(ref) > jobs.CLIENT_REF_LIMIT or not ref.isprintable():

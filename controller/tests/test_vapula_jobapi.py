@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import os
@@ -33,7 +34,8 @@ def client(name="ancilla", token=TOKEN, **scope):
     return ApiClient(name, sha(token), tuple(scope.get("contacts", ("local",))),
                      tuple(scope.get("repos", ("yalt/*",))), scope.get("may_create_repo", False),
                      tuple(scope.get("callback_hosts", ())), scope.get("callback_secret", "s" * 40),
-                     scope.get("max_open_jobs", config.MAX_OPEN_JOBS), scope.get("may_merge_review", False))
+                     scope.get("max_open_jobs", config.MAX_OPEN_JOBS), scope.get("may_merge_review", False),
+                     scope.get("may_pass_usage_gate", False))
 
 
 class ConfigTests(unittest.TestCase):
@@ -79,6 +81,7 @@ class ConfigTests(unittest.TestCase):
         for bad in ({**good, "name": "Bad Name"}, {**good, "token_sha256": "abc"},
                     {**good, "contacts": ["nobody"]}, {**good, "repos": ["noslash"]},
                     {**good, "may_create_repo": "yes"}, {**good, "may_merge_review": 1},
+                    {**good, "may_pass_usage_gate": "yes"},
                     {**good, "callback_hosts": ["http://x"]},
                     {**good, "max_open_jobs": 0}, {**good, "max_open_jobs": True}, {**good, "max_open_jobs": "5"},
                     "not-an-object"):
@@ -169,6 +172,17 @@ class ApiTokenCliTests(unittest.TestCase):
         self.assertTrue(config.load(self.path).api_client(token).may_merge_review)  # kept on rotation
         token = self.run_cli("ancilla", "--no-may-merge-review").strip().splitlines()[-1]
         self.assertFalse(config.load(self.path).api_client(token).may_merge_review)
+
+    def test_may_pass_usage_gate_defaults_false_is_set_and_kept(self):
+        token = self.run_cli("ancilla", "--contact", "local", "--repo", "yalt/*").strip().splitlines()[-1]
+        self.assertFalse(config.load(self.path).api_client(token).may_pass_usage_gate)
+        self.assertFalse(json.loads(self.path.read_text())["api_clients"][0]["may_pass_usage_gate"])
+        token = self.run_cli("ancilla", "--may-pass-usage-gate").strip().splitlines()[-1]
+        self.assertTrue(config.load(self.path).api_client(token).may_pass_usage_gate)
+        token = self.run_cli("ancilla").strip().splitlines()[-1]
+        self.assertTrue(config.load(self.path).api_client(token).may_pass_usage_gate)  # kept on rotation
+        token = self.run_cli("ancilla", "--no-may-pass-usage-gate").strip().splitlines()[-1]
+        self.assertFalse(config.load(self.path).api_client(token).may_pass_usage_gate)
 
     def test_new_client_needs_scopes_and_bad_scopes_change_nothing(self):
         before = self.path.read_text()
@@ -273,6 +287,17 @@ class JobApiTests(unittest.TestCase):
         self.assertNotIn("callback_url", job)
 
     def test_a_job_may_override_its_agents_usage_gate(self):
+        status, body, _ = self.submit(contact="claude", past_usage_gate="on")
+        self.assertEqual(status, 403)
+        self.assertIn("may_pass_usage_gate", body["error"])
+        self.assertEqual(self.store.open_direct(), [])
+        for value in ("off", "inherit"):  # keeping the gate needs no grant
+            with self.subTest(value=value):
+                status, job, _ = self.submit(contact="claude", past_usage_gate=value)
+                self.assertEqual((status, job["past_usage_gate"]), (201, value))
+        self.cfg = dataclasses.replace(self.cfg, api_clients=(
+            client(contacts=("local", "claude", "frontier"), may_pass_usage_gate=True),))
+        self.app.cfg = self.cfg
         status, job, _ = self.submit(contact="claude", past_usage_gate="on")
         self.assertEqual((status, job["past_usage_gate"]), (201, "on"))
         self.assertEqual(self.store.thread(job["id"])["past_gate"], "on")

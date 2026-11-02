@@ -282,6 +282,10 @@ class McpTests(unittest.TestCase):
     def test_submit_passes_the_usage_gate_override(self):
         self.app.settings_path = Path(self.dir.name) / "fleet.json"
         write_settings(self.app.settings_path)
+        self.assertIn("may_pass_usage_gate", self.refused("submit_job", contact="local", repo="yalt/lab",
+                                                          task="x", past_usage_gate="on"))
+        self.app.cfg = dataclasses.replace(self.cfg, api_clients=(
+            client(contacts=("local", "claude", "frontier"), may_pass_usage_gate=True),))
         job = self.tool("submit_job", contact="local", repo="yalt/lab", task="x",
                         past_usage_gate="on")["structuredContent"]["job"]
         self.assertEqual(job["past_usage_gate"], "on")

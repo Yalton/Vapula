@@ -71,8 +71,8 @@ TOOLS = [
          "standing_team_id": {"type": "string"},
          "past_usage_gate": {"type": "string", "enum": ["inherit", "on", "off"],
                              "description": "Direct jobs only: run past the fleet usage gate (on) until the "
-                                            "vendor refuses, or not (off); inherit (default) uses the agent's "
-                                            "setting"},
+                                            "vendor refuses (needs may_pass_usage_gate), or not (off); "
+                                            "inherit (default) uses the agent's setting"},
          "new_repo": {"type": "boolean", "description": "Create a new repository instead of repo (needs "
                                                         "may_create_repo)"},
          "contact": {"type": "string", "description": "Agent id, within this token's contacts"},
