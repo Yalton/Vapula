@@ -181,12 +181,12 @@ function ProjectList({ projects, shown, onShow, agentName, onRetry, onGate, onCa
 }) {
   if (projects.length === 0) return null;
   return <section className="mb-6 space-y-2" aria-label="Projects in this repository">
-    {projects.map((p) => { const cancelled = p.state === "released"; return <div key={p.id} data-testid="project"
+    {projects.map((p) => { const cancelled = p.state !== "active"; return <div key={p.id} data-testid="project"
       className={`rounded-2xl border px-4 py-3 text-sm ${shown === p.id ? "border-violet-300/30 bg-violet-300/8" : "border-white/8 bg-white/3"} ${cancelled ? "opacity-70" : ""}`}>
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <span className="font-semibold text-white">{agentName(p.agent)}</span>
         <span className="font-mono text-xs text-violet-300">{p.epics.join(", ")}</span>
-        <span className="text-xs text-slate-400" data-testid="project-run">{cancelled ? "Cancelled"
+        <span className="text-xs text-slate-400" data-testid="project-run">{cancelled ? (p.state === "releasing" ? "Cancelling: its epics are held until its labels are off" : "Cancelled")
           : p.run ? runState(p.run.state, p.run.usage_wait_until) : "Beads not readable now"}
           {!cancelled && p.run && p.run.needs_owner > 0 && ` · ${p.run.needs_owner} waiting on you`}</span>
         <span className="flex-1" />
@@ -265,6 +265,8 @@ function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, on
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (chosen.length === 0) { setError("Choose at least one epic."); return; }
+    if (gate === "on" && !window.confirm(`Let ${agentLabel(agent)} keep working this project past the usage gate? `
+      + "It still stops at the vendor's limit.")) return;
     send(false);
   };
   return <form onSubmit={submit} data-testid="start-project" aria-label="New project"

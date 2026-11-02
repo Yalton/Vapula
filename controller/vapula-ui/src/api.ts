@@ -58,8 +58,9 @@ export type Project = {
   id: string; repo: string; database: string; epics: string[]; agent: string; past_gate: ProjectUsageGate;
   needs_approval: boolean; source: string; state: string;
   labels: "pending" | "applied" | "partial"; labels_failed: { epic: string; error: string }[];
-  /** replace: the owner agreed to take over epics pinned to another agent. writing: a label write is queued or running. */
-  replace: boolean; writing: boolean;
+  /** state: "active", "releasing" (cancelled; its labels are coming off and it still holds its epics) or "released".
+   * writing: a label write is queued or running. */
+  writing: boolean;
   created_at: string; updated_at: string;
   /** Live, from the cached beads read; null while the beads server cannot be read. */
   run?: { state: ProjectRunState; usage_wait_until: string | null; needs_owner: number } | null;
