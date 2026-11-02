@@ -308,6 +308,15 @@ class ReadAndSaveTests(SettingsApiCase):
         contacts = self.call("GET", "/api/contacts")[1]
         self.assertEqual(contacts[0]["name"], "Smith")
 
+    def test_the_usage_gate_setting_saves_and_shows_in_contacts(self):
+        raw = self.settings()
+        raw["agents"][1]["past_usage_gate"] = True
+        status, body = self.put(raw)
+        self.assertEqual((status, body["settings"]["agents"][1]["past_usage_gate"]), (200, True))
+        contacts = {c["id"]: c for c in self.call("GET", "/api/contacts")[1]}
+        self.assertTrue(contacts[raw["agents"][1]["id"]]["past_usage_gate"])
+        self.assertFalse(contacts[raw["agents"][0]["id"]]["past_usage_gate"])
+
     def test_file_edited_trusted_labelers_survive_a_settings_page_save(self):
         """The page has no editor for them; it sends the fleet object back whole."""
         raw = sample()

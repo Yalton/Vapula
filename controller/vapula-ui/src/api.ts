@@ -7,7 +7,11 @@ export type Contact = {
   engine_model?: string;
   /** Archived agents are listed only so their threads stay reachable. */
   archived?: boolean;
+  /** Allowed past the usage gate: its jobs run until the vendor refuses unless a job says otherwise. */
+  past_usage_gate?: boolean;
 };
+/** A direct job's usage gate override: its agent's setting, or on / off whatever the agent says. */
+export type PastGate = "inherit" | "on" | "off";
 export type ConnectedAgent = {
   sessionId: string; agentId: string; runtime: string;
   model: { provider: string; id: string }; repository: string | null;
@@ -32,6 +36,8 @@ export type Thread = {
   planner: string; bead_seq: number; beads: Bead[]; bead_plans?: BeadPlan[];
   /** The job API client that submitted this thread; null for the owner's own. */
   api_client?: string | null;
+  /** A direct job's usage gate override, and (thread detail) what its agent allows on "inherit". */
+  past_usage_gate?: PastGate; agent_past_usage_gate?: boolean;
   messages?: OwnerMessage[]; live_usage?: LiveUsage | null;
   /** While a worker is busy on the thread: its liveness for the working indicator; null otherwise. */
   activity?: Activity | null;
@@ -118,6 +124,8 @@ export type EngineOption = { value: string; runtime: string; provider: string; m
 export type EngineOptions = { engines: EngineOption[]; default_models: Record<string, string> };
 export type AgentSettings = {
   id: string; name: string; handle: string; avatar: string; engine: EngineSettings; modes: string[]; archived: boolean;
+  /** Omitted when off. */
+  past_usage_gate?: boolean;
 };
 export type FleetLimits = {
   max_direct_workers: number; usage_threshold: number; local_endpoint: string;
@@ -202,8 +210,10 @@ export const api = {
   threads: (contact: string) => call<Thread[]>(`/api/contacts/${contact}/threads`),
   thread: (id: string) => call<Thread>(`/api/threads/${id}`),
   events: (id: string, after = 0) => call<{ items: CachedEvent[]; next: number }>(`/api/threads/${id}/events?after=${after}`),
-  create: (contact: string, repo: string, instruction: string) =>
-    call<Thread>(`/api/contacts/${contact}/threads`, { method: "POST", body: JSON.stringify({ repo, instruction }) }),
+  create: (contact: string, repo: string, instruction: string, pastGate: PastGate = "inherit") =>
+    call<Thread>(`/api/contacts/${contact}/threads`, { method: "POST", body: JSON.stringify({ repo, instruction, past_usage_gate: pastGate }) }),
+  setPastGate: (id: string, value: PastGate) =>
+    call<Thread>(`/api/threads/${id}/usage-gate`, { method: "PUT", body: JSON.stringify({ past_usage_gate: value }) }),
   message: (id: string, text: string) =>
     call<MessageResult>(`/api/threads/${id}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
   // A team job's agent by address (p2, reviewer:p2, final-reviewer, builders); the lead takes message().

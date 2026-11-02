@@ -1133,7 +1133,8 @@ class App(job_api.JobApiRoutes):
                                  "modes": list(c.modes), "handle": c.handle or c.id,
                                  "avatar": f"/avatars/{c.avatar}" if c.avatar else "",
                                  "engine": c.engine, "archived": c.archived,
-                                 "fallback_model": c.fallback_model, "engine_model": c.engine_model}
+                                 "fallback_model": c.fallback_model, "engine_model": c.engine_model,
+                                 "past_usage_gate": c.past_gate}
                                 for c in self.cfg.all_contacts])
 
     def _alerts(self, payload=None, query=None):
