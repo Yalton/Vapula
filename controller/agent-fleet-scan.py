@@ -1338,12 +1338,109 @@ def _usage_clears(providers, used, now, gate=None):
     return until if until is not None and until > now else now + capacity.USAGE_RECHECK_SECONDS
 
 
+# The usage wait, copied onto the source bead for Vapula's Projects page
+# (vap-a2dx.6). The mirror's usage_wait_mirrored records the stamp last copied.
+SOURCE_USAGE_WAIT_KEYS = ("fleet_usage_wait_until", "fleet_usage_wait_provider")
+
+
+def mirror_usage_wait(bead, stamp):
+    """Copy the wait's end time and provider onto the source bead, once per stamp.
+    A failure is said and retried next scan; it never holds the wait up."""
+    metadata = bead.setdefault("metadata", {})
+    source = bead_source(metadata)
+    if not source or metadata.get("usage_wait_mirrored") == stamp:
+        return
+    try:
+        server_beads.set_metadata(*source, fleet_usage_wait_until=stamp,
+                                  fleet_usage_wait_provider=metadata.get("usage_wait_provider") or "")
+    except Exception as exc:  # noqa: BLE001 - only the Projects page reads it
+        print(f"  {work_name(metadata)}: could not show the usage wait on the source bead ({exc})",
+              file=sys.stderr)
+        return
+    beads.set_metadata(bead["id"], usage_wait_mirrored=stamp)
+    metadata["usage_wait_mirrored"] = stamp
+
+
+def clear_usage_wait_mirror(bead):
+    """Take the wait off the source bead; a failure is retried next scan."""
+    metadata = bead.setdefault("metadata", {})
+    source = bead_source(metadata)
+    if not source or not metadata.get("usage_wait_mirrored"):
+        return
+    try:
+        server_beads.unset_metadata(*source, list(SOURCE_USAGE_WAIT_KEYS))
+    except Exception as exc:  # noqa: BLE001 - only the Projects page reads it
+        print(f"  {work_name(metadata)}: could not clear the usage wait on the source bead ({exc})",
+              file=sys.stderr)
+        return
+    beads.set_metadata(bead["id"], usage_wait_mirrored="")
+    metadata["usage_wait_mirrored"] = ""
+
+
 def give_up_usage_wait(bead, reason, token):
     """Hand a bead whose limit refusals do not look like real limits to a human."""
+    clear_usage_wait_mirror(bead)
     beads.set_labels(bead["id"], stuck_labels(bead))
     set_phase(bead, PHASE_STUCK, stuck_reason=reason)
     report_work(bead, reason, token, give_up=True)
     print(f"  {work_name(bead.get('metadata') or {})}: {reason}; handed to a human")
+
+
+AVOID_LABEL = "usage-avoid:"
+
+
+def avoid_label(provider, agent_id):
+    """usage-avoid:<provider>:<agent>: an auto agent's queued bead that must not
+    resume on *provider* yet, so a claim pass with only that provider left can
+    leave it out rather than claim it and hand it back."""
+    return f"{AVOID_LABEL}{provider}:{agent_id}"
+
+
+def _is_auto(agent):
+    return agent is not None and agent.engine.provider == "frontier"
+
+
+def with_usage_labels(bead, labels, override=None, *, now=None):
+    """*labels* with the usage override and avoid labels made current for
+    *bead*'s pin. *override* None keeps the override label as it is."""
+    pinned = pinned_agent_id(bead)
+    agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
+    labels = [label for label in labels if not str(label).startswith(AVOID_LABEL)]
+    if override is not None:
+        labels = [label for label in labels if not str(label).startswith(server_beads.USAGE_LABEL)]
+        if override:
+            labels.append(override_label(override, pinned))
+    if _is_auto(agent):
+        labels += [avoid_label(provider, pinned) for provider in avoided_providers(bead, now)]
+    return labels
+
+
+def overrides_matter(used):
+    """Whether any frontier agent is over the fleet threshold, the only time a
+    project's usage override changes what runs."""
+    return any(not _agent_has_usage(agent, used, past_gate=False) for agent in _frontier_agents())
+
+
+def refresh_usage_labels(bead, walks, now=None):
+    """Bring a queued mirror's usage labels up to date before it is woken or
+    claimed: the project's override, read again from the source bead when
+    *walks* (a per-scan cache) is given, and its avoided provider."""
+    metadata = bead.get("metadata") or {}
+    source = bead_source(metadata)
+    pinned = pinned_agent_id(bead)
+    if not source or not pinned:
+        return
+    agent = FLEET_SETTINGS.agent(pinned) if FLEET_SETTINGS is not None else None
+    if agent is None or pin_tier(agent) != "frontier":
+        return
+    override = None
+    if walks is not None:
+        override = server_beads.usage_override(*source, rows=walks) or ""
+    current = bead.get("labels") or []
+    labels = with_usage_labels(bead, current, override, now=now)
+    if labels != current:
+        beads.set_labels(bead["id"], labels)
+        bead["labels"] = labels
 
 
 def wake_usage_waits(used, token, now=None):
@@ -1356,8 +1453,19 @@ def wake_usage_waits(used, token, now=None):
     the label goes and dispatch claims the bead this same scan.
     """
     now = time.time() if now is None else now
+    walks = {} if overrides_matter(used or {}) else None
     for bead in beads.list_all():
+        if bead.get("status") == "open":
+            try:
+                refresh_usage_labels(bead, walks, now)
+            except ScanTimeout:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the labels stay as they were
+                print(f"  {work_name(bead.get('metadata') or {})}: usage override check deferred "
+                      f"({one_line(exc, token)})", file=sys.stderr)
         if bead.get("status") != "open" or USAGE_WAIT_LABEL not in (bead.get("labels") or []):
+            if (bead.get("metadata") or {}).get("usage_wait_mirrored"):
+                clear_usage_wait_mirror(bead)  # the wait ended without clearing the source
             continue
         try:
             _wake_usage_wait(bead, used or {}, token, now)
@@ -1388,7 +1496,7 @@ def _wake_usage_wait(bead, used, token, now):
     providers = usage_wait_providers(bead)
     pinned = pinned_agent_id(bead)
     agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
-    gate = agent_gate(agent, metadata.get("repo")) if agent is not None else None  # as launch_tier
+    gate = agent_gate(agent, bead) if agent is not None else None  # as launch_tier
     free = [name for name in providers if usage.available(name, used.get(name), gate)]
     run_block = usage.clears_at(run, used.get(run), gate) if run in usage.PROVIDERS else None
     run_free = run in free and (run_block is None or run_block <= now)
@@ -1409,10 +1517,13 @@ def _wake_usage_wait(bead, used, token, now):
         else:
             until = _usage_clears(providers, used, now, gate)
     if until <= now and (run_free or others_free) and not held:
-        beads.set_labels(bead["id"], [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL])
         avoid = ({"usage_avoid_provider": run, "usage_avoid_until": _usage_iso(run_block)}
                  if not run_free and run_block is not None and run_block > now else {})
+        metadata.update(avoid)
+        beads.set_labels(bead["id"], with_usage_labels(
+            bead, [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL], now=now))
         beads.set_metadata(bead["id"], usage_wait_until="", usage_wait_noted="", **avoid)
+        clear_usage_wait_mirror(bead)
         print(f"  {work_name(metadata)}: usage available again; resuming")
         return
     if until <= now:
@@ -1425,6 +1536,7 @@ def _wake_usage_wait(bead, used, token, now):
     unsaved = metadata.get("usage_wip_ref") and not metadata.get("usage_wip_sha")
     if metadata.get("usage_wait_noted") != stamp and not (unsaved and metadata.get("usage_wait_noted")):
         note_usage_wait(bead, stamp)  # an unsaved wait is said once; its recheck times are not news
+    mirror_usage_wait(bead, stamp)
 
 
 def note_usage_wait(bead, stamp):
@@ -2804,40 +2916,98 @@ def engine_provider(agent, tier):
     return agent.engine.provider
 
 
-def past_usage_gate(agent, repo=None):
+def override_label(override, agent_id):
+    """The mirror label carrying a project's usage override for *agent_id*:
+    usage:past-gate:<id> or usage:gated:<id>. Qualified by agent, because bd
+    can exclude a bead with label A or label B but never A and B."""
+    return f"{server_beads.USAGE_LABEL}{override}:{agent_id}"
+
+
+def bead_override(bead, agent_id):
+    """"past-gate", "gated" or None: the project's usage override intake copied
+    onto mirror *bead* for its pin *agent_id*. Both reads as gated."""
+    labels = set((bead or {}).get("labels") or [])
+    if override_label(server_beads.GATED, agent_id) in labels:
+        return server_beads.GATED
+    if override_label(server_beads.PAST_GATE, agent_id) in labels:
+        return server_beads.PAST_GATE
+    return None
+
+
+def past_usage_gate(agent, bead=None):
     """True when *agent*'s pinned work may run past the fleet usage gate, up to
-    the vendor limit (fleet.usage.VENDOR_LIMIT).
+    the vendor limit (fleet.usage.VENDOR_LIMIT); never past it.
 
-    The one place the scanner decides it: today the agent's own
-    past_usage_gate setting. *repo* is where the per-project override for
-    scanner runs (vap-a2dx.6) plugs in; it wins over the agent's setting in
-    both directions once it exists.
+    The one place the scanner decides it: the project's override on *bead*
+    (usage:past-gate or usage:gated on the bead or an epic above it, vap-a2dx.6)
+    wins over the agent's own past_usage_gate setting in both directions.
     """
-    return bool(agent is not None and agent.past_usage_gate)
+    if agent is None:
+        return False
+    override = bead_override(bead, agent.id)
+    if override is not None:
+        return override == server_beads.PAST_GATE
+    return bool(agent.past_usage_gate)
 
 
-def agent_gate(agent, repo=None):
+def agent_gate(agent, bead=None):
     """The usage threshold for *agent*'s pinned work: the vendor limit when it
     may pass the gate, else None (the fleet's usage.THRESHOLD)."""
-    return usage.gate(past_usage_gate(agent, repo))
+    return usage.gate(past_usage_gate(agent, bead))
 
 
-def _agent_has_usage(agent, used):
-    """Whether a frontier agent's pinned work may start now under its own gate."""
-    gate = agent_gate(agent)
+def _agent_has_usage(agent, used, past_gate=None):
+    """Whether a frontier agent's pinned work may start now under *past_gate*
+    (None: its own setting)."""
+    gate = usage.gate(agent.past_usage_gate if past_gate is None else past_gate)
     if agent.engine.provider in usage.PROVIDERS:
         return usage.available(agent.engine.provider, (used or {}).get(agent.engine.provider), gate)
     return usage.choose_provider(used or {}, threshold=gate) is not None
+
+
+def _frontier_agents():
+    if FLEET_SETTINGS is None:
+        return []
+    return [agent for agent in FLEET_SETTINGS.agents if agent.engine.provider in (*usage.PROVIDERS, "frontier")]
 
 
 def pins_without_usage(used):
     """agent:<id> labels of frontier agents (claude, codex or auto) with no usage
     left under their own gate: their pinned beads stay unclaimed rather than
     block the queue. An agent allowed past the gate has usage until a window is full."""
-    if FLEET_SETTINGS is None:
-        return []
-    return [f"{server_beads.AGENT_LABEL}{agent.id}" for agent in FLEET_SETTINGS.agents
-            if agent.engine.provider in (*usage.PROVIDERS, "frontier") and not _agent_has_usage(agent, used)]
+    return [f"{server_beads.AGENT_LABEL}{agent.id}" for agent in _frontier_agents()
+            if not _agent_has_usage(agent, used)]
+
+
+def gated_overrides(used):
+    """usage:gated:<id> labels of agents allowed past the gate but over the fleet
+    threshold: the project's gated beads wait while the agent's other pins run on."""
+    return [override_label(server_beads.GATED, agent.id) for agent in _frontier_agents()
+            if agent.past_usage_gate and _agent_has_usage(agent, used)
+            and not _agent_has_usage(agent, used, past_gate=False)]
+
+
+def avoid_excludes(used, agents, past_gate=None):
+    """usage-avoid:<provider>:<agent> labels for auto *agents* left with one
+    provider under their gate (*past_gate* None: their own setting): a bead
+    avoiding that provider cannot launch, so the pass leaves it unclaimed."""
+    labels = []
+    for agent in agents:
+        if not _is_auto(agent):
+            continue
+        gate = usage.gate(agent.past_usage_gate if past_gate is None else past_gate)
+        left = [name for name in usage.PROVIDERS if usage.available(name, (used or {}).get(name), gate)]
+        if len(left) == 1:
+            labels.append(avoid_label(left[0], agent.id))
+    return labels
+
+
+def override_pass_agents(used):
+    """Ids of active agents held at the fleet threshold by their own setting whose
+    usage:past-gate beads may still run: over the threshold, under the vendor limit."""
+    return [agent.id for agent in _frontier_agents()
+            if not agent.archived and not agent.past_usage_gate
+            and not _agent_has_usage(agent, used) and _agent_has_usage(agent, used, past_gate=True)]
 
 
 def pins_past_the_gate():
@@ -2857,7 +3027,7 @@ def launch_tier(bead, tier, used):
         return tier
     pinned = pinned_agent_id(bead)
     agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
-    gate = agent_gate(agent, (bead.get("metadata") or {}).get("repo")) if agent is not None else None
+    gate = agent_gate(agent, bead) if agent is not None else None
     if agent is not None and agent.engine.provider in usage.PROVIDERS:
         provider = agent.engine.provider
         return provider if usage.available(provider, (used or {}).get(provider), gate) else None
@@ -3462,10 +3632,12 @@ def reconcile(token, deferred_repos=()):
 
 def stuck_labels(bead, tier=None):
     """A stuck bead's labels: its tier, the stuck label, and its agent pin, so
-    a human's unstick resumes it on the same agent."""
+    a human's unstick resumes it on the same agent, under the same usage override."""
     pinned = pinned_agent_id(bead)
+    override = bead_override(bead, pinned) if pinned else None
     return [f"tier:{tier or current_tier(bead)}", STUCK_LABEL,
-            *([f"{server_beads.AGENT_LABEL}{pinned}"] if pinned else [])]
+            *([f"{server_beads.AGENT_LABEL}{pinned}"] if pinned else []),
+            *([override_label(override, pinned)] if override else [])]
 
 
 def has_tier_label(bead):
@@ -3657,7 +3829,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     for label in missing:
         print(f"  no settings agent takes {label.split(':', 1)[1]} tickets; left unclaimed")
     blocked = usage.unavailable_tiers(used) + missing + pins_without_usage(used)
-    exclude = (blocked
+    exclude = (blocked + gated_overrides(used) + avoid_excludes(used, _frontier_agents())
                + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL,
                   sync.WAITING_LABEL, sync.EDITED_LABEL, MAINTENANCE_WAIT_LABEL, TEAM_MIRROR_LABEL,
                   USAGE_WAIT_LABEL])
@@ -3671,6 +3843,19 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     if "tier:frontier" in blocked and pins_past_the_gate():
         gated.add("tier:frontier")
     pin_exclude = [label for label in exclude if label not in gated]
+    # A project's usage:past-gate (vap-a2dx.6) lets an agent held at the fleet
+    # threshold by its own setting run that project's pins up to the vendor
+    # limit: a last pass claims only those, without the agent's exclude.
+    overridden = override_pass_agents(used)
+    lifted = {*missing, "tier:frontier",
+              *(f"{server_beads.AGENT_LABEL}{agent_id}" for agent_id in overridden)}
+    override_exclude = [label for label in exclude if label not in lifted] + avoid_excludes(
+        used, [FLEET_SETTINGS.agent(agent_id) for agent_id in overridden], past_gate=True)
+    passes = [(exclude, None)]
+    if pin_exclude != exclude:
+        passes.append((pin_exclude, f"{server_beads.AGENT_LABEL}*"))
+    if overridden:
+        passes.append((override_exclude, f"{server_beads.PAST_GATE_LABEL}:*"))
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
@@ -3693,8 +3878,10 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
             labels = bead.get("labels") or []
             # The real dispatch claims a pinned bead in the pinned pass, which
             # lifts the tiers a pin never needs: preview it the same way.
-            held_by = (pin_exclude if any(label.startswith(server_beads.AGENT_LABEL) for label in labels)
-                       else exclude)
+            pinned = pinned_agent_id(bead)
+            held_by = (override_exclude if pinned in overridden
+                       and bead_override(bead, pinned) == server_beads.PAST_GATE
+                       else pin_exclude if pinned else exclude)
             if (maintenance_held or
                     any(label != MAINTENANCE_WAIT_LABEL and label in held_by for label in labels)
                     or (blocked and not has_tier_label(bead)
@@ -3748,16 +3935,16 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         print(f"  maintenance concurrency gate failed ({one_line(exc, token)}); "
               "holding maintenance this scan", file=sys.stderr)
 
-    pinned_pass = False
+    claim_pass = 0
     spawned = 0
     while spawned < max_spawn:
-        if pinned_pass:
-            bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=pin_exclude,
-                                     label_pattern=f"{server_beads.AGENT_LABEL}*")
+        pass_exclude, pattern = passes[claim_pass]
+        if pattern:
+            bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=pass_exclude, label_pattern=pattern)
         else:
             bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=exclude)
-        if not bead and pin_exclude != exclude and not pinned_pass:
-            pinned_pass = True
+        if not bead and claim_pass + 1 < len(passes):
+            claim_pass += 1
             continue
         if not bead:
             # "spawned 0" reads the same whether the queue is empty or every
@@ -4039,15 +4226,18 @@ FRESH_ATTEMPT_FIELDS = {
     **{attempts_key(t): 0 for t in project.TIERS}}
 
 
-def queue_repo_bead(repo, database, claimed, tier, index, agent=None):
+def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=None):
     """Put a claimed repo bead in the fleet queue as a mirror bead; return its id.
 
     The mirror rides the queue's existing dispatch, escalation and merge
     machinery. A mirror still open or running is kept: its attempts must not
-    reset just because the server claim was taken again. *agent* is the
-    settings agent the bead is pinned to, carried as the mirror's agent:<id>.
+    reset just because the server claim was taken again, though it takes the
+    project's current usage override. *agent* is the settings agent the bead
+    is pinned to, carried as the mirror's agent:<id>; *override* ("past-gate"
+    or "gated") is the project's usage override for it, as usage:<override>:<id>.
     """
-    labels = [f"tier:{tier}", *([f"{server_beads.AGENT_LABEL}{agent}"] if agent else [])]
+    overrides = [override_label(override, agent)] if agent and override else []
+    labels = [f"tier:{tier}", *([f"{server_beads.AGENT_LABEL}{agent}"] if agent else []), *overrides]
     pinned = f", agent {agent}" if agent else ""
     ref = bead_work.external_ref(repo, claimed["id"])
     title = claimed.get("title") or claimed["id"]
@@ -4061,6 +4251,10 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None):
         print(f"  {repo} {claimed['id']}: claimed from the beads server as {mirror} (tier {tier}{pinned})")
         return mirror
     if existing.get("status") != "closed":
+        current = existing.get("labels") or []
+        refreshed = [label for label in current if not str(label).startswith(server_beads.USAGE_LABEL)] + overrides
+        if refreshed != current:
+            beads.set_labels(existing["id"], refreshed)
         print(f"  {repo} {claimed['id']}: already queued as {existing['id']}; claim kept")
         return existing["id"]
     # Worked before (merged or given up) and made ready again by a human.
@@ -4245,7 +4439,7 @@ def queue_team_epic(repo, database, epic, team, index, token):
     blocked children too, so the lead plans the whole epic in one job. False
     when a queue write failed and intake for the repo should stop."""
     try:
-        if server_beads.handoff_mark(database, epic) != ("team", team):
+        if server_beads.handoff(database, epic)[0] != ("team", team):
             return True  # a loose team bead under someone else's epic
         children = server_beads.claim_team_children(database, epic, team)
     except Exception as exc:  # noqa: BLE001 - the children wait for their own ready claims
@@ -4577,7 +4771,7 @@ def intake_repo_beads(repos, token, budget, used):
                           "it stays claimed by fleet", file=sys.stderr)
                 break
             try:
-                mark = server_beads.handoff_mark(database, claimed["id"])
+                mark, found_override = server_beads.handoff(database, claimed["id"])
             except server_beads.MarkConflict as exc:
                 try:
                     refuse_bead(repo, database, claimed["id"], str(exc), "Keep one of the two labels.")
@@ -4613,7 +4807,7 @@ def intake_repo_beads(repos, token, budget, used):
                     if not queue_team_epic(repo, database, epic, mark[1], index, token):
                         break
                 continue
-            pinned = mark[1] if mark else None
+            pinned, override = (mark[1] if mark else None), None
             if pinned:
                 agent = FLEET_SETTINGS.agent(pinned) if FLEET_SETTINGS is not None else None
                 if agent is None or agent.archived:
@@ -4630,6 +4824,7 @@ def intake_repo_beads(repos, token, budget, used):
                 # Queued even without usage: the claim is held while dispatch
                 # leaves the mirror for its own agent's provider to free up.
                 tier, no_capacity = pin_tier(agent), False
+                override = found_override if tier == "frontier" else None
             else:
                 tier = bead_work.choose_tier(claimed.get("labels"), ladder, start=settings.get("tier"))
                 if f"tier:{project.RETIRED_TIER}" in (claimed.get("labels") or []):
@@ -4643,7 +4838,7 @@ def intake_repo_beads(repos, token, budget, used):
                           "back failed, it stays claimed by fleet", file=sys.stderr)
                 break
             try:
-                queue_repo_bead(repo, database, claimed, tier, index, agent=pinned)
+                queue_repo_bead(repo, database, claimed, tier, index, agent=pinned, override=override)
             except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
                 print(f"  {repo} {claimed['id']}: fleet queue write failed "
                       f"({one_line(exc, token)})", file=sys.stderr)

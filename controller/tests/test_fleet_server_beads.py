@@ -392,7 +392,8 @@ class CommandTests(ServerBeadsTestCase):
         self.assertEqual(args[args.index("--actor") + 1], "fleet")
         self.assertIn("--claim", args)
         self.assertNotIn("--assignee", args)  # bd refuses --claim with --assignee
-        self.assertEqual(args[args.index("--exclude-label") + 1], "fleet:failed,human,fleet:waiting")
+        self.assertEqual(args[args.index("--exclude-label") + 1],
+                         "fleet:failed,human,fleet:waiting,plan:pending,fleet:held")
         self.assertEqual(args[-1], "--json")
 
     def test_claim_never_takes_an_epic(self):
@@ -2406,6 +2407,104 @@ class AgentPinTests(unittest.TestCase):
         chain = {f"b{i}": {"id": f"b{i}", "parent": f"b{i + 1}"} for i in range(20)}
         with self.assertRaisesRegex(RuntimeError, "more than 8 parents"):
             self.pinned(chain, "b0")
+
+
+class UsageOverrideTests(unittest.TestCase):
+    """usage:past-gate / usage:gated (vap-a2dx.6): a project's override of its agent's usage gate."""
+
+    def override(self, rows, bead_id):
+        with patch.object(server_beads, "show", side_effect=lambda database, i: rows.get(i)) as show, \
+                patch("builtins.print") as printed:
+            return server_beads.usage_override("vap", bead_id), show.call_count, printed
+
+    def test_label_reading(self):
+        self.assertEqual(server_beads.override_label(["size:l", "usage:past-gate"]), "past-gate")
+        self.assertEqual(server_beads.override_label(["usage:gated"]), "gated")
+        self.assertEqual(server_beads.override_label(["usage:gated", "usage:past-gate"]), "gated")
+        for labels in (None, [], ["usage:"], ["usage:other"], [None, 3]):
+            with self.subTest(labels=labels):
+                self.assertIsNone(server_beads.override_label(labels))
+
+    def test_the_nearest_override_wins_over_the_epics(self):
+        rows = {"vap-1.2.1": {"id": "vap-1.2.1", "parent": "vap-1.2"},
+                "vap-1.2": {"id": "vap-1.2", "labels": ["usage:gated"], "parent": "vap-1"},
+                "vap-1": {"id": "vap-1", "labels": ["agent:forge", "usage:past-gate"]}}
+        self.assertEqual(self.override(rows, "vap-1.2.1")[:2], ("gated", 2))
+        rows["vap-1.2"]["labels"] = []
+        self.assertEqual(self.override(rows, "vap-1.2.1")[:2], ("past-gate", 3))
+
+    def test_both_on_one_bead_is_gated_and_said_not_an_error(self):
+        rows = {"vap-1": {"id": "vap-1", "labels": ["usage:past-gate", "usage:gated"]}}
+        found, _, printed = self.override(rows, "vap-1")
+        self.assertEqual(found, "gated")
+        self.assertIn("both usage:past-gate and usage:gated", str(printed.call_args))
+
+    def test_none_and_cycles_and_deep_chains_are_no_override(self):
+        self.assertEqual(self.override({"vap-1": {"id": "vap-1"}}, "vap-1")[:2], (None, 1))
+        cycle = {"a": {"id": "a", "parent": "b"}, "b": {"id": "b", "parent": "a"}}
+        self.assertEqual(self.override(cycle, "a")[:2], (None, 2))
+        chain = {f"b{i}": {"id": f"b{i}", "parent": f"b{i + 1}"} for i in range(20)}
+        self.assertEqual(self.override(chain, "b0")[:2], (None, server_beads.PIN_DEPTH))
+
+    def test_an_unreadable_bead_raises_rather_than_guess(self):
+        with self.assertRaisesRegex(RuntimeError, "cannot read vap-gone"):
+            self.override({"vap-2": {"id": "vap-2", "parent": "vap-gone"}}, "vap-2")
+
+    def test_a_shared_cache_reads_each_bead_once(self):
+        rows = {"vap-1.1": {"id": "vap-1.1", "parent": "vap-1"}, "vap-1.2": {"id": "vap-1.2", "parent": "vap-1"},
+                "vap-1": {"id": "vap-1", "labels": ["usage:gated"]}}
+        cache = {}
+        with patch.object(server_beads, "show", side_effect=lambda database, i: rows.get(i)) as show:
+            self.assertEqual(server_beads.usage_override("vap", "vap-1.1", rows=cache), "gated")
+            self.assertEqual(server_beads.usage_override("vap", "vap-1.2", rows=cache), "gated")
+        self.assertEqual(show.call_count, 3)
+
+    def handoff(self, rows, bead_id):
+        with patch.object(server_beads, "show", side_effect=lambda database, i: rows.get(i)) as show:
+            return server_beads.handoff("vap", bead_id), show.call_count
+
+    def test_one_walk_finds_the_pin_and_the_override(self):
+        rows = {"vap-1.2": {"id": "vap-1.2", "labels": ["usage:gated"], "parent": "vap-1"},
+                "vap-1": {"id": "vap-1", "labels": ["agent:forge", "usage:past-gate"]}}
+        self.assertEqual(self.handoff(rows, "vap-1.2"), ((("agent", "forge"), "gated"), 2))
+        rows["vap-1.2"]["labels"] = ["agent:clio"]
+        self.assertEqual(self.handoff(rows, "vap-1.2"), ((("agent", "clio"), "past-gate"), 2))
+        rows["vap-1.2"]["labels"] = ["agent:clio", "usage:past-gate"]
+        self.assertEqual(self.handoff(rows, "vap-1.2"), ((("agent", "clio"), "past-gate"), 1))
+
+    def test_the_walk_keeps_the_pin_rules(self):
+        self.assertEqual(self.handoff({"vap-1": {"id": "vap-1"}}, "vap-1"), ((None, None), 1))
+        rows = {"vap-1.1": {"id": "vap-1.1", "labels": ["team:reporting"], "parent": "vap-1"},
+                "vap-1": {"id": "vap-1", "labels": ["usage:gated"]}}
+        self.assertEqual(self.handoff(rows, "vap-1.1"), ((("team", "reporting"), None), 1))
+        chain = {f"b{i}": {"id": f"b{i}", "parent": f"b{i + 1}"} for i in range(20)}
+        with self.assertRaisesRegex(RuntimeError, "more than 8 parents"):
+            self.handoff(chain, "b0")
+        chain["b0"]["labels"] = ["agent:forge"]
+        self.assertEqual(self.handoff(chain, "b0"), ((("agent", "forge"), None), server_beads.PIN_DEPTH))
+        with self.assertRaises(server_beads.MarkConflict):
+            self.handoff({"vap-1": {"id": "vap-1", "labels": ["agent:a", "team:b"]}}, "vap-1")
+
+
+class ProjectRunLabelTests(ServerBeadsTestCase):
+    def test_plan_pending_and_held_beads_are_never_claimed(self):
+        for label in ("plan:pending", "fleet:held"):
+            self.assertIn(label, server_beads.EXCLUDED_LABELS)
+
+    def test_metadata_is_set_and_unset_as_fleet(self):
+        fake = self.bd()
+        server_beads.set_metadata("vap", "vap-1", fleet_usage_wait_until="2026-11-02T20:00:00+00:00",
+                                  fleet_usage_wait_provider="claude")
+        args = fake.calls[-1][0]
+        self.assertEqual(args[args.index("--actor") + 1], "fleet")
+        self.assertEqual(args[args.index("update"):args.index("update") + 2], ["update", "vap-1"])
+        self.assertIn("fleet_usage_wait_until=2026-11-02T20:00:00+00:00", args)
+        self.assertIn("fleet_usage_wait_provider=claude", args)
+        self.assertEqual(args.count("--set-metadata"), 2)
+        server_beads.unset_metadata("vap", "vap-1", ["fleet_usage_wait_until", "fleet_usage_wait_provider"])
+        args = fake.calls[-1][0]
+        self.assertEqual(args.count("--unset-metadata"), 2)
+        self.assertIn("fleet_usage_wait_provider", args)
 
 
 class TeamChildrenTests(unittest.TestCase):

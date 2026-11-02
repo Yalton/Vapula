@@ -42,7 +42,11 @@ FAILED_LABEL = "fleet:failed"
 HUMAN_LABEL = "human"
 # Parked until every fleet_blocked_by blocker in another database closes (vap-y6j.14).
 WAITING_LABEL = "fleet:waiting"
-EXCLUDED_LABELS = (FAILED_LABEL, HUMAN_LABEL, WAITING_LABEL)
+# Projects page (vap-a2dx.6): beads filed by a planning chat that the owner has
+# not yet started, and beads the owner held back from the fleet.
+PLAN_PENDING_LABEL = "plan:pending"
+HELD_LABEL = "fleet:held"
+EXCLUDED_LABELS = (FAILED_LABEL, HUMAN_LABEL, WAITING_LABEL, PLAN_PENDING_LABEL, HELD_LABEL)
 BLOCKED_BY_KEY = "fleet_blocked_by"
 # agent:<settings agent id> pins a bead, or every bead under an epic, to that agent (vap-nwzg.2).
 AGENT_LABEL = "agent:"
@@ -52,6 +56,14 @@ AGENT_LABEL = "agent:"
 TEAM_LABEL = "team:"
 TEAM_NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 PIN_DEPTH = 8  # parents followed looking for a pin; bd nests far less deeply
+# A project's override of its pinned agent's past_usage_gate setting, on a bead
+# or an epic above it (vap-a2dx.6): usage:past-gate lets the agent run past the
+# fleet threshold up to the vendor limit; usage:gated holds it at the threshold.
+USAGE_LABEL = "usage:"
+PAST_GATE = "past-gate"
+GATED = "gated"
+PAST_GATE_LABEL = USAGE_LABEL + PAST_GATE
+GATED_LABEL = USAGE_LABEL + GATED
 # With .fleet.json beads.intake "marked" (vap-nwzg.3), only beads carrying one of
 # these marks, or under an open bead that does, are claimed.
 FLEET_LABEL = "fleet"
@@ -309,6 +321,60 @@ def team_label(labels):
     return None
 
 
+def _read(database, bead_id, rows):
+    """show(), through *rows* ({(database, id): record}) when the caller shares one."""
+    if rows is None:
+        return show(database, bead_id)
+    key = (database, bead_id)
+    if key not in rows:
+        rows[key] = show(database, bead_id)
+    return rows[key]
+
+
+def _override_of(database, bead_id, labels):
+    found = override_label(labels)
+    if found and PAST_GATE_LABEL in labels and GATED_LABEL in labels:
+        print(f"  {database}/{bead_id} has both {PAST_GATE_LABEL} and {GATED_LABEL}; treating as gated")
+    return found
+
+
+def handoff(database, bead_id, rows=None):
+    """(mark, override) from one walk up *bead_id*'s parents.
+
+    mark is handoff_mark's: ("agent", id), ("team", name) or None, with its
+    errors (a bead that cannot be read or a chain deeper than PIN_DEPTH while
+    no mark is found; MarkConflict). override is usage_override's for an
+    agent's pin or an unmarked bead; a team's beads never need one, so the
+    walk stops at the team mark.
+    """
+    mark = override = None
+    seen = set()
+    while bead_id and bead_id not in seen:
+        if len(seen) >= PIN_DEPTH:
+            if mark is None:
+                raise RuntimeError(f"more than {PIN_DEPTH} parents above the bead; pin unknown")
+            break
+        seen.add(bead_id)
+        record = _read(database, bead_id, rows)
+        if record is None:
+            raise RuntimeError(f"cannot read {bead_id} to look for an agent pin")
+        labels = record.get("labels") or []
+        if mark is None:
+            agent, team = agent_label(labels), team_label(labels)
+            if agent and team:
+                raise MarkConflict(f"{bead_id} is labelled both agent:{agent} and team:{team}")
+            if team:
+                return ("team", team), None
+            if agent:
+                mark = "agent", agent
+        if override is None:
+            override = _override_of(database, bead_id, labels)
+        if mark is not None and override is not None:
+            break
+        bead_id = record.get("parent")
+    return mark, override
+
+
 def handoff_mark(database, bead_id):
     """("agent", id), ("team", name) or None: the mark on *bead_id*, else on
     its nearest marked ancestor (a child inherits its epic's mark).
@@ -332,6 +398,38 @@ def handoff_mark(database, bead_id):
             return "agent", agent
         if team:
             return "team", team
+        bead_id = record.get("parent")
+    return None
+
+
+def override_label(labels):
+    """"past-gate", "gated" or None: the usage override among *labels*. Both
+    at once reads as "gated", the safe one."""
+    found = {label for label in labels or [] if label in (PAST_GATE_LABEL, GATED_LABEL)}
+    if GATED_LABEL in found:
+        return GATED
+    return PAST_GATE if found else None
+
+
+def usage_override(database, bead_id, rows=None):
+    """"past-gate", "gated" or None: the usage override on *bead_id*, else on
+    its nearest ancestor that has one.
+
+    Both labels on one bead count as gated and are reported, never raised: a
+    labelling slip must not stall dispatch. A chain deeper than PIN_DEPTH or a
+    cycle means no override (the agent's own setting). A bead on the way up
+    that cannot be read raises, as for a pin. *rows* is a cache shared across
+    walks, so beads under one epic read it once.
+    """
+    seen = set()
+    while bead_id and bead_id not in seen and len(seen) < PIN_DEPTH:
+        seen.add(bead_id)
+        record = _read(database, bead_id, rows)
+        if record is None:
+            raise RuntimeError(f"cannot read {bead_id} to look for a usage override")
+        found = _override_of(database, bead_id, record.get("labels") or [])
+        if found:
+            return found
         bead_id = record.get("parent")
     return None
 
@@ -487,6 +585,20 @@ def file_child(database, parent, title, body, *, labels, ref):
 
 def add_labels(database, bead_id, labels):
     run(database, ["label", "add", bead_id, ",".join(labels)], actor=ACTOR)
+
+
+def set_metadata(database, bead_id, **fields):
+    args = ["update", bead_id]
+    for key, value in fields.items():
+        args += ["--set-metadata", f"{key}={value}"]
+    run(database, args, actor=ACTOR)
+
+
+def unset_metadata(database, bead_id, keys):
+    args = ["update", bead_id]
+    for key in keys:
+        args += ["--unset-metadata", key]
+    run(database, args, actor=ACTOR)
 
 
 def remove_labels(database, bead_id, labels):
