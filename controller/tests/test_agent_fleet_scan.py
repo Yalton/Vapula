@@ -9769,6 +9769,7 @@ class ProjectRunFlagTests(unittest.TestCase):
         self.assertIn("Postgres or SQLite?", written["needs_owner_question"])
         self.assertIn("Postgres or SQLite?", written["bead_needs_owner"])
         self.assertIn("needs-owner/vap-1-conv-7", written["bead_needs_owner"])
+        self.assertEqual(written["needs_owner_branches"], "needs-owner/vap-1-conv-7")
         self.assertTrue(written["bead_give_up"])
         self.assertEqual(written["phase"], scan.PHASE_STUCK)
         self.assertIn(scan.STUCK_LABEL, m.set_labels.call_args.args[1])
@@ -9913,6 +9914,9 @@ class ProjectRunFlagTests(unittest.TestCase):
         server.release.assert_called_once()
         close.assert_called_once_with("fleet-9")
 
+    def test_a_requeued_needs_owner_bead_keeps_its_earlier_branches_on_record(self):
+        self.assertNotIn("needs_owner_branches", scan.FRESH_ATTEMPT_FIELDS)
+
     def test_a_requeued_needs_owner_bead_starts_fresh(self):
         for key in ("bead_needs_owner", "needs_owner_question", "needs_owner_kept"):
             self.assertEqual(scan.FRESH_ATTEMPT_FIELDS[key], "")
@@ -10044,80 +10048,80 @@ class BeadLeftoverCleanupTests(unittest.TestCase):
 
 
 class NeedsOwnerBranchCleanupTests(unittest.TestCase):
-    """needs-owner/<bead>-<run> branches go once the bead merged or closed (vap-a2dx.12)."""
+    """Recorded needs-owner branches go once the bead merged or closed (vap-a2dx.12)."""
 
-    BRANCHES = ["needs-owner/vap-1-run-a", "needs-owner/vap-1-run-b", "needs-owner/vap-12-run-a",
-                "needs-owner/vap-1-2-run-a", "bead/vap-1", "main"]
+    RECORDED = "needs-owner/vap-1-run-a needs-owner/vap-1-run-b"
 
-    def sweep(self, rows, server="open", branches=None, fail=()):
-        deleted, listed = [], []
+    def sweep(self, rows, server="open", fail=()):
+        deleted = []
 
         def fake_gitea(path, token, method="GET", payload=None):
-            if method == "DELETE":
-                if any(name in path for name in fail):
-                    raise RuntimeError("refused")
-                deleted.append(urllib.parse.unquote(path.split("/branches/", 1)[1]))
-                return None
-            listed.append(path)
-            page = int(path.split("page=")[1].split("&")[0]) if "page=" in path else 1
-            names = self.BRANCHES if branches is None else branches
-            return [{"name": n} for n in names] if page == 1 else []
+            self.assertEqual(method, "DELETE")
+            if any(name in path for name in fail):
+                raise RuntimeError("refused")
+            deleted.append(urllib.parse.unquote(path.split("/branches/", 1)[1]))
 
         with patch.object(scan.beads, "list_all", return_value=rows), \
                 patch.object(scan.beads, "set_metadata") as set_metadata, \
                 patch.object(scan.server_beads, "status", return_value=server) as status, \
                 patch.object(scan.recovery, "list_bead_wip_refs", return_value=[]), \
-                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan, "gitea", side_effect=fake_gitea) as api, \
                 patch("builtins.print"):
             scan.clean_bead_leftovers("token")
-        return deleted, listed, set_metadata, status
+        return deleted, set_metadata, status, api
 
-    def owner_hold(self, **extra):
-        return mirror("closed", bead_give_up="ask", bead_needs_owner="q", bead_released=1, **extra)
+    def row(self, **extra):
+        return mirror("closed", completion_pr=4, bead_wip_cleaned="1",
+                      needs_owner_branches=self.RECORDED, **extra)
 
-    def sibling(self):
-        row = mirror("closed", completion_pr=9, bead_wip_cleaned="1", bead_branches_cleaned="1")
-        row["id"], row["metadata"]["source_bead"] = "fleet-10", "vap-1-2"
-        return row
+    def owner_hold(self):
+        return mirror("closed", bead_give_up="ask", bead_needs_owner="q", bead_released=1,
+                      bead_wip_cleaned="1", needs_owner_branches=self.RECORDED)
 
-    def test_a_merged_bead_loses_its_needs_owner_branches(self):
-        row = mirror("closed", completion_pr=4, publication_state=scan.PUBLICATION_MERGED)
-        deleted, _, set_metadata, status = self.sweep([row, self.sibling()])
-        self.assertEqual(sorted(deleted), ["needs-owner/vap-1-run-a", "needs-owner/vap-1-run-b"])
-        set_metadata.assert_any_call("fleet-9", bead_branches_cleaned="1")
+    def test_a_merged_bead_loses_exactly_its_recorded_branches(self):
+        deleted, set_metadata, status, _ = self.sweep([self.row()])
+        self.assertEqual(deleted, self.RECORDED.split())
+        set_metadata.assert_called_once_with("fleet-9", bead_branches_cleaned="1")
         status.assert_not_called()
+
+    def test_an_unrecorded_branch_is_never_touched(self):
+        _, set_metadata, _, api = self.sweep([mirror("closed", completion_pr=4, bead_wip_cleaned="1")])
+        api.assert_not_called()
+        set_metadata.assert_called_once_with("fleet-9", bead_branches_cleaned="1")
 
     def test_a_bead_still_open_with_human_keeps_its_branches(self):
-        deleted, listed, set_metadata, status = self.sweep([self.owner_hold()], server="open")
+        deleted, set_metadata, status, api = self.sweep([self.owner_hold()], server="open")
         status.assert_called_once_with("vap", "vap-1")
-        self.assertEqual((deleted, listed), ([], []))
-        for call in set_metadata.call_args_list:
-            self.assertNotIn("bead_branches_cleaned", call.kwargs)
+        api.assert_not_called()
+        set_metadata.assert_not_called()
 
     def test_a_bead_closed_on_the_server_after_the_handoff_loses_them(self):
-        deleted, *_ = self.sweep([self.owner_hold(), self.sibling()], server="closed")
-        self.assertEqual(sorted(deleted), ["needs-owner/vap-1-run-a", "needs-owner/vap-1-run-b"])
+        deleted, *_ = self.sweep([self.owner_hold()], server="closed")
+        self.assertEqual(deleted, self.RECORDED.split())
 
-    def test_a_cleaned_bead_is_not_listed_again(self):
-        row = mirror("closed", completion_pr=4, bead_wip_cleaned="1", bead_branches_cleaned="1")
-        deleted, listed, _, status = self.sweep([row])
-        self.assertEqual((deleted, listed), ([], []))
+    def test_a_cleaned_bead_is_not_visited_again(self):
+        _, set_metadata, status, api = self.sweep([self.row(bead_branches_cleaned="1")])
+        api.assert_not_called()
         status.assert_not_called()
+        set_metadata.assert_not_called()
 
     def test_a_failed_delete_is_tolerated_and_not_marked(self):
-        row = mirror("closed", completion_pr=4, bead_wip_cleaned="1")
-        deleted, _, set_metadata, _ = self.sweep([row, self.sibling()], fail=("vap-1-run-a",))
+        deleted, set_metadata, _, _ = self.sweep([self.row()], fail=("run-a",))
         self.assertEqual(deleted, ["needs-owner/vap-1-run-b"])
         set_metadata.assert_not_called()
 
+    def test_an_already_gone_branch_counts_as_deleted(self):
+        err = scan.GiteaHTTPError("gone", 404)
+        with patch.object(scan, "gitea", side_effect=err):
+            self.assertTrue(scan.delete_needs_owner_branches("o/r", ["needs-owner/vap-1-a"], "t"))
+
     def test_an_unreachable_server_status_is_tolerated(self):
-        row = self.owner_hold()
-        with patch.object(scan.beads, "list_all", return_value=[row]), \
+        with patch.object(scan.beads, "list_all", return_value=[self.owner_hold()]), \
                 patch.object(scan.server_beads, "status", side_effect=RuntimeError("down")), \
                 patch.object(scan.recovery, "list_bead_wip_refs", return_value=[]), \
                 patch.object(scan, "gitea") as api, patch("builtins.print"):
             scan.clean_bead_leftovers("token")
         api.assert_not_called()
 
-    def test_a_requeued_bead_starts_with_nothing_cleaned(self):
+    def test_a_requeued_bead_may_clean_again_but_keeps_the_record(self):
         self.assertEqual(scan.FRESH_ATTEMPT_FIELDS["bead_branches_cleaned"], "")

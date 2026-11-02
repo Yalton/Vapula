@@ -2245,35 +2245,23 @@ def bead_finished_for_good(bead, metadata):
     return server_beads.status(database, bead_id) == "closed"
 
 
-def needs_owner_branches(repo, bead_id, token, rivals=()):
-    """The bead's needs-owner/<bead>-<run> branches on *repo*.
-
-    *rivals* are other beads' ids: needs-owner/vap-1-2-x belongs to vap-1-2,
-    not to vap-1 plus a run called "2-x".
-    """
-    prefix = f"needs-owner/{bead_id}-"
-    others = tuple(f"needs-owner/{other}-" for other in rivals if other.startswith(f"{bead_id}-"))
-    found = []
-    for page in range(1, MAX_BRANCH_PAGES + 1):
-        rows = gitea(f"/repos/{repo}/branches?limit=50&page={page}", token) or []
-        found += [row["name"] for row in rows
-                  if row.get("name", "").startswith(prefix) and not row["name"].startswith(others)]
-        if len(rows) < 50:
-            break
-    return found
+def recorded_needs_owner_branches(metadata):
+    """The needs-owner branches the scanner itself pushed for this bead, in push order."""
+    return str(metadata.get("needs_owner_branches") or "").split()
 
 
-MAX_BRANCH_PAGES = 40
-
-
-def delete_needs_owner_branches(repo, bead_id, token, rivals=()):
-    """Delete the bead's needs-owner branches; True only when none is left behind."""
+def delete_needs_owner_branches(repo, branches, token):
+    """Delete exactly the recorded *branches*; True only when none is left behind."""
     clean = True
-    for branch in needs_owner_branches(repo, bead_id, token, rivals):
+    for branch in branches:
         try:
             gitea(f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}", token, "DELETE")
         except ScanTimeout:
             raise
+        except GiteaHTTPError as exc:
+            if exc.status != 404:  # already gone counts as deleted
+                clean = False
+                print(f"  {repo}: could not delete {branch} ({one_line(exc, token)})", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 - one branch must not keep the rest
             clean = False
             print(f"  {repo}: could not delete {branch} ({one_line(exc, token)})", file=sys.stderr)
@@ -2288,10 +2276,7 @@ def clean_bead_leftovers(token):
     closed. Failures are logged, never raised, and retried next scan: a
     mirror is marked only after the remote confirmed.
     """
-    rows = beads.list_all()
-    sources = {bead_source(row.get("metadata") or {})[1] for row in rows
-               if bead_source(row.get("metadata") or {})}
-    for bead in rows:
+    for bead in beads.list_all():
         metadata = bead.get("metadata") or {}
         if not bead_work_over(metadata):
             continue
@@ -2311,8 +2296,10 @@ def clean_bead_leftovers(token):
         if metadata.get("bead_branches_cleaned"):
             continue
         try:
-            if bead_finished_for_good(bead, metadata) and delete_needs_owner_branches(
-                    metadata["repo"], source_id, token, sources):
+            recorded = recorded_needs_owner_branches(metadata)
+            if recorded and not bead_finished_for_good(bead, metadata):
+                continue
+            if delete_needs_owner_branches(metadata["repo"], recorded, token):
                 beads.set_metadata(bead["id"], bead_branches_cleaned="1")
         except ScanTimeout:
             raise
@@ -5721,6 +5708,10 @@ def hand_to_owner(bead, metadata, candidate, token):
                      + keep_needs_owner_aside(bead, workspace, run))
         else:
             where = f"The unfinished work is on branch {branch} ({sha[:12]}); it was not merged."
+            # Recorded so cleanup deletes exactly what was pushed, never a lookalike name.
+            recorded = recorded_needs_owner_branches(metadata)
+            beads.set_metadata(bead["id"], needs_owner_branches=" ".join([*recorded, branch]
+                                                                          if branch not in recorded else recorded))
     note = f"{metadata['needs_owner_question'].strip()}\n\n{where}"
     reason = "the agent found no safe assumption and needs the owner"
     beads.set_labels(bead["id"], stuck_labels(bead))
