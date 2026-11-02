@@ -5274,10 +5274,11 @@ class BeadIntakeTests(unittest.TestCase):
                budget=2, missing=(), released=True, created=("fleet-9",), pinned=None, used=None, mark=None,
                mark_by=None, stub=None, override=None):
         mark = mark or (("agent", pinned) if pinned else None)
-        marks = {"side_effect": lambda database, bead_id: mark_by(bead_id)} if mark_by else {"return_value": mark}
+        marks = ({"side_effect": lambda database, bead_id: (mark_by(bead_id), override)} if mark_by
+                 else {"return_value": (mark, override)})
         with patch.object(scan, "project_settings", return_value=settings or self.SETTINGS), \
-                patch.object(scan.server_beads, "handoff_mark", **marks), \
-                patch.object(scan.server_beads, "usage_override", return_value=override), \
+                patch.object(scan.server_beads, "handoff", **marks), \
+                patch.object(scan.server_beads, "usage_override", side_effect=AssertionError("a second walk")), \
                 patch.object(scan.server_beads, "reachable", return_value=reachable), \
                 patch.object(scan.server_beads, "stub", side_effect=stub), \
                 patch.object(scan.server_beads, "claim", side_effect=claims) as claim, \
@@ -6391,6 +6392,7 @@ class UsageLimitPauseTests(unittest.TestCase):
                 patch.object(scan.server_beads, "note") as note, \
                 patch.object(scan.server_beads, "set_metadata") as source_set, \
                 patch.object(scan.server_beads, "unset_metadata") as source_unset, \
+                patch.object(scan.server_beads, "usage_override", return_value=None), \
                 patch.object(scan.view_registry, "record_alert"), \
                 patch.object(scan, "save_usage_wip", side_effect=save) as retried, \
                 patch("builtins.print"):
@@ -6418,6 +6420,7 @@ class UsageLimitPauseTests(unittest.TestCase):
                 patch.object(scan.beads, "set_labels"), patch.object(scan.beads, "reopen"), \
                 patch.object(scan.server_beads, "note"), \
                 patch.object(scan.server_beads, "set_metadata", side_effect=RuntimeError("bd down")), \
+                patch.object(scan.server_beads, "usage_override", return_value=None), \
                 patch.object(scan.view_registry, "record_alert"), patch("builtins.print"):
             scan.wake_usage_waits(used, "token", now=NOW)
         written = self.written(set_metadata)
@@ -6440,6 +6443,12 @@ class UsageLimitPauseTests(unittest.TestCase):
         self.assertEqual(self.written(m.set_metadata)["usage_wait_mirrored"], "")
         m = self.wake([mirror(status="open")], {})
         m.source_unset.assert_not_called()
+
+    def test_a_closed_waiting_mirror_clears_the_source(self):
+        closed = usage_wait_bead(usage_wait_mirrored="x")
+        closed["status"] = "closed"
+        m = self.wake([closed], {})
+        m.source_unset.assert_called_once_with("vap", "vap-1", list(scan.SOURCE_USAGE_WAIT_KEYS))
 
     def test_giving_up_a_wait_clears_the_mirror(self):
         bead = usage_wait_bead(usage_wait_mirrored="x")
@@ -6976,7 +6985,7 @@ class GiveUpRequeueTests(unittest.TestCase):
             scan.project_bead_status("token")
             self.assertEqual(store["fleet-9"]["status"], "closed")
             server.reset_mock(return_value=False, side_effect=False)
-            server.handoff_mark.return_value = None
+            server.handoff.return_value = (None, None)
             self.assertEqual(scan.intake_repo_beads(["o/r"], "token", 1, {}), 1)
             # The requeued run is not given up again on the next projection.
             scan.project_bead_status("token")
@@ -8616,7 +8625,7 @@ class PinnedIntakeTests(unittest.TestCase):
         self.assertEqual(create.call_args.kwargs["labels"], ["tier:frontier", "agent:claude"])
 
     def test_a_failed_pin_lookup_hands_the_claim_back(self):
-        with patch.object(scan.server_beads, "handoff_mark", side_effect=RuntimeError("bd down")), \
+        with patch.object(scan.server_beads, "handoff", side_effect=RuntimeError("bd down")), \
                 patch.object(scan.server_beads, "claim", side_effect=[self.CLAIMED, None]), \
                 patch.object(scan.server_beads, "release", return_value=True) as release, \
                 patch.object(scan.server_beads, "reachable", return_value=True), \
@@ -8708,7 +8717,7 @@ class TeamIntakeTests(unittest.TestCase):
     def test_a_bead_marked_for_both_a_team_and_an_agent_goes_to_a_human(self):
         with patch.object(scan.server_beads, "note") as note, \
                 patch.object(scan.server_beads, "add_labels") as add_labels, \
-                patch.object(scan.server_beads, "handoff_mark",
+                patch.object(scan.server_beads, "handoff",
                              side_effect=scan.server_beads.MarkConflict("vap-1 is labelled both agent:x and team:y")), \
                 patch.object(scan.server_beads, "claim", side_effect=[BeadIntakeTests.CLAIMED, None]) as claim, \
                 patch.object(scan.server_beads, "release", return_value=True) as release, \
@@ -9262,21 +9271,112 @@ class ProjectUsageOverrideTests(unittest.TestCase):
                                  agent="claude", override="past-gate")
             set_labels.assert_not_called()
 
-    def test_an_override_lookup_failure_hands_the_claim_back(self):
-        with patch.object(scan.server_beads, "usage_override", side_effect=RuntimeError("bd down")), \
-                patch.object(scan.server_beads, "handoff_mark", return_value=("agent", "claude")), \
-                patch.object(scan.server_beads, "claim", side_effect=[BeadIntakeTests.CLAIMED, None]), \
-                patch.object(scan.server_beads, "release", return_value=True) as release, \
-                patch.object(scan.server_beads, "reachable", return_value=True), \
-                patch.object(scan.server_beads, "waiting", return_value=[]), \
-                patch.object(scan, "project_settings", return_value=BeadIntakeTests.SETTINGS), \
-                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
-                patch.object(scan.beads, "create") as create, \
-                patch.object(scan.usage, "unavailable_tiers", return_value=[]), \
-                patch("builtins.print"):
-            self.assertEqual(scan.intake_repo_beads(["o/r"], "token", 2, {}), 0)
-        create.assert_not_called()
-        self.assertEqual(release.call_args.args, ("vap", "vap-1", "usage override lookup failed"))
+    # Mirrors already in the queue take the project's current override before
+    # they are woken or claimed (review of vap-a2dx.6 slice B).
+    def refresh(self, rows, used, override=None, **patches):
+        override = {"side_effect": override} if isinstance(override, list) else {"return_value": override}
+        with patch.object(scan.beads, "list_all", return_value=rows), \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata"), patch.object(scan.beads, "reopen"), \
+                patch.object(scan.server_beads, "usage_override", **override) as walk, \
+                patch.object(scan.server_beads, "note"), patch.object(scan.server_beads, "set_metadata"), \
+                patch.object(scan.server_beads, "unset_metadata"), \
+                patch.object(scan.view_registry, "record_alert"), patch("builtins.print"):
+            scan.wake_usage_waits(used, "token", now=NOW)
+        return set_labels, walk
+
+    def queued(self, labels, status="open", source="vap-1", bead_id="fleet-9", **metadata):
+        row = mirror(status=status, **metadata)
+        row["id"], row["labels"] = bead_id, labels
+        row["metadata"]["source_bead"] = source
+        return row
+
+    def test_a_queued_mirror_takes_a_changed_override(self):
+        row = self.queued(["tier:frontier", "agent:claude", "usage:past-gate:claude"])
+        set_labels, walk = self.refresh([row], self.OVER, override="gated")
+        set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:claude", "usage:gated:claude"])
+        self.assertEqual(walk.call_args.args, ("vap", "vap-1"))
+        row = self.queued(["tier:frontier", "agent:claude", "usage:gated:claude"])
+        set_labels, _ = self.refresh([row], self.OVER, override=None)
+        set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:claude"])
+
+    def test_a_handed_off_mirror_loses_the_old_agents_override(self):
+        row = self.queued(["tier:frontier", "agent:claude", "usage:past-gate:codex"])
+        set_labels, _ = self.refresh([row], self.OVER, override="past-gate")
+        set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:claude", "usage:past-gate:claude"])
+
+    def test_a_usage_paused_mirror_wakes_under_the_new_override(self):
+        row = usage_wait_bead(usage_wait_until=scan._usage_iso(NOW - 1), usage_wait_noted="x")
+        row["labels"].append("usage:past-gate:claude")
+        set_labels, _ = self.refresh([row], self.OVER, override="gated")
+        # Gated: claude at 85% stays paused; only the label is rewritten.
+        set_labels.assert_called_once_with(
+            "fleet-9", ["tier:frontier", "agent:claude", scan.USAGE_WAIT_LABEL, "usage:gated:claude"])
+
+    def test_the_walk_is_shared_per_scan_and_skipped_when_no_agent_is_gated(self):
+        rows = [self.queued(["tier:frontier", "agent:claude"]),
+                self.queued(["tier:frontier", "agent:claude"], bead_id="fleet-10", source="vap-2")]
+        _, walk = self.refresh(rows, self.OVER)
+        self.assertEqual(walk.call_count, 2)
+        first, second = (c.kwargs["rows"] for c in walk.call_args_list)
+        self.assertIs(first, second)
+        _, walk = self.refresh(rows, self.FREE)
+        walk.assert_not_called()
+
+    def test_running_unpinned_or_local_mirrors_are_not_walked(self):
+        rows = [self.queued(["tier:frontier", "agent:claude"], status="in_progress"),
+                self.queued(["tier:frontier"], bead_id="fleet-10"),
+                self.queued(["tier:local", "agent:local"], bead_id="fleet-11"),
+                {**self.queued(["tier:frontier", "agent:claude"], bead_id="fleet-12"), "metadata": {"issue": 3}}]
+        _, walk = self.refresh(rows, self.OVER)
+        walk.assert_not_called()
+
+    def test_a_failed_walk_keeps_the_label_and_the_scan(self):
+        rows = [self.queued(["tier:frontier", "agent:claude", "usage:past-gate:claude"]),
+                self.queued(["tier:frontier", "agent:claude"], bead_id="fleet-10", source="vap-2")]
+        set_labels, walk = self.refresh(rows, self.OVER, override=[RuntimeError("bd down"), "gated"])
+        set_labels.assert_called_once_with("fleet-10", ["tier:frontier", "agent:claude", "usage:gated:claude"])
+
+    # An auto agent's bead that must avoid a provider is held by label when that
+    # provider is the only one its pass could use, never claimed and handed back.
+    def avoiding(self, provider="claude", until=NOW + 3600, agent="frontier"):
+        return self.queued(["tier:frontier", f"agent:{agent}"], usage_avoid_provider=provider,
+                           usage_avoid_until=scan._usage_iso(until))
+
+    def test_an_avoided_provider_is_labelled_until_its_window_resets(self):
+        set_labels, _ = self.refresh([self.avoiding()], self.FREE)
+        set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:frontier", "usage-avoid:claude:frontier"])
+        row = self.avoiding(until=NOW - 1)
+        row["labels"].append("usage-avoid:claude:frontier")
+        set_labels, _ = self.refresh([row], self.FREE)
+        set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:frontier"])
+        set_labels, _ = self.refresh([self.avoiding(agent="claude")], self.FREE)
+        set_labels.assert_not_called()  # a claude pin never switches provider
+
+    def test_a_resumed_auto_bead_is_labelled_with_its_avoided_provider(self):
+        used = {"claude": {"five_hour": 100, "seven_day": 30, "resets_at": {"five_hour": NOW + 3600}},
+                "codex": {"seven_day": 10}}
+        row = usage_wait_bead(agent="frontier", usage_wait_provider="claude",
+                              usage_wait_until=scan._usage_iso(NOW - 1), usage_wait_noted="x")
+        set_labels, _ = self.refresh([row], used)
+        self.assertEqual(set_labels.call_args.args,
+                         ("fleet-9", ["tier:frontier", "agent:frontier", "usage-avoid:claude:frontier"]))
+
+    def test_passes_hold_beads_that_avoid_the_only_provider_left(self):
+        only_claude = {"claude": {"five_hour": 85, "seven_day": 85}, "codex": {"seven_day": 100}}
+        with patch.object(scan.beads, "ready_claim", return_value=None) as claim, patch("builtins.print"):
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=only_claude)
+        last = claim.call_args_list[-1].kwargs
+        self.assertEqual(last["label_pattern"], "usage:past-gate:*")
+        self.assertIn("usage-avoid:claude:frontier", last["exclude_labels"])
+        self.assertNotIn("usage-avoid:claude:frontier", claim.call_args_list[0].kwargs["exclude_labels"])
+        under = {"claude": {"five_hour": 10, "seven_day": 10}, "codex": {"seven_day": 90}}
+        with patch.object(scan.beads, "ready_claim", return_value=None) as claim, patch("builtins.print"):
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=under)
+        self.assertIn("usage-avoid:claude:frontier", claim.call_args_list[0].kwargs["exclude_labels"])
+        with patch.object(scan.beads, "ready_claim", return_value=None) as claim, patch("builtins.print"):
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=self.FREE)
+        self.assertNotIn("usage-avoid:claude:frontier", claim.call_args_list[0].kwargs["exclude_labels"])
 
 
 class SurfacedRefusalTests(unittest.TestCase):

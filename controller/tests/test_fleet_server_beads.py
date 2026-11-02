@@ -2450,6 +2450,41 @@ class UsageOverrideTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "cannot read vap-gone"):
             self.override({"vap-2": {"id": "vap-2", "parent": "vap-gone"}}, "vap-2")
 
+    def test_a_shared_cache_reads_each_bead_once(self):
+        rows = {"vap-1.1": {"id": "vap-1.1", "parent": "vap-1"}, "vap-1.2": {"id": "vap-1.2", "parent": "vap-1"},
+                "vap-1": {"id": "vap-1", "labels": ["usage:gated"]}}
+        cache = {}
+        with patch.object(server_beads, "show", side_effect=lambda database, i: rows.get(i)) as show:
+            self.assertEqual(server_beads.usage_override("vap", "vap-1.1", rows=cache), "gated")
+            self.assertEqual(server_beads.usage_override("vap", "vap-1.2", rows=cache), "gated")
+        self.assertEqual(show.call_count, 3)
+
+    def handoff(self, rows, bead_id):
+        with patch.object(server_beads, "show", side_effect=lambda database, i: rows.get(i)) as show:
+            return server_beads.handoff("vap", bead_id), show.call_count
+
+    def test_one_walk_finds_the_pin_and_the_override(self):
+        rows = {"vap-1.2": {"id": "vap-1.2", "labels": ["usage:gated"], "parent": "vap-1"},
+                "vap-1": {"id": "vap-1", "labels": ["agent:forge", "usage:past-gate"]}}
+        self.assertEqual(self.handoff(rows, "vap-1.2"), ((("agent", "forge"), "gated"), 2))
+        rows["vap-1.2"]["labels"] = ["agent:clio"]
+        self.assertEqual(self.handoff(rows, "vap-1.2"), ((("agent", "clio"), "past-gate"), 2))
+        rows["vap-1.2"]["labels"] = ["agent:clio", "usage:past-gate"]
+        self.assertEqual(self.handoff(rows, "vap-1.2"), ((("agent", "clio"), "past-gate"), 1))
+
+    def test_the_walk_keeps_the_pin_rules(self):
+        self.assertEqual(self.handoff({"vap-1": {"id": "vap-1"}}, "vap-1"), ((None, None), 1))
+        rows = {"vap-1.1": {"id": "vap-1.1", "labels": ["team:reporting"], "parent": "vap-1"},
+                "vap-1": {"id": "vap-1", "labels": ["usage:gated"]}}
+        self.assertEqual(self.handoff(rows, "vap-1.1"), ((("team", "reporting"), None), 1))
+        chain = {f"b{i}": {"id": f"b{i}", "parent": f"b{i + 1}"} for i in range(20)}
+        with self.assertRaisesRegex(RuntimeError, "more than 8 parents"):
+            self.handoff(chain, "b0")
+        chain["b0"]["labels"] = ["agent:forge"]
+        self.assertEqual(self.handoff(chain, "b0"), ((("agent", "forge"), None), server_beads.PIN_DEPTH))
+        with self.assertRaises(server_beads.MarkConflict):
+            self.handoff({"vap-1": {"id": "vap-1", "labels": ["agent:a", "team:b"]}}, "vap-1")
+
 
 class ProjectRunLabelTests(ServerBeadsTestCase):
     def test_plan_pending_and_held_beads_are_never_claimed(self):

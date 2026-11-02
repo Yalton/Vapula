@@ -321,6 +321,60 @@ def team_label(labels):
     return None
 
 
+def _read(database, bead_id, rows):
+    """show(), through *rows* ({(database, id): record}) when the caller shares one."""
+    if rows is None:
+        return show(database, bead_id)
+    key = (database, bead_id)
+    if key not in rows:
+        rows[key] = show(database, bead_id)
+    return rows[key]
+
+
+def _override_of(database, bead_id, labels):
+    found = override_label(labels)
+    if found and PAST_GATE_LABEL in labels and GATED_LABEL in labels:
+        print(f"  {database}/{bead_id} has both {PAST_GATE_LABEL} and {GATED_LABEL}; treating as gated")
+    return found
+
+
+def handoff(database, bead_id, rows=None):
+    """(mark, override) from one walk up *bead_id*'s parents.
+
+    mark is handoff_mark's: ("agent", id), ("team", name) or None, with its
+    errors (a bead that cannot be read or a chain deeper than PIN_DEPTH while
+    no mark is found; MarkConflict). override is usage_override's for an
+    agent's pin or an unmarked bead; a team's beads never need one, so the
+    walk stops at the team mark.
+    """
+    mark = override = None
+    seen = set()
+    while bead_id and bead_id not in seen:
+        if len(seen) >= PIN_DEPTH:
+            if mark is None:
+                raise RuntimeError(f"more than {PIN_DEPTH} parents above the bead; pin unknown")
+            break
+        seen.add(bead_id)
+        record = _read(database, bead_id, rows)
+        if record is None:
+            raise RuntimeError(f"cannot read {bead_id} to look for an agent pin")
+        labels = record.get("labels") or []
+        if mark is None:
+            agent, team = agent_label(labels), team_label(labels)
+            if agent and team:
+                raise MarkConflict(f"{bead_id} is labelled both agent:{agent} and team:{team}")
+            if team:
+                return ("team", team), None
+            if agent:
+                mark = "agent", agent
+        if override is None:
+            override = _override_of(database, bead_id, labels)
+        if mark is not None and override is not None:
+            break
+        bead_id = record.get("parent")
+    return mark, override
+
+
 def handoff_mark(database, bead_id):
     """("agent", id), ("team", name) or None: the mark on *bead_id*, else on
     its nearest marked ancestor (a child inherits its epic's mark).
@@ -357,26 +411,24 @@ def override_label(labels):
     return PAST_GATE if found else None
 
 
-def usage_override(database, bead_id):
+def usage_override(database, bead_id, rows=None):
     """"past-gate", "gated" or None: the usage override on *bead_id*, else on
     its nearest ancestor that has one.
 
     Both labels on one bead count as gated and are reported, never raised: a
     labelling slip must not stall dispatch. A chain deeper than PIN_DEPTH or a
     cycle means no override (the agent's own setting). A bead on the way up
-    that cannot be read raises, as for a pin.
+    that cannot be read raises, as for a pin. *rows* is a cache shared across
+    walks, so beads under one epic read it once.
     """
     seen = set()
     while bead_id and bead_id not in seen and len(seen) < PIN_DEPTH:
         seen.add(bead_id)
-        record = show(database, bead_id)
+        record = _read(database, bead_id, rows)
         if record is None:
             raise RuntimeError(f"cannot read {bead_id} to look for a usage override")
-        labels = record.get("labels") or []
-        found = override_label(labels)
+        found = _override_of(database, bead_id, record.get("labels") or [])
         if found:
-            if PAST_GATE_LABEL in labels and GATED_LABEL in labels:
-                print(f"  {database}/{bead_id} has both {PAST_GATE_LABEL} and {GATED_LABEL}; treating as gated")
             return found
         bead_id = record.get("parent")
     return None
