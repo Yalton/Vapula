@@ -269,8 +269,12 @@ def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url:
 
 
 def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
-            source: str | None = None) -> tuple[Path, str]:
-    """Controller-only clone; the worker sees a usable repo with no credential."""
+            source: str | None = None, fetch_ref: str | None = None) -> tuple[Path, str]:
+    """Controller-only clone; the worker sees a usable repo with no credential.
+
+    *fetch_ref* names a ref outside the default refspec (a WIP ref) to fetch
+    from origin first, so a *source* SHA that only it reaches can be checked out.
+    """
     workspace = Path(workdir)
     if workspace.exists():
         try:
@@ -298,6 +302,8 @@ def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
     # SHA and must retain that exact source instead.
     if source and not source.startswith("origin/") and not all(char in "0123456789abcdef" for char in source.lower()):
         source_ref = f"origin/{source}"
+    if fetch_ref is not None:
+        _git(workspace, "fetch", "origin", fetch_ref, token=token, remote_url=clean_url)
     _git(workspace, "checkout", "-B", branch, source_ref)
     with (workspace / ".git" / "info" / "exclude").open("a") as exclude:
         exclude.write(f"\n/{TOOL_CACHE}/\n")

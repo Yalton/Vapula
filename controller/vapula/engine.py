@@ -708,7 +708,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         self.store.update_attempt(attempt_id, container=name)
         carried = None
         try:
-            if quota_source is not None:
+            paused = (self._paused_with_wip(quota_source)
+                      if usage_resume and not Path(quota_source["workspace"]).is_dir() else None)
+            if paused is not None:
+                # The paused checkout is gone from this machine; its work was pushed to a WIP ref.
+                recovery.prepare(workdir, self.git.clone_url(repo), branch, token=self.token,
+                                 source=paused["wip_sha"],
+                                 fetch_ref=recovery.wip_ref(thread["id"], paused["id"]))
+                starting_sha = paused["starting_sha"]
+            elif quota_source is not None:
                 if not Path(quota_source["workspace"]).is_dir():
                     raise RuntimeError("quota handoff workspace is missing")
                 recovery.import_candidate(quota_source["workspace"], workdir, clone, branch,
@@ -793,6 +801,16 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                                            "previous run instead of starting over."}],
                                   bead_seq=n, series=thread["followups"])
         self.store.set_state(thread["id"], "running")
+
+    def _paused_with_wip(self, attempt):
+        """The attempt, or its nearest continuation ancestor, whose paused work was pushed to a WIP ref."""
+        seen = set()
+        while attempt is not None and attempt["id"] not in seen:
+            if attempt["wip_sha"]:
+                return attempt
+            seen.add(attempt["id"])
+            attempt = self.store.attempt(attempt["continuation_of"]) if attempt["continuation_of"] else None
+        return None
 
     def _carry_over(self, thread, n, workdir, clone, branch):
         """Import the newest unpublished work of this series and bead into *workdir*.

@@ -643,6 +643,27 @@ class RecoveryTests(unittest.TestCase):
             recovery.save_wip(workspace, recovery.wip_ref("t1", 7), "wip",
                               token="tok", remote_url=missing)
 
+    def test_prepare_from_wip_ref(self):
+        workspace, bare = self._wip_workspace()
+        (workspace / "paused.txt").write_text("half done\n")
+        ref = recovery.wip_ref("t", 1)
+        sha = recovery.save_wip(workspace, ref, "wip: paused", token="tok", remote_url=str(bare))
+        resumed, head = recovery.prepare(Path(self.tempdir.name) / "resumed", str(bare), "fix/issue-1",
+                                         token="tok", source=sha, fetch_ref=ref)
+        self.assertEqual(head, sha)
+        branch = subprocess.run(["git", "-C", str(resumed), "symbolic-ref", "--short", "HEAD"],
+                                check=True, text=True, capture_output=True).stdout.strip()
+        self.assertEqual(branch, "fix/issue-1")
+        self.assertEqual((resumed / "paused.txt").read_text(), "half done\n")
+
+    def test_prepare_without_fetch_ref_cannot_reach_a_wip_only_commit(self):
+        workspace, bare = self._wip_workspace()
+        (workspace / "paused.txt").write_text("half done\n")
+        sha = recovery.save_wip(workspace, recovery.wip_ref("t", 1), "wip", token="tok", remote_url=str(bare))
+        with self.assertRaises(subprocess.CalledProcessError):
+            recovery.prepare(Path(self.tempdir.name) / "resumed", str(bare), "fix/issue-1",
+                             token="tok", source=sha)
+
     @needs_worker_image
     def test_verifier_never_inherits_controller_token(self):
         candidate = recovery.Candidate(self.repo, "head", True, "candidate")

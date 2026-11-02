@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -12,11 +13,12 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+from fleet import recovery
 from fleet.isolation import Worker
 from vapula import capacity, engine
 from vapula.config import Contact
 from settings_fixture import EngineConfig
-from test_vapula_engine_beads import BeadFixture
+from test_vapula_engine_beads import BeadFixture, git
 from vapula.store import Store, now
 
 CODEX = Contact("codex", "Codex", "frontier", "codex", ("direct",))
@@ -232,6 +234,56 @@ class UsageWaitTests(unittest.TestCase):
         self.assertEqual(self.store.attempt(aid)["status"], "continued")
         self.assertEqual(self.store.thread(tid)["state"], "running")
 
+    def resume_without_workspace(self, tid):
+        """Let a paused thread whose workspace is gone reach its relaunch."""
+        self.cap.decide.return_value = ("codex", "")
+        self.eng.step(self.store.thread(tid))
+        self.assertEqual(self.store.thread(tid)["state"], "queued")
+        return self.launch(tid)
+
+    def test_resume_without_workspace_uses_wip_ref(self):
+        tid, aid = self.paused(iso(NOW - 60))
+        self.store.update_attempt(aid, wip_sha="abc")
+        shutil.rmtree(self.store.attempt(aid)["workspace"])
+        prep, imp, start = self.resume_without_workspace(tid)
+        imp.assert_not_called()
+        prep.assert_called_once()
+        self.assertEqual(prep.call_args.args[1], "https://g/o/r.git")
+        self.assertEqual(prep.call_args.kwargs["source"], "abc")
+        self.assertEqual(prep.call_args.kwargs["fetch_ref"], f"refs/vapula/wip/{tid}/{aid}")
+        current = self.store.current_attempt(tid)
+        self.assertEqual((current["provider"], current["continuation_of"], current["starting_sha"]),
+                         ("codex", aid, "sha0"))
+        self.assertIn("Continue where you left off", start.call_args.args[1])
+        self.assertEqual(self.store.attempt(aid)["status"], "continued")
+        self.assertEqual(self.store.thread(tid)["state"], "running")
+
+    def test_resume_of_a_restarted_child_uses_the_paused_ancestor_wip_ref(self):
+        tid, parent = self.paused(iso(NOW - 60))
+        shutil.rmtree(self.store.attempt(parent)["workspace"])
+        child = self.store.new_attempt(tid, f"direct/{tid}", str(Path(self.dir.name) / "gone-child"), "codex",
+                                       continuation_of=parent)
+        self.store.update_attempt(child, starting_sha="sha0", status="usage-wait", finished_at=now())
+        prep, imp, _ = self.resume_without_workspace(tid)
+        imp.assert_not_called()
+        self.assertEqual(prep.call_args.kwargs["source"], "wipsha")
+        self.assertEqual(prep.call_args.kwargs["fetch_ref"], f"refs/vapula/wip/{tid}/{parent}")
+        current = self.store.current_attempt(tid)
+        self.assertEqual((current["continuation_of"], current["starting_sha"]), (child, "sha0"))
+        self.assertEqual(self.store.attempt(child)["status"], "continued")
+
+    def test_resume_without_workspace_or_wip_sha_still_fails_the_launch(self):
+        tid, aid = self.paused(iso(NOW - 60))
+        self.store.update_attempt(aid, wip_sha="")
+        shutil.rmtree(self.store.attempt(aid)["workspace"])
+        prep, imp, start = self.resume_without_workspace(tid)
+        prep.assert_not_called()
+        imp.assert_not_called()
+        start.assert_not_called()
+        self.assertEqual(self.store.current_attempt(tid)["status"], "launch-failed")
+        self.assertIn("quota handoff workspace is missing", self.store.thread(tid)["reason"])
+        self.assertEqual(self.store.attempt(aid)["status"], "usage-wait")
+
     def test_usage_wait_still_blocked_reschedules(self):
         tid, _ = self.paused(iso(NOW - 60))
         self.cap.decide.return_value = (None, "codex at 7d 99%")
@@ -353,6 +405,44 @@ class BeadedUsageWaitTests(BeadFixture, unittest.TestCase):
         prompt = self.start.call_args.args[1]
         self.assertIn("add calc.add", prompt)
         self.assertTrue(prompt.endswith(engine.USAGE_CONTINUE), prompt[-300:])
+        self.assertEqual(self.store.attempt(first["id"])["status"], "continued")
+
+    def test_bead_resumes_from_origin_when_its_workspace_is_gone(self):
+        bare = self.root / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        git(self.repo, "push", "-q", str(bare), f"HEAD:refs/heads/{self.branch}")
+        self.git.clone_url.return_value = str(bare)
+        self.cap.decide.return_value = ("claude", "")
+        self.cap.blocked_until.return_value = time.time() + 3600
+        self.step()  # queued -> running bead 1
+        first = self.store.current_attempt(self.tid)
+        (Path(first["workspace"]) / "calc.py").write_text("partial implementation\n")
+        self.store.add_events(self.tid, [{"id": "limit-1", "type": "error",
+                                          "error": "You've hit your usage limit"}], bead_seq=1)
+        self.cap.decide.return_value = (None, "claude at 5h 100% / 7d 40% (gate 70%)")
+        with patch.object(engine.Engine, "_worker_outcome", return_value="ERROR"):
+            self.step()  # running -> usage-wait, work pushed to the WIP ref on origin
+        self.assertEqual(self.thread()["state"], "usage-wait", self.thread()["reason"])
+        wip_sha = self.store.attempt(first["id"])["wip_sha"]
+        ref = f"refs/vapula/wip/{self.tid}/{first['id']}"
+        self.assertEqual(git(bare, "rev-parse", ref), wip_sha)
+        shutil.rmtree(first["workspace"])  # the machine lost the paused checkout
+
+        self.eng.retry(self.tid)
+        self.cap.decide.return_value = ("claude", "")
+        self.step()  # usage-wait -> queued
+        calls = self.import_candidate.call_count
+        with patch("fleet.recovery.prepare", wraps=recovery.prepare) as prep:
+            self.step()  # queued -> running bead 1 again, from origin
+        self.assertEqual(self.thread()["state"], "running", self.thread()["reason"])
+        self.assertEqual(self.import_candidate.call_count, calls)
+        self.assertEqual(prep.call_args.kwargs["fetch_ref"], ref)
+        second = self.store.current_attempt(self.tid)
+        self.assertEqual((second["bead_seq"], second["continuation_of"], second["starting_sha"]),
+                         (1, first["id"], self.initial))
+        self.assertEqual((Path(second["workspace"]) / "calc.py").read_text(), "partial implementation\n")
+        self.assertEqual(git(second["workspace"], "rev-parse", "HEAD"), wip_sha)
+        self.assertTrue(self.start.call_args.args[1].endswith(engine.USAGE_CONTINUE))
         self.assertEqual(self.store.attempt(first["id"])["status"], "continued")
 
 
