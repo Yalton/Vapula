@@ -514,5 +514,137 @@ class BeadedUsageWaitTests(BeadFixture, unittest.TestCase):
         self.assertEqual(self.store.attempt(first["id"])["status"], "continued")
 
 
+def _prepared(workdir, *args, **kwargs):
+    """A stand-in for recovery.prepare that leaves a checkout on disk."""
+    (Path(workdir) / ".git").mkdir(parents=True, exist_ok=True)
+    return Path(workdir), "sha0"
+
+
+def _imported(source, dest, *args, **kwargs):
+    shutil.copytree(source, dest, dirs_exist_ok=True)
+    return MagicMock(workspace=Path(dest))
+
+
+class PlannerUsageWaitTests(unittest.TestCase):
+    """A beaded job's frontier planner pauses at a usage limit and plans again on the same provider."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+        self.store = Store(self.root / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.return_value = "https://g/o/r.git"
+        self.cap = MagicMock()
+        self.cap.decide.return_value = ("codex", "")
+        self.cap.blocked_until.return_value = RESET
+        self.now = NOW
+        mirror = MagicMock()
+        mirror.create_parent.return_value = "msg-p"
+        mirror.create_child.return_value = "msg-1"
+        self.eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T",
+                                 mirror=mirror, beads=True, clock=lambda: self.now)
+        self.tid = self.store.create_direct("codex", "o/r", "Make a calculator")
+        for target, kwargs in (("fleet.recovery.prepare", {"side_effect": _prepared}),
+                               ("fleet.recovery.import_candidate", {"side_effect": _imported}),
+                               ("fleet.recovery.save_wip", {"return_value": "wipsha"}),
+                               ("fleet.isolation.new_direct_name", {"return_value": NAME}),
+                               ("fleet.isolation.running_containers", {"return_value": set()}),
+                               ("fleet.isolation.reclaim_candidate", {}),
+                               ("fleet.launch.stop_and_revoke", {}),
+                               ("vapula.worker_events.fetch_events", {"return_value": []}),
+                               ("fleet.launch.start", {"return_value": (Worker(NAME, "http://e", "k", "c"), "")})):
+            patcher = patch(target, **kwargs)
+            setattr(self, target.rsplit(".", 1)[1], patcher.start())
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(self.eng, "_head", return_value="sha0")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def step(self, outcome=None):
+        with patch.object(engine.Engine, "_worker_outcome", return_value=outcome):
+            self.eng.step(self.store.thread(self.tid))
+
+    def thread(self):
+        return self.store.thread(self.tid)
+
+    def plan_until_limit(self):
+        """Start the codex planner, let it write a partial plan, then end it on a usage-limit error."""
+        self.step()  # queued -> planning
+        self.assertEqual(self.thread()["state"], "planning", self.thread()["reason"])
+        first = self.store.current_attempt(self.tid)
+        self.assertEqual((first["provider"], first["bead_seq"]), ("codex", 0))
+        Path(first["workspace"], ".fleet-plan.json").write_text('{"beads": [')
+        self.store.add_events(self.tid, [{"id": "planner-limit", "type": "error",
+                                          "error": "You've hit your usage limit"}])
+        self.cap.decide.return_value = (None, "codex at 5h 100% / 7d 40% (gate 70%)")
+        self.step("ERROR")
+        return first
+
+    def test_planner_limit_error_enters_usage_wait(self):
+        first = self.plan_until_limit()
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["resume_at"]), ("usage-wait", iso(RESET)), thread["reason"])
+        self.assertEqual((thread["bead_seq"], thread["planner"]), (0, ""))
+        self.assertIn("codex", thread["reason"])
+        attempt = self.store.attempt(first["id"])
+        self.assertEqual(attempt["status"], "usage-wait")
+        self.assertIsNotNone(attempt["finished_at"])
+        self.assertIsNone(self.store.plan(self.tid, 0) or None)
+
+    def test_planner_resumes_planning_at_reset_on_the_same_provider(self):
+        first = self.plan_until_limit()
+        self.step()  # before the reset: still waiting
+        self.assertEqual(self.thread()["state"], "usage-wait")
+        self.now = RESET + 1
+        self.cap.decide.return_value = ("codex", "")
+        self.cap.blocked_until.return_value = None
+        self.step()  # usage-wait -> queued
+        self.assertEqual(self.thread()["state"], "queued", self.thread()["reason"])
+        self.step()  # queued -> planning again
+        self.assertEqual(self.thread()["state"], "planning", self.thread()["reason"])
+        second = self.store.current_attempt(self.tid)
+        self.assertEqual((second["provider"], second["bead_seq"], second["continuation_of"]),
+                         ("codex", 0, first["id"]))
+        self.assertEqual(Path(second["workspace"], ".fleet-plan.json").read_text(), '{"beads": [')
+        args, kwargs = self.start.call_args
+        self.assertEqual(args[2], "codex")
+        self.assertTrue(kwargs["read_only"])
+        self.assertTrue(args[1].endswith(engine.USAGE_CONTINUE), args[1][-300:])
+        self.assertEqual(self.store.attempt(first["id"])["status"], "continued")
+
+    def test_repeated_suspicious_planner_pauses_stall(self):
+        for n in range(engine.USAGE_PAUSE_LIMIT):
+            self.cap.decide.return_value = ("codex", "")
+            self.cap.blocked_until.return_value = None
+            if n:
+                self.store.set_state(self.tid, "queued", "", resume_at="")
+            self.step()  # -> planning
+            self.store.add_events(self.tid, [{"id": f"planner-limit-{n}", "type": "error",
+                                              "error": "You've hit your usage limit"}])
+            self.step("ERROR")
+        thread = self.thread()
+        self.assertEqual(thread["state"], "stalled", thread["reason"])
+        self.assertIn("kept refusing", thread["reason"])
+
+    def test_local_fallback_planner_still_switches_to_local(self):
+        self.eng.cfg = EngineConfig((Contact("codex", "Codex", "frontier", "codex", ("direct",),
+                                             local_fallback=True),), ("o/r",), "x:y", 1)
+        self.step()
+        first = self.store.current_attempt(self.tid)
+        self.store.add_events(self.tid, [{"id": "planner-limit", "type": "error",
+                                          "error": "You've hit your usage limit"}])
+        self.cap.decide.return_value = ("local", "usage full")
+        self.step("ERROR")
+        self.assertEqual(self.store.attempt(first["id"])["status"], "quota-switch")
+        self.assertEqual(self.thread()["state"], "queued")
+        self.step()
+        second = self.store.current_attempt(self.tid)
+        self.assertEqual((second["provider"], second["continuation_of"]), ("local", first["id"]))
+        self.assertEqual(self.thread()["state"], "planning")
+        self.save_wip.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
