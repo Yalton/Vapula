@@ -1412,7 +1412,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         rows = self.store.pieces(job["id"])
         startable = self._startable(job, rows)
         limit = settings_doc.fleet.max_direct_workers
-        working = [p for p in pieces.active(rows) if not self._piece_paused(job, p)]
+        # A paused piece waiting for a reset holds no slot; one whose usage is back keeps its place in line.
+        working = [p for p in pieces.active(rows) if not self._piece_paused(job, p) or self._resume_ready(job, p)]
         free = min(team_rules.effective_parallel(team, limit) - len(working),
                    limit - self.e.running_count())
         for p in startable[:max(0, free)]:
@@ -1427,6 +1428,12 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         role = {"building": "builder", "reviewing": "piece-review"}.get(p["state"])
         prior = self._quota_prior(job, role, p["id"]) if role else None
         return prior is not None and prior["status"] == "usage-wait"
+
+    def _resume_ready(self, job, p):
+        """Whether the paused piece's usage has reset, so it resumes before a new piece starts."""
+        role = {"building": "builder", "reviewing": "piece-review"}[p["state"]]
+        agent = p["builder"] if role == "builder" else self._quota_prior(job, role, p["id"])["agent"]
+        return self._usage_ready(job, self._quota_prior(job, role, p["id"]), agent)[0] is not None
 
     def _startable(self, job, rows):
         team = Store.team(job)

@@ -294,6 +294,24 @@ class ReviewFollowUpTests(UsageCase):
         self.tick()
         self.assertIsNotNone(self.live("builder", "p2"))
 
+    def test_a_slot_freed_after_the_reset_goes_to_the_paused_piece_before_a_new_one(self):
+        self.store.set_team(self.job, dict(TEAM, max_parallel=1), ["o/r", "o/kit"])
+        self.plan(piece("p1", builder="codex"), piece("p2", builder="local"), piece("p3", builder="local"))
+        self.blocked["codex"] = time.time() + 3600
+        self.hit_limit("builder", "p1")
+        self.tick()
+        self.tick()
+        self.assertIsNotNone(self.live("builder", "p2"))
+        self.blocked["codex"] = None  # p1's reset has passed, but p2 holds the only slot
+        self.tick()
+        self.assertIsNone(self.live("builder", "p1"))
+        self.store.update_piece(self.job, "p2", failures=1)
+        self.finish("builder", "p2", status="ERROR")  # p2 gets stuck and frees its slot after p1's turn
+        self.tick()
+        self.assertIsNone(self.live("builder", "p3"))
+        self.tick()
+        self.assertIsNotNone(self.live("builder", "p1"))
+
 
 class LeadAndReviewPauseTests(UsageCase):
     def test_a_paused_lead_resumes_on_its_frontier_provider_not_local(self):
