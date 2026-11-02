@@ -9054,6 +9054,20 @@ class PinnedDispatchTests(unittest.TestCase):
         self.assertEqual(count, 1)
         reopen.assert_not_called()
 
+    def test_dry_run_previews_a_past_gate_pin_as_spawnable(self):
+        over = {"claude": {"five_hour": 85, "seven_day": 85}, "codex": {"seven_day": 85}}
+        self.allow_past_gate("claude")
+        pinned, plain = self.bead("claude", "frontier"), self.bead("local", "frontier")
+        plain["labels"] = ["tier:frontier"]
+        plain["id"], plain["metadata"] = "fleet-2", {**plain["metadata"], "issue": 2}
+        with patch.object(scan.beads, "ready", return_value=[pinned, plain]), \
+                patch.object(scan.beads, "list_all", return_value=[]), \
+                patch("builtins.print") as printed:
+            scan.dispatch("token", "bot", max_spawn=2, dry_run=True, used=over)
+        lines = [call.args[0] for call in printed.call_args_list if call.args]
+        self.assertEqual([line for line in lines if "would spawn" in line], ["  o/r#1: would spawn"])
+        self.assertEqual([line for line in lines if "held by" in line], ["  o/r#2: held by capacity/policy gate"])
+
     def test_usage_running_out_after_the_excludes_hands_the_claim_back(self):
         out = {"claude": {"five_hour": 99, "seven_day": 99}, "codex": {"seven_day": 10}}
         with patch.object(scan, "pins_without_usage", return_value=[]):

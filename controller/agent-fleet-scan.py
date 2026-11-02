@@ -3578,6 +3578,16 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL,
                   sync.WAITING_LABEL, sync.EDITED_LABEL, MAINTENANCE_WAIT_LABEL, TEAM_MIRROR_LABEL,
                   USAGE_WAIT_LABEL])
+    # A tier no default ticket agent takes is excluded above, but a bead pinned
+    # to its own agent never needs one (vap-hfi5): once the ordinary claims run
+    # dry, pinned beads are claimed again without those tiers' excludes.
+    # Likewise a gated frontier tier holds back only the default ticket agents:
+    # pins to an agent allowed past the gate run on (the pins out of usage stay
+    # excluded by their agent:<id> labels).
+    gated = set(missing)
+    if "tier:frontier" in blocked and pins_past_the_gate():
+        gated.add("tier:frontier")
+    pin_exclude = [label for label in exclude if label not in gated]
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
@@ -3597,9 +3607,13 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
             maintenance_held = (_is_maintenance_bead(bead) and
                                 (busy_maintenance is None or
                                  _maintenance_waits(bead, busy_maintenance, preferred)))
+            labels = bead.get("labels") or []
+            # The real dispatch claims a pinned bead in the pinned pass, which
+            # lifts the tiers a pin never needs: preview it the same way.
+            held_by = (pin_exclude if any(label.startswith(server_beads.AGENT_LABEL) for label in labels)
+                       else exclude)
             if (maintenance_held or
-                    any(label != MAINTENANCE_WAIT_LABEL and label in exclude
-                        for label in bead.get("labels") or [])
+                    any(label != MAINTENANCE_WAIT_LABEL and label in held_by for label in labels)
                     or (blocked and not has_tier_label(bead)
                         and _held_tier(bead, blocked, token))):
                 print(f"  {work_name(metadata)}: held by capacity/policy gate")
@@ -3651,16 +3665,6 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         print(f"  maintenance concurrency gate failed ({one_line(exc, token)}); "
               "holding maintenance this scan", file=sys.stderr)
 
-    # A tier no default ticket agent takes is excluded above, but a bead pinned
-    # to its own agent never needs one (vap-hfi5): once the ordinary claims run
-    # dry, pinned beads are claimed again without those tiers' excludes.
-    # Likewise a gated frontier tier holds back only the default ticket agents:
-    # pins to an agent allowed past the gate run on (the pins out of usage stay
-    # excluded by their agent:<id> labels).
-    gated = set(missing)
-    if "tier:frontier" in blocked and pins_past_the_gate():
-        gated.add("tier:frontier")
-    pin_exclude = [label for label in exclude if label not in gated]
     pinned_pass = False
     spawned = 0
     while spawned < max_spawn:
