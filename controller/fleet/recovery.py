@@ -364,6 +364,33 @@ def save_wip(workspace: Path, ref: str, message: str, *, token: str, remote_url:
     return sha
 
 
+def delete_wip_refs(remote_url: str, refs, *, token: str) -> None:
+    """Delete WIP *refs* on *remote_url* in one push; refs already gone count as deleted.
+
+    Raises RuntimeError when the remote refuses and any of the refs is still there.
+    """
+    refs = list(dict.fromkeys(refs))
+    if not refs:
+        return
+    stray = [ref for ref in refs if not ref.startswith("refs/vapula/wip/")]
+    if stray:
+        raise ValueError(f"not a WIP ref: {stray[0]}")
+    with tempfile.TemporaryDirectory(prefix="vapula-wip-") as scratch:
+        workspace = Path(scratch)
+        _git(workspace, "init", "-q")  # git push needs a repository, not its objects
+        result = _git(workspace, "push", remote_url, *(f":{ref}" for ref in refs),
+                      check=False, token=token, remote_url=remote_url)
+        if result.returncode == 0:
+            return
+        # Some git versions refuse a delete of a ref the remote does not have; the
+        # others were still deleted. Ask the remote what is left before reporting.
+        listed = _git(workspace, "ls-remote", remote_url, *refs,
+                      check=False, token=token, remote_url=remote_url)
+        if listed.returncode == 0 and not listed.stdout.strip():
+            return
+    raise RuntimeError(f"could not delete WIP refs on the remote: {result.stderr.strip()}")
+
+
 def _stage_evidence(workspace: Path) -> None:
     if (workspace / evidence.ROOT).is_dir():
         # The controller produced this tree after verification. Keep it even
