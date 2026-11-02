@@ -6,6 +6,7 @@ file. Server I/O lives in fleet/server_beads.py.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,9 @@ LEARNED_FILE = ".fleet-learned.txt"
 MAX_LEARNED_LINES = 3
 MAX_LEARNED_CHARS = 300
 MAX_LEARNED_BYTES = 8192
+# The worker's "no safe assumption exists" note: the controller keeps the work on
+# needs_owner_branch, never merges it, and hands the bead to the owner (vap-a2dx.5).
+NEEDS_OWNER_FILE = ".fleet-needs-owner.md"
 
 _ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 _BRANCH = re.compile(rf"bead/({_ID})")
@@ -29,6 +33,28 @@ def external_ref(repo, bead_id):
 
 def branch_name(bead_id):
     return f"bead/{bead_id}"
+
+
+def needs_owner_branch(bead_id, run):
+    """Where one run's unmerged work waits for the owner's answer: outside bead/,
+    so nothing the controller does with bead branches touches it, and one branch
+    per worker run, so a later stop never overwrites an earlier one."""
+    return f"needs-owner/{bead_id}-{run_ref_part(run)}"
+
+
+def run_ref_part(run):
+    """*run* as a short name that is always a valid ref component and file name:
+    at most 24 of [A-Za-z0-9._-], no "..", never starting with . or - nor ending
+    with ., - or .lock; a short hash of *run* when nothing usable is left."""
+    part = re.sub(r"\.{2,}", ".", re.sub(r"[^A-Za-z0-9._-]+", "-", str(run)))[:24]
+    while True:
+        trimmed = part.strip(".-")
+        if trimmed.endswith(".lock"):
+            trimmed = trimmed[:-len(".lock")]
+        if trimmed == part:
+            break
+        part = trimmed
+    return part or "run-" + hashlib.sha256(str(run).encode()).hexdigest()[:8]
 
 
 def pr_body(bead_id):

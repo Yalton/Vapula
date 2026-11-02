@@ -132,6 +132,11 @@ def inspect_trusted(workdir: str | Path) -> Candidate | None:
     return Candidate(workspace, head, True, "candidate changes found")
 
 
+def tracked(workdir: str | Path, sha: str, name: str) -> bool:
+    """Whether *name* is in commit *sha* of a controller-owned checkout."""
+    return _git(Path(workdir), "cat-file", "-e", f"{sha}:{name}", check=False).returncode == 0
+
+
 def _generated_artifact(name: str) -> bool:
     parts = Path(name).parts
     return (any(part == "__pycache__" or part.endswith(".egg-info") for part in parts)
