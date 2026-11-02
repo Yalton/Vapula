@@ -3947,7 +3947,7 @@ FRESH_ATTEMPT_FIELDS = {
     "learned": "", "completion_pr": "", "conflict_attempts": 0, "merge_conflict_sha": "",
     "recovery_result": "", "stuck_reason": "", "conflict_finalize_failures": 0,
     "verify_infra_failures": 0, "candidate_commit": "", "publication_state": "",
-    "merge_commit_sha": "", "bead_needs_owner": "", "needs_owner_question": "",
+    "merge_commit_sha": "", "bead_needs_owner": "", "needs_owner_question": "", "needs_owner_kept": "",
     **{attempts_key(t): 0 for t in project.TIERS}}
 
 
@@ -5008,6 +5008,11 @@ def pull_request_payload(metadata, branch, base):
             text = (metadata.get(key) or "").strip().replace("<!--", "<!- -")
             if text:
                 body += f"\n\n{heading}:\n\n{maintenance_scenario.fence(text)}"
+    assumptions = ((metadata.get("issue_assumptions") or "").strip().replace("<!--", "<!- -")
+                   .replace("#", "#\u200b").replace("@", "@\u200b"))
+    if assumptions:
+        # Worker text, fenced and with references broken: it links, closes and mentions nothing.
+        body += f"\n\nThe agent's assumptions:\n\n{maintenance_scenario.fence(assumptions)}"
     if metadata.get("e2e_evidence"):
         body += "\n\n" + metadata["e2e_evidence"]
     if metadata.get("review_section"):
@@ -5153,9 +5158,15 @@ def project_one_bead_status(mirror, token):
         return
     if metadata.get("bead_assumptions"):
         # Before any close or hand-back: the note goes on while the fleet still holds the bead.
-        server_beads.note(database, bead_id, "The agent made these assumptions; the work went ahead "
-                                             f"with them:\n{metadata['bead_assumptions']}")
-        server_beads.add_labels(database, bead_id, [ASSUMED_LABEL])
+        # A crash before the clear repeats the note once; it never loses it.
+        if metadata.get("bead_needs_owner"):
+            # Nothing went ahead: the owner's answer decides, so no assumed flag either.
+            server_beads.note(database, bead_id, "The agent recorded these assumptions before it stopped "
+                                                 f"to ask the owner:\n{metadata['bead_assumptions']}")
+        else:
+            server_beads.note(database, bead_id, "The agent made these assumptions; the work went ahead "
+                                                 f"with them:\n{metadata['bead_assumptions']}")
+            server_beads.add_labels(database, bead_id, [ASSUMED_LABEL])
         beads.set_metadata(mirror["id"], bead_assumptions="")
     if mirror.get("status") == "closed" and metadata.get("completion_pr") and not metadata.get("bead_closed"):
         server_beads.close(database, bead_id, metadata.get("bead_pr_url")
@@ -5510,39 +5521,100 @@ def advance_retained_tier(bead, token):
     return True
 
 
-def hand_to_owner(bead, metadata, token):
+def take_worker_notes(bead, metadata, candidate, workspace, normal, review_fields):
+    """Take the worker's assumptions and needs-owner notes out of an imported candidate.
+
+    Only a note the repository does not track at the starting commit is the
+    worker's: a tracked file of that name is ordinary project content and stays.
+    Each note is read, saved on the mirror, and only then removed from both
+    checkouts, so a crash in between replays rather than losing it. Returns the
+    re-inspected candidate (None when the notes were its only change) and the
+    updated metadata.
+    """
+    if candidate is None:
+        return None, metadata
+    trusted = Path(candidate.workspace)
+    names = [name for name in (publication_review.ASSUMPTIONS, bead_work.NEEDS_OWNER_FILE)
+             if ((trusted / name).exists() or (trusted / name).is_symlink())
+             and not recovery.tracked(trusted, metadata["starting_sha"], name)]
+    if not names:
+        return candidate, metadata
+    assumptions = publication_review.read_note(trusted, publication_review.ASSUMPTIONS) \
+        if publication_review.ASSUMPTIONS in names else ""
+    question = publication_review.read_note(trusted, bead_work.NEEDS_OWNER_FILE) \
+        if bead_work.NEEDS_OWNER_FILE in names else ""
+    run = metadata.get(active_conversation_key(metadata)) or "run"
+    fields = {}
+    if assumptions:
+        if review_fields.get("review_enabled") == "yes":
+            review_fields["review_assumptions"] = assumptions
+        if not bead_source(metadata):
+            fields["issue_assumptions"] = assumptions  # pull_request_payload shows them
+        elif metadata.get("assumptions_run") != run:
+            # project_bead_status writes them to the source bead and flags it.
+            pending = "\n".join(part for part in (metadata.get("bead_assumptions"), assumptions) if part)
+            fields.update(bead_assumptions=pending[-BEAD_ASSUMPTIONS_LIMIT:], assumptions_run=run)
+    if question:
+        if normal and bead_source(metadata):
+            fields["needs_owner_question"] = question
+        else:
+            print(f"  {work_name(metadata)}: dropped its needs-owner question "
+                  f"({'a CI repair run' if bead_source(metadata) else 'not a bead run'}): "
+                  f"{one_line(question, '')[:200]}")
+    if fields:
+        beads.set_metadata(bead["id"], **fields)
+        metadata = {**metadata, **fields}
+    for name in names:
+        publication_review.remove_note(trusted, name)
+        publication_review.remove_note(workspace, name)
+    return recovery.inspect_trusted(trusted), metadata
+
+
+def keep_needs_owner_aside(bead, workspace, run):
+    """Move the only copy of unpushed needs-owner work out of the bead's checkout
+    path, which a requeued run would reset; say where it is."""
+    kept = f"{workspace}.needs-owner-{run}"
+    beads.set_metadata(bead["id"], needs_owner_kept=kept)  # first: a replay finds the move
+    try:
+        os.rename(workspace, kept)
+    except OSError as exc:
+        beads.set_metadata(bead["id"], needs_owner_kept=workspace)
+        return (f"it is on the fleet host at {workspace} but could not be moved aside ({exc}); "
+                "copy it before letting the fleet try again.")
+    return f"it is kept on the fleet host at {kept}."
+
+
+def hand_to_owner(bead, metadata, candidate, token):
     """Hand a bead whose agent found no safe assumption to the owner (vap-a2dx.5).
 
-    Its work is never verified, published or merged: whatever changed is pushed
-    to its needs-owner branch, without a pull request, and the projection labels
-    the source bead human (not fleet:failed) with the agent's question. The
-    run moves on; the bead's dependents stay blocked until the owner answers.
+    Its work is never verified, published or merged: a publishable change is
+    pushed to this run's needs-owner branch, without a pull request; one that
+    cannot be pushed, or that publication refuses, is moved aside on the fleet
+    host. The projection labels the source bead human (not fleet:failed) with
+    the agent's question. The run moves on; dependents stay blocked.
     """
     _, source_id = bead_source(metadata)
     workspace = metadata.get("candidate_workspace") or ""
-    branch = bead_work.needs_owner_branch(source_id)
-    controller_workspace = Path(workspace).with_name(Path(workspace).name + "-controller")
-    try:
-        candidate = recovery.import_candidate(
-            workspace, controller_workspace, repo_url(metadata["repo"]), metadata["candidate_branch"],
-            token=token, starting_sha=metadata["starting_sha"])
-        if candidate is None:
-            where = "The agent made no changes."
-        else:
+    run = re.sub(r"[^A-Za-z0-9._-]+", "-",
+                 str(metadata.get(active_conversation_key(metadata)) or "run")).strip("-.") or "run"
+    branch = bead_work.needs_owner_branch(source_id, run)
+    if candidate is None:
+        kept = metadata.get("needs_owner_kept")
+        where = (f"The unfinished work is kept on the fleet host at {kept}." if kept
+                 else "The agent made no changes.")
+    elif recovery.publication_rejected(candidate):
+        where = (f"The change was refused for publication ({one_line(candidate.detail, token)[:300]}); "
+                 + keep_needs_owner_aside(bead, workspace, run))
+    else:
+        try:
             sha = recovery.save_wip(Path(candidate.workspace), f"refs/heads/{branch}",
                                     f"Fleet: unfinished work on {source_id}, waiting for the owner",
                                     token=token, remote_url=repo_url(metadata["repo"]))
+        except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
+            where = (f"The unfinished work could not be pushed ({one_line(exc, token)[:300]}); "
+                     + keep_needs_owner_aside(bead, workspace, run))
+        else:
             where = f"The unfinished work is on branch {branch} ({sha[:12]}); it was not merged."
-    except (RuntimeError, subprocess.CalledProcessError, OSError, KeyError) as exc:
-        where = (f"The unfinished work could not be pushed ({one_line(exc, token)[:300]}); "
-                 f"it is kept on the fleet host at {workspace}.")
-    else:
-        if workspace and controller_workspace.exists():
-            try:
-                _remove_workspace(controller_workspace)
-            except (OSError, subprocess.CalledProcessError) as exc:
-                print(f"  {work_name(metadata)}: could not remove {controller_workspace} ({exc})",
-                      file=sys.stderr)
     note = f"{metadata['needs_owner_question'].strip()}\n\n{where}"
     reason = "the agent found no safe assumption and needs the owner"
     beads.set_labels(bead["id"], stuck_labels(bead))
@@ -5633,20 +5705,6 @@ def _finalize_terminal_candidate(bead, token):
         return True
     if int(metadata.get("usage_pauses") or 0):
         beads.set_metadata(bead["id"], usage_pauses=0)  # a run past the limit: the next refusal starts over
-    # Both notes are taken for every run, so neither is ever committed with the candidate.
-    assumptions = publication_review.take_assumptions(workspace)
-    if settings.get("publication_review"):
-        review_fields["review_assumptions"] = assumptions
-    question = publication_review.take_note(workspace, bead_work.NEEDS_OWNER_FILE)
-    if bead_source(metadata):
-        if assumptions:
-            # project_bead_status writes them to the source bead and flags it.
-            pending = "\n".join(part for part in (metadata.get("bead_assumptions"), assumptions) if part)
-            beads.set_metadata(bead["id"], bead_assumptions=pending[-BEAD_ASSUMPTIONS_LIMIT:])
-        if question and normal:
-            # Durable before any effect: a replay after a failure still hands the bead over.
-            beads.set_metadata(bead["id"], needs_owner_question=question)
-            metadata = {**metadata, "needs_owner_question": question}
 
     def repair(reason):
         queue_retained_repair(bead, token, reason)
@@ -5667,11 +5725,6 @@ def _finalize_terminal_candidate(bead, token):
             learned = bead_work.read_learned(workspace)
             if learned:
                 beads.set_metadata(bead["id"], learned=json.dumps(learned))
-            if normal and metadata.get("needs_owner_question"):
-                hand_to_owner(bead, metadata, token)
-                note_view_result(worker.container, "The agent needs the owner; the work was kept "
-                                 "unmerged and the bead handed back.", failed=True)
-                return True
         outcome = None
         if (owner_choice_bead(metadata) and not metadata.get("maintenance_users_lose")
                 and metadata.get(maintenance_choice.CHOICE_KEY) == maintenance_choice.REMOVE):
@@ -5734,6 +5787,12 @@ def _finalize_terminal_candidate(bead, token):
             workspace, controller_workspace, repo_url(metadata["repo"]), branch,
             token=token, starting_sha=metadata["starting_sha"],
         )
+        candidate, metadata = take_worker_notes(bead, metadata, candidate, workspace, normal, review_fields)
+        if normal and bead_source(metadata) and metadata.get("needs_owner_question"):
+            hand_to_owner(bead, metadata, candidate, token)
+            note_view_result(worker.container, "The agent needs the owner; the work was kept "
+                             "unmerged and the bead handed back.", failed=True)
+            return True
         if not candidate:
             if outcome and normal:
                 maintenance.post_assessment(metadata["repo"], metadata["issue"],

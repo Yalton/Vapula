@@ -34,10 +34,12 @@ def branch_name(bead_id):
     return f"bead/{bead_id}"
 
 
-def needs_owner_branch(bead_id):
-    """Where a bead's unmerged work waits for the owner's answer: outside bead/,
-    so nothing the controller does with bead branches ever touches it."""
-    return f"needs-owner/{bead_id}"
+def needs_owner_branch(bead_id, run):
+    """Where one run's unmerged work waits for the owner's answer: outside bead/,
+    so nothing the controller does with bead branches touches it, and one branch
+    per worker run, so a later stop never overwrites an earlier one."""
+    part = re.sub(r"[^A-Za-z0-9._-]+", "-", str(run)).strip("-.")[:24] or "run"
+    return f"needs-owner/{bead_id}-{part}"
 
 
 def pr_body(bead_id):

@@ -31,13 +31,17 @@ def take_assumptions(workspace: str | Path) -> str:
 
 
 def take_note(workspace: str | Path, name: str) -> str:
-    """Consume a worker note without following a link or blocking on a FIFO."""
+    """Consume a worker note: read it, then remove whatever sits at its path."""
+    text = read_note(workspace, name)
+    remove_note(workspace, name)
+    return text
+
+
+def read_note(workspace: str | Path, name: str) -> str:
+    """A worker note's text, without following a link or blocking on a FIFO;
+    anything but a regular file reads as no note."""
     path = Path(workspace) / name
     if path.is_symlink():
-        path.unlink()
-        return ""
-    if path.is_dir():
-        shutil.rmtree(path)
         return ""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -45,13 +49,19 @@ def take_note(workspace: str | Path, name: str) -> str:
         return ""
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            path.unlink(missing_ok=True)
             return ""
-        text = os.read(fd, 4_001).decode("utf-8", errors="replace")[:4_000]
+        return os.read(fd, 4_001).decode("utf-8", errors="replace")[:4_000].strip()
     finally:
         os.close(fd)
+
+
+def remove_note(workspace: str | Path, name: str) -> None:
+    """Remove whatever sits at a note's path; a link is removed, never its target."""
+    path = Path(workspace) / name
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
         path.unlink(missing_ok=True)
-    return text.strip()
 
 
 def diff(workspace: str | Path, base: str, head: str) -> str:

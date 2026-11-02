@@ -9559,16 +9559,37 @@ class ProjectRunFlagTests(unittest.TestCase):
         return merged
 
     @staticmethod
-    def running(directory, **extra):
-        return mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace=directory,
-                      candidate_branch="bead/vap-1", starting_sha="base", **worker_metadata(), **extra)
+    def git(directory, *args):
+        return subprocess.run(["git", "-C", str(directory), *args], check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def checkouts(self, root, base_files, worker_files):
+        """A controller clone at a base commit with the worker's files laid over it, and the worker checkout."""
+        trusted, workspace = Path(root, "trusted"), Path(root, "work")
+        trusted.mkdir()
+        workspace.mkdir()
+        self.git(trusted, "init", "-q")
+        for name, text in {"README.md": "x\n", **base_files}.items():
+            Path(trusted, name).write_text(text)
+            Path(workspace, name).write_text(text)
+        self.git(trusted, "add", "-A")
+        self.git(trusted, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        for name, text in worker_files.items():
+            Path(trusted, name).write_text(text)
+            Path(workspace, name).write_text(text)
+        return trusted, workspace, self.git(trusted, "rev-parse", "HEAD")
+
+    @staticmethod
+    def running(directory, base="base", **extra):
+        fields = {"phase": scan.PHASE_RUNNING, "attempt_kind": "normal", "candidate_workspace": str(directory),
+                  "candidate_branch": "bead/vap-1", "starting_sha": base,
+                  **worker_metadata(conversation="conv-7"), **extra}
+        return mirror(**fields)
 
     @contextmanager
-    def finalizing(self, candidate=None, settings=None, save=None, seen=None):
-        def import_candidate(workspace, *args, **kwargs):
-            if seen is not None:
-                seen["files"] = sorted(p.name for p in Path(workspace).iterdir())
-            return candidate
+    def finalizing(self, trusted=None, settings=None, save=None):
+        def import_candidate(*args, **kwargs):
+            return scan.recovery.inspect_trusted(trusted) if trusted else None
 
         with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
                 patch.object(scan.server_beads, "held", return_value=True), \
@@ -9577,52 +9598,111 @@ class ProjectRunFlagTests(unittest.TestCase):
                 patch.object(scan, "ingest_discoveries", return_value=[]), \
                 patch.object(scan, "project_settings", return_value=settings or {}), \
                 patch.object(scan.recovery, "import_candidate", side_effect=import_candidate), \
-                patch.object(scan.recovery, "save_wip", side_effect=save, return_value="ownersha") as saved, \
+                patch.object(scan.recovery, "save_wip", side_effect=save, return_value="ownersha0123456") as saved, \
                 patch.object(scan, "_remove_workspace"), \
                 patch.object(scan, "requeue_unchanged_normal_worker", return_value=True) as requeue, \
                 patch.object(scan, "queue_retained_repair") as repair, \
-                patch.object(scan, "verify_candidate") as verify, \
+                patch.object(scan, "verify_candidate", return_value=None) as verify, \
                 patch.object(scan.recovery, "commit") as commit, \
                 patch.object(scan.recovery, "push") as push, \
                 patch.object(scan, "gitea") as gitea, \
                 patch.object(scan.beads, "set_metadata") as set_metadata, \
                 patch.object(scan.beads, "set_labels") as set_labels, \
                 patch.object(scan, "note_view_result"), \
-                patch("builtins.print"):
+                patch("builtins.print") as printed:
             yield SimpleNamespace(saved=saved, requeue=requeue, repair=repair, verify=verify, commit=commit,
-                                  push=push, gitea=gitea, set_metadata=set_metadata, set_labels=set_labels)
+                                  push=push, gitea=gitea, set_metadata=set_metadata, set_labels=set_labels,
+                                  printed=printed)
+
+    def staged(self, trusted):
+        return self.git(trusted, "diff", "--cached", "--name-only").split()
 
     # 1. Assumptions are recorded on the source bead and never committed.
 
     def test_assumptions_never_reach_the_candidate_even_without_publication_review(self):
-        with tempfile.TemporaryDirectory() as directory:
-            Path(directory, ".fleet-assumptions.md").write_text("Used argparse, not click.\n")
-            Path(directory, "app.py").write_text("x = 1\n")
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {"app.py": "x = 1\n",
+                                                            ".fleet-assumptions.md": "Used argparse, not click.\n"})
+            with self.finalizing(trusted) as m:
+                scan.finalize_terminal_candidate(self.running(work, base), "token")
+            self.assertEqual(self.staged(trusted), ["app.py"])
+            self.assertFalse(Path(work, ".fleet-assumptions.md").exists())
+        m.verify.assert_called_once()
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["bead_assumptions"], "Used argparse, not click.")
+
+    def test_assumptions_are_saved_before_the_file_is_removed(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {"app.py": "x = 1\n",
+                                                            ".fleet-assumptions.md": "Guessed.\n"})
             seen = {}
-            with self.finalizing(seen=seen) as m:
-                scan.finalize_terminal_candidate(self.running(directory), "token")
-        self.assertEqual(seen["files"], ["app.py"])
-        self.assertEqual(self.written(m.set_metadata)["bead_assumptions"], "Used argparse, not click.")
+
+            def set_metadata(_, **fields):
+                if "bead_assumptions" in fields:
+                    seen["present"] = Path(trusted, ".fleet-assumptions.md").exists()
+
+            with self.finalizing(trusted) as m:
+                m.set_metadata.side_effect = set_metadata
+                scan.finalize_terminal_candidate(self.running(work, base), "token")
+        self.assertTrue(seen["present"])
+
+    def test_a_replayed_run_does_not_add_its_assumptions_twice(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {"app.py": "x = 1\n",
+                                                            ".fleet-assumptions.md": "Second.\n"})
+            with self.finalizing(trusted) as m:
+                scan.finalize_terminal_candidate(self.running(work, base, bead_assumptions="Second.",
+                                                              assumptions_run="conv-7"), "token")
+        self.assertNotIn("bead_assumptions", self.written(m.set_metadata))
 
     def test_assumptions_from_a_later_run_are_added_to_unwritten_ones(self):
-        with tempfile.TemporaryDirectory() as directory:
-            Path(directory, ".fleet-assumptions.md").write_text("Second.\n")
-            with self.finalizing() as m:
-                scan.finalize_terminal_candidate(self.running(directory, bead_assumptions="First."), "token")
-        self.assertEqual(self.written(m.set_metadata)["bead_assumptions"], "First.\nSecond.")
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {"app.py": "x = 1\n",
+                                                            ".fleet-assumptions.md": "Second.\n"})
+            with self.finalizing(trusted) as m:
+                scan.finalize_terminal_candidate(self.running(work, base, bead_assumptions="First."), "token")
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["bead_assumptions"], "First.\nSecond.")
+        self.assertEqual(written["assumptions_run"], "conv-7")
 
-    def test_an_issue_run_drops_its_assumptions_file_too(self):
-        with tempfile.TemporaryDirectory() as directory:
-            Path(directory, ".fleet-assumptions.md").write_text("Guessed.\n")
-            bead = self.running(directory)
+    def test_note_files_the_repository_tracks_are_left_alone(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(
+                root, {".fleet-assumptions.md": "Project notes.\n", ".fleet-needs-owner.md": "Docs.\n"},
+                {"app.py": "x = 1\n"})
+            with self.finalizing(trusted) as m:
+                scan.finalize_terminal_candidate(self.running(work, base), "token")
+            self.assertTrue(Path(trusted, ".fleet-assumptions.md").exists())
+            self.assertTrue(Path(trusted, ".fleet-needs-owner.md").exists())
+            self.assertTrue(Path(work, ".fleet-assumptions.md").exists())
+            self.assertTrue(Path(work, ".fleet-needs-owner.md").exists())
+            self.assertEqual(self.staged(trusted), ["app.py"])
+        written = self.written(m.set_metadata)
+        self.assertNotIn("bead_assumptions", written)
+        self.assertNotIn("needs_owner_question", written)
+        m.saved.assert_not_called()
+        m.verify.assert_called_once()
+
+    def test_an_issue_run_puts_its_assumptions_in_the_pull_request(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {"app.py": "x = 1\n",
+                                                            ".fleet-assumptions.md": "Guessed, see #3.\n"})
+            bead = self.running(work, base)
             bead["metadata"] = {k: v for k, v in bead["metadata"].items()
                                 if k not in ("source_bead", "source_database")}
             bead["metadata"]["issue"] = 4
-            seen = {}
-            with self.finalizing(seen=seen) as m:
+            with self.finalizing(trusted) as m:
                 scan.finalize_terminal_candidate(bead, "token")
-        self.assertEqual(seen["files"], [])
-        self.assertNotIn("bead_assumptions", self.written(m.set_metadata))
+            self.assertEqual(self.staged(trusted), ["app.py"])
+        written = self.written(m.set_metadata)
+        self.assertNotIn("bead_assumptions", written)
+        self.assertEqual(written["issue_assumptions"], "Guessed, see #3.")
+        body = scan.pull_request_payload({"repo": "o/r", "issue": 4, "issue_assumptions": "Guessed, see #3."},
+                                         "fix/issue-4", "integration")["body"]
+        self.assertTrue(body.startswith("Closes #4\n\n"))
+        self.assertIn("The agent's assumptions", body)
+        self.assertIn("Guessed, see", body)
+        self.assertNotIn("Guessed, see #3.", body)  # fenced: never a link
 
     def test_projection_notes_assumptions_and_flags_the_bead_without_blocking_it(self):
         server, set_metadata, close, _ = BeadStatusTests.project(self, [mirror(bead_assumptions="Used argparse.")])
@@ -9642,48 +9722,119 @@ class ProjectRunFlagTests(unittest.TestCase):
         names = [c[0] for c in server.method_calls if c[0] in ("note", "add_labels", "close")]
         self.assertEqual(names, ["note", "add_labels", "close"])
 
+    def test_assumptions_of_a_needs_owner_bead_are_noted_without_the_assumed_label(self):
+        row = mirror(status="in_progress", bead_give_up="the agent needs the owner",
+                     bead_needs_owner="Postgres or SQLite?", bead_assumptions="Used argparse.")
+        server, _, _, _ = BeadStatusTests.project(self, [row])
+        notes = [c.args[2] for c in server.note.call_args_list]
+        self.assertIn("before it stopped", notes[0])
+        self.assertNotIn("went ahead", notes[0])
+        server.add_labels.assert_called_once_with("vap", "vap-1", [scan.server_beads.HUMAN_LABEL])
+
     # 2. No safe assumption: the bead goes to the owner, its work is kept and never merged.
 
-    def test_needs_owner_keeps_the_work_on_a_branch_and_hands_the_bead_to_the_owner(self):
-        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
-        with tempfile.TemporaryDirectory() as directory:
-            Path(directory, scan.bead_work.NEEDS_OWNER_FILE).write_text("Postgres or SQLite? Nothing says.\n")
-            Path(directory, "app.py").write_text("x = 1\n")
+    def test_needs_owner_keeps_the_work_on_its_own_branch_and_hands_the_bead_to_the_owner(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {
+                "app.py": "x = 1\n", scan.bead_work.NEEDS_OWNER_FILE: "Postgres or SQLite? Nothing says.\n"})
             seen = {}
-            with self.finalizing(candidate=candidate, seen=seen) as m:
-                self.assertTrue(scan.finalize_terminal_candidate(self.running(directory), "token"))
-        self.assertNotIn(scan.bead_work.NEEDS_OWNER_FILE, seen["files"])
-        self.assertEqual(m.saved.call_args.args[1], "refs/heads/needs-owner/vap-1")
+
+            def save(workspace, *args, **kwargs):
+                seen["staged"] = self.staged(workspace)
+                return "ownersha0123456"
+
+            with self.finalizing(trusted, save=save) as m:
+                self.assertTrue(scan.finalize_terminal_candidate(self.running(work, base), "token"))
+            self.assertFalse(Path(work, scan.bead_work.NEEDS_OWNER_FILE).exists())
+        self.assertEqual(seen["staged"], ["app.py"])
+        self.assertEqual(m.saved.call_args.args[1], "refs/heads/needs-owner/vap-1-conv-7")
         for effect in (m.verify, m.commit, m.push, m.gitea, m.requeue, m.repair):
             effect.assert_not_called()
         written = self.written(m.set_metadata)
+        self.assertIn("Postgres or SQLite?", written["needs_owner_question"])
         self.assertIn("Postgres or SQLite?", written["bead_needs_owner"])
-        self.assertIn("needs-owner/vap-1", written["bead_needs_owner"])
+        self.assertIn("needs-owner/vap-1-conv-7", written["bead_needs_owner"])
         self.assertTrue(written["bead_give_up"])
         self.assertEqual(written["phase"], scan.PHASE_STUCK)
         self.assertIn(scan.STUCK_LABEL, m.set_labels.call_args.args[1])
 
+    def test_each_needs_owner_stop_gets_its_own_branch(self):
+        self.assertNotEqual(scan.bead_work.needs_owner_branch("vap-1", "conv-7"),
+                            scan.bead_work.needs_owner_branch("vap-1", "conv-8"))
+        self.assertEqual(scan.bead_work.needs_owner_branch("vap-1", "a/b c"), "needs-owner/vap-1-a-b-c")
+
+    def test_the_question_is_saved_before_the_file_is_removed(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {scan.bead_work.NEEDS_OWNER_FILE: "Which API?\n"})
+            seen = {}
+
+            def set_metadata(_, **fields):
+                if "needs_owner_question" in fields:
+                    seen["present"] = Path(work, scan.bead_work.NEEDS_OWNER_FILE).exists()
+
+            with self.finalizing(trusted) as m:
+                m.set_metadata.side_effect = set_metadata
+                scan.finalize_terminal_candidate(self.running(work, base), "token")
+        self.assertTrue(seen["present"])
+
     def test_needs_owner_without_changes_pushes_nothing(self):
-        with tempfile.TemporaryDirectory() as directory:
-            Path(directory, scan.bead_work.NEEDS_OWNER_FILE).write_text("Which API version?\n")
-            with self.finalizing(candidate=None) as m:
-                scan.finalize_terminal_candidate(self.running(directory), "token")
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {scan.bead_work.NEEDS_OWNER_FILE: "Which API?\n"})
+            with self.finalizing(trusted) as m:
+                scan.finalize_terminal_candidate(self.running(work, base), "token")
         m.saved.assert_not_called()
         m.requeue.assert_not_called()
         written = self.written(m.set_metadata)
-        self.assertIn("Which API version?", written["bead_needs_owner"])
+        self.assertIn("Which API?", written["bead_needs_owner"])
         self.assertIn("no changes", written["bead_needs_owner"])
 
-    def test_needs_owner_whose_push_fails_says_where_the_work_is(self):
-        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
-        with tempfile.TemporaryDirectory() as directory:
-            Path(directory, scan.bead_work.NEEDS_OWNER_FILE).write_text("Which API version?\n")
-            with self.finalizing(candidate=candidate, save=RuntimeError("push refused")) as m:
-                scan.finalize_terminal_candidate(self.running(directory), "token")
+    def test_needs_owner_whose_push_fails_moves_the_only_copy_aside(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {
+                "app.py": "x = 1\n", scan.bead_work.NEEDS_OWNER_FILE: "Which API?\n"})
+            with self.finalizing(trusted, save=RuntimeError("push refused")) as m:
+                scan.finalize_terminal_candidate(self.running(work, base), "token")
+            kept = Path(f"{work}.needs-owner-conv-7")
+            self.assertTrue(Path(kept, "app.py").exists())
+            self.assertFalse(work.exists())
         written = self.written(m.set_metadata)
         self.assertIn("push refused", written["bead_needs_owner"])
-        self.assertIn(directory, written["bead_needs_owner"])
+        self.assertIn(str(kept), written["bead_needs_owner"])
+        self.assertEqual(written["needs_owner_kept"], str(kept))
         self.assertTrue(written["bead_give_up"])
+
+    def test_a_refused_needs_owner_change_is_not_pushed_but_kept(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {
+                "app.py": "x = 1  \n", scan.bead_work.NEEDS_OWNER_FILE: "Which API?\n"})
+            with self.finalizing(trusted) as m:
+                scan.finalize_terminal_candidate(self.running(work, base), "token")
+        m.saved.assert_not_called()
+        written = self.written(m.set_metadata)
+        self.assertIn("refused", written["bead_needs_owner"])
+        self.assertIn("needs-owner-conv-7", written["bead_needs_owner"])
+
+    def test_a_replay_after_the_move_still_points_at_the_kept_copy(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.finalizing(None) as m:
+                scan.finalize_terminal_candidate(self.running(
+                    Path(root, "gone"), needs_owner_question="Which API?",
+                    needs_owner_kept="/projects/w.needs-owner-conv-7"), "token")
+        written = self.written(m.set_metadata)
+        self.assertIn("/projects/w.needs-owner-conv-7", written["bead_needs_owner"])
+        self.assertNotIn("no changes", written["bead_needs_owner"])
+
+    def test_a_ci_fix_run_drops_a_needs_owner_question_and_says_so(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {
+                "app.py": "x = 1\n", scan.bead_work.NEEDS_OWNER_FILE: "Which API?\n"})
+            bead = self.running(work, base, phase=scan.PHASE_CI_RUNNING, attempt_kind="ci")
+            with self.finalizing(trusted) as m:
+                scan.finalize_terminal_candidate(bead, "token")
+            self.assertEqual(self.staged(trusted), ["app.py"])
+        self.assertNotIn("needs_owner_question", self.written(m.set_metadata))
+        m.saved.assert_not_called()
+        self.assertIn("dropped its needs-owner question", str(m.printed.call_args_list))
 
     def test_projection_hands_a_needs_owner_bead_to_the_owner_with_human_only(self):
         row = mirror(status="in_progress", bead_give_up="the agent needs the owner",
@@ -9697,16 +9848,8 @@ class ProjectRunFlagTests(unittest.TestCase):
         close.assert_called_once_with("fleet-9")
 
     def test_a_requeued_needs_owner_bead_starts_fresh(self):
-        self.assertEqual(scan.FRESH_ATTEMPT_FIELDS["bead_needs_owner"], "")
-        self.assertEqual(scan.FRESH_ATTEMPT_FIELDS["needs_owner_question"], "")
-
-    def test_a_needs_owner_replay_uses_the_saved_question(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with self.finalizing(candidate=None) as m:
-                scan.finalize_terminal_candidate(self.running(directory, needs_owner_question="Which API?"),
-                                                 "token")
-        m.requeue.assert_not_called()
-        self.assertIn("Which API?", self.written(m.set_metadata)["bead_needs_owner"])
+        for key in ("bead_needs_owner", "needs_owner_question", "needs_owner_kept"):
+            self.assertEqual(scan.FRESH_ATTEMPT_FIELDS[key], "")
 
     def test_bead_prompt_explains_assumptions_and_needs_owner(self):
         prompt = scan.BEAD_WORKER_PROMPT
