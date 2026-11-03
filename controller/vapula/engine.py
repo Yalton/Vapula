@@ -172,6 +172,21 @@ def review_input_path(trusted):
     return trusted.parent / f"{trusted.name}.review-input.json"
 
 
+def review_contracts_path(trusted):
+    """The data contracts the latest publication review checked (vap-ec0r.8), by commit."""
+    trusted = Path(trusted)
+    return trusted.parent / f"{trusted.name}.review-contracts.json"
+
+
+def _review_contracts(trusted, sha):
+    """The PR line naming the contracts checked for *sha*, or ""."""
+    try:
+        saved = json.loads(_read_regular(review_contracts_path(trusted)) or "{}")
+    except ValueError:
+        return ""
+    return saved.get("summary", "") if isinstance(saved, dict) and saved.get("sha") == sha else ""
+
+
 def review_result_path(trusted, round_):
     trusted = Path(trusted)
     return trusted.parent / f"{trusted.name}.review-{round_}.json"
@@ -2101,7 +2116,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                            "risk": current["risk"], "risk_reasons": current["risk_reasons"]}
                 repair = "one repair attempted" if repair_attempt else ""
                 section = publication_review.section(sha, current["agent"], current["model"],
-                                                     verdict, repair)
+                                                     verdict, repair, _review_contracts(trusted, sha))
                 _write_private(body_path, publication_review.with_risk(body, current["risk"])
                                + "\n\n" + section)
             return True
@@ -2125,11 +2140,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     base = merged.stdout.strip()
             patch = publication_review.diff(trusted, base, builder["commit_sha"])
             changed = "\n".join(recovery.changed_files(trusted, base, builder["commit_sha"]))
+            contracts = publication_review.contracts_review(trusted, base, builder["commit_sha"], patch)
+            _write_private(review_contracts_path(trusted), json.dumps(
+                {"sha": builder["commit_sha"], "summary": contracts["summary"]}))
             text = publication_review.prompt(
                 intent=inputs.get("intent", ""), summary=inputs.get("summary", ""),
                 assumptions=inputs.get("assumptions", ""),
                 verification=inputs.get("verification", settings["verify_command"]),
-                changed=changed, patch=patch, sha=builder["commit_sha"])
+                changed=changed, patch=patch, sha=builder["commit_sha"],
+                contracts=contracts["prompt"])
             return self._publication_start(thread, builder, trusted, "publication-review",
                                            round_, text, settings)
         status = attempt["status"] if attempt["finished_at"] else self.worker_status(attempt)

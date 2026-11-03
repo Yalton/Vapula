@@ -2,18 +2,29 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 from pathlib import Path
 
+from fleet import project
 from vapula import review
 
 ASSUMPTIONS = ".fleet-assumptions.md"
 SUMMARY_LIMIT = 2_000
 INTENT_LIMIT = 8_000
 DIFF_LIMIT = 24_000
+# Declared data contracts (vap-ec0r.8): the prompt lists paths, never file contents.
+CONTRACTS_LIMIT = 6_000
+CONTRACTS_SUMMARY_LIMIT = 1_000
+CONTRACT_FILES = 20  # files listed per contract
+UNDECLARED_FILES = 10  # undeclared mentions listed per contract
+# A resource name shorter than this is too likely to collide with ordinary words.
+UNDECLARED_MIN_NAME = 3
+_DIFF_FILE = re.compile(r"^diff --git a/.* b/(.*)$")
 
 
 def with_risk(body: str, risk: str) -> str:
@@ -102,8 +113,151 @@ def verdict_text(workspace: str | Path) -> str:
         os.close(fd)
 
 
+def _git_text(workspace, *args) -> str | None:
+    found = subprocess.run(["git", "-C", str(workspace), *args], capture_output=True)
+    return found.stdout.decode("utf-8", errors="replace") if found.returncode == 0 else None
+
+
+def _config_at(workspace, commit) -> str | None:
+    """*commit*'s .fleet.json, or None when it has none."""
+    if _git_text(workspace, "cat-file", "-e", f"{commit}^{{commit}}") is None:
+        raise RuntimeError(f"commit {commit[:12]} is not in the trusted checkout")
+    return _git_text(workspace, "show", f"{commit}:{project.CONFIG_PATH}")
+
+
+def _declared_contracts(raw):
+    """The raw contracts value, for spotting a candidate that edits it."""
+    try:
+        declared = json.loads(raw) if raw else {}
+    except ValueError:
+        return ("unreadable", raw)
+    return declared.get("contracts") if isinstance(declared, dict) else ("not an object",)
+
+
+def _diff_mentions(patch: str, resource: str) -> dict[str, None]:
+    """Files whose added or removed lines in *patch* name *resource* as a whole token."""
+    token = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(resource) + r"(?![A-Za-z0-9_])")
+    found, current = {}, None
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            # A git-quoted (unusual) name is skipped rather than misattributed.
+            header = _DIFF_FILE.match(line)
+            current = header.group(1) if header else None
+        elif (current and line[:1] in "+-" and not line.startswith(("+++", "---"))
+              and token.search(line)):
+            found[current] = None
+    return found
+
+
+def _quoted(path: str) -> str:
+    """A candidate-chosen file name, quoted so the reviewer reads it as a name."""
+    return json.dumps(path[:200])
+
+
+def _bounded(lines, limit):
+    text, kept = "", []
+    for line in lines:
+        if len(text) + len(line) + 1 > limit:
+            kept.append("[contract list truncated; read .fleet.json at the base commit for the rest]")
+            break
+        kept.append(line)
+        text += line + "\n"
+    return "\n".join(kept)
+
+
+def contracts_review(workspace, base: str, head: str, patch: str) -> dict:
+    """The reviewer's data-contract context for the diff base..head.
+
+    Contracts come from *base*'s .fleet.json, never the candidate's, so a change
+    cannot drop a contract to avoid its check. Returns {"prompt": section for the
+    reviewer, "summary": line for the PR verdict, "checked": touched resources}.
+    Any failure yields no contracts and says so; it never stops a review.
+    """
+    try:
+        return _contracts_review(workspace, base, head, patch)
+    except Exception as exc:  # noqa: BLE001 - contracts are advisory; the review goes on
+        print(f"data contracts could not be read for {head[:12]}: {exc.__class__.__name__}: {exc}")
+        return {"prompt": "Data contracts: the base .fleet.json could not be read; "
+                          "review without declared contracts.",
+                "summary": "Data contracts could not be read; none checked.", "checked": []}
+
+
+def _contracts_review(workspace, base, head, patch):
+    raw_base = _config_at(workspace, base)
+    names = _git_text(workspace, "diff", "--name-only", "--no-renames", "-z", base, head)
+    if names is None:
+        raise RuntimeError("could not list the changed files")
+    changed = [path for path in names.split("\0") if path]
+    contracts, problem = project.contracts(raw_base)
+    edited = (project.CONFIG_PATH in changed and _declared_contracts(raw_base)
+              != _declared_contracts(_config_at(workspace, head)))
+    prompt_lines, summary = [], []
+    if problem:
+        print(f"{head[:12]}: {project.CONFIG_PATH} {problem}; reviewing without contracts")
+        prompt_lines.append(f"Data contracts: the base branch's {project.CONFIG_PATH} contracts are "
+                            f"ignored because they are invalid ({problem}).")
+        summary.append(f"Data contracts ignored: invalid {project.CONFIG_PATH} ({problem}).")
+    if edited:
+        prompt_lines.append(f"This candidate changes the {project.CONFIG_PATH} contracts. The base "
+                            "branch's contracts are applied below. Check that the edit is justified by "
+                            "the task; dropping or narrowing a contract to avoid review is a finding.")
+        summary.append(f"Candidate changes {project.CONFIG_PATH} contracts; base-branch contracts applied.")
+    tracked = None
+    checked, touched_lines, undeclared = [], [], []
+    for contract in contracts:
+        def covered(path, contract=contract):
+            return any(project.path_matches(pattern, path) for pattern in contract["paths"])
+        label = f"{contract['resource']} ({contract['kind']})"
+        touched = [path for path in changed if covered(path)]
+        outside = []
+        if len(contract["resource"]) >= UNDECLARED_MIN_NAME:
+            outside = [path for path in _diff_mentions(patch, contract["resource"])
+                       if not covered(path) and path != project.CONFIG_PATH]
+        if outside:
+            shown = outside[:UNDECLARED_FILES]
+            undeclared.append(f"- {label}: " + ", ".join(map(_quoted, shown))
+                              + (f" and {len(outside) - len(shown)} more" if len(outside) > len(shown) else ""))
+        if not touched:
+            continue
+        checked.append(contract["resource"])
+        if tracked is None:
+            tracked = (_git_text(workspace, "ls-tree", "-r", "--name-only", "-z", head) or "").split("\0")
+        others = [path for path in tracked if path and covered(path) and path not in touched]
+        lines = [f"- {label}" + (f": {contract['description']}" if contract["description"] else ""),
+                 "  Declared paths: " + ", ".join(contract["paths"]),
+                 "  Changed here: " + ", ".join(map(_quoted, touched[:CONTRACT_FILES]))
+                 + (f" and {len(touched) - CONTRACT_FILES} more" if len(touched) > CONTRACT_FILES else "")]
+        if others:
+            lines.append("  Other readers and writers: " + ", ".join(map(_quoted, others[:CONTRACT_FILES]))
+                         + (f" and {len(others) - CONTRACT_FILES} more" if len(others) > CONTRACT_FILES else ""))
+        else:
+            lines.append("  Other readers and writers: none found at this commit")
+        touched_lines.extend(lines)
+    if touched_lines:
+        prompt_lines += ["Data contracts touched by this change (declared in the base branch's "
+                         f"{project.CONFIG_PATH}; these files share the resource with no code reference "
+                         "between them). Open the other readers and writers and check they still hold "
+                         "under this change: fields, meanings, units, and nothing applied twice. "
+                         "A broken reader or writer is a finding naming its file.", *touched_lines]
+    if undeclared:
+        prompt_lines += ["Changed lines name a contract's resource in files not declared under that "
+                         "contract. Check whether these files read or write that resource; if they do, "
+                         "they are coupled to the contract's paths and the same check applies:", *undeclared]
+    if contracts:
+        summary.insert(0, "Data contracts checked: " + ", ".join(
+            f"{c['resource']} ({c['kind']})" for c in contracts if c["resource"] in checked) + "."
+            if checked else "Data contracts: none touched.")
+    if undeclared:
+        summary.append("Resource named outside declared paths: "
+                       + "; ".join(line[2:] for line in undeclared) + ".")
+    text = " ".join(summary)
+    if len(text) > CONTRACTS_SUMMARY_LIMIT:
+        text = text[:CONTRACTS_SUMMARY_LIMIT - 3] + "..."
+    return {"prompt": _bounded(prompt_lines, CONTRACTS_LIMIT), "summary": text, "checked": checked}
+
+
 def prompt(*, intent: str, summary: str, assumptions: str, verification: str,
-           changed: str, patch: str, sha: str) -> str:
+           changed: str, patch: str, sha: str, contracts: str = "") -> str:
     """Give a separate reviewer approved intent, never a builder conversation."""
     return ("Review the verified candidate at /workspace in a fresh context. "
             "You may read files but cannot run commands, change source, browse, or see the builder session. "
@@ -118,7 +272,8 @@ def prompt(*, intent: str, summary: str, assumptions: str, verification: str,
             f"Builder final summary:\n{summary[:SUMMARY_LIMIT] or '(none supplied)'}\n\n"
             f"Builder assumptions:\n{assumptions[:4_000] or '(none supplied)'}\n\n"
             f"Controller verification:\n{verification[:2_000]}\n\n"
-            f"Changed files:\n{changed[:4_000]}\n\n"
+            + (f"{contracts[:CONTRACTS_LIMIT + 200]}\n\n" if contracts else "")
+            + f"Changed files:\n{changed[:4_000]}\n\n"
             f"Controller diff excerpt:\n{patch[:DIFF_LIMIT]}")
 
 
@@ -128,7 +283,7 @@ def _inert(text: str) -> str:
 
 
 def section(sha: str, agent: str, model: str, verdict: dict,
-            repair: str = "") -> str:
+           repair: str = "", contracts: str = "") -> str:
     """Render a bounded PR section that cannot mention people or close issues."""
     lines = ["**Fresh-context review**", "", f"Risk: **{verdict.get('risk', 'high')}**.",
              f"Reviewed commit `{sha[:40]}` with "
@@ -139,6 +294,8 @@ def section(sha: str, agent: str, model: str, verdict: dict,
         lines += ["", "Risk reasons:", *[f"- {_inert(str(item)[:200])}" for item in reasons[:5]]]
     if repair:
         lines.append(f"Repair: {_inert(repair[:500])}.")
+    if contracts:
+        lines.append(_inert(contracts[:CONTRACTS_SUMMARY_LIMIT]))
     notes = verdict.get("notes") or []
     if notes:
         lines += ["", "Findings:"]
