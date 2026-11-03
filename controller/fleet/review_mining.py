@@ -82,6 +82,26 @@ works wrong right better bad here keep move moved call called return returns
 """.split())
 
 
+# A plain conversation comment is boilerplate, not review text, when it is
+# shorter than this or made only of approval and merge words (vap-8s8q).
+MIN_CONVERSATION_CHARS = 20
+BOILERPLATE = frozenset("""
+a after again all and approve approved approving as awesome can ci done for fix fixed for go good great green
+i in is it lgtm looks manually me merge merged merging nice now once ok okay passes passing perfect pr ready
+ship shipping the thank thanks this to when will work you
+""".split())
+
+
+def boilerplate(text):
+    """Whether a conversation comment says nothing a lint could enforce:
+    "LGTM", "Thanks, merging", "Approved, merging once CI is green"."""
+    stripped = (text or "").strip()
+    if len(stripped) < MIN_CONVERSATION_CHARS:
+        return True
+    words = re.findall(r"[a-z]+", stripped.lower().replace("'", "").replace("’", ""))
+    return all(word in BOILERPLATE for word in words)
+
+
 class ModelUnavailable(RuntimeError):
     """The local model could not group the comments; the heuristic does."""
 
@@ -157,7 +177,7 @@ def owner_comments(repo, *, owner, fleet, gitea, token, requests=REQUEST_BUDGET,
         if conversation is None:
             break
         for note in conversation:
-            if (note.get("user") or {}).get("login") == owner and (note.get("body") or "").strip():
+            if (note.get("user") or {}).get("login") == owner and not boilerplate(note.get("body")):
                 found.append({"id": f"i{note['id']}", "pull": number, "url": note.get("html_url") or link,
                               "text": note["body"], "at": note.get("created_at") or ""})
     return found

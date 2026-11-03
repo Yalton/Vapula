@@ -105,7 +105,12 @@ def fixture_gitea():
                          "html_url": "https://git.example/i/301", "created_at": "2026-10-01T11:00:00Z"},
                         {"id": 302, "body": "use pathlib (bot conversation reply)", "user": {"login": BOT},
                          "html_url": "https://git.example/i/302"},
-                        {"id": 303, "body": "   ", "user": {"login": OWNER}}],
+                        {"id": 303, "body": "   ", "user": {"login": OWNER}},
+                        {"id": 304, "body": "LGTM, thanks!", "user": {"login": OWNER}},
+                        {"id": 305, "body": "Approved. Merging this once CI is green, thanks.",
+                         "user": {"login": OWNER}},
+                        {"id": 306, "body": "Looks good to me, merging now. Thanks for the fix!",
+                         "user": {"login": OWNER}}],
                     5: [{"id": 501, "body": "use pathlib on my own pull", "user": {"login": OWNER}}]}
     return FakeGitea(pulls, reviews, comments, conversation=conversation)
 
@@ -142,6 +147,18 @@ class OwnerComments(unittest.TestCase):
         gitea = fixture_gitea()
         review_mining.owner_comments(REPO, owner=OWNER, fleet={BOT}, gitea=gitea, token="t", requests=3)
         self.assertLessEqual(len(gitea.paths), 3)
+
+
+class ConversationBoilerplate(unittest.TestCase):
+    def test_short_and_merge_or_approval_comments_are_not_review_text(self):
+        for text in ("LGTM", "lgtm 👍", "Thanks, merging.", "Approved. Merging this once CI is green, thanks.",
+                     "Looks good to me, merging now. Thanks for the fix!", "Merged manually."):
+            with self.subTest(text=text):
+                self.assertTrue(review_mining.boilerplate(text))
+        for text in ("Use pathlib in the new helper too.",
+                     "Please stop merging config loading into the CLI module."):
+            with self.subTest(text=text):
+                self.assertFalse(review_mining.boilerplate(text))
 
 
 class HeuristicGrouping(unittest.TestCase):

@@ -396,7 +396,9 @@ again a day later. Only pull requests the fleet opened count (the bot, plus
 any logins in `FLEET_REVIEW_PULL_AUTHORS`, e.g. Vapula's own Gitea account),
 the 30 most recently updated, and only the owner's comments on them: review
 bodies, review line comments and plain conversation comments (vap-8s8q), not
-the fleet's and not other reviewers'. The owner is a person, not the repository's path
+the fleet's and not other reviewers'. A conversation comment under 20
+characters, or made only of approval and merge words ("LGTM", "Approved,
+merging once CI is green"), is boilerplate and skipped. The owner is a person, not the repository's path
 (organisation repositories such as `artifactory/*` have none):
 `FLEET_REVIEW_OWNER`, else the account behind the owner Gitea token
 (`~/.config/agent-fleet/owner-gitea-token`). With neither, the phase logs "no
