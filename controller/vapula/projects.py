@@ -510,3 +510,218 @@ def project_view(view, epics):
             "needs_owner": [item for item in view["needs_owner"] if item["epic"] in ids],
             "assumptions": [item for item in view["assumptions"] if item["epic"] in ids],
             "missing": [epic for epic in epics if epic not in ids]}
+
+
+# -- slice E2: a planned breakdown written as beads, by Vapula only. Every value comes from
+# plan.validate_breakdown and reaches bd as --flag=value or stdin in an argument list: never a
+# shell, and never a positional a leading dash could turn into a flag.
+PLAN_REF_PREFIX = "vapula-project:"
+DROPPED = "dropped in planning"
+RELEASED_UNAPPROVED = "dropped: project released before its plan was approved"
+WORKED_LABELS = (server_beads.FAILED_LABEL, server_beads.HUMAN_LABEL, server_beads.WAITING_LABEL,
+                 server_beads.HELD_LABEL)
+
+
+def plan_ref(project_id, key):
+    return f"{PLAN_REF_PREFIX}{project_id}:{key}"
+
+
+def _text_of(value):
+    return (value or "").rstrip("\n") if isinstance(value, str) else ""
+
+
+def _unclaimed(row):
+    """Why *row* must not be closed by a revision, or "" when it never left the plan."""
+    if row.get("status") != "open":
+        return f"it is {row.get('status')}" + (" (claimed by the fleet)" if row.get("status") == "in_progress" else "")
+    if row.get("assignee"):
+        return f"it is claimed by {row['assignee']}"
+    if row.get("started_at"):
+        return "the fleet has started it before"
+    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    if metadata.get(RELEASED_BRANCH):
+        return f"its work was pushed to {metadata[RELEASED_BRANCH]}"
+    if metadata.get("ci_pull"):
+        return f"it has pull request #{metadata['ci_pull']}"
+    if metadata.get("candidate_branch"):
+        return f"it has work on {metadata['candidate_branch']}"
+    worked = [label for label in _labels(row) if label in WORKED_LABELS]
+    if worked:
+        return f"it is labelled {', '.join(worked)}"
+    return ""
+
+
+def _drop(run, rows, keyed, reason):
+    """Close the beads of *keyed* ({key: id}) that never left the plan: children before
+    epics, and an epic only once nothing under it stays open. ({closed ids}, [kept])."""
+    closed, kept = [], []
+    ids = set(keyed.values())
+    order = sorted(keyed.items(), key=lambda item: rows.get(item[1], {}).get("issue_type") == "epic")
+    for key, bead_id in order:
+        row = rows.get(bead_id)
+        if row is None or row.get("status") == "closed":
+            continue
+        why = _unclaimed(row)
+        if not why and row.get("issue_type") == "epic":
+            open_under = [other["id"] for other in rows.values()
+                          if other.get("parent") == bead_id and other.get("status") != "closed"
+                          and other["id"] not in closed]
+            if open_under:
+                why = "beads under it stay open: " + ", ".join(sorted(open_under)[:5])
+        if why:
+            kept.append({"key": key, "id": bead_id, "why": why, "epic": row.get("issue_type") == "epic"})
+            continue
+        run(["close", bead_id, "--reason", reason], actor=ACTOR)
+        closed.append(bead_id)
+        row["status"] = "closed"
+    return closed, kept
+
+
+def write_breakdown(database, project_id, breakdown, recorded, *, pending):
+    """Write *breakdown* (validated) as beads for *project_id*, as Vapula.
+
+    Idempotent: each bead is found by its recorded id or its external ref before anything
+    is created, so a retry after a partial write never creates one twice. Changed fields
+    are updated, blocking dependencies reconciled among the project's beads, and beads the
+    project made that the breakdown dropped are closed "dropped in planning" when they never
+    left the plan; any other is kept and reported. *pending*: every bead carries plan:pending.
+    {"beads": {key: id}, "failed": [{epic: key, error}], "kept": [{key, id, why, epic}], "closed": [id],
+     "epics": [epic ids: the breakdown's, then kept ones]}
+    """
+    try:
+        run, read = server_beads.attached(database)
+        listed = read(["list", "--all", "--limit", "0"])
+    except Exception as exc:  # noqa: BLE001 - recorded on the project and shown
+        return {"beads": dict(recorded), "failed": [{"epic": "*", "error": _failure(exc)}], "kept": [], "closed": [],
+                "epics": []}
+    rows = {row["id"]: row for row in listed if isinstance(row, dict) and row.get("id")}
+    by_ref = {row["external_ref"]: row for row in rows.values()
+              if isinstance(row.get("external_ref"), str) and row["external_ref"].startswith(PLAN_REF_PREFIX)}
+    beads, failed = {}, []
+
+    def found(key):
+        return rows.get(recorded.get(key, "")) or by_ref.get(plan_ref(project_id, key))
+
+    def ensure(item, *, epic, parent):
+        key = item["key"]
+        want = {"title": item["title"], "description": item["description"],
+                "acceptance": item.get("acceptance", ""), "priority": item.get("priority", 2)}
+        row = found(key)
+        if row is None:
+            args = ["create", f"--title={want['title']}", f"--type={'epic' if epic else 'task'}",
+                    f"--priority={want['priority']}", "--external-ref", plan_ref(project_id, key),
+                    "--no-inherit-labels", "--stdin", "--allow-empty-description", "--silent"]
+            if parent:
+                args.append(f"--parent={parent}")
+            if want["acceptance"]:
+                args.append(f"--acceptance={want['acceptance']}")
+            if pending:
+                args += ["--labels", server_beads.PLAN_PENDING_LABEL]
+            bead_id = run(args, actor=ACTOR, stdin=want["description"]).strip()
+            if not bead_id:
+                raise RuntimeError("bd create returned no id")
+            rows[bead_id] = {"id": bead_id, "status": "open", "issue_type": "epic" if epic else "task",
+                             "parent": parent, "dependencies": [], "labels": []}
+            return bead_id
+        args, stdin = ["update", row["id"]], None
+        if row.get("status") == "closed":
+            args.append("--status=open")  # dropped in an earlier revision, planned again
+        if _text_of(row.get("title")) != want["title"]:
+            args.append(f"--title={want['title']}")
+        if _text_of(row.get("description")) != want["description"]:
+            args += ["--stdin", "--allow-empty-description"]
+            stdin = want["description"]
+        if not epic and _text_of(row.get("acceptance_criteria")) != want["acceptance"]:
+            args.append(f"--acceptance={want['acceptance']}")
+        if row.get("priority") != want["priority"]:
+            args.append(f"--priority={want['priority']}")
+        if (row.get("issue_type") == "epic") != epic:  # the key moved between an epic and a child
+            args.append(f"--type={'epic' if epic else 'task'}")
+        if (row.get("parent") or None) != parent:
+            args.append(f"--parent={parent or ''}")  # empty: an epic has no parent
+        if pending and server_beads.PLAN_PENDING_LABEL not in _labels(row):
+            args += ["--add-label", server_beads.PLAN_PENDING_LABEL]
+        if len(args) > 2:
+            run(args, actor=ACTOR, stdin=stdin)
+        row.update(issue_type="epic" if epic else "task", parent=parent)
+        return row["id"]
+
+    for epic in breakdown["epics"]:
+        try:
+            beads[epic["key"]] = ensure(epic, epic=True, parent=None)
+        except Exception as exc:  # noqa: BLE001 - recorded; its children wait for it
+            failed.append({"epic": epic["key"], "error": _failure(exc)})
+            failed += [{"epic": child["key"], "error": f"its epic {epic['key']} was not written"}
+                       for child in epic["children"]]
+            continue
+        for child in epic["children"]:
+            try:
+                beads[child["key"]] = ensure(child, epic=False, parent=beads[epic["key"]])
+            except Exception as exc:  # noqa: BLE001 - recorded; the rest still written
+                failed.append({"epic": child["key"], "error": _failure(exc)})
+    ours = set(beads.values())
+    for epic in breakdown["epics"]:
+        for child in [{**epic, "depends_on": []}, *epic["children"]]:  # an epic blocks on nothing of the plan's
+            bead_id = beads.get(child["key"])
+            if bead_id is None:
+                continue
+            want = {beads[d] for d in child["depends_on"] if d in beads}
+            have = {d for d in server_beads.blockers_of(rows.get(bead_id, {})) if d in ours}
+            try:
+                for dep in sorted(want - have):
+                    run(["dep", "add", bead_id, dep], actor=ACTOR)
+                for dep in sorted(have - want):
+                    run(["dep", "remove", bead_id, dep], actor=ACTOR)
+            except Exception as exc:  # noqa: BLE001 - recorded; a retry adds what is missing
+                failed.append({"epic": child["key"], "error": f"dependencies: {_failure(exc)}"})
+            if any(d not in beads for d in child["depends_on"]):
+                failed.append({"epic": child["key"], "error": "a bead it depends on was not written"})
+    desired = {item["key"] for epic in breakdown["epics"] for item in [epic, *epic["children"]]}
+    gone = {key: bead_id for key, bead_id in recorded.items() if key not in desired}
+    for ref, row in by_ref.items():  # made by a write whose record was lost
+        key = ref[len(plan_ref(project_id, "")):] if ref.startswith(plan_ref(project_id, "")) else None
+        if key and key not in desired and key not in gone:
+            gone[key] = row["id"]
+    closed, kept = [], []
+    if not failed:  # never drop beads while the new plan is only half written
+        try:
+            closed, kept = _drop(run, rows, gone, DROPPED)
+        except Exception as exc:  # noqa: BLE001 - recorded; a retry closes the rest
+            failed.append({"epic": "*", "error": f"closing dropped beads: {_failure(exc)}"})
+    else:
+        kept = [{"key": key, "id": bead_id, "why": "not closed until the new plan is written",
+                 "epic": rows.get(bead_id, {}).get("issue_type") == "epic"} for key, bead_id in gone.items()]
+    beads.update({item["key"]: item["id"] for item in kept})
+    epics = [beads[epic["key"]] for epic in breakdown["epics"] if epic["key"] in beads]
+    epics += [item["id"] for item in kept if item["epic"] and item["id"] not in epics]
+    return {"beads": beads, "failed": failed, "kept": kept, "closed": closed, "epics": epics}
+
+
+def drop_plan_beads(database, project_id, beads, reason=RELEASED_UNAPPROVED):
+    """Close a never-approved plan's beads that never left it: *beads* ({key: id}) and any
+    bead carrying the project's external ref whose record a cut-off write lost. The rest are
+    kept and reported. {"closed": [id], "kept": [{key, id, why}], "failed": [{epic, error}]}."""
+    try:
+        run, read = server_beads.attached(database)
+        rows = {row["id"]: row for row in read(["list", "--all", "--limit", "0"])
+                if isinstance(row, dict) and row.get("id")}
+        keyed, prefix = dict(beads), plan_ref(project_id, "")
+        for row in rows.values():
+            ref = row.get("external_ref")
+            if isinstance(ref, str) and ref.startswith(prefix) and row["id"] not in keyed.values():
+                keyed[ref[len(prefix):]] = row["id"]
+        closed, kept = _drop(run, rows, keyed, reason)
+    except Exception as exc:  # noqa: BLE001 - recorded; a retry closes the rest
+        return {"closed": [], "kept": [], "failed": [{"epic": "*", "error": _failure(exc)}]}
+    return {"closed": closed, "kept": kept, "failed": []}
+
+
+def clear_plan_pending(database, bead_ids):
+    """Take plan:pending off each of *bead_ids*, as Vapula: the approved plan is the fleet's.
+    [{epic: bead id, error}] for failures."""
+    def write(bead_id, run, read):
+        record = _first(read(["show", bead_id]))
+        if record is not None and server_beads.PLAN_PENDING_LABEL in _labels(record):
+            _update(run, bead_id, [], [server_beads.PLAN_PENDING_LABEL])
+
+    return _each_epic(database, bead_ids, write) if bead_ids else []

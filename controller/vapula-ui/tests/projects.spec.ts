@@ -392,3 +392,85 @@ test("a concept is planned in a chat, and the breakdown is previewed as a bead g
   await expect(planning.locator('[data-role="owner"]')).toHaveText("bash");
   await expect(planning.getByTestId("planning-state")).toContainText("the agent is working");
 });
+
+test("a planned breakdown is created as beads, then approved or revised", async ({ page }) => {
+  const at = "2026-11-02T18:00:00+00:00";
+  const BREAKDOWN = { summary: "One core epic", questions: [], epics: [{ key: "core", title: "Calculator core",
+    description: "Arithmetic", children: [
+      { key: "lex", title: "Lexer", description: "Tokens", acceptance: "tests pass", priority: 1, depends_on: [] },
+      { key: "parse", title: "Parser", description: "Trees", acceptance: "tests pass", priority: 2, depends_on: ["lex"] }] }] };
+  const chat = { thread_id: "d-000000000001", state: "planned", reason: "breakdown ready", resume_at: "",
+    messages: [{ role: "planner", turn: 1, at, summary: "One core epic", questions: [], note: "" }] };
+  const base = project({ id: "p-0000000000bb", epics: [], agent: "claude", past_gate: "inherit", needs_approval: true,
+    source: "spec", state: "planning", labels: "pending", run: null, brief: "A calculator", breakdown: BREAKDOWN,
+    planning_thread: "d-000000000001", planning: chat, plan_beads: {}, plan_kept: [] });
+  const written = { core: "w-9", lex: "w-9.1", parse: "w-9.2" };
+  let listed: Record<string, unknown>[] = [base];
+  const calls: string[] = [];
+  const asked: string[] = [];
+  page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.accept(); });
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: listed } }));
+  await page.route(/\/api\/projects\/p-0000000000bb\/(create-beads|approve|revise)$/, (route) => {
+    const action = new URL(route.request().url()).pathname.split("/").pop()!;
+    calls.push(`${action} ${route.request().postData()}`);
+    const next = action === "create-beads"
+      ? { ...base, state: "creating", writing: true, labels: "pending" }
+      : action === "approve" ? { ...base, state: "active", approved: true, epics: ["w-9"], plan_beads: written, writing: true }
+      : { ...base, plan_beads: written, planning: { ...chat, state: "queued" } };
+    // Each write finishes before the next read of the list.
+    listed = [action === "create-beads" ? { ...base, state: "awaiting-approval", labels: "applied", epics: ["w-9"],
+      plan_beads: written, plan_pending: true } : { ...next, writing: false }];
+    return route.fulfill({ status: action === "create-beads" ? 202 : 200, json: { project: next } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await page.getByRole("button", { name: "Open the plan" }).click();
+  const planning = page.getByTestId("planning");
+  await planning.getByRole("button", { name: "Create beads" }).click();
+  expect(calls).toEqual(["create-beads {}"]);
+  expect(asked[0]).toContain("as 3 beads in watch");
+  expect(asked[0]).toContain("wait for your approval");
+  await expect(page.getByTestId("project-writing")).toContainText("Writing the plan's beads");
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await expect(page.getByTestId("project-run")).toHaveText("Beads created: waiting for your approval");
+  const approval = planning.getByTestId("plan-approval");
+  await expect(approval).toContainText("3 beads are written, labelled plan:pending");
+  await expect(planning.getByRole("button", { name: "Send" })).toHaveCount(0);  // the chat waits for a revise
+  // Revise with a note: back to the chat, which reads it next turn.
+  await planning.getByLabel("Reply to the planner").fill("split the parser");
+  await approval.getByRole("button", { name: "Revise" }).click();
+  expect(calls[1]).toBe('revise {"text":"split the parser"}');
+  await expect(page.getByTestId("project-run")).toContainText("Planning");
+  await expect(planning.getByRole("button", { name: "Update the beads" })).toBeDisabled();  // its turn is running
+  // Back to awaiting approval, then approved.
+  listed = [{ ...base, state: "awaiting-approval", labels: "applied", epics: ["w-9"], plan_beads: written,
+    plan_kept: [{ key: "old", id: "w-9.4", why: "it is claimed by fleet", epic: false }] }];
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await expect(planning.getByTestId("plan-kept")).toContainText("w-9.4 (old): it is claimed by fleet");
+  await planning.getByRole("button", { name: "Approve the plan" }).click();
+  expect(calls[2]).toBe("approve {}");
+  await expect(page.getByTestId("planning")).toHaveCount(0);
+  await expect(page.getByTestId("project").locator(".font-mono").first()).toHaveText("w-9");
+});
+
+test("releasing a plan whose first write began says its beads are closed", async ({ page }) => {
+  const rows = [project({ id: "p-0000000000cc", epics: [], agent: "claude", source: "concept", state: "planning",
+    labels: "pending", run: null, plan_beads: {}, plan_pending: true, approved: false, planning: null }),
+  project({ id: "p-0000000000dd", epics: [], agent: "claude", source: "concept", state: "releasing",
+    labels: "pending", run: null, plan_beads: {}, plan_pending: true, approved: true, planning: null })];
+  const asked: string[] = [];
+  page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.dismiss(); });
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: rows } }));
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const cards = page.getByTestId("project");
+  await expect(cards.nth(1).getByTestId("project-run")).toHaveText("Releasing: closing the plan's beads");
+  await cards.nth(0).getByRole("button", { name: "Release project" }).click();
+  expect(asked[0]).toContain("closed as dropped");
+});

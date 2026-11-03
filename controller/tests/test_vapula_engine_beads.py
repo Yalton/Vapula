@@ -1335,6 +1335,10 @@ class ProjectPlanningCleanupTests(unittest.TestCase):
         self.store.set_state(self.tid, "planned", "breakdown ready")
         with self.assertRaisesRegex(ValueError, "stop planning the project"):
             self.eng.delete(self.tid)
+        self.store.start_creating(self.project["id"])  # E2: a revise needs the chat until the plan is approved
+        with self.assertRaisesRegex(ValueError, "stop planning the project"):
+            self.eng.delete(self.tid)
+        self.store.revise_project(self.project["id"])
         self.store.release_project(self.project["id"])
         with patch.object(self.eng, "_quiesce_attempt"):
             self.eng.delete(self.tid)

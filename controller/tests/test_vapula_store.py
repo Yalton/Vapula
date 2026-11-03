@@ -1320,6 +1320,88 @@ INSERT INTO project_epics (project_id, database_name, epic_id, position, wrote_a
         self.assertEqual(self.store.release_project(row["id"])["state"], "released")
         self.assertFalse(self.store.set_project_past_gate(row["id"], "on"))
 
+    def planned(self, approval):
+        row = self.store.create_planning_project(repo="o/r", database="watch", agent="claude", past_gate="inherit",
+                                                 needs_approval=approval, kind="spec", brief="b")
+        self.store.record_project_plan(row["id"], breakdown={"summary": "", "questions": [], "epics": [
+            {"key": "core", "title": "C", "description": "d", "children": []}]}, spec=None, note="", turn=1)
+        return row["id"]
+
+    def test_created_beads_wait_for_approval_then_the_project_runs(self):
+        pid = self.planned(True)
+        self.assertTrue(self.store.start_creating(pid))
+        self.assertFalse(self.store.start_creating(pid))  # already creating
+        self.assertEqual(self.store.project(pid)["state"], "creating")
+        failed = [{"epic": "lex", "error": "bd timed out"}]
+        self.assertTrue(self.store.record_plan_beads(pid, {"beads": {"core": "w-1"}, "failed": failed, "kept": []},
+                                                     epics=["w-1"]))
+        row = self.store.project(pid)
+        self.assertEqual((row["state"], row["labels"], row["labels_failed"], row["plan_beads"], row["epics"]),
+                         ("creating", "partial", failed, {"core": "w-1"}, []))
+        self.store.record_plan_beads(pid, {"beads": {"core": "w-1", "lex": "w-1.1"}, "failed": [], "kept": []},
+                                     epics=["w-1"])
+        row = self.store.project(pid)
+        self.assertEqual((row["state"], row["labels"], row["epics"], row["plan_pending"], row["approved"]),
+                         ("awaiting-approval", "applied", ["w-1"], True, False))
+        self.assertTrue(self.store.approve_project(pid))
+        row = self.store.project(pid)
+        self.assertEqual((row["state"], row["labels"], row["approved"], row["unhold_pending"]),
+                         ("active", "pending", True, True))
+        self.store.record_plan_pending_cleared(pid)
+        self.assertFalse(self.store.project(pid)["plan_pending"])
+        self.assertFalse(self.store.approve_project(pid))
+
+    def test_without_approval_the_created_project_runs_at_once(self):
+        pid = self.planned(False)
+        self.store.start_creating(pid)
+        self.store.record_plan_beads(pid, {"beads": {"core": "w-1"}, "failed": [], "kept": []}, epics=["w-1"])
+        row = self.store.project(pid)
+        self.assertEqual((row["state"], row["labels"], row["plan_pending"], row["approved"]),
+                         ("active", "pending", True, True))  # pending until its pins are on
+
+    def test_a_revision_goes_back_to_planning_and_reconciles_its_epics(self):
+        pid = self.planned(True)
+        self.store.start_creating(pid)
+        self.store.record_plan_beads(pid, {"beads": {"core": "w-1", "docs": "w-2"}, "failed": [], "kept": []},
+                                     epics=["w-1", "w-2"])
+        self.assertTrue(self.store.revise_project(pid))
+        self.assertEqual(self.store.project(pid)["state"], "planning")
+        self.store.start_creating(pid)
+        kept = [{"key": "docs", "id": "w-2", "why": "it is claimed by fleet"}]
+        self.store.record_plan_beads(pid, {"beads": {"core": "w-1", "app": "w-3", "docs": "w-2"}, "failed": [],
+                                           "kept": kept}, epics=["w-1", "w-3", "w-2"])
+        row = self.store.project(pid)
+        self.assertEqual((row["epics"], row["plan_kept"]), (["w-1", "w-3", "w-2"], kept))
+        self.store.revise_project(pid)
+        self.store.start_creating(pid)
+        self.store.record_plan_beads(pid, {"beads": {"core": "w-1"}, "failed": [], "kept": []}, epics=["w-1"])
+        self.assertEqual(self.store.project(pid)["epics"], ["w-1"])
+
+    def test_a_write_that_finishes_after_a_revise_or_release_still_records_its_beads(self):
+        pid = self.planned(True)
+        self.store.start_creating(pid)
+        self.assertTrue(self.store.project(pid)["plan_pending"])  # beads may carry plan:pending from here on
+        self.store.revise_project(pid)
+        result = {"beads": {"core": "w-1"}, "failed": [], "kept": []}
+        self.assertFalse(self.store.record_plan_beads(pid, result, epics=["w-1"]))
+        row = self.store.project(pid)
+        self.assertEqual((row["state"], row["plan_beads"], row["epics"]), ("planning", {"core": "w-1"}, []))
+
+    def test_a_planning_project_that_may_have_written_beads_releases_through_releasing(self):
+        pid = self.planned(True)
+        self.store.start_creating(pid)
+        self.store.revise_project(pid)  # before its write recorded anything
+        self.assertEqual(self.store.release_project(pid)["state"], "releasing")
+        never = self.planned(True)
+        self.assertEqual(self.store.release_project(never)["state"], "released")
+
+    def test_an_unapproved_project_releases_through_releasing(self):
+        pid = self.planned(True)
+        self.store.start_creating(pid)
+        self.store.record_plan_beads(pid, {"beads": {"core": "w-1"}, "failed": [], "kept": []}, epics=["w-1"])
+        self.assertEqual(self.store.release_project(pid)["state"], "releasing")
+        self.assertFalse(self.store.revise_project(pid))
+
     def test_what_a_write_added_is_recorded_per_epic(self):
         row = self.create(["w-1", "w-2"], replace={"w-2": "local"})
         self.store.record_project_epic_labels(row["id"], {"w-1": {"agent": True, "usage": "usage:gated"}})
