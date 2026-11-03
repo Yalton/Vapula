@@ -129,7 +129,10 @@ def claude_window(home, http, now):
         raise PollError(f"usage endpoint returned {status}")
     values = _json(body)
     try:
-        windows = {"five_hour": float((values.get("five_hour") or {})["utilization"]), "seven_day": float((values.get("seven_day") or {})["utilization"])}
+        # five_hour is null until the first request of a five-hour window: nothing used yet.
+        five = values.get("five_hour")
+        windows = {"five_hour": 0.0 if five is None else float(five["utilization"]),
+                   "seven_day": float((values.get("seven_day") or {})["utilization"])}
     except (KeyError, TypeError, ValueError) as exc:
         raise PollError(f"invalid usage response: {exc.__class__.__name__}") from None
     resets = {}
