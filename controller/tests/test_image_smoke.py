@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -35,6 +36,15 @@ class ImageSmokeTests(unittest.TestCase):
             self.assertIn(check, image_smoke.SCRIPT)
         self.assertTrue(image_smoke.SCRIPT.startswith("set -eu"))
         self.assertNotIn("agent-server", image_smoke.SCRIPT)
+
+    def test_an_image_without_agy_still_passes_the_smoke(self):
+        # agy is optional (worker-image/Dockerfile); the line reports it either way.
+        start = image_smoke.SCRIPT.index("if command -v agy")
+        line = image_smoke.SCRIPT[start:image_smoke.SCRIPT.index("; fi", start) + 4]
+        with tempfile.TemporaryDirectory() as empty:
+            ran = subprocess.run(["/bin/sh", "-c", "set -eu; " + line], capture_output=True, text=True,
+                                 env={"PATH": empty})
+        self.assertEqual((ran.returncode, ran.stdout.strip()), (0, "agy absent"))
 
     def test_the_smoke_starts_each_claude_worker_mcp_server_as_configured(self):
         for name, server in claude_worker.MCP_SERVERS.items():

@@ -30,6 +30,7 @@ SAY_TYPE = "fleet.say"
 # status "noted", so the tool-loop and working-indicator checks skip it). fleet.say is the lead speaking.
 NOTICE_TOOL = "fleet: same-model review"
 BUILDER_GONE = "its builder left the team; waiting for the lead"
+# Members with a broker grant (budgets apply); an Antigravity member holds its own sign-in.
 FRONTIER = {"claude", "codex"}
 REVIEW_ROLES = {"piece-review", "final-review"}  # never run on a runtime default model
 # The events that show a worker had a turn (_had_turn): model text (token from Claude Code and the
@@ -630,10 +631,15 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         never gets here. Returns None when *attempt* did not end on a usage limit, "" once it is
         paused (status usage-wait; a builder's checkout is pushed to its WIP ref first), or why
         the owner must look instead: limit errors kept coming while usage read as available."""
+        if self.e.sign_in_expired(attempt):
+            # Waiting will not help: agy's sign-in is gone until the owner signs in again.
+            self.store.update_attempt(attempt["id"], detail=base.ANTIGRAVITY_SIGN_IN)
+            return f"{who}: {base.ANTIGRAVITY_SIGN_IN}"
         if attempt["provider"] not in usage.PROVIDERS or not self.e.usage_limit_hit(attempt):
             return None
         sha = self._save_wip(job, attempt) if attempt["role"] == "builder" else ""
         contact = self.e.cfg.contact(attempt["agent"])
+        self.e.forget_usage(attempt["provider"])
         self.e.capacity.refresh()
         available = self.e.capacity.decide(contact)[0] if contact is not None else None
         blocked = (self.e._blocked_until(replace(contact, provider=attempt["provider"]))

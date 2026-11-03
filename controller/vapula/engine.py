@@ -24,7 +24,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, evidence, isolation, launch, project, recovery, server_beads, usage
+from fleet import bead_work, broker_client, evidence, isolation, launch, project, recovery, server_beads, usage
+from fleet import settings as fleet_settings
 from fleet.maintenance_scenario import OWNER_MERGE_MARKER
 from vapula import (agents, capacity, goals, naming, plan, publication_review, review, tidy, track_record,
                     worker_events, workflow_lifecycle)
@@ -72,7 +73,7 @@ GIT_NETWORK_SIGNS = ("Could not resolve host", "Failed to connect", "Connection 
 # attempts.runtime for a worker from fleet.launch, by the worker's own runtime.
 # "opencode" already names Vapula's in-process runtime, hence "opencode-worker".
 ATTEMPT_RUNTIMES = {isolation.LEGACY: "openhands", isolation.OPENCODE: "opencode-worker",
-                    isolation.CLAUDE_CODE: "claude-code"}
+                    isolation.CLAUDE_CODE: "claude-code", isolation.ANTIGRAVITY: "antigravity"}
 WORKER_RUNTIMES = {name: runtime for runtime, name in ATTEMPT_RUNTIMES.items()}
 NO_CHANGE = "the agent finished with no change"
 # What a finished worker's checkout gave: the verified candidate, what consume() read, and why it was refused.
@@ -81,10 +82,21 @@ Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pendi
 VERIFYING = "verifying the candidate"
 MEASURING_BASELINE = "measuring the goal's baseline before iteration 1"
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
+ANTIGRAVITY_QUEUED = "message queued: Antigravity takes it as a follow-up when its turn ends"
+# An Antigravity attempt that ended on agy's expired sign-in: waiting will not help.
+ANTIGRAVITY_SIGN_IN = ("antigravity sign-in expired; the owner must sign in again "
+                       "(controller/scripts/antigravity-login.sh login)")
 USAGE_CONTINUE = ("\n\nContinue where you left off. Your previous session stopped when its usage limit ran "
                   "out; the work so far is in this workspace.")
 # Consecutive usage-limit pauses, while usage read as available, before a thread stalls instead.
 USAGE_PAUSE_LIMIT = 3
+# Google's shared model capacity refused an Antigravity worker (usage.capacity_error): its
+# account quota may be untouched, so the attempt retries in place after a growing delay
+# (60 s, doubling to 30 min), at most CAPACITY_RETRY_LIMIT times in a row, then fails.
+CAPACITY_RETRY = "google model capacity exhausted; retrying"
+CAPACITY_BACKOFF_SECONDS = 60
+CAPACITY_BACKOFF_MAX = 1800
+CAPACITY_RETRY_LIMIT = 6
 CLAUDE_FOLLOW_UP = ("The owner sent these messages while you worked (newest last). "
                     "Apply them to the same task, then finish as before:\n")
 
@@ -558,7 +570,18 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.set_state(thread["id"], thread["state"], reason, held=True)
 
     def local_slot_wait(self, provider, resolved):
-        """Admit a configured local engine before creating a worker attempt."""
+        """Admit a configured local engine before creating a worker attempt.
+
+        Antigravity has a worker cap of its own (antigravity.MAX_WORKERS): a full cap, or a
+        Docker that cannot count it, waits like a busy local model slot.
+        """
+        if provider == "antigravity":
+            from fleet import antigravity
+            try:
+                busy = antigravity.running() >= antigravity.MAX_WORKERS
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                busy = True
+            return capacity.LOCAL_SLOT_WAIT if busy else None
         if provider not in usage.LOCAL_TIERS or resolved is None:
             return None
         wait = self.capacity.local_wait(resolved.model, resolved.endpoint)
@@ -836,8 +859,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if goal is not None:
             # The broker refuses this worker past the goal's remaining budget and wall clock.
             spawn_settings = self._goal_grant(thread, goal, settings)
+            # Only broker-metered providers spend the goal's tokens; local and Antigravity are charged 0.
             self.store.update_attempt(attempt_id, token_budget=spawn_settings["broker_budget"]
-                                      if provider in usage.PROVIDERS else 0)
+                                      if provider in usage.METERED else 0)
             self.store.goal_iteration_start(thread["id"], thread["followups"], n, attempt_id)
         carried = None
         try:
@@ -899,7 +923,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                 use_opencode=use_opencode, resumable=True, read_only=is_help,
                                 agent_id=agent)
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
-            reason = f"launch failed: {self.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)}"
+            reason = self.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)
+            if reason == capacity.LOCAL_SLOT_WAIT and not self.store.coordination_help_reservation(thread["id"]):
+                self.store.set_state(thread["id"], "queued", reason, held=True)
+                return
+            reason = f"launch failed: {reason}"
             if self.store.coordination_help_reservation(thread["id"]):
                 self.store.set_state(thread["id"], "failed", reason)
                 return
@@ -982,7 +1010,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
     def quota_fallback(self, thread, attempt, agent=None):
         """A terminal frontier attempt may continue locally only after an explicit usage-limit error."""
         contact = agents.job_contact(self.cfg.contact(agent or thread["contact"]), thread.get("past_gate"))
-        if (attempt["provider"] not in usage.PROVIDERS or contact is None
+        if (attempt["provider"] not in usage.AUTO_PROVIDERS or contact is None
                 or not contact.local_fallback):
             return False
         if not self.usage_limit_hit(attempt):
@@ -993,10 +1021,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
     def usage_limit_hit(self, attempt):
         """True when the attempt's own events carry a subscription usage-limit error."""
-        events = self.store.attempt_events_saying(attempt, "limit")
-        events += self.store.attempt_events_saying(attempt, "quota")
-        events += self.store.attempt_events_saying(attempt, "cap")
+        events = [event for word in usage.LIMIT_SEARCH for event in self.store.attempt_events_saying(attempt, word)]
         return usage.limit_hit(events)
+
+    def sign_in_expired(self, attempt):
+        """True when an Antigravity attempt ended on agy's expired sign-in."""
+        if attempt["provider"] != "antigravity":
+            return False
+        return usage.auth_expired([event for sign in usage.AUTH_SIGNS
+                                   for event in self.store.attempt_events_saying(attempt, sign)])
 
     def _job_contact(self, thread):
         """The thread's agent as its usage gate sees it: the job's past_gate override wins."""
@@ -1007,6 +1040,16 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         frontier usage for that job, so a past-gate job's planner waits only at the vendor limit."""
         job = self._job_contact(thread)
         return replace(PLANNER_CONTACT, past_gate=bool(job and job.past_gate))
+
+    def _reader(self, thread, provider):
+        """The provider a read-only role (planner, reviewer) runs on, and why when none.
+
+        *provider* itself, unless no read-only role may run there yet (Antigravity, until
+        vap-oq1a proves headless agy keeps the rules): then the Auto planner's choice,
+        which never picks such a provider."""
+        if provider not in fleet_settings.NO_READ_ONLY_PROVIDERS:
+            return provider, ""
+        return self.capacity.decide(self._planner_contact(thread))
 
     def _blocked_until(self, contact):
         """capacity.blocked_until as a finite epoch, or None (unknown, unblocked, or not a number)."""
@@ -1075,6 +1118,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         thread's (a planner waits on the planner's Auto contact); *save* False keeps only the local checkout."""
         contact = contact or self._job_contact(thread)
         sha = self._save_usage_wip(thread, attempt) if save else ""
+        self.forget_usage(attempt["provider"])
         self.capacity.refresh()
         available, why = self.capacity.decide(contact) if contact is not None else (None, "")
         # Admission ignores Codex's five_hour window, so decide can admit a provider that a full
@@ -1116,6 +1160,57 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         else:
             resume_at = self._resume_at(contact)
         self.store.set_state(thread["id"], "usage-wait", reason, resume_at=resume_at, usage_pauses=pauses)
+
+    @staticmethod
+    def forget_usage(provider):
+        """Have the broker poll *provider*'s usage afresh after its worker hit the limit; only
+        Antigravity's is cached there (two minutes). Best effort: the cache expires anyway."""
+        if provider != "antigravity":
+            return
+        try:
+            broker_client.forget_usage(provider)
+        except Exception as exc:  # noqa: BLE001 - a broker that is down reports no usage anyway
+            print(f"vapula: could not drop the broker's {provider} usage ({type(exc).__name__})", file=sys.stderr)
+
+    @staticmethod
+    def _capacity_delay(retries):
+        """Seconds before capacity retry number *retries* + 1, or None once the retries are spent."""
+        if retries >= CAPACITY_RETRY_LIMIT:
+            return None
+        return min(CAPACITY_BACKOFF_SECONDS * 2 ** retries, CAPACITY_BACKOFF_MAX)
+
+    def _capacity_retries(self, attempt):
+        """How many of *attempt*'s continuation predecessors were capacity retries, in a row."""
+        count, seen, prior_id = 0, set(), attempt["continuation_of"]
+        while prior_id and prior_id not in seen:
+            seen.add(prior_id)
+            prior = self.store.attempt(prior_id)
+            if prior is None or prior["detail"] != CAPACITY_RETRY:
+                break
+            count += 1
+            prior_id = prior["continuation_of"]
+        return count
+
+    def _retry_capacity(self, thread, attempt):
+        """Retry an Antigravity attempt that Google refused for capacity; False when it is not
+        one, or its retries are spent (then it fails as usual). Not a usage pause: no usage is
+        read, nothing counts toward the usage-limit stall, and the broker's usage stays."""
+        if attempt["provider"] != "antigravity":
+            return False
+        if not usage.capacity_hit([event for sign in usage.CAPACITY_SIGNS
+                                   for event in self.store.attempt_events_saying(attempt, sign)]):
+            return False
+        delay = self._capacity_delay(self._capacity_retries(attempt))
+        if delay is None:
+            return False
+        sha = self._save_usage_wip(thread, attempt)
+        # Status usage-wait: the resume continues this attempt's checkout, as after a usage pause.
+        self.store.update_attempt(attempt["id"], status="usage-wait", wip_sha=sha, detail=CAPACITY_RETRY,
+                                  finished_at=now())
+        self.store.set_state(thread["id"], "usage-wait",
+                             f"Google's model capacity is exhausted; retrying in {delay // 60 or 1} min",
+                             resume_at=_iso(self.clock() + delay), usage_pauses=thread["usage_pauses"])
+        return True
 
     def _save_usage_wip(self, thread, attempt):
         """Push a paused attempt's work to its WIP ref; its sha, or "" when it could not be saved."""
@@ -1489,7 +1584,18 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         agent = thread["contact"]
         live_agent, live_settings = self._live_agent(agent)
         resolved, refused = None, ""
-        if live_settings and live_agent is None:
+        reader, why = self._reader(thread, provider)
+        if reader is None:
+            self._wait(thread, f"waiting for a planner: {why}")
+            return
+        if reader != provider:
+            # The agent's own provider may not plan; the Auto planner does, as for a beaded task.
+            provider = reader
+            resolved = self.cfg.planner_engine(provider, agent)
+            agent = self._planner_agent(provider, agent, resolved) or agent
+            if resolved is None:
+                refused = f"no active agent resolves for {provider} to plan this project"
+        elif live_settings and live_agent is None:
             refused = f"no active agent {agent} is available to plan this project"
         else:
             try:
@@ -1750,6 +1856,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if resolved is None:
             raise launch.MissingAgentEngine(f"no agent engine for {provider}; no worker runs on a model "
                                             "without an agent")
+        if read_only and provider in fleet_settings.NO_READ_ONLY_PROVIDERS:
+            # The last guard: every read-only role picks another provider before this (vap-oq1a).
+            raise RuntimeError(f"{provider} cannot run a read-only role yet")
         if use_opencode:
             models = {"model": resolved.model, "base_url": resolved.endpoint}
             if agent_id:
@@ -1815,6 +1924,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         # Finished, with the name kept: the next tick waits for it and the reaper stops it.
         self.store.update_attempt(attempt_id, status="launch-failed", container=name,
                                   detail=self._clean(exc) + cleanup, finished_at=now())
+        if isinstance(exc, launch.ProviderBusy) and not cleanup:
+            # Another launcher took the last Antigravity slot first: a wait, never a failure.
+            return capacity.LOCAL_SLOT_WAIT
         return f"{self._clean(exc, 300)}{cleanup}"
 
     def finish_worker(self, thread, attempt, status, *, fallback_agent=None):
@@ -1949,6 +2061,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if self.store.pending_messages(thread["id"]):
                 self._wait(thread, CLAUDE_QUEUED)
             return True
+        if attempt["runtime"] == "antigravity":
+            # Headless agy takes no input mid-turn either; its messages become a follow-up task.
+            if self.store.pending_messages(thread["id"]):
+                self._wait(thread, ANTIGRAVITY_QUEUED)
+            return True
         for message in self.store.pending_messages(thread["id"]):
             try:
                 if attempt["runtime"] == "opencode":
@@ -2031,6 +2148,12 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if switched:
                 self.store.set_state(thread["id"], "queued",
                                      "frontier usage exhausted; continuing on local fallback")
+                return
+            if self.sign_in_expired(attempt):
+                self.store.update_attempt(attempt["id"], detail=ANTIGRAVITY_SIGN_IN)
+                self.store.set_state(thread["id"], "stalled", ANTIGRAVITY_SIGN_IN, resume_at="")
+                return
+            if self._retry_capacity(thread, self.store.attempt(attempt["id"])):
                 return
             if attempt["provider"] in usage.PROVIDERS and self.usage_limit_hit(attempt):
                 return self._pause_for_usage(thread, self.store.attempt(attempt["id"]))
@@ -2195,6 +2318,25 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return row
         return None
 
+    def _publication_reader(self, thread, builder):
+        """The reviewer of work built where no read-only role may run yet (Antigravity): the
+        Auto planner's frontier pick, or None while it waits."""
+        if self.running_count() >= self.cfg.max_direct_workers:
+            self.store.set_state(thread["id"], "publishing", "waiting for a review worker slot")
+            return None
+        self.capacity.refresh()
+        provider, reason = self._reader(thread, builder["provider"])
+        resolved = self.cfg.planner_engine(provider, None) if provider else None
+        if resolved is None:
+            self.store.set_state(thread["id"], "publishing",
+                                 f"waiting for review capacity: {reason or 'no reviewer agent resolves'}")
+            return None
+        wait = self.local_slot_wait(provider, resolved)
+        if wait:
+            self.store.set_state(thread["id"], "publishing", wait)
+            return None
+        return resolved
+
     def _publication_engine(self, thread, builder):
         """Recheck the selected provider and local slot; never reroute the model."""
         if self.running_count() >= self.cfg.max_direct_workers:
@@ -2220,7 +2362,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
     def _goal_review_left(self, thread, builder):
         """For a goal job's frontier reviewer or repair: the goal tokens left, or None when the
         budget does not apply (not a goal job, or a local model, which is charged nothing)."""
-        if not thread.get("goal_json") or builder["provider"] not in usage.PROVIDERS:
+        if not thread.get("goal_json") or builder["provider"] not in usage.METERED:
             return None
         goal = self.goal(thread)
         return goal["token_budget"] - self.store.goal_tokens_charged(thread["id"], thread["followups"])
@@ -2238,9 +2380,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 f"{goal['token_budget']:,} tokens)")
 
     def _publication_start(self, thread, builder, trusted, role, round_, prompt, settings):
-        resolved = self._publication_engine(thread, builder)
+        resolved = (self._publication_reader(thread, builder)
+                    if role == "publication-review" and builder["provider"] in fleet_settings.NO_READ_ONLY_PROVIDERS
+                    else self._publication_engine(thread, builder))
         if resolved is None:
             return False
+        agent = builder["agent"] or thread["contact"]
+        if resolved.provider != builder["provider"]:  # a reviewer in place of a read-only-barred provider
+            agent = self._planner_agent(resolved.provider, None, resolved) or agent
+            builder = dict(builder, provider=resolved.provider)
         left = self._goal_review_left(thread, builder)
         if left is not None:
             # Charged to the goal (Store.goal_tokens_charged); the broker refuses it past what is left.
@@ -2251,7 +2399,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         worker_id = self.store.new_attempt(
             thread["id"], builder["branch"], str(workspace), builder["provider"],
             bead_seq=builder["bead_seq"], model=resolved.model,
-            agent=builder["agent"] or thread["contact"], role=role,
+            agent=agent, role=role,
             piece_id=str(round_), continuation_of=builder["id"])
         name = isolation.new_direct_name()
         self.store.update_attempt(worker_id, container=name, starting_sha=sha, commit_sha=sha,
@@ -2275,6 +2423,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.record_worker(worker_id, worker)
         except Exception as exc:
             problem = self.abort_spawn(worker_id, name, exc)
+            if problem == capacity.LOCAL_SLOT_WAIT:
+                self.store.set_state(thread["id"], "publishing", problem)
+                return False
             self.store.set_state(thread["id"], "stalled", f"{role} could not start: {problem}")
             return False
         self.store.set_state(thread["id"], "publishing", f"{role} running")
@@ -3585,6 +3736,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 print(f"vapula: confirmed removal of uncertain OpenCode worker {name}", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 - try again next minute
             print(f"vapula: could not reconcile uncertain OpenCode workers ({exc})", file=sys.stderr)
+        from fleet import antigravity
+        for name in antigravity.sweep():
+            print(f"vapula: removed the Antigravity home of gone worker {name}", file=sys.stderr)
         stopped = []
         for name in sorted(isolation.running_containers("fleet-direct-") & self.store.finished_containers()):
             try:

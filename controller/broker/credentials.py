@@ -3,6 +3,12 @@
 Only this process reads or refreshes these files. Refreshes are single-flight
 per provider because a vendor may invalidate the old refresh token when it
 issues a new one; two refreshers racing would log the fleet out.
+
+Antigravity is the exception: its terms forbid third-party software from using
+or refreshing its token, so the broker holds no Antigravity login. status()
+only reports what its *antigravity_poll* measures (fleet.antigravity.usage_window,
+which runs Google's own agy against the master home), cached for a while since
+each poll starts the agy binary.
 """
 
 from __future__ import annotations
@@ -27,8 +33,13 @@ class _RefreshNeeded(Exception):
 
 
 class CredentialStore:
-    def __init__(self, root: Path, http=subscription.urllib_http, clock=time.time):
+    def __init__(self, root: Path, http=subscription.urllib_http, clock=time.time,
+                 antigravity_poll=None, antigravity_ttl=120.0):
         self.root, self.http, self.clock = Path(root), http, clock
+        # None: Antigravity is off (no poll configured); its status reads "off".
+        self._agy_poll, self._agy_ttl = antigravity_poll, float(antigravity_ttl)
+        self._agy_lock = threading.Lock()
+        self._agy_report, self._agy_at = None, None
         self._locks = {name: threading.Lock() for name in PROVIDERS}
         self._state = {name: "ok" for name in PROVIDERS}
         # The credential file's identity when the state was recorded: a
@@ -205,4 +216,37 @@ class CredentialStore:
                 continue
             self._mark(provider, "ok")
             report[provider] = {"state": "ok", "window": window, "detail": ""}
+        report["antigravity"] = self.antigravity_status()
         return report
+
+    def forget_usage(self, provider: str) -> None:
+        """Drop *provider*'s cached usage: a worker just reported its limit, so the next
+        status polls again instead of reporting usage the vendor already refused."""
+        if provider != "antigravity":
+            raise ValueError(f"no cached usage for {provider!r}")
+        with self._agy_lock:
+            self._agy_at = None
+
+    def antigravity_status(self) -> dict:
+        """Antigravity's usage as agy reports it, polled at most once per TTL.
+
+        "off" without a sign-in (or without a poll), "needs-login" once agy says
+        the sign-in expired, "error" for any other failure: all gate its work.
+        """
+        if self._agy_poll is None:
+            return {"state": "off", "window": None, "detail": "Antigravity is not signed in"}
+        from fleet import antigravity
+        with self._agy_lock:
+            if self._agy_at is not None and self.clock() - self._agy_at < self._agy_ttl:
+                return dict(self._agy_report)
+            try:
+                report = {"state": "ok", "window": self._agy_poll(), "detail": ""}
+            except antigravity.NotConfigured:
+                report = {"state": "off", "window": None, "detail": "Antigravity is not signed in"}
+            except subscription.CredentialMissing as exc:
+                report = {"state": "needs-login", "window": None, "detail": subscription.redact(exc)}
+            except Exception as exc:  # noqa: BLE001 - one provider must not hide the others
+                report = {"state": "error", "window": None,
+                          "detail": f"{exc.__class__.__name__}: {subscription.redact(exc)}"[:500]}
+            self._agy_report, self._agy_at = report, self.clock()
+            return dict(report)

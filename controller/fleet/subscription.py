@@ -16,6 +16,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+from fleet import usage
+
 CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -30,7 +32,9 @@ USER_AGENT = "fleet-broker/1.0"
 EXPIRY_BUFFER_S = 60
 CODEX_STALE_S = 24 * 60 * 60
 PROVIDERS = ("claude", "codex")
-_SECRET = re.compile(r"(sk-ant-[A-Za-z0-9_-]+|Bearer [^\s'\"]+|eyJ[A-Za-z0-9_.-]+|rt-[A-Za-z0-9_-]+)")
+# Google's access (ya29.) and refresh (1//) tokens too: an agy error may echo them.
+_SECRET = re.compile(r"(sk-ant-[A-Za-z0-9_-]+|Bearer [^\s'\"]+|eyJ[A-Za-z0-9_.-]+|rt-[A-Za-z0-9_-]+"
+                     r"|ya29\.[A-Za-z0-9_.-]{20,}|1//0[A-Za-z0-9_-]{30,})")
 
 
 class PollError(RuntimeError):
@@ -289,13 +293,11 @@ def poll(claude_home, codex_home, http=None, now=None):
 
 
 def summary(used):
+    """One log line of every gated provider's usage; a provider absent from *used* is left out."""
     parts = []
-    for name in PROVIDERS:
+    for name in usage.PROVIDERS:
+        if name not in used:
+            continue
         window = used.get(name)
-        if window is None:
-            parts.append(f"{name} unknown")
-        elif "five_hour" in window:
-            parts.append(f"{name} 5h {window['five_hour']:.0f}% / 7d {window['seven_day']:.0f}%")
-        else:
-            parts.append(f"{name} 7d {window['seven_day']:.0f}%")
+        parts.append(f"{name} unknown" if window is None else f"{name} {usage.describe(window)}")
     return "usage: " + "; ".join(parts)

@@ -80,6 +80,8 @@ OPENCODE_SKILLS_MOUNT = WORKER_HOME + "/.agents/skills"
 # hardened container under the same name prefix, so stop and reap are shared.
 OPENCODE = "opencode"
 CLAUDE_CODE = "claude-code"
+# Google's agy CLI (fleet/antigravity_worker.py), read from docker logs like Claude Code.
+ANTIGRAVITY = "antigravity"
 # Workers recorded before worker_runtime existed ran openhands-agent-server,
 # which no image ships any more. Their status cannot be read, so it is ERROR:
 # the controller stops them and reconciles their checkouts.
@@ -134,6 +136,9 @@ def terminal_status(worker: Worker) -> str | None:
     if worker.runtime == CLAUDE_CODE:
         from fleet import claude_worker
         return claude_worker.terminal_status(worker)
+    if worker.runtime == ANTIGRAVITY:
+        from fleet import antigravity_worker
+        return antigravity_worker.terminal_status(worker)
     # LEGACY, or a runtime this controller does not know: nothing can read it.
     return "ERROR"
 
@@ -411,6 +416,9 @@ def stop_worker(container: str) -> None:
         detail = check.stderr.lower()
         if check.returncode != 0 and ("no such object" in detail or
                                       "no such container" in detail):
+            # An Antigravity worker's copy of the sign-in dies with it (no-op for any other worker).
+            from fleet import antigravity
+            antigravity.remove_home(None, container)
             return
         if check.returncode != 0:
             raise RuntimeError(f"could not prove worker {container} stopped: {check.stderr[:200]}")

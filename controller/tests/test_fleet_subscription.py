@@ -282,3 +282,20 @@ class UserAgentTests(unittest.TestCase):
                                      {"Content-Type": "application/json"}, b"{}")
         self.assertEqual(seen["user-agent"], subscription.USER_AGENT)
         self.assertNotIn("python-urllib", seen["user-agent"].lower())
+
+
+class AntigravitySummaryTests(unittest.TestCase):
+    def test_summary_names_antigravity_quota_when_reported(self):
+        self.assertEqual(subscription.summary({"claude": None, "codex": {"seven_day": 2.0},
+                                               "antigravity": {"quota": 64.0, "buckets": {"m": 64.0}}}),
+                         "usage: claude unknown; codex 7d 2%; antigravity quota 64%")
+        self.assertEqual(subscription.summary({"claude": None, "codex": None, "antigravity": None}),
+                         "usage: claude unknown; codex unknown; antigravity unknown")
+
+    def test_google_tokens_are_redacted(self):
+        access, refresh = "ya29.a0AfB_" + "s" * 30, "1//0gSecret-refresh" + "r" * 30
+        text = subscription.redact(f"token {access} and refresh {refresh}; half = n 1//2")
+        self.assertNotIn(access, text)
+        self.assertNotIn(refresh, text)
+        self.assertIn("n 1//2", text)
+

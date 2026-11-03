@@ -20,7 +20,11 @@ def main() -> None:
         directory.mkdir(parents=True, exist_ok=True)
         directory.chmod(0o700)
     grants = GrantTable(home / "usage")
-    credentials = CredentialStore(home / "credentials")
+    # Antigravity's usage comes from Google's own agy run on the master home; the broker never
+    # holds or refreshes that login (fleet/antigravity.py).
+    from fleet import antigravity
+    credentials = CredentialStore(home / "credentials", antigravity_poll=antigravity.usage_window,
+                                  antigravity_ttl=float(os.environ.get("FLEET_AGY_USAGE_TTL", "120")))
     control = admin.serve(home / "admin.sock", grants, credentials, upstream)
     threading.Thread(target=control.serve_forever, daemon=True).start()
     server = proxy.serve((host, int(port)), proxy.make_handler(grants, credentials, upstream,

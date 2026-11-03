@@ -353,7 +353,7 @@ class EngineTests(unittest.TestCase):
 
     def test_only_the_local_provider_runs_on_the_fleet_endpoint(self):
         self.assertEqual([self.settings.fleet.endpoint(p) for p in fleet_settings.PROVIDERS],
-                         ["http://172.17.0.1:8787/v1", "", "", ""])
+                         ["http://172.17.0.1:8787/v1", "", "", "", ""])
         self.assertEqual(self.settings.fleet.endpoint("local-small"), "")
         self.assertIsNone(self.settings.ticket_agent("local-small"))
         self.assertEqual(fleet_settings.LOCAL_PROVIDERS, ("local",))
@@ -881,6 +881,60 @@ class UpgradeTests(FileCase):
             settings = fleet_settings.load()
         self.assertEqual((settings.version, settings.agent("local").name), (2, "Smith"))
         self.assertEqual(settings.to_json(), other)
+
+
+class AntigravityEngineTests(unittest.TestCase):
+    """Antigravity is an engine an agent may pick; no default agent uses it (vap-ysdr)."""
+
+    def raw(self):
+        raw = sample()
+        raw["agents"].append({"id": "argon", "name": "Argon", "handle": "argon", "avatar": "",
+                              "engine": {"runtime": "antigravity", "provider": "antigravity",
+                                         "model": "gemini-4-argon-high"},
+                              "modes": ["direct", "tickets"], "archived": False})
+        return raw
+
+    def test_an_antigravity_agent_validates_and_resolves_to_its_own_engine(self):
+        settings = fleet_settings.validate(self.raw())
+        agent = settings.agent("argon")
+        self.assertEqual(settings.engine_for(agent),
+                         fleet_settings.ResolvedEngine("antigravity", "antigravity", "gemini-4-argon-high", ""))
+        self.assertEqual(settings.ticket_agent("antigravity"), agent)
+
+    def test_it_is_off_by_default_and_offered_in_settings(self):
+        self.assertFalse(any(a["engine"]["provider"] == "antigravity" for a in sample()["agents"]))
+        options = fleet_settings.ui_engine_options()
+        choice = next(e for e in options["engines"] if e["value"] == "antigravity/antigravity")
+        self.assertEqual((choice["model_field"], choice["label"]), ("model", "Antigravity · antigravity"))
+        self.assertEqual(options["default_models"]["antigravity"], fleet_settings.DEFAULT_ANTIGRAVITY_MODEL)
+
+    def test_an_auto_engine_never_resolves_to_antigravity(self):
+        settings = fleet_settings.validate(self.raw())
+        with self.assertRaises(ValueError):
+            settings.engine_for(settings.agent("frontier"), "antigravity")
+
+    def test_no_read_only_team_role_takes_an_antigravity_agent(self):
+        # Until headless agy is proven to keep a read-only role's rules (vap-oq1a).
+        for role in fleet_settings.TEAM_ROLES:
+            with self.subTest(role=role):
+                raw = self.raw()
+                raw["team"][role] = "argon"
+                with self.assertRaises(fleet_settings.SettingsError) as caught:
+                    fleet_settings.validate(raw)
+                self.assertEqual(caught.exception.field, f"team.{role}")
+        raw = self.raw()
+        raw["team"]["builders"] = ["argon"]
+        self.assertEqual(fleet_settings.validate(raw).team.builders, ("argon",))
+
+    def test_the_default_team_never_leads_or_reviews_with_antigravity(self):
+        agents = [a for a in self.raw()["agents"]]
+        agents.insert(0, agents.pop())  # Argon first
+        team = fleet_settings.default_team(agents, 2)
+        for role in fleet_settings.TEAM_ROLES:
+            self.assertNotEqual(team[role], "argon")
+        alone = [agents[0], {**agents[1], "modes": ["direct"]}]
+        team = fleet_settings.default_team(alone, 2)
+        self.assertNotEqual(team["lead"], "argon")
 
 
 if __name__ == "__main__":

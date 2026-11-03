@@ -66,3 +66,126 @@ class ScannerUsageGateTests(unittest.TestCase):
                               used={"claude": {"five_hour": 1, "seven_day": 1}, "codex": {"five_hour": 1, "seven_day": 50}})
         self.assertEqual(register.call_args.args[1:], ("claude", 1000, 60))
         self.assertEqual(start.call_args.kwargs["token"], "grant-token")
+
+
+def _with_antigravity_agent():
+    raw = settings_fixture.sample()
+    raw["agents"].append({"id": "argon", "name": "Argon", "handle": "argon", "avatar": "",
+                          "engine": {"runtime": "antigravity", "provider": "antigravity", "model": "gemini-4-argon"},
+                          "modes": ["direct", "tickets"], "archived": False})
+    return scan.fleet_settings.validate(raw)
+
+
+class AntigravityScannerTests(unittest.TestCase):
+    """Antigravity reaches tickets only through a pinned agent, under its quota and cap (vap-ysdr)."""
+
+    FREE = {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": {"seven_day": 1.0},
+            "antigravity": {"quota": 10.0}}
+
+    def setUp(self):
+        patcher = patch.object(scan, "FLEET_SETTINGS", _with_antigravity_agent())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.bead = {"id": "b", "labels": ["agent:argon", "tier:frontier"]}
+
+    def test_a_pinned_bead_runs_on_antigravity_within_its_quota_and_cap(self):
+        with patch("fleet.antigravity.running", return_value=0):
+            self.assertEqual(scan.launch_tier(self.bead, "frontier", self.FREE), "antigravity")
+        with patch("fleet.antigravity.running", return_value=1):
+            self.assertIsNone(scan.launch_tier(self.bead, "frontier", self.FREE))
+        with patch("fleet.antigravity.running", side_effect=RuntimeError("docker down")), \
+                patch("builtins.print"):
+            self.assertIsNone(scan.launch_tier(self.bead, "frontier", self.FREE))
+        over = {**self.FREE, "antigravity": {"quota": 95.0}}
+        with patch("fleet.antigravity.running", return_value=0):
+            self.assertIsNone(scan.launch_tier(self.bead, "frontier", over))
+            self.assertIsNone(scan.launch_tier(self.bead, "frontier", {**self.FREE, "antigravity": None}))
+        self.assertEqual(scan.usage_wait_providers(self.bead), ("antigravity",))
+
+    def test_auto_never_picks_antigravity(self):
+        full = {"claude": {"five_hour": 99.0, "seven_day": 99.0}, "codex": {"seven_day": 99.0},
+                "antigravity": {"quota": 0.0}}
+        self.assertIsNone(scan.launch_tier({"id": "b", "labels": ["tier:frontier"]}, "frontier", full))
+        self.assertEqual(scan.usage_wait_providers({"id": "b", "labels": []}), ("claude", "codex"))
+        self.assertEqual(scan.ticket_provider("antigravity"), "frontier")
+        self.assertEqual(scan.current_tier({"labels": ["tier:antigravity"]}), "frontier")
+
+    def test_its_review_tier_is_antigravity(self):
+        worker = scan.isolation.Worker("fleet-worker-0123456789abcdef", "docker:logs", "none", "s",
+                                       scan.isolation.ANTIGRAVITY)
+        self.assertEqual(scan.publication_review_tier({"metadata": {"worker_tier": "frontier"}}, worker, False),
+                         "antigravity")
+        self.assertEqual(scan.run_provider({"metadata": {"worker_tier": "frontier"}}, worker), "antigravity")
+
+    def test_a_review_of_antigravity_work_runs_on_auto_frontier_without_the_pin(self):
+        import tempfile
+        metadata = {"repo": "o/r", "review_tier": "antigravity", "review_workspace": "/t", "review_commit": "c",
+                    "review_branch": "b", "review_round": 0}
+        bead = {"id": "b", "labels": ["agent:argon", "tier:frontier"], "metadata": metadata}
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(scan, "_head", return_value="c"), \
+                patch.object(scan.recovery, "prepare"), \
+                patch.object(scan, "Path", side_effect=lambda value: Path(tmp) / Path(value).name), \
+                patch.object(scan, "project_settings", return_value={}), \
+                patch.object(scan, "set_phase"), \
+                patch.object(scan.beads, "set_metadata") as saved, \
+                patch.object(scan, "wait_for_ticket_agent", return_value=False) as waits, \
+                patch.object(scan, "start_isolated") as start:
+            used = {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": {"seven_day": 99.0},
+                    "antigravity": {"quota": 0.0}}
+            self.assertEqual(scan._start_publication_worker(bead, "t", "review", "p", 1, used), 1)
+            tier, reviewer = start.call_args.args[2], start.call_args.kwargs["bead"]
+            self.assertEqual(tier, "claude")
+            self.assertNotIn("agent:argon", reviewer["labels"])
+            self.assertEqual(waits.call_args.args[0]["labels"], ["tier:frontier"])
+            # With no frontier usage, the review waits; it never falls back to Antigravity.
+            start.reset_mock()
+            self.assertEqual(scan._start_publication_worker(
+                bead, "t", "review", "p", 1, {**used, "claude": {"five_hour": 99.0, "seven_day": 99.0}}), 0)
+            start.assert_not_called()
+            saved.assert_called_with("b", review_wait="waiting for frontier review usage")
+
+    def test_a_quota_limit_drops_the_brokers_usage_and_capacity_retries(self):
+        worker = scan.isolation.Worker("fleet-worker-0123456789abcdef", "docker:logs", "none", "s",
+                                       scan.isolation.ANTIGRAVITY)
+        quota = [{"type": "error", "error": "AGY_ERROR: individual quota reached"}]
+        busy = [{"type": "error", "error": "AGY_ERROR: MODEL_CAPACITY_EXHAUSTED"}]
+        for events, limited, forgotten in ((quota, True, True), (busy, True, False)):
+            with patch.object(scan.worker_events, "fetch_events", return_value=events), \
+                    patch.object(scan.broker_client, "forget_usage") as forget:
+                self.assertIs(scan.worker_usage_limited(worker), limited)
+            self.assertEqual(forget.called, forgotten)
+        claude = scan.isolation.Worker("fleet-worker-0123456789abcdef", "docker:logs", "none", "s",
+                                       scan.isolation.CLAUDE_CODE)
+        with patch.object(scan.worker_events, "fetch_events", return_value=busy):
+            self.assertFalse(scan.worker_usage_limited(claude))
+
+    def test_a_full_provider_cap_reopens_the_bead_without_an_alert(self):
+        bead = {"id": "b", "metadata": {"repo": "o/r", "issue": 1}}
+        with patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan.beads, "set_metadata") as stored, \
+                patch.object(scan.view_registry, "record_alert") as alert, \
+                patch.object(scan.server_beads, "note") as note, patch("sys.stdout"):
+            scan.provider_busy(bead, "1 Antigravity worker(s) already running")
+        reopen.assert_called_once_with("b")
+        stored.assert_not_called()
+        alert.assert_not_called()
+        note.assert_not_called()
+        self.assertTrue(issubclass(scan.launch.ProviderBusy, RuntimeError))
+
+    def test_provider_usage_reports_antigravity_only_when_signed_in(self):
+        ok = {"state": "ok", "window": {"five_hour": 1.0, "seven_day": 2.0}, "detail": ""}
+        cases = (({"state": "off", "window": None, "detail": "not signed in"}, None, []),
+                 ({"state": "ok", "window": {"quota": 40.0}, "detail": ""}, {"quota": 40.0}, []),
+                 ({"state": "needs-login", "window": None, "detail": "expired"}, None,
+                  ["broker: antigravity needs login (run: scripts/antigravity-login.sh login)"]))
+        for report, window, extra in cases:
+            lines = []
+            with self.subTest(state=report["state"]), \
+                    patch.object(scan.broker_client, "status",
+                                 return_value={"claude": ok, "codex": ok, "antigravity": report}), \
+                    patch("builtins.print", side_effect=lambda *parts, **kw: lines.append(" ".join(map(str, parts)))):
+                used = scan.provider_usage()
+            self.assertEqual(used.get("antigravity"), window)
+            self.assertEqual(lines[:-1], extra)
+            self.assertEqual("antigravity" in lines[-1], report["state"] != "off")

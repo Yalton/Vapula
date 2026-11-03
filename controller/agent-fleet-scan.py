@@ -1158,7 +1158,8 @@ def current_tier(bead):
             tier = label.split(":", 1)[1]
             # local-small, local-coder: retired tiers whose work runs on local.
             return {"local": "local", "frontier": "frontier",
-                    "claude": "frontier", "codex": "frontier"}.get(tier, "local")
+                    "claude": "frontier", "codex": "frontier",
+                    "antigravity": "frontier"}.get(tier, "local")
     return "local"
 
 
@@ -1297,9 +1298,21 @@ def run_provider(bead, worker, ci=False):
 
 
 def worker_usage_limited(worker):
-    """True when the worker's top-level session ended on a vendor usage-limit error."""
+    """True when the worker's top-level session ended on a vendor usage-limit error, or on
+    Google's transient model-capacity refusal: both resume the saved work once usage reads
+    available, so a capacity refusal retries at the next scan without spending an attempt.
+    A real Antigravity limit also drops the broker's cached usage, so the gate sees it."""
     try:
-        return usage.final_limit_hit(worker_events.fetch_events(worker, None))
+        events = worker_events.fetch_events(worker, None)
+        if usage.final_limit_hit(events):
+            if worker.runtime == isolation.ANTIGRAVITY:
+                try:
+                    broker_client.forget_usage("antigravity")
+                except Exception as exc:  # noqa: BLE001 - the broker's cache expires on its own
+                    print(f"  antigravity: could not drop the broker's usage ({type(exc).__name__})",
+                          file=sys.stderr)
+            return True
+        return worker.runtime == isolation.ANTIGRAVITY and usage.final_capacity_hit(events)
     except Exception as exc:  # noqa: BLE001 - unreadable events: today's failed-attempt path
         print(f"  {worker.container}: events unavailable for the usage-limit check "
               f"({type(exc).__name__})", file=sys.stderr)
@@ -1313,7 +1326,8 @@ def usage_wait_providers(bead):
     agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
     if agent is not None and agent.engine.provider in usage.PROVIDERS:
         return (agent.engine.provider,)
-    return usage.PROVIDERS
+    # Auto never picks Antigravity: only a bead pinned to an Antigravity agent waits for it.
+    return usage.AUTO_PROVIDERS
 
 
 def avoided_providers(bead, now=None):
@@ -3474,7 +3488,7 @@ def note_view_result(container, message, *, failed=False):
 FLEET_SETTINGS = None
 # A resolved launch tier and the ticket provider whose agent it runs: frontier
 # tickets resolve to claude or codex before launch. Every other tier is local.
-TICKET_PROVIDERS = {"claude": "frontier", "codex": "frontier"}
+TICKET_PROVIDERS = {"claude": "frontier", "codex": "frontier", "antigravity": "frontier"}
 
 
 def ticket_provider(tier):
@@ -3591,7 +3605,7 @@ def avoid_excludes(used, agents, past_gate=None):
         if not _is_auto(agent):
             continue
         gate = usage.gate(agent.past_usage_gate if past_gate is None else past_gate)
-        left = [name for name in usage.PROVIDERS if usage.available(name, (used or {}).get(name), gate)]
+        left = [name for name in usage.AUTO_PROVIDERS if usage.available(name, (used or {}).get(name), gate)]
         if len(left) == 1:
             labels.append(avoid_label(left[0], agent.id))
     return labels
@@ -3625,9 +3639,22 @@ def launch_tier(bead, tier, used):
     gate = agent_gate(agent, bead) if agent is not None else None
     if agent is not None and agent.engine.provider in usage.PROVIDERS:
         provider = agent.engine.provider
-        return provider if usage.available(provider, (used or {}).get(provider), gate) else None
+        if not usage.available(provider, (used or {}).get(provider), gate):
+            return None
+        # Antigravity has its own worker cap (antigravity.MAX_WORKERS): a full cap waits like usage.
+        return None if provider == "antigravity" and antigravity_busy() else provider
     return usage.choose_provider(used or {}, threshold=gate, allowed=tuple(
-        name for name in usage.PROVIDERS if name not in avoided_providers(bead)))
+        name for name in usage.AUTO_PROVIDERS if name not in avoided_providers(bead)))
+
+
+def antigravity_busy():
+    """True when the Antigravity worker cap is full, or Docker cannot say it is not."""
+    from fleet import antigravity
+    try:
+        return antigravity.running() >= antigravity.MAX_WORKERS
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"  antigravity: worker count unavailable ({type(exc).__name__}); waiting", file=sys.stderr)
+        return True
 
 
 def wait_for_ticket_agent(bead, tier, *, dry_run=False):
@@ -3787,6 +3814,15 @@ def launch_failed(bead, why):
         print(f"  {work_name(metadata)}: could not report the launch failure ({exc})", file=sys.stderr)
 
 
+def provider_busy(bead, why):
+    """Hand back a bead whose provider's own worker cap filled first (launch.ProviderBusy).
+
+    A wait, like a busy local slot: the bead is reopened for the next scan, with no
+    alert, no note and no recorded launch failure."""
+    beads.reopen(bead["id"])
+    print(f"  {work_name(bead.get('metadata') or {})}: waiting ({why}); bead reopened")
+
+
 def one_line(exc, token):
     """A launch failure as one printable line, with the Gitea token removed."""
     text = str(exc).replace(token, "[redacted]") if token else str(exc)
@@ -3856,6 +3892,9 @@ def reap_orphan_workers(dry_run=False):
             print(f"  could not reconcile uncertain OpenCode workers ({exc})", file=sys.stderr)
         for name in isolation.reap_stale_verifiers():
             print(f"  removed stale container {name}")
+        from fleet import antigravity
+        for name in antigravity.sweep():
+            print(f"  removed the Antigravity home of gone worker {name}")
     running = isolation.running_workers()
     if not running:
         return
@@ -4664,6 +4703,9 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                       "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "normal"})
         except ScanTimeout:
             raise
+        except launch.ProviderBusy as exc:
+            provider_busy(bead, one_line(exc, token))
+            break
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
             launch_failed(bead, one_line(exc, token))
             # A reopened bead is immediately eligible again.  Retrying it in
@@ -6707,6 +6749,7 @@ def publication_review_tier(bead, worker, ci):
                 else metadata.get("ci_attempt_tier") if ci else metadata.get("worker_tier"))
                or current_tier(bead))
     return ("claude" if worker.runtime == isolation.CLAUDE_CODE else
+            "antigravity" if worker.runtime == isolation.ANTIGRAVITY else
             "codex" if logical == "frontier" else logical)
 
 
@@ -7359,10 +7402,20 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
     if tier == "frontier":
         mark_repair_stuck(bead, token, "review lost its selected provider")
         return 0
+    reviewer_bead = bead
+    if kind == "review" and tier in fleet_settings.NO_READ_ONLY_PROVIDERS:
+        # No read-only role runs there yet (vap-oq1a): Auto's frontier pick reviews, through
+        # that tier's ticket agent, not the builder's agent:<id> pin.
+        tier = usage.choose_provider(used or {})
+        if tier is None:
+            beads.set_metadata(bead["id"], review_wait="waiting for frontier review usage")
+            return 0
+        reviewer_bead = dict(bead, labels=[label for label in bead.get("labels") or ()
+                                           if not server_beads.agent_label([label])])
     if tier in usage.PROVIDERS and not usage.available(tier, (used or {}).get(tier)):
         beads.set_metadata(bead["id"], review_wait=f"waiting for {tier} review usage")
         return 0
-    if wait_for_ticket_agent(bead, tier):
+    if wait_for_ticket_agent(reviewer_bead, tier):
         return 0
     trusted = Path(metadata["review_workspace"])
     commit = metadata["review_commit"]
@@ -7387,7 +7440,7 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
     try:
         worker = start_isolated(str(workspace), prompt, tier,
                                 project_settings(metadata["repo"], token),
-                                on_worker=on_worker, bead=bead, gitea_token=token,
+                                on_worker=on_worker, bead=reviewer_bead, gitea_token=token,
                                 read_only=kind == "review",
                                 writable=(review.PIECE_FILE,) if kind == "review" else (),
                                 view={"repo": metadata["repo"], "issue": metadata.get("issue"),
@@ -8075,8 +8128,12 @@ def provider_usage():
     for name in usage.PROVIDERS:
         entry = providers.get(name) or {}
         used[name] = entry.get("window") if entry.get("state") == "ok" else None
-        if entry.get("state") == "needs-login":
-            print(f"broker: {name} needs login (run: python3 -m broker.login {name})")
+        if name == "antigravity" and entry.get("state") in (None, "off"):
+            used.pop(name)  # Not signed in: Antigravity is off, and the usage line leaves it out.
+        elif entry.get("state") == "needs-login":
+            fix = ("scripts/antigravity-login.sh login" if name == "antigravity"
+                   else f"python3 -m broker.login {name}")
+            print(f"broker: {name} needs login (run: {fix})")
         elif entry and entry.get("state") != "ok":
             print(f"broker: {name} unavailable ({entry.get('detail')})")
     print(subscription.summary(used))

@@ -8,6 +8,10 @@ WorkingDirectory=%h/agent-fleet/controller
 Environment=FLEET_BROKER_HOME=%h/agent-fleet/broker
 Environment=FLEET_BROKER_LISTEN=172.17.0.1:8790
 Environment=FLEET_BROKER_UPSTREAM=http://172.17.0.1:8787
+# Antigravity's master home (one owner sign-in, scripts/antigravity-login.sh) and the
+# host copy of the worker image's pinned agy, which the status poll runs (fleet/antigravity.py).
+Environment=FLEET_ANTIGRAVITY_HOME=%h/agent-fleet/antigravity
+Environment=FLEET_AGY_BIN=%h/agent-fleet/bin/agy
 # The install configuration (fleet/install_config.py, written by deploy.sh)
 # overrides the neutral defaults above.
 EnvironmentFile=-%h/.config/agent-fleet/install.env
@@ -16,7 +20,8 @@ ExecStart=/usr/bin/python3 -u -m broker.service
 Restart=on-failure
 RestartSec=5
 UMask=0077
-# The broker runs no subprocess; ExecStartPre's `ip` needs AF_NETLINK.
+# The only subprocess the broker runs is Google's agy for Antigravity's /usage
+# poll; ExecStartPre's `ip` needs AF_NETLINK.
 NoNewPrivileges=yes
 LockPersonality=yes
 RestrictRealtime=yes
@@ -26,9 +31,12 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # Filesystem sandbox. In a user unit these run in a user namespace (verified
 # on devhost 2026-10-04). The broker writes only FLEET_BROKER_HOME: admin.sock,
 # credentials/ (OAuth refresh) and usage/. deploy.sh creates it first, since a
-# missing ReadWritePaths entry stops the unit from starting.
+# missing ReadWritePaths entry stops the unit from starting. agy may rewrite its
+# own token in the Antigravity home while it answers /usage; "-" lets the unit
+# start before that home exists.
 ProtectSystem=strict
 ReadWritePaths=%h/agent-fleet/broker
+ReadWritePaths=-%h/agent-fleet/antigravity
 PrivateTmp=yes
 StandardOutput=journal
 StandardError=journal

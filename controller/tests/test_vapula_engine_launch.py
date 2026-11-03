@@ -792,3 +792,177 @@ class SettingsEngineTests(unittest.TestCase):
         self.tick(eng, tid, None)
         _, resume = self.tick(eng, tid, "FINISHED")
         self.assertEqual(resume.call_args.kwargs["model"], "opus")
+
+class AntigravityDirectTests(unittest.TestCase):
+    """A direct task pinned to Antigravity runs agy with no grant, under its cap (vap-ysdr)."""
+
+    NAME = "fleet-direct-0123456789abcdef"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        self.store = Store(self.root / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.return_value = "https://g/o/r.git"
+        self.cap = MagicMock()
+        self.cap.decide.return_value = ("antigravity", "")
+        cfg = EngineConfig((Contact("argon", "Argon", "frontier", "antigravity", ("direct",)),), ("o/r",), "x:y", 1)
+        self.eng = engine.Engine(self.store, cfg, self.git, self.cap, workspace_root=self.root, token="T")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def launch(self, running=0):
+        from fleet import antigravity_worker
+        worker = Worker(self.NAME, antigravity_worker.ENDPOINT, antigravity_worker.KEY, "sess", "antigravity")
+        tid = self.store.create_direct("argon", "o/r", "x")
+        with patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")), \
+             patch("fleet.isolation.new_direct_name", return_value=self.NAME), \
+             patch("fleet.antigravity.running", return_value=running), \
+             patch("fleet.broker_client.register") as register, \
+             patch.object(antigravity_worker, "start", return_value=worker) as start:
+            self.eng.step(self.store.thread(tid))
+        return tid, start, register
+
+    def test_it_launches_agy_without_a_broker_grant(self):
+        tid, start, register = self.launch()
+        register.assert_not_called()
+        self.assertEqual(start.call_args.kwargs["model"], "gemini-4-argon")
+        attempt = self.store.current_attempt(tid)
+        self.assertEqual((self.store.thread(tid)["state"], attempt["runtime"]), ("running", "antigravity"))
+        self.assertEqual(self.eng.worker(attempt).runtime, "antigravity")
+
+    def test_a_full_cap_waits_without_an_attempt(self):
+        tid, start, _ = self.launch(running=1)
+        start.assert_not_called()
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("queued", capacity.LOCAL_SLOT_WAIT))
+        self.assertIsNone(self.store.current_attempt(tid))
+
+    def test_losing_the_last_slot_to_another_launcher_is_a_wait(self):
+        from fleet import antigravity_worker, launch
+        tid = self.store.create_direct("argon", "o/r", "x")
+        busy = launch.ProviderBusy("1 Antigravity worker(s) already running")
+        with patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")), \
+             patch("fleet.isolation.new_direct_name", return_value=self.NAME), \
+             patch("fleet.antigravity.running", return_value=0), \
+             patch("fleet.launch.stop_and_revoke", return_value=None), \
+             patch.object(antigravity_worker, "start", side_effect=busy):
+            self.eng.step(self.store.thread(tid))
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("queued", capacity.LOCAL_SLOT_WAIT))
+        self.assertNotIn(tid, self.eng._launch_failures)  # never counted toward giving up
+        with patch("fleet.launch.stop_and_revoke", return_value=None):
+            aid = self.store.new_attempt(tid, "b", "/w", "antigravity")
+            self.assertEqual(self.eng.abort_spawn(aid, self.NAME, busy), capacity.LOCAL_SLOT_WAIT)
+
+    def test_no_read_only_role_runs_on_antigravity(self):
+        from fleet.settings import ResolvedEngine
+        resolved = ResolvedEngine("antigravity", "antigravity", "gemini-4-argon", "")
+        with patch("fleet.launch.start") as start, self.assertRaisesRegex(RuntimeError, "read-only"):
+            self.eng.spawn(1, self.root, self.NAME, "p", "antigravity", resolved, {}, use_opencode=False,
+                           read_only=True, writable=("PLAN.md",))
+        start.assert_not_called()
+
+    def test_a_read_only_role_falls_back_to_the_auto_planner(self):
+        tid = self.store.create_direct("argon", "o/r", "x")
+        self.cap.decide.return_value = ("claude", "")
+        self.assertEqual(self.eng._reader(self.store.thread(tid), "antigravity"), ("claude", ""))
+        self.assertEqual(self.cap.decide.call_args.args[0].provider, None)  # Auto, never the pin
+        self.assertEqual(self.eng._reader(self.store.thread(tid), "codex"), ("codex", ""))
+        self.cap.decide.return_value = (None, "frontier usage is high")
+        self.assertEqual(self.eng._reader(self.store.thread(tid), "antigravity"), (None, "frontier usage is high"))
+
+    def test_a_publication_review_of_antigravity_work_runs_on_auto_frontier(self):
+        from fleet.settings import ResolvedEngine
+        tid = self.store.create_direct("argon", "o/r", "x")
+        self.cap.decide.return_value = ("claude", "")
+        claude = ResolvedEngine("claude-code", "claude", "opus", "")
+        builder = {"provider": "antigravity", "model": "gemini-4-argon", "agent": "argon"}
+        with patch.object(self.eng.cfg, "planner_engine", return_value=claude, create=True) as planner, \
+                patch.object(self.eng, "running_count", return_value=0):
+            got = self.eng._publication_reader(self.store.thread(tid), builder)
+            self.assertEqual(got, claude)
+            planner.assert_called_once_with("claude", None)
+            # The repair writes; it stays on the builder's own provider.
+            self.cap.decide.return_value = ("antigravity", "")
+            with patch.object(self.eng.cfg, "engine_for", return_value=ResolvedEngine(
+                    "antigravity", "antigravity", "gemini-4-argon", ""), create=True), \
+                    patch("fleet.antigravity.running", return_value=0):
+                self.assertEqual(self.eng._publication_engine(self.store.thread(tid), builder).provider,
+                                 "antigravity")
+
+    def running(self):
+        tid = self.store.create_direct("argon", "o/r", "x")
+        workspace = self.root / "ws"
+        workspace.mkdir()
+        aid = self.store.new_attempt(tid, "b", str(workspace), "antigravity")
+        self.store.update_attempt(aid, container=self.NAME, endpoint="docker:logs", key="none",
+                                  conversation="sess", stage="launched", runtime="antigravity")
+        self.store.set_state(tid, "running")
+        return tid, aid
+
+    def tick(self, tid, status, events=()):
+        from fleet import antigravity_worker
+        with patch.object(antigravity_worker, "terminal_status", return_value=status), \
+             patch.object(antigravity_worker, "fetch_events", return_value=list(events)), \
+             patch("fleet.isolation.stop_worker"), \
+             patch("fleet.launch.stop_and_revoke"), \
+             patch("fleet.isolation.reclaim_candidate"):
+            self.eng.step(self.store.thread(tid))
+
+    def test_messages_wait_for_a_follow_up(self):
+        tid, _ = self.running()
+        self.store.add_message(tid, "also add docs")
+        self.tick(tid, None)
+        self.assertEqual(self.store.thread(tid)["reason"], engine.ANTIGRAVITY_QUEUED)
+        self.assertEqual(len(self.store.pending_messages(tid)), 1)
+
+    def test_an_expired_sign_in_stalls_for_the_owner(self):
+        tid, aid = self.running()
+        self.tick(tid, "ERROR", [{"id": "e1", "type": "error",
+                                  "error": "error: Authentication expired. Please log back in."}])
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("stalled", engine.ANTIGRAVITY_SIGN_IN))
+
+    def test_a_capacity_error_retries_with_backoff_not_a_usage_pause(self):
+        tid, aid = self.running()
+        self.cap.decide.return_value = ("antigravity", "")
+        now_ = self.eng.clock()
+        with patch("fleet.broker_client.forget_usage") as forget:
+            self.tick(tid, "ERROR", [{"id": "e1", "type": "error",
+                                      "error": "AGY_ERROR: MODEL_CAPACITY_EXHAUSTED: try again later"}])
+        thread, attempt = self.store.thread(tid), self.store.attempt(aid)
+        self.assertEqual((thread["state"], attempt["detail"]), ("usage-wait", engine.CAPACITY_RETRY))
+        self.assertIn("model capacity", thread["reason"])
+        self.assertEqual(thread["usage_pauses"], 0)  # never counted toward the usage-limit stall
+        delay = engine._epoch(thread["resume_at"]) - now_
+        self.assertTrue(engine.CAPACITY_BACKOFF_SECONDS - 5 <= delay <= engine.CAPACITY_BACKOFF_SECONDS + 5, delay)
+        forget.assert_not_called()  # usage is untouched by Google's capacity
+
+    def test_capacity_retries_back_off_and_then_fail(self):
+        delays = [self.eng._capacity_delay(n) for n in range(engine.CAPACITY_RETRY_LIMIT)]
+        self.assertEqual(delays, sorted(delays))
+        self.assertLessEqual(delays[-1], engine.CAPACITY_BACKOFF_MAX)
+        self.assertIsNone(self.eng._capacity_delay(engine.CAPACITY_RETRY_LIMIT))
+
+    def test_a_quota_error_drops_the_brokers_cached_usage(self):
+        tid, aid = self.running()
+        self.cap.decide.return_value = (None, "antigravity at quota 100% (gate 70%)")
+        self.cap._blocked_until = None
+        with patch("fleet.broker_client.forget_usage") as forget:
+            self.tick(tid, "ERROR", [{"id": "e1", "type": "error",
+                                      "error": "AGY_ERROR: individual quota reached"}])
+        forget.assert_called_once_with("antigravity")
+        self.assertEqual(self.store.thread(tid)["state"], "usage-wait")
+
+    def test_a_quota_error_pauses_for_usage(self):
+        tid, aid = self.running()
+        self.cap.decide.return_value = (None, "antigravity at quota 100% (gate 70%)")
+        self.cap._blocked_until = None
+        self.tick(tid, "ERROR", [{"id": "e1", "type": "error",
+                                  "error": "AGY_ERROR: RESOURCE_EXHAUSTED: individual quota reached"}])
+        self.assertEqual(self.store.thread(tid)["state"], "usage-wait")
+        self.assertEqual(self.store.attempt(aid)["status"], "usage-wait")
+

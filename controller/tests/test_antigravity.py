@@ -1,0 +1,263 @@
+"""Antigravity's credential home, usage poll and per-worker home copies (vap-ysdr).
+
+No test runs agy: the poll's runner is a fake, and the /usage shapes below are
+written from the documented retrieveUserQuota fields (per-model remainingFraction
+and resetTime), not from a real sample.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import antigravity, subscription, usage
+
+NOW = datetime(2026, 11, 3, 12, tzinfo=timezone.utc).timestamp()
+
+
+def signed_in(root: Path) -> Path:
+    home = root / "antigravity"
+    (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home / ".gemini" / "oauth_creds.json").write_text('{"refresh_token": "1//secret-refresh"}')
+    (home / ".gemini" / "antigravity-cli" / "settings.json").write_text('{"model": "gemini-4-argon"}')
+    return home
+
+
+class FakeRun:
+    def __init__(self, code=0, out="", err=""):
+        self.reply, self.calls = (code, out, err), []
+
+    def __call__(self, argv, env, cwd, timeout):
+        self.calls.append((argv, env, cwd, timeout))
+        return self.reply
+
+
+class ParseUsageTests(unittest.TestCase):
+    def test_camel_case_buckets_gate_on_the_worst_one(self):
+        body = {"buckets": [
+            {"modelId": "gemini-4-argon", "tokenType": "REQUESTS", "remainingFraction": 0.75,
+             "resetTime": "2026-11-04T00:00:00Z"},
+            {"modelId": "gemini-3.7-flash", "remainingFraction": 0.2, "resetTime": "2026-11-03T17:00:00Z"}]}
+        window = antigravity.parse_usage(json.dumps(body), NOW)
+        self.assertAlmostEqual(window["quota"], 80.0)
+        self.assertEqual(window["resets_at"], {"quota": datetime(2026, 11, 3, 17, tzinfo=timezone.utc).timestamp()})
+        self.assertEqual(window["buckets"], {"gemini-4-argon": 25.0, "gemini-3.7-flash": 80.0})
+        self.assertTrue(usage.measured(window, "antigravity"))
+
+    def test_snake_case_percentages_nested_anywhere(self):
+        body = {"plan": "pro", "quota": {"models": [
+            {"model_id": "gemini-4-argon", "remaining_percent": 40, "reset_in_seconds": 600}]}}
+        window = antigravity.parse_usage(json.dumps(body), NOW)
+        self.assertAlmostEqual(window["quota"], 60.0)
+        self.assertEqual(window["resets_at"], {"quota": NOW + 600})
+
+    def test_a_json_line_after_other_output(self):
+        out = "Fetching quota...\n" + json.dumps({"remaining_fraction": 1.0}) + "\n"
+        self.assertEqual(antigravity.parse_usage(out, NOW)["quota"], 0.0)
+
+    def test_the_watched_models_narrow_the_gate(self):
+        body = {"buckets": [{"modelId": "gemini-4-argon", "remainingFraction": 0.9},
+                            {"modelId": "gemini-3-pro-image", "remainingFraction": 0.0}]}
+        window = antigravity.parse_usage(json.dumps(body), NOW, models=("argon",))
+        self.assertAlmostEqual(window["quota"], 10.0)
+
+    def test_unusable_output_is_a_poll_error(self):
+        for out in ("", "not json", json.dumps({"plan": "pro"}), json.dumps({"remainingFraction": 1.7}),
+                    json.dumps({"remainingFraction": "half"}), json.dumps([{"remaining_percent": None}])):
+            with self.subTest(out=out), self.assertRaises(subscription.PollError):
+                antigravity.parse_usage(out, NOW)
+
+    def test_a_bad_reset_time_is_only_advisory(self):
+        body = {"buckets": [{"modelId": "m", "remainingFraction": 0.0, "resetTime": "soon"}]}
+        window = antigravity.parse_usage(json.dumps(body), NOW)
+        self.assertEqual(window["quota"], 100.0)
+        self.assertNotIn("resets_at", window)
+
+
+class PollTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_no_sign_in_is_not_configured_and_runs_nothing(self):
+        run = FakeRun()
+        with self.assertRaises(antigravity.NotConfigured):
+            antigravity.usage_window(self.root / "antigravity", run=run, now=NOW, binary="/bin/agy")
+        self.assertEqual(run.calls, [])
+        self.assertTrue(issubclass(antigravity.NotConfigured, subscription.CredentialMissing))
+
+    def test_the_poll_runs_agy_usage_on_the_master_home_with_credits_off(self):
+        home = signed_in(self.root)
+        run = FakeRun(out=json.dumps({"buckets": [{"modelId": "m", "remainingFraction": 0.5}]}))
+        window = antigravity.usage_window(home, run=run, now=NOW, binary="/opt/agy")
+        self.assertEqual(window["quota"], 50.0)
+        (argv, env, cwd, timeout), = run.calls
+        self.assertEqual(argv[:5], ["/opt/agy", "-p", "/usage", "--output-format", "json"])
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1]), {"useG1Credits": False})
+        self.assertEqual(env["HOME"], str(home))
+        self.assertEqual(env["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
+        # No D-Bus: agy keeps the token in its file storage, never the host keyring.
+        self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", env)
+        self.assertEqual(cwd, str(home))
+        self.assertGreater(timeout, 0)
+
+    def test_an_expired_sign_in_needs_the_owner(self):
+        home = signed_in(self.root)
+        run = FakeRun(code=1, err="error: Authentication expired. Please log back in.")
+        with self.assertRaises(subscription.CredentialMissing):
+            antigravity.usage_window(home, run=run, now=NOW, binary="/bin/agy")
+
+    def test_a_failed_run_is_a_redacted_poll_error(self):
+        home = signed_in(self.root)
+        run = FakeRun(code=3, err='AGY_ERROR: {"status": "UNAVAILABLE"} Bearer ya29.secret-token')
+        with self.assertRaises(subscription.PollError) as caught:
+            antigravity.usage_window(home, run=run, now=NOW, binary="/bin/agy")
+        self.assertNotIsInstance(caught.exception, subscription.CredentialMissing)
+        self.assertNotIn("ya29.secret-token", str(caught.exception))
+        self.assertIn("exited 3", str(caught.exception))
+
+    def test_a_missing_binary_is_a_poll_error(self):
+        home = signed_in(self.root)
+        with self.assertRaises(subscription.PollError):
+            antigravity.usage_window(home, now=NOW, binary=str(self.root / "no-agy"))
+
+
+class WorkerHomeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = signed_in(self.root)
+        self.copies = self.root / "copies"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_copy_is_group_readable_and_turns_credits_off(self):
+        copy = antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef")
+        self.assertEqual(copy, self.copies / "fleet-direct-0123456789abcdef")
+        token = copy / ".gemini" / "oauth_creds.json"
+        self.assertEqual(token.read_text(), '{"refresh_token": "1//secret-refresh"}')
+        # The worker runs as 10001:1000: it reads the copy through the group.
+        self.assertTrue(token.stat().st_mode & 0o040)
+        self.assertFalse(token.stat().st_mode & 0o007)
+        settings = json.loads((copy / ".gemini" / "antigravity-cli" / "settings.json").read_text())
+        self.assertIs(settings["useG1Credits"], False)
+        self.assertEqual(settings["trustedWorkspaces"], ["/workspace"])
+        self.assertEqual(settings["model"], "gemini-4-argon")  # the owner's other settings stay
+        # The master is never changed.
+        master = json.loads((self.home / ".gemini" / "antigravity-cli" / "settings.json").read_text())
+        self.assertNotIn("useG1Credits", master)
+
+    def test_the_session_settings_sit_outside_the_home_the_agent_can_write(self):
+        copy = antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef",
+                                     read_only=True, writable=("PLAN.md",))
+        # Outside .gemini: the worker copies .gemini into its writable home; this file it
+        # only reads, from the read-only mount, through --settings.
+        session = copy / antigravity.SESSION_SETTINGS
+        self.assertEqual(session.parent, copy)
+        loaded = json.loads(session.read_text())
+        self.assertIs(loaded["useG1Credits"], False)
+        self.assertEqual(loaded["permissions"]["deny"][0], "command(*)")
+        self.assertFalse(session.stat().st_mode & 0o222 & ~0o200)
+
+    def test_a_read_only_copy_allows_only_reading_and_the_named_files(self):
+        copy = antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef",
+                                     read_only=True, writable=("PLAN.md",))
+        settings = json.loads((copy / ".gemini" / "antigravity-cli" / "settings.json").read_text())
+        self.assertEqual(settings["permissions"]["allow"], ["read_file(/workspace)", "write_file(/workspace/PLAN.md)"])
+        self.assertIn("command(*)", settings["permissions"]["deny"])
+        self.assertEqual(settings["permissions"]["ask"], [])
+
+    def test_no_sign_in_refuses_a_copy(self):
+        with self.assertRaises(antigravity.NotConfigured):
+            antigravity.copy_home(self.root / "nobody", self.copies, "fleet-direct-0123456789abcdef")
+
+    def test_links_and_foreign_names_are_refused_or_skipped(self):
+        (self.home / ".gemini" / "elsewhere").symlink_to("/etc")
+        copy = antigravity.copy_home(self.home, self.copies, "fleet-worker-0123456789abcdef")
+        self.assertFalse(os.path.lexists(copy / ".gemini" / "elsewhere"))
+        with self.assertRaises(ValueError):
+            antigravity.copy_home(self.home, self.copies, "../escape")
+
+    def test_a_claim_counts_and_copies_under_one_lock(self):
+        import fcntl
+        import os
+        held = []
+
+        def copy(*args, **kwargs):
+            fd = os.open(self.copies / antigravity.CAP_LOCK, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(fd)
+            return real(*args, **kwargs)
+
+        real = antigravity.copy_home
+        with patch.object(antigravity, "copy_home", side_effect=copy):
+            antigravity.claim_home(self.home, self.copies, "fleet-direct-0123456789abcdef",
+                                   limit=1, states=lambda names: {})
+        self.assertEqual(held, [True])
+        # The first claim's copy counts (young, its container not created yet): a second waits.
+        with self.assertRaises(antigravity.Busy):
+            antigravity.claim_home(self.home, self.copies, "fleet-worker-0123456789abcdef",
+                                   limit=1, states=lambda names: {})
+        self.assertFalse((self.copies / "fleet-worker-0123456789abcdef").exists())
+
+    def test_the_reapers_sweep_removes_copies_whose_container_is_gone(self):
+        antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef")
+        antigravity.copy_home(self.home, self.copies, "fleet-worker-0123456789abcdef")
+        old = time.time() - antigravity.SWEEP_GRACE - 10
+        for name in ("fleet-direct-0123456789abcdef", "fleet-worker-0123456789abcdef"):
+            os.utime(self.copies / name, (old, old))
+        states = lambda names: {"fleet-worker-0123456789abcdef": "running"}
+        self.assertEqual(antigravity.sweep(self.copies, states), ["fleet-direct-0123456789abcdef"])
+        self.assertTrue((self.copies / "fleet-worker-0123456789abcdef").exists())
+
+        def down(names):
+            raise RuntimeError("docker is not answering")
+        self.assertEqual(antigravity.sweep(self.copies, down), [])  # nothing removed blind
+        self.assertEqual(antigravity.sweep(self.root / "none", states), [])
+
+    def test_a_copy_is_private_to_the_owner_and_the_workers_group(self):
+        copy = antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef")
+        for path in [copy, *copy.rglob("*")]:
+            self.assertFalse(path.stat().st_mode & 0o007, path)  # no other user reads the token
+            self.assertFalse(path.stat().st_mode & 0o020, path)  # and the group writes nothing
+
+    def test_remove_home_drops_the_copy(self):
+        antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef")
+        antigravity.remove_home(self.copies, "fleet-direct-0123456789abcdef")
+        self.assertFalse((self.copies / "fleet-direct-0123456789abcdef").exists())
+        antigravity.remove_home(self.copies, "fleet-direct-0123456789abcdef")  # idempotent
+        antigravity.remove_home(self.copies, "not a worker")  # never outside the copies
+
+    def test_sweep_removes_copies_whose_container_is_gone(self):
+        for name in ("fleet-direct-000000000000000a", "fleet-direct-000000000000000b"):
+            antigravity.copy_home(self.home, self.copies, name)
+        states = lambda names: {"fleet-direct-000000000000000a": "running", "fleet-direct-000000000000000b": ""}
+        # A fresh copy may be a launch whose container does not exist yet: kept, and counted.
+        self.assertEqual(antigravity.sweep_homes(self.copies, states),
+                         {"fleet-direct-000000000000000a": "running", "fleet-direct-000000000000000b": "created"})
+        self.assertEqual(antigravity.running(self.copies, states), 2)
+        live = antigravity.sweep_homes(self.copies, states, now=time.time() + antigravity.SWEEP_GRACE + 1)
+        self.assertEqual(live, {"fleet-direct-000000000000000a": "running"})
+        self.assertTrue((self.copies / "fleet-direct-000000000000000a").exists())
+        self.assertFalse((self.copies / "fleet-direct-000000000000000b").exists())
+        self.assertEqual(antigravity.sweep_homes(self.root / "none", lambda names: {}), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

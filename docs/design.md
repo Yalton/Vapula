@@ -626,11 +626,117 @@ the broker (`provider_usage()` in `agent-fleet-scan.py`):
 - Claude also needs its five-hour window under the threshold;
 - a broker that is down, or a provider that needs login, gives that provider no
   capacity, so frontier work stays queued rather than running blind.
+- Antigravity, signed in, needs its `quota` window (the worst model bucket)
+  under the threshold; see [Antigravity](#antigravity).
 
 Because the check runs before the claim, a closed gate leaves work untouched
 for the next cycle rather than claimed but unworked. Each scan logs the
 figures, for example `usage: claude 5h ..% / 7d ..%`. For API-key paths, which
 have no utilisation window, a spending cap belongs in the model proxy.
+
+## Antigravity
+
+Google Antigravity is a third frontier provider beside Claude and Codex
+(vap-ysdr). Its workers run Google's own `agy` CLI headless:
+`agy -p "$prompt" --output-format stream-json --dangerously-skip-permissions
+--print-timeout 3600s --settings /fleet-agy/session-settings.json`, the container's
+main process, read from `docker logs` like Claude Code
+(`fleet/antigravity_worker.py`).
+
+**No broker.** Antigravity's terms forbid third-party software from using or
+refreshing its OAuth token or proxying its traffic. The broker therefore holds
+no Antigravity login, mints no grant, rewrites nothing and forwards nothing.
+`agy` alone touches the token:
+
+- One interactive owner sign-in (`scripts/antigravity-login.sh login`) fills a
+  master home, `~/agent-fleet/antigravity`. The sign-in container has no D-Bus,
+  so `agy` keeps the token in its file storage under `.gemini/`.
+- Each worker gets its own copy of that `.gemini`, in
+  `~/agent-fleet/antigravity-workers/<container>/`. The copy is mounted
+  read-only and copied into the worker's private tmpfs home before `agy`
+  starts, so a token `agy` refreshes inside the container dies with it. The
+  master is never mounted. `isolation.stop_worker` removes the copy once the
+  container is proven gone, and a sweep (each Antigravity launch, Vapula's
+  reaper and each scan) removes any copy whose container vanished, after a
+  two-minute grace for launches in flight. Copies are 0640 in 0750
+  directories: the worker (UID 10001) reads them through GID 1000.
+- **Trade-off:** the agent inside an Antigravity worker can read that token
+  (its refresh token included), and the container has internet egress. A Claude
+  or Codex worker holds only a short-lived, budgeted broker grant. Pick
+  Antigravity only for work you would trust with the account itself.
+
+**Usage gate.** The broker's status runs `agy -p /usage --output-format json`
+against the master home (`fleet/antigravity.usage_window`), under an exclusive
+lock that worker copies wait on, at most once per two minutes. That command
+starts no agent turn and spends no quota. Every object in its output that
+carries `remainingFraction` (or `remaining_fraction`, or a remaining
+percentage) is a quota bucket. Used percent is `100 * (1 - fraction)`, and the
+worst bucket becomes one `quota` window, with its `resetTime` as the reset.
+That window feeds the same 70% gate and the per-agent and per-project
+overrides. No sign-in reads as `off`, an expired one as `needs-login`, and
+output with no bucket is a poll error. All three are unknown usage, which is
+gated. **The parser is unverified**: the `/usage` JSON is not documented, and
+the fields come from the `retrieveUserQuota` shape described by
+[agy-quota](https://github.com/tingyi365/agy-quota).
+
+**Never paid credits.** `useG1Credits` is false in the master's settings, in
+each worker copy's settings and in the session settings file every run passes
+with `--settings`. That file (mode 0440) sits beside the copied `.gemini` on the
+read-only mount, so the agent cannot edit it, and the `agy` process already
+running keeps its argv. This guards against an accident, not an agent: one
+holding the token can start its own `agy`. Whether `agy` rewrites its own
+`settings.json`, and whether an explicit false beats the account's server-side
+`use_ai_credits` setting, are unverified (vap-oq1a). Only the account is
+authoritative, so the owner turns off AI-credit overage there and keeps no
+credit balance.
+
+**Limits.** Antigravity is off by default: no default agent uses it, and an
+agent must pick the Antigravity engine. Auto never picks it; only agents pinned
+to it run on it. At most one Antigravity worker runs at a time
+(`FLEET_ANTIGRAVITY_MAX_WORKERS`). `antigravity.claim_home` counts live copies
+and makes the new one under one lock, so the scanner and Vapula cannot both
+take the last slot; a full cap (`launch.ProviderBusy`) waits like a busy local
+slot and is never a failed launch. `individual quota reached` and
+`Your AI credits balance is too low to continue.` pause the job for usage, it
+never falls back to local, and the broker's cached usage is dropped so the gate
+sees the refusal at once. `MODEL_CAPACITY_EXHAUSTED` and a bare
+`RESOURCE_EXHAUSTED` are Google's shared capacity or a rate limit, not the
+account's quota: a direct job retries in place after 60 s, doubling to 30 min,
+at most six times in a row; the scanner resumes the saved work at its next
+scan. `Authentication expired. Please log back in.` stalls the job until the
+owner signs in again. An `AGY_ERROR` line or exit code 3 ends the attempt as an
+error.
+
+**Builders only.** No read-only role runs on Antigravity until vap-oq1a proves
+headless `agy` keeps a read-only role's permission rules. Settings refuse an
+Antigravity agent as team lead or reviewer, and a project planner or
+publication reviewer for Antigravity work runs on the Auto frontier pick
+instead (and waits when that has no usage). `launch.start` refuses a read-only
+Antigravity launch as the last guard.
+
+**No token in a commit.** Every candidate is scanned before it commits
+(`recovery.credential_leaks`): a Google access or refresh token in a changed
+line, a Google sign-in file (`oauth_creds.json`, `google_accounts.json`,
+`mcp-oauth-tokens.json`), `.gemini/antigravity*` or `fleet-agy/` rejects it by file name,
+never printing the match. The worker's events are redacted
+(`subscription.redact`) before they are stored or shown.
+
+**Accounting.** No grant meters `agy`, so goal-job token budgets cannot either.
+Like local workers, it is charged 0 and bounded only by the iteration and time
+caps.
+
+**Not yet:** team and remote MCP servers are not given to `agy`, and owner
+messages become a follow-up task rather than resuming the conversation
+(`--conversation`).
+
+**Pin.** The worker image installs the official 1.4.12 tarball named by
+Google's update manifest, checked by SHA-512, with
+`AGY_CLI_DISABLE_AUTO_UPDATE=1`. `deploy.sh` copies that binary to
+`~/agent-fleet/bin/agy`, so the host poll runs the same build. The layer is
+optional: when the download or its check fails, the image is built without
+`agy`, the deploy removes any old host copy and carries on, and the failing
+poll keeps Antigravity gated. An install that never uses Antigravity does not
+depend on Google being reachable.
 
 ## Routing: escalation, not prediction
 

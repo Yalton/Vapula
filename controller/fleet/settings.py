@@ -25,14 +25,15 @@ HANDLE = re.compile(r"[a-z0-9_]{1,24}")
 # <agent id>-<12 hex of the image's sha256>.<kind>, as avatar_name() makes them.
 AVATAR = re.compile(r"[a-z][a-z0-9-]{0,31}-[0-9a-f]{12}\.(?:webp|png)")
 MODES = ("direct", "tickets")
-PROVIDERS = ("local", "claude", "codex", "frontier")
+PROVIDERS = ("local", "claude", "codex", "antigravity", "frontier")
 # The providers that run OpenCode on the fleet endpoint (fleet.local_endpoint).
 LOCAL_PROVIDERS = usage.LOCAL_TIERS
 # The one table of allowed engines: (runtime, provider) -> the model field it takes.
 # A new engine type is added here (and taught to fleet/launch.py), nowhere else.
-ENGINES = {("opencode", "local"): "model", ("opencode", "codex"): "model", ("claude-code", "claude"): "model", ("auto", "frontier"): "models"}
+ENGINES = {("opencode", "local"): "model", ("opencode", "codex"): "model", ("claude-code", "claude"): "model",
+           ("antigravity", "antigravity"): "model", ("auto", "frontier"): "models"}
 AUTO_PROVIDERS = ("claude", "codex")
-RUNTIME_LABELS = {"opencode": "OpenCode", "claude-code": "Claude Code", "auto": "Auto"}
+RUNTIME_LABELS = {"opencode": "OpenCode", "claude-code": "Claude Code", "antigravity": "Antigravity", "auto": "Auto"}
 MODEL_LIMIT = 200
 NAME_LIMIT = 40
 ENDPOINT_LIMIT = 500
@@ -40,6 +41,8 @@ ENDPOINT_LIMIT = 500
 CODEX_MODEL = "gpt-5.6-terra"
 DEFAULT_LOCAL_MODEL = "ornith-1.5-q4"  # the llama.cpp server on llmhost
 DEFAULT_CLAUDE_MODEL = "opus"  # an alias for the current Opus model
+# agy's base Gemini slug: agy picks its default thinking level (gemini-4-argon-high etc. pin one).
+DEFAULT_ANTIGRAVITY_MODEL = "gemini-4-argon"
 # The retired local-small tier (Nemotron on mlbox, ticket agent Pip). A settings
 # file that still names it is upgraded without it (upgrade()).
 RETIRED_PROVIDER = "local-small"
@@ -60,9 +63,12 @@ DEFAULT_CONTACTS = (
 TOP_KEYS = {"version", "agents", "fleet", "team"}
 TEAM_KEYS = {"lead", "builders", "piece_reviewer", "final_reviewer", "max_parallel"}
 TEAM_ROLES = ("lead", "piece_reviewer", "final_reviewer")
+# Providers no read-only role (lead, reviewers, planners) may run on: headless agy
+# is not yet proven to keep a read-only role's rules (vap-oq1a).
+NO_READ_ONLY_PROVIDERS = ("antigravity",)
 TEAM_BUILDERS = 8
 TEAM_PARALLEL = 8
-TIER_COST = {"local": 1, "codex": 2, "claude": 2, "frontier": 3}
+TIER_COST = {"local": 1, "codex": 2, "claude": 2, "antigravity": 2, "frontier": 3}
 AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
 # Optional agent keys: a settings file written before them stays valid.
 AGENT_OPTIONAL_KEYS = {"past_usage_gate"}
@@ -389,21 +395,30 @@ def _agent(item, field):
     return Agent(agent_id, name, handle, avatar, engine, tuple(modes), archived, past_gate)
 
 
-def _team(raw, agent_ids, field="team"):
+def _team(raw, agents, field="team"):
+    """*agents* maps each agent id to its Agent, or is a set of ids (a stored roster, read
+    without the agents' engines: only names are checked)."""
     team = _object(raw, TEAM_KEYS, field)
 
     def known(value, where):
-        if not isinstance(value, str) or not ID.fullmatch(value) or value not in agent_ids:
+        if not isinstance(value, str) or not ID.fullmatch(value) or value not in agents:
             raise SettingsError("must name an agent", where)
+        return value
+
+    def reads(value, where):
+        known(value, where)
+        if isinstance(agents, dict) and agents[value].engine.provider in NO_READ_ONLY_PROVIDERS:
+            raise SettingsError(f"{agents[value].name} runs on {RUNTIME_LABELS.get(agents[value].engine.runtime)}, "
+                                "which cannot lead or review yet; pick another agent", where)
         return value
     builders = team["builders"]
     if (not isinstance(builders, list) or not 1 <= len(builders) <= TEAM_BUILDERS
             or len(set(map(str, builders))) != len(builders)):
         raise SettingsError(f"builders must be 1-{TEAM_BUILDERS} different agents", f"{field}.builders")
-    return Team(known(team["lead"], f"{field}.lead"),
+    return Team(reads(team["lead"], f"{field}.lead"),
                 tuple(known(b, f"{field}.builders.{i}") for i, b in enumerate(builders)),
-                known(team["piece_reviewer"], f"{field}.piece_reviewer"),
-                known(team["final_reviewer"], f"{field}.final_reviewer"),
+                reads(team["piece_reviewer"], f"{field}.piece_reviewer"),
+                reads(team["final_reviewer"], f"{field}.final_reviewer"),
                 _int(team["max_parallel"], 1, TEAM_PARALLEL, f"{field}.max_parallel"))
 
 
@@ -447,7 +462,7 @@ def validate(raw) -> Settings:
                   (_repo_list(fleet_raw["bot_grant_skip"], "fleet.bot_grant_skip")
                    if "bot_grant_skip" in fleet_raw else None))
     # Archived agents stay valid team names so archiving never makes a save fail; use-time checks are elsewhere.
-    team = _team(raw["team"], ids)
+    team = _team(raw["team"], {agent.id: agent for agent in agents})
     return Settings(version, tuple(agents), fleet, team)
 
 
@@ -495,7 +510,8 @@ def default_models():
     """Today's models: the env values the runtimes read, else their defaults."""
     return {"local": os.environ.get("FLEET_OPENCODE_MODEL") or DEFAULT_LOCAL_MODEL,
             "claude": os.environ.get("FLEET_CLAUDE_MODEL") or DEFAULT_CLAUDE_MODEL,
-            "codex": CODEX_MODEL}
+            "codex": CODEX_MODEL,
+            "antigravity": os.environ.get("FLEET_AGY_MODEL") or DEFAULT_ANTIGRAVITY_MODEL}
 
 
 def ui_engine_options():
@@ -590,9 +606,12 @@ def default_team(agents, max_direct_workers):
         raise SettingsError("at least one agent is required", "agents")
     usable = [a for a in agents if not a.get("archived") and "direct" in a.get("modes", ())]
     usable = usable or [a for a in agents if not a.get("archived")] or list(agents)
-    first = usable[0]["id"]
-    lead = next((a["id"] for a in usable if _provider(a) == "frontier"),
-                next((a["id"] for a in usable if _provider(a) in AUTO_PROVIDERS), first))
+    # Leads and reviewers never run where a read-only role is not yet safe; builders may.
+    readers = ([a for a in usable if _provider(a) not in NO_READ_ONLY_PROVIDERS]
+               or [a for a in agents if _provider(a) not in NO_READ_ONLY_PROVIDERS] or usable)
+    first = readers[0]["id"]
+    lead = next((a["id"] for a in readers if _provider(a) == "frontier"),
+                next((a["id"] for a in readers if _provider(a) in AUTO_PROVIDERS), first))
     local = [a for a in usable if _provider(a) in LOCAL_PROVIDERS]
     builders = [a["id"] for a in local] or [lead]
     models = [a.get("engine", {}).get("model", "") for a in local]
@@ -601,7 +620,7 @@ def default_team(agents, max_direct_workers):
     if alternatives:
         reviewer = min(alternatives, key=lambda a: models.count(a.get("engine", {}).get("model", "")))["id"]
     else:
-        leader = next(a for a in usable if a["id"] == lead)
+        leader = next(a for a in agents if a["id"] == lead)
         reviewer = lead if local and leader.get("engine", {}).get("model", "") != common else builders[0]
     return {"lead": lead, "builders": builders[:TEAM_BUILDERS], "piece_reviewer": reviewer,
             "final_reviewer": lead, "max_parallel": max(1, min(3, max_direct_workers))}

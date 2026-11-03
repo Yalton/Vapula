@@ -57,12 +57,18 @@ def usage(timeout: float = 10) -> dict[str, dict]:
 
 # A status poll makes up to eight vendor HTTP calls, 15 s timeout each (per
 # provider: refresh, usage, refresh after a 401, usage again) -- 120 s at
-# worst. A poll that still times out degrades to no frontier capacity.
-STATUS_TIMEOUT = 130
+# worst -- plus Antigravity's agy /usage run (FLEET_AGY_USAGE_TIMEOUT, 45 s).
+# A poll that still times out degrades to no frontier capacity.
+STATUS_TIMEOUT = 180
 
 
 def status() -> dict:
     return call({"op": "status"}, timeout=STATUS_TIMEOUT)["providers"]
+
+
+def forget_usage(provider: str) -> None:
+    """Make the broker poll *provider*'s usage afresh: a worker just hit its limit."""
+    call({"op": "forget-usage", "provider": provider})
 
 
 def models(provider: str = "claude", timeout: float = 15) -> list[dict]:
