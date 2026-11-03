@@ -57,6 +57,23 @@ class SubscriptionTests(unittest.TestCase):
             self.assertEqual(subscription.claude_window(claude_home(tmp), http, NOW), {"five_hour": 12.0, "seven_day": 41.0})
         self.assertEqual(http.calls[0][2]["Authorization"], "Bearer sk-ant-oat01-LIVE")
 
+    def test_claude_without_an_open_five_hour_window_reads_it_as_unused(self):
+        # The usage endpoint answers five_hour: null until the first request of a window.
+        body = {"five_hour": None, "seven_day": {"utilization": 70.0, "resets_at": "2026-11-05T20:00:00Z"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("GET", subscription.CLAUDE_USAGE_URL): (200, body)})
+            window = subscription.claude_window(claude_home(tmp), http, NOW)
+        self.assertEqual(window["five_hour"], 0.0)
+        self.assertEqual(window["seven_day"], 70.0)
+        self.assertNotIn("five_hour", window["resets_at"])
+
+    def test_claude_without_a_weekly_window_is_still_an_error(self):
+        body = {"five_hour": {"utilization": 3}, "seven_day": None}
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("GET", subscription.CLAUDE_USAGE_URL): (200, body)})
+            with self.assertRaises(subscription.PollError):
+                subscription.claude_window(claude_home(tmp), http, NOW)
+
     def test_claude_refreshes_and_writes_private_rotated_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = claude_home(tmp, int((NOW - 1) * 1000))
