@@ -266,7 +266,8 @@ class LoopTests(GoalFixture, unittest.TestCase):
     def test_stop_mid_loop_keeps_committed_iterations_on_the_branch(self):
         first = self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
         self.launch()
-        self.eng.stop(self.tid)
+        with patch.object(self.eng, "_quiesce_attempt"):  # CI has no Docker
+            self.eng.stop(self.tid)
         self.assertEqual(self.thread()["state"], "stopped")
         self.assertEqual(self.push.call_args.kwargs["sha"], first["commit_sha"])
         self.assertEqual(self.push.call_args.args[1], self.branch)
@@ -275,7 +276,8 @@ class LoopTests(GoalFixture, unittest.TestCase):
         self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
         head = git(self.repo, "rev-parse", "HEAD")
         self.launch()
-        self.eng.stop(self.tid)
+        with patch.object(self.eng, "_quiesce_attempt"):  # CI has no Docker
+            self.eng.stop(self.tid)
         branch = self.eng.release(self.tid)
         self.assertEqual(branch, engine.release_branch(self.tid, head))
         self.assertEqual(self.push.call_args.kwargs["sha"], head)
