@@ -7,6 +7,7 @@ configured for a state of the code it no longer has.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 import tomllib
@@ -190,6 +191,115 @@ def _citation(source):
         return url.scheme in ("http", "https") and bool(url.netloc)
     document = source.split("#", 1)[0]
     return bool(document) and _relative_path(document)
+
+# Declared data contracts (vap-ec0r.8): shared resources and the paths that read
+# or write them, so the publication reviewer checks coupling that has no code
+# reference. Only the base branch's copy is applied (vapula/publication_review.py).
+CONTRACT_KINDS = ("table", "schema", "file", "queue", "endpoint", "other")
+MAX_CONTRACTS = 20
+MAX_CONTRACT_PATHS = 20
+CONTRACT_TEXT_LIMIT = 100
+CONTRACT_DESCRIPTION_LIMIT = 300
+CONTRACT_PATTERN_LIMIT = 200
+_CONTRACT_SEGMENTS = 32
+_GLOB_CHARS = frozenset("*?[")
+
+
+def contracts(raw):
+    """(contracts, problem) from .fleet.json text; *raw* None means no file.
+
+    All or nothing: one bad entry drops every contract and names why, so a
+    typo is visible to the reviewer instead of silently shrinking the list.
+    """
+    if not raw:
+        return [], ""
+    try:
+        declared = json.loads(raw)
+    except ValueError:
+        return [], f"{CONFIG_PATH} is not valid JSON"
+    if not isinstance(declared, dict):
+        return [], f"{CONFIG_PATH} must contain a JSON object"
+    if "contracts" not in declared:
+        return [], ""
+    try:
+        return _contracts(declared["contracts"]), ""
+    except ValueError as exc:
+        return [], str(exc)
+
+
+def _contract_text(value, limit):
+    return (isinstance(value, str) and 1 <= len(value) <= limit and value == value.strip()
+            and value.isprintable())
+
+
+def _contracts(entries):
+    if not isinstance(entries, list) or len(entries) > MAX_CONTRACTS:
+        raise ValueError(f"contracts must be a list of at most {MAX_CONTRACTS} entries")
+    found, seen = [], set()
+    for number, entry in enumerate(entries, 1):
+        where = f"contracts entry {number}"
+        if not isinstance(entry, dict) or not {"resource", "paths"} <= set(entry):
+            raise ValueError(f"{where} must be an object with resource and paths")
+        if set(entry) - {"resource", "kind", "description", "paths"}:
+            raise ValueError(f"{where} may only hold resource, kind, description and paths")
+        resource = entry["resource"]
+        if not _contract_text(resource, CONTRACT_TEXT_LIMIT):
+            raise ValueError(f"{where} resource must be 1-{CONTRACT_TEXT_LIMIT} printable "
+                             "characters without surrounding spaces")
+        if resource.casefold() in seen:
+            raise ValueError(f"{where} repeats resource {resource!r}")
+        seen.add(resource.casefold())
+        kind = entry.get("kind", "other")
+        if kind not in CONTRACT_KINDS:
+            raise ValueError(f"{where} kind must be one of: " + ", ".join(CONTRACT_KINDS))
+        description = entry.get("description", "")
+        if description != "" and not _contract_text(description, CONTRACT_DESCRIPTION_LIMIT):
+            raise ValueError(f"{where} description must be at most "
+                             f"{CONTRACT_DESCRIPTION_LIMIT} printable characters")
+        paths = entry["paths"]
+        if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_CONTRACT_PATHS:
+            raise ValueError(f"{where} paths must list 1-{MAX_CONTRACT_PATHS} patterns")
+        for pattern in paths:
+            if not _contract_pattern(pattern):
+                raise ValueError(f"{where} path {str(pattern)[:60]!r} must be a repository-relative "
+                                 f"pattern of at most {CONTRACT_PATTERN_LIMIT} characters; "
+                                 "** only as a whole segment")
+        found.append({"resource": resource, "kind": kind, "description": description,
+                      "paths": list(dict.fromkeys(paths))})
+    return found
+
+
+def _contract_pattern(value):
+    if not (isinstance(value, str) and len(value) <= CONTRACT_PATTERN_LIMIT
+            and value.isprintable() and _relative_path(value)):
+        return False
+    parts = value.split("/")
+    return len(parts) <= _CONTRACT_SEGMENTS and all(
+        part == "**" or "**" not in part for part in parts)
+
+
+def path_matches(pattern, path):
+    """Whether repository path *path* falls under contract *pattern*.
+
+    Case-sensitive. *, ? and [...] match within one segment (fnmatch rules,
+    dot files included); ** as a whole segment matches zero or more segments.
+    A pattern with no wildcard names a file or a directory: it matches that
+    path and everything beneath it.
+    """
+    if not _GLOB_CHARS & set(pattern):
+        return path == pattern or path.startswith(pattern + "/")
+    want, have = pattern.split("/"), path.split("/")
+    # reachable[j]: pattern prefix consumed so far can match have[:j].
+    reachable = [True] + [False] * len(have)
+    for part in want:
+        if part == "**":
+            for j in range(1, len(have) + 1):
+                reachable[j] = reachable[j] or reachable[j - 1]
+        else:
+            reachable = [False] + [reachable[j - 1] and fnmatch.fnmatchcase(have[j - 1], part)
+                                   for j in range(1, len(have) + 1)]
+    return reachable[-1]
+
 
 # Every ticket tier, cheapest first; unlabelled tickets start at "tier".
 TIERS = ("local", "frontier")
