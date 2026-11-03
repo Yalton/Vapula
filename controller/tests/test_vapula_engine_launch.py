@@ -893,6 +893,18 @@ class AntigravityDirectTests(unittest.TestCase):
                 self.assertEqual(self.eng._publication_engine(self.store.thread(tid), builder).provider,
                                  "antigravity")
 
+    def test_a_publication_review_of_antigravity_work_falls_back_to_local(self):
+        from fleet.settings import ResolvedEngine
+        tid = self.store.create_direct("argon", "o/r", "x")
+        self.cap.decide.return_value = (None, "no frontier provider under the usage gate")
+        local = ResolvedEngine("opencode", "local", "ornith-1.5-q4", "http://local/v1")
+        builder = {"provider": "antigravity", "model": "gemini-3.8-flash-medium", "agent": "argon"}
+        with patch.object(self.eng.cfg, "planner_engine", return_value=local, create=True) as planner, \
+                patch.object(self.eng, "running_count", return_value=0), \
+                patch.object(self.eng, "local_slot_wait", return_value=""):
+            self.assertEqual(self.eng._publication_reader(self.store.thread(tid), builder), local)
+            planner.assert_called_once_with("local", None)
+
     def running(self):
         tid = self.store.create_direct("argon", "o/r", "x")
         workspace = self.root / "ws"
