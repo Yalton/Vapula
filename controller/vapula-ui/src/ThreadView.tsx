@@ -3,7 +3,7 @@ import { EventMessage, shouldRenderEvent } from "#/components/conversation-event
 import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, ExternalLink, Gauge, GitBranch, LoaderCircle, MessagesSquare, RotateCcw, Square, Trash2, UserRoundCog, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Activity, api, ApiError, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, PastGate, stream, Thread } from "./api";
+import { Activity, api, ApiError, CachedEvent, Contact, Goal, isAuthLost, LiveUsage, OwnerMessage, PastGate, stream, Thread } from "./api";
 import { PastGateSelect } from "./NewTask";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { PieceGraph } from "./PieceGraph";
@@ -581,7 +581,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
         </div>
         {thread.kind === "team" && thread.team && !["merged", "failed", "stopping", "stopped"].includes(thread.state) && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
           onSaved={(saved) => setThread((prev) => ({ ...prev, ...saved }))} />}
-        {thread.kind === "direct" && typeof agent !== "string" && agent.tier !== "local"
+        {thread.kind === "direct" && typeof agent !== "string" && agent.tier !== "local" && !thread.goal
           && !["merged", "failed", "stopped"].includes(thread.state) && <label className="flex items-center gap-1.5 text-xs text-slate-400" title="Whether this job may use frontier usage past the fleet usage gate">
           <Gauge size={14} aria-hidden="true" /><span className="sr-only">Usage gate</span>
           <PastGateSelect id="thread-usage-gate" value={thread.past_usage_gate ?? "inherit"} agentAllows={Boolean(thread.agent_past_usage_gate)}
@@ -711,6 +711,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             <span className="text-slate-200">{bead.title}{bead.note && <span className="ml-2 text-xs text-slate-400">{bead.note}</span>}</span>
           </li>})}</ol>
         </details>}
+        {thread.goal && <GoalProgress thread={thread} goal={thread.goal} />}
         {grouped.map((entry, position) => {
           const hasSection = entry.kind !== "message" && entry.sectionStart &&
             (thread.bead_plans?.some((plan) => plan.series === entry.series)
@@ -809,6 +810,35 @@ function TeamChips({ thread, team, name }: { thread: Thread; team: NonNullable<T
     {prs.map((p) => <a key={p.id} href={p.pr_url} target="_blank" rel="noreferrer"
       className="inline-flex items-center gap-1 text-violet-200 hover:text-white">{p.title} · PR #{p.pr_number}<ExternalLink size={11} aria-hidden="true" /></a>)}
   </div>;
+}
+
+/** A goal job's stop condition, caps, outcome and one row per iteration. */
+function GoalProgress({ thread, goal }: { thread: Thread; goal: Goal }) {
+  const iterations = thread.goal_iterations ?? [];
+  const condition = goal.mode === "check" ? `${goal.command} exits 0`
+    : `${goal.command} prints ${goal.direction === "min" ? "≤" : "≥"} ${goal.target}`;
+  const outcome = thread.goal_outcome || "";
+  return <section aria-label="Goal" className="rounded-2xl border border-white/10 bg-(--surface-card) p-5">
+    <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm font-semibold text-slate-100">
+      <span>Goal{outcome ? ` · ${outcome === "met" ? "met" : outcome}` : ""}</span>
+      <span className="text-xs font-normal text-slate-400" data-testid="goal-caps">
+        {iterations.filter((it) => it.outcome !== "running").length}/{goal.max_iterations} iterations · {goal.max_minutes} min · {(thread.goal_tokens ?? 0).toLocaleString()}/{goal.token_budget.toLocaleString()} tokens
+      </span>
+    </div>
+    <p className="mt-1 break-words font-mono text-xs text-slate-400">Stops when {condition}</p>
+    {iterations.length > 0 && <ol className="mt-4 space-y-2 border-t border-white/8 pt-4">{iterations.map((it) => {
+      const icon = it.outcome === "running" ? "▶" : it.outcome === "failed" ? "✗" : it.check_result === "passed" ? "✓" : "•";
+      return <li key={it.seq} data-testid={`goal-iteration-${it.seq}`} className="flex items-start gap-3 text-sm leading-5">
+        <span aria-hidden="true" className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs ${it.check_result === "passed" ? "bg-emerald-400/15 text-emerald-300" : it.outcome === "failed" ? "bg-rose-400/15 text-rose-300" : "bg-violet-400/20 text-violet-200"}`}>{icon}</span>
+        <span className="min-w-0 text-slate-200">Iteration {it.seq}
+          {it.outcome === "running" ? <span className="ml-2 text-xs text-slate-400">running</span>
+            : it.outcome === "committed" ? <span className="ml-2 text-xs text-slate-400">
+              <code>{it.commit_sha.slice(0, 10)}</code> · check {it.check_result}{it.metric !== null ? ` · metric ${it.metric}` : ""}</span>
+            : <span className="ml-2 break-words text-xs text-slate-400">not committed: {it.detail || "failed"}</span>}
+        </span>
+      </li>;
+    })}</ol>}
+  </section>;
 }
 
 /** The bead whose work publishing is checking, when the thread is planned into beads. */
