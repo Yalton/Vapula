@@ -2,7 +2,8 @@
 
 A comment the owner keeps writing on the fleet's pull requests is a rule only
 a human enforces. Once a day per repository, the scanner reads the owner's
-review bodies and review comments on the fleet's newest pull requests, groups
+review bodies, review comments and plain conversation comments on the
+fleet's newest pull requests, groups
 the ones that recur across pull requests, and files one bead per new theme in
 that repository's database on the shared beads server: "Add a lint or CI
 check for <pattern>", with the quoted comments and their pull requests. It
@@ -108,9 +109,11 @@ def newest_first(comments):
 
 def owner_comments(repo, *, owner, fleet, gitea, token, requests=REQUEST_BUDGET, deadline=None,
                    clock=time.monotonic):
-    """The owner's review bodies and review comments on *repo*'s newest fleet pull requests.
+    """The owner's review bodies, review comments and conversation comments on
+    *repo*'s newest fleet pull requests.
 
-    Each is {id, pull, url, text}: id "r<review id>" or "c<comment id>". A pull
+    Each is {id, pull, url, text}: id "r<review id>", "c<review comment id>"
+    or "i<conversation comment id>". A pull
     request counts when one of *fleet* opened it; a comment counts when the
     owner wrote it, never the fleet, even if the owner login is the fleet's.
     *requests* bounds the Gitea calls; reading stops with Deferred when
@@ -149,6 +152,14 @@ def owner_comments(repo, *, owner, fleet, gitea, token, requests=REQUEST_BUDGET,
                         found.append({"id": f"c{line['id']}", "pull": number,
                                       "url": line.get("html_url") or link, "text": line["body"],
                                       "at": line.get("created_at") or ""})
+        # Plain conversation comments on the pull request (vap-8s8q).
+        conversation = get(f"/repos/{repo}/issues/{number}/comments?limit=50")
+        if conversation is None:
+            break
+        for note in conversation:
+            if (note.get("user") or {}).get("login") == owner and (note.get("body") or "").strip():
+                found.append({"id": f"i{note['id']}", "pull": number, "url": note.get("html_url") or link,
+                              "text": note["body"], "at": note.get("created_at") or ""})
     return found
 
 

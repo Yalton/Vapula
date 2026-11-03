@@ -26,10 +26,11 @@ def review(rid, user=OWNER, body="", state="COMMENT", comments=0):
 
 
 class FakeGitea:
-    """Gitea's pulls, reviews and review comments for one repository."""
+    """Gitea's pulls, reviews, review comments and pull conversation comments for one repository."""
 
-    def __init__(self, pulls, reviews=None, comments=None, fail=None):
+    def __init__(self, pulls, reviews=None, comments=None, fail=None, conversation=None):
         self.pulls, self.reviews, self.comments = pulls, reviews or {}, comments or {}
+        self.conversation = conversation or {}
         self.fail, self.paths = fail, []
 
     def __call__(self, path, token, method="GET", payload=None):
@@ -40,6 +41,8 @@ class FakeGitea:
         parts = urlsplit(path).path.split("/")
         if parts[-1] == "pulls":
             return self.pulls
+        if parts[4] == "issues" and parts[-1] == "comments":
+            return self.conversation.get(int(parts[5]), [])
         if parts[-1] == "reviews":
             return self.reviews.get(int(parts[5]), [])
         if parts[-1] == "comments":
@@ -98,21 +101,30 @@ def fixture_gitea():
                       "html_url": "https://git.example/c/401"},
                      {"id": 402, "body": "use pathlib (bot reply)", "user": {"login": BOT},
                       "html_url": "https://git.example/c/402"}]}
-    return FakeGitea(pulls, reviews, comments)
+    conversation = {3: [{"id": 301, "body": "Use pathlib in the new helper too.", "user": {"login": OWNER},
+                         "html_url": "https://git.example/i/301", "created_at": "2026-10-01T11:00:00Z"},
+                        {"id": 302, "body": "use pathlib (bot conversation reply)", "user": {"login": BOT},
+                         "html_url": "https://git.example/i/302"},
+                        {"id": 303, "body": "   ", "user": {"login": OWNER}}],
+                    5: [{"id": 501, "body": "use pathlib on my own pull", "user": {"login": OWNER}}]}
+    return FakeGitea(pulls, reviews, comments, conversation=conversation)
 
 
 class OwnerComments(unittest.TestCase):
     def test_only_the_owners_review_bodies_and_comments_on_fleet_pulls_count(self):
         gitea = fixture_gitea()
         found = review_mining.owner_comments(REPO, owner=OWNER, fleet={BOT}, gitea=gitea, token="t")
-        self.assertEqual(sorted(item["id"] for item in found), ["c201", "c401", "r11", "r31"])
+        self.assertEqual(sorted(item["id"] for item in found), ["c201", "c401", "i301", "r11", "r31"])
         self.assertEqual({item["pull"] for item in found}, {1, 2, 3, 4})
-        self.assertFalse(any("/pulls/5/" in path for path in gitea.paths))  # the owner's own pull
+        self.assertFalse(any("/pulls/5/" in path or "/issues/5/" in path for path in gitea.paths))
+        conversation = next(item for item in found if item["id"] == "i301")
+        self.assertEqual((conversation["pull"], conversation["url"]), (3, "https://git.example/i/301"))
+        self.assertIn(f"/repos/{REPO}/issues/3/comments?limit=50", gitea.paths)
 
     def test_an_organisation_repository_counts_the_human_owner(self):
         found = review_mining.owner_comments("artifactory/app", owner=OWNER, fleet={BOT}, gitea=fixture_gitea(),
                                              token="t")
-        self.assertEqual(len(found), 4)
+        self.assertEqual(len(found), 5)
 
     def test_gitea_reads_stop_when_the_deadline_is_near(self):
         gitea = fixture_gitea()
@@ -333,7 +345,7 @@ class MineRepo(unittest.TestCase):
         metadata = json.loads(args[args.index("--metadata") + 1])
         self.assertEqual(metadata["review_theme"], "phrase:use-pathlib")
         self.assertEqual(metadata["review_repo"], REPO)
-        self.assertEqual(set(metadata["review_comments"].split(",")), {"r11", "c201", "r31", "c401"})
+        self.assertEqual(set(metadata["review_comments"].split(",")), {"r11", "c201", "r31", "i301", "c401"})
         self.assertIn("--stdin", args)
         self.assertIn("> Please use pathlib", call["stdin"])
 

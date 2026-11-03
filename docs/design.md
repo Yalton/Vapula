@@ -394,9 +394,9 @@ time left minus that minute.
 `.fleet.json` names a beads database on the shared server; others are checked
 again a day later. Only pull requests the fleet opened count (the bot, plus
 any logins in `FLEET_REVIEW_PULL_AUTHORS`, e.g. Vapula's own Gitea account),
-the 30 most recently updated, and only the owner's review bodies and review
-line comments on them: not the fleet's, not other reviewers', not plain
-conversation comments. The owner is a person, not the repository's path
+the 30 most recently updated, and only the owner's comments on them: review
+bodies, review line comments and plain conversation comments (vap-8s8q), not
+the fleet's and not other reviewers'. The owner is a person, not the repository's path
 (organisation repositories such as `artifactory/*` have none):
 `FLEET_REVIEW_OWNER`, else the account behind the owner Gitea token
 (`~/.config/agent-fleet/owner-gitea-token`). With neither, the phase logs "no
