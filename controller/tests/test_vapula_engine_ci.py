@@ -681,6 +681,12 @@ class RecoveryTests(unittest.TestCase):
         stop.assert_not_called()
         self.assertEqual(stopped, [])
 
+    def test_the_reaper_sweeps_antigravity_homes(self):
+        with patch("fleet.isolation.running_containers", return_value=set()), \
+             patch("fleet.antigravity.sweep", return_value=["fleet-direct-0123456789abcdef"]) as sweep:
+            self.eng.reap_orphans()
+        sweep.assert_called_once_with()
+
     def test_two_controllers_sharing_docker_reap_only_their_own_orphans(self):
         class Crash(BaseException):
             """The controller process dying between `docker run` and recording the worker."""

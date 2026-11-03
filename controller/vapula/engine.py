@@ -3729,6 +3729,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 print(f"vapula: confirmed removal of uncertain OpenCode worker {name}", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 - try again next minute
             print(f"vapula: could not reconcile uncertain OpenCode workers ({exc})", file=sys.stderr)
+        from fleet import antigravity
+        for name in antigravity.sweep():
+            print(f"vapula: removed the Antigravity home of gone worker {name}", file=sys.stderr)
         stopped = []
         for name in sorted(isolation.running_containers("fleet-direct-") & self.store.finished_containers()):
             try:

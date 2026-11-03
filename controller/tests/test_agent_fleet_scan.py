@@ -4349,10 +4349,13 @@ class ClosedBeadWorkerReapTests(unittest.TestCase):
         self.addCleanup(stale.stop)
 
     def test_stale_verifiers_are_swept_except_in_a_dry_run(self):
-        self.reap(set(), dry_run=True)
-        self.stale_verifiers.assert_not_called()
-        self.reap(set())
+        with patch("fleet.antigravity.sweep", return_value=[]) as sweep:
+            self.reap(set(), dry_run=True)
+            self.stale_verifiers.assert_not_called()
+            sweep.assert_not_called()
+            self.reap(set())
         self.stale_verifiers.assert_called_once_with()
+        sweep.assert_called_once_with()  # Antigravity homes of gone workers go with them
 
     def reap(self, running, dry_run=False, revoke=None):
         with patch.object(scan.isolation, "running_workers", return_value=set(running)), \

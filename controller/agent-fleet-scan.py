@@ -3892,6 +3892,9 @@ def reap_orphan_workers(dry_run=False):
             print(f"  could not reconcile uncertain OpenCode workers ({exc})", file=sys.stderr)
         for name in isolation.reap_stale_verifiers():
             print(f"  removed stale container {name}")
+        from fleet import antigravity
+        for name in antigravity.sweep():
+            print(f"  removed the Antigravity home of gone worker {name}")
     running = isolation.running_workers()
     if not running:
         return

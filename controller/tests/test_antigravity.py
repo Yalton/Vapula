@@ -216,6 +216,27 @@ class WorkerHomeTests(unittest.TestCase):
                                    limit=1, states=lambda names: {})
         self.assertFalse((self.copies / "fleet-worker-0123456789abcdef").exists())
 
+    def test_the_reapers_sweep_removes_copies_whose_container_is_gone(self):
+        antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef")
+        antigravity.copy_home(self.home, self.copies, "fleet-worker-0123456789abcdef")
+        old = time.time() - antigravity.SWEEP_GRACE - 10
+        for name in ("fleet-direct-0123456789abcdef", "fleet-worker-0123456789abcdef"):
+            os.utime(self.copies / name, (old, old))
+        states = lambda names: {"fleet-worker-0123456789abcdef": "running"}
+        self.assertEqual(antigravity.sweep(self.copies, states), ["fleet-direct-0123456789abcdef"])
+        self.assertTrue((self.copies / "fleet-worker-0123456789abcdef").exists())
+
+        def down(names):
+            raise RuntimeError("docker is not answering")
+        self.assertEqual(antigravity.sweep(self.copies, down), [])  # nothing removed blind
+        self.assertEqual(antigravity.sweep(self.root / "none", states), [])
+
+    def test_a_copy_is_private_to_the_owner_and_the_workers_group(self):
+        copy = antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef")
+        for path in [copy, *copy.rglob("*")]:
+            self.assertFalse(path.stat().st_mode & 0o007, path)  # no other user reads the token
+            self.assertFalse(path.stat().st_mode & 0o020, path)  # and the group writes nothing
+
     def test_remove_home_drops_the_copy(self):
         antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef")
         antigravity.remove_home(self.copies, "fleet-direct-0123456789abcdef")

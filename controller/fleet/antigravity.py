@@ -284,6 +284,9 @@ def worker_settings(current, *, read_only=False, writable=()):
 def copy_home(home: Path | None, copies: Path | None, name: str, *, read_only=False, writable=()) -> Path:
     """A throwaway copy of the master's .gemini for worker *name*, readable by its group.
 
+    Files are 0640 and directories 0750, not 0600/0700: the worker runs as UID 10001, never
+    the host account that owns the copy, and reads it only through its group (GID 1000).
+
     The master is read under its shared lock, never changed, and never mounted.
     """
     home, copies, name = Path(home or HOME), Path(copies or COPIES), _copy_name(name)
@@ -373,6 +376,23 @@ def claim_home(home: Path | None, copies: Path | None, name: str, *, limit: int 
         return copy_home(home, copies, name, read_only=read_only, writable=writable)
     finally:
         os.close(fd)
+
+
+def sweep(copies: Path | None = None, states=None) -> list[str]:
+    """The reapers' pass (Vapula's reap_orphans, each scan): remove every copy whose
+    container is gone, and return their names. A Docker that does not answer removes nothing."""
+    copies = Path(copies or COPIES)
+    if states is None:
+        from fleet import isolation
+        states = isolation.container_states
+    if not copies.is_dir():
+        return []
+    before = {entry.name for entry in copies.iterdir() if WORKER_NAME.fullmatch(entry.name)}
+    try:
+        sweep_homes(copies, states)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return []
+    return sorted(name for name in before if not (copies / name).exists())
 
 
 def running(copies: Path | None = None, states=None) -> int:
