@@ -24,7 +24,6 @@ CONTRACT_FILES = 20  # files listed per contract
 UNDECLARED_FILES = 10  # undeclared mentions listed per contract
 # A resource name shorter than this is too likely to collide with ordinary words.
 UNDECLARED_MIN_NAME = 3
-_DIFF_FILE = re.compile(r"^diff --git a/.* b/(.*)$")
 
 
 def with_risk(body: str, risk: str) -> str:
@@ -120,9 +119,9 @@ def _git_text(workspace, *args) -> str | None:
 
 def _config_at(workspace, commit) -> str | None:
     """*commit*'s .fleet.json, or None when it has none."""
-    if _git_text(workspace, "cat-file", "-e", f"{commit}^{{commit}}") is None:
+    if _git_text(workspace, "cat-file", "-e", "--end-of-options", f"{commit}^{{commit}}") is None:
         raise RuntimeError(f"commit {commit[:12]} is not in the trusted checkout")
-    return _git_text(workspace, "show", f"{commit}:{project.CONFIG_PATH}")
+    return _git_text(workspace, "show", "--end-of-options", f"{commit}:{project.CONFIG_PATH}")
 
 
 def _declared_contracts(raw):
@@ -137,16 +136,38 @@ def _declared_contracts(raw):
 def _diff_mentions(patch: str, resource: str) -> dict[str, None]:
     """Files whose added or removed lines in *patch* name *resource* as a whole token."""
     token = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(resource) + r"(?![A-Za-z0-9_])")
-    found, current = {}, None
+    found, current, header = {}, None, False
     for line in patch.splitlines():
         if line.startswith("diff --git "):
-            # A git-quoted (unusual) name is skipped rather than misattributed.
-            header = _DIFF_FILE.match(line)
-            current = header.group(1) if header else None
-        elif (current and line[:1] in "+-" and not line.startswith(("+++", "---"))
-              and token.search(line)):
+            # Names come from the ---/+++ lines; the diff --git line is ambiguous
+            # for a name holding " b/". A git-quoted name stays unattributed.
+            current, header = None, True
+        elif header and line.startswith("@@"):
+            header = False
+        elif header and line.startswith(("--- a/", "+++ b/")):
+            current = line[6:].removesuffix("\t")
+        elif not header and current and line[:1] in "+-" and token.search(line):
             found[current] = None
     return found
+
+
+def _literal_prefix(pattern: str) -> str:
+    """The leading segments of *pattern* before its first wildcard."""
+    prefix = []
+    for part in pattern.split("/"):
+        if project._GLOB_CHARS & set(part):
+            break
+        prefix.append(part)
+    return "/".join(prefix)
+
+
+def _tracked(workspace, head: str, patterns) -> list[str]:
+    """Files at *head* that may match *patterns*: only their literal directories are listed."""
+    prefixes = [_literal_prefix(pattern) for pattern in patterns]
+    scope = [] if "" in prefixes else ["--", *dict.fromkeys(prefixes)]
+    listed = _git_text(workspace, "--literal-pathspecs", "ls-tree", "-r", "--name-only", "-z",
+                       "--end-of-options", head, *scope)
+    return [path for path in (listed or "").split("\0") if path]
 
 
 def _quoted(path: str) -> str:
@@ -184,7 +205,8 @@ def contracts_review(workspace, base: str, head: str, patch: str) -> dict:
 
 def _contracts_review(workspace, base, head, patch):
     raw_base = _config_at(workspace, base)
-    names = _git_text(workspace, "diff", "--name-only", "--no-renames", "-z", base, head)
+    names = _git_text(workspace, "diff", "--name-only", "--no-renames", "-z",
+                      "--end-of-options", base, head)
     if names is None:
         raise RuntimeError("could not list the changed files")
     changed = [path for path in names.split("\0") if path]
@@ -202,7 +224,6 @@ def _contracts_review(workspace, base, head, patch):
                             "branch's contracts are applied below. Check that the edit is justified by "
                             "the task; dropping or narrowing a contract to avoid review is a finding.")
         summary.append(f"Candidate changes {project.CONFIG_PATH} contracts; base-branch contracts applied.")
-    tracked = None
     checked, touched_lines, undeclared = [], [], []
     for contract in contracts:
         def covered(path, contract=contract):
@@ -220,9 +241,8 @@ def _contracts_review(workspace, base, head, patch):
         if not touched:
             continue
         checked.append(contract["resource"])
-        if tracked is None:
-            tracked = (_git_text(workspace, "ls-tree", "-r", "--name-only", "-z", head) or "").split("\0")
-        others = [path for path in tracked if path and covered(path) and path not in touched]
+        others = [path for path in _tracked(workspace, head, contract["paths"])
+                  if covered(path) and path not in touched]
         lines = [f"- {label}" + (f": {contract['description']}" if contract["description"] else ""),
                  "  Declared paths: " + ", ".join(contract["paths"]),
                  "  Changed here: " + ", ".join(map(_quoted, touched[:CONTRACT_FILES]))

@@ -241,7 +241,10 @@ Design choices (vap-ec0r.8):
   or narrow a contract to dodge its check. A candidate that changes the
   `contracts` value is reviewed against the base contracts, and both the prompt
   and the PR verdict say it edited them, so the reviewer judges whether the edit
-  belongs to the task. Edits to other `.fleet.json` keys are not flagged.
+  belongs to the task. Edits to other `.fleet.json` keys are not flagged. A
+  scanner review with no recorded base commit skips contracts. The scanner
+  computes the contract section once per reviewed commit, so a review waiting
+  for a worker slot does not repeat it.
 - **Undeclared mentions are flagged.** When a changed line (added or removed,
   within the reviewed diff excerpt) names a contract's resource as a whole
   token in a file outside that contract's paths, the reviewer is asked whether

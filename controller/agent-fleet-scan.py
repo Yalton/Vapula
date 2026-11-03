@@ -7217,9 +7217,18 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
         base = metadata.get("starting_sha") or commit
         changed = "\n".join(recovery.changed_files(trusted, base, commit))
         patch = publication_review.diff(trusted, base, commit)
-        # vap-ec0r.8: contracts from the base commit's .fleet.json, never the candidate's.
-        contracts = publication_review.contracts_review(trusted, base, commit, patch)
-        beads.set_metadata(bead["id"], review_contracts=contracts["summary"])
+        # vap-ec0r.8: contracts from the base commit's .fleet.json, never the candidate's,
+        # computed once per reviewed commit (pending repeats while it waits for a slot).
+        # Without a recorded base there is no trusted copy, so contracts are skipped.
+        if metadata.get("review_contracts_sha") == commit:
+            contracts = {"summary": metadata.get("review_contracts") or "",
+                         "prompt": metadata.get("review_contracts_prompt") or ""}
+        else:
+            contracts = (publication_review.contracts_review(trusted, base, commit, patch)
+                         if metadata.get("starting_sha") else {"summary": "", "prompt": ""})
+            beads.set_metadata(bead["id"], review_contracts=contracts["summary"],
+                               review_contracts_prompt=contracts["prompt"],
+                               review_contracts_sha=commit)
         prompt = publication_review.prompt(
             intent=metadata.get("review_intent") or metadata.get("issue_title") or "",
             summary=metadata.get("review_summary") or "",

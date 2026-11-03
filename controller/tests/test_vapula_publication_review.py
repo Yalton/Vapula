@@ -140,6 +140,15 @@ class PublicationReviewTests(unittest.TestCase):
         self.assertIn("Data contracts checked: orders (table).", body)
         self.git.set_risk_label.assert_called_once_with("o/r", 4, "medium")
 
+    def test_the_contract_line_belongs_to_one_reviewed_commit(self):
+        engine._write_private(engine.review_contracts_path(self.trusted), json.dumps(
+            {"sha": self.base, "summary": "Data contracts checked: orders (table)."}))
+        self.assertEqual(engine._review_contracts(self.trusted, self.head), "")
+        self.assertEqual(engine._review_contracts(self.trusted, self.base),
+                         "Data contracts checked: orders (table).")
+        engine._write_private(engine.review_contracts_path(self.trusted), "{not json")
+        self.assertEqual(engine._review_contracts(self.trusted, self.base), "")
+
     def test_a_track_record_failure_never_stops_publishing(self):
         # vap-ec0r.6 review: noting the pull request is bookkeeping; the pull request still goes out.
         resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
@@ -305,6 +314,38 @@ class ContractReviewTests(unittest.TestCase):
         self.assertIn("ignored", result["summary"])
         self.assertIn("ignored", result["prompt"])
         self.assertTrue(printed.called)
+
+    def test_file_names_come_from_the_patch_headers(self):
+        # Review fix: a name holding " b/" must not be misread from the diff --git line.
+        self.write({"app/odd b/x.py": "pass\n", "reports/a b/q.py": "pass\n"})
+        self.base = self.commit("odd names")
+        result = self.review({"app/odd b/x.py": "orders = 1\n", "reports/a b/q.py": "orders\n"})
+        self.assertIn('"app/odd b/x.py"', result["prompt"])
+        self.assertNotIn('"x.py"', result["prompt"])
+        self.assertNotIn('"reports/a b/q.py"', result["prompt"].split("not declared")[1])
+        # A deleted file is attributed from its --- line; a removed line starting "--" is content.
+        (self.repo / "app/odd b/x.py").unlink()
+        self.base = self.commit("restore")
+        self.write({"app/gone.py": "-- orders\nkeep\n"})
+        self.base = self.commit("gone")
+        (self.repo / "app/gone.py").unlink()
+        result = self.review({"app/other.py": "x = 3\n"})
+        self.assertIn('"app/gone.py"', result["prompt"])
+
+    def test_other_readers_are_listed_only_from_pattern_directories(self):
+        calls = []
+        real = publication_review._git_text
+        def spy(workspace, *args):
+            calls.append(args)
+            return real(workspace, *args)
+        with patch.object(publication_review, "_git_text", side_effect=spy):
+            result = self.review({"app/orders_writer.py": "def write(): discount()\n"})
+        self.assertIn('"reports/nightly.py"', result["prompt"])
+        listing = [args for args in calls if "ls-tree" in args]
+        self.assertEqual(len(listing), 1)
+        self.assertEqual(listing[0][listing[0].index("--") + 1:], ("app/orders_writer.py", "reports"))
+        self.assertTrue(all("--end-of-options" in args for args in calls
+                            if {"show", "diff", "ls-tree", "cat-file"} & set(args)))
 
     def test_a_git_failure_never_breaks_the_review(self):
         with patch("builtins.print"):
