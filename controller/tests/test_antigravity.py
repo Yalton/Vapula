@@ -30,13 +30,21 @@ def signed_in(root: Path) -> Path:
     return home
 
 
+def credits_reply(balance):
+    return json.dumps({"status": "SUCCESS", "command": {"name": "credits", "data": {
+        "remaining_credits": balance, "upgrade_uri": "https://antigravity.google/g1-upgrade"}}})
+
+
 class FakeRun:
-    def __init__(self, code=0, out="", err=""):
+    """agy's runner: *out* answers /usage; /credits answers *credits* (agy 1.4.12's real shape)."""
+
+    def __init__(self, code=0, out="", err="", credits=None):
         self.reply, self.calls = (code, out, err), []
+        self.credits = (0, credits_reply(0), "") if credits is None else credits
 
     def __call__(self, argv, env, cwd, timeout):
         self.calls.append((argv, env, cwd, timeout))
-        return self.reply
+        return self.credits if "/credits" in argv else self.reply
 
 
 class ParseUsageTests(unittest.TestCase):
@@ -67,6 +75,41 @@ class ParseUsageTests(unittest.TestCase):
                             {"modelId": "gemini-3-pro-image", "remainingFraction": 0.0}]}
         window = antigravity.parse_usage(json.dumps(body), NOW, models=("argon",))
         self.assertAlmostEqual(window["quota"], 10.0)
+
+    # agy 1.4.12's real `/usage --output-format json` reply on a Google AI Pro account (2026-11-03).
+    REAL = {"conversation_id": "", "status": "SUCCESS", "num_turns": 0, "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "description": "Models within this group: Gemini Flash, Gemini Pro", "buckets": [
+            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 0.7268294095993042, "reset_time": "2026-11-09T23:56:22Z"},
+            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+             "remaining_fraction": 0.5050865411758423, "reset_time": "2026-11-03T22:29:47Z"}]},
+        {"name": "Claude and GPT models", "description": "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS",
+         "buckets": [
+            {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 1, "reset_time": "2026-11-10T20:22:13Z"},
+            {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+             "remaining_fraction": 1, "reset_time": "2026-11-04T01:22:13Z"}]},
+        {"name": "Gemini 4 Argon", "description": "For paid Pro plans, Argon quota is separate.", "buckets": [
+            {"id": "gemini-argon-wtu-weekly", "name": "Gemini 4 Argon Weekly Limit", "window": "weekly",
+             "remaining_fraction": 0.12910786271095276, "reset_time": "2026-11-09T23:54:35Z"}]}]}}}
+
+    def test_the_real_reply_names_each_bucket_by_its_group(self):
+        window = antigravity.parse_usage(json.dumps(self.REAL), NOW)
+        self.assertEqual(set(window["buckets"]), {
+            "Gemini Models: Weekly Limit Remaining", "Gemini Models: Five Hour Limit Remaining",
+            "Claude and GPT models: Weekly Limit Remaining", "Claude and GPT models: Five Hour Limit Remaining",
+            "Gemini 4 Argon: Gemini 4 Argon Weekly Limit"})
+        # Watching everything, the nearly spent Argon bucket gates all of it.
+        self.assertAlmostEqual(window["quota"], 87.089214, places=3)
+
+    def test_watching_flash_gates_on_the_gemini_group_only(self):
+        window = antigravity.parse_usage(json.dumps(self.REAL), NOW, models=("flash",))
+        self.assertAlmostEqual(window["quota"], 49.491346, places=3)
+        self.assertEqual(window["resets_at"], {"quota": datetime(2026, 11, 3, 22, 29, 47, tzinfo=timezone.utc).timestamp()})
+
+    def test_watching_argon_still_gates_on_argon(self):
+        window = antigravity.parse_usage(json.dumps(self.REAL), NOW, models=("argon",))
+        self.assertAlmostEqual(window["quota"], 87.089214, places=3)
 
     def test_unusable_output_is_a_poll_error(self):
         for out in ("", "not json", json.dumps({"plan": "pro"}), json.dumps({"remainingFraction": 1.7}),
@@ -101,7 +144,10 @@ class PollTests(unittest.TestCase):
         run = FakeRun(out=json.dumps({"buckets": [{"modelId": "m", "remainingFraction": 0.5}]}))
         window = antigravity.usage_window(home, run=run, now=NOW, binary="/opt/agy")
         self.assertEqual(window["quota"], 50.0)
-        (argv, env, cwd, timeout), = run.calls
+        self.assertEqual(window["credits"], 0.0)
+        (argv, env, cwd, timeout), credits = run.calls
+        self.assertEqual(credits[0][:3], ["/opt/agy", "-p", "/credits"])
+        self.assertEqual(json.loads(credits[0][credits[0].index("--settings") + 1]), {"useG1Credits": False})
         self.assertEqual(argv[:5], ["/opt/agy", "-p", "/usage", "--output-format", "json"])
         self.assertEqual(json.loads(argv[argv.index("--settings") + 1]), {"useG1Credits": False})
         self.assertEqual(env["HOME"], str(home))
@@ -125,6 +171,22 @@ class PollTests(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, subscription.CredentialMissing)
         self.assertNotIn("ya29.secret-token", str(caught.exception))
         self.assertIn("exited 3", str(caught.exception))
+
+    def test_a_credit_balance_keeps_antigravity_gated(self):
+        home = signed_in(self.root)
+        run = FakeRun(out=json.dumps({"buckets": [{"modelId": "m", "remainingFraction": 1.0}]}),
+                      credits=(0, credits_reply(250), ""))
+        with self.assertRaises(subscription.PollError) as caught:
+            antigravity.usage_window(home, run=run, now=NOW, binary="/bin/agy")
+        self.assertIn("250 AI credits", str(caught.exception))
+
+    def test_an_unreadable_balance_keeps_antigravity_gated(self):
+        home = signed_in(self.root)
+        usage_ok = json.dumps({"buckets": [{"modelId": "m", "remainingFraction": 1.0}]})
+        for reply in ((0, "Remaining credits\t0\n", ""), (0, credits_reply(-1), ""), (0, credits_reply("0"), ""),
+                      (2, "", "boom")):
+            with self.subTest(reply=reply), self.assertRaises(subscription.PollError):
+                antigravity.usage_window(home, run=FakeRun(out=usage_ok, credits=reply), now=NOW, binary="/bin/agy")
 
     def test_a_missing_binary_is_a_poll_error(self):
         home = signed_in(self.root)

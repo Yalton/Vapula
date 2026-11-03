@@ -125,6 +125,7 @@ class ResolveTests(unittest.TestCase):
             "FLEET_DOCKER_HOST_IP": ("8.8.8.8", "docker0"),
             "BEADS_SERVER_HOST": ("bad_host!", "IPv4 address or hostname"),
             "FLEET_DOCKER_PRUNE_BUILD_CACHE": ("no", "must be yes, or empty"),
+            "FLEET_ANTIGRAVITY_QUOTA_MODELS": ("Flash; rm", "lowercase model names"),
         }
         for key, (value, hint) in cases.items():
             with self.subTest(key):
@@ -132,6 +133,11 @@ class ResolveTests(unittest.TestCase):
                     resolve({key: value})
                 if hint:
                     self.assertIn(hint, str(caught.exception))
+
+    def test_the_antigravity_quota_models_take_a_comma_list(self):
+        self.assertEqual(resolve({"FLEET_ANTIGRAVITY_QUOTA_MODELS": "flash,gemini-3.8"})
+                         ["FLEET_ANTIGRAVITY_QUOTA_MODELS"], "flash,gemini-3.8")
+        self.assertEqual(resolve({"FLEET_ANTIGRAVITY_QUOTA_MODELS": ""})["FLEET_ANTIGRAVITY_QUOTA_MODELS"], "")
 
     def test_required_keys_cannot_be_emptied_but_optional_features_can(self):
         with self.assertRaisesRegex(ic.InstallConfigError, "GITEA_URL is empty; every install must set it"):
