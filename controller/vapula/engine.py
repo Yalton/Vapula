@@ -2320,13 +2320,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
     def _publication_reader(self, thread, builder):
         """The reviewer of work built where no read-only role may run yet (Antigravity): the
-        Auto planner's frontier pick, or None while it waits."""
+        Auto planner's frontier pick, else the local model, as the planner itself falls back;
+        or None while it waits for a slot."""
         if self.running_count() >= self.cfg.max_direct_workers:
             self.store.set_state(thread["id"], "publishing", "waiting for a review worker slot")
             return None
         self.capacity.refresh()
         provider, reason = self._reader(thread, builder["provider"])
-        resolved = self.cfg.planner_engine(provider, None) if provider else None
+        provider = provider or "local"
+        resolved = self.cfg.planner_engine(provider, None)
         if resolved is None:
             self.store.set_state(thread["id"], "publishing",
                                  f"waiting for review capacity: {reason or 'no reviewer agent resolves'}")
