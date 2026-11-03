@@ -297,6 +297,7 @@ class App(job_api.JobApiRoutes):
             ("GET", r"/api/projects", self._projects),
             ("POST", r"/api/projects", self._start_project),
             ("POST", r"/api/projects/plan", self._plan_project),
+            ("POST", r"/api/projects/pending/(approve|dismiss)", self._pending_bead),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/messages", self._project_message),
             ("GET", r"/api/projects/(p-[0-9a-f]{12})", self._project),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/labels", self._project_labels),
@@ -1320,12 +1321,45 @@ class App(job_api.JobApiRoutes):
             rows = self.project_beads.rows(database)
             links = projects.ticket_links(self.store.ticket_threads(repo), self.cfg.all_contacts)
             view = projects.repo_view(rows, links)
+            view["pending_approval"] = projects.standalone_pending(rows, *self._plan_owners(repo))
         except server_beads.NotEnrolled:
             return self._json(200, {**reply, "state": "not-enrolled"})
         except Exception as exc:  # noqa: BLE001 - an outage is shown as one, never as no beads
             print(f"vapula: project view of {repo} failed ({exc})", file=sys.stderr)
             return self._json(200, {**reply, "state": "unavailable"})
         return self._json(200, {**reply, "state": "ok", "view": view})
+
+    def _plan_owners(self, repo):
+        """(bead ids, project ids) of *repo*'s projects not released: the beads their planning
+        chats own, which the standalone plan:pending list leaves to the project's own approval."""
+        rows = [row for row in self.store.projects(repo) if row["state"] != "released"]
+        return {bead for row in rows for bead in row["plan_beads"].values()}, {row["id"] for row in rows}
+
+    PENDING_BEAD = re.compile(r"[A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9.]+")
+
+    def _pending_bead(self, action, payload=None, query=None):
+        """Approve (plan:pending off: the fleet may take it) or dismiss (closed "dismissed by
+        owner") a plan:pending bead no planning chat owns, such as a review theme (vap-acjf).
+        Owner session only. 409 when it is not one; 502 with the error when bd fails."""
+        body = payload if isinstance(payload, dict) else {}
+        repo = body.get("repo").strip() if isinstance(body.get("repo"), str) else ""
+        if not config.REPO.fullmatch(repo):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        bead = body.get("bead")
+        if not isinstance(bead, str) or not self.PENDING_BEAD.fullmatch(bead):
+            raise BadInput("bead", "bead must be a bead id.")
+        database, failed = self._project_database(repo)
+        if failed:
+            return failed
+        owned, live = self._plan_owners(repo)
+        state, message = projects.release_pending(database, bead, dismiss=action == "dismiss", owned=owned, live=live)
+        self.project_beads.forget(database)
+        if state == "refused":
+            return self._json(409, {"error": message})
+        if state == "failed":
+            print(f"vapula: {action} of {bead} in {database} failed ({message})", file=sys.stderr)
+            return self._json(502, {"error": message})
+        return self._json(200, {"bead": bead, "state": "approved" if action == "approve" else "dismissed"})
 
     # -- projects from existing epics (vap-a2dx.6 slice C); owner routes only
     def _project_database(self, repo):

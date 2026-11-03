@@ -1945,3 +1945,80 @@ class ProjectCreateBeadsApiTests(unittest.TestCase):
         self.assertEqual((row["state"], row["plan_pending"]), ("released", False))
         self.assertEqual({r["status"] for r in self.bd.rows.values()}, {"closed"})
         self.assertFalse(any("plan:pending" in r["labels"] and r["status"] != "closed" for r in self.bd.rows.values()))
+
+
+class PendingBeadsApiTests(unittest.TestCase):
+    """vap-acjf: plan:pending beads no planning chat owns (review themes), approved or dismissed from
+    the Projects page with the owner's session."""
+    call, json = ServerTests.call, ServerTests.json
+    ROWS = []
+
+    def setUp(self):
+        from test_vapula_projects import FakeBd
+        ProjectStartApiTests.setUp(self)
+        self.bd = FakeBd()
+        for name, fake in (("attached", self.bd.attached),
+                           ("run_existing_json", lambda database, args, actor=None: self.bd.read(args))):
+            patcher = patch(f"vapula.server.server_beads.{name}", side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.bd.add("w-7", title="Theme: wrap long lines", labels=["review-theme", "plan:pending"])
+        _, body = self.json("POST", "/api/projects/plan", {"repo": "o/r", "agent": "claude", "kind": "spec",
+                                                           "text": "A calculator", "approval": True})
+        self.pid = body["project"]["id"]
+        self.bd.add("w-8", title="Planned", labels=["plan:pending"], external_ref=f"vapula-project:{self.pid}:lex")
+
+    def listed(self):
+        status, body = self.json("GET", "/api/projects/repo?repo=o/r")
+        self.assertEqual(status, 200, body)
+        return [item["id"] for item in body["view"]["pending_approval"]]
+
+    def act(self, action, bead="w-7", repo="o/r"):
+        return self.json("POST", f"/api/projects/pending/{action}", {"repo": repo, "bead": bead})
+
+    def test_owner_session_is_required(self):
+        for action in ("approve", "dismiss"):
+            with self.subTest(action=action):
+                self.assertEqual(self.call("POST", f"/api/projects/pending/{action}", {}, auth=False)[0], 401)
+                status, _, _ = self.app.handle("POST", f"/api/v1/projects/pending/{action}",
+                                               {"Authorization": "Bearer nope"}, b"{}")
+                self.assertIn(status, (401, 403, 404))
+        self.assertEqual(self.bd.calls, [])
+
+    def test_the_repository_view_lists_beads_no_planning_chat_owns(self):
+        self.assertEqual(self.listed(), ["w-7"])
+
+    def test_approve_takes_plan_pending_off_and_the_page_sees_it_at_once(self):
+        self.listed()  # cached
+        status, body = self.act("approve")
+        self.assertEqual((status, body), (200, {"bead": "w-7", "state": "approved"}))
+        self.assertEqual(self.bd.rows["w-7"]["labels"], ["review-theme"])
+        self.assertEqual(self.listed(), [])
+
+    def test_dismiss_closes_the_bead(self):
+        status, body = self.act("dismiss")
+        self.assertEqual((status, body), (200, {"bead": "w-7", "state": "dismissed"}))
+        self.assertEqual((self.bd.rows["w-7"]["status"], self.bd.rows["w-7"]["close_reason"]),
+                         ("closed", "dismissed by owner"))
+        self.assertEqual(self.listed(), [])
+
+    def test_a_planning_chats_bead_is_refused(self):
+        status, body = self.act("approve", bead="w-8")
+        self.assertEqual(status, 409)
+        self.assertIn("planning chat", body["error"])
+        self.assertEqual(self.bd.rows["w-8"]["labels"], ["plan:pending"])
+
+    def test_bad_input_is_refused(self):
+        for bead, repo, field in (("--all", "o/r", "bead"), ("", "o/r", "bead"), (None, "o/r", "bead"),
+                                  ("w-7", "nope", "repo")):
+            with self.subTest(bead=bead, repo=repo):
+                status, body = self.act("approve", bead=bead, repo=repo)
+                self.assertEqual((status, body["field"]), (400, field))
+        self.assertEqual(self.bd.calls, [])
+
+    def test_a_beads_server_error_is_shown_not_raised(self):
+        self.bd.fail_on = {"w-7"}
+        status, body = self.act("dismiss")
+        self.assertEqual(status, 502)
+        self.assertEqual(body["error"], "bd failed: bd timed out")
+        self.assertEqual(self.bd.rows["w-7"]["status"], "open")
