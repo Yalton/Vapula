@@ -42,15 +42,16 @@ def _token():
     return token
 
 
-def call(method, path, body=None):
-    """(status, decoded JSON answer) to *method* *path*; Unavailable or Refused otherwise."""
+def call(method, path, body=None, timeout=None):
+    """(status, decoded JSON answer) to *method* *path*; Unavailable or Refused otherwise.
+    *timeout* seconds replaces TIMEOUT for a caller that must not wait as long."""
     request = urllib.request.Request(
         URL.rstrip("/") + path, method=method,
         data=None if body is None else json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {_token()}", "Content-Type": "application/json",
                  "Accept": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        with urllib.request.urlopen(request, timeout=timeout or TIMEOUT) as response:
             return response.status, json.loads(response.read() or b"null")
     except urllib.error.HTTPError as exc:
         with exc:

@@ -87,6 +87,17 @@ def _unittest_module_cleanups():
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _no_real_vapula_token():
+    """The scanner reports to Vapula with ~/agent-fleet/vapula-token; no test may reach the real one.
+    A test that wants a token patches TOKEN_FILE itself, inside this patch."""
+    from pathlib import Path
+    from unittest.mock import patch
+    from fleet import vapula_client
+    with patch.object(vapula_client, "TOKEN_FILE", Path("/nonexistent/vapula-tests/vapula-token")):
+        yield
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _test_stores_skip_fsync():
     connect = Store._connect
 

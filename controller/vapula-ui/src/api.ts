@@ -164,6 +164,16 @@ export type OwnerMessage = { text: string; created_at: string; delivered: boolea
 /** piece_id and role tag a team job's events; both are "" elsewhere. */
 export type CachedEvent = { seq: number; series: number; bead_seq: number; piece_id: string; role: EventRole; origin?: "owner" | "controller"; event: { id: string; kind?: string; [k: string]: unknown } };
 /** time is when the alert was last seen; a repeat raises count and keeps first. */
+// vap-ec0r.6: how the owner treated the fleet's pull requests, per risk level, tier and model.
+export type TrackRecordGroup = {
+  key: string; total: number; merged_unchanged: number; merged_owner_commits: number; changes_requested: number;
+  closed_unmerged: number; withdrawn: number; unchanged_rate: number | null; evidence_rate: number;
+  median_merge_seconds: number | null; median_lines: number | null;
+};
+export type TrackRecord = {
+  settled: number; open: number; since: string | null;
+  by_risk: TrackRecordGroup[]; by_tier: TrackRecordGroup[]; by_model: TrackRecordGroup[];
+};
 export type Alert = { text: string; time: string; first: string; count: number; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
 export type MaintenanceEvent = { at: string; kind: "setup" | "scan" | "live" | "error" | "outcome" | "status"; text: string;
   url?: string; modules?: number; created?: number; deferred?: number; upkeep_created?: boolean;
@@ -262,6 +272,7 @@ export const api = {
   login: (password: string) => call<{ ok: true }>("/login", { method: "POST", body: JSON.stringify({ password }) }),
   contacts: () => call<Contact[]>("/api/contacts"),
   alerts: () => call<Alert[]>("/api/alerts"),
+  trackRecord: () => call<TrackRecord>("/api/track-record"),
   connectedAgents: () => call<ConnectedAgent[]>("/api/coordination/agents"),
   connectedBeads: () => call<{ repositories: RepoBeads[] }>("/api/coordination/beads"),
   repoBeads: (repo: string) => call<{ repositories: RepoBeads[] }>(

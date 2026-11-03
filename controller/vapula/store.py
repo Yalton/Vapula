@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fleet.opencode_config import TEAM_MCP_NAME, TEAM_TOOLS
-from vapula import pieces as pieces_mod, store_schema
+from vapula import pieces as pieces_mod, store_schema, track_record
 from vapula.config import PAST_GATE, TEAM_LIMITS
 
 FINAL = {"merged", "stalled", "failed", "stopped"}
@@ -1967,6 +1967,79 @@ class Store:
                        (thread_id, piece_id, kind, round_, agent, model, verdict, json.dumps(notes), risk,
                         json.dumps(risk_reasons or []), merged, scope_hash, now()))
             self._bump_thread(db, thread_id)
+
+    # -- track record (vap-ec0r.6)
+    def note_fleet_pull(self, repo, number, *, source, work_ref="", risk="unrated", tier="", model="",
+                        agent="", fleet_sha=""):
+        """Note a pull request Vapula opened, or refresh what it pushed; a settled row stays as it is.
+        Every sha noted joins fleet_shas, the commits that are Vapula's own on that pull request."""
+        if risk not in track_record.RISKS or source not in track_record.SOURCES:
+            raise ValueError("unknown risk or source")
+        repo, number = repo.lower(), int(number)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT outcome, fleet_shas FROM fleet_pulls WHERE repo = ? AND number = ?",
+                             (repo, number)).fetchone()
+            if row is not None and row["outcome"]:
+                return
+            shas = (row["fleet_shas"].split(",") if row is not None and row["fleet_shas"] else [])
+            shas += [fleet_sha] if fleet_sha and fleet_sha not in shas else []
+            db.execute("INSERT INTO fleet_pulls (repo, number, source, work_ref, risk, tier, model, agent, "
+                       "fleet_sha, fleet_shas, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                       "ON CONFLICT (repo, number) DO UPDATE SET source = excluded.source, "
+                       "work_ref = excluded.work_ref, risk = excluded.risk, tier = excluded.tier, "
+                       "model = excluded.model, agent = excluded.agent, fleet_sha = excluded.fleet_sha, "
+                       "fleet_shas = excluded.fleet_shas",
+                       (repo, number, source, work_ref, risk, tier, model, agent, fleet_sha, ",".join(shas), now()))
+
+    def fleet_pull(self, repo, number):
+        rows = self._rows("SELECT * FROM fleet_pulls WHERE repo = ? AND number = ?", (repo.lower(), int(number)))
+        return rows[0] if rows else None
+
+    def fleet_pulls_to_settle(self, repo):
+        """{settled: numbers no report changes, open: {number: {fleet_sha, fleet_shas}} Vapula waits to
+        hear about, with its last push and every sha it pushed}."""
+        rows = self._rows("SELECT number, outcome, fleet_sha, fleet_shas FROM fleet_pulls WHERE repo = ? "
+                          "ORDER BY number", (repo.lower(),))
+        return {"settled": [row["number"] for row in rows if row["outcome"]],
+                "open": {row["number"]: {"fleet_sha": row["fleet_sha"],
+                                         "fleet_shas": [sha for sha in row["fleet_shas"].split(",") if sha]}
+                         for row in rows if not row["outcome"]}}
+
+    def fleet_pull_repos_open(self):
+        return [row["repo"] for row in
+                self._rows("SELECT DISTINCT repo FROM fleet_pulls WHERE outcome = '' ORDER BY repo")]
+
+    def settle_fleet_pull(self, report):
+        """Settle one closed pull request from a scanner report: 'recorded', 'already' when it was
+        settled before, or 'unknown' when Vapula never noted it and the report cannot create it."""
+        report = track_record.validate(report)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT outcome, risk FROM fleet_pulls WHERE repo = ? AND number = ?",
+                             (report["repo"], report["number"])).fetchone()
+            if row is not None and row["outcome"]:
+                return "already"
+            if row is None:
+                if not (report["source"] and report["fleet_sha"]):
+                    return "unknown"
+                db.execute("INSERT INTO fleet_pulls (repo, number, source, work_ref, tier, model, agent, "
+                           "fleet_sha, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (report["repo"], report["number"], report["source"], report["work_ref"],
+                            report["tier"], report["model"], report["agent"], report["fleet_sha"], now()))
+            # The label on the closed pull request wins; Vapula's own note stands in when it has none.
+            risk = report["risk"] if report["risk"] != "unrated" or row is None else row["risk"]
+            db.execute("UPDATE fleet_pulls SET risk = ?, lines_changed = ?, evidence = ?, opened_at = ?, "
+                       "outcome = ?, closed_at = ?, merge_seconds = ? WHERE repo = ? AND number = ?",
+                       (risk, report["lines_changed"], int(report["evidence"]), report["opened_at"],
+                        track_record.outcome(report), report["closed_at"], track_record.merge_seconds(report),
+                        report["repo"], report["number"]))
+        return "recorded"
+
+    def track_record(self):
+        settled = self._rows("SELECT * FROM fleet_pulls WHERE outcome != ''")
+        open_count = self._rows("SELECT COUNT(*) AS n FROM fleet_pulls WHERE outcome = ''")[0]["n"]
+        return track_record.summarize(settled, open_count)
 
     def reviews(self, thread_id):
         rows = self._rows("SELECT * FROM reviews WHERE thread_id = ? ORDER BY id", (thread_id,))

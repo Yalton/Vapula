@@ -54,6 +54,16 @@ class ServerTests(unittest.TestCase):
         status, _, payload = self.call(method, path, body)
         return status, json.loads(payload or b"null")
 
+    def test_the_track_record_is_read_with_the_owner_session(self):
+        self.assertEqual(self.call("GET", "/api/track-record", auth=False)[0], 401)
+        self.store.note_fleet_pull("o/r", 4, source="vapula-team", risk="high", tier="frontier",
+                                   model="opus", fleet_sha="s")
+        self.store.settle_fleet_pull({"repo": "o/r", "number": 4, "merged": True, "owner_commits": True})
+        status, body = self.json("GET", "/api/track-record")
+        self.assertEqual(status, 200)
+        self.assertEqual((body["settled"], body["by_risk"][0]["key"], body["by_risk"][0]["merged_owner_commits"]),
+                         (1, "high", 1))
+
     def test_login_required_and_cookie_is_strict(self):
         status, _, _ = self.call("GET", "/api/contacts", auth=False)
         self.assertEqual(status, 401)

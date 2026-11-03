@@ -1408,3 +1408,100 @@ INSERT INTO project_epics (project_id, database_name, epic_id, position, wrote_a
         got = self.store.project(row["id"])["epic_labels"]
         self.assertEqual(got, {"w-1": {"replace": None, "agent": True, "usage": "usage:gated", "pin": None},
                                "w-2": {"replace": "local", "agent": False, "usage": None, "pin": None}})
+
+
+class TrackRecordStoreTests(unittest.TestCase):
+    """vap-ec0r.6: each fleet pull request's risk and how the owner treated it."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "v.db")
+
+    def report(self, number, **fields):
+        return {"repo": "O/R", "number": number, "merged": True, "owner_commits": False,
+                "changes_requested": False, "closed_by_fleet": False,
+                "opened_at": "2026-10-01T10:00:00Z", "closed_at": "2026-10-01T11:00:00Z",
+                "lines_changed": 40, "evidence": True, "risk": "low", **fields}
+
+    def test_vapula_notes_a_pull_and_the_scanner_settles_it(self):
+        self.store.note_fleet_pull("O/R", 7, source="vapula-direct", work_ref="t1", risk="medium",
+                                   tier="frontier", model="m1", agent="claude", fleet_sha="abc")
+        self.assertEqual(self.store.fleet_pulls_to_settle("o/r"),
+                         {"settled": [], "open": {7: {"fleet_sha": "abc", "fleet_shas": ["abc"]}}})
+        # Each push Vapula notes joins the shas it pushed, so a later owner commit is told apart.
+        self.store.note_fleet_pull("o/r", 7, source="vapula-direct", work_ref="t1", risk="medium",
+                                   tier="frontier", model="m1", agent="claude", fleet_sha="abd")
+        self.store.note_fleet_pull("o/r", 7, source="vapula-direct", work_ref="t1", risk="medium",
+                                   tier="frontier", model="m1", agent="claude", fleet_sha="abd")
+        self.assertEqual(self.store.fleet_pulls_to_settle("o/r")["open"][7],
+                         {"fleet_sha": "abd", "fleet_shas": ["abc", "abd"]})
+        self.assertEqual(self.store.settle_fleet_pull(self.report(7, risk="unrated")), "recorded")
+        row = self.store.fleet_pull("o/r", 7)
+        self.assertEqual((row["outcome"], row["risk"], row["tier"], row["merge_seconds"], row["evidence"]),
+                         ("merged_unchanged", "medium", "frontier", 3600, 1))
+        self.assertEqual(self.store.fleet_pulls_to_settle("o/r"), {"settled": [7], "open": {}})
+        # Settled once: a later report never rewrites it, and a later note never reopens it.
+        self.assertEqual(self.store.settle_fleet_pull(self.report(7, merged=False)), "already")
+        self.store.note_fleet_pull("o/r", 7, source="vapula-direct", fleet_sha="def")
+        self.assertEqual(self.store.fleet_pull("o/r", 7)["outcome"], "merged_unchanged")
+
+    def test_a_scanner_pull_is_created_from_its_report(self):
+        self.assertEqual(self.store.settle_fleet_pull(self.report(8)), "unknown")
+        made = self.report(8, source="fleet-bead", work_ref="vap-1", tier="local", model="qwen",
+                           agent="local", fleet_sha="c1", owner_commits=True)
+        self.assertEqual(self.store.settle_fleet_pull(made), "recorded")
+        row = self.store.fleet_pull("o/r", 8)
+        self.assertEqual((row["outcome"], row["source"], row["fleet_sha"]), ("merged_owner_commits", "fleet-bead", "c1"))
+
+    def test_outcomes_follow_their_precedence(self):
+        cases = {
+            1: ({"owner_commits": True, "changes_requested": True}, "merged_owner_commits"),
+            2: ({"changes_requested": True}, "changes_requested"),
+            3: ({}, "merged_unchanged"),
+            4: ({"merged": False, "changes_requested": True}, "closed_unmerged"),
+            5: ({"merged": False, "closed_by_fleet": True, "changes_requested": True}, "changes_requested"),
+            6: ({"merged": False, "closed_by_fleet": True}, "withdrawn"),
+        }
+        for number, (fields, outcome) in cases.items():
+            self.store.note_fleet_pull("o/r", number, source="vapula-team", fleet_sha="s")
+            self.store.settle_fleet_pull(self.report(number, **fields))
+            row = self.store.fleet_pull("o/r", number)
+            self.assertEqual(row["outcome"], outcome, number)
+            self.assertEqual(row["merge_seconds"], 3600 if number <= 3 else None, number)
+
+    def test_bad_reports_are_refused(self):
+        for bad in ({"number": 0}, {"risk": "huge"}, {"merged": "yes"}, {"repo": "nope"},
+                    {"lines_changed": "many"}, {"closed_at": 5}):
+            with self.assertRaises(ValueError, msg=bad):
+                self.store.settle_fleet_pull({**self.report(9), **bad})
+
+    def test_summary_counts_and_rates_per_risk_tier_and_model(self):
+        rows = [(1, "low", "local", "qwen", {}), (2, "low", "local", "qwen", {"owner_commits": True}),
+                (3, "high", "frontier", "opus", {"merged": False}),
+                (4, "high", "frontier", "opus", {"merged": False, "closed_by_fleet": True})]
+        for number, risk, tier, model, fields in rows:
+            self.store.note_fleet_pull("o/r", number, source="vapula-direct", risk=risk, tier=tier,
+                                       model=model, fleet_sha="s")
+            self.store.settle_fleet_pull(self.report(number, risk="unrated", evidence=number == 1, **fields))
+        self.store.note_fleet_pull("o/r", 5, source="vapula-direct", risk="low", fleet_sha="s")
+        summary = self.store.track_record()
+        self.assertEqual((summary["settled"], summary["open"]), (4, 1))
+        low = next(g for g in summary["by_risk"] if g["key"] == "low")
+        self.assertEqual((low["total"], low["merged_unchanged"], low["merged_owner_commits"],
+                          low["unchanged_rate"], low["evidence_rate"], low["median_merge_seconds"],
+                          low["median_lines"]), (2, 1, 1, 0.5, 0.5, 3600, 40))
+        high = next(g for g in summary["by_risk"] if g["key"] == "high")
+        # A pull request the fleet withdrew is counted but never judged.
+        self.assertEqual((high["total"], high["withdrawn"], high["closed_unmerged"], high["unchanged_rate"],
+                          high["median_merge_seconds"]), (2, 1, 1, 0.0, None))
+        self.assertEqual([g["key"] for g in summary["by_risk"]], ["low", "high"])
+        self.assertEqual([g["key"] for g in summary["by_tier"]], ["frontier", "local"])
+        self.assertEqual([g["key"] for g in summary["by_model"]], ["opus", "qwen"])
+
+    def test_an_older_database_gains_the_table(self):
+        path = Path(self.dir.name) / "old.db"
+        with sqlite3.connect(path) as db:
+            db.executescript(SCHEMA_WITHOUT_BEADS)
+        Store(path).note_fleet_pull("o/r", 1, source="vapula-direct", fleet_sha="s")
+        self.assertEqual(Store(path).fleet_pulls_to_settle("o/r")["open"], {1: {"fleet_sha": "s", "fleet_shas": ["s"]}})
