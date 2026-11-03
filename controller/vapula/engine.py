@@ -72,7 +72,7 @@ GIT_NETWORK_SIGNS = ("Could not resolve host", "Failed to connect", "Connection 
 # attempts.runtime for a worker from fleet.launch, by the worker's own runtime.
 # "opencode" already names Vapula's in-process runtime, hence "opencode-worker".
 ATTEMPT_RUNTIMES = {isolation.LEGACY: "openhands", isolation.OPENCODE: "opencode-worker",
-                    isolation.CLAUDE_CODE: "claude-code"}
+                    isolation.CLAUDE_CODE: "claude-code", isolation.ANTIGRAVITY: "antigravity"}
 WORKER_RUNTIMES = {name: runtime for runtime, name in ATTEMPT_RUNTIMES.items()}
 NO_CHANGE = "the agent finished with no change"
 # What a finished worker's checkout gave: the verified candidate, what consume() read, and why it was refused.
@@ -81,6 +81,10 @@ Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pendi
 VERIFYING = "verifying the candidate"
 MEASURING_BASELINE = "measuring the goal's baseline before iteration 1"
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
+ANTIGRAVITY_QUEUED = "message queued: Antigravity takes it as a follow-up when its turn ends"
+# An Antigravity attempt that ended on agy's expired sign-in: waiting will not help.
+ANTIGRAVITY_SIGN_IN = ("antigravity sign-in expired; the owner must sign in again "
+                       "(controller/scripts/antigravity-login.sh login)")
 USAGE_CONTINUE = ("\n\nContinue where you left off. Your previous session stopped when its usage limit ran "
                   "out; the work so far is in this workspace.")
 # Consecutive usage-limit pauses, while usage read as available, before a thread stalls instead.
@@ -558,7 +562,18 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.set_state(thread["id"], thread["state"], reason, held=True)
 
     def local_slot_wait(self, provider, resolved):
-        """Admit a configured local engine before creating a worker attempt."""
+        """Admit a configured local engine before creating a worker attempt.
+
+        Antigravity has a worker cap of its own (antigravity.MAX_WORKERS): a full cap, or a
+        Docker that cannot count it, waits like a busy local model slot.
+        """
+        if provider == "antigravity":
+            from fleet import antigravity
+            try:
+                busy = antigravity.running() >= antigravity.MAX_WORKERS
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                busy = True
+            return capacity.LOCAL_SLOT_WAIT if busy else None
         if provider not in usage.LOCAL_TIERS or resolved is None:
             return None
         wait = self.capacity.local_wait(resolved.model, resolved.endpoint)
@@ -836,8 +851,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if goal is not None:
             # The broker refuses this worker past the goal's remaining budget and wall clock.
             spawn_settings = self._goal_grant(thread, goal, settings)
+            # Only broker-metered providers spend the goal's tokens; local and Antigravity are charged 0.
             self.store.update_attempt(attempt_id, token_budget=spawn_settings["broker_budget"]
-                                      if provider in usage.PROVIDERS else 0)
+                                      if provider in usage.METERED else 0)
             self.store.goal_iteration_start(thread["id"], thread["followups"], n, attempt_id)
         carried = None
         try:
@@ -982,7 +998,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
     def quota_fallback(self, thread, attempt, agent=None):
         """A terminal frontier attempt may continue locally only after an explicit usage-limit error."""
         contact = agents.job_contact(self.cfg.contact(agent or thread["contact"]), thread.get("past_gate"))
-        if (attempt["provider"] not in usage.PROVIDERS or contact is None
+        if (attempt["provider"] not in usage.AUTO_PROVIDERS or contact is None
                 or not contact.local_fallback):
             return False
         if not self.usage_limit_hit(attempt):
@@ -993,10 +1009,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
     def usage_limit_hit(self, attempt):
         """True when the attempt's own events carry a subscription usage-limit error."""
-        events = self.store.attempt_events_saying(attempt, "limit")
-        events += self.store.attempt_events_saying(attempt, "quota")
-        events += self.store.attempt_events_saying(attempt, "cap")
+        events = [event for word in usage.LIMIT_SEARCH for event in self.store.attempt_events_saying(attempt, word)]
         return usage.limit_hit(events)
+
+    def sign_in_expired(self, attempt):
+        """True when an Antigravity attempt ended on agy's expired sign-in."""
+        if attempt["provider"] != "antigravity":
+            return False
+        return usage.auth_expired([event for sign in usage.AUTH_SIGNS
+                                   for event in self.store.attempt_events_saying(attempt, sign)])
 
     def _job_contact(self, thread):
         """The thread's agent as its usage gate sees it: the job's past_gate override wins."""
@@ -1949,6 +1970,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if self.store.pending_messages(thread["id"]):
                 self._wait(thread, CLAUDE_QUEUED)
             return True
+        if attempt["runtime"] == "antigravity":
+            # Headless agy takes no input mid-turn either; its messages become a follow-up task.
+            if self.store.pending_messages(thread["id"]):
+                self._wait(thread, ANTIGRAVITY_QUEUED)
+            return True
         for message in self.store.pending_messages(thread["id"]):
             try:
                 if attempt["runtime"] == "opencode":
@@ -2031,6 +2057,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if switched:
                 self.store.set_state(thread["id"], "queued",
                                      "frontier usage exhausted; continuing on local fallback")
+                return
+            if self.sign_in_expired(attempt):
+                self.store.update_attempt(attempt["id"], detail=ANTIGRAVITY_SIGN_IN)
+                self.store.set_state(thread["id"], "stalled", ANTIGRAVITY_SIGN_IN, resume_at="")
                 return
             if attempt["provider"] in usage.PROVIDERS and self.usage_limit_hit(attempt):
                 return self._pause_for_usage(thread, self.store.attempt(attempt["id"]))
@@ -2220,7 +2250,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
     def _goal_review_left(self, thread, builder):
         """For a goal job's frontier reviewer or repair: the goal tokens left, or None when the
         budget does not apply (not a goal job, or a local model, which is charged nothing)."""
-        if not thread.get("goal_json") or builder["provider"] not in usage.PROVIDERS:
+        if not thread.get("goal_json") or builder["provider"] not in usage.METERED:
             return None
         goal = self.goal(thread)
         return goal["token_budget"] - self.store.goal_tokens_charged(thread["id"], thread["followups"])

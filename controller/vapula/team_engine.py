@@ -30,6 +30,7 @@ SAY_TYPE = "fleet.say"
 # status "noted", so the tool-loop and working-indicator checks skip it). fleet.say is the lead speaking.
 NOTICE_TOOL = "fleet: same-model review"
 BUILDER_GONE = "its builder left the team; waiting for the lead"
+# Members with a broker grant (budgets apply); an Antigravity member holds its own sign-in.
 FRONTIER = {"claude", "codex"}
 REVIEW_ROLES = {"piece-review", "final-review"}  # never run on a runtime default model
 # The events that show a worker had a turn (_had_turn): model text (token from Claude Code and the
@@ -566,7 +567,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         status = self.e.worker_status(attempt)
         if status:
             return status
-        if (attempt["role"] == "lead" and attempt["runtime"] in {"opencode-worker", "claude-code"}
+        if (attempt["role"] == "lead" and attempt["runtime"] in {"opencode-worker", "claude-code", "antigravity"}
                 and self.store.repeated_tool_result(attempt)):
             self.store.add_events(attempt["thread_id"], [{"id": f"lead-tool-loop-{attempt['id']}",
                                   "timestamp": now(), "type": "error",
@@ -630,6 +631,10 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         never gets here. Returns None when *attempt* did not end on a usage limit, "" once it is
         paused (status usage-wait; a builder's checkout is pushed to its WIP ref first), or why
         the owner must look instead: limit errors kept coming while usage read as available."""
+        if self.e.sign_in_expired(attempt):
+            # Waiting will not help: agy's sign-in is gone until the owner signs in again.
+            self.store.update_attempt(attempt["id"], detail=base.ANTIGRAVITY_SIGN_IN)
+            return f"{who}: {base.ANTIGRAVITY_SIGN_IN}"
         if attempt["provider"] not in usage.PROVIDERS or not self.e.usage_limit_hit(attempt):
             return None
         sha = self._save_wip(job, attempt) if attempt["role"] == "builder" else ""
