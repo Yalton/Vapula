@@ -436,9 +436,17 @@ comments to be filed again; that is the owner still repeating it, which is
 worth a second look. At most three beads are filed per run.
 
 **Filed for the owner, not straight to the fleet.** Beads carry
-`plan:pending`, so the fleet does not claim them until the owner takes the
-label off (`bd label remove <id> plan:pending`); they belong to no planning
-chat, so the Projects page's plan approval does not cover them. Owner text is quoted as single
+`plan:pending`, so the fleet does not claim them until the owner approves
+them. They belong to no planning chat, so the Projects page lists them apart,
+under "Waiting for approval": every open `plan:pending` bead in the
+repository's database that no project still running owns (neither recorded in
+its plan nor carrying its `vapula-project:` external ref). Approve takes the
+label off and the fleet may take the bead; Dismiss closes it with the reason
+"dismissed by owner". Both are owner-session routes
+(`POST /api/projects/pending/approve|dismiss`, `vapula/projects.py`
+`release_pending`), not part of the job API; each reads the bead fresh,
+refuses one a planning chat owns, and writes one bd argv call as Vapula. A
+beads server error is shown on the list. Owner text is quoted as single
 neutral lines (no fences, tags or control characters) and passed to bd as an
 argv list and stdin, never through a shell. The description ends with a test
 command placeholder for whoever takes it to fill in.

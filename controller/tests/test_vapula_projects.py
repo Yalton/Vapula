@@ -920,3 +920,58 @@ class WriteBreakdownTests(unittest.TestCase):
         first = self.write()["beads"]
         self.assertEqual(projects.clear_plan_pending("watch", list(first.values())), [])
         self.assertTrue(all("plan:pending" not in row["labels"] for row in self.bd.rows.values()))
+
+
+class StandalonePendingTests(unittest.TestCase):
+    """vap-acjf: plan:pending beads no planning chat owns (review themes) wait for the owner on the
+    Projects page, who approves (plan:pending comes off) or dismisses (the bead is closed)."""
+
+    def setUp(self):
+        self.bd = FakeBd()
+        patcher = patch.object(projects.server_beads, "attached", side_effect=self.bd.attached)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.bd.add("w-7", title="Theme: wrap long lines", labels=["review-theme", "plan:pending"], priority=3)
+        self.bd.add("w-8", title="Planned", labels=["plan:pending"], external_ref="vapula-project:p-000000000001:lex")
+        self.bd.add("w-9", title="Recorded", labels=["plan:pending"])
+        self.bd.add("w-10", title="Shut", labels=["plan:pending"], status="closed")
+        self.bd.add("w-11", title="Free", labels=["review-theme"])
+        self.bd.add("w-12", title="Urgent theme", labels=["plan:pending"], priority=1)
+        self.bd.add("w-13", title="Old plan", labels=["plan:pending"], external_ref="vapula-project:p-000000000002:x")
+
+    def test_only_open_unowned_plan_pending_beads_are_listed_by_priority(self):
+        got = projects.standalone_pending(list(self.bd.rows.values()), owned={"w-9"}, live={"p-000000000001"})
+        self.assertEqual([item["id"] for item in got], ["w-12", "w-13", "w-7"])
+        self.assertEqual(got[2], {"id": "w-7", "title": "Theme: wrap long lines", "priority": 3, "status": "open",
+                                  "issue_type": "task", "labels": ["review-theme", "plan:pending"]})
+        self.assertEqual(projects.standalone_pending([]), [])
+
+    def test_approve_takes_plan_pending_off_as_vapula(self):
+        self.assertEqual(projects.release_pending("watch", "w-7", dismiss=False), ("ok", ""))
+        self.assertEqual(self.bd.rows["w-7"]["labels"], ["review-theme"])
+        self.assertEqual(self.bd.rows["w-7"]["status"], "open")
+        self.assertEqual(self.bd.calls[-1][:2], (["update", "w-7", "--remove-label", "plan:pending"], "vapula"))
+
+    def test_dismiss_closes_the_bead_with_the_owners_reason(self):
+        self.assertEqual(projects.release_pending("watch", "w-7", dismiss=True), ("ok", ""))
+        self.assertEqual((self.bd.rows["w-7"]["status"], self.bd.rows["w-7"]["close_reason"]),
+                         ("closed", "dismissed by owner"))
+        self.assertEqual(self.bd.calls[-1][:2], (["close", "w-7", "--reason", "dismissed by owner"], "vapula"))
+
+    def test_beads_a_planning_chat_owns_or_not_pending_are_refused_unwritten(self):
+        for bead_id, says in (("w-8", "planning chat"), ("w-9", "planning chat"), ("w-10", "closed"),
+                              ("w-11", "not waiting"), ("w-99", "not found")):
+            for dismiss in (False, True):
+                with self.subTest(bead=bead_id, dismiss=dismiss):
+                    state, message = projects.release_pending("watch", bead_id, dismiss=dismiss, owned={"w-9"},
+                                                              live={"p-000000000001"})
+                    self.assertEqual(state, "refused")
+                    self.assertIn(says, message)
+        self.assertEqual([a for a, _, _ in self.bd.calls], [])
+
+    def test_a_beads_server_error_is_reported_not_raised(self):
+        self.bd.fail_on = {"w-7"}
+        state, message = projects.release_pending("watch", "w-7", dismiss=False)
+        self.assertEqual((state, message), ("failed", "bd failed: bd timed out"))
+        with patch.object(projects.server_beads, "attached", side_effect=RuntimeError("server down")):
+            self.assertEqual(projects.release_pending("watch", "w-7", dismiss=True), ("failed", "server down"))

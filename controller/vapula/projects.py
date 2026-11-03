@@ -725,3 +725,55 @@ def clear_plan_pending(database, bead_ids):
             _update(run, bead_id, [], [server_beads.PLAN_PENDING_LABEL])
 
     return _each_epic(database, bead_ids, write) if bead_ids else []
+
+
+# -- vap-acjf: plan:pending beads that no planning chat owns (review themes from
+# fleet/review_mining.py). The owner approves one (plan:pending comes off and the fleet may
+# take it) or dismisses it (closed). Owner routes only; each write is one argv bd call as Vapula.
+DISMISSED = "dismissed by owner"
+
+
+def _plan_owned(row, owned, live):
+    """Whether a planning chat owns *row*: a project's recorded bead (*owned*) or one carrying the
+    external ref of a project still running (*live* project ids). A released project owns none."""
+    if row.get("id") in owned:
+        return True
+    ref = row.get("external_ref")
+    if not isinstance(ref, str) or not ref.startswith(PLAN_REF_PREFIX):
+        return False
+    return ref[len(PLAN_REF_PREFIX):].split(":", 1)[0] in live
+
+
+def standalone_pending(rows, owned=frozenset(), live=frozenset()):
+    """Open beads of *rows* labelled plan:pending that no planning chat owns, by priority then id."""
+    found = [row for row in rows
+             if row.get("status") != "closed" and server_beads.PLAN_PENDING_LABEL in _labels(row)
+             and not _plan_owned(row, owned, live)]
+    found.sort(key=lambda row: (not isinstance(row.get("priority"), int), row.get("priority") or 0, row["id"]))
+    return [{"id": row["id"], "title": row.get("title") or "", "priority": row.get("priority"),
+             "status": row.get("status"), "issue_type": row.get("issue_type"), "labels": _labels(row)}
+            for row in found]
+
+
+def release_pending(database, bead_id, *, dismiss, owned=frozenset(), live=frozenset()):
+    """Approve (*dismiss* false: take plan:pending off) or dismiss (close it "dismissed by owner")
+    one standalone plan:pending bead, as Vapula. The bead is read fresh first.
+    ("ok", ""), ("refused", why) when it is not one, or ("failed", the beads server's error)."""
+    try:
+        run, read = server_beads.attached(database)
+        record = _first(read(["show", bead_id]))
+        if record is None:
+            return "refused", f"{bead_id} was not found."
+        if record.get("status") == "closed":
+            return "refused", f"{bead_id} is closed."
+        if server_beads.PLAN_PENDING_LABEL not in _labels(record):
+            return "refused", f"{bead_id} is not waiting for approval (it has no plan:pending label)."
+        if _plan_owned(record, owned, live):
+            return "refused", f"{bead_id} belongs to a project's planning chat; approve or release that project."
+        if dismiss:
+            run(["close", bead_id, "--reason", DISMISSED], actor=ACTOR)
+        else:
+            _update(run, bead_id, [], [server_beads.PLAN_PENDING_LABEL])
+    except Exception as exc:  # noqa: BLE001 - shown to the owner, never a crash
+        return "failed", _failure(exc)
+    return "ok", ""

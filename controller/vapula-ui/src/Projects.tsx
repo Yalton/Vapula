@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { FolderKanban, Plus, RefreshCw } from "lucide-react";
-import { api, ApiError, Breakdown, Contact, isAuthLost, Project, ProjectBead, ProjectEpic, ProjectEpicPin, ProjectPin, ProjectRepo,
+import { api, ApiError, Breakdown, Contact, isAuthLost, PendingBead, Project, ProjectBead, ProjectEpic, ProjectEpicPin, ProjectPin, ProjectRepo,
   ProjectRunState, ProjectStartReply, ProjectUsageGate } from "./api";
 import { agentIdentity } from "./AgentIdentity";
 import { BeadGraph, beadStatus } from "./BeadGraph";
@@ -142,6 +142,8 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
         </p>
         {data.view.needs_owner.length > 0 && <BeadList title={`Waiting on you (${data.view.needs_owner.length})`}
           testId="needs-owner" beads={data.view.needs_owner} onOpen={openRun} />}
+        {(data.view.pending_approval ?? []).length > 0 && <PendingList repo={selected} beads={data.view.pending_approval!}
+          onDone={() => load(selected)} onAuthLost={onAuthLost} />}
         {data.view.assumptions.length > 0 && <BeadList title={`Assumptions to review (${data.view.assumptions.length})`}
           testId="assumptions" beads={data.view.assumptions} onOpen={openRun} />}
         <ProjectList projects={list} shown={shown} onShow={setShown} agentName={agentName}
@@ -405,6 +407,34 @@ function BeadList({ title, testId, beads, onOpen }:
       <span className="shrink-0 text-xs text-slate-400">{beadStatus(b)}</span>
       {b.released_branch && <span className="shrink-0 font-mono text-xs text-slate-300" data-testid="released-branch">{b.released_branch}</span>}
       {b.ticket?.contact && <button type="button" onClick={() => onOpen(b)} className="shrink-0 text-xs text-violet-200 hover:underline">Open run</button>}
+    </li>)}</ul>
+  </section>;
+}
+
+/** Beads labelled plan:pending that no planning chat owns, such as review themes: nothing takes them until the owner approves. */
+function PendingList({ repo, beads, onDone, onAuthLost }:
+  { repo: string; beads: PendingBead[]; onDone: () => void; onAuthLost: () => void }) {
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const act = (action: "approve" | "dismiss", b: PendingBead) => {
+    if (action === "dismiss" && !window.confirm(`Dismiss ${b.id}? This closes ${b.id} as "dismissed by owner"; no agent works it.`)) return;
+    setBusy(b.id); setError("");
+    api.pendingBead(action, repo, b.id).then(onDone)
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setError(err instanceof Error ? err.message : "The request failed."); })
+      .finally(() => setBusy(""));
+  };
+  return <section className="mb-6 rounded-2xl border border-white/8 bg-white/3 px-4 py-3" data-testid="pending-approval">
+    <h3 className="text-sm font-semibold text-white">Waiting for approval ({beads.length})</h3>
+    <p className="mb-2 mt-0.5 text-xs text-slate-400">Labelled plan:pending outside any plan: no agent takes them until you approve.</p>
+    {error && <p role="alert" className="mb-2 rounded-lg bg-red-400/10 px-3 py-2 text-xs text-red-200">{error}</p>}
+    <ul className="space-y-1.5">{beads.map((b) => <li key={b.id} className="flex items-baseline gap-2 text-sm">
+      <span className="font-mono text-xs text-violet-300">{b.id}</span>
+      <span className="min-w-0 flex-1 truncate text-slate-200">{b.title}</span>
+      <span className="shrink-0 text-xs text-slate-400">{b.labels.filter((l) => l !== "plan:pending").join(", ")}</span>
+      <button type="button" disabled={!!busy} onClick={() => act("approve", b)} aria-label={`Approve ${b.id}`}
+        className="shrink-0 text-xs font-medium text-emerald-200 hover:underline disabled:opacity-50">Approve</button>
+      <button type="button" disabled={!!busy} onClick={() => act("dismiss", b)} aria-label={`Dismiss ${b.id}`}
+        className="shrink-0 text-xs text-slate-300 hover:text-red-200 hover:underline disabled:opacity-50">Dismiss</button>
     </li>)}</ul>
   </section>;
 }
