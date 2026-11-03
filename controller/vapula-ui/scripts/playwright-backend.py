@@ -55,6 +55,15 @@ from vapula.store import Store  # noqa: E402
 TS = "2026-10-01T10:00:0%dZ"
 text = lambda t: [{"type": "text", "text": t}]
 store = Store(root / "vapula.db")
+# The track record (vap-ec0r.6): two settled fleet pull requests and one still open.
+for number, risk, tier, model, extra in ((101, "low", "local", "seed-local-model", {}),
+                                         (102, "high", "frontier", "seed-frontier-model", {"owner_commits": True})):
+    store.note_fleet_pull("yalt/agent-integration-lab", number, source="vapula-direct", risk=risk, tier=tier,
+                          model=model, fleet_sha="seed")
+    store.settle_fleet_pull({"repo": "yalt/agent-integration-lab", "number": number, "merged": True,
+                             "opened_at": "2026-10-01T10:00:00Z", "closed_at": "2026-10-01T10:45:00Z",
+                             "lines_changed": 24, "evidence": number == 101, **extra})
+store.note_fleet_pull("yalt/agent-integration-lab", 103, source="vapula-direct", fleet_sha="seed")
 seeded = store.create_direct("local", "yalt/agent-integration-lab", "Seeded direct task")
 store.set_state(seeded, "stalled", "seeded stall reason")
 store.mark_delivered(store.add_message(seeded, "seeded-delivered-message"),

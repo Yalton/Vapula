@@ -7,6 +7,7 @@ import { ScannerTrustSettings } from "./ScannerTrustSettings";
 import { OwnerConfigSettings } from "./OwnerConfigSettings";
 import { InstallSettings } from "./InstallSettings";
 import { CredentialSettings } from "./CredentialSettings";
+import { TrackRecordPanel } from "./TrackRecord";
 import { defaultTeam, TeamForm, useTeamLimits } from "./TeamForm";
 
 const LOCAL_PROVIDERS: string[] = ["local"];
@@ -16,7 +17,7 @@ const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models
   "engine.fallback_model", "modes", "archived", "past_usage_gate"];
 const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.usage_threshold", "fleet.local_endpoint"];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
-const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", other: "Other configuration" } as const;
+const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", record: "Track record", other: "Other configuration" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
 const AVATAR_SIZE = 256;
 const input = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
@@ -467,7 +468,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       <TeamForm agents={contacts} value={shownTeam} onChange={setTeam} error={error} limits={limits} />
       <button onClick={() => saveTeam(shownTeam)} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save default team</button>
-    </section> : tab === "other" ? <section aria-label="Other configuration" className="max-w-3xl space-y-5 p-5 text-sm text-slate-300">
+    </section> : tab === "record" ? <TrackRecordPanel onError={fail} /> : tab === "other" ? <section aria-label="Other configuration" className="max-w-3xl space-y-5 p-5 text-sm text-slate-300">
       <p>Save the values below here. The page shows which changes need a restart or deploy before they become active.</p>
       <button type="button" onClick={reloadOther} disabled={busy}
         className="rounded-xl border border-white/20 px-3 py-2 text-xs font-semibold text-white hover:border-violet-300/50 disabled:opacity-50">
