@@ -23,6 +23,7 @@ Each client is an entry in `~/.config/vapula/config.json` under `api_clients`:
       "may_create_repo": false,
       "may_merge_review": false,
       "may_pass_usage_gate": false,
+      "may_report_outcomes": false,
       "callback_hosts": ["ancilla.lan", "hooks.lan:9000"],
       "max_open_jobs": 10
     }
@@ -40,6 +41,7 @@ Each client is an entry in `~/.config/vapula/config.json` under `api_clients`:
 | `may_create_repo` | Whether `new_repo: true` is allowed. Default false. |
 | `may_merge_review` | Whether a team job may set `merge_review: true`. Default false; `--may-merge-review` grants it. |
 | `may_pass_usage_gate` | Whether a direct job may set `past_usage_gate: "on"` and run past the fleet usage gate. Default false; `--may-pass-usage-gate` grants it. `"off"` and `"inherit"` need no grant. |
+| `may_report_outcomes` | Whether the client may report closed fleet pull requests for the track record (`/api/v1/track-record/pulls`), for any repository. Only the scanner's client should have it. Default false; `--may-report-outcomes` grants it. Reading the summary needs no grant. |
 | `callback_hosts` | Required for callbacks. A callback URL's host must be one of these: either a bare `host` (any port) or `host:port`. When empty, the client cannot use `callback_url`; this allowlist is the SSRF control. |
 | `max_open_jobs` | Optional positive integer, default 10. How many of the client's jobs may be not done (any state but `merged`, `stalled` or `failed`) at once. A POST past the cap gets 429. This bounds what a leaked or looping token can queue. |
 | `public_url` | Top-level and optional. Vapula address used to build each job's `url`. Without it, `url` is a relative path. Its origin is also the one browser origin `/mcp` accepts by default. |
@@ -203,6 +205,24 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04/messages \
 ### POST /api/v1/jobs/{id}/stop
 
 Stops a job owned by this client. A team job first records a durable `stopping` state, quiesces workers, closes unmerged piece pull requests, and then becomes `stopped`. Repeating Stop is safe. If cleanup is temporarily unavailable, the route returns 503 while the controller retries it after restart. The response on success is the updated job body. The owner's thread view has the same Stop control.
+
+### GET /api/v1/track-record
+
+The fleet's track record: how the owner treated each pull request the fleet or Vapula opened, grouped by review risk, tier and model. Read-only and open to every client. It names no repository.
+
+```json
+{"settled": 41, "open": 3, "since": "2026-11-03T14:00:00Z",
+ "by_risk": [{"key": "low", "total": 20, "merged_unchanged": 17, "merged_owner_commits": 1,
+              "changes_requested": 1, "closed_unmerged": 1, "withdrawn": 0, "unchanged_rate": 0.85,
+              "evidence_rate": 0.6, "median_merge_seconds": 840, "median_lines": 36}],
+ "by_tier": [{"key": "local", "...": "same fields"}], "by_model": [{"key": "qwen3-coder", "...": "same fields"}]}
+```
+
+Outcomes, first match wins: `merged_owner_commits` (merged, but someone pushed after the fleet's last commit), `changes_requested` (someone other than the bot requested changes; it merged anyway, or the fleet withdrew it), `merged_unchanged`, `closed_unmerged` (closed by someone other than the bot) and `withdrawn` (the fleet closed its own pull request). `unchanged_rate` is `merged_unchanged` over the group's total less `withdrawn`, null when that is 0. `risk` is `low`, `medium`, `high` or `unrated` (no `risk:*` label and no review). A tier or model the record does not know reads `unknown`.
+
+### GET and POST /api/v1/track-record/pulls
+
+The scanner's side, for a client with `may_report_outcomes` (403 otherwise). `GET ?repo=owner/name` answers `{"settled": [numbers], "open": {"number": "commit Vapula last pushed"}}`, so the scanner reports only what is new. `POST {"reports": [...]}` (at most 100) settles closed pull requests; each report holds `repo`, `number`, `merged`, `owner_commits`, `changes_requested`, `closed_by_fleet`, `evidence` (booleans), `opened_at`, `closed_at` (ISO times), `lines_changed` (-1 unknown) and `risk`, and for a pull request Vapula did not open also `source` (`fleet-bead` or `fleet-issue`), `work_ref`, `tier`, `model`, `agent` and `fleet_sha`. Every report is checked before any is kept (400 names the first bad field). The answer lists one result per report: `recorded`, `already` (settled before; never rewritten) or `unknown` (Vapula never noted it and the report cannot create it).
 
 ## States
 

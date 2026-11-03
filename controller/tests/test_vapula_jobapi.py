@@ -35,7 +35,7 @@ def client(name="ancilla", token=TOKEN, **scope):
                      tuple(scope.get("repos", ("yalt/*",))), scope.get("may_create_repo", False),
                      tuple(scope.get("callback_hosts", ())), scope.get("callback_secret", "s" * 40),
                      scope.get("max_open_jobs", config.MAX_OPEN_JOBS), scope.get("may_merge_review", False),
-                     scope.get("may_pass_usage_gate", False))
+                     scope.get("may_pass_usage_gate", False), scope.get("may_report_outcomes", False))
 
 
 class ConfigTests(unittest.TestCase):
@@ -66,6 +66,9 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(found.may_merge_review)
         self.data["api_clients"][0]["may_merge_review"] = True
         self.assertTrue(self.load().api_client(TOKEN).may_merge_review)
+        self.assertFalse(found.may_report_outcomes)
+        self.data["api_clients"][0]["may_report_outcomes"] = True
+        self.assertTrue(self.load().api_client(TOKEN).may_report_outcomes)
         self.data["api_clients"][0]["max_open_jobs"] = 3
         self.assertEqual(self.load().api_client(TOKEN).max_open_jobs, 3)
         for bad in ("", None, OTHER_TOKEN, TOKEN + "x", sha(TOKEN)):
@@ -81,7 +84,7 @@ class ConfigTests(unittest.TestCase):
         for bad in ({**good, "name": "Bad Name"}, {**good, "token_sha256": "abc"},
                     {**good, "contacts": ["nobody"]}, {**good, "repos": ["noslash"]},
                     {**good, "may_create_repo": "yes"}, {**good, "may_merge_review": 1},
-                    {**good, "may_pass_usage_gate": "yes"},
+                    {**good, "may_pass_usage_gate": "yes"}, {**good, "may_report_outcomes": "yes"},
                     {**good, "callback_hosts": ["http://x"]},
                     {**good, "max_open_jobs": 0}, {**good, "max_open_jobs": True}, {**good, "max_open_jobs": "5"},
                     "not-an-object"):
@@ -748,6 +751,68 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(jobs.view(row)["url"], "/?contact=local&thread=d-1")
         team = {"id": "t-1", "kind": "team", "state": "queued"}
         self.assertEqual(jobs.view(team)["url"], "/?pane=team&thread=t-1")
+
+
+class TrackRecordApiTests(unittest.TestCase):
+    """vap-ec0r.6: the scanner reports closed pull requests; any client reads the summary."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),), (),
+                          config.hash_password("pw"), 2,
+                          api_clients=(client("scanner", TOKEN, may_report_outcomes=True),
+                                       client("other", OTHER_TOKEN)))
+        self.app = server.App(self.cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None,
+                              can_write=lambda repo: True, gitea_url="https://repo.example/")
+
+    def call(self, method, path, body=None, token=TOKEN):
+        h = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+        status, _, payload = self.app.handle(method, path, h, json.dumps(body).encode() if body is not None else b"")
+        return status, json.loads(payload or b"null")
+
+    def report(self, number, **fields):
+        return {"repo": "yalt/lab", "number": number, "merged": True, "opened_at": "2026-10-01T10:00:00Z",
+                "closed_at": "2026-10-01T10:30:00Z", "risk": "low", **fields}
+
+    def test_the_scanner_learns_what_to_report_and_reports_it(self):
+        self.store.note_fleet_pull("yalt/lab", 3, source="vapula-direct", fleet_sha="abc")
+        status, body = self.call("GET", "/api/v1/track-record/pulls?repo=yalt/lab")
+        self.assertEqual((status, body), (200, {"settled": [], "open": {"3": "abc"}}))
+        status, body = self.call("POST", "/api/v1/track-record/pulls", {"reports": [
+            self.report(3), self.report(4), self.report(5, source="fleet-bead", fleet_sha="c5")]})
+        self.assertEqual((status, body), (200, {"results": ["recorded", "unknown", "recorded"]}))
+        status, body = self.call("GET", "/api/v1/track-record/pulls?repo=yalt/lab")
+        self.assertEqual(body["settled"], [3, 5])
+
+    def test_only_a_client_allowed_to_report_may_read_or_write_reports(self):
+        for method, path, body in (("GET", "/api/v1/track-record/pulls?repo=yalt/lab", None),
+                                   ("POST", "/api/v1/track-record/pulls", {"reports": [self.report(3)]})):
+            status, answer = self.call(method, path, body, token=OTHER_TOKEN)
+            self.assertEqual(status, 403, path)
+        self.assertEqual(self.store.track_record()["settled"], 0)
+
+    def test_bad_reports_change_nothing(self):
+        for body in ({"reports": "x"}, {"reports": [self.report(3, risk="huge")]},
+                     {"reports": [self.report(n, source="fleet-bead", fleet_sha="s") for n in range(1, 102)]}):
+            status, _ = self.call("POST", "/api/v1/track-record/pulls", body)
+            self.assertEqual(status, 400)
+        status, _ = self.call("POST", "/api/v1/track-record/pulls",
+                              {"reports": [self.report(1, source="fleet-bead", fleet_sha="s"), self.report(2, merged=1)]})
+        self.assertEqual(status, 400)
+        self.assertEqual(self.store.track_record()["settled"], 0)  # validated before any is settled
+        self.assertEqual(self.call("GET", "/api/v1/track-record/pulls?repo=bad")[0], 400)
+
+    def test_any_client_reads_the_summary(self):
+        self.store.note_fleet_pull("yalt/lab", 3, source="vapula-direct", risk="low", tier="local",
+                                   model="qwen", fleet_sha="abc")
+        self.store.settle_fleet_pull(self.report(3))
+        status, body = self.call("GET", "/api/v1/track-record", token=OTHER_TOKEN)
+        self.assertEqual(status, 200)
+        self.assertEqual((body["settled"], body["by_risk"][0]["key"], body["by_risk"][0]["merged_unchanged"],
+                          body["by_tier"][0]["key"], body["by_model"][0]["median_merge_seconds"]),
+                         (1, "low", 1, "local", 1800))
 
 
 class StoreMigrationTests(unittest.TestCase):

@@ -284,6 +284,7 @@ class App(job_api.JobApiRoutes):
             ("POST", r"/api/agents/([a-z][a-z0-9-]{0,31})/avatar", self._avatar),
             ("GET", r"/api/models", self._models),
             ("GET", r"/api/alerts", self._alerts),
+            ("GET", r"/api/track-record", self._track_record_owner),
             ("POST", r"/api/alerts/dismiss", self._dismiss_alert),
             ("GET", r"/api/maintenance/repos", self._maintenance_repos),
             ("GET", r"/api/maintenance/repos/preview", self._maintenance_preview),
@@ -1162,6 +1163,10 @@ class App(job_api.JobApiRoutes):
                                  "fallback_model": c.fallback_model, "engine_model": c.engine_model,
                                  "past_usage_gate": c.past_gate}
                                 for c in self.cfg.all_contacts])
+
+    def _track_record_owner(self, payload=None, query=None):
+        """The job API's track-record summary, for the Settings page (vap-ec0r.6)."""
+        return self._json(200, self.store.track_record())
 
     def _alerts(self, payload=None, query=None):
         """Controller alerts, newest first, each linked to its ticket thread when one is named."""

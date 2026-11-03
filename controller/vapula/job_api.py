@@ -4,7 +4,7 @@ import json
 import re
 from collections import Counter
 
-from vapula import jobs
+from vapula import jobs, track_record
 from vapula.store import JobLimit
 from vapula.http_errors import BadInput
 
@@ -42,6 +42,9 @@ class JobApiRoutes:
             ("GET", r"/api/v1/jobs/([A-Za-z0-9_.-]+)", self._job_get),
             ("POST", r"/api/v1/jobs/([A-Za-z0-9_.-]+)/messages", self._job_message),
             ("POST", r"/api/v1/jobs/([A-Za-z0-9_.-]+)/stop", self._job_stop),
+            ("GET", r"/api/v1/track-record", self._track_record),
+            ("GET", r"/api/v1/track-record/pulls", self._track_record_pulls),
+            ("POST", r"/api/v1/track-record/pulls", self._track_record_report),
         ]
         for verb, pattern, handler in routes:
             match = re.fullmatch(pattern, path)
@@ -204,3 +207,33 @@ class JobApiRoutes:
             return self._json(404, {"error": "no such job"})
         result = self._stop(job_id, payload=payload)
         return self._json(200, self._job(self.store.thread(job_id))) if result[0] == 200 else result
+
+    # -- track record (vap-ec0r.6)
+    def _track_record(self, client, payload=None, query=None):
+        """Counts and rates per risk level, tier and model; read-only, for any client."""
+        return self._json(200, self.store.track_record())
+
+    def _track_record_pulls(self, client, payload=None, query=None):
+        """?repo=: the numbers already settled and the open ones Vapula noted, with their pushed commit."""
+        if not client.may_report_outcomes:
+            return self._json(403, {"error": "this client may not report pull request outcomes"})
+        repo = ((query or {}).get("repo") or [""])[0]
+        if not track_record.REPO.fullmatch(repo):
+            return self._json(400, {"error": "repo must be owner/name"})
+        found = self.store.fleet_pulls_to_settle(repo)
+        return self._json(200, {"settled": found["settled"],
+                                "open": {str(number): sha for number, sha in found["open"].items()}})
+
+    def _track_record_report(self, client, payload=None, query=None):
+        """{reports: [...]}: settle closed pull requests; every report is checked before any is kept."""
+        if not client.may_report_outcomes:
+            return self._json(403, {"error": "this client may not report pull request outcomes"})
+        reports = (payload or {}).get("reports") if isinstance(payload, dict) else None
+        if not isinstance(reports, list) or len(reports) > track_record.REPORTS_LIMIT:
+            return self._json(400, {"error": f"reports must be a list of at most {track_record.REPORTS_LIMIT}"})
+        try:
+            for report in reports:
+                track_record.validate(report)
+        except ValueError as exc:
+            return self._json(400, {"error": str(exc)})
+        return self._json(200, {"results": [self.store.settle_fleet_pull(report) for report in reports]})
