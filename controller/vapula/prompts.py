@@ -128,6 +128,9 @@ Done when: {acceptance}
 Rules:
 1. Do only this bead. Never ask the owner a question and never wait for an answer. When something is
    ambiguous, choose the most reasonable option and add one line about it to `.fleet-assumptions.md`.
+   Only if no safe assumption exists (any choice could do real harm or be costly to undo), stop:
+   write the question the owner must answer, and what you tried, to `.fleet-needs-owner.md`, then
+   finish. That bead's work is not committed; the owner gets the question and the next bead runs.
 2. cd /workspace. Write only inside it. Do not commit, push, open or merge a pull request, or
    use credentials. The controller verifies and publishes the change after you finish.
 3. Keep earlier work working. Put tests in a top-level `tests/` directory as `tests/test_*.py`, and as
@@ -155,10 +158,20 @@ def planning_prompt(*, repo, instruction, follow_ups, existing_work, local=True)
                                   builder="a small coding model" if local else "a fresh coding agent")
 
 
+SKIPPED_BEADS = ("Skipped, waiting for the owner:\n{beads}"
+                 "These beads were not built: their agent found no safe assumption. Do not make those decisions "
+                 "yourself. If your bead depends on one, write that question to `.fleet-needs-owner.md` and "
+                 "finish.\n")
+
+
 def bead_prompt(*, repo, task_line, bead, n, total, done_titles, verify_command, new_repo,
-                follow_ups, previous_failure, workspace=None):
+                follow_ups, previous_failure, workspace=None, skipped=()):
+    """*skipped*: (title, question) of each earlier bead handed to the owner instead of built."""
     from vapula import plan
     done = ("Already done: " + "; ".join(done_titles) + "\n") if done_titles else ""
+    if skipped:
+        done += SKIPPED_BEADS.format(beads="".join(f"- {title}: {' '.join(question.split())[:300]}\n"
+                                                   for title, question in skipped))
     extra = ("Messages from the owner (newest last):\n" + "\n".join(f"- {t}" for t in follow_ups) + "\n"
              if follow_ups else "")
     text = BEAD_PROMPT.format(repo=repo, task_line=task_line, n=n, total=total, title=bead["title"],

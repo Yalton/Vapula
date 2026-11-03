@@ -215,6 +215,19 @@ class LoopTests(GoalFixture, unittest.TestCase):
         self.assertEqual(self.thread()["state"], "awaiting-ci")
         self.git.merge.assert_not_called()
 
+    def test_a_needs_owner_note_is_never_committed_by_a_goal_iteration(self):
+        # Goal iterations hand nothing to the owner: the note is dropped and the iteration is judged as usual.
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC, ".fleet-needs-owner.md": "Which?\n"})
+        self.assertEqual(self.rows(), [(1, "committed", "failed")])
+        self.assertNotIn(".fleet-needs-owner.md", git(self.repo, "ls-files"))
+        said = [row["event"]["text"] for row in self.store.events(self.tid)
+                if row["event"].get("type") == "fleet.say"]
+        self.assertTrue(any("Which?" in text for text in said), said)
+
+    def test_a_goal_iteration_that_only_asks_the_owner_says_so_in_its_reason(self):
+        self.iterate({".fleet-needs-owner.md": "Which metric?\n"})
+        self.assertIn("the agent asked the owner: Which metric?", self.thread()["reason"])
+
     def test_iteration_cap_opens_a_not_met_pull_request(self):
         for i in range(3):
             self.iterate({f"tests/test_f{i}.py": PASSING})

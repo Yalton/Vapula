@@ -141,6 +141,27 @@ class PublishTests(unittest.TestCase):
         self.assertIn("no change", thread["reason"])
         self.assertEqual((thread["state"], thread["retries_used"]), ("queued", 1))
 
+    def test_a_needs_owner_note_is_never_committed_by_a_direct_task(self):
+        # Only plan beads can be handed to the owner; elsewhere the note is dropped before the commit.
+        (self.trusted / ".fleet-needs-owner.md").write_text("Which flag name?\n")
+        self.stage()
+        with patch("fleet.isolation.terminal_status", return_value="FINISHED"), \
+             patch("fleet.isolation.reclaim_candidate"), patch("fleet.launch.stop_and_revoke"), \
+             patch("fleet.recovery.import_candidate",
+                   return_value=Candidate(self.trusted, self.sha0, True, "")), \
+             patch("fleet.recovery.publication_rejected", return_value=False), \
+             patch("fleet.recovery.verify") as verify:
+            self.eng.step(self.store.thread(self.tid))
+            self.eng.step(self.store.thread(self.tid))
+        verify.assert_not_called()
+        self.assertFalse((self.trusted / ".fleet-needs-owner.md").exists())
+        reason = self.store.thread(self.tid)["reason"]
+        self.assertIn("no change", reason)
+        self.assertIn("the agent asked the owner: Which flag name?", reason)
+        said = [row["event"]["text"] for row in self.store.events(self.tid)
+                if row["event"].get("type") == "fleet.say"]
+        self.assertTrue(any("Which flag name?" in text for text in said), said)
+
     def test_assumptions_are_capped_and_quoted(self):
         (self.trusted / ".fleet-assumptions.md").write_text("## Fake heading\n" + "x" * 9000)
         text = engine.extract_assumptions(self.trusted)

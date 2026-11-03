@@ -523,6 +523,13 @@ class BeadFixture:
         self.step()  # publishing: the bead is verified and committed, or refused
         return self.store.current_attempt(self.tid)
 
+    def no_push(self):
+        """A needs-owner bead's work is pushed to a side branch: never to a network in these tests.
+        Only the tests that hand a bead off patch it, so a usage pause still saves its WIP for real."""
+        patcher = patch("fleet.recovery.save_wip", return_value="5a7ed0000000abc")
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
     def subjects(self):
         return git(self.repo, "log", "--format=%s").splitlines()
 
@@ -610,6 +617,136 @@ class BeadTests(BeadFixture, unittest.TestCase):
         self.assertEqual((thread["state"], thread["bead_seq"], thread["retries_used"]), ("queued", 2, 0))
         self.assertFalse((Path(attempt["workspace"] + "-controller") / ".fleet-bead.json").exists())
 
+    def test_a_bead_that_needs_the_owner_is_handed_off_and_the_next_bead_runs(self):
+        save_wip = self.no_push()
+        attempt = self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC,
+                                 ".fleet-needs-owner.md": "Which rounding mode?\n",
+                                 ".fleet-assumptions.md": "used ints\n"})
+        # Nothing of the bead is committed: it needs the owner, so its work is not trusted as done.
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.initial)
+        bead = self.store.plan(self.tid, 0)[0]
+        self.assertEqual((bead["state"], bead["commit_sha"]), ("needs-owner", ""))
+        self.assertIn("Which rounding mode?", bead["note"])
+        self.assertIn("used ints", bead["note"])
+        self.mirror.close.assert_not_called()
+        self.mirror.hand_to_owner.assert_called_once()
+        bd_id, text = self.mirror.hand_to_owner.call_args.args
+        self.assertEqual(bd_id, "msg-1")
+        self.assertTrue(text.startswith("The agent found no safe assumption and needs the owner:\n"
+                                        "Which rounding mode?"), text)
+        # The unfinished work goes to a needs-owner branch, as the scanner pushes it, without the note.
+        branch = f"needs-owner/msg-1-{attempt['id']}"
+        self.assertIn(f"The unfinished work is on branch {branch} (5a7ed0000000); it was not merged.", text)
+        save_wip.assert_called_once()
+        trusted, ref = save_wip.call_args.args[:2]
+        self.assertEqual((trusted, ref), (Path(attempt["workspace"] + "-controller"), f"refs/heads/{branch}"))
+        self.assertEqual(save_wip.call_args.kwargs["remote_url"], "https://g/o/r.git")
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["bead_seq"], thread["retries_used"]), ("queued", 2, 0))
+        self.assertIn("bead 1/2 needs the owner", thread["reason"])
+        self.assertFalse(engine.assumptions_path(self.repo).exists())
+        self.step()  # launch bead 2: bead 1 is not listed as done, but as skipped with its question
+        prompt = self.start.call_args.args[1]
+        self.assertNotIn("Already done", prompt)
+        self.assertIn("Skipped, waiting for the owner:\n- Core: Which rounding mode?\n", prompt)
+        self.assertIn("Do not make those decisions yourself", prompt)
+        workspace = Path(self.store.current_attempt(self.tid)["workspace"])
+        for name, text in {"calc.py": CALC, "cli.py": CLI_PY, "tests/test_calc.py": TEST_CALC,
+                           "tests/test_cli.py": TEST_CLI}.items():
+            (workspace / name).write_text(text)
+        self.step()
+        self.step()
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("publishing", 3),
+                         self.thread()["reason"])
+        self.assertNotIn(".fleet-needs-owner.md", git(self.repo, "ls-files"))
+        body = engine.pr_body_path(self.repo).read_text()
+        self.assertIn("1. Core (handed to the owner, not built)\n2. CLI", body)
+        self.assertIn("**Handed to the owner**", body)
+        self.assertIn("Which rounding mode?", body)
+        self.assertIn(f"The unfinished work is on branch {branch}", body)
+        self.assertNotIn("used ints", body)  # nothing went ahead with that bead's assumptions
+
+    def test_a_last_bead_that_needs_the_owner_publishes_the_earlier_beads(self):
+        self.no_push()
+        first = self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        core_sha = git(self.repo, "rev-parse", "HEAD")
+        self.store.add_events(self.tid, [{"id": "t1", "type": "token", "content": "built core"}],
+                              bead_seq=1, series=0)
+        self.store.add_events(self.tid, [{"id": "t2", "type": "token", "content": "stopped to ask"}],
+                              bead_seq=2, series=0)
+        last = self.run_bead({"cli.py": CLI_PY, "tests/test_cli.py": TEST_CLI,
+                              ".fleet-needs-owner.md": "Which flags?"})
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), core_sha)
+        self.assertEqual([b["state"] for b in self.store.plan(self.tid, 0)], ["done", "needs-owner"])
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["bead_seq"]), ("publishing", 3))
+        # The skipped attempt is not stamped with an earlier bead's commit; the last committed one lands.
+        self.assertEqual((last["stage"], last["commit_sha"]), ("launched", ""))
+        self.assertEqual(self.store.attempt(first["id"])["stage"], "committed")
+        review = json.loads(engine.review_input_path(self.repo).read_text())
+        self.assertEqual(review["summary"], "built core")
+        self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
+        with patch("fleet.recovery.push") as push:
+            self.step()
+        push.assert_called_once_with(self.repo, self.branch, token="T", remote_url="https://g/o/r.git",
+                                     sha=core_sha)
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertIn("1. Core\n2. CLI (handed to the owner, not built)", body)
+        self.assertIn("Which flags?", body)
+        self.assertEqual(self.thread()["state"], "awaiting-ci")
+
+    def test_a_plan_whose_only_bead_needs_the_owner_stalls_for_the_owner(self):
+        self.store.set_plan(self.tid, 0, [CORE], "local")
+        self.store.update_bead(self.tid, 0, 1, bd_id="msg-1")
+        self.no_push()
+        self.run_bead({"calc.py": CALC, ".fleet-needs-owner.md": "Which rounding mode?"})
+        thread = self.thread()
+        # Not merged: nothing was built, and merged reads as success and is pruned.
+        self.assertEqual((thread["state"], thread["bead_seq"]), ("stalled", 2))
+        self.assertIn("needs the owner", thread["reason"])
+        self.assertIn("Core: Which rounding mode?", thread["reason"])
+        self.git.open_pull.assert_not_called()
+        self.mirror.hand_to_owner.assert_called_once()
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.initial)
+        # The owner's reply plans a new series.
+        self.store.add_message(self.tid, "use banker's rounding")
+        self.eng._start_follow_ups()
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["followups"], thread["bead_seq"]), ("queued", 1, 0))
+
+    def test_a_restart_mid_hand_off_neither_repeats_it_nor_commits_the_file(self):
+        self.no_push()
+        real_remove = engine.publication_review.remove_note
+        calls = []
+
+        def crash_once(workspace, name):
+            calls.append(name)
+            if len(calls) == 1:
+                raise RuntimeError("crash after recording the hand-off")
+            return real_remove(workspace, name)
+
+        with patch("vapula.engine.publication_review.remove_note", side_effect=crash_once):
+            self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC,
+                           ".fleet-needs-owner.md": "Which rounding mode?"})
+        self.assertEqual(self.thread()["state"], "publishing")
+        self.assertEqual(self.store.plan(self.tid, 0)[0]["state"], "needs-owner")
+        self.step()  # resumes the recorded hand-off; never imports or verifies the bead again
+        self.assertEqual(self.import_candidate.call_count, 1)
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 2))
+        self.assertEqual(self.mirror.hand_to_owner.call_count, 1)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.initial)
+
+    def test_a_tracked_needs_owner_file_is_project_content(self):
+        (self.repo / ".fleet-needs-owner.md").write_text("project notes\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "track notes")
+        self.store.set_state(self.tid, "queued", "", bead_seq=1)
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC,
+                       ".fleet-needs-owner.md": "project notes, edited\n"})
+        self.assertEqual(self.store.plan(self.tid, 0)[0]["state"], "done")
+        self.assertEqual(git(self.repo, "show", "HEAD:.fleet-needs-owner.md"), "project notes, edited")
+        self.mirror.hand_to_owner.assert_not_called()
+
     def test_no_change_without_note_fails_the_bead(self):
         self.run_bead({})
         thread = self.thread()
@@ -659,6 +796,13 @@ class BeadTests(BeadFixture, unittest.TestCase):
         # The worker starts from bead 1's verified commit.
         self.assertTrue((Path(attempt["workspace"]) / "calc.py").is_file())
         self.assertEqual(self.thread()["bead_seq"], 2)
+
+    def test_bead_prompt_offers_the_needs_owner_note_as_the_scanner_does(self):
+        self.step()
+        prompt = " ".join(self.start.call_args.args[1].split())
+        self.assertIn("Only if no safe assumption exists (any choice could do real harm or be costly to undo), "
+                      "stop: write the question the owner must answer, and what you tried, to "
+                      "`.fleet-needs-owner.md`, then finish.", prompt)
 
     def test_after_the_last_bead_landing_pushes_the_thread_repository(self):
         self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})

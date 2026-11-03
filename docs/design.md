@@ -745,6 +745,54 @@ Design calls:
   labels, and they already have a no-change outcome: `.fleet-bead.json`
   `done_already`, which is not counted as a failure.
 
+### Needs the owner inside a Vapula thread (vap-a8m5)
+
+The scanner's `.fleet-needs-owner.md` handling (see [beads.md](beads.md)) also applies to the plan
+beads of a beaded Vapula thread, under the owner's standing rule: agents assume rather than ask,
+finished work always lands, and one bead that needs the owner never blocks the rest.
+
+- **The bead is skipped, not the thread.** When a bead's worker leaves the note (and the
+  repository does not track that file at the bead's starting commit), the engine records the
+  hand-off on the bead's store row first: state `needs-owner`, the question as its note, with any
+  assumptions the worker wrote before it stopped. Only then is the note removed from the
+  controller's checkout. None of the bead's changes are verified or committed, since its work is
+  not trusted as done.
+- **Its work goes to a side branch, as the scanner's does.** The unfinished change is pushed,
+  without the note, to `needs-owner/<bd id>-<attempt id>` (no pull request), and where it went is
+  added to the bead's note before anything else happens, so a replay never pushes it twice. If the
+  agent changed nothing, the note says so. If the push fails, or publication refuses the change
+  (generated artifacts, `git diff --check`), the note says the work is in the worker's checkout on
+  the Vapula host, which is deleted when the thread's checkouts are pruned. Vapula does not delete
+  these branches; the owner merges or deletes them.
+- **Same place as the scanner.** The bead's bd mirror gets the scanner's note ("The agent found no
+  safe assumption and needs the owner: ...", then where the work is) and the `human` label, and
+  stays open. Adding the label is the mirror's last write, so a replay sees it and adds nothing. A
+  mirror failure is noted on the thread and never holds it.
+- **The thread moves on.** The next bead runs on the thread repository without the skipped
+  bead's work. Its prompt does not list the skipped bead as done. Instead it lists each skipped
+  bead with its question under "Skipped, waiting for the owner", tells the worker not to make that
+  decision itself, and to write its own `.fleet-needs-owner.md` if its bead depends on one.
+- **Landing.** After the last bead the series lands what earlier beads committed. Its pull request
+  lists the skipped bead as "handed to the owner, not built" and quotes the question and the branch
+  under **Handed to the owner**. When the last bead was the skipped one, the landing is recorded on
+  the builder of the last bead that committed, and the publication reviewer reads that builder's
+  summary. The skipped attempt is never stamped with another bead's commit. A builder's summary
+  comes only from its own bead's events.
+- **Nothing built.** If no bead committed anything, the thread stalls (not `merged`, which reads as
+  success in the job API and is pruned after the retention period). The reason names each skipped
+  bead and its question. The thread's bead counter is past the plan, so a reply or a retry plans a
+  new series, as for any stalled finished plan.
+- **Restart safety.** A restart that finds the bead recorded as `needs-owner` resumes the hand-off
+  from the store. It never imports, verifies or commits that bead again.
+- **Elsewhere the question is surfaced, and the note dropped.** Direct single-session tasks, goal
+  iterations, team pieces and publication repairs have no bead to hand off, and their prompts do
+  not offer the note. If a worker writes one anyway, the gate (or a goal iteration's import)
+  removes it before the commit. The question is posted on the thread as a controller message
+  (`fleet.say`), and if the run is not published (no change, refused, failed verification) it is
+  appended to the reason after "the agent asked the owner:". Otherwise the run is judged as if the
+  note were never written, so a note alone is no change. The question is kept in memory only: a
+  restart imports the candidate again and reads it again.
+
 ## Who may start work: trusted labelers
 
 Issue text is untrusted input to the worker. The title and body go into the

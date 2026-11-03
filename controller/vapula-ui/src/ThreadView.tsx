@@ -705,7 +705,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             const live = ["starting", "running", "publishing"].includes(thread.state);
             const stopped = ["stalled", "failed", "stopped"].includes(thread.state);
             const icon = current && live ? "▶" : current && stopped ? "✗"
-              : bead.state === "done" ? "✓" : bead.state === "running" ? "▶" : bead.state === "failed" ? "✗" : "•";
+              : bead.state === "done" ? "✓" : bead.state === "running" ? "▶" : bead.state === "failed" ? "✗"
+              : bead.state === "needs-owner" ? "?" : "•";
             return <li key={bead.seq} className="flex items-start gap-3 text-sm leading-5">
             <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs ${bead.state === "done" ? "bg-emerald-400/15 text-emerald-300" : current ? "bg-violet-400/20 text-violet-200" : "bg-white/5 text-slate-500"}`} aria-hidden="true" data-testid={`bead-status-${bead.seq}`}>{icon}</span>
             <span className="text-slate-200">{bead.title}{bead.note && <span className="ml-2 text-xs text-slate-400">{bead.note}</span>}</span>
