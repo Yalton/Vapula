@@ -1165,8 +1165,8 @@ class ProjectStoreTests(unittest.TestCase):
                          {"repo": "o/r", "database": "watch", "epics": ["w-1", "w-2"], "agent": "claude",
                           "past_gate": "on", "needs_approval": False, "source": "beads", "state": "active",
                           "labels": "pending", "labels_failed": [],
-                          "epic_labels": {"w-1": {"replace": None, "agent": False, "usage": None},
-                                          "w-2": {"replace": None, "agent": False, "usage": None}}})
+                          "epic_labels": {"w-1": {"replace": None, "agent": False, "usage": None, "pin": None},
+                                          "w-2": {"replace": None, "agent": False, "usage": None, "pin": None}}})
         taken = self.create(["w-9"], replace={"w-9": "local"})
         self.assertEqual(taken["epic_labels"]["w-9"]["replace"], "local")
         self.assertEqual(self.store.project(row["id"]), row)
@@ -1223,9 +1223,64 @@ class ProjectStoreTests(unittest.TestCase):
                                                       wrote=("releasing", "on")))
         self.assertEqual(self.store.project(row["id"])["state"], "releasing")  # still holds its epics
 
+    def test_a_hand_off_moves_an_active_project_to_another_agent(self):
+        row = self.create(["w-1", "w-2"], replace={"w-2": "local"})
+        self.store.set_project_labels(row["id"], [])
+        self.assertTrue(self.store.hand_off_project(row["id"], "codex"))
+        got = self.store.project(row["id"])
+        self.assertEqual((got["agent"], got["labels"]), ("codex", "pending"))
+        # Each epic may still carry any agent the project had: the write takes it over.
+        self.assertEqual({epic: mark["replace"] for epic, mark in got["epic_labels"].items()},
+                         {"w-1": "claude", "w-2": "local claude"})
+        self.assertFalse(self.store.set_project_labels(row["id"], [], wrote=("active", "inherit", "claude")))
+        self.assertTrue(self.store.set_project_labels(row["id"], [], wrote=("active", "inherit", "codex")))
+        self.store.hand_off_project(row["id"], "claude")
+        self.assertEqual(self.store.project(row["id"])["epic_labels"]["w-1"]["replace"], "claude codex")
+        self.store.release_project(row["id"])
+        self.assertFalse(self.store.hand_off_project(row["id"], "local"))
+        self.assertFalse(self.store.hand_off_project("p-000000000000", "local"))
+
+    def test_held_beads_are_given_back_once_per_start_or_hand_off(self):
+        row = self.create(["w-1"])
+        self.assertEqual((row["unhold_pending"], row["unheld"], row["previous_agents"]), (True, [], []))
+        self.store.record_project_unheld(row["id"], ["w-1.1"])
+        got = self.store.project(row["id"])
+        self.assertEqual((got["unhold_pending"], got["unheld"]), (False, ["w-1.1"]))
+        self.store.hand_off_project(row["id"], "codex")
+        got = self.store.project(row["id"])
+        self.assertEqual((got["unhold_pending"], got["previous_agents"]), (True, ["claude"]))
+        self.store.record_project_unheld(row["id"], ["w-1.1", "w-1.2"])
+        self.assertEqual(self.store.project(row["id"])["unheld"], ["w-1.1", "w-1.2"])
+
+    def test_existing_projects_owe_no_unhold_after_the_upgrade(self):
+        import sqlite3
+        path = Path(self.dir.name) / "old-projects.db"
+        db = sqlite3.connect(path)
+        db.executescript("""CREATE TABLE projects (
+  id TEXT PRIMARY KEY, repo TEXT NOT NULL, database_name TEXT NOT NULL, agent TEXT NOT NULL,
+  past_gate TEXT NOT NULL DEFAULT 'inherit', needs_approval INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'beads', state TEXT NOT NULL,
+  labels TEXT NOT NULL DEFAULT 'pending', labels_failed_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE project_epics (
+  project_id TEXT NOT NULL, database_name TEXT NOT NULL, epic_id TEXT NOT NULL, position INTEGER NOT NULL,
+  replace_from TEXT, wrote_agent INTEGER NOT NULL DEFAULT 0, wrote_usage TEXT,
+  PRIMARY KEY (project_id, epic_id));
+INSERT INTO projects (id, repo, database_name, agent, state, created_at, updated_at)
+  VALUES ('p-0123456789ab', 'o/r', 'watch', 'claude', 'active', 't', 't');
+INSERT INTO project_epics (project_id, database_name, epic_id, position, wrote_agent) VALUES ('p-0123456789ab', 'watch', 'w-1', 0, 1);""")
+        db.commit()
+        db.close()
+        upgraded = store_module.Store(path)
+        old = upgraded.project("p-0123456789ab")
+        self.assertEqual((old["unhold_pending"], old["unheld"], old["previous_agents"]), (False, [], []))
+        self.assertEqual(old["epic_labels"]["w-1"]["pin"], None)  # written before pins were named: the agent's
+        self.assertTrue(upgraded.create_project(repo="o/r", database="watch", epics=["w-2"], agent="claude",
+                                                past_gate="inherit")["unhold_pending"])
+
     def test_what_a_write_added_is_recorded_per_epic(self):
         row = self.create(["w-1", "w-2"], replace={"w-2": "local"})
         self.store.record_project_epic_labels(row["id"], {"w-1": {"agent": True, "usage": "usage:gated"}})
         got = self.store.project(row["id"])["epic_labels"]
-        self.assertEqual(got, {"w-1": {"replace": None, "agent": True, "usage": "usage:gated"},
-                               "w-2": {"replace": "local", "agent": False, "usage": None}})
+        self.assertEqual(got, {"w-1": {"replace": None, "agent": True, "usage": "usage:gated", "pin": None},
+                               "w-2": {"replace": "local", "agent": False, "usage": None, "pin": None}})

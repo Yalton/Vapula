@@ -1513,32 +1513,61 @@ def with_usage_labels(bead, labels, override=None, *, now=None):
     return labels
 
 
-def overrides_matter(used):
-    """Whether any frontier agent is over the fleet threshold, the only time a
-    project's usage override changes what runs."""
-    return any(not _agent_has_usage(agent, used, past_gate=False) for agent in _frontier_agents())
-
-
 def refresh_usage_labels(bead, walks, now=None):
-    """Bring a queued mirror's usage labels up to date before it is woken or
-    claimed: the project's override, read again from the source bead when
-    *walks* (a per-scan cache) is given, and its avoided provider."""
+    """Bring a queued mirror's pin and usage labels up to date before it is
+    woken or claimed, from one walk up its source bead (*walks* is the scan's
+    shared cache): a hand-off to another agent moves the mirror there with its
+    agent-qualified usage labels (vap-a2dx.6); the project's override and the
+    avoided provider follow the pin. A team mark, no mark or an unusable agent
+    leaves the pin as it is."""
     metadata = bead.get("metadata") or {}
     source = bead_source(metadata)
-    pinned = pinned_agent_id(bead)
-    if not source or not pinned:
+    if not source:
         return
-    agent = FLEET_SETTINGS.agent(pinned) if FLEET_SETTINGS is not None else None
-    if agent is None or pin_tier(agent) != "frontier":
-        return
-    override = None
-    if walks is not None:
-        override = server_beads.usage_override(*source, rows=walks) or ""
+    mark, override = server_beads.handoff(*source, rows=walks)
     current = bead.get("labels") or []
-    labels = with_usage_labels(bead, current, override, now=now)
+    labels = current
+    pinned = pinned_agent_id(bead)
+    if mark and mark[0] == "agent" and mark[1] != pinned:
+        moved = handed_off_labels(bead, mark[1])
+        if moved is None:
+            print(f"  {work_name(metadata)}: handed off to agent {mark[1]}, which is unknown or archived; "
+                  "pin kept", file=sys.stderr)
+        else:
+            labels, pinned = moved, mark[1]
+            print(f"  {work_name(metadata)}: handed off to agent {pinned}")
+    agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
+    if agent is not None and pin_tier(agent) == "frontier":
+        labels = with_usage_labels({**bead, "labels": labels}, labels, override or "", now=now)
     if labels != current:
         beads.set_labels(bead["id"], labels)
         bead["labels"] = labels
+
+
+def handed_off_labels(bead, agent_id):
+    """*bead*'s labels pinned to *agent_id* instead, its tier set to match and the
+    old pin's agent-qualified usage labels dropped (with_usage_labels writes the
+    new pin's); None when *agent_id* is not a live agent."""
+    agent = FLEET_SETTINGS.agent(agent_id) if FLEET_SETTINGS is not None else None
+    if agent is None or agent.archived:
+        return None
+    tier, pin = f"tier:{pin_tier(agent)}", f"{server_beads.AGENT_LABEL}{agent_id}"
+    labels = []
+    for label in bead.get("labels") or []:
+        text = str(label)
+        if text.startswith(server_beads.USAGE_LABEL) or text.startswith(AVOID_LABEL):
+            continue
+        if text.startswith("tier:"):
+            labels.append(tier)
+            if not pinned_agent_id(bead):
+                labels.append(pin)
+        elif text.startswith(server_beads.AGENT_LABEL):
+            labels.append(pin)
+        else:
+            labels.append(label)
+    if pin not in labels:
+        labels.insert(0, pin)
+    return labels
 
 
 def wake_usage_waits(used, token, now=None):
@@ -1551,8 +1580,10 @@ def wake_usage_waits(used, token, now=None):
     the label goes and dispatch claims the bead this same scan.
     """
     now = time.time() if now is None else now
-    walks = {} if overrides_matter(used or {}) else None
+    walks = {}
     for bead in beads.list_all():
+        if (bead.get("metadata") or {}).get("phase") == PHASE_HELD or hold_unknown(bead.get("metadata")):
+            continue  # held, or maybe held: hold_released_beads decides; it never wakes
         if bead.get("status") == "open":
             try:
                 refresh_usage_labels(bead, walks, now)
@@ -1706,11 +1737,12 @@ def merge_ready_pulls(repo, branch, bot, token):
             owner = index.get(bead_work.external_ref(repo, source_id))
             source = bead_source((owner or {}).get("metadata") or {})
             if (not owner or owner.get("status") != "in_progress" or not source
-                    or (owner.get("metadata") or {}).get("bead_claim_lost")):
+                    or (owner.get("metadata") or {}).get("bead_claim_lost")
+                    or (owner.get("metadata") or {}).get("phase") == PHASE_HELD):
                 continue
             try:
-                if not server_beads.held(*source):
-                    continue
+                if not server_beads.held(*source, merging=True):
+                    continue  # not the fleet's, or held by the owner (fleet:held)
             except Exception:
                 continue  # no server answer is not proof that fleet may merge
         sha = (pull.get("head") or {}).get("sha")
@@ -2532,6 +2564,263 @@ def clean_bead_leftovers(token):
         except Exception as exc:  # noqa: BLE001 - cleanup must never stop the scan
             print(f"  {work_name(metadata)}: could not clean its needs-owner branches "
                   f"({one_line(exc, token)}); retrying next scan", file=sys.stderr)
+
+
+# fleet:held on a source bead: the owner took it back (vap-a2dx.6, a project
+# released from the Projects page). The mirror moves to PHASE_HELD and is
+# labelled HELD_MIRROR_LABEL so no other pass runs, resumes, publishes or
+# merges it. Its work reaches a pushed branch of its own for this hold, or
+# stays in its open pull request, before the mirror closes and the claim is
+# handed back. A push that fails keeps the claim and the checkout and is
+# retried; HELD_SAVE_LIMIT failures hand the bead to a human, work kept.
+# Released branches are never overwritten or deleted by the fleet.
+PHASE_HELD = "held"
+HELD_MIRROR_LABEL = "fleet-held"
+# On queued mirrors of a database whose held beads could not be listed: not
+# dispatched until a listing says whether their source is held.
+HOLD_UNKNOWN_LABEL = "fleet-hold-unknown"
+HELD_SAVE_LIMIT = USAGE_WIP_SAVE_LIMIT
+HELD_FIELDS = {"held_from": "", "held_saved": "", "held_note": "", "held_noted": "", "held_closed": "",
+               "held_released": "", "held_failures": 0, "held_error": "", "held_branch": "", "held_commit": ""}
+# Databases whose held beads could not be listed this scan: nothing of theirs is
+# dispatched, woken or resumed until a listing says whether it is held.
+HOLD_UNKNOWN_DATABASES = set()
+
+
+def hold_unknown(metadata):
+    source = bead_source(metadata or {})
+    return bool(source) and source[0] in HOLD_UNKNOWN_DATABASES
+
+
+def released_branch(source_id, count):
+    """The branch the *count*th hold of *source_id* pushes its work to: one per hold,
+    so a later hold never touches an earlier one's work."""
+    return f"{recovery.RELEASED_BRANCH_PREFIX.removeprefix('refs/heads/')}{source_id}-{count}"
+
+
+def recorded_released_branches(metadata):
+    return str(metadata.get("released_branches") or "").split()
+
+
+def _held_sources(database):
+    """Ids of *database*'s beads labelled fleet:held; raises when unreadable."""
+    rows = server_beads.run_json(database, ["list", "--label", server_beads.HELD_LABEL, "--limit", "0"])
+    return {row.get("id") for row in rows or []}
+
+
+def _mark_hold_unknown(bead, unknown):
+    labels = bead.get("labels") or []
+    want = ([*labels, HOLD_UNKNOWN_LABEL] if HOLD_UNKNOWN_LABEL not in labels
+            else labels) if unknown else [label for label in labels if label != HOLD_UNKNOWN_LABEL]
+    if want != labels:
+        beads.set_labels(bead["id"], want)
+        bead["labels"] = want
+
+
+def hold_released_beads(token):
+    """Hand back every mirror whose source bead the owner holds, its work saved first."""
+    held = {}
+    HOLD_UNKNOWN_DATABASES.clear()
+    for bead in beads.list_all():
+        metadata = bead.get("metadata") or {}
+        source = bead_source(metadata)
+        if not source:
+            continue
+        if metadata.get("phase") == PHASE_HELD:
+            if not metadata.get("held_released"):
+                _hold_safely(bead, token)  # a started hold finishes, label or not
+            continue
+        if (bead.get("status") == "closed" or completed_by_merge(metadata) or metadata.get("bead_give_up")
+                or metadata.get("bead_claim_lost") or owner_review(metadata)
+                or metadata.get("phase") == PHASE_OWNER_REVIEW):
+            continue
+        database, source_id = source
+        if database not in held:
+            try:
+                held[database] = _held_sources(database)
+            except ScanTimeout:
+                raise
+            except Exception as exc:  # noqa: BLE001 - its queue waits; merges check the source itself
+                print(f"  {database}: could not list held beads ({one_line(exc, token)}); "
+                      "its queued beads wait a scan", file=sys.stderr)
+                held[database] = None
+                HOLD_UNKNOWN_DATABASES.add(database)
+        try:
+            if bead.get("status") == "open":
+                _mark_hold_unknown(bead, held[database] is None)
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - retried next scan
+            print(f"  {work_name(metadata)}: could not mark the hold check ({one_line(exc, token)})", file=sys.stderr)
+        if held[database] and source_id in held[database]:
+            _hold_safely(bead, token)
+
+
+def _hold_safely(bead, token):
+    try:
+        hold_bead(bead, token)
+    except ScanTimeout:
+        raise
+    except Exception as exc:  # noqa: BLE001 - one bead must not stop the others; retried next scan
+        print(f"  {work_name(bead.get('metadata') or {})}: hold deferred ({one_line(exc, token)})",
+              file=sys.stderr)
+
+
+def _held_fields(bead, **fields):
+    beads.set_metadata(bead["id"], **fields)
+    bead.setdefault("metadata", {}).update(fields)
+
+
+def hold_bead(bead, token):
+    """One held mirror, each step resumable: stop, save, note, close, hand back."""
+    metadata = bead.setdefault("metadata", {})
+    database, source_id = bead_source(metadata)
+    name = work_name(metadata)
+    if metadata.get("phase") != PHASE_HELD:
+        # The phase first: every other pass skips a held mirror even if the label write fails.
+        count = int(metadata.get("held_count") or 0) + 1
+        set_phase(bead, PHASE_HELD, held_from=metadata.get("phase") or "", held_error="", held_count=count,
+                  held_branch=released_branch(source_id, count))
+        metadata.update(phase=PHASE_HELD, held_from=metadata.get("phase") or "", held_count=count,
+                        held_branch=released_branch(source_id, count))
+        print(f"  {name}: held by the owner; handing it back")
+    labels = bead.get("labels") or []
+    if HELD_MIRROR_LABEL not in labels:
+        labels = [*labels, HELD_MIRROR_LABEL]
+        beads.set_labels(bead["id"], labels)
+        bead["labels"] = labels
+    for key in ("worker_container", "review_container"):
+        if metadata.get(key):
+            stop_and_revoke(bead, launched_container(metadata[key]))
+            _held_fields(bead, **{key: ""})
+    if not metadata.get("held_saved"):
+        try:
+            where, branch = save_held_work(bead, token)
+        except (RuntimeError, subprocess.CalledProcessError, OSError, KeyError) as exc:
+            detail = one_line(exc, token)[:500]
+            failures = int(metadata.get("held_failures") or 0) + 1
+            _held_fields(bead, held_error=detail, held_failures=failures)
+            print(f"  {name}: held work not pushed ({detail}); claim kept", file=sys.stderr)
+            if failures >= HELD_SAVE_LIMIT:
+                give_up_held(bead, detail, token)
+            return
+        if branch:
+            recorded = recorded_released_branches(metadata)
+            _held_fields(bead, released_branches=" ".join(recorded if branch in recorded else [*recorded, branch]))
+            server_beads.set_metadata(database, source_id, fleet_released_branch=branch)
+        _held_fields(bead, held_saved="1", held_note=where, held_error="")
+    if not metadata.get("held_noted"):
+        server_beads.note(database, source_id, "Held by the owner (fleet:held): the fleet stopped work and handed "
+                                               f"the bead back. {metadata['held_note']}")
+        _held_fields(bead, held_noted="1")
+    clear_usage_wait_mirror(bead)
+    if not metadata.get("held_closed"):
+        # Closed before the claim goes: no pass may read the hand-back as a lost claim.
+        if bead.get("status") != "closed":
+            beads.close(bead["id"])
+        _held_fields(bead, held_closed="1", **USAGE_WAIT_CLEARED)
+    if not server_beads.release(database, source_id, "held by the owner"):
+        if server_beads.held(database, source_id):
+            print(f"  {name}: the claim could not be handed back; retrying next scan", file=sys.stderr)
+            return
+        print(f"  {name}: the fleet no longer held the claim")
+    _held_fields(bead, held_released="1")
+    print(f"  {name}: handed back to the owner")
+
+
+def give_up_held(bead, detail, token):
+    """A held bead whose work could not be pushed HELD_SAVE_LIMIT times: a human
+    takes it, told where the work is. Its WIP ref is kept, never cleaned."""
+    metadata = bead.get("metadata") or {}
+    places = [f"the fleet host at {metadata['candidate_workspace']}" if metadata.get("candidate_workspace") else "",
+              f"the hidden ref {metadata['usage_wip_ref']} ({str(metadata.get('usage_wip_sha') or '')[:12]})"
+              if metadata.get("usage_wip_ref") and metadata.get("usage_wip_sha") else ""]
+    where = " and ".join(place for place in places if place) or "nowhere the fleet could find"
+    reason = (f"held by the owner, but its work could not be pushed to {metadata.get('held_branch')} ({detail}); "
+              f"it is on {where}")
+    _held_fields(bead, bead_wip_cleaned="1")
+    beads.set_labels(bead["id"], stuck_labels(bead))
+    set_phase(bead, PHASE_STUCK, stuck_reason=reason)
+    metadata["phase"] = PHASE_STUCK
+    report_work(bead, reason, token, give_up=True)
+    print(f"  {work_name(metadata)}: {reason}; handed to a human")
+
+
+def _free_held_branch(bead, source_id, remote, token, expected):
+    """(branch, pushed): this hold's branch, moved on to the next free name while one
+    is there that is not this hold's own push of *expected* (an older mirror's count,
+    or a branch the owner made). pushed: the branch already holds *expected*."""
+    metadata = bead.get("metadata") or {}
+    count = int(metadata.get("held_count") or 1)
+    branch = metadata.get("held_branch") or released_branch(source_id, count)
+    while True:
+        there = recovery.remote_ref_sha(remote, f"refs/heads/{branch}", token=token)
+        if there is None:
+            return branch, False
+        if expected and there == expected:
+            return branch, True
+        count += 1
+        branch = released_branch(source_id, count)
+        _held_fields(bead, held_count=count, held_branch=branch, held_commit="")
+
+
+def save_held_work(bead, token):
+    """(note text, released branch or None): where the held bead's work now is.
+    Raises when it could not be pushed; nothing is released then. Every push goes
+    to a branch not there before, recorded with its commit first when known, so
+    neither a later hold nor someone else's branch is ever taken for this work."""
+    metadata = bead.get("metadata") or {}
+    _, source_id = bead_source(metadata)
+    repo = metadata["repo"]
+    remote = repo_url(repo)
+    pull = open_bead_pull(repo, source_id, token)
+    kept = (f"Its pull request #{pull['number']} ({pull.get('html_url') or ''}) is left open; "
+            "the fleet will not merge it.") if pull else ""
+    if not pull and metadata.get("usage_wip_ref") and metadata.get("usage_wip_sha"):
+        sha = metadata["usage_wip_sha"]
+        branch, pushed = _free_held_branch(bead, source_id, remote, token, sha)
+        _held_fields(bead, held_commit=sha)
+        if not pushed:
+            recovery.copy_remote_ref(remote, metadata["usage_wip_ref"], sha, f"refs/heads/{branch}", token=token)
+        return f"Its unfinished work is on branch {branch} ({sha[:12]}); it was not merged.", branch
+    if not pull and metadata.get("publication_state") in {"committed", "pushed"} and metadata.get("candidate_commit"):
+        sha = metadata["candidate_commit"]
+        branch, pushed = _free_held_branch(bead, source_id, remote, token, sha)
+        _held_fields(bead, held_commit=sha)
+        if not pushed:
+            recovery.push(Path(metadata["publication_workspace"]), branch, token=token, remote_url=remote, sha=sha)
+        return f"Its finished but unmerged work is on branch {branch} ({sha[:12]}).", branch
+    # The checkout's commit is made at push time: only a recorded one is recognised.
+    branch, pushed = _free_held_branch(bead, source_id, remote, token, metadata.get("held_commit"))
+    sha = metadata["held_commit"] if pushed else _save_held_checkout(metadata, source_id, branch, remote, token)
+    if sha is None:
+        return kept or "It was handed back before any work was saved.", None
+    _held_fields(bead, held_commit=sha)
+    changes = "Its unpublished changes" if pull else "Its unfinished work"
+    return " ".join(filter(None, [kept, f"{changes} are on branch {branch} ({sha[:12]}); not merged."])), branch
+
+
+def _save_held_checkout(metadata, source_id, branch, remote, token):
+    """Push the stopped worker's checkout to *branch*; its sha, or None with nothing to save."""
+    workspace = metadata.get("candidate_workspace") or ""
+    if not workspace or not Path(workspace).is_dir():
+        return None
+    controller_workspace = Path(workspace).with_name(Path(workspace).name + "-controller")
+    try:
+        candidate = recovery.import_candidate(
+            workspace, controller_workspace, remote, metadata["candidate_branch"],
+            token=token, starting_sha=metadata.get("starting_sha") or metadata.get("usage_wip_base"))
+        if candidate is None:
+            return None
+        return recovery.save_wip(Path(candidate.workspace), f"refs/heads/{branch}",
+                                 f"Fleet: unfinished work on {source_id}, held by the owner",
+                                 token=token, remote_url=remote)
+    finally:
+        if controller_workspace.exists():
+            try:
+                _remove_workspace(controller_workspace)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                print(f"  {work_name(metadata)}: could not remove {controller_workspace} ({exc})", file=sys.stderr)
 
 
 def finish_merged_mirrors(token):
@@ -3658,6 +3947,8 @@ def reconcile(token, deferred_repos=()):
             continue
         if completed_by_merge(metadata):
             continue  # merged: finish_merged_mirrors closes it, nothing reopens it
+        if metadata.get("phase") == PHASE_HELD:
+            continue  # hold_released_beads hands it back
         if (metadata.get("phase") in {PHASE_VERIFYING, PHASE_PUBLICATION_REVIEW}
                 and metadata.get("publication_state") in {"committed", "pushed"}):
             continue  # recover_ci_candidates owns the saved commit, not the old worker
@@ -3941,6 +4232,10 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     code here. A claim that cannot be turned into a running worker is handed back
     immediately rather than left in_progress with nothing working it.
     """
+    if HOLD_UNKNOWN_DATABASES and not dry_run:
+        # Fail closed: a bead of those databases may be held by its owner.
+        print(f"  held beads unreadable in {', '.join(sorted(HOLD_UNKNOWN_DATABASES))}; nothing dispatched this scan")
+        return 0
     used = provider_usage() if used is None else used
     missing = tiers_without_agent()
     for label in missing:
@@ -3949,7 +4244,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     exclude = (blocked + gated_overrides(used) + avoid_excludes(used, _frontier_agents())
                + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL,
                   sync.WAITING_LABEL, sync.EDITED_LABEL, MAINTENANCE_WAIT_LABEL, TEAM_MIRROR_LABEL,
-                  USAGE_WAIT_LABEL])
+                  USAGE_WAIT_LABEL, HELD_MIRROR_LABEL, HOLD_UNKNOWN_LABEL])
     # A tier no default ticket agent takes is excluded above, but a bead pinned
     # to its own agent never needs one (vap-hfi5): once the ordinary claims run
     # dry, pinned beads are claimed again without those tiers' excludes.
@@ -4339,7 +4634,7 @@ FRESH_ATTEMPT_FIELDS = {
     "recovery_result": "", "stuck_reason": "", "conflict_finalize_failures": 0,
     "verify_infra_failures": 0, "candidate_commit": "", "publication_state": "",
     "merge_commit_sha": "", "bead_needs_owner": "", "needs_owner_question": "", "needs_owner_kept": "",
-    "issue_assumptions": "", "bead_wip_cleaned": "", "bead_branches_cleaned": "",
+    "issue_assumptions": "", "bead_wip_cleaned": "", "bead_branches_cleaned": "", **HELD_FIELDS,
     **{attempts_key(t): 0 for t in project.TIERS}}
 
 
@@ -5541,8 +5836,8 @@ def total_attempts(metadata):
 
 def _bead_status_pending(mirror):
     metadata = mirror.get("metadata") or {}
-    if not bead_source(metadata):
-        return False
+    if not bead_source(metadata) or metadata.get("phase") == PHASE_HELD:
+        return False  # a held mirror is hold_released_beads' to finish
     if metadata.get("bead_claim_lost"):
         return not metadata.get("bead_claim_lost_settled")
     if mirror.get("status") != "closed":
@@ -5563,7 +5858,11 @@ def project_one_bead_status(mirror, token):
     metadata = mirror.get("metadata") or {}
     database, bead_id = bead_source(metadata)
     repo = metadata["repo"]
+    if metadata.get("phase") == PHASE_HELD:
+        return  # hold_released_beads finishes it; its pull request stays open
     if metadata.get("bead_claim_lost") or not server_beads.held(database, bead_id):
+        if not metadata.get("bead_claim_lost") and on_hold(database, bead_id):
+            return  # unclaimed by hand but held: hold_released_beads saves the work, PR left open
         # A reclaimed or reassigned source belongs to its new claimant. Stop
         # the mirror without notes, labels, memories or a close on the server.
         if not metadata.get("bead_claim_lost"):
@@ -5659,6 +5958,12 @@ def project_bead_status(token, deferred_repos=()):
         except Exception as exc:  # noqa: BLE001 - one bead must not stop the others
             print(f"  {work_name(mirror.get('metadata') or {})}: bead status deferred "
                   f"({one_line(exc, token)})", file=sys.stderr)
+
+
+def on_hold(database, bead_id):
+    """Whether the source bead carries fleet:held."""
+    row = server_beads.show(database, bead_id) or {}
+    return server_beads.HELD_LABEL in (row.get("labels") or [])
 
 
 def quarantine_lost_bead_claims(token):
@@ -6971,6 +7276,8 @@ def recover_ci_candidates(token, deferred_repos=(), *, max_review_spawns=0, used
             continue
         if completed_by_merge(metadata):
             continue  # merged: no repair, retry or republication
+        if metadata.get("phase") == PHASE_HELD or hold_unknown(metadata):
+            continue  # held (or maybe held) by the owner: never resumed or republished
         if legacy_canvas_claim(metadata):
             continue  # reconcile reports it.
         if (metadata.get("phase") in {PHASE_VERIFYING, PHASE_PUBLICATION_REVIEW}
@@ -7758,6 +8065,9 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                 continue
             metadata = bead.get("metadata") or {}
             phase_name = metadata.get("phase")
+            if phase_name == PHASE_HELD or hold_unknown(metadata):
+                print(f"  {work_name(metadata)}: CI red, but the bead is or may be held by its owner")
+                continue
             if phase_name == PHASE_OWNER_REVIEW or owner_review(metadata):
                 print(f"  {work_name(metadata)}: CI red on an owner-review pull request; "
                       "left to its owner")
@@ -8657,6 +8967,8 @@ def _main():
         deferred_repos = set(reconcile_known_merges(repos, bot, token) or ())
         finish_merged_mirrors(token)
         clean_bead_leftovers(token)
+        phase("held-beads")
+        hold_released_beads(token)
         phase("reconcile")
         if deferred_repos:
             reconcile(token, deferred_repos)

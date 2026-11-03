@@ -486,6 +486,13 @@ class CommandTests(ServerBeadsTestCase):
                 self.bd(answers={"show": json.dumps([{"status": status, "assignee": assignee}])})
                 self.assertEqual(server_beads.held("vap", "vap-1"), expected)
 
+    def test_a_held_bead_is_never_held_for_merging(self):
+        self.bd(answers={"show": json.dumps([{"status": "in_progress", "assignee": "fleet", "labels": ["fleet:held"]}])})
+        self.assertTrue(server_beads.held("vap", "vap-1"))  # still the fleet's claim: nothing closes its PR
+        self.assertFalse(server_beads.held("vap", "vap-1", merging=True))
+        self.bd(answers={"show": json.dumps([{"status": "in_progress", "assignee": "fleet", "labels": ["x"]}])})
+        self.assertTrue(server_beads.held("vap", "vap-1", merging=True))
+
     def test_release_reports_a_claim_the_fleet_no_longer_holds(self):
         self.bd(fail=("unclaim",))
         self.assertFalse(server_beads.release("vap", "vap-1", "gone"))

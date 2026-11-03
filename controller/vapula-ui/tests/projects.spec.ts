@@ -234,31 +234,74 @@ test("allowing a project past the usage gate is confirmed first", async ({ page 
   await expect(gate).toHaveValue("on");
 });
 
-test("a project is cancelled after a confirm, and its label removal is followed", async ({ page }) => {
+test("a project is released after a confirm, and the hold is followed", async ({ page }) => {
   let listed = [project()];
   const asked: string[] = [];
   page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.accept(); });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
     repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: listed } }));
-  await page.route("**/api/projects/p-0123456789ab/cancel", (route) => {
-    const cancelled = project({ state: "releasing", labels: "pending", writing: true });
-    listed = [{ ...cancelled, state: "released", writing: false, labels: "applied" }];
-    return route.fulfill({ json: { project: cancelled } });
+  await page.route("**/api/projects/p-0123456789ab/release", (route) => {
+    const releasing = project({ state: "releasing", labels: "pending", writing: true });
+    listed = [{ ...releasing, state: "released", writing: false, labels: "applied" }];
+    return route.fulfill({ json: { project: releasing } });
   });
   await openProjects(page);
   await page.getByLabel("Repository").fill("yalt/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const card = page.getByTestId("project");
-  await card.getByRole("button", { name: "Cancel project" }).click();
-  expect(asked[0]).toContain("full release later");
-  await expect(card.getByTestId("project-run")).toContainText("Cancelling");
-  await expect(card.getByTestId("project-writing")).toContainText("Taking the labels off");
+  await card.getByRole("button", { name: "Release project" }).click();
+  expect(asked[0]).toContain("never merged");
+  await expect(card.getByTestId("project-run")).toContainText("Releasing");
+  await expect(card.getByTestId("project-writing")).toContainText("Holding its beads");
   await expect(card.getByTestId("project-writing")).toHaveCount(0);  // the poll sees the write finish
-  await expect(card.getByTestId("project-run")).toHaveText("Cancelled");
+  await expect(card.getByTestId("project-run")).toHaveText("Released");
   await expect(card.getByTestId("project-labels")).toHaveCount(0);
-  await expect(card.getByRole("button", { name: "Cancel project" })).toHaveCount(0);
+  await expect(card.getByRole("button", { name: "Release project" })).toHaveCount(0);
   await expect(card.getByLabel("Usage gate for p-0123456789ab")).toHaveCount(0);
+  await expect(card.getByLabel("Hand off p-0123456789ab")).toHaveCount(0);
+});
+
+test("held beads are listed with the branch their work went to", async ({ page }) => {
+  const held = bead("w-1.2", "held", { released_branch: "vapula/released/w-1.2" });
+  const waiting = bead("w-1.4", "held");
+  const view = { ...VIEW, beads: [...VIEW.beads.filter((b) => b.id !== "w-1.2"), held, waiting] };
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const list = page.getByTestId("held");
+  await expect(list).toContainText("Handed back to you");
+  await expect(list.getByTestId("released-branch")).toHaveText(["vapula/released/w-1.2"]);
+  await expect(list).toContainText("w-1.4");
+  await expect(page.locator('[data-bead-id="w-1.2"]')).toHaveAttribute("data-state", "held");
+});
+
+test("a hand-off is confirmed first and names who finishes running work", async ({ page }) => {
+  const posted: unknown[] = [];
+  const asked: string[] = [];
+  let answer = false;
+  page.on("dialog", (dialog) => { asked.push(dialog.message()); void (answer ? dialog.accept() : dialog.dismiss()); });
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [project()] } }));
+  await page.route("**/api/projects/p-0123456789ab/handoff", (route) => {
+    posted.push(route.request().postDataJSON());
+    return route.fulfill({ json: { project: project({ agent: "claude", labels: "pending", writing: true }) } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const choose = page.getByLabel("Hand off p-0123456789ab");
+  await expect(choose.locator("option[value=local]")).toHaveCount(0);  // not to the agent it already runs on
+  await choose.selectOption("claude");
+  expect(posted).toEqual([]);
+  expect(asked[0]).toContain("already running finishes on");
+  answer = true;
+  await choose.selectOption("claude");
+  await expect.poll(() => posted).toEqual([{ agent: "claude" }]);
+  await expect(page.getByTestId("project").getByTestId("project-writing")).toBeVisible();
 });
 
 test("starting a project past the usage gate is confirmed first", async ({ page }) => {

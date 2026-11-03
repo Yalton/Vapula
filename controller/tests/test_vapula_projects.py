@@ -183,6 +183,21 @@ class RepoViewTests(unittest.TestCase):
         self.assertEqual(view["epics"][0]["usage_wait_until"], "2026-11-02T22:00:00Z")
         self.assertEqual(by_id(view["beads"])["p-1.1"]["usage_wait_provider"], "codex")
 
+    def test_held_beads_show_their_released_branch(self):
+        rows = [bead("p-1", kind="epic", labels=["agent:claude"]),
+                bead("p-1.1", parent="p-1", status="in_progress", labels=["fleet:held"]),
+                bead("p-1.2", parent="p-1", labels=["fleet:held"],
+                     metadata={"fleet_released_branch": "vapula/released/p-1.2"}),
+                bead("p-1.3", parent="p-1", status="closed", labels=["fleet:held"])]
+        view = projects.repo_view(rows)
+        items = by_id(view["beads"])
+        self.assertEqual([items[i]["state"] for i in ("p-1.1", "p-1.2", "p-1.3")], ["held", "held", "done"])
+        self.assertEqual(items["p-1.2"]["released_branch"], "vapula/released/p-1.2")
+        self.assertIsNone(items["p-1.1"]["released_branch"])
+        self.assertEqual((view["epics"][0]["state"], view["state"]), ("held", "held"))
+        rows.append(bead("p-1.4", parent="p-1", status="in_progress"))
+        self.assertEqual(projects.repo_view(rows)["state"], "running")
+
     def test_rows_that_are_not_beads_are_refused(self):
         for rows in ({"id": "x"}, [{"title": "no id"}], ["p-1"], [{"id": 3}]):
             with self.subTest(rows=rows):
@@ -416,16 +431,16 @@ class StartProjectTests(unittest.TestCase):
                                              "--add-label", "usage:past-gate", "--remove-label", "agent:local",
                                              "--remove-label", "usage:gated"], "vapula")])
         self.assertEqual(result, {"failed": [], "replaced": [{"epic": "w-1", "agent": "local"}],
-                                  "wrote": {"w-1": {"agent": True, "usage": "usage:past-gate"}}})
+                                  "wrote": {"w-1": {"agent": True, "usage": "usage:past-gate", "pin": "claude"}}})
         _, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate"]}, past_gate="on")
         self.assertEqual(writes, [])  # already right: a retry writes nothing
         result, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate"]}, past_gate="inherit",
                                     marks={"w-1": {"replace": None, "agent": True, "usage": "usage:past-gate"}})
         self.assertEqual(writes[0][1], ["update", "w-1", "--remove-label", "usage:past-gate"])
-        self.assertEqual(result["wrote"], {"w-1": {"agent": True, "usage": None}})
+        self.assertEqual(result["wrote"], {"w-1": {"agent": True, "usage": None, "pin": "claude"}})
         result, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate", "usage:gated"]}, past_gate="off")
         self.assertEqual(writes[0][1], ["update", "w-1", "--remove-label", "usage:past-gate"])
-        self.assertEqual(result["wrote"], {"w-1": {"agent": False, "usage": None}})  # both were the owner's
+        self.assertEqual(result["wrote"], {"w-1": {"agent": False, "usage": None, "pin": None}})  # both were the owner's
 
     def test_only_the_pin_the_owner_agreed_to_is_taken_over(self):
         result, writes = self.apply({"w-1": ["agent:local"]})
@@ -464,7 +479,7 @@ class StartProjectTests(unittest.TestCase):
         result, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate", "size:l"]}, marks=ours, remove=True)
         self.assertEqual(writes, [("watch", ["update", "w-1", "--remove-label", "agent:claude",
                                              "--remove-label", "usage:past-gate"], "vapula")])
-        self.assertEqual(result, {"failed": [], "wrote": {"w-1": {"agent": False, "usage": None}}})
+        self.assertEqual(result, {"failed": [], "wrote": {"w-1": {"agent": False, "usage": None, "pin": None}}})
         _, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate"]}, remove=True,
                                marks={"w-1": {"replace": None, "agent": False, "usage": None}})
         self.assertEqual(writes, [])  # the owner's own labels: left alone
@@ -476,6 +491,74 @@ class StartProjectTests(unittest.TestCase):
                                                                  "status": "closed", "labels": ["agent:claude"]}})
         self.assertEqual(([w[1] for w in writes], result["failed"]),
                          ([["update", "w-1", "--remove-label", "agent:claude"]], []))  # gone or closed: fine
+
+    def test_a_hand_off_takes_over_any_agent_the_project_had(self):
+        handed = {"w-1": {"replace": "local claude", "agent": True, "usage": None}}
+        result, writes = self.apply({"w-1": ["agent:local"]}, marks=handed)
+        self.assertEqual(writes[0][1], ["update", "w-1", "--add-label", "agent:claude", "--remove-label", "agent:local"])
+        self.assertEqual(result["failed"], [])
+
+    def test_a_release_holds_the_projects_open_work_on_its_agent_only(self):
+        view = projects.repo_view([*self.ROWS, bead("w-1.4", parent="w-1", status="closed"),
+                                   bead("w-1.5", parent="w-1", status="in_progress", assignee="fleet")])
+        apply = lambda epics, agent: projects.hold_targets(view, epics, agent)
+        self.assertEqual(apply(["w-2"], "local"), ["w-2.1", "w-2.2"])
+        self.assertEqual(apply(["w-1"], "local"), [])  # labels never on w-1: nothing of it to hold
+        with_pin = projects.repo_view([{**row, "labels": ["agent:claude"]} if row["id"] == "w-1" else row
+                                       for row in [*self.ROWS, bead("w-1.5", parent="w-1", status="in_progress")]])
+        # Its own pin elsewhere (w-1.2 codex, w-1.3.1 team) runs on there; closed work and epics are left.
+        self.assertEqual(projects.hold_targets(with_pin, ["w-1"], "claude"), ["w-1.1", "w-1.5"])
+
+    def test_a_release_after_a_half_done_hand_off_holds_the_old_agents_work_too(self):
+        rows = [bead("w-1", kind="epic", labels=["agent:local"]), bead("w-1.1", parent="w-1"),
+                bead("w-1.2", parent="w-1", labels=["agent:local"]),
+                bead("w-2", kind="epic", labels=["agent:claude"]), bead("w-2.1", parent="w-2")]
+        view = projects.repo_view(rows)
+        # Handed from local to claude, w-1's write failed: its inherited work still runs on local.
+        self.assertEqual(projects.hold_targets(view, ["w-1", "w-2"], "claude", previous=["local"]), ["w-1.1", "w-2.1"])
+        self.assertEqual(projects.hold_targets(view, ["w-1", "w-2"], "claude"), ["w-2.1"])
+
+    def test_a_start_finds_the_held_beads_under_its_epics(self):
+        rows = [bead("w-1", kind="epic", labels=["fleet:held"]), bead("w-1.1", parent="w-1", labels=["fleet:held"]),
+                bead("w-1.2", parent="w-1", status="closed", labels=["fleet:held"]), bead("w-1.3", parent="w-1"),
+                bead("w-2", kind="epic"), bead("w-2.1", parent="w-2", labels=["fleet:held"])]
+        self.assertEqual(projects.held_under(projects.repo_view(rows), ["w-1"]), ["w-1.1"])
+
+    def test_unhold_beads_takes_fleet_held_off_as_vapula(self):
+        shown = {"w-1.1": {"id": "w-1.1", "status": "open", "labels": ["fleet:held"]},
+                 "w-1.2": {"id": "w-1.2", "status": "open", "labels": []}}
+        writes = []
+        with patch.object(projects.server_beads, "attached",
+                          return_value=(lambda args, actor=None: writes.append((args, actor)),
+                                        lambda args, actor=None: [shown[args[1]]])):
+            self.assertEqual(projects.unhold_beads("watch", ["w-1.1", "w-1.2"]), [])
+        self.assertEqual(writes, [(["update", "w-1.1", "--remove-label", "fleet:held"], "vapula")])
+
+    def test_hold_beads_adds_fleet_held_as_vapula(self):
+        shown = {"w-1.1": {"id": "w-1.1", "status": "open", "labels": ["size:l"]},
+                 "w-1.2": {"id": "w-1.2", "status": "in_progress", "labels": ["fleet:held"]},
+                 "w-1.3": {"id": "w-1.3", "status": "closed", "labels": []}}
+        writes = []
+
+        def read(args, actor=None):
+            if args[1] == "w-1.4":
+                raise RuntimeError("bd timed out")
+            return [shown[args[1]]]
+
+        with patch.object(projects.server_beads, "attached",
+                          return_value=(lambda args, actor=None: writes.append((args, actor)), read)):
+            failed = projects.hold_beads("watch", ["w-1.1", "w-1.2", "w-1.3", "w-1.4"])
+        self.assertEqual(writes, [(["update", "w-1.1", "--add-label", "fleet:held"], "vapula")])
+        self.assertEqual(failed, [{"epic": "w-1.4", "error": "bd timed out"}])
+
+    def test_a_release_takes_off_the_pin_vapula_wrote_not_any_old_agents(self):
+        written = {"w-1": {"replace": "local", "agent": True, "usage": None, "pin": "local"}}
+        _, writes = self.apply({"w-1": ["agent:local"]}, marks=written, remove=True)
+        self.assertEqual(writes[0][1], ["update", "w-1", "--remove-label", "agent:local"])
+        # The owner's own agent:local, after Vapula's claude pin came off: left alone.
+        _, writes = self.apply({"w-1": ["agent:local"]}, remove=True,
+                               marks={"w-1": {"replace": "local", "agent": True, "usage": None, "pin": "claude"}})
+        self.assertEqual(writes, [])
 
     def test_an_unreachable_database_fails_every_epic_once(self):
         with patch.object(projects.server_beads, "attached", side_effect=RuntimeError("no route")) as attach:

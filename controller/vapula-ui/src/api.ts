@@ -28,18 +28,21 @@ export type RepoBeads = {
 };
 /** One bead of a project lane (GET /api/projects/repo). state drives its colour. */
 export type ProjectBeadState = "epic" | "done" | "in-progress" | "usage-wait" | "needs-owner" | "failed"
-  | "blocked" | "deferred" | "ready";
+  | "blocked" | "deferred" | "ready" | "held";
 export type ProjectBead = {
   id: string; title: string; status: string; issue_type: string; priority: number | null; assignee: string | null;
   labels: string[]; parent: string | null; epic: string; depends_on: string[];
   /** The agent its nearest agent:<id> pin names; a team:<name> pin sets team instead. */
   agent: string | null; team: string | null; state: ProjectBeadState; assumed: boolean;
   usage_wait_until: string | null; usage_wait_provider: string | null;
+  /** held (fleet:held, from a project release): the branch the fleet pushed its work to, once pushed. */
+  released_branch: string | null;
   /** The newest scanner run of this bead, and the agent whose list shows it. */
   ticket: { thread_id: string; contact: string | null; state: string } | null;
 };
 /** needs-owner: nothing left the agent can do, but beads wait on the owner. */
-export type ProjectRunState = "running" | "usage-wait" | "queued" | "not-started" | "needs-owner" | "finished" | "empty";
+export type ProjectRunState = "running" | "usage-wait" | "queued" | "not-started" | "needs-owner" | "held" | "finished"
+  | "empty";
 export type ProjectEpic = {
   id: string; title: string; priority: number | null; agent: string | null; team: string | null;
   /** A closed epic kept as a lane only because open beads under it have no open epic above them. */
@@ -254,8 +257,10 @@ export const api = {
     { method: "POST", body: "{}" }),
   setProjectUsageGate: (id: string, value: ProjectUsageGate) => call<{ project: Project }>(
     `/api/projects/${encodeURIComponent(id)}/usage-gate`, { method: "PUT", body: JSON.stringify({ past_usage_gate: value }) }),
-  cancelProject: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/cancel`,
+  releaseProject: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/release`,
     { method: "POST", body: "{}" }),
+  handOffProject: (id: string, agent: string) => call<{ project: Project }>(
+    `/api/projects/${encodeURIComponent(id)}/handoff`, { method: "POST", body: JSON.stringify({ agent }) }),
   maintenanceRepos: () => call<{ repos: Record<string, MaintainedRepo>; gitea_url: string }>("/api/maintenance/repos"),
   maintenancePreview: (repo: string) => call<MaintenancePreview>(
     `/api/maintenance/repos/preview?repo=${encodeURIComponent(repo)}`),

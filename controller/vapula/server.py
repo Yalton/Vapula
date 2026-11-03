@@ -294,7 +294,9 @@ class App(job_api.JobApiRoutes):
             ("POST", r"/api/projects", self._start_project),
             ("GET", r"/api/projects/(p-[0-9a-f]{12})", self._project),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/labels", self._project_labels),
-            ("POST", r"/api/projects/(p-[0-9a-f]{12})/cancel", self._cancel_project),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/cancel", self._release_project),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/release", self._release_project),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/handoff", self._hand_off_project),
             ("PUT", r"/api/projects/(p-[0-9a-f]{12})/usage-gate", self._project_usage_gate),
             ("GET", r"/api/repositories/resolve", self._resolve_repository),
             ("POST", r"/api/repositories", self._create_repository),
@@ -1405,13 +1407,29 @@ class App(job_api.JobApiRoutes):
         if row is None or row["state"] == "released":
             return
         if row["state"] == "releasing":
-            result = projects.remove_labels(row["database"], row["epics"], row["agent"], row["epic_labels"])
+            # Held first: a bead loses its pin only once the fleet will no longer claim it.
+            self.project_beads.forget(row["database"])
+            view = projects.repo_view(self.project_beads.rows(row["database"]))
+            failed = projects.hold_beads(row["database"], projects.hold_targets(
+                view, row["epics"], row["agent"], previous=row["previous_agents"]))
+            if failed:
+                result = {"failed": failed, "wrote": {}}
+            else:
+                result = projects.remove_labels(row["database"], row["epics"], row["agent"], row["epic_labels"])
         else:
             result = projects.apply_labels(row["database"], row["epics"], row["agent"], row["past_gate"],
                                            row["epic_labels"])
+            if row["unhold_pending"] and not result["failed"]:
+                # A start or hand-off gives the held work under its epics back to the fleet, once.
+                self.project_beads.forget(row["database"])
+                unheld = projects.held_under(projects.repo_view(self.project_beads.rows(row["database"])),
+                                             row["epics"])
+                result["failed"] = projects.unhold_beads(row["database"], unheld)
+                if not result["failed"]:
+                    self.store.record_project_unheld(project_id, unheld)
         # What reached the epics is recorded whatever changed since: a cancel takes off only that.
         self.store.record_project_epic_labels(project_id, result["wrote"])
-        self.store.set_project_labels(project_id, result["failed"], wrote=(row["state"], row["past_gate"]))
+        self.store.set_project_labels(project_id, result["failed"], wrote=(row["state"], row["past_gate"], row["agent"]))
         self.project_beads.forget(row["database"])
         for replaced in result.get("replaced", []):
             print(f"vapula: project {project_id}: {replaced['epic']} taken over from agent {replaced['agent']}",
@@ -1494,17 +1512,40 @@ class App(job_api.JobApiRoutes):
         self._queue_project_labels(project_id)
         return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
 
-    def _cancel_project(self, project_id, payload=None, query=None):
-        """Cancel a project: it is releasing while Vapula takes off the agent and usage labels
-        it added to its epics (only those, only while still there), and released, its epics
-        free, once they are off. Beads already running are not held or saved; that is the
-        full release (vap-a2dx.6 slice D)."""
+    def _release_project(self, project_id, payload=None, query=None):
+        """Release a project: give its work back to the owner (vap-a2dx.6 slice D).
+
+        It is releasing while Vapula labels its open work on the project's agent fleet:held
+        (the scanner stops each bead, pushes its work to a branch or leaves its pull request
+        open, unmerged, and hands the claim back) and then takes off the agent and usage
+        labels it added to the epics. Released, its epics free, once all of that is done.
+        A project whose labels never applied holds nothing: this is also its cancel.
+        """
         if self.store.project(project_id) is None:
             return self._json(404, {"error": "no such project"})
         row = self.store.release_project(project_id)
         if row["state"] == "releasing":
             self._queue_project_labels(project_id)
         return self._json(200, {"project": self._project_reply(row)})
+
+    def _hand_off_project(self, project_id, payload=None, query=None):
+        """Hand an active project to another agent: its epics are pinned to that agent.
+        Queued and paused beads follow at the scanner's next pass; a bead already running
+        finishes on the agent it started on."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            agent = projects.check_agent(fleet_settings.current(self.settings_path), body.get("agent"))
+        except projects.StartRefused as exc:
+            raise BadInput(exc.field, exc.message)
+        if agent.id == row["agent"]:
+            raise BadInput("agent", f"The project already runs on {agent.id}; choose another agent.")
+        if not self.store.hand_off_project(project_id, agent.id):
+            return self._json(409, {"error": "This project is released; it cannot be handed off."})
+        self._queue_project_labels(project_id)
+        return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
 
     def _resolve_repository(self, payload=None, query=None):
         values = (query or {}).get("q") or []

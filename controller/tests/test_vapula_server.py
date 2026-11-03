@@ -1409,6 +1409,8 @@ class ProjectStartApiTests(unittest.TestCase):
                              ("GET", "/api/projects/p-000000000000"),
                              ("POST", "/api/projects/p-000000000000/labels"),
                              ("POST", "/api/projects/p-000000000000/cancel"),
+                             ("POST", "/api/projects/p-000000000000/release"),
+                             ("POST", "/api/projects/p-000000000000/handoff"),
                              ("PUT", "/api/projects/p-000000000000/usage-gate")):
             with self.subTest(path=path):
                 self.assertEqual(self.call(method, path, {}, auth=False)[0], 401)
@@ -1553,6 +1555,90 @@ class ProjectStartApiTests(unittest.TestCase):
         self.drain()
         self.assertEqual(self.labels["w-2"], ["agent:local"])  # the owner's pin, not Vapula's: kept
         self.assertEqual(self.json("POST", "/api/projects/p-000000000000/cancel", {})[0], 404)
+
+    def test_a_release_holds_the_projects_work_before_taking_its_pins_off(self):
+        self.ROWS = [*self.ROWS, {"id": "w-1.2", "title": "Run", "status": "in_progress", "issue_type": "task",
+                                  "parent": "w-1"},
+                     {"id": "w-1.3", "title": "Done", "status": "closed", "issue_type": "task", "parent": "w-1"}]
+        self.labels.update({"w-1.2": [], "w-1.3": []})
+        _, body = self.start(epics=["w-1"])
+        project_id = body["project"]["id"]
+        self.writes.clear()
+        self.failing.add("w-1.2")
+        status, body = self.json("POST", f"/api/projects/{project_id}/release", {})
+        self.assertEqual((status, body["project"]["state"]), (200, "releasing"))
+        self.drain()
+        # w-1.1 runs on codex by its own pin, w-1.3 is closed: only w-1.2 is the project's.
+        self.assertEqual(self.writes, [])  # one hold failed: the pins stay on until every hold is in
+        got = self.project(project_id)
+        self.assertEqual((got["state"], got["labels"], got["labels_failed"]),
+                         ("releasing", "partial", [{"epic": "w-1.2", "error": "bd timed out"}]))
+        self.failing.clear()
+        self.json("POST", f"/api/projects/{project_id}/labels", {})
+        self.drain()
+        self.assertEqual([w[1] for w in self.writes], [["update", "w-1.2", "--add-label", "fleet:held"],
+                                                       ["update", "w-1", "--remove-label", "agent:claude"]])
+        self.assertEqual(self.project(project_id)["state"], "released")
+        self.assertEqual(self.json("POST", "/api/projects/p-000000000000/release", {})[0], 404)
+
+    def test_a_start_gives_the_held_work_under_its_epics_back_to_the_fleet(self):
+        self.ROWS = [*self.ROWS, {"id": "w-1.2", "title": "Run", "status": "open", "issue_type": "task", "parent": "w-1"},
+                     {"id": "w-2.1", "title": "Other", "status": "open", "issue_type": "task", "parent": "w-2"}]
+        self.labels.update({"w-1.2": ["fleet:held"], "w-2.1": ["fleet:held"]})
+        _, body = self.start(epics=["w-1"])
+        project_id = body["project"]["id"]
+        self.assertEqual(self.labels["w-1.2"], [])
+        self.assertEqual(self.labels["w-2.1"], ["fleet:held"])  # not under this project's epics
+        got = self.project(project_id)
+        self.assertEqual((got["unheld"], got["unhold_pending"]), (["w-1.2"], False))
+        self.labels["w-1.2"].append("fleet:held")  # the owner holds it again later
+        self.json("PUT", f"/api/projects/{project_id}/usage-gate", {"past_usage_gate": "off"})
+        self.drain()
+        self.assertEqual(self.labels["w-1.2"], ["fleet:held"])  # only a start or hand-off gives work back
+        self.json("POST", f"/api/projects/{project_id}/handoff", {"agent": "local"})
+        self.drain()
+        self.assertEqual(self.labels["w-1.2"], [])
+
+    def test_a_release_after_a_failed_hand_off_holds_the_old_agents_work(self):
+        self.ROWS = [*self.ROWS, {"id": "w-1.2", "title": "Run", "status": "open", "issue_type": "task", "parent": "w-1"}]
+        self.labels["w-1.2"] = []
+        _, body = self.start(epics=["w-1"])
+        project_id = body["project"]["id"]
+        self.failing.add("w-1")
+        self.json("POST", f"/api/projects/{project_id}/handoff", {"agent": "local"})
+        self.drain()
+        self.assertEqual(self.labels["w-1"], ["agent:claude"])  # the hand-off did not reach w-1
+        self.failing.clear()
+        self.json("POST", f"/api/projects/{project_id}/release", {})
+        self.drain()
+        self.assertEqual(self.labels["w-1.2"], ["fleet:held"])
+        self.assertEqual(self.labels["w-1"], [])  # the old agent's pin Vapula wrote comes off too
+
+    def test_a_cancel_is_a_release(self):
+        _, body = self.start(epics=["w-1"])
+        status, body = self.json("POST", f"/api/projects/{body['project']['id']}/cancel", {})
+        self.assertEqual((status, body["project"]["state"]), (200, "releasing"))
+
+    def test_a_hand_off_moves_the_project_to_another_live_agent(self):
+        _, body = self.start(epics=["w-1"], past_usage_gate="on")
+        project_id = body["project"]["id"]
+        self.writes.clear()
+        for agent, field in (("codex", "agent"), ("nobody", "agent"), ("claude", "agent"), (None, "agent")):
+            with self.subTest(agent=agent):
+                status, body = self.json("POST", f"/api/projects/{project_id}/handoff", {"agent": agent})
+                self.assertEqual((status, body.get("field")), (400, field))
+        status, body = self.json("POST", f"/api/projects/{project_id}/handoff", {"agent": "local"})
+        self.assertEqual((status, body["project"]["agent"], body["project"]["labels"]), (200, "local", "pending"))
+        self.drain()
+        self.assertEqual([w[1] for w in self.writes], [["update", "w-1", "--add-label", "agent:local",
+                                                        "--remove-label", "agent:claude"]])
+        self.assertEqual(self.labels["w-1"], ["usage:past-gate", "agent:local"])
+        self.assertEqual(self.project(project_id)["labels"], "applied")
+        self.json("POST", f"/api/projects/{project_id}/release", {})
+        self.drain()
+        self.assertEqual(self.labels["w-1"], [])  # the hand-off's pin is Vapula's too
+        self.assertEqual(self.json("POST", f"/api/projects/{project_id}/handoff", {"agent": "claude"})[0], 409)
+        self.assertEqual(self.json("POST", "/api/projects/p-000000000000/handoff", {"agent": "claude"})[0], 404)
 
     def test_a_project_reads_its_own_epics_live(self):
         _, body = self.start(epics=["w-1"])

@@ -359,6 +359,18 @@ def wip_bead_ref(bead_id: str, run_id: str) -> str:
     return f"refs/vapula/wip/bead-{part(bead_id)}/{part(run_id)}"
 
 
+def remote_ref_sha(clean_url: str, ref: str, *, token: str) -> str | None:
+    """The commit *ref* names on the remote, or None when it is not there; an
+    unreachable remote raises rather than reading as missing."""
+    listed = subprocess.run(["git", "-c", "maintenance.auto=false", "ls-remote", "--exit-code", clean_url, ref],
+                            text=True, capture_output=True, env=_credential_env(token, clean_url))
+    if listed.returncode == 2:  # --exit-code: the remote answered and has no such ref
+        return None
+    if listed.returncode:
+        raise subprocess.CalledProcessError(listed.returncode, listed.args, listed.stdout, listed.stderr)
+    return listed.stdout.split()[0]
+
+
 def remote_ref_exists(clean_url: str, ref: str, *, token: str) -> bool:
     """Whether *ref* is on the remote; an unreachable remote raises rather than reading as missing."""
     listed = subprocess.run(["git", "-c", "maintenance.auto=false", "ls-remote", "--exit-code", clean_url, ref],
@@ -444,6 +456,33 @@ def delete_wip_refs(remote_url: str, refs, *, token: str) -> None:
         if listed.returncode == 0 and not listed.stdout.strip():
             return
     raise RuntimeError(f"could not delete WIP refs on the remote: {result.stderr.strip()}")
+
+
+RELEASED_BRANCH_PREFIX = "refs/heads/vapula/released/"
+
+
+def copy_remote_ref(remote_url: str, source_ref: str, sha: str, ref: str, *, token: str) -> None:
+    """Point *ref* on the remote at *sha*, fetched from *source_ref* there: a saved WIP
+    commit put on a released-work branch without a worker checkout. Only released-work
+    branches are written, and never forced: another commit already there is refused. Raises RuntimeError when the fetch or the push fails."""
+    if not ref.startswith(RELEASED_BRANCH_PREFIX):
+        raise ValueError(f"not a released-work branch: {ref}")
+    with tempfile.TemporaryDirectory(prefix="vapula-release-") as scratch:
+        workspace = Path(scratch)
+        _git(workspace, "init", "-q")
+        fetched = _git(workspace, "fetch", "-q", remote_url, source_ref, check=False, token=token, remote_url=remote_url)
+        if fetched.returncode or _git(workspace, "rev-parse", "FETCH_HEAD", check=False).stdout.strip() != sha:
+            raise RuntimeError(f"could not read {source_ref} at {sha[:12]}: {fetched.stderr.strip()}")
+        there = _git(workspace, "ls-remote", remote_url, ref, check=False, token=token, remote_url=remote_url)
+        if there.returncode:
+            raise RuntimeError(f"could not read {ref}: {there.stderr.strip()}")
+        if there.stdout.split()[:1] == [sha]:
+            return  # pushed already
+        # Expected absent: whatever is there, even a descendant, is never moved.
+        pushed = _git(workspace, "push", f"--force-with-lease={ref}:", remote_url, f"{sha}:{ref}",
+                      check=False, token=token, remote_url=remote_url)
+        if pushed.returncode:
+            raise RuntimeError(f"could not push {ref}: {pushed.stderr.strip()}")
 
 
 def _stage_evidence(workspace: Path) -> None:
