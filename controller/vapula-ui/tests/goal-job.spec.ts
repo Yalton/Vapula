@@ -15,12 +15,13 @@ test("submit a goal job from the new task form", async ({ page }) => {
   await page.getByLabel("Stop when").selectOption("metric");
   await page.getByLabel("Metric command").fill("python bench.py");
   await page.getByLabel("Target").fill("120");
-  await page.getByLabel("Iterations").fill("4");
+  await page.getByLabel("Iterations", { exact: true }).fill("4");
+  await page.getByLabel("Iterations that make the metric worse").selectOption("best");
   await expect(page.locator("#new-task-usage-gate")).toHaveCount(0);  // a goal job always keeps the gate
   const request = page.waitForRequest((r) => r.method() === "POST" && /\/api\/contacts\/[^/]+\/threads$/.test(r.url()));
   await page.getByRole("button", { name: "Start goal job" }).click();
   expect((await request).postDataJSON()).toMatchObject({ past_usage_gate: "off", goal: {
-    metric_command: "python bench.py", target: 120, direction: "min", max_iterations: 4, max_minutes: 480,
+    metric_command: "python bench.py", target: 120, direction: "min", keep: "best", max_iterations: 4, max_minutes: 480,
     token_budget: 3000000 } });
   const goal = page.getByRole("region", { name: "Goal" });
   await expect(goal).toContainText("Stops when python bench.py prints ≤ 120");
@@ -31,12 +32,14 @@ test("submit a goal job from the new task form", async ({ page }) => {
 test("a goal job shows each iteration", async ({ page }) => {
   await signIn(page);
   await page.getByRole("button", { name: /Seeded goal job/ }).click();
-  await expect(page.getByTestId("goal-caps")).toContainText("2/4 iterations");  // the baseline is not one
+  await expect(page.getByTestId("goal-caps")).toContainText("3/4 iterations");  // the baseline is not one
   await expect(page.getByTestId("goal-iteration-0")).toContainText("Baseline");
   await expect(page.getByTestId("goal-iteration-0")).toContainText("0f1e2d3c4b · check failed · metric 180");
   await expect(page.getByTestId("goal-iteration-1")).toContainText("a1b2c3d4e5 · check failed · metric 150");
   await expect(page.getByTestId("goal-iteration-2")).toContainText("not committed: the agent finished with no change");
-  await expect(page.getByTestId("goal-iteration-3")).toContainText("running");
+  await expect(page.getByTestId("goal-iteration-3")).toContainText("discarded: metric 160, worse than the best");
+  await expect(page.getByRole("region", { name: "Goal" })).toContainText("Iterations that make the metric worse are discarded.");
+  await expect(page.getByTestId("goal-iteration-4")).toContainText("running");
 });
 
 test("a blank metric target is sent unset, not as 0", async ({ page }) => {

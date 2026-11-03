@@ -876,8 +876,21 @@ a restart rebuilds the prompt from the store.
 **A failing check does not block a commit.** The check is the goal, not a gate. An iteration that
 passes the project's `verify_command` is committed and pushed to the job's branch even when the
 check fails; the next iteration is told what the check printed. A metric that got worse is still
-committed and flagged. An iteration that fails verification or changes nothing is not committed
-but counts; three such in a row end the loop as stuck.
+committed and flagged, unless the goal says `keep: "best"`. An iteration that fails verification
+or changes nothing is not committed but counts; three such in a row end the loop as stuck.
+
+**`keep: "best"`** (vap-9es5; default `"all"`, the behavior above). For a metric goal, an
+iteration whose metric is worse than the best so far (the baseline counts), or that printed no
+metric once one was measured, is discarded instead of committed. The decision is made after
+verification and the check, before the commit, so nothing needs resetting: the candidate is
+never committed or pushed and the thread repository stays at the last kept commit, where the
+next iteration starts. The iteration is recorded with outcome `discarded`, its check result and
+metric, and shown as such in the prompt log and the pull request table. It counts as an
+iteration and, like an uncommitted one, toward stuck. An equal metric is kept. The check
+result, with the decision and the attempt id, is saved before acting on it, so a restart repeats
+the decision without checking again. Stop goals have no metric to compare and keep every
+iteration whatever `keep` says. Rebasing the pull request onto the best iteration afterwards was
+the alternative; it would rewrite commits already pushed to the job's branch.
 
 **The check runs isolated.** The stop or metric command comes from the submitter but runs against
 code the worker wrote, so it runs like `verify_command`: `fleet.isolation.verify`, a fresh

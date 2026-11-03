@@ -27,7 +27,7 @@ class ParseTests(unittest.TestCase):
         goal = goals.parse({"stop_command": "make check"})
         self.assertEqual(goal, {"mode": "check", "command": "make check", "target": None, "direction": None,
                                 "max_iterations": 5, "max_minutes": 480, "token_budget": 3_000_000,
-                                "check_timeout_seconds": 600})
+                                "check_timeout_seconds": 600, "keep": "all"})
 
     def test_metric_command(self):
         goal = goals.parse({"metric_command": "./bench", "target": 2, "direction": "min", "max_iterations": 9})
@@ -45,10 +45,17 @@ class ParseTests(unittest.TestCase):
                            ({"stop_command": "a", "token_budget": 10}, "token_budget"),
                            ({"stop_command": "a", "check_timeout_seconds": True}, "check_timeout_seconds"),
                            ({"stop_command": "a", "shell": "x"}, "goal"),
-                           ({"stop_command": "x" * 2001}, "stop_command")):
+                           ({"stop_command": "x" * 2001}, "stop_command"),
+                           ({"metric_command": "b", "target": 1, "direction": "min", "keep": "worst"}, "keep"),
+                           ({"stop_command": "a", "keep": 1}, "keep")):
             with self.subTest(raw=raw), self.assertRaises(goals.GoalError) as caught:
                 goals.parse(raw)
             self.assertEqual(caught.exception.field, field)
+
+    def test_keep_best(self):
+        goal = goals.parse({"metric_command": "b", "target": 1, "direction": "max", "keep": "best"})
+        self.assertEqual(goal["keep"], "best")
+        self.assertEqual(goals.parse({"stop_command": "a", "keep": "best"})["keep"], "best")  # stored, ignored
 
     def test_metric_is_the_last_line_that_is_one_number(self):
         self.assertEqual(goals.read_metric("ran 3 tests\n12.5\nok\n"), 12.5)
@@ -448,6 +455,76 @@ class AlreadyMetTests(GoalFixture, unittest.TestCase):
         self.step()  # a finished job stays finished
         self.assertEqual(self.thread()["state"], "merged")
         engine.launch.start.assert_not_called()
+
+
+class KeepBestTests(GoalFixture, unittest.TestCase):
+    """keep: best drops an iteration that made the metric worse instead of committing it (vap-9es5)."""
+    GOAL = {"metric_command": "python bench.py", "target": 2, "direction": "min", "max_iterations": 4,
+            "keep": "best"}
+    BASELINE = (True, "10\n")
+
+    def test_an_iteration_worse_than_the_best_is_discarded_and_the_branch_stays_put(self):
+        first = self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC}, check=(True, "8\n"))
+        kept = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(kept, first["commit_sha"])
+        self.iterate({"tests/test_b.py": PASSING}, check=(True, "9\n"))
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), kept)  # the thread repository never moved
+        self.assertEqual(self.rows(), [(1, "committed", "failed"), (2, "discarded", "failed")])
+        row = self.store.goal_iterations(self.tid, 0)[2]
+        self.assertEqual((row["metric"], row["commit_sha"]), (9.0, ""))
+        self.assertEqual(self.push.call_count, 1)  # only the kept iteration reached the branch
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 3))
+        third = self.launch()
+        self.assertEqual(third["starting_sha"], kept)  # the next iteration starts from the best
+        prompt = engine.launch.start.call_args.args[1]
+        self.assertIn("iteration 2: discarded", prompt)
+        self.assertIn("Best metric so far: 8", prompt)
+        workspace = Path(third["workspace"])
+        (workspace / "tests" / "test_c.py").write_text(PASSING)
+        self.checks.append((True, "no number\n"))  # an unreadable metric is no better than the best
+        self.step()
+        self.step()
+        self.assertEqual(self.rows()[-1][:2], (3, "discarded"))
+        self.iterate({"tests/test_d.py": PASSING}, check=(True, "8\n"))  # as good as the best: kept
+        self.assertEqual(self.rows()[-1][:2], (4, "committed"))
+        self.step()  # the iteration cap ends the loop
+        text = engine._read_regular(engine.pr_body_path(self.repo))
+        self.assertIn("| 2 | discarded | failed | 9 |", text)
+        self.assertIn("keep: best", text)
+        self.assertEqual(len(self.commits()), 3)  # initial, 1 and 4
+
+    def test_a_restart_after_deciding_to_discard_never_checks_again(self):
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC}, check=(True, "8\n"))
+        workspace = Path(self.launch()["workspace"])
+        (workspace / "tests" / "test_b.py").write_text(PASSING)
+        self.step()  # running -> publishing
+        self.checks.append((True, "9\n"))
+        finish = self.store.goal_iteration_finish
+
+        def crash(tid, series, seq, outcome, **kwargs):
+            if outcome == "discarded":
+                raise RuntimeError("controller died")
+            return finish(tid, series, seq, outcome, **kwargs)
+
+        with patch.object(self.store, "goal_iteration_finish", side_effect=crash), \
+                self.assertRaises(RuntimeError):
+            self.eng._on_publishing(self.thread())
+        calls = self.check.call_count
+        restarted = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T",
+                                  mirror=MagicMock(), beads=True, clock=lambda: time.time() + self.offset)
+        restarted.step(self.thread())
+        self.assertEqual(self.check.call_count, calls)
+        self.assertEqual(self.rows()[-1][:2], (2, "discarded"))
+        self.assertEqual(self.thread()["bead_seq"], 3)
+
+    def test_keep_all_commits_a_worse_iteration(self):
+        self.store.set_state(self.tid, "queued", "")
+        with self.store._connect() as db:
+            db.execute("UPDATE threads SET goal_json = ? WHERE id = ?",
+                       (json.dumps({**goals.parse(self.GOAL), "keep": "all"}), self.tid))
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC}, check=(True, "8\n"))
+        self.iterate({"tests/test_b.py": PASSING}, check=(True, "9\n"))
+        self.assertEqual(self.rows(), [(1, "committed", "failed"), (2, "committed", "failed")])
 
 
 class TokenBudgetTests(GoalFixture, unittest.TestCase):

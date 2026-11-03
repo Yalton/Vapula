@@ -826,14 +826,17 @@ function GoalProgress({ thread, goal }: { thread: Thread; goal: Goal }) {
       </span>
     </div>
     <p className="mt-1 break-words font-mono text-xs text-slate-400">Stops when {condition}</p>
+    {goal.mode === "metric" && goal.keep === "best" && <p className="mt-1 text-xs text-slate-400">Iterations that make the metric worse are discarded.</p>}
     {iterations.length > 0 && <ol className="mt-4 space-y-2 border-t border-white/8 pt-4">{iterations.map((it) => {
-      const icon = it.outcome === "running" ? "▶" : it.outcome === "failed" ? "✗" : it.check_result === "passed" ? "✓" : "•";
+      const icon = it.outcome === "running" ? "▶" : it.outcome === "failed" ? "✗" : it.outcome === "discarded" ? "↺" : it.check_result === "passed" ? "✓" : "•";
       return <li key={it.seq} data-testid={`goal-iteration-${it.seq}`} className="flex items-start gap-3 text-sm leading-5">
         <span aria-hidden="true" className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs ${it.check_result === "passed" ? "bg-emerald-400/15 text-emerald-300" : it.outcome === "failed" ? "bg-rose-400/15 text-rose-300" : "bg-violet-400/20 text-violet-200"}`}>{icon}</span>
         <span className="min-w-0 text-slate-200">{it.seq === 0 ? "Baseline" : `Iteration ${it.seq}`}
           {it.outcome === "running" ? <span className="ml-2 text-xs text-slate-400">{it.seq === 0 ? "checking" : "running"}</span>
             : it.outcome === "committed" || it.outcome === "baseline" ? <span className="ml-2 text-xs text-slate-400">
               <code>{it.commit_sha.slice(0, 10)}</code> · check {it.check_result}{it.metric !== null ? ` · metric ${it.metric}` : ""}</span>
+            : it.outcome === "discarded" ? <span className="ml-2 text-xs text-slate-400">
+              discarded: {it.metric !== null ? `metric ${it.metric}` : "no metric"}, worse than the best</span>
             : <span className="ml-2 break-words text-xs text-slate-400">not committed: {it.detail || "failed"}</span>}
         </span>
       </li>;

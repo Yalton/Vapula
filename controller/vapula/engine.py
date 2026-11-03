@@ -2596,11 +2596,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         thread_repo = self.thread_repo(thread)
         trusted = Path(attempt["workspace"] + "-controller")
         saved = goal_check_path(thread_repo, n)
+        raw = None if attempt["commit_sha"] else _read_regular(saved)
+        prior = json.loads(raw) if raw else None
         if attempt["commit_sha"] and self._head(thread_repo) == attempt["commit_sha"]:
             raw = _read_regular(saved)
             if raw is None:
                 raise RuntimeError(f"goal iteration {n} committed without its check result")
             result = json.loads(raw)
+        elif prior and prior.get("discarded") and prior.get("attempt_id") == attempt["id"]:
+            return self._goal_discard(thread, attempt, prior)  # decided before a restart: never checked again
         else:
             polled = self.verifications.poll(trusted, attempt["id"])
             if polled is None and self._goal_out_of_time(thread, goal):
@@ -2618,10 +2622,14 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if not verification.passed:
                 return self._fail_attempt(thread, attempt, self._verification_reason(verification.detail, settings))
             check_result, metric, met = goals.evaluate(goal, *check)
+            earlier = [row for row in self.store.goal_iterations(tid, series) if row["seq"] < n]
             result = {"check_result": check_result, "metric": metric, "met": met,
-                      "output": (check[1] or "")[-goals.CHECK_TAIL:], "assumptions": assumptions}
+                      "output": (check[1] or "")[-goals.CHECK_TAIL:], "assumptions": assumptions,
+                      "attempt_id": attempt["id"], "discarded": goals.discard(goal, earlier, metric, met)}
+            _write_private(saved, json.dumps(result))  # before acting on it, so a restart decides the same
+            if result["discarded"]:
+                return self._goal_discard(thread, attempt, result)
             evidence.capture_worker(Path(attempt["workspace"]), worker_evidence_path(thread_repo, n))
-            _write_private(saved, json.dumps(result))
             subject = neutralize(thread["instruction"].splitlines()[0][:50])
             sha = recovery.commit(candidate, f"Goal iteration {n}: {subject} (fleet {tid})")
             self.store.update_attempt(attempt["id"], commit_sha=sha)
@@ -2646,6 +2654,20 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                      "text": f"Goal {note}."}], bead_seq=n, series=series)
         if result["met"]:
             return self._goal_end(self.store.thread(tid), "met")
+        self.store.set_state(tid, "queued", note, bead_seq=n + 1, retries_used=0)
+
+    def _goal_discard(self, thread, attempt, result):
+        """keep: best. Record an iteration that made the metric worse as discarded and go on from the
+        best kept commit. Nothing was committed or pushed, so the thread repository never moved."""
+        tid, series, n = thread["id"], attempt["series"], attempt["bead_seq"]
+        self.store.goal_iteration_finish(tid, series, n, goals.DISCARDED, check_result=result["check_result"],
+                                         metric=result["metric"], detail=result["output"])
+        best = goals.best_metric(self.goal(thread), self.store.goal_iterations(tid, series))
+        measured = f"metric {result['metric']:g}" if result["metric"] is not None else "no metric"
+        note = (f"iteration {n} discarded: {measured}, worse than the best so far ({best:g}); "
+                f"the branch stays at {self._head(self.thread_repo(thread))[:10]}")
+        self.store.add_events(tid, [{"id": f"goal-iteration-{series}-{n}", "timestamp": now(), "type": "fleet.say",
+                                     "text": f"Goal {note}."}], bead_seq=n, series=series)
         self.store.set_state(tid, "queued", note, bead_seq=n + 1, retries_used=0)
 
     def _goal_end(self, thread, outcome):

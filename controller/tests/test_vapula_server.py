@@ -175,7 +175,8 @@ class ServerTests(unittest.TestCase):
         for payload, field in (({"repo": "o/r", "goal": {"stop_command": "x"}, "past_usage_gate": "on"},
                                 "past_usage_gate"),
                                ({"goal": {"stop_command": "x"}}, "repo"),
-                               ({"repo": "o/r", "goal": {"metric_command": "x"}}, "target")):
+                               ({"repo": "o/r", "goal": {"metric_command": "x"}}, "target"),
+                               ({"repo": "o/r", "goal": {"stop_command": "x", "keep": "worst"}}, "keep")):
             with self.subTest(payload=payload):
                 status, body = self.json("POST", "/api/contacts/local/threads", {"instruction": "do X", **payload})
                 self.assertEqual((status, body.get("field")), (400, field), body)

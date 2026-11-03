@@ -27,7 +27,9 @@ STUCK_AFTER = 3  # uncommitted iterations in a row that end the loop
 MIN_GRANT = 20_000
 CHECK_TAIL = 2000  # characters of the last check's output a next iteration reads
 NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
-FIELDS = {"stop_command", "metric_command", "target", "direction", *LIMITS}
+KEEPS = ("all", "best")  # keep every verified iteration, or (metric goals) only those no worse than the best
+DISCARDED = "discarded"  # a keep-best iteration whose metric was worse than the best: verified, not committed
+FIELDS = {"stop_command", "metric_command", "target", "direction", "keep", *LIMITS}
 # Iteration 0's outcome: the check run once on the base before iteration 1. Not an iteration:
 # it counts against no cap but the wall clock, and nothing is committed for it.
 BASELINE = "baseline"
@@ -79,6 +81,10 @@ def parse(raw):
         if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
             raise GoalError(field, f"{field} must be a whole number from {low} to {high}")
         goal[field] = value
+    keep = raw.get("keep", "all")
+    if keep not in KEEPS:
+        raise GoalError("keep", "keep must be all or best")
+    goal["keep"] = keep  # a stop goal has no metric to compare, so it keeps every iteration either way
     return goal
 
 
@@ -114,6 +120,19 @@ def better(goal, a, b):
     return a < b if goal["direction"] == "min" else a > b
 
 
+def keeps_best(goal):
+    return goal["mode"] == "metric" and goal.get("keep", "all") == "best"
+
+
+def discard(goal, iterations, metric, met):
+    """True when a keep-best goal must drop an iteration that measured *metric*: it is worse than the
+    best kept so far (the baseline counts), or printed no metric although one was measured before."""
+    if not keeps_best(goal) or met:
+        return False
+    best = best_metric(goal, iterations)
+    return best is not None and (metric is None or better(goal, best, metric))
+
+
 def best_metric(goal, iterations):
     values = [row["metric"] for row in iterations if row["outcome"] in CHECKED and row["metric"] is not None]
     if not values:
@@ -140,7 +159,12 @@ def describe(row):
     if row["outcome"] == BASELINE:
         text = f"baseline before iteration 1 (at {row['commit_sha'][:10]}): check {row['check_result'] or 'not run'}"
         return text + (f", metric {row['metric']:g}" if row["metric"] is not None else "")
-    if row["outcome"] == "committed":
+    if row["outcome"] == DISCARDED:
+        parts.append("discarded, not committed: the metric was worse than the best so far")
+        parts.append(f"check {row['check_result'] or 'not run'}")
+        if row["metric"] is not None:
+            parts.append(f"metric {row['metric']:g}")
+    elif row["outcome"] == "committed":
         parts.append(f"committed {row['commit_sha'][:10]}")
         parts.append(f"check {row['check_result'] or 'not run'}")
         if row["metric"] is not None:
@@ -151,10 +175,10 @@ def describe(row):
 
 
 def stuck(iterations):
-    """True when the last STUCK_AFTER settled iterations were all left uncommitted."""
+    """True when the last STUCK_AFTER settled iterations were all left uncommitted (failed or discarded)."""
     settled = [row for row in iterations if row["outcome"] not in ("running", BASELINE)]
     tail = settled[-STUCK_AFTER:]
-    return len(tail) == STUCK_AFTER and all(row["outcome"] == "failed" for row in tail)
+    return len(tail) == STUCK_AFTER and all(row["outcome"] in ("failed", DISCARDED) for row in tail)
 
 
 def cap_reason(goal, *, next_seq, elapsed_seconds, tokens_charged, iterations):
@@ -249,11 +273,15 @@ def pr_section(goal, outcome, iterations, tokens_charged):
     for row in iterations:
         if row["outcome"] == "running":
             continue
-        commit = f"`{row['commit_sha'][:10]}`" if row["commit_sha"] else "not committed"
+        commit = (DISCARDED if row["outcome"] == DISCARDED
+                  else f"`{row['commit_sha'][:10]}`" if row["commit_sha"] else "not committed")
         check = row["check_result"] or (row["detail"] or "failed")[:120].replace("|", "/").replace("\n", " ")
         metric = f"{row['metric']:g}" if row["metric"] is not None else ""
         seq = f"{row['seq']} (baseline)" if row["outcome"] == BASELINE else row["seq"]
         lines.append(f"| {seq} | {commit} | {check} | {metric} |")
     lines += ["", "Every committed iteration is its own commit: keep or drop commits before merging. "
                   "Vapula does not merge a goal pull request itself."]
+    if keeps_best(goal):
+        lines += ["", "keep: best. An iteration whose metric was worse than the best so far was discarded: "
+                      "verified and measured, but never committed, so the next iteration started from the best."]
     return "\n".join(lines)

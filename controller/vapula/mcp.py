@@ -66,12 +66,16 @@ TOOLS = [
                                                    "max; the metric is the last output line that is one number); "
                                                    "optional caps max_iterations (1-50, default 5), max_minutes "
                                                    "(5-1440, default 480), token_budget (frontier tokens, default "
-                                                   "3000000) and check_timeout_seconds (10-3600, default 600). "
+                                                   "3000000) and check_timeout_seconds (10-3600, default 600); "
+                                                   "keep all (default) commits every verified iteration, keep "
+                                                   "best (metric goals) drops one whose metric is worse than "
+                                                   "the best so far. "
                                                    "The check runs in an isolated, network-less container",
                   "properties": {"stop_command": {"type": "string"}, "metric_command": {"type": "string"},
                                  "target": {"type": "number"}, "direction": {"type": "string", "enum": ["min", "max"]},
                                  "max_iterations": {"type": "integer"}, "max_minutes": {"type": "integer"},
-                                 "token_budget": {"type": "integer"}, "check_timeout_seconds": {"type": "integer"}},
+                                 "token_budget": {"type": "integer"}, "check_timeout_seconds": {"type": "integer"},
+                                 "keep": {"type": "string", "enum": ["all", "best"]}},
                   "additionalProperties": False},
          "repo": {"type": "string", "description": "owner/name, within this token's repos"},
          "repos": {"type": "array", "items": {"type": "string"},
