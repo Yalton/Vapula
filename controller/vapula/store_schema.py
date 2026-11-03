@@ -231,6 +231,16 @@ CREATE TABLE IF NOT EXISTS project_epics (
   wrote_pin TEXT,  -- the agent whose pin Vapula wrote (wrote_agent)
   PRIMARY KEY (project_id, epic_id));
 CREATE INDEX IF NOT EXISTS project_epics_bead ON project_epics (database_name, epic_id);
+-- The track record (vap-ec0r.6): one row per pull request the fleet or Vapula opened, noted
+-- when Vapula opens it or when the scanner first reports it closed. outcome '' while open;
+-- fleet_sha is the last commit the fleet pushed; vapula/track_record.py has the outcomes.
+CREATE TABLE IF NOT EXISTS fleet_pulls (
+  repo TEXT NOT NULL, number INTEGER NOT NULL, source TEXT NOT NULL, work_ref TEXT NOT NULL DEFAULT '',
+  risk TEXT NOT NULL DEFAULT 'unrated', tier TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+  agent TEXT NOT NULL DEFAULT '', fleet_sha TEXT NOT NULL DEFAULT '',
+  lines_changed INTEGER NOT NULL DEFAULT -1, evidence INTEGER NOT NULL DEFAULT 0,
+  opened_at TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT '', closed_at TEXT NOT NULL DEFAULT '',
+  merge_seconds INTEGER, recorded_at TEXT NOT NULL, PRIMARY KEY (repo, number));
 """
 MIGRATIONS = {
     # Existing projects were started before held work was given back: none is owed now.
