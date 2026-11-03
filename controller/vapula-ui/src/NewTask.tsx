@@ -14,7 +14,9 @@ function goalInput(form: GoalForm): GoalInput | undefined {
   if (!form.on) return undefined;
   const caps = { max_iterations: Number(form.iterations), max_minutes: Number(form.minutes), token_budget: Number(form.tokens) };
   return form.mode === "check" ? { stop_command: form.command, ...caps }
-    : { metric_command: form.command, target: Number(form.target), direction: form.direction, ...caps };
+    // A blank target stays unset, so the server names the missing field instead of reading 0.
+    : { metric_command: form.command, target: form.target.trim() === "" ? undefined : Number(form.target),
+      direction: form.direction, ...caps };
 }
 
 /** Goal job fields: keep running iterations on one branch until a check passes or a cap is reached. */

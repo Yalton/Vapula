@@ -36,3 +36,17 @@ test("a goal job shows each iteration", async ({ page }) => {
   await expect(page.getByTestId("goal-iteration-2")).toContainText("not committed: the agent finished with no change");
   await expect(page.getByTestId("goal-iteration-3")).toContainText("running");
 });
+
+test("a blank metric target is sent unset, not as 0", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: "New task" }).click();
+  await page.getByLabel("Repository").fill("yalt/agent-integration-lab");
+  await page.getByLabel("Instruction").fill("Goal UI check: blank target");
+  await page.getByLabel("Goal job").check();
+  await page.getByLabel("Stop when").selectOption("metric");
+  await page.getByLabel("Metric command").fill("python bench.py");
+  const request = page.waitForRequest((r) => r.method() === "POST" && /\/api\/contacts\/[^/]+\/threads$/.test(r.url()));
+  await page.getByRole("button", { name: "Start goal job" }).click();
+  expect((await request).postDataJSON().goal).not.toHaveProperty("target");
+  await expect(page.getByRole("alert")).toContainText("target");
+});
