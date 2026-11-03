@@ -515,6 +515,43 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn(f"{evidence.ROOT}/{run.name}/proof.txt", names)
         self.assertIn(f"{evidence.ROOT}/{run.name}/manifest.json", names)
 
+    def _without_account_identity(self):
+        """Run git as a fresh fleet account would: no global or system identity."""
+        home = Path(self.tempdir.name) / "home"
+        home.mkdir(exist_ok=True)
+        env = {"HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        patcher = patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)  # restores the variables popped below too
+        for key in ("EMAIL", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+            os.environ.pop(key, None)
+
+    def test_commit_without_an_account_identity_uses_vapulas(self):
+        self._git("config", "--unset", "user.email")
+        self._git("config", "--unset", "user.name")
+        self._without_account_identity()
+        (self.repo / "work.txt").write_text("changed\n")
+        sha = recovery.commit(recovery.Candidate(self.repo, "head", True, "candidate"), "verified change")
+        author = self._git("log", "-1", "--format=%an <%ae>|%cn <%ce>", sha).stdout.strip()
+        self.assertEqual(author, "Vapula <vapula@localhost>|Vapula <vapula@localhost>")
+
+    def test_commit_keeps_a_configured_identity(self):
+        self._without_account_identity()
+        (self.repo / "work.txt").write_text("changed\n")
+        sha = recovery.commit(recovery.Candidate(self.repo, "head", True, "candidate"), "verified change")
+        self.assertEqual(self._git("log", "-1", "--format=%an <%ae>", sha).stdout.strip(),
+                         "Fleet <fleet@example.test>")
+
+    def test_save_wip_without_an_account_identity_uses_vapulas(self):
+        workspace, bare = self._wip_workspace()
+        self._without_account_identity()
+        (workspace / "paused.txt").write_text("half done\n")
+        sha = recovery.save_wip(workspace, recovery.wip_ref("t1", 7), "wip: paused",
+                                token="tok", remote_url=str(bare))
+        author = subprocess.run(["git", "--git-dir", str(bare), "log", "-1", "--format=%ae", sha],
+                                check=True, text=True, capture_output=True).stdout.strip()
+        self.assertEqual(author, "vapula@localhost")
+
     @needs_worker_image
     def test_verification_runs_compound_shell_checks(self):
         (self.repo / "project.godot").write_text("[application]\n")
