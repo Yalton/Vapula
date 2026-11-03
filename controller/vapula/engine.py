@@ -28,11 +28,13 @@ from fleet import evidence, isolation, launch, project, recovery, usage
 from vapula import agents, capacity, naming, plan, publication_review, review, tidy, worker_events, workflow_lifecycle
 from vapula.config import Contact
 from vapula.gitea import GiteaError, WORKER_EVIDENCE_PENDING, RISK_PENDING
-from vapula.prompts import CARRIED_WORK, bead_prompt, direct_prompt, planning_prompt, screenshot_instruction
+from vapula.prompts import (CARRIED_WORK, PROJECT_CONTEXT_DIR, bead_prompt, direct_prompt, planning_prompt,
+                            project_planning_prompt, screenshot_instruction)
 from vapula import screenshots
 from vapula.store import FINAL, TEAM_FINISHED, now
 
 PLANNER_BUDGET = 200_000  # broker tokens a frontier planner may spend; it only reads and writes one file
+PROJECT_PLAN_BRANCH = "vapula-plan"  # a project planning turn's local checkout branch; never pushed
 # Either subscription may plan: capacity.decide picks whichever the usage gate allows.
 PLANNER_CONTACT = Contact("planner", "Planner", "frontier", None, ("direct",))
 NO_CHECKS_SECONDS = 1800
@@ -43,6 +45,8 @@ MAX_STEP_FAILURES = 5  # consecutive raising steps before a thread is given up..
 GIVE_UP_AFTER_SECONDS = 1800  # ...and only once this long has passed since the first of them
 WORKSPACE_RETENTION = timedelta(days=7)  # how long a merged or failed thread keeps its checkouts
 PRUNABLE = {"merged", "failed"}
+# A project's planning chat: every turn clones afresh, so nothing in its checkouts is ever resumed.
+PROJECT_PRUNABLE = {"stopped", "stalled", "planned"}
 PRUNE_PER_PASS = 10  # threads whose checkouts one sweep removes; a backlog takes several sweeps
 MERGEABILITY_CONFIRM_SECONDS = 120
 MIRROR_LINKS_PER_PASS = 5  # beads whose missing bd dependency links one reconcile pass adds
@@ -548,6 +552,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 return
             self._wait(thread, reason)
             return
+        if thread.get("project_id"):
+            self._start_project_plan(thread, provider)
+            return
         if self.beaded(thread) and thread["bead_seq"] == 0:
             self._start_planning(thread)
             return
@@ -558,8 +565,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
         Only the model differs: a frontier thread's planner and beads run the
         same planning, per-bead worker, verification and landing path.
+        A project's planning chat is not: its turns plan a project, they never build.
         """
         return bool(self.beads and self.cfg.contact(thread["contact"]) is not None
+                    and not thread.get("project_id")
                     and self.store.coordination_help_reservation(thread["id"]) is None)
 
     def _settings(self, thread):
@@ -1280,6 +1289,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         return plan.fallback_plan(thread["instruction"])
 
     def _on_planning(self, thread):
+        if thread.get("project_id"):
+            return self._on_project_plan(thread)
         attempt = self.store.current_attempt(thread["id"])
         if not attempt or attempt["finished_at"] or not (attempt["container"] and attempt["endpoint"]
                                                         and attempt["conversation"]):
@@ -1322,6 +1333,184 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                              f"planned as one bead: {note}")
             return
         self._store_plan(thread, beads, attempt["provider"], note)
+
+    # Project planning chats (vap-a2dx.6 E1): queued -> planning -> planned, and back to
+    # queued when the owner replies. A turn runs the project's agent read-only on a fresh
+    # controller clone: no branch is pushed, no pull request opened, no bead written, and the
+    # worker holds no Gitea or beads credential (only its model grant). The breakdown it writes
+    # is read once, validated as data, and kept on the project.
+    def _start_project_plan(self, thread, provider):
+        project_row = self.store.project(thread["project_id"])
+        if project_row is None or project_row["state"] != "planning":
+            self.store.set_state(thread["id"], "stopped", "the project is no longer planning")
+            return
+        target = self._target(thread)
+        if target is None:
+            return
+        settings, base, _ = target
+        agent = thread["contact"]
+        live_agent, live_settings = self._live_agent(agent)
+        resolved, refused = None, ""
+        if live_settings and live_agent is None:
+            refused = f"no active agent {agent} is available to plan this project"
+        else:
+            try:
+                resolved = self.cfg.engine_for(agent, provider)
+            except ValueError as exc:
+                refused = f"agent {agent} cannot run {provider}: {exc}"
+            if resolved is None and not refused:
+                refused = f"no active agent {agent} resolves for {provider}"
+        if refused:
+            self.store.set_state(thread["id"], "stalled", f"{refused}; restore the agent, then retry")
+            return
+        wait = self.local_slot_wait(provider, resolved)
+        if wait:
+            self._wait(thread, wait)
+            return
+        paused = self.store.continuation_source(thread["id"], thread["followups"], 0)
+        turn = thread["followups"] + 1
+        workdir = self.workspace_root / (f"{thread['id']}-{turn}-projectplan-"
+                                         f"{self.store.attempt_count(thread['id'], 0) + 1}")
+        attempt_id = self.store.new_attempt(thread["id"], PROJECT_PLAN_BRANCH, str(workdir), provider, bead_seq=0,
+                                            model=launch.launched_model(provider, resolved), agent=agent,
+                                            continuation_of=paused["id"] if paused else 0)
+        self.store.set_state(thread["id"], "planning")
+        name = isolation.new_direct_name()
+        self.store.update_attempt(attempt_id, container=name)  # before Docker can run it, as in _launch
+        try:
+            _, sha = recovery.prepare(workdir, self.git.clone_url(thread["repo"]), PROJECT_PLAN_BRANCH,
+                                      token=self.token, source=base)
+            self.store.update_attempt(attempt_id, starting_sha=sha)
+            # Only what the planner writes this turn counts: never files committed under those names.
+            for name in (plan.BREAKDOWN_FILE, plan.SPEC_FILE, PROJECT_CONTEXT_DIR):
+                _remove_tree(workdir / name)
+            pending = self.store.pending_messages(thread["id"])
+            files = self._write_plan_context(workdir, project_row,
+                                             self._plan_conversation(thread, project_row, pending))
+            prompt = project_planning_prompt(repo=thread["repo"], kind=project_row["source"],
+                                             brief=project_row["brief"], latest=[m["text"] for m in pending],
+                                             files=files)
+            budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
+            worker = self.spawn(attempt_id, workdir, name, prompt, provider, resolved,
+                                dict(settings, broker_budget=budget), use_opencode=False, read_only=True,
+                                writable=(plan.BREAKDOWN_FILE, plan.SPEC_FILE), agent_id=agent)
+        except Exception as exc:  # noqa: BLE001 - the owner sees why and retries
+            reason = self.abort_spawn(attempt_id, name, exc)
+            self._drop_plan_checkout(thread, self.store.attempt(attempt_id))
+            self.store.set_state(thread["id"], "stalled", f"planning could not start: {reason}")
+            return
+        for message in pending:
+            self.store.mark_delivered(message["id"], attempt_id, via="prompt")
+        self.record_worker(attempt_id, worker, starting_sha=sha)
+        if paused is not None:
+            self.store.update_attempt(paused["id"], status="continued",
+                                      detail=f"planning turn started again on {provider}")
+
+    @staticmethod
+    def _write_plan_context(workdir, project_row, conversation):
+        """Write a turn's context into the checkout, beside the repository: the brief, the spec
+        and breakdown so far, and the conversation. They grow with the chat, so they never go
+        in the prompt. Returns the file names written, in the order the prompt lists them."""
+        context = Path(workdir) / PROJECT_CONTEXT_DIR
+        context.mkdir()
+        files = {"brief.md": project_row["brief"] + "\n"}
+        if project_row["source"] == "concept" and project_row["spec"]:
+            files["spec.md"] = project_row["spec"] + "\n"
+        if project_row["breakdown"]:
+            files["breakdown.json"] = json.dumps({"epics": project_row["breakdown"]["epics"]}, indent=1) + "\n"
+        if conversation:
+            files["conversation.md"] = "".join(f"## {who}\n\n{said}\n\n" for who, said in conversation)
+        for name, text in files.items():
+            (context / name).write_text(text, encoding="utf-8")
+        return list(files)
+
+    def _plan_conversation(self, thread, project_row, pending):
+        """The planning chat so far, oldest first: each turn's owner messages, then the planner's reply."""
+        replies = {reply["turn"]: reply for reply in project_row["plan_replies"]}
+        by_turn = {}
+        for message in self._delivered(thread):
+            attempt = self.store.attempt(message["attempt_id"])
+            by_turn.setdefault(attempt["series"] + 1 if attempt else 0, []).append(message["text"])
+        talk = []
+        for turn in range(1, thread["followups"] + 2):
+            talk += [("owner", text) for text in by_turn.get(turn, [])]
+            reply = replies.get(turn)
+            if reply:
+                said = " ".join(filter(None, [reply["summary"], *reply["questions"],
+                                              f"({reply['note']})" if reply["note"] else ""]))
+                if said:
+                    talk.append(("planner", said))
+        return talk + [("owner", message["text"]) for message in pending]
+
+    def _on_project_plan(self, thread):
+        attempt = self.store.current_attempt(thread["id"])
+        if not attempt or attempt["finished_at"] or not (attempt["container"] and attempt["endpoint"]
+                                                        and attempt["conversation"]):
+            # A restart before the turn launched, or after its result was read.
+            if attempt and not attempt["finished_at"]:
+                if attempt["container"]:
+                    self._stop_attempt(attempt)
+                self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
+            if attempt:
+                self._drop_plan_checkout(thread, attempt)
+            project_row = self.store.project(thread["project_id"])
+            turn = thread["followups"] + 1
+            reply = next((r for r in (project_row or {}).get("plan_replies", []) if r["turn"] == turn), None)
+            if reply is not None:  # its outcome was recorded: the turn is done
+                self.store.set_state(thread["id"], "planned", self._planned_reason(reply))
+                return
+            self.store.set_state(thread["id"], "queued", "restarted while planning")
+            return
+        status = self._worker_outcome(self.worker(attempt))
+        if not status:
+            return  # the owner's new messages wait for the next turn
+        self._cache_final_events(thread, attempt)
+        launch.stop_and_revoke(attempt["container"])
+        isolation.reclaim_candidate(attempt["workspace"])
+        contact = self._job_contact(thread)
+        if (status != "FINISHED" and attempt["provider"] in usage.PROVIDERS and contact is not None
+                and contact.tier not in usage.LOCAL_TIERS and self.usage_limit_hit(attempt)):
+            # The same pause as any direct job, on the chat's own usage override; the next
+            # turn plans again from a fresh clone, so nothing is saved.
+            self._drop_plan_checkout(thread, attempt)
+            return self._pause_for_usage(thread, attempt, save=False)
+        self.store.update_attempt(attempt["id"], status=status, finished_at=now())
+        project_row = self.store.project(thread["project_id"])
+        concept = project_row is not None and project_row["source"] == "concept"
+        breakdown, note = (plan.read_breakdown(attempt["workspace"]) if status == "FINISHED"
+                           else (None, f"the planner ended {status}"))
+        spec, spec_note = plan.read_spec(attempt["workspace"])  # read even for a spec: it is removed
+        notes = [n for n in (note, spec_note if concept else "") if n]
+        recorded = self.store.record_project_plan(thread["project_id"], breakdown=breakdown,
+                                                  spec=spec if concept else None, note="; ".join(notes),
+                                                  turn=thread["followups"] + 1)
+        self._drop_plan_checkout(thread, attempt)
+        if not recorded:
+            self.store.set_state(thread["id"], "stopped", "the project is no longer planning")
+            return
+        reason = self._planned_reason({"note": "; ".join(notes), "questions": (breakdown or {}).get("questions", []),
+                                       "new_breakdown": breakdown is not None})
+        self.store.set_state(thread["id"], "planned", reason)
+
+    @staticmethod
+    def _planned_reason(reply):
+        """What a planned chat waits for, from its turn's recorded reply."""
+        if reply["questions"]:
+            return "the planner has questions for you"
+        if reply.get("new_breakdown", not reply["note"]):
+            return "breakdown ready; reply to revise it"
+        return f"no new breakdown ({reply['note']}); reply to plan again"
+
+    def _drop_plan_checkout(self, thread, attempt):
+        """A planning turn's checkout is never reused: the next turn clones afresh. A failed
+        removal is logged; prune_workspaces removes it once the chat has been idle a while
+        (PROJECT_PRUNABLE), and delete removes it at once."""
+        try:
+            isolation.reclaim_candidate(attempt["workspace"])
+            _remove_tree(attempt["workspace"])
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"vapula: {thread['id']} could not remove {attempt['workspace']}: {self._clean(exc)}",
+                  file=sys.stderr)
 
     def _store_plan(self, thread, beads, planner, note):
         """Store the plan, then mirror it into bd; a mirror failure never loses the plan."""
@@ -2312,6 +2501,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             raise KeyError(thread_id)
         if thread["kind"] != "direct" or thread["state"] not in RELEASABLE:
             raise ValueError("only a paused, stalled or stopped chat can be released or handed off")
+        if thread.get("project_id"):
+            raise ValueError("a project's planning chat has no work to release; release or hand off the project")
         if thread["released_branch"]:
             raise ValueError(f"this chat was already released to {thread['released_branch']}")
         if self.store.live_attempts(thread_id):
@@ -2486,6 +2677,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     isolation.reclaim_candidate(attempt["workspace"])
                 except Exception as exc:  # noqa: BLE001 - a stopped worker must not keep the chat running
                     print(f"vapula: {thread_id} workspace reclaim pending: {self._clean(exc)}", file=sys.stderr)
+            if thread.get("project_id"):
+                for attempt in self.store.attempts(thread_id):
+                    self._drop_plan_checkout(thread, attempt)  # each turn clones afresh: nothing to keep
             self.store.set_state(thread_id, "stopped", "Stopped by owner",
                                  stop_message_id=self.store.latest_message_id(thread_id))
             self._failures.pop(thread_id, None)
@@ -2561,13 +2755,16 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         before = (datetime.fromtimestamp(self.clock(), timezone.utc)
                   - WORKSPACE_RETENTION).isoformat(timespec="seconds")
         pruned = []
-        for ended in self.store.ended_threads(PRUNABLE, before):
+        for ended in self.store.ended_threads(PRUNABLE | PROJECT_PRUNABLE, before):
             if len(pruned) >= PRUNE_PER_PASS:
                 break
             with self.lock:  # one thread at a time: the engine's tick waits for one removal at most
                 thread = self.store.thread(ended["id"])
-                if (thread is None or thread["state"] not in PRUNABLE or thread["updated_at"] >= before
-                        or self.store.delete_problem(thread["id"])):
+                if thread is None or thread["updated_at"] >= before or not self._prunable(thread):
+                    continue
+                # A planning chat waits on its project, not on a delete: only a running turn holds it.
+                if (self.store.live_attempts(thread["id"]) if thread.get("project_id")
+                        else self.store.delete_problem(thread["id"])):
                     continue
                 try:
                     if self._remove_workspaces(thread):
@@ -2576,6 +2773,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     print(f"vapula: could not remove the checkouts of {thread['id']}: {self._clean(exc)}",
                           file=sys.stderr)
         return pruned
+
+    @staticmethod
+    def _prunable(thread):
+        """Merged and failed chats; and a project's planning chat whenever it waits, since
+        no turn ever reuses a checkout."""
+        return (thread["state"] in PRUNABLE
+                or (bool(thread.get("project_id")) and thread["state"] in PROJECT_PRUNABLE))
 
     def _remove_workspaces(self, thread):
         """Remove every checkout and side file the controller made for a finished chat or team job.
@@ -2659,7 +2863,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                              bead_seq=0 if self.beaded(thread) else thread["bead_seq"])
 
     def _start_follow_ups(self):
-        for thread in self.store.direct_threads_in({"merged", "stalled", "stopped"}):
+        for thread in self.store.direct_threads_in({"merged", "stalled", "stopped", "planned"}):
             if thread["released_branch"]:
                 continue  # released: the owner continues it; the bot never restarts it
             if self.store.coordination_help_reservation(thread["id"]):
@@ -2671,7 +2875,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 if thread["state"] in {"stalled", "stopped"} and thread["reason"] == RETRY_REQUESTED:
                     self._requeue_stalled(thread, RETRY_REQUESTED)
                 continue
-            if thread["state"] == "merged":
+            if thread["state"] == "planned":
+                self.store.set_state(thread["id"], "queued", "the owner replied", followups=thread["followups"] + 1)
+            elif thread["state"] == "merged":
                 self.store.set_state(thread["id"], "queued", "follow-up requested",
                                      followups=thread["followups"] + 1, retries_used=0,
                                      bead_seq=0 if self.beaded(thread) else thread["bead_seq"],

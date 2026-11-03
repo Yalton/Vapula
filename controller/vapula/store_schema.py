@@ -214,7 +214,13 @@ CREATE TABLE IF NOT EXISTS projects (
   -- slice D: fleet:held taken off the work under its epics once per start or hand-off
   -- (unheld_json: the beads given back), and the agents it was handed off from.
   unhold_pending INTEGER NOT NULL DEFAULT 0, unheld_json TEXT NOT NULL DEFAULT '[]',
-  previous_agents TEXT NOT NULL DEFAULT '');
+  previous_agents TEXT NOT NULL DEFAULT '',
+  -- slice E1: a project planned from a spec or concept (source 'spec' or 'concept'). brief: the
+  -- owner's text; spec: the spec a concept's planner wrote; breakdown_json: the last valid
+  -- breakdown (plain data, validated by plan.validate_breakdown); plan_replies_json: the
+  -- planner's answer per turn; planning_thread: the direct thread that runs the turns.
+  brief TEXT NOT NULL DEFAULT '', spec TEXT NOT NULL DEFAULT '', breakdown_json TEXT NOT NULL DEFAULT '',
+  plan_replies_json TEXT NOT NULL DEFAULT '[]', planning_thread TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS project_epics (
   project_id TEXT NOT NULL, database_name TEXT NOT NULL, epic_id TEXT NOT NULL, position INTEGER NOT NULL,
   replace_from TEXT, wrote_agent INTEGER NOT NULL DEFAULT 0, wrote_usage TEXT,
@@ -225,7 +231,10 @@ CREATE INDEX IF NOT EXISTS project_epics_bead ON project_epics (database_name, e
 MIGRATIONS = {
     # Existing projects were started before held work was given back: none is owed now.
     "projects": {"unhold_pending": "INTEGER NOT NULL DEFAULT 0", "unheld_json": "TEXT NOT NULL DEFAULT '[]'",
-                 "previous_agents": "TEXT NOT NULL DEFAULT ''"},
+                 "previous_agents": "TEXT NOT NULL DEFAULT ''",
+                 "brief": "TEXT NOT NULL DEFAULT ''", "spec": "TEXT NOT NULL DEFAULT ''",
+                 "breakdown_json": "TEXT NOT NULL DEFAULT ''", "plan_replies_json": "TEXT NOT NULL DEFAULT '[]'",
+                 "planning_thread": "TEXT NOT NULL DEFAULT ''"},
     "project_epics": {"wrote_pin": "TEXT"},
     # The shared-server Beads database a session says its repository uses (vap-fywr).
     "coordination_sessions": {"beads_database": "TEXT NOT NULL DEFAULT ''"},
@@ -262,7 +271,9 @@ MIGRATIONS = {
                 # A direct job's "allowed past the usage gate": 'inherit' its agent's setting, 'on' or 'off'.
                 "past_gate": "TEXT NOT NULL DEFAULT 'inherit'",
                 # The branch Release pushed the job's unpublished work to; '' when never released.
-                "released_branch": "TEXT NOT NULL DEFAULT ''"},
+                "released_branch": "TEXT NOT NULL DEFAULT ''",
+                # A project's planning chat (vap-a2dx.6 E1): its turns plan, they never build.
+                "project_id": "TEXT NOT NULL DEFAULT ''"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # Written before each OpenCode prompt submission so a new process can observe,

@@ -326,3 +326,69 @@ test("starting a project past the usage gate is confirmed first", async ({ page 
   expect(posted).toEqual([]);
 });
 
+
+test("a concept is planned in a chat, and the breakdown is previewed as a bead graph", async ({ page }) => {
+  const at = "2026-11-02T18:00:00+00:00";
+  const planned = project({ id: "p-0000000000aa", epics: [], agent: "claude", past_gate: "inherit", needs_approval: true,
+    source: "concept", state: "planning", labels: "pending", run: null, brief: "A calculator with a CLI", spec: "",
+    breakdown: null, planning_thread: "d-000000000001",
+    planning: { thread_id: "d-000000000001", state: "planning", reason: "", resume_at: "", messages: [] } });
+  const BREAKDOWN = { summary: "One core epic", questions: ["Which shell?"], epics: [{ key: "core", title: "Calculator core",
+    description: "Arithmetic and parsing", children: [
+      { key: "lex", title: "Lexer", description: "Tokens", acceptance: "tests pass", priority: 1, depends_on: [] },
+      { key: "parse", title: "Parser", description: "Trees", acceptance: "tests pass", priority: 2, depends_on: ["lex"] }] }] };
+  let listed: Record<string, unknown>[] = [];
+  const posted: Record<string, unknown>[] = [];
+  const replies: unknown[] = [];
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: listed } }));
+  await page.route("**/api/projects/plan", (route) => {
+    posted.push(route.request().postDataJSON());
+    // The planner's first turn finishes before the next read: it asks a question and proposes a breakdown.
+    listed = [{ ...planned, breakdown: BREAKDOWN, spec: "# Calculator", planning: { ...planned.planning as object,
+      state: "planned", reason: "the planner has questions for you",
+      messages: [{ role: "planner", turn: 1, at, summary: "One core epic", questions: ["Which shell?"], note: "" }] } }];
+    return route.fulfill({ status: 201, json: { project: planned } });
+  });
+  await page.route("**/api/projects/p-0000000000aa/messages", (route) => {
+    replies.push(route.request().postDataJSON());
+    const row = { ...listed[0], planning: { ...(listed[0].planning as object), state: "queued", reason: "the owner replied",
+      messages: [...((listed[0].planning as { messages: unknown[] }).messages), { role: "owner", text: "bash", at }] } };
+    listed = [row];
+    return route.fulfill({ status: 202, json: { project: row } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await page.getByRole("button", { name: "New project" }).click();
+  const form = page.getByTestId("start-project");
+  await form.getByRole("radio", { name: "Spec or concept" }).check();
+  await expect(form.getByLabel("Epic w-2")).toHaveCount(0);
+  await expect(form.getByLabel("Wait for plan approval")).toBeChecked();
+  await form.getByLabel("Your concept").fill("A calculator with a CLI");
+  await form.getByLabel("Agent").selectOption("claude");
+  await form.getByRole("button", { name: "Start planning" }).click();
+  await expect(form).toHaveCount(0);
+  expect(posted).toEqual([{ repo: "yalt/watchtower", agent: "claude", kind: "concept", text: "A calculator with a CLI",
+    past_usage_gate: "inherit", approval: true }]);
+  const planning = page.getByTestId("planning");
+  await expect(planning.getByTestId("planning-state")).toContainText("the agent is working");
+  // The next read of the list shows the finished turn: the question, the spec and the breakdown.
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await expect(planning.getByTestId("planning-questions")).toContainText("Which shell?");
+  await expect(planning.getByTestId("planning-state")).toContainText("waiting on you");
+  await expect(planning.getByTestId("planning-spec")).toContainText("The spec it wrote");
+  const epic = planning.getByTestId("breakdown-epic");
+  await expect(epic).toContainText("Calculator core");
+  await expect(epic.getByTestId("bead-node")).toHaveCount(2);
+  await expect(epic.locator('[data-bead-id="parse"]')).toHaveAttribute("data-state", "planned");
+  await expect(epic.getByTestId("bead-edge")).toHaveCount(1);
+  await expect(page.getByTestId("epic-lane")).toHaveCount(0);  // a plan, not the repository's epics
+  await expect(page.getByTestId("project").getByLabel("Hand off p-0000000000aa")).toHaveCount(0);
+  await planning.getByLabel("Reply to the planner").fill("bash");
+  await planning.getByRole("button", { name: "Send" }).click();
+  expect(replies).toEqual([{ text: "bash" }]);
+  await expect(planning.locator('[data-role="owner"]')).toHaveText("bash");
+  await expect(planning.getByTestId("planning-state")).toContainText("the agent is working");
+});

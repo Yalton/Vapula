@@ -1411,7 +1411,9 @@ class ProjectStartApiTests(unittest.TestCase):
                              ("POST", "/api/projects/p-000000000000/cancel"),
                              ("POST", "/api/projects/p-000000000000/release"),
                              ("POST", "/api/projects/p-000000000000/handoff"),
-                             ("PUT", "/api/projects/p-000000000000/usage-gate")):
+                             ("PUT", "/api/projects/p-000000000000/usage-gate"),
+                             ("POST", "/api/projects/plan"),
+                             ("POST", "/api/projects/p-000000000000/messages")):
             with self.subTest(path=path):
                 self.assertEqual(self.call(method, path, {}, auth=False)[0], 401)
         status, _, _ = self.app.handle("POST", "/api/projects", {"Cookie": self.cookie, "Content-Type": "text/plain"},
@@ -1639,6 +1641,81 @@ class ProjectStartApiTests(unittest.TestCase):
         self.assertEqual(self.labels["w-1"], [])  # the hand-off's pin is Vapula's too
         self.assertEqual(self.json("POST", f"/api/projects/{project_id}/handoff", {"agent": "claude"})[0], 409)
         self.assertEqual(self.json("POST", "/api/projects/p-000000000000/handoff", {"agent": "claude"})[0], 404)
+
+    def plan(self, **body):
+        return self.json("POST", "/api/projects/plan", {"repo": "o/r", "agent": "claude", "kind": "concept",
+                                                        "text": "A calculator", **body})
+
+    def test_a_spec_or_concept_starts_a_planning_chat_on_the_projects_agent(self):
+        status, body = self.plan(past_usage_gate="on", approval=True)
+        self.assertEqual(status, 201, body)
+        project = body["project"]
+        self.assertEqual({k: project[k] for k in ("repo", "database", "epics", "agent", "past_gate", "source", "state",
+                                                  "needs_approval", "brief", "breakdown")},
+                         {"repo": "o/r", "database": "watch", "epics": [], "agent": "claude", "past_gate": "on",
+                          "source": "concept", "state": "planning", "needs_approval": True, "brief": "A calculator",
+                          "breakdown": None})
+        thread = self.store.thread(project["planning_thread"])
+        self.assertEqual((thread["contact"], thread["past_gate"], thread["project_id"], thread["state"]),
+                         ("claude", "on", project["id"], "queued"))
+        self.assertEqual(project["planning"]["state"], "queued")
+        self.assertTrue(self.wake.is_set())
+        self.assertEqual((self.writes, self.queued), ([], []))  # no bead and no label is written while planning
+
+    def test_a_plan_needs_a_kind_text_and_live_agent(self):
+        for body, field in (({"kind": "beads"}, "kind"), ({"text": ""}, "text"), ({"text": "x" * 20001}, "text"),
+                            ({"text": 3}, "text"), ({"agent": "codex"}, "agent"), ({"approval": "yes"}, "approval"),
+                            ({"repo": "nope"}, "repo")):
+            with self.subTest(body=body):
+                status, reply = self.plan(**body)
+                self.assertEqual((status, reply.get("field")), (400, field), reply)
+        self.engine.git.settings.return_value = {}
+        self.assertEqual(self.plan()[1].get("field"), "repo")
+        self.assertEqual(self.store.projects(), [])
+
+    def test_the_owner_answers_in_the_projects_chat(self):
+        project = self.plan()[1]["project"]
+        self.wake.clear()
+        status, reply = self.json("POST", f"/api/projects/{project['id']}/messages", {"text": "bash"})
+        self.assertEqual(status, 202, reply)
+        self.engine.post_message.assert_called_once_with(project["planning_thread"], "bash")
+        self.assertTrue(self.wake.is_set())
+        self.engine.post_message.side_effect = ValueError("message must be 1-8000 characters")
+        self.assertEqual(self.json("POST", f"/api/projects/{project['id']}/messages", {"text": ""})[0], 400)
+        # Only a planning project has a chat.
+        active = self.start()[1]["project"]
+        self.assertEqual(self.json("POST", f"/api/projects/{active['id']}/messages", {"text": "x"})[0], 409)
+        self.assertEqual(self.json("POST", "/api/projects/p-000000000000/messages", {"text": "x"})[0], 404)
+
+    def test_the_chat_shows_owner_messages_and_planner_replies_in_order(self):
+        project = self.plan()[1]["project"]
+        self.store.record_project_plan(project["id"], breakdown={"summary": "One part", "questions": ["Which shell?"],
+                                                                 "epics": []}, spec="# Calc", note="", turn=1)
+        self.store.add_message(project["planning_thread"], "bash")
+        self.store.set_state(project["planning_thread"], "planned", "the planner has questions for you")
+        _, body = self.json("GET", f"/api/projects/{project['id']}")
+        planning = body["project"]["planning"]
+        self.assertEqual((planning["state"], planning["reason"]), ("planned", "the planner has questions for you"))
+        self.assertEqual([(m["role"], m.get("text") or m.get("summary")) for m in planning["messages"]],
+                         [("planner", "One part"), ("owner", "bash")])
+        self.assertEqual(body["project"]["spec"], "# Calc")
+
+    def test_releasing_a_planning_project_stops_its_chat_at_once(self):
+        project = self.plan()[1]["project"]
+        status, body = self.json("POST", f"/api/projects/{project['id']}/release", {})
+        self.assertEqual((status, body["project"]["state"]), (200, "released"))
+        self.engine.stop.assert_called_once_with(project["planning_thread"])
+        self.assertEqual(self.queued, [])
+        self.assertEqual(self.json("POST", f"/api/projects/{project['id']}/messages", {"text": "x"})[0], 409)
+
+    def test_a_planning_projects_usage_gate_is_its_chats(self):
+        project = self.plan()[1]["project"]
+        status, body = self.json("PUT", f"/api/projects/{project['id']}/usage-gate", {"past_usage_gate": "off"})
+        self.assertEqual((status, body["project"]["past_gate"]), (200, "off"))
+        self.assertEqual(self.store.thread(project["planning_thread"])["past_gate"], "off")
+        self.assertEqual(self.queued, [])  # no labels: it has no epics yet
+        self.assertEqual(self.json("POST", f"/api/projects/{project['id']}/labels", {})[0], 409)
+        self.assertEqual(self.json("POST", f"/api/projects/{project['id']}/handoff", {"agent": "local"})[0], 409)
 
     def test_a_project_reads_its_own_epics_live(self):
         _, body = self.start(epics=["w-1"])

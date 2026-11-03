@@ -28,7 +28,7 @@ export type RepoBeads = {
 };
 /** One bead of a project lane (GET /api/projects/repo). state drives its colour. */
 export type ProjectBeadState = "epic" | "done" | "in-progress" | "usage-wait" | "needs-owner" | "failed"
-  | "blocked" | "deferred" | "ready" | "held";
+  | "blocked" | "deferred" | "ready" | "held" | "planned";
 export type ProjectBead = {
   id: string; title: string; status: string; issue_type: string; priority: number | null; assignee: string | null;
   labels: string[]; parent: string | null; epic: string; depends_on: string[];
@@ -65,9 +65,22 @@ export type Project = {
    * writing: a label write is queued or running. */
   writing: boolean;
   created_at: string; updated_at: string;
+  /** A project planned from a spec or concept (source "spec" or "concept", state "planning"): the owner's text,
+   * the spec a concept's planner wrote, the last valid breakdown, and its planning chat. */
+  brief?: string; spec?: string; breakdown?: Breakdown | null; planning_thread?: string;
+  planning?: PlanningChat | null;
   /** Live, from the cached beads read; null while the beads server cannot be read. */
   run?: { state: ProjectRunState; usage_wait_until: string | null; needs_owner: number } | null;
 };
+export type BreakdownBead = { key: string; title: string; description: string; acceptance: string; priority: number;
+  depends_on: string[] };
+export type BreakdownEpic = { key: string; title: string; description: string; children: BreakdownBead[] };
+export type Breakdown = { summary: string; questions: string[]; epics: BreakdownEpic[] };
+/** One line of a planning chat: the owner's message, or the planner's reply to one turn. */
+export type PlanningMessage = { role: "owner"; text: string; at: string }
+  | { role: "planner"; turn: number; at: string; summary: string; questions: string[]; note: string };
+/** state is the planning thread's: queued, planning, planned (waiting on the owner), usage-wait, stalled, stopped. */
+export type PlanningChat = { thread_id: string; state: string; reason: string; resume_at: string; messages: PlanningMessage[] };
 export type ProjectPin = { id: string; epic: string; agent: string | null; team: string | null };
 export type ProjectEpicPin = { epic: string; agent: string };
 export type ProjectStartReply = { project: Project; replaced: ProjectEpicPin[]; other_pins: ProjectPin[] };
@@ -253,6 +266,10 @@ export const api = {
   projects: (repo: string) => call<{ projects: Project[] }>(`/api/projects?repo=${encodeURIComponent(repo)}`),
   startProject: (body: { repo: string; epics: string[]; agent: string; past_usage_gate: ProjectUsageGate; replace?: boolean }) =>
     call<ProjectStartReply>("/api/projects", { method: "POST", body: JSON.stringify(body) }),
+  planProject: (body: { repo: string; agent: string; kind: "spec" | "concept"; text: string; past_usage_gate: ProjectUsageGate;
+    approval: boolean }) => call<{ project: Project }>("/api/projects/plan", { method: "POST", body: JSON.stringify(body) }),
+  sendProjectMessage: (id: string, text: string) => call<{ project: Project }>(
+    `/api/projects/${encodeURIComponent(id)}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
   retryProjectLabels: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/labels`,
     { method: "POST", body: "{}" }),
   setProjectUsageGate: (id: string, value: ProjectUsageGate) => call<{ project: Project }>(

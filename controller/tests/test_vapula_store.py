@@ -1278,6 +1278,48 @@ INSERT INTO project_epics (project_id, database_name, epic_id, position, wrote_a
         self.assertTrue(upgraded.create_project(repo="o/r", database="watch", epics=["w-2"], agent="claude",
                                                 past_gate="inherit")["unhold_pending"])
 
+    def test_a_planned_project_starts_with_its_planning_chat(self):
+        row = self.store.create_planning_project(repo="o/r", database="watch", agent="claude", past_gate="on",
+                                                 needs_approval=True, kind="concept", brief="A calculator")
+        self.assertEqual({k: row[k] for k in ("source", "state", "epics", "brief", "spec", "breakdown",
+                                              "plan_replies", "needs_approval", "past_gate")},
+                         {"source": "concept", "state": "planning", "epics": [], "brief": "A calculator",
+                          "spec": "", "breakdown": None, "plan_replies": [], "needs_approval": True,
+                          "past_gate": "on"})
+        thread = self.store.thread(row["planning_thread"])
+        self.assertEqual({k: thread[k] for k in ("kind", "contact", "repo", "instruction", "state", "past_gate",
+                                                 "project_id")},
+                         {"kind": "direct", "contact": "claude", "repo": "o/r", "instruction": "A calculator",
+                          "state": "queued", "past_gate": "on", "project_id": row["id"]})
+        with self.assertRaises(ValueError):
+            self.store.create_planning_project(repo="o/r", database="watch", agent="claude", past_gate="inherit",
+                                               needs_approval=False, kind="beads", brief="x")
+
+    def test_each_planning_turn_is_recorded_and_a_refused_breakdown_keeps_the_last_good_one(self):
+        row = self.store.create_planning_project(repo="o/r", database="watch", agent="claude",
+                                                 past_gate="inherit", needs_approval=False, kind="concept",
+                                                 brief="A calculator")
+        good = {"summary": "s", "questions": ["Which UI?"], "epics": []}
+        self.assertTrue(self.store.record_project_plan(row["id"], breakdown=good, spec="# Spec", note="", turn=1))
+        self.store.record_project_plan(row["id"], breakdown=None, spec=None, note="refused: loop", turn=2)
+        got = self.store.project(row["id"])
+        self.assertEqual((got["breakdown"], got["spec"]), (good, "# Spec"))
+        self.assertEqual([(r["turn"], r["summary"], r["questions"], r["note"]) for r in got["plan_replies"]],
+                         [(1, "s", ["Which UI?"], ""), (2, "", [], "refused: loop")])
+        self.assertTrue(all(r["at"] for r in got["plan_replies"]))
+        # A turn finishing after the project was released records nothing.
+        self.store.release_project(row["id"])
+        self.assertFalse(self.store.record_project_plan(row["id"], breakdown=good, spec=None, note="", turn=3))
+
+    def test_a_planning_project_releases_at_once_and_its_gate_follows_the_chat(self):
+        row = self.store.create_planning_project(repo="o/r", database="watch", agent="claude",
+                                                 past_gate="inherit", needs_approval=False, kind="spec", brief="b")
+        self.assertTrue(self.store.set_project_past_gate(row["id"], "off"))
+        self.assertEqual(self.store.thread(row["planning_thread"])["past_gate"], "off")
+        self.assertEqual(self.store.project(row["id"])["labels"], "pending")
+        self.assertEqual(self.store.release_project(row["id"])["state"], "released")
+        self.assertFalse(self.store.set_project_past_gate(row["id"], "on"))
+
     def test_what_a_write_added_is_recorded_per_epic(self):
         row = self.create(["w-1", "w-2"], replace={"w-2": "local"})
         self.store.record_project_epic_labels(row["id"], {"w-1": {"agent": True, "usage": "usage:gated"}})
