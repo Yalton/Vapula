@@ -55,6 +55,19 @@ class MessengerClientTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def test_a_caller_may_wait_less_than_the_default(self):
+        # vap-ec0r.6 review: track record reporting waits at most a few seconds on Vapula.
+        seen = []
+        real = vapula_client.urllib.request.urlopen
+
+        def urlopen(request, timeout):
+            seen.append(timeout)
+            return real(request, timeout=timeout)
+        with patch.object(vapula_client.urllib.request, "urlopen", side_effect=urlopen):
+            vapula_client.call("GET", "/api/v1/track-record")
+            vapula_client.call("GET", "/api/v1/track-record", timeout=5)
+        self.assertEqual(seen, [vapula_client.TIMEOUT, 5])
+
     def create(self, ref="fleet-vap-reporting-1", **overrides):
         args = {"repo": "yalt/lab", "instruction": "Work these beads.", "team": SAMPLE["team"],
                 "standing_team_id": "reporting", "client_ref": ref, **overrides}
