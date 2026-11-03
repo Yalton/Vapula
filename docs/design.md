@@ -184,6 +184,84 @@ and any required live proof before publication. Reviewer and repair launches
 are retained across scanner restarts, so recovery does not silently skip the
 review gate.
 
+## Track record
+
+Before auto-merge is widened, there has to be a record of how the owner
+treats what the fleet opens. For every pull request the fleet or Vapula opens,
+Vapula keeps one row (`fleet_pulls` in its SQLite store): repository, source
+(`fleet-bead`, `fleet-issue`, `vapula-direct`, `vapula-team`), review risk,
+tier (`local` or `frontier`), model and agent, lines changed, whether evidence
+was attached, the last commit the fleet pushed, and, once it closes, its
+outcome and time to merge. The job API serves a read-only summary per risk,
+tier and model (`GET /api/v1/track-record`, see `controller/docs/job-api.md`);
+Settings shows it under Track record.
+
+**Where the records live: Vapula's store, not bead metadata.** Both producers
+can reach it: Vapula writes in-process, the scanner through the job API it
+already uses for team handoff. It aggregates with one query, and the summary
+is served by the same process. Bead metadata exists only for scanner work, is
+cleared or rewritten on requeue, and summarising it would mean listing every
+bead on the Dolt server.
+
+**How outcomes are collected: the scanner's merged-pull reconcile pass, not
+webhooks.** That pass already lists each known repository's 50 newest closed
+pull requests. After it, the scanner asks Vapula which of those are settled
+and which Vapula opened and waits on, attributes the rest to its own beads
+(the bead's candidate branch must be the pull request's head branch, and a
+recorded completion PR must be this one), and reports each new one once. It
+also lists repositories where only Vapula has open rows. Each pull request
+costs one reviews request, plus a commits request when its head moved and a
+timeline request when it closed unmerged, the first time only; a settled row
+is never rewritten. Vapula down, or refusing the scanner's token, skips
+reporting until the next scan and never fails one.
+
+**How "merged after owner commits" is detected: the head at merge against
+the last commit the fleet pushed.** The fleet auto-merges green pull requests
+itself, so who pressed merge says nothing. Author identity is not usable
+either: workers commit as whatever identity the worker image carries, which
+Gitea may not map to the bot. Vapula records the exact commit it pushed (a
+direct job's verified commit, a piece's `commit_sha`); the scanner's bead
+records `candidate_commit`. When the head at merge equals that commit, the
+pull request merged unchanged without a further request. Otherwise the
+scanner lists the pull request's commits: commits after the fleet's one that
+are merge commits only bring the base in (Gitea's update-branch), anything
+else is someone's change, and a head that no longer contains the fleet's
+commit was rewritten by someone else. Two scanner paths take a head they
+did not push as the candidate (a paused CI fix whose pull request turned green
+again, and a verified refreshed maintenance head); they record `adopted_head`
+and `adopted_from`, so the record still measures from the fleet's own push. A
+worker that builds a new commit on top of an owner's commit would hide it; no
+fleet flow is known to do that.
+
+Outcomes, first match wins: `merged_owner_commits`; `changes_requested`
+(a REQUEST_CHANGES review by anyone but the bot or the pull request's author,
+then merged, or withdrawn by the fleet); `merged_unchanged`; `closed_unmerged`
+(the last close event in the timeline is not the fleet's); `withdrawn` (the
+fleet closed its own pull request: a rebuild, a stuck piece, a lost claim).
+Withdrawn ones are counted but left out of the unchanged rate, since the owner
+did not decide them. "The fleet" is the scanner's bot and the pull request's
+author, so a Vapula with its own Gitea account counts as fleet too. Risk comes
+from the `risk:*` label at close, falling back to Vapula's note, else
+`unrated`.
+
+Writing reports needs the client grant `may_report_outcomes` (off by default):
+an agent holding an ordinary job API token must not be able to inflate the
+record. The owner grants it once to the scanner's client, by adding
+`"may_report_outcomes": true` to that client in Vapula's `config.json` and
+restarting Vapula (`python3 -m vapula.apitoken <client> --may-report-outcomes`
+does the same but also replaces the token). Until then the scanner logs one
+line per scan and records nothing. Reading the summary needs no grant.
+
+Compatibility: `fleet_pulls` is a new table and the grant a new optional key,
+so an older controller ignores both. There is no backfill beyond what is
+cheap: the first scan records whatever scanner work is still among each
+repository's 50 newest closed pull requests and still attributable to its
+bead (risk `unrated` before vap-ec0r.5, model unknown before this change).
+Vapula's earlier pull requests have no row and are skipped. Not yet recorded:
+the team review pull request (integration into the default branch), whose
+head moves with every other fleet merge into integration, so the comparison
+above does not hold for it; its pieces are recorded individually.
+
 ## Concurrency is bounded by the backend, not the design
 
 **A local model server serves a fixed number of requests at once.** A

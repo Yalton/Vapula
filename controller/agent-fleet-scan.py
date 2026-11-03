@@ -1339,7 +1339,7 @@ def settle_resumed_ci_fixes(repos, token):
                   file=sys.stderr)
             continue
         set_phase(bead, PHASE_AWAITING_CI, candidate_commit=head, capacity_wait_reason="",
-                  publication_state="pr-created")
+                  publication_state="pr-created", **adopted_head(metadata, head))
         print(f"  {work_name(metadata)}: pull request #{metadata['ci_pull']} no longer fails CI; "
               "the paused fix is not needed, waiting for CI")
 
@@ -1980,7 +1980,7 @@ def accept_refreshed_head(repo, number, bead, head, detail, token, **fields):
                                     (current.get("base") or {}).get("ref") or "")["body"]
         if body != (current.get("body") or ""):
             gitea(f"/repos/{repo}/pulls/{number}", token, "PATCH", {"body": body})
-    beads.set_metadata(bead["id"], candidate_commit=head,
+    beads.set_metadata(bead["id"], candidate_commit=head, **adopted_head(metadata, head),
                        verification_result="passed", maintenance_check=detail or
                        metadata.get("maintenance_check", ""), **fields)
     print(f"  {repo}!{number}: independently verified refreshed head {head[:12]}")
@@ -2942,11 +2942,28 @@ def track_work(repo, pull, cache):
         return None
     if metadata.get("completion_pr") and str(metadata["completion_pr"]) != str(pull.get("number")):
         return None
+    fleet_sha = metadata["candidate_commit"]
+    if metadata.get("adopted_head") == fleet_sha and metadata.get("adopted_from"):
+        fleet_sha = metadata["adopted_from"]
     source = bead_source(metadata)
     return {"source": "fleet-bead" if source else "fleet-issue",
             "work_ref": source[1] if source else f"#{metadata.get('issue')}",
             "tier": metadata.get("worker_tier") or "", "model": metadata.get("worker_model") or "",
-            "agent": metadata.get("worker_agent") or "", "fleet_sha": metadata["candidate_commit"]}
+            "agent": metadata.get("worker_agent") or "", "fleet_sha": fleet_sha}
+
+
+def adopted_head(metadata, head):
+    """Fields recording that the scanner took *head*, which it did not push, as the candidate.
+
+    The track record then still measures from the fleet's own last push, so
+    an owner's commit adopted this way is not mistaken for the fleet's. A
+    newer candidate the fleet pushes leaves adopted_head stale, which ends it.
+    """
+    old = metadata.get("candidate_commit")
+    if not old or old == head:
+        return {}
+    origin = metadata["adopted_from"] if metadata.get("adopted_head") == old and metadata.get("adopted_from") else old
+    return {"adopted_head": head, "adopted_from": origin}
 
 
 def report_pull_outcomes(fetched, bot, token):

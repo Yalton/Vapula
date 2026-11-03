@@ -7165,6 +7165,22 @@ class TrackRecordScanTests(unittest.TestCase):
         self.assertEqual(scan.track_work("o/r", issue, cache)["source"], "fleet-issue")
         self.assertEqual(scan.track_work("o/r", issue, cache)["work_ref"], "#4")
 
+    def test_a_head_the_scanner_adopted_is_measured_from_the_fleets_own_push(self):
+        # A CI resume or a refreshed maintenance head makes someone else's head the candidate.
+        meta = {"candidate_branch": "bead/vap-1", "candidate_commit": "c1"}
+        meta.update(scan.adopted_head(meta, "o1"))
+        self.assertEqual((meta["adopted_head"], meta["adopted_from"]), ("o1", "c1"))
+        meta["candidate_commit"] = "o1"
+        meta.update(scan.adopted_head(meta, "o2"))  # adopted twice: still the fleet's push
+        meta["candidate_commit"] = "o2"
+        self.assertEqual(meta["adopted_from"], "c1")
+        cache = {"index": {"bead-o/r#vap-1": mirror(**meta)}}
+        self.assertEqual(scan.track_work("o/r", self.bead_pull(sha="o2"), cache)["fleet_sha"], "c1")
+        meta["candidate_commit"] = "c3"  # the fleet pushed a new candidate since
+        cache = {"index": {"bead-o/r#vap-1": mirror(**meta)}}
+        self.assertEqual(scan.track_work("o/r", self.bead_pull(sha="c3"), cache)["fleet_sha"], "c3")
+        self.assertEqual(scan.adopted_head({"candidate_commit": "c1"}, "c1"), {})
+
     def test_an_unreachable_vapula_never_fails_the_pass(self):
         with patch.object(scan.pull_outcomes, "waiting_repos",
                           side_effect=scan.vapula_client.Unavailable("no token")), \
