@@ -657,6 +657,11 @@ class ReviewTests(Planned):
         self.assertEqual((kwargs["head"], kwargs["base"]), (f"team/{self.job}-p1", "integration"))
         self.assertTrue(kwargs["body"].startswith("**Risk: high**"))
         self.git.set_risk_label.assert_called_with("o/r", 1, "high")
+        noted = self.store.fleet_pull("o/r", 1)  # vap-ec0r.6
+        self.assertEqual((noted["source"], noted["work_ref"], noted["risk"], noted["fleet_sha"]),
+                         ("vapula-team", f"{self.job} p1", "high", p["commit_sha"]))
+        builder = self.eng.team._attempts(self.thread(), "builder", "p1")[-1]
+        self.assertEqual((noted["model"], noted["agent"]), (builder["model"], builder["agent"]))
 
     def test_changes_go_back_to_a_builder_with_the_notes_then_stick_after_two_rounds(self):
         self.built()

@@ -94,6 +94,11 @@ class PublicationReviewTests(unittest.TestCase):
         self.assertIn(engine.RISK_PENDING, body)  # the scanner waits until the label lands
         self.git.set_risk_label.assert_called_once_with("o/r", 4, "low")
         self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
+        # vap-ec0r.6: the track record notes the pull request with what the fleet pushed.
+        noted = self.store.fleet_pull("o/r", 4)
+        self.assertEqual((noted["source"], noted["work_ref"], noted["risk"], noted["tier"], noted["model"],
+                          noted["agent"], noted["fleet_sha"], noted["outcome"]),
+                         ("vapula-direct", self.tid, "low", "local", "chosen-model", "local", self.head, ""))
 
     def test_changes_get_one_verified_repair_then_final_changes_publish(self):
         resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")

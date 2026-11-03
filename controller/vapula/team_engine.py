@@ -20,7 +20,8 @@ from pathlib import Path
 from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
 from fleet.opencode_config import team_mcp_url
 from vapula import capacity as capacity_gate, engine as base, workflow_lifecycle
-from vapula import lead, pieces, plan, review, spec_uploads, team as team_rules, team_messages, team_prompts
+from vapula import (lead, pieces, plan, review, spec_uploads, team as team_rules, team_messages, team_prompts,
+                    track_record)
 from vapula.gitea import RISK_PENDING
 from vapula.store import FINAL, Store, agent_address, hash_team_token, now
 
@@ -1854,6 +1855,11 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 self.e.git.request(f"/repos/{p['repo']}/pulls/{pull['number']}", "PATCH",
                                    {"body": updated_body})
         self.e.git.set_risk_label(p["repo"], pull["number"], risk)
+        builder = (self._attempts(job, "builder", p["id"]) or [{}])[-1]
+        self.store.note_fleet_pull(p["repo"], pull["number"], source="vapula-team", work_ref=f"{job['id']} {p['id']}",
+                                   risk=risk, tier=track_record.fleet_tier(builder.get("provider")),
+                                   model=builder.get("model") or "", agent=builder.get("agent") or "",
+                                   fleet_sha=p["commit_sha"])
         url = pull.get("html_url") or ""
         self.store.update_piece(job["id"], p["id"], state="awaiting-ci", pr_number=pull["number"], pr_url=url)
         self.store.record_pull(job["id"], 0, pull["number"], url, repo=p["repo"])

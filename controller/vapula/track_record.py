@@ -30,6 +30,11 @@ TEXT_LIMIT = 200
 REPORTS_LIMIT = 100  # per request; the scanner's closed-pull page holds 50
 
 
+def fleet_tier(provider):
+    """The public tier of a worker's provider, as the scanner's view records it: local or frontier."""
+    return "local" if (provider or "local") == "local" else "frontier"
+
+
 def _bool(report, key):
     value = report.get(key, False)
     if not isinstance(value, bool):
