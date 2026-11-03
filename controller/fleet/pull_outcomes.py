@@ -4,7 +4,7 @@ The merged-pull reconcile pass already lists each repository's newest closed
 pull requests. This asks Vapula which of them it still waits to hear about
 (those it opened) and which are settled, attributes the rest to the scanner's
 own beads through *work_for*, and reports the facts only Gitea knows: merged
-or not, whether anyone pushed after the fleet's last commit, whether anyone
+or not, whether the pull request carries a commit the fleet did not push, whether anyone
 but the fleet asked for changes, and who closed it. Each pull request costs
 Gitea requests once, when it is first reported; Vapula never rewrites a
 settled one. Outcomes are named in vapula/track_record.py.
@@ -21,6 +21,10 @@ from vapula.gitea import RISK_LABEL_COLORS, WORKER_EVIDENCE_START
 E2E_EVIDENCE = re.compile(r"^E2E (passed|failed);", re.MULTILINE)
 SCANNER_FIELDS = ("source", "work_ref", "tier", "model", "agent", "fleet_sha")
 TIMELINE_PAGES = 10
+COMMIT_PAGES = 10
+SCAN_BUDGET = 20  # pull requests looked up in Gitea per scan; the rest wait for the next one
+TEXT_LIMIT = 200  # vapula/track_record.py's limit on each text field
+REPORT_TIMEOUT = 5  # seconds; reporting waits on Vapula less than a job submission would
 
 
 def risk(pull):
@@ -29,20 +33,38 @@ def risk(pull):
     return next((level for level in RISK_LABEL_COLORS if f"risk:{level}" in names), "unrated")
 
 
-def owner_commits(repo, pull, fleet_sha, gitea, token):
-    """Whether someone else's commit followed the fleet's last push.
+def pull_commits(repo, number, gitea, token):
+    """Every commit Gitea lists for the pull request, page by page (Gitea caps a page at 50)."""
+    commits = []
+    for page in range(1, COMMIT_PAGES + 1):
+        batch = gitea(f"/repos/{repo}/pulls/{number}/commits?limit=50&page={page}&files=false&verification=false",
+                      token) or []
+        commits += batch
+        if len(batch) < 50:
+            break
+    return commits
 
-    A head equal to the fleet's commit settles it without a request. Otherwise
-    the commits after the fleet's one count, except merge commits, which only
-    bring the base branch in (Gitea's "update branch"). A head that no longer
-    contains the fleet's commit was rewritten by someone else.
+
+def owner_commits(repo, pull, fleet_sha, gitea, token, fleet_shas=()):
+    """Whether the pull request carries a commit the fleet did not make.
+
+    *fleet_shas* are every commit the fleet pushed to it. Known, any commit in
+    the pull request outside them counts, except merge commits, which only
+    bring the base branch in (Gitea's "update branch"); the fleet may have
+    pushed on top of someone else's. Unknown (a record from before
+    fleet_shas), only commits after *fleet_sha* count, and a head equal to it
+    settles it without a request. A head that no longer contains the fleet's
+    last commit was rewritten by someone else.
     """
-    if (pull.get("head") or {}).get("sha") == fleet_sha:
+    head = (pull.get("head") or {}).get("sha")
+    if head == fleet_sha and not fleet_shas:
         return False
-    commits = gitea(f"/repos/{repo}/pulls/{pull['number']}/commits?limit=100&files=false&verification=false",
-                    token) or []
+    commits = pull_commits(repo, pull["number"], gitea, token)
     if not any(item.get("sha") == fleet_sha for item in commits):
         return True
+    if fleet_shas:
+        own = set(fleet_shas) | {fleet_sha}
+        return any(len(item.get("parents") or []) < 2 and item.get("sha") not in own for item in commits)
     later, grew = {fleet_sha}, True
     while grew:
         grew = False
@@ -74,16 +96,18 @@ def closed_by_fleet(repo, number, fleet, gitea, token):
     return closer in fleet
 
 
-def report(repo, pull, fleet_sha, bot, gitea, token):
+def report(repo, pull, fleet_sha, bot, gitea, token, fleet_shas=(), outside_head=False):
     """The facts Vapula settles *pull* from. The fleet is the bot and whoever opened the pull request
-    (Vapula may hold its own Gitea account)."""
+    (Vapula may hold its own Gitea account). *outside_head*: the scanner once adopted a head it did not
+    push, so someone else's commit is in the pull request whatever its head is now."""
     number = pull["number"]
     fleet = {bot, (pull.get("user") or {}).get("login")} - {None, ""}
     merged = bool(pull.get("merged") or pull.get("has_merged"))
     additions, deletions = pull.get("additions"), pull.get("deletions")
     body = pull.get("body") or ""
     return {"repo": repo, "number": number, "merged": merged,
-            "owner_commits": merged and owner_commits(repo, pull, fleet_sha, gitea, token),
+            "owner_commits": merged and (outside_head
+                                         or owner_commits(repo, pull, fleet_sha, gitea, token, fleet_shas)),
             "changes_requested": changes_requested(repo, number, fleet, gitea, token),
             "closed_by_fleet": not merged and closed_by_fleet(repo, number, fleet, gitea, token),
             "opened_at": pull.get("created_at") or "",
@@ -94,44 +118,65 @@ def report(repo, pull, fleet_sha, bot, gitea, token):
             "risk": risk(pull)}
 
 
-def collect(repo, pulls, bot, token, *, gitea, work_for, call=vapula_client.call):
+def clean(value):
+    """A text field as Vapula accepts it: printable, trimmed, at most TEXT_LIMIT characters."""
+    return "".join(ch for ch in str(value or "") if ch.isprintable()).strip()[:TEXT_LIMIT]
+
+
+def collect(repo, pulls, bot, token, *, gitea, work_for, call=vapula_client.call, budget=None, rejected=None):
     """Report *repo*'s newly closed fleet pull requests among *pulls*; how many were reported.
 
     *work_for(pull)* is the scanner's own record of a pull request it opened
-    ({source, work_ref, tier, model, agent, fleet_sha}) or None. A Gitea
-    failure skips that pull request until the next scan. vapula_client's
-    Unavailable and Refused propagate: the caller decides how loudly.
+    ({source, work_ref, tier, model, agent, fleet_sha, fleet_shas,
+    owner_commits}) or None. A Gitea failure skips that pull request until
+    the next scan. *budget* ({"left": n}, shared across repositories) caps the
+    pull requests looked up in Gitea this scan. A report Vapula rejects is
+    named in *rejected*; the others are kept. vapula_client's Unavailable and
+    Refused propagate: the caller decides how loudly.
     """
-    known = call("GET", f"/api/v1/track-record/pulls?repo={quote(repo, safe='/')}")[1]
+    budget = budget if budget is not None else {"left": SCAN_BUDGET}
+    known = call("GET", f"/api/v1/track-record/pulls?repo={quote(repo, safe='/')}", timeout=REPORT_TIMEOUT)[1]
     settled = set(known.get("settled") or [])
-    waiting = {int(number): sha for number, sha in (known.get("open") or {}).items()}
+    waiting = {int(number): pushed for number, pushed in (known.get("open") or {}).items()}
     reports = []
     for pull in pulls:
         number = pull.get("number")
         if pull.get("state") != "closed" or not isinstance(number, int) or number in settled:
             continue
-        extra = {}
+        extra, outside = {}, False
         if number in waiting:
-            fleet_sha = waiting[number]
+            pushed = waiting[number] if isinstance(waiting[number], dict) else {"fleet_sha": waiting[number]}
+            fleet_sha, shas = pushed.get("fleet_sha"), pushed.get("fleet_shas") or []
         else:
             if (pull.get("user") or {}).get("login") != bot:
                 continue
             work = work_for(pull)
             if not work or not work.get("fleet_sha"):
                 continue
-            extra = {key: work.get(key) or "" for key in SCANNER_FIELDS}
-            fleet_sha = work["fleet_sha"]
+            extra = {key: clean(work.get(key)) for key in SCANNER_FIELDS}
+            fleet_sha, shas, outside = work["fleet_sha"], work.get("fleet_shas") or [], bool(work.get("owner_commits"))
         if not fleet_sha:
             continue
+        if budget["left"] <= 0:
+            break
+        budget["left"] -= 1
         try:
-            reports.append({**report(repo, pull, fleet_sha, bot, gitea, token), **extra})
+            facts = report(repo, pull, fleet_sha, bot, gitea, token, shas, outside)
+            reports.append({**facts, "opened_at": clean(facts["opened_at"]),
+                            "closed_at": clean(facts["closed_at"]), **extra})
         except Exception as exc:  # noqa: BLE001 - one pull request's facts are retried next scan
             print(f"  {repo}!{number}: track record deferred ({str(exc)[:200]})")
     if reports:
-        call("POST", "/api/v1/track-record/pulls", {"reports": reports})
+        results = call("POST", "/api/v1/track-record/pulls", {"reports": reports}, timeout=REPORT_TIMEOUT)[1]
+        for item, result in zip(reports, (results or {}).get("results") or []):
+            if str(result).startswith("rejected"):
+                message = f"{repo}!{item['number']}: track record {result}"
+                print(f"  {message}")
+                if rejected is not None:
+                    rejected.append(message)
     return len(reports)
 
 
 def waiting_repos(call=vapula_client.call):
     """Repositories where Vapula noted a pull request it has not heard closed."""
-    return call("GET", "/api/v1/track-record/pulls")[1].get("repos") or []
+    return call("GET", "/api/v1/track-record/pulls", timeout=REPORT_TIMEOUT)[1].get("repos") or []

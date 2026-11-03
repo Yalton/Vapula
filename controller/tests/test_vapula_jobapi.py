@@ -779,7 +779,8 @@ class TrackRecordApiTests(unittest.TestCase):
     def test_the_scanner_learns_what_to_report_and_reports_it(self):
         self.store.note_fleet_pull("yalt/lab", 3, source="vapula-direct", fleet_sha="abc")
         status, body = self.call("GET", "/api/v1/track-record/pulls?repo=yalt/lab")
-        self.assertEqual((status, body), (200, {"settled": [], "open": {"3": "abc"}}))
+        self.assertEqual((status, body), (200, {"settled": [], "open": {"3": {"fleet_sha": "abc",
+                                                                            "fleet_shas": ["abc"]}}}))
         self.assertEqual(self.call("GET", "/api/v1/track-record/pulls"), (200, {"repos": ["yalt/lab"]}))
         status, body = self.call("POST", "/api/v1/track-record/pulls", {"reports": [
             self.report(3), self.report(4), self.report(5, source="fleet-bead", fleet_sha="c5")]})
@@ -795,15 +796,20 @@ class TrackRecordApiTests(unittest.TestCase):
             self.assertEqual(status, 403, path)
         self.assertEqual(self.store.track_record()["settled"], 0)
 
-    def test_bad_reports_change_nothing(self):
-        for body in ({"reports": "x"}, {"reports": [self.report(3, risk="huge")]},
+    def test_a_bad_report_is_rejected_alone(self):
+        # vap-ec0r.6 review: one bad report must not hold back the others, scan after scan.
+        for body in ({"reports": "x"},
                      {"reports": [self.report(n, source="fleet-bead", fleet_sha="s") for n in range(1, 102)]}):
             status, _ = self.call("POST", "/api/v1/track-record/pulls", body)
             self.assertEqual(status, 400)
-        status, _ = self.call("POST", "/api/v1/track-record/pulls",
-                              {"reports": [self.report(1, source="fleet-bead", fleet_sha="s"), self.report(2, merged=1)]})
-        self.assertEqual(status, 400)
-        self.assertEqual(self.store.track_record()["settled"], 0)  # validated before any is settled
+        status, body = self.call("POST", "/api/v1/track-record/pulls", {"reports": [
+            self.report(1, source="fleet-bead", fleet_sha="s"), self.report(2, merged=1), "x",
+            self.report(3, risk="huge", source="fleet-bead", fleet_sha="s")]})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["results"][0], "recorded")
+        self.assertTrue(all(result.startswith("rejected: ") for result in body["results"][1:]), body)
+        self.assertIn("merged", body["results"][1])
+        self.assertEqual(self.store.track_record()["settled"], 1)
         self.assertEqual(self.call("GET", "/api/v1/track-record/pulls?repo=bad")[0], 400)
 
     def test_any_client_reads_the_summary(self):

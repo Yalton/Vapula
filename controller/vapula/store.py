@@ -1971,28 +1971,40 @@ class Store:
     # -- track record (vap-ec0r.6)
     def note_fleet_pull(self, repo, number, *, source, work_ref="", risk="unrated", tier="", model="",
                         agent="", fleet_sha=""):
-        """Note a pull request Vapula opened, or refresh what it pushed; a settled row stays as it is."""
+        """Note a pull request Vapula opened, or refresh what it pushed; a settled row stays as it is.
+        Every sha noted joins fleet_shas, the commits that are Vapula's own on that pull request."""
         if risk not in track_record.RISKS or source not in track_record.SOURCES:
             raise ValueError("unknown risk or source")
+        repo, number = repo.lower(), int(number)
         with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT outcome, fleet_shas FROM fleet_pulls WHERE repo = ? AND number = ?",
+                             (repo, number)).fetchone()
+            if row is not None and row["outcome"]:
+                return
+            shas = (row["fleet_shas"].split(",") if row is not None and row["fleet_shas"] else [])
+            shas += [fleet_sha] if fleet_sha and fleet_sha not in shas else []
             db.execute("INSERT INTO fleet_pulls (repo, number, source, work_ref, risk, tier, model, agent, "
-                       "fleet_sha, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                       "fleet_sha, fleet_shas, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                        "ON CONFLICT (repo, number) DO UPDATE SET source = excluded.source, "
                        "work_ref = excluded.work_ref, risk = excluded.risk, tier = excluded.tier, "
-                       "model = excluded.model, agent = excluded.agent, fleet_sha = excluded.fleet_sha "
-                       "WHERE outcome = ''",
-                       (repo.lower(), int(number), source, work_ref, risk, tier, model, agent, fleet_sha, now()))
+                       "model = excluded.model, agent = excluded.agent, fleet_sha = excluded.fleet_sha, "
+                       "fleet_shas = excluded.fleet_shas",
+                       (repo, number, source, work_ref, risk, tier, model, agent, fleet_sha, ",".join(shas), now()))
 
     def fleet_pull(self, repo, number):
         rows = self._rows("SELECT * FROM fleet_pulls WHERE repo = ? AND number = ?", (repo.lower(), int(number)))
         return rows[0] if rows else None
 
     def fleet_pulls_to_settle(self, repo):
-        """{settled: numbers no report changes, open: {number: fleet_sha} Vapula waits to hear about}."""
-        rows = self._rows("SELECT number, outcome, fleet_sha FROM fleet_pulls WHERE repo = ? ORDER BY number",
-                          (repo.lower(),))
+        """{settled: numbers no report changes, open: {number: {fleet_sha, fleet_shas}} Vapula waits to
+        hear about, with its last push and every sha it pushed}."""
+        rows = self._rows("SELECT number, outcome, fleet_sha, fleet_shas FROM fleet_pulls WHERE repo = ? "
+                          "ORDER BY number", (repo.lower(),))
         return {"settled": [row["number"] for row in rows if row["outcome"]],
-                "open": {row["number"]: row["fleet_sha"] for row in rows if not row["outcome"]}}
+                "open": {row["number"]: {"fleet_sha": row["fleet_sha"],
+                                         "fleet_shas": [sha for sha in row["fleet_shas"].split(",") if sha]}
+                         for row in rows if not row["outcome"]}}
 
     def fleet_pull_repos_open(self):
         return [row["repo"] for row in

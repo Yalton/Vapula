@@ -210,28 +210,53 @@ and which Vapula opened and waits on, attributes the rest to its own beads
 (the bead's candidate branch must be the pull request's head branch, and a
 recorded completion PR must be this one), and reports each new one once. It
 also lists repositories where only Vapula has open rows. Each pull request
-costs one reviews request, plus a commits request when its head moved and a
-timeline request when it closed unmerged, the first time only; a settled row
-is never rewritten. Vapula down, or refusing the scanner's token, skips
-reporting until the next scan and never fails one.
+costs one reviews request, plus the commits (paged, 50 a page) when it merged
+and a timeline request when it closed unmerged, the first time only; a
+settled row is never rewritten. At most 20 pull requests are looked up per
+scan (one budget across repositories); the rest wait for the next scan.
+Reporting waits at most 5 seconds on Vapula. Vapula down skips reporting
+until the next scan and never fails one. Vapula refusing a request (no grant,
+a repository it will not take) raises a controller alert, and the other
+repositories still report. Each report is checked on its own: a report
+Vapula rejects gets `rejected: <reason>` in its slot and a controller alert,
+and the others are kept, so one bad report cannot hold back the rest scan
+after scan. The scanner trims its text fields to what Vapula accepts first.
 
-**How "merged after owner commits" is detected: the head at merge against
-the last commit the fleet pushed.** The fleet auto-merges green pull requests
-itself, so who pressed merge says nothing. Author identity is not usable
-either: workers commit as whatever identity the worker image carries, which
-Gitea may not map to the bot. Vapula records the exact commit it pushed (a
-direct job's verified commit, a piece's `commit_sha`); the scanner's bead
-records `candidate_commit`. When the head at merge equals that commit, the
-pull request merged unchanged without a further request. Otherwise the
-scanner lists the pull request's commits: commits after the fleet's one that
-are merge commits only bring the base in (Gitea's update-branch), anything
-else is someone's change, and a head that no longer contains the fleet's
-commit was rewritten by someone else. Two scanner paths take a head they
-did not push as the candidate (a paused CI fix whose pull request turned green
-again, and a verified refreshed maintenance head); they record `adopted_head`
-and `adopted_from`, so the record still measures from the fleet's own push. A
-worker that builds a new commit on top of an owner's commit would hide it; no
-fleet flow is known to do that.
+**How "merged after owner commits" is detected: the pull request's commits
+against every commit the fleet pushed.** The fleet auto-merges green pull
+requests itself, so who pressed merge says nothing. Author identity is not
+usable either: workers commit as whatever identity the worker image carries,
+which Gitea may not map to the bot. So the fleet records the shas it pushed:
+Vapula keeps `fleet_shas` on its row (every commit it noted for that pull
+request: a direct job's verified commit, a piece's `commit_sha`), and the
+scanner's bead keeps `fleet_shas`, extended each time `set_phase` stores a new
+`candidate_commit` that is not an adopted head. At settle time the scanner
+lists the pull request's commits: a non-merge commit outside the fleet's shas
+is someone's change, merge commits only bring the base in (Gitea's
+update-branch), and a pull request that no longer contains the fleet's last
+commit was rewritten by someone else. Comparing only the head with the fleet's
+last commit is not enough: fleet C1, owner X, then a CI fix C2 built on X
+leaves the fleet's own commit at the head.
+
+Some scanner paths take a head they did not push as the candidate (a paused CI
+fix whose pull request turned green again, a verified refreshed maintenance
+head, and a return to the head a merge conflict was found on when the fleet
+did not push it). They record `adopted_head` and `adopted_from`, and set
+`outside_head=yes`, which is never cleared: the pull request then counts as
+`merged_owner_commits` whatever the fleet pushes on top later, without a
+commits request. A bead from before `fleet_shas` starts the list with its
+current candidate unless it had adopted it; where no list exists at all (the
+first scan's backfill), the old rule applies: only commits after the fleet's
+last one count, and a head equal to it settles without a request.
+
+Known edge cases. Gitea's "update branch by rebase" rewrites the fleet's
+commits to new shas, so the pull request counts as `merged_owner_commits`
+although nobody changed the work; update-branch by merge is fine. A merge
+commit counts as base refresh whoever made it, so an owner who resolves a
+conflict by merging the base and edits files in that merge is not seen; the
+fleet's own conflict merges are two-parent commits it records anyway. A
+worker that commits inside its workspace against its instructions leaves a
+commit outside `fleet_shas`, counted as someone else's.
 
 Outcomes, first match wins: `merged_owner_commits`; `changes_requested`
 (a REQUEST_CHANGES review by anyone but the bot or the pull request's author,

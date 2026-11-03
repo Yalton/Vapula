@@ -38,7 +38,8 @@ class FakeGitea:
         parts = urlsplit(path)
         number = int(parts.path.split("/")[5])
         if "/commits" in parts.path:
-            return self.commits.get(number, [])
+            page = int(dict(item.split("=") for item in parts.query.split("&")).get("page", 1))
+            return self.commits.get(number, [])[(page - 1) * 50:page * 50]
         if "/reviews" in parts.path:
             return self.reviews.get(number, [])
         if "/timeline" in parts.path:
@@ -56,7 +57,7 @@ class VapulaThroughApp:
         self.app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None,
                               can_write=lambda repo: True)
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, timeout=None):
         status, _, payload = self.app.handle(
             method, path, {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
             json.dumps(body).encode() if body is not None else b"")
@@ -73,9 +74,10 @@ class PullOutcomeTests(unittest.TestCase):
         self.store = Store(Path(self.dir.name) / "m.db")
         self.vapula = VapulaThroughApp(self.store)
 
-    def collect(self, pulls, gitea, work=None):
+    def collect(self, pulls, gitea, work=None, **options):
         return pull_outcomes.collect("o/r", pulls, BOT, "token", gitea=gitea,
-                                     work_for=lambda p: (work or {}).get(p["number"]), call=self.vapula.call)
+                                     work_for=lambda p: (work or {}).get(p["number"]), call=self.vapula.call,
+                                     **options)
 
     def test_scanner_work_is_recorded_once_with_its_facts(self):
         work = {1: {"source": "fleet-bead", "work_ref": "vap-1", "tier": "local", "model": "qwen",
@@ -140,6 +142,62 @@ class PullOutcomeTests(unittest.TestCase):
             return []
         self.assertEqual(self.collect([pull(11), pull(12)], gitea, work), 1)
         self.assertIsNone(self.store.fleet_pull("o/r", 11))
+
+    def test_an_owner_commit_under_a_later_fleet_push_still_counts(self):
+        # vap-ec0r.6 review: fleet C1, owner X, a CI fix C2 on X; the head is the fleet's own.
+        commits = {13: [{"sha": "c2", "parents": [{"sha": "x1"}]}, {"sha": "x1", "parents": [{"sha": "c1"}]},
+                        {"sha": "c1", "parents": [{"sha": "base"}]}]}
+        work = {13: {"source": "fleet-issue", "fleet_sha": "c2", "fleet_shas": ["c1", "c2"]}}
+        self.collect([pull(13, head="c2")], FakeGitea(commits=commits), work)
+        self.assertEqual(self.store.fleet_pull("o/r", 13)["outcome"], "merged_owner_commits")
+        # Only the fleet's own commits and a base refresh: unchanged.
+        commits[14] = [{"sha": "m1", "parents": [{"sha": "c2"}, {"sha": "main"}]},
+                       *[item for item in commits[13] if item["sha"] != "x1"]]
+        work[14] = {"source": "fleet-issue", "fleet_sha": "m1", "fleet_shas": ["c1", "c2", "m1"]}
+        self.collect([pull(14, head="m1")], FakeGitea(commits=commits), work)
+        self.assertEqual(self.store.fleet_pull("o/r", 14)["outcome"], "merged_unchanged")
+
+    def test_a_head_the_scanner_adopted_counts_without_asking_gitea(self):
+        gitea = FakeGitea()
+        work = {15: {"source": "fleet-issue", "fleet_sha": "c2", "fleet_shas": ["c1", "c2"], "owner_commits": True}}
+        self.collect([pull(15, head="c2")], gitea, work)
+        self.assertEqual(self.store.fleet_pull("o/r", 15)["outcome"], "merged_owner_commits")
+        self.assertFalse(any("/commits" in path for path in gitea.paths))
+
+    def test_vapula_pushes_are_all_its_own(self):
+        self.store.note_fleet_pull("o/r", 16, source="vapula-team", fleet_sha="v1")
+        self.store.note_fleet_pull("o/r", 16, source="vapula-team", fleet_sha="v2")
+        commits = {16: [{"sha": "v2", "parents": [{"sha": "v1"}]}, {"sha": "v1", "parents": [{"sha": "base"}]}]}
+        self.collect([pull(16, head="v2")], FakeGitea(commits=commits))
+        self.assertEqual(self.store.fleet_pull("o/r", 16)["outcome"], "merged_unchanged")
+
+    def test_every_page_of_commits_is_read(self):
+        commits = {17: [*[{"sha": f"c{n}", "parents": [{"sha": "p"}]} for n in range(55)],
+                        {"sha": "o1", "parents": [{"sha": "p"}]}]}
+        work = {17: {"source": "fleet-issue", "fleet_sha": "c0", "fleet_shas": [f"c{n}" for n in range(55)]}}
+        gitea = FakeGitea(commits=commits)
+        self.collect([pull(17, head="c0")], gitea, work)
+        self.assertEqual(self.store.fleet_pull("o/r", 17)["outcome"], "merged_owner_commits")
+        self.assertEqual(sum("/commits" in path for path in gitea.paths), 2)
+
+    def test_the_scanner_cleans_its_fields_and_hears_rejections(self):
+        work = {18: {"source": "fleet-bead", "work_ref": " vap-1\n", "model": "q\x00" + "w" * 300,
+                     "agent": "local", "fleet_sha": "f1"},
+                19: {"source": "fleet-somewhere", "work_ref": "vap-2", "fleet_sha": "f1"}}
+        rejected = []
+        self.assertEqual(self.collect([pull(18), pull(19)], FakeGitea(), work, rejected=rejected), 2)
+        row = self.store.fleet_pull("o/r", 18)
+        self.assertEqual((row["work_ref"], len(row["model"]), row["model"][:2]), ("vap-1", 200, "qw"))
+        self.assertIsNone(self.store.fleet_pull("o/r", 19))
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("o/r!19", rejected[0])
+
+    def test_a_scan_looks_up_at_most_its_budget(self):
+        work = {n: {"source": "fleet-issue", "fleet_sha": "f1"} for n in range(20, 26)}
+        budget = {"left": 4}
+        self.assertEqual(self.collect([pull(n) for n in range(20, 26)], FakeGitea(), work, budget=budget), 4)
+        self.assertEqual(budget["left"], 0)
+        self.assertEqual(self.collect([pull(n) for n in range(20, 26)], FakeGitea(), work, budget={"left": 4}), 2)
 
     def test_repos_vapula_waits_on(self):
         self.store.note_fleet_pull("A/b", 1, source="vapula-direct", fleet_sha="s")

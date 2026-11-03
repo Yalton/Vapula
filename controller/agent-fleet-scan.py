@@ -2949,7 +2949,8 @@ def track_work(repo, pull, cache):
     return {"source": "fleet-bead" if source else "fleet-issue",
             "work_ref": source[1] if source else f"#{metadata.get('issue')}",
             "tier": metadata.get("worker_tier") or "", "model": metadata.get("worker_model") or "",
-            "agent": metadata.get("worker_agent") or "", "fleet_sha": fleet_sha}
+            "agent": metadata.get("worker_agent") or "", "fleet_sha": fleet_sha,
+            "fleet_shas": fleet_shas(metadata), "owner_commits": metadata.get("outside_head") == "yes"}
 
 
 def adopted_head(metadata, head):
@@ -2958,12 +2959,21 @@ def adopted_head(metadata, head):
     The track record then still measures from the fleet's own last push, so
     an owner's commit adopted this way is not mistaken for the fleet's. A
     newer candidate the fleet pushes leaves adopted_head stale, which ends it.
+    outside_head is never cleared: the pull request carries someone else's
+    commit even when the fleet pushes on top of it later. A head the fleet
+    pushed itself (a conflict head it returns to) is no adoption.
     """
     old = metadata.get("candidate_commit")
-    if not old or old == head:
+    if not old or not head or old == head or head in fleet_shas(metadata):
         return {}
     origin = metadata["adopted_from"] if metadata.get("adopted_head") == old and metadata.get("adopted_from") else old
-    return {"adopted_head": head, "adopted_from": origin}
+    return {"adopted_head": head, "adopted_from": origin, "outside_head": "yes"}
+
+
+def conflict_head_adopted(metadata):
+    """adopted_head for a return to the head a conflict was found on, which someone else may have
+    pushed. A bead from before fleet_shas cannot tell, and is taken to have pushed it."""
+    return adopted_head(metadata, metadata.get("conflict_head_sha")) if fleet_shas(metadata) else {}
 
 
 def report_pull_outcomes(fetched, bot, token):
@@ -2971,30 +2981,41 @@ def report_pull_outcomes(fetched, bot, token):
 
     *fetched* holds the closed pull requests the reconcile pass already listed
     per repository; a repository where only Vapula opened pull requests is
-    listed here. Vapula that is down, or that refuses this token
-    (may_report_outcomes not granted), ends reporting until the next scan.
+    listed here. Vapula that is down ends reporting until the next scan. A
+    refusal (no may_report_outcomes grant, a request Vapula will not take) and
+    a report Vapula rejects are raised as controller alerts, since they repeat
+    every scan until someone acts; the other repositories still report.
     """
     try:
         seen = {repo.lower() for repo in fetched}
         repos = sorted(fetched) + [repo for repo in pull_outcomes.waiting_repos() if repo.lower() not in seen]
-    except (vapula_client.Unavailable, vapula_client.Refused) as exc:
+    except vapula_client.Unavailable as exc:
         print(f"  track record: not reported this scan ({exc})", file=sys.stderr)
         return
-    cache = {}
+    except vapula_client.Refused as exc:
+        print(f"  track record: Vapula refused this scan's reports ({exc})", file=sys.stderr)
+        view_registry.record_alert(f"Track record not reported: Vapula refused the scanner ({exc})")
+        return
+    cache, budget, rejected = {}, {"left": pull_outcomes.SCAN_BUDGET}, []
     for repo in repos:
         try:
             pulls = fetched.get(repo)
             if pulls is None:
                 pulls = gitea(f"/repos/{repo}/pulls?state=closed&limit=50", token) or []
-            pull_outcomes.collect(repo, pulls, bot, token, gitea=gitea,
+            pull_outcomes.collect(repo, pulls, bot, token, gitea=gitea, budget=budget, rejected=rejected,
                                   work_for=lambda pull, repo=repo: track_work(repo, pull, cache))
         except ScanTimeout:
             raise
-        except (vapula_client.Unavailable, vapula_client.Refused) as exc:
+        except vapula_client.Unavailable as exc:
             print(f"  track record: not reported this scan ({exc})", file=sys.stderr)
             return
+        except vapula_client.Refused as exc:
+            print(f"  {repo}: track record refused ({exc})", file=sys.stderr)
+            view_registry.record_alert(f"Track record for {repo} refused by Vapula: {exc}")
         except Exception as exc:  # noqa: BLE001 - the record waits; reconciliation must not
             print(f"  {repo}: track record deferred ({one_line(exc, token)})", file=sys.stderr)
+    for message in rejected:
+        view_registry.record_alert(message)
 
 
 def launched_identity(worker):
@@ -5630,7 +5651,29 @@ def set_phase(bead, phase, **fields):
     _PHASE_START_CACHE[bead["id"]] = (bead, phase, started)
     if started:
         fields.setdefault("phase_started_at", started)
+    fields.update(fleet_pushed(metadata, fields))
     beads.set_metadata(bead["id"], phase=phase, **fields)
+
+
+def fleet_pushed(metadata, fields):
+    """fleet_shas extended with a candidate the fleet itself made (vap-ec0r.6).
+
+    A new candidate_commit that is not an adopted head is the fleet's own
+    commit. A bead from before this record starts the list with its current
+    candidate unless the scanner had adopted that one.
+    """
+    sha = fields.get("candidate_commit")
+    old = metadata.get("candidate_commit")
+    if not sha or sha == old or "adopted_head" in fields:
+        return {}
+    shas = fleet_shas(metadata)
+    if not metadata.get("fleet_shas") and old and metadata.get("adopted_head") != old:
+        shas = [old]
+    return {"fleet_shas": ",".join(shas + ([sha] if sha not in shas else []))}
+
+
+def fleet_shas(metadata):
+    return [sha for sha in str(metadata.get("fleet_shas") or "").split(",") if sha]
 
 
 def pull_issue_number(pull):
@@ -7450,7 +7493,8 @@ def resume_repair_stuck(bead):
     if origin == "conflict" and metadata.get("conflict_head_sha"):
         set_phase(bead, PHASE_AWAITING_CI, candidate_commit=metadata["conflict_head_sha"],
                   publication_state="pr-created", conflict_attempts=0, merge_conflict_sha="",
-                  conflict_trusted_workspace="", repair_stuck_reason="", **LIVE_PROOF_CLEARED)
+                  conflict_trusted_workspace="", repair_stuck_reason="", **LIVE_PROOF_CLEARED,
+                  **conflict_head_adopted(metadata))
     elif origin in {"normal", "ci"} and metadata.get("candidate_workspace"):
         set_phase(bead, "verification-failed", publication_state="", repair_stuck_reason="",
                   **{attempts_key(current_tier(bead)): 0}, **LIVE_PROOF_CLEARED)
@@ -8779,7 +8823,7 @@ def _stale_conflict_proof(bead, token):
     if pull.get("mergeable") is not False:
         set_phase(bead, PHASE_AWAITING_CI, candidate_commit=metadata.get("conflict_head_sha"),
                   publication_state="pr-created", conflict_trusted_workspace="",
-                  **LIVE_PROOF_CLEARED)
+                  **LIVE_PROOF_CLEARED, **conflict_head_adopted(metadata))
         print(f"  {work_name(metadata)}: {moved} and no longer conflicts; dropped the proof "
               "and returned it to CI")
         return True

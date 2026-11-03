@@ -7125,7 +7125,7 @@ class TrackRecordScanTests(unittest.TestCase):
             return [pull]
         collected = []
 
-        def collect(repo, pulls, bot, token, *, gitea, work_for):
+        def collect(repo, pulls, bot, token, *, gitea, work_for, budget, rejected):
             collected.append((repo, [p["number"] for p in pulls], work_for(pulls[0])))
             return 1
         index = {"bead-o/r#vap-1": mirror(candidate_branch="bead/vap-1", candidate_commit="c1",
@@ -7141,7 +7141,7 @@ class TrackRecordScanTests(unittest.TestCase):
                 patch.object(scan.pull_outcomes, "collect", side_effect=collect):
             scan.reconcile_known_merges(["o/r"], "bot", "token")
         work = {"source": "fleet-bead", "work_ref": "vap-1", "tier": "local", "model": "qwen", "agent": "local",
-                "fleet_sha": "c1"}
+                "fleet_sha": "c1", "fleet_shas": [], "owner_commits": False}
         self.assertEqual(collected, [("o/r", [7], work), ("v/x", [7], None)])
         # o/r's closed pulls were listed once, by the reconcile pass itself; v/x only for the record.
         self.assertEqual(sum("/repos/o/r/pulls?state=closed" in p for p in fetched), 1)
@@ -7181,20 +7181,82 @@ class TrackRecordScanTests(unittest.TestCase):
         self.assertEqual(scan.track_work("o/r", self.bead_pull(sha="c3"), cache)["fleet_sha"], "c3")
         self.assertEqual(scan.adopted_head({"candidate_commit": "c1"}, "c1"), {})
 
+    def test_the_fleet_remembers_every_candidate_it_made(self):
+        # vap-ec0r.6 review: the shas the fleet pushed tell its commits from anyone else's.
+        def phase(bead, **fields):
+            with patch.object(scan.beads, "set_metadata") as set_metadata:
+                scan.set_phase(bead, "awaiting-ci", **fields)
+            return set_metadata.call_args.kwargs
+        self.assertEqual(phase(mirror(candidate_commit="c1", fleet_shas="c1"), candidate_commit="c2")["fleet_shas"],
+                         "c1,c2")
+        # A bead from before the record: its candidate was the fleet's own.
+        self.assertEqual(phase(mirror(candidate_commit="c1"), candidate_commit="c2")["fleet_shas"], "c1,c2")
+        self.assertEqual(phase(mirror(candidate_commit="o1", adopted_head="o1", adopted_from="c1"),
+                               candidate_commit="c2")["fleet_shas"], "c2")
+        self.assertNotIn("fleet_shas", phase(mirror(candidate_commit="c1", fleet_shas="c1"), candidate_commit="c1"))
+        bead = mirror(candidate_commit="c1", fleet_shas="c1")
+        adopted = phase(bead, candidate_commit="o1", **scan.adopted_head(bead["metadata"], "o1"))
+        self.assertNotIn("fleet_shas", adopted)
+        self.assertEqual(adopted["outside_head"], "yes")
+        # Returning to a head the fleet itself pushed (a conflict head) is no adoption.
+        bead = mirror(candidate_commit="m1", fleet_shas="c1,m1")
+        self.assertEqual(scan.adopted_head(bead["metadata"], "c1"), {})
+        self.assertEqual(scan.conflict_head_adopted({**bead["metadata"], "conflict_head_sha": "c1"}), {})
+        self.assertEqual(scan.conflict_head_adopted({**bead["metadata"], "conflict_head_sha": "x1"})["outside_head"],
+                         "yes")
+        self.assertEqual(scan.conflict_head_adopted({"candidate_commit": "m1", "conflict_head_sha": "x1"}), {})
+
+    def test_an_adopted_head_marks_the_pull_as_carrying_someone_elses_commit(self):
+        # Fleet C1, owner X, a CI fix C2 on X: the head is the fleet's, the work is not only its own.
+        meta = {"candidate_branch": "bead/vap-1", "candidate_commit": "c1", "fleet_shas": "c1"}
+        meta.update(scan.adopted_head(meta, "x1"))
+        meta.update(candidate_commit="c2", fleet_shas="c1,c2", adopted_head="x1")
+        cache = {"index": {"bead-o/r#vap-1": mirror(**meta)}}
+        work = scan.track_work("o/r", self.bead_pull(sha="c2"), cache)
+        self.assertEqual((work["fleet_sha"], work["fleet_shas"], work["owner_commits"]), ("c2", ["c1", "c2"], True))
+        cache = {"index": {"bead-o/r#vap-1": mirror(candidate_branch="bead/vap-1", candidate_commit="c1")}}
+        work = scan.track_work("o/r", self.bead_pull(), cache)
+        self.assertEqual((work["fleet_shas"], work["owner_commits"]), ([], False))
+
     def test_an_unreachable_vapula_never_fails_the_pass(self):
         with patch.object(scan.pull_outcomes, "waiting_repos",
                           side_effect=scan.vapula_client.Unavailable("no token")), \
                 patch.object(scan.pull_outcomes, "collect") as collect, \
+                patch.object(scan.view_registry, "record_alert") as alert, \
                 patch("builtins.print") as output:
             scan.report_pull_outcomes({"o/r": [self.bead_pull()]}, "bot", "token")
         collect.assert_not_called()
         self.assertEqual(output.call_count, 1)
+        alert.assert_not_called()  # Vapula down is not news; the next scan tries again
+
+    def test_a_refused_or_rejected_report_is_raised_and_the_rest_go_on(self):
+        # vap-ec0r.6 review: one repository's refusal or one bad report must not stop the others.
+        budgets = []
+
+        def collect(repo, pulls, bot, token, *, gitea, work_for, budget, rejected):
+            budgets.append(budget)
+            if repo == "a/b":
+                raise scan.vapula_client.Refused(400, "repo must be owner/name")
+            rejected.append(f"{repo}!7: track record rejected: model too long")
+            return 1
         with patch.object(scan.pull_outcomes, "waiting_repos", return_value=[]), \
-                patch.object(scan.pull_outcomes, "collect",
-                             side_effect=[scan.vapula_client.Refused(403, "no grant"), 1]) as collect, \
-                patch("builtins.print"):
+                patch.object(scan.pull_outcomes, "collect", side_effect=collect), \
+                patch.object(scan.view_registry, "record_alert") as alert, patch("builtins.print"):
             scan.report_pull_outcomes({"a/b": [], "o/r": []}, "bot", "token")
-        self.assertEqual(collect.call_count, 1)  # refused once: the rest of the scan does not ask again
+        self.assertEqual(len(budgets), 2)
+        self.assertIs(budgets[0], budgets[1])  # one Gitea lookup budget for the whole scan
+        self.assertEqual(budgets[0]["left"], scan.pull_outcomes.SCAN_BUDGET)
+        alerts = [call.args[0] for call in alert.call_args_list]
+        self.assertEqual(len(alerts), 2)
+        self.assertIn("a/b", alerts[0])
+        self.assertIn("o/r!7", alerts[1])
+        with patch.object(scan.pull_outcomes, "waiting_repos",
+                          side_effect=scan.vapula_client.Refused(403, "no grant")), \
+                patch.object(scan.pull_outcomes, "collect") as collect, \
+                patch.object(scan.view_registry, "record_alert") as alert, patch("builtins.print"):
+            scan.report_pull_outcomes({"o/r": []}, "bot", "token")
+        collect.assert_not_called()
+        self.assertIn("no grant", alert.call_args.args[0])
 
     def test_a_launch_records_the_model_and_agent_the_view_saw(self):
         worker = SimpleNamespace(container="fleet-w1")

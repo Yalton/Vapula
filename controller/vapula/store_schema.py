@@ -237,7 +237,7 @@ CREATE INDEX IF NOT EXISTS project_epics_bead ON project_epics (database_name, e
 CREATE TABLE IF NOT EXISTS fleet_pulls (
   repo TEXT NOT NULL, number INTEGER NOT NULL, source TEXT NOT NULL, work_ref TEXT NOT NULL DEFAULT '',
   risk TEXT NOT NULL DEFAULT 'unrated', tier TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
-  agent TEXT NOT NULL DEFAULT '', fleet_sha TEXT NOT NULL DEFAULT '',
+  agent TEXT NOT NULL DEFAULT '', fleet_sha TEXT NOT NULL DEFAULT '', fleet_shas TEXT NOT NULL DEFAULT '',
   lines_changed INTEGER NOT NULL DEFAULT -1, evidence INTEGER NOT NULL DEFAULT 0,
   opened_at TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT '', closed_at TEXT NOT NULL DEFAULT '',
   merge_seconds INTEGER, recorded_at TEXT NOT NULL, PRIMARY KEY (repo, number));

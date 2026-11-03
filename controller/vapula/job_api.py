@@ -225,18 +225,21 @@ class JobApiRoutes:
             return self._json(400, {"error": "repo must be owner/name"})
         found = self.store.fleet_pulls_to_settle(repo)
         return self._json(200, {"settled": found["settled"],
-                                "open": {str(number): sha for number, sha in found["open"].items()}})
+                                "open": {str(number): pushed for number, pushed in found["open"].items()}})
 
     def _track_record_report(self, client, payload=None, query=None):
-        """{reports: [...]}: settle closed pull requests; every report is checked before any is kept."""
+        """{reports: [...]}: settle closed pull requests. Each report stands alone: a bad one gets
+        'rejected: <reason>' in its slot and the rest are kept, so it cannot hold them back."""
         if not client.may_report_outcomes:
             return self._json(403, {"error": "this client may not report pull request outcomes"})
         reports = (payload or {}).get("reports") if isinstance(payload, dict) else None
         if not isinstance(reports, list) or len(reports) > track_record.REPORTS_LIMIT:
             return self._json(400, {"error": f"reports must be a list of at most {track_record.REPORTS_LIMIT}"})
+        return self._json(200, {"results": [self._settle(report) for report in reports]})
+
+    def _settle(self, report):
         try:
-            for report in reports:
-                track_record.validate(report)
+            track_record.validate(report)
         except ValueError as exc:
-            return self._json(400, {"error": str(exc)})
-        return self._json(200, {"results": [self.store.settle_fleet_pull(report) for report in reports]})
+            return f"rejected: {str(exc)[:200]}"
+        return self.store.settle_fleet_pull(report)
