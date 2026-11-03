@@ -17,8 +17,10 @@
 # Everything runs in containers on one private Docker network:
 #   HOST      Debian 12, systemd as PID 1, sshd; its own Docker daemon inside
 #             (docker-in-docker: privileged, private cgroup namespace,
-#             /var/lib/docker on a volume). prepare_host.sh installs the
-#             README's prerequisites and the fleet account.
+#             /var/lib/docker and /var/lib/containerd on volumes, since
+#             overlayfs cannot stack on the container's own overlay root).
+#             prepare_host.sh installs the README's prerequisites and the
+#             fleet account.
 #   GITEA     gitea/gitea:1.22 over HTTPS with a throwaway certificate (the
 #             controller clones and pushes over https://), an administrator
 #             (smoke-owner), a scratch repository with one test, and an ops
@@ -62,6 +64,7 @@ HOST_CT="${ID}-host"
 GITEA_CT="${ID}-gitea"
 DEPLOYER_CT="${ID}-deployer"
 VOLUME="${ID}-docker"
+CONTAINERD_VOLUME="${ID}-containerd"
 HOST_IMAGE="vapula-smoke-host:${ID#vapula-smoke-}"
 GITEA_IMAGE=gitea/gitea:1.22
 DEPLOYER_IMAGE=node:22-bookworm
@@ -106,12 +109,12 @@ cleanup() {
   [ "$status" -eq 0 ] || diagnostics
   [ -z "$scratch_dir" ] || rm -rf -- "$scratch_dir"
   if [ -n "${SMOKE_KEEP:-}" ]; then
-    echo "SMOKE_KEEP: kept ${HOST_CT}, ${GITEA_CT}, ${DEPLOYER_CT}, ${NET} and ${VOLUME}" >&2
+    echo "SMOKE_KEEP: kept ${HOST_CT}, ${GITEA_CT}, ${DEPLOYER_CT}, ${NET}, ${VOLUME} and ${CONTAINERD_VOLUME}" >&2
     exit "$status"
   fi
   docker rm -f -v "$HOST_CT" "$GITEA_CT" "$DEPLOYER_CT" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
-  docker volume rm "$VOLUME" >/dev/null 2>&1 || true
+  docker volume rm "$VOLUME" "$CONTAINERD_VOLUME" >/dev/null 2>&1 || true
   docker image rm "$HOST_IMAGE" >/dev/null 2>&1 || true
   exit "$status"
 }
@@ -131,7 +134,9 @@ in_deployer env GITEA_NAME="$GITEA_NAME" bash -euc '
   apt-get update -q >/dev/null
   apt-get install -y -q openssh-client python3 git curl jq openssl ca-certificates >/dev/null
   git config --global --add safe.directory "*"
-  mkdir -p -m 0700 /root/.ssh /smoke/tls
+  mkdir -p -m 0700 /root/.ssh
+  # Gitea runs as its git user, which must read the copied directory.
+  mkdir -p -m 0755 /smoke/tls
   ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519
   openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$GITEA_NAME" \
     -addext "subjectAltName=DNS:$GITEA_NAME" -keyout /smoke/tls/key.pem -out /smoke/tls/cert.pem 2>/dev/null
@@ -182,8 +187,10 @@ admin_token="$(docker exec -u git "$GITEA_CT" gitea admin user generate-access-t
 printf 'Authorization: token %s\n' "$admin_token" | in_deployer sh -c 'umask 077; cat > /smoke/admin-header'
 
 step "scratch repository ${SCRATCH} and ops repository ${OPS}"
+# Through the admin route: POST /user/repos would need a write:user scope the
+# README's administrator token does not have.
 for name in scratch fleet-ops; do
-  on_gitea POST /user/repos "{\"name\":\"${name}\",\"auto_init\":true,\"default_branch\":\"main\",\"private\":false}" >/dev/null
+  on_gitea POST "/admin/users/${OWNER}/repos" "{\"name\":\"${name}\",\"auto_init\":true,\"default_branch\":\"main\",\"private\":false}" >/dev/null
 done
 # What the README's "Prove one local job" asks of the scratch repository: tests
 # the verifier finds and a .gitignore. Its CI is this script (see below).
@@ -199,9 +206,10 @@ add_file tests/test_smoke.py $'import unittest\n\n\nclass Smoke(unittest.TestCas
 step "throwaway Debian 12 host"
 docker build -q -t "$HOST_IMAGE" -f "$HERE/host.Dockerfile" "$HERE" >/dev/null
 docker volume create "$VOLUME" >/dev/null
+docker volume create "$CONTAINERD_VOLUME" >/dev/null
 docker run -d --name "$HOST_CT" --hostname fleet-host --network "$NET" --network-alias "$FLEET_HOST_NAME" \
   --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock \
-  -v "${VOLUME}:/var/lib/docker" "$HOST_IMAGE" >/dev/null
+  -v "${VOLUME}:/var/lib/docker" -v "${CONTAINERD_VOLUME}:/var/lib/containerd" "$HOST_IMAGE" >/dev/null
 for _ in $(seq 60); do
   case "$(in_host systemctl is-system-running 2>/dev/null || true)" in
     running|degraded) break ;;
@@ -232,7 +240,7 @@ Host ${FLEET_HOST_NAME}
   StrictHostKeyChecking yes
   ServerAliveInterval 30
 CONFIG
-  ssh-keyscan -q -t ed25519 ${FLEET_HOST_NAME} > /root/.ssh/known_hosts"
+  ssh-keyscan -t ed25519 ${FLEET_HOST_NAME} > /root/.ssh/known_hosts 2>/dev/null"
 on_fleet 'id; docker version --format "docker {{.Server.Version}}"; systemctl --user is-system-running || true'
 
 step "install configuration from install.env.example"

@@ -406,7 +406,7 @@ def save_wip(workspace: Path, ref: str, message: str, *, token: str, remote_url:
     """
     _stage_evidence(workspace)
     _git(workspace, "add", "-A")
-    _git(workspace, "commit", "--allow-empty", "-m", message)
+    _git(workspace, *_identity(workspace), "commit", "--allow-empty", "-m", message)
     sha = _git(workspace, "rev-parse", "HEAD").stdout.strip()
     try:
         _git(workspace, "push", "--force", remote_url, f"{sha}:{ref}", token=token, remote_url=remote_url)
@@ -485,6 +485,21 @@ def copy_remote_ref(remote_url: str, source_ref: str, sha: str, ref: str, *, tok
             raise RuntimeError(f"could not push {ref}: {pushed.stderr.strip()}")
 
 
+# Who controller commits are by when the fleet account has no Git identity of
+# its own (a fresh account has none, and Git then refuses to commit).
+# spec_uploads.py commits as the same identity.
+COMMIT_IDENTITY = {"user.name": "Vapula", "user.email": "vapula@localhost"}
+
+
+def _identity(workspace: Path) -> list[str]:
+    """`-c` options for the parts of COMMIT_IDENTITY the account's Git configuration lacks."""
+    options = []
+    for key, value in COMMIT_IDENTITY.items():
+        if _git(workspace, "config", "--get", key, check=False).returncode:
+            options += ["-c", f"{key}={value}"]
+    return options
+
+
 def _stage_evidence(workspace: Path) -> None:
     if (workspace / evidence.ROOT).is_dir():
         # The controller produced this tree after verification. Keep it even
@@ -498,7 +513,7 @@ def commit(candidate: Candidate, message: str) -> str:
     status = _git(candidate.workspace, "status", "--porcelain=v1").stdout.strip()
     if status:
         _git(candidate.workspace, "add", "-A")
-        _git(candidate.workspace, "commit", "-m", message)
+        _git(candidate.workspace, *_identity(candidate.workspace), "commit", "-m", message)
     return _git(candidate.workspace, "rev-parse", "HEAD").stdout.strip()
 
 
@@ -544,7 +559,7 @@ def commit_conflict(candidate: Candidate, head_sha: str, base_sha: str,
     if _git(workspace, "diff", "--cached", "--check", check=False).returncode:
         raise RuntimeError("conflict repair candidate has whitespace errors")
     tree = _git(workspace, "write-tree").stdout.strip()
-    commit_sha = _git(workspace, "commit-tree", tree, "-p", head_sha, "-p", base_sha,
+    commit_sha = _git(workspace, *_identity(workspace), "commit-tree", tree, "-p", head_sha, "-p", base_sha,
                       "-m", message).stdout.strip()
     _git(workspace, "reset", "--hard", commit_sha)
     parents = _git(workspace, "rev-list", "--parents", "-n", "1", "HEAD").stdout.split()

@@ -6,8 +6,10 @@
 # README at run time.
 #
 # Run it privileged with a private cgroup namespace on a cgroup v2 host, with
-# /var/lib/docker on a volume: the fleet needs its own Docker daemon, so this
-# container runs Docker inside it (docker-in-docker).
+# /var/lib/docker and /var/lib/containerd on volumes (Docker's containerd image
+# store keeps its overlayfs snapshots in the latter, and overlayfs cannot stack
+# on this container's own overlay root): the fleet needs its own Docker
+# daemon, so this container runs Docker inside it (docker-in-docker).
 FROM debian:12
 
 ENV container=docker
