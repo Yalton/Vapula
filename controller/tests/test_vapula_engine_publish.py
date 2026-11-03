@@ -155,7 +155,12 @@ class PublishTests(unittest.TestCase):
             self.eng.step(self.store.thread(self.tid))
         verify.assert_not_called()
         self.assertFalse((self.trusted / ".fleet-needs-owner.md").exists())
-        self.assertIn("no change", self.store.thread(self.tid)["reason"])
+        reason = self.store.thread(self.tid)["reason"]
+        self.assertIn("no change", reason)
+        self.assertIn("the agent asked the owner: Which flag name?", reason)
+        said = [row["event"]["text"] for row in self.store.events(self.tid)
+                if row["event"].get("type") == "fleet.say"]
+        self.assertTrue(any("Which flag name?" in text for text in said), said)
 
     def test_assumptions_are_capped_and_quoted(self):
         (self.trusted / ".fleet-assumptions.md").write_text("## Fake heading\n" + "x" * 9000)

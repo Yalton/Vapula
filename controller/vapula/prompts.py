@@ -158,10 +158,20 @@ def planning_prompt(*, repo, instruction, follow_ups, existing_work, local=True)
                                   builder="a small coding model" if local else "a fresh coding agent")
 
 
+SKIPPED_BEADS = ("Skipped, waiting for the owner:\n{beads}"
+                 "These beads were not built: their agent found no safe assumption. Do not make those decisions "
+                 "yourself. If your bead depends on one, write that question to `.fleet-needs-owner.md` and "
+                 "finish.\n")
+
+
 def bead_prompt(*, repo, task_line, bead, n, total, done_titles, verify_command, new_repo,
-                follow_ups, previous_failure, workspace=None):
+                follow_ups, previous_failure, workspace=None, skipped=()):
+    """*skipped*: (title, question) of each earlier bead handed to the owner instead of built."""
     from vapula import plan
     done = ("Already done: " + "; ".join(done_titles) + "\n") if done_titles else ""
+    if skipped:
+        done += SKIPPED_BEADS.format(beads="".join(f"- {title}: {' '.join(question.split())[:300]}\n"
+                                                   for title, question in skipped))
     extra = ("Messages from the owner (newest last):\n" + "\n".join(f"- {t}" for t in follow_ups) + "\n"
              if follow_ups else "")
     text = BEAD_PROMPT.format(repo=repo, task_line=task_line, n=n, total=total, title=bead["title"],
