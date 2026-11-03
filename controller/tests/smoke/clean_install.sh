@@ -131,7 +131,9 @@ in_deployer env GITEA_NAME="$GITEA_NAME" bash -euc '
   apt-get update -q >/dev/null
   apt-get install -y -q openssh-client python3 git curl jq openssl ca-certificates >/dev/null
   git config --global --add safe.directory "*"
-  mkdir -p -m 0700 /root/.ssh /smoke/tls
+  mkdir -p -m 0700 /root/.ssh
+  # Gitea runs as its git user, which must read the copied directory.
+  mkdir -p -m 0755 /smoke/tls
   ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519
   openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$GITEA_NAME" \
     -addext "subjectAltName=DNS:$GITEA_NAME" -keyout /smoke/tls/key.pem -out /smoke/tls/cert.pem 2>/dev/null
