@@ -491,6 +491,13 @@ def _owner_token():
     return token
 
 
+def review_owner():
+    """The human owner whose review comments become lint/CI beads (vap-ec0r.7):
+    FLEET_REVIEW_OWNER, else the account behind the owner token. An
+    organisation's repository has no owner login in its path."""
+    return (os.environ.get("FLEET_REVIEW_OWNER") or "").strip() or owner_gitea("/user", _owner_token())["login"]
+
+
 def _refused(exc):
     return isinstance(exc, GiteaHTTPError) and exc.status in (401, 403)
 
@@ -9395,6 +9402,7 @@ def _main():
         try:
             review_mining.scan(repos, bot=bot, token=token, gitea=gitea, state_dir=STATE_DIR,
                                database_for=lambda repo: project.beads_database(project_settings(repo, token)),
+                               owner=review_owner, deadline=_deadline["fires"],
                                attached=server_beads.attached, reachable=server_beads.reachable,
                                log=lambda line: print(one_line(line, token)))
         except Exception as exc:  # noqa: BLE001 - never fails a scan; it already logs its own failures

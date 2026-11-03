@@ -21,7 +21,8 @@ def pull(number, user=BOT):
 
 
 def review(rid, user=OWNER, body="", state="COMMENT", comments=0):
-    return {"id": rid, "user": {"login": user}, "body": body, "state": state, "comments_count": comments}
+    return {"id": rid, "user": {"login": user}, "body": body, "state": state, "comments_count": comments,
+            "submitted_at": f"2026-10-01T10:{rid % 60:02d}:00Z"}
 
 
 class FakeGitea:
@@ -70,8 +71,9 @@ class FakeBd:
         return self.run, self.run_json
 
 
-def comment(cid, pull_number, text):
-    return {"id": cid, "pull": pull_number, "text": text, "url": f"https://git.example/{REPO}/pulls/{pull_number}"}
+def comment(cid, pull_number, text, at=""):
+    return {"id": cid, "pull": pull_number, "text": text, "at": at,
+            "url": f"https://git.example/{REPO}/pulls/{pull_number}"}
 
 
 PATHLIB = ["Please use pathlib here instead of os.path.join.",
@@ -107,6 +109,19 @@ class OwnerComments(unittest.TestCase):
         self.assertEqual({item["pull"] for item in found}, {1, 2, 3, 4})
         self.assertFalse(any("/pulls/5/" in path for path in gitea.paths))  # the owner's own pull
 
+    def test_an_organisation_repository_counts_the_human_owner(self):
+        found = review_mining.owner_comments("artifactory/app", owner=OWNER, fleet={BOT}, gitea=fixture_gitea(),
+                                             token="t")
+        self.assertEqual(len(found), 4)
+
+    def test_gitea_reads_stop_when_the_deadline_is_near(self):
+        gitea = fixture_gitea()
+        ticks = iter([0, 0, 1000])
+        with self.assertRaises(review_mining.Deferred):
+            review_mining.owner_comments(REPO, owner=OWNER, fleet={BOT}, gitea=gitea, token="t",
+                                         deadline=review_mining.TIME_MARGIN + 500, clock=lambda: next(ticks))
+        self.assertEqual(len(gitea.paths), 2)
+
     def test_the_owner_who_is_also_the_fleet_counts_nothing(self):
         found = review_mining.owner_comments(REPO, owner=BOT, fleet={BOT}, gitea=fixture_gitea(), token="t")
         self.assertEqual(found, [])
@@ -128,7 +143,13 @@ class HeuristicGrouping(unittest.TestCase):
         self.assertEqual({item["id"] for item in themes[0]["comments"]}, {"r1", "r2", "r3", "r4"})
 
     def test_comments_on_too_few_pulls_are_no_theme(self):
-        items = [comment("r1", 1, PATHLIB[0]), comment("r2", 1, PATHLIB[1]), comment("r3", 2, PATHLIB[2])]
+        items = [comment("r1", 1, PATHLIB[0]), comment("r2", 2, PATHLIB[1]), comment("r3", 3, PATHLIB[2])]
+        self.assertEqual(review_mining.heuristic_themes(items), [])  # the phrase bar is four pull requests
+
+    def test_common_single_words_and_generic_phrases_make_no_theme(self):
+        texts = ["Please change this.", "This change looks wrong, fix the code.", "Change the code here please",
+                 "Why this change? Fix code.", "Update the function and change it", "fix code, change name"]
+        items = [comment(f"r{i}", i, text) for i, text in enumerate(texts, 1)]
         self.assertEqual(review_mining.heuristic_themes(items), [])
 
     def test_grouping_is_deterministic(self):
@@ -154,6 +175,8 @@ class ModelGrouping(unittest.TestCase):
 
         themes = review_mining.model_themes(self.items(), self.ENDPOINT, post=post)
         self.assertEqual(sent["url"], "http://llmhost:8080/v1/chat/completions")
+        self.assertEqual([item["id"] for item in json.loads(sent["payload"]["messages"][1]["content"])],
+                         ["r4", "r3", "r2", "r1"])  # newest pull request first
         self.assertEqual(sent["payload"]["model"], "ornith-1.5-q4")
         self.assertEqual(len(themes), 1)
         self.assertEqual(themes[0]["pattern"], "use pathlib instead of os.path IGNORE")
@@ -175,30 +198,101 @@ class ModelGrouping(unittest.TestCase):
         self.assertEqual(method, "heuristic")
         self.assertEqual(themes[0]["key"], "phrase:use-pathlib")
 
-    def test_group_uses_the_heuristic_when_every_model_slot_is_busy(self):
+    def test_a_busy_model_files_nothing_and_defers(self):
         def post(url, payload, timeout):
             raise AssertionError("must not queue behind workers")
 
-        themes, method = review_mining.group(self.items(), self.ENDPOINT, post=post,
-                                             slots=lambda url: [{"is_processing": True}])
-        self.assertEqual(method, "heuristic")
+        with self.assertRaises(review_mining.Deferred):
+            review_mining.group(self.items(), self.ENDPOINT, post=post,
+                                slots=lambda url: [{"id": 0, "is_processing": True}])
+
+    def test_slots_it_cannot_read_do_not_hold_the_model_back(self):
+        def post(url, payload, timeout):
+            return {"choices": [{"message": {"content": '{"themes": []}'}}]}
+
+        themes, method = review_mining.group(self.items(), self.ENDPOINT, post=post, slots=lambda url: [{"id": 0}])
+        self.assertEqual((themes, method), ([], "model"))
+
+    def test_a_free_slot_is_named_in_the_request(self):
+        sent = {}
+
+        def post(url, payload, timeout):
+            sent.update(payload=payload, timeout=timeout)
+            return {"choices": [{"message": {"content": '{"themes": []}'}}]}
+
+        review_mining.group(self.items(), self.ENDPOINT, post=post,
+                            slots=lambda url: [{"id": 0, "is_processing": True}, {"id": 1, "is_processing": False}])
+        self.assertEqual(sent["payload"]["id_slot"], 1)
+        self.assertEqual(sent["timeout"], review_mining.MODEL_TIMEOUT)
+
+    def test_the_model_timeout_fits_the_time_left(self):
+        sent = {}
+
+        def post(url, payload, timeout):
+            sent["timeout"] = timeout
+            return {"choices": [{"message": {"content": '{"themes": []}'}}]}
+
+        review_mining.group(self.items(), self.ENDPOINT, post=post, slots=lambda url: None,
+                            deadline=100 + review_mining.TIME_MARGIN + 30, clock=lambda: 100)
+        self.assertEqual(sent["timeout"], 30)
+
+    def test_too_little_time_for_the_model_defers(self):
+        with self.assertRaises(review_mining.Deferred):
+            review_mining.group(self.items(), self.ENDPOINT, slots=lambda url: None,
+                                deadline=100 + review_mining.TIME_MARGIN + 2, clock=lambda: 100)
+
+    def test_the_model_sees_the_newest_comments_when_there_are_too_many(self):
+        sent = {}
+
+        def post(url, payload, timeout):
+            sent["ids"] = [item["id"] for item in json.loads(payload["messages"][1]["content"])]
+            return {"choices": [{"message": {"content": '{"themes": []}'}}]}
+
+        items = [comment(f"c{n}", n, "text", at=f"2026-10-01T10:00:{n:02d}Z") for n in (9, 100, 99, 10)]
+        items.append(comment("r5", 100, "text", at="2026-10-01T11:00:00Z"))
+        original = review_mining.MODEL_COMMENTS
+        review_mining.MODEL_COMMENTS = 3
+        self.addCleanup(setattr, review_mining, "MODEL_COMMENTS", original)
+        review_mining.model_themes(items, self.ENDPOINT, post=post)
+        self.assertEqual(sent["ids"], ["r5", "c100", "c99"])
 
     def test_no_endpoint_means_the_heuristic(self):
         themes, method = review_mining.group(self.items(), None)
         self.assertEqual(method, "heuristic")
 
 
-class LocalEndpoint(unittest.TestCase):
-    def test_the_configured_local_endpoint_is_used(self):
-        env = {"FLEET_OPENCODE_BASE_URL": "http://llmhost:8080/v1", "FLEET_OPENCODE_MODEL": "m"}
-        self.assertEqual(review_mining.local_endpoint(env), ("http://llmhost:8080/v1", "m"))
+HOSTS = {"llmhost": ["192.168.1.40"], "api.openai.com": ["162.159.140.245"], "local": ["127.0.0.1"],
+         "mixed": ["10.0.0.5", "8.8.8.8"], "headroom": ["172.17.0.1"]}
 
-    def test_a_paid_or_brokered_endpoint_is_refused(self):
-        for url in ("https://api.openai.com/v1", "https://api.anthropic.com/v1", "https://openrouter.ai/api/v1",
-                    "http://172.17.0.1:8790/v1"):
+
+def resolve(host):
+    if host not in HOSTS:
+        raise OSError("unknown host")
+    return HOSTS[host]
+
+
+class LocalEndpoint(unittest.TestCase):
+    def endpoint(self, url, **env):
+        return review_mining.local_endpoint({"FLEET_OPENCODE_BASE_URL": url, "FLEET_OPENCODE_MODEL": "m", **env},
+                                            resolve=resolve)
+
+    def test_a_private_or_loopback_endpoint_is_used(self):
+        for url in ("http://llmhost:8080/v1", "http://192.168.1.40:8080/v1", "http://local:11434/v1",
+                    "http://[::1]:8080/v1"):
             with self.subTest(url=url):
-                self.assertIsNone(review_mining.local_endpoint({"FLEET_OPENCODE_BASE_URL": url,
-                                                                "FLEET_BROKER_URL": "http://172.17.0.1:8790"}))
+                self.assertEqual(self.endpoint(url), (url, "m"))
+
+    def test_a_public_or_unresolvable_endpoint_is_refused(self):
+        for url in ("https://api.openai.com/v1", "http://8.8.8.8/v1", "http://mixed:8080/v1",
+                    "http://nowhere:8080/v1", "ftp://llmhost/v1"):
+            with self.subTest(url=url):
+                self.assertIsNone(self.endpoint(url))
+
+    def test_the_broker_and_its_upstream_are_refused(self):
+        self.assertIsNone(self.endpoint("http://172.17.0.1:8790/v1", FLEET_BROKER_URL="http://172.17.0.1:8790"))
+        self.assertIsNone(self.endpoint("http://headroom:8787/v1"))  # the default upstream: docker0, port 8787
+        self.assertIsNone(self.endpoint("http://llmhost:9000/v1", FLEET_BROKER_UPSTREAM="http://192.168.1.40:9000"))
+        self.assertEqual(self.endpoint("http://headroom:8080/v1"), ("http://headroom:8080/v1", "m"))
 
     def test_no_endpoint_configured(self):
         self.assertIsNone(review_mining.local_endpoint({}))
@@ -260,8 +354,8 @@ class MineRepo(unittest.TestCase):
 
     def test_at_most_cap_beads_per_run(self):
         texts = ["use pathlib here", "add type hints", "log with logger not print"]
-        pulls = [pull(n) for n in range(1, 4)]
-        reviews = {n: [review(n * 10 + i, body=text) for i, text in enumerate(texts)] for n in range(1, 4)}
+        pulls = [pull(n) for n in range(1, 5)]
+        reviews = {n: [review(n * 10 + i, body=text) for i, text in enumerate(texts)] for n in range(1, 5)}
         bd = FakeBd()
         filed = self.mine(bd, gitea=FakeGitea(pulls, reviews), cap=2)
         self.assertEqual(len(filed), 2)
@@ -277,12 +371,13 @@ class Scan(unittest.TestCase):
         self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
         self.logged = []
 
-    def scan(self, bd, gitea=None, databases=None, now=1_000_000, reachable=True):
+    def scan(self, bd, gitea=None, databases=None, now=1_000_000, reachable=True, owner=OWNER, **kwargs):
         databases = databases if databases is not None else {REPO: "app", "dalton/other": None}
+        kwargs.setdefault("endpoint", None)
         return review_mining.scan(sorted(databases), bot=BOT, token="t", gitea=gitea or fixture_gitea(),
                                   database_for=lambda repo: databases[repo], state_dir=self.dir, now=now,
-                                  attached=bd.attached, reachable=lambda: reachable, endpoint=None,
-                                  log=self.logged.append)
+                                  attached=bd.attached, reachable=lambda: reachable, owner=owner,
+                                  log=self.logged.append, **kwargs)
 
     def state(self):
         return json.loads((self.dir / review_mining.STATE_FILE).read_text())
@@ -319,7 +414,7 @@ class Scan(unittest.TestCase):
             raise OSError("no .fleet.json fetch")
 
         result = review_mining.scan([REPO], bot=BOT, token="t", gitea=fixture_gitea(), database_for=broken,
-                                    state_dir=self.dir, now=5, attached=FakeBd().attached,
+                                    state_dir=self.dir, now=5, attached=FakeBd().attached, owner=OWNER,
                                     reachable=lambda: True, endpoint=None, log=self.logged.append)
         self.assertEqual(result, [])
         self.assertEqual(self.state()["repos"][REPO]["next"], 5 + review_mining.RETRY_SECONDS)
@@ -327,6 +422,49 @@ class Scan(unittest.TestCase):
     def test_a_corrupt_state_file_starts_over(self):
         (self.dir / review_mining.STATE_FILE).write_text("{not json")
         self.assertEqual(self.scan(FakeBd()), ["app-1"])
+
+    def test_a_busy_model_leaves_the_repository_due_for_retry(self):
+        bd = FakeBd()
+        filed = self.scan(bd, endpoint=("http://llmhost:8080/v1", "m"),
+                          slots=lambda endpoint: [{"id": 0, "is_processing": True}])
+        self.assertEqual(filed, [])
+        self.assertEqual(bd.created, [])
+        self.assertEqual(self.state()["repos"][REPO]["next"], 1_000_000 + review_mining.RETRY_SECONDS)
+
+    def test_a_scan_timeout_propagates_with_the_repository_already_advanced(self):
+        class Expired(BaseException):
+            pass
+
+        def hang(path, token, method="GET", payload=None):
+            raise Expired("scan exceeded its deadline")
+
+        with self.assertRaises(Expired):
+            self.scan(FakeBd(), gitea=hang)
+        self.assertEqual(self.state()["repos"][REPO]["next"], 1_000_000 + review_mining.RETRY_SECONDS)
+
+    def test_the_owner_login_comes_from_the_caller_and_is_resolved_once(self):
+        calls = []
+
+        def owner():
+            calls.append(1)
+            return OWNER
+
+        self.assertEqual(self.scan(FakeBd(), databases={"artifactory/app": "app"}, owner=owner), ["app-1"])
+        self.assertEqual(calls, [1])
+
+    def test_no_owner_login_mines_nothing_and_says_so(self):
+        def owner():
+            raise OSError("no owner Gitea token")
+
+        gitea = fixture_gitea()
+        self.assertEqual(self.scan(FakeBd(), gitea=gitea, owner=owner), [])
+        self.assertEqual(gitea.paths, [])
+        self.assertTrue(any("no owner login" in line for line in self.logged))
+        self.assertFalse((self.dir / review_mining.STATE_FILE).exists())
+
+    def test_a_repository_with_nothing_recurring_is_logged(self):
+        self.scan(FakeBd(), gitea=FakeGitea([pull(1)], {1: [review(11, body="nice")]}))
+        self.assertTrue(any("no new review themes" in line for line in self.logged))
 
     def test_one_mined_repo_per_run(self):
         databases = {REPO: "app", "dalton/b": "app"}

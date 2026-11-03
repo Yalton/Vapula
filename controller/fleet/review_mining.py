@@ -9,24 +9,28 @@ check for <pattern>", with the quoted comments and their pull requests. It
 never edits code.
 
 Grouping prefers the local model (FLEET_OPENCODE_BASE_URL, the llama.cpp
-server on llmhost; free) and falls back to a deterministic phrase heuristic
-when no local endpoint is configured, every model slot is busy, or the model
-fails or answers nonsense. A paid or brokered endpoint is never called.
+server on llmhost; free). Every model slot busy, or too little scan time
+left, defers the repository to a later scan. A deterministic two-word phrase
+heuristic groups instead when no local endpoint is configured or the model
+fails or answers nonsense. Only a loopback or private endpoint that is not
+the subscription broker or its upstream is ever called.
 
 Only repositories whose .fleet.json names a beads database are mined. A theme
 is filed once: its key is in the bead's metadata and external ref, and the
 comments it quoted are never grouped again, so a theme the model names
 differently on another day is not filed twice. Beads are filed plan:pending,
 so the owner decides whether the fleet takes them. Every failure (Gitea, the
-model, the beads server) is logged and retried on a later scan; nothing here
-fails a scan. Design notes: docs/design.md, "Review themes".
+model, the beads server) is logged and retried on a later scan; only the
+scanner's own ScanTimeout passes through, after the repository was marked. Design notes: docs/design.md, "Review themes".
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
+import socket
 import time
 import urllib.parse
 import urllib.request
@@ -41,20 +45,21 @@ RETRY_SECONDS = 3600  # after a failure; other repositories keep their turn mean
 REPOS_PER_RUN = 1  # repositories mined (Gitea read, grouped, filed) per scan
 LOOKUPS_PER_RUN = 5  # due repositories whose enrollment is checked per scan
 MAX_BEADS_PER_RUN = 3
-MIN_PULLS = 3  # distinct pull requests a theme must recur on
+MIN_PULLS = 3  # distinct pull requests a model theme must recur on
+PHRASE_MIN_PULLS = 4  # the phrase heuristic is blunter, so it needs more
 PULL_LIMIT = 30  # newest fleet pull requests read per repository
 REQUEST_BUDGET = 80  # Gitea requests per mined repository
 MODEL_COMMENTS = 60  # comments sent to the model at most
 MODEL_TIMEOUT = 60
+MIN_MODEL_SECONDS = 10  # less time than this left for the model: try again on a later scan
+TIME_MARGIN = 60  # seconds kept free before the caller's deadline for filing and saving state
 QUOTE_LIMIT = 300
 QUOTES_PER_BEAD = 8
 PATTERN_LIMIT = 80
 LABEL = "review-theme"
 LABELS = (LABEL, server_beads.PLAN_PENDING_LABEL)
-# Hosts that bill per token. The broker (FLEET_BROKER_URL) fronts the paid
-# subscriptions, so it is refused too.
-PAID_HOSTS = ("api.openai.com", "api.anthropic.com", "openrouter.ai", "generativelanguage.googleapis.com",
-              "api.mistral.ai", "api.groq.com", "api.together.xyz", "api.deepseek.com", "api.x.ai")
+DEFAULT_BROKER_URL = "http://172.17.0.1:8790"
+UPSTREAM_PORT = 8787  # the broker's default upstream: this port on docker0
 
 STOPWORDS = frozenset("""
 a about above after again against all also am an and any are as at be because been before being below
@@ -66,22 +71,50 @@ such sure than thanks thank that thats the their them then there these they thin
 though through to too under until up us ve very was we were what when where which while who why will
 with would wouldnt yes yet you your yours instead maybe again here also nit nits lgtm
 """.split())
+# Words too common in review comments to name a rule by themselves: a phrase
+# made only of these is never a theme ("change code", "fix name").
+GENERIC = frozenset("""
+add added adding change changed changing code comment do done fix fixed fixing function functions file
+files go good great case method methods line lines look looks name names new old put remove removed
+same see set test tests thing update updated use used using value values variable variables way work
+works wrong right better bad here keep move moved call called return returns
+""".split())
 
 
 class ModelUnavailable(RuntimeError):
     """The local model could not group the comments; the heuristic does."""
 
 
+class Deferred(RuntimeError):
+    """Not now (the model is busy, the deadline is near): the repository is retried on a later scan."""
+
+
+def _check_time(deadline, clock, what):
+    if deadline is not None and deadline - clock() < TIME_MARGIN:
+        raise Deferred(f"scan deadline near; {what} waits for a later scan")
+
+
+def newest_first(comments):
+    """*comments* from the newest pull request down, the latest written first within one."""
+    def number(item):
+        digits = re.sub(r"\D", "", str(item["id"]))
+        return int(digits) if digits else 0
+    return sorted(comments, key=lambda item: (item["pull"], str(item.get("at") or ""), number(item), item["id"]),
+                  reverse=True)
+
+
 # --- Gitea -----------------------------------------------------------------
 
 
-def owner_comments(repo, *, owner, fleet, gitea, token, requests=REQUEST_BUDGET):
+def owner_comments(repo, *, owner, fleet, gitea, token, requests=REQUEST_BUDGET, deadline=None,
+                   clock=time.monotonic):
     """The owner's review bodies and review comments on *repo*'s newest fleet pull requests.
 
     Each is {id, pull, url, text}: id "r<review id>" or "c<comment id>". A pull
     request counts when one of *fleet* opened it; a comment counts when the
     owner wrote it, never the fleet, even if the owner login is the fleet's.
-    *requests* bounds the Gitea calls.
+    *requests* bounds the Gitea calls; reading stops with Deferred when
+    *deadline* (on *clock*) is near.
     """
     if not owner or owner in fleet:
         return []
@@ -90,6 +123,7 @@ def owner_comments(repo, *, owner, fleet, gitea, token, requests=REQUEST_BUDGET)
     def get(path):
         if budget["left"] <= 0:
             return None
+        _check_time(deadline, clock, "reading review comments")
         budget["left"] -= 1
         return gitea(path, token) or []
 
@@ -106,13 +140,15 @@ def owner_comments(repo, *, owner, fleet, gitea, token, requests=REQUEST_BUDGET)
             if (review.get("user") or {}).get("login") != owner or review.get("state") == "PENDING":
                 continue
             if (review.get("body") or "").strip():
-                found.append({"id": f"r{review['id']}", "pull": number, "url": link, "text": review["body"]})
+                found.append({"id": f"r{review['id']}", "pull": number, "url": link, "text": review["body"],
+                              "at": review.get("submitted_at") or ""})
             if review.get("comments_count"):
                 comments = get(f"/repos/{repo}/pulls/{number}/reviews/{review['id']}/comments")
                 for line in comments or []:
                     if (line.get("user") or {}).get("login") == owner and (line.get("body") or "").strip():
                         found.append({"id": f"c{line['id']}", "pull": number,
-                                      "url": line.get("html_url") or link, "text": line["body"]})
+                                      "url": line.get("html_url") or link, "text": line["body"],
+                                      "at": line.get("created_at") or ""})
     return found
 
 
@@ -139,25 +175,24 @@ def tokens(text):
 
 
 def phrases(text):
-    """The bigrams of *text*'s content words, and its words of five letters or more."""
+    """The two-word phrases of *text*'s content words, except those made only of generic words."""
     words = tokens(text)
-    return ({" ".join(pair) for pair in zip(words, words[1:])}
-            | {word for word in words if len(word) >= 5})
+    return {" ".join(pair) for pair in zip(words, words[1:]) if not set(pair) <= GENERIC}
 
 
 def slug(text):
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:60]
 
 
-def heuristic_themes(comments, min_pulls=MIN_PULLS):
-    """Group by the phrase shared by the most pull requests, repeatedly; deterministic.
+def heuristic_themes(comments, min_pulls=PHRASE_MIN_PULLS):
+    """Group by the two-word phrase shared by the most pull requests, repeatedly; deterministic.
 
     A phrase recurring on *min_pulls* pull requests or more is a theme; its
     comments leave the pool, and the next phrase is counted on what is left.
-    A two-word phrase beats one word on a tie, then more comments, then the
-    alphabet.
+    Ties go to more comments, then the alphabet. Single words are never a
+    theme: on their own the common ones ("change", "test") recur everywhere.
     """
-    pool = sorted(comments, key=lambda item: item["id"])
+    pool = newest_first(comments)
     seen = {item["id"]: phrases(item["text"]) for item in pool}
     themes = []
     while pool:
@@ -165,12 +200,12 @@ def heuristic_themes(comments, min_pulls=MIN_PULLS):
         for item in pool:
             for phrase in seen[item["id"]]:
                 holders.setdefault(phrase, []).append(item)
-        ranked = sorted(((len({item["pull"] for item in items}), " " in phrase, len(items), phrase)
+        ranked = sorted(((len({item["pull"] for item in items}), len(items), phrase)
                          for phrase, items in holders.items()),
-                        key=lambda row: (-row[0], not row[1], -row[2], row[3]))
+                        key=lambda row: (-row[0], -row[1], row[2]))
         if not ranked or ranked[0][0] < min_pulls:
             break
-        phrase = ranked[0][3]
+        phrase = ranked[0][2]
         members = holders[phrase]
         themes.append({"key": f"phrase:{slug(phrase)}", "pattern": phrase, "comments": members})
         taken = {item["id"] for item in members}
@@ -215,18 +250,25 @@ PROMPT = (
 )
 
 
-def model_themes(comments, endpoint, *, post=_post, min_pulls=MIN_PULLS):
-    """Themes the local model at *endpoint* ((base url, model)) finds; ModelUnavailable on any failure."""
+def model_themes(comments, endpoint, *, post=_post, min_pulls=MIN_PULLS, timeout=MODEL_TIMEOUT, slot=None):
+    """Themes the local model at *endpoint* ((base url, model)) finds; ModelUnavailable on any failure.
+
+    The newest MODEL_COMMENTS comments are sent. *slot* names a llama-server
+    slot that was free (id_slot), so the request does not wait behind a worker
+    on a busy one; another request may still take it first.
+    """
     url, model = endpoint
-    sample = sorted(comments, key=lambda item: item["id"])[:MODEL_COMMENTS]
+    sample = newest_first(comments)[:MODEL_COMMENTS]
     by_id = {item["id"]: item for item in sample}
     payload = {"model": model, "temperature": 0, "max_tokens": 2000,
                "messages": [{"role": "system", "content": PROMPT},
                             {"role": "user", "content": json.dumps(
                                 [{"id": item["id"], "pull": item["pull"],
                                   "text": clean_line(item["text"], QUOTE_LIMIT)} for item in sample])}]}
+    if slot is not None:
+        payload["id_slot"] = slot
     try:
-        reply = post(url.rstrip("/") + "/chat/completions", payload, MODEL_TIMEOUT)
+        reply = post(url.rstrip("/") + "/chat/completions", payload, timeout)
         content = reply["choices"][0]["message"]["content"] or ""
         content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
         start, end = content.find("{"), content.rfind("}")
@@ -249,35 +291,77 @@ def model_themes(comments, endpoint, *, post=_post, min_pulls=MIN_PULLS):
     return found
 
 
-def group(comments, endpoint, *, post=_post, slots=_slots, log=print):
-    """(themes, method): the local model's when it can, else the heuristic's."""
+def group(comments, endpoint, *, post=_post, slots=_slots, log=print, deadline=None, clock=time.monotonic):
+    """(themes, method): the local model's when it can, else the heuristic's.
+
+    A busy model, or too little time before *deadline* for it, raises Deferred:
+    the repository waits for a later scan rather than settle for the blunter
+    heuristic. The heuristic is for no local endpoint, or a model that fails.
+    """
     if endpoint:
+        timeout = MODEL_TIMEOUT
+        if deadline is not None:
+            timeout = min(MODEL_TIMEOUT, int(deadline - clock() - TIME_MARGIN))
+            if timeout < MIN_MODEL_SECONDS:
+                raise Deferred("too little scan time left for the local model")
         listed = slots(endpoint)
-        busy = (isinstance(listed, list) and listed
-                and all(isinstance(slot, dict) and slot.get("is_processing") for slot in listed))
-        if busy:
-            log("  review themes: every local model slot is busy; grouping by phrase")
-        else:
-            try:
-                return model_themes(comments, endpoint, post=post), "model"
-            except ModelUnavailable as exc:
-                log(f"  review themes: {exc}; grouping by phrase")
+        free = None
+        if isinstance(listed, list) and listed and all(
+                isinstance(slot, dict) and isinstance(slot.get("is_processing"), bool) for slot in listed):
+            idle = [slot.get("id") for slot in listed if slot.get("is_processing") is False]
+            if not idle:
+                raise Deferred("every local model slot is busy")
+            free = idle[0] if isinstance(idle[0], int) else None
+        try:
+            return model_themes(comments, endpoint, post=post, timeout=timeout, slot=free), "model"
+        except ModelUnavailable as exc:
+            log(f"  review themes: {exc}; grouping by phrase")
     return heuristic_themes(comments), "heuristic"
 
 
-def local_endpoint(env=None):
-    """(base url, model) of the free local model, or None; a paid or brokered endpoint is refused."""
+def _resolve(host):
+    return sorted({info[4][0] for info in socket.getaddrinfo(host, None)})
+
+
+def _addresses(url, resolve):
+    """(addresses, port) *url* reaches, or None when it cannot be told."""
+    parts = urllib.parse.urlsplit(url)
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        host = parts.hostname
+        if not host:
+            return None
+        try:
+            found = [ipaddress.ip_address(host)]
+        except ValueError:
+            found = [ipaddress.ip_address(address.split("%", 1)[0]) for address in resolve(host)]
+    except (OSError, ValueError):
+        return None
+    return (found, port) if found else None
+
+
+def local_endpoint(env=None, resolve=_resolve):
+    """(base url, model) of the free local model, or None.
+
+    An allow-list, so nothing here can spend money: the endpoint must reach
+    only loopback or private addresses, and never the subscription broker
+    (FLEET_BROKER_URL) or what it forwards to (FLEET_BROKER_UPSTREAM, by
+    default port 8787 on docker0), which front the paid models.
+    """
     env = os.environ if env is None else env
     url = (env.get("FLEET_OPENCODE_BASE_URL") or "").strip()
     if not url.startswith(("http://", "https://")):
         return None
-    parts = urllib.parse.urlsplit(url)
-    host = (parts.hostname or "").lower()
-    if any(host == paid or host.endswith("." + paid) for paid in PAID_HOSTS):
+    reached = _addresses(url, resolve)
+    if not reached or not all(address.is_loopback or address.is_private for address in reached[0]):
         return None
-    broker = urllib.parse.urlsplit(env.get("FLEET_BROKER_URL") or "http://172.17.0.1:8790")
-    if (host, parts.port) == ((broker.hostname or "").lower(), broker.port):
-        return None
+    docker = env.get("FLEET_DOCKER_HOST_IP") or "172.17.0.1"
+    fronts = [env.get("FLEET_BROKER_URL") or DEFAULT_BROKER_URL,
+              env.get("FLEET_BROKER_UPSTREAM") or f"http://{docker}:{UPSTREAM_PORT}"]
+    for front in fronts:
+        paid = _addresses(front, resolve)
+        if paid is None or (paid[1] == reached[1] and set(paid[0]) & set(reached[0])):
+            return None
     return url, env.get("FLEET_OPENCODE_MODEL") or fleet_settings.DEFAULT_LOCAL_MODEL
 
 
@@ -345,15 +429,21 @@ def file_theme(run, run_json, repo, theme, method):
 
 
 def mine_repo(repo, database, *, owner, fleet, gitea, token, attached=server_beads.attached,
-              endpoint=None, cap=MAX_BEADS_PER_RUN, post=_post, slots=_slots, log=print):
-    """File up to *cap* new theme beads for *repo*; the ids filed. Failures raise to the caller."""
+              endpoint=None, cap=MAX_BEADS_PER_RUN, post=_post, slots=_slots, log=print, deadline=None,
+              clock=time.monotonic):
+    """File up to *cap* new theme beads for *repo*; the ids filed. Failures, and Deferred, raise to the caller.
+
+    *deadline* (on *clock*) bounds the Gitea reads and the model's timeout.
+    """
     run, run_json = attached(database)
     keys, covered = filed_themes(run_json, repo)
-    comments = [item for item in owner_comments(repo, owner=owner, fleet=fleet, gitea=gitea, token=token)
+    comments = [item for item in owner_comments(repo, owner=owner, fleet=fleet, gitea=gitea, token=token,
+                                                deadline=deadline, clock=clock)
                 if item["id"] not in covered]
     if len({item["pull"] for item in comments}) < MIN_PULLS:
+        log(f"  {repo}: no new review themes ({len(comments)} uncovered owner comment(s))")
         return []
-    themes, method = group(comments, endpoint, post=post, slots=slots, log=log)
+    themes, method = group(comments, endpoint, post=post, slots=slots, log=log, deadline=deadline, clock=clock)
     filed = []
     for theme in themes:
         if len(filed) >= cap:
@@ -365,6 +455,8 @@ def mine_repo(repo, database, *, owner, fleet, gitea, token, attached=server_bea
             filed.append(bead_id)
             keys.add(theme["key"].split(":", 1)[-1])
             log(f"  {repo}: filed {bead_id} for review theme {theme['key']} ({method})")
+    if not filed:
+        log(f"  {repo}: no new review themes ({method})")
     return filed
 
 
@@ -388,16 +480,23 @@ def _save(path, state):
     temporary.replace(path)
 
 
-def scan(repos, *, bot, token, gitea, database_for, state_dir, now=None, attached=server_beads.attached,
-         reachable=server_beads.reachable, endpoint=_DEFAULT, log=print, fleet=None, owner_for=None,
-         post=_post, slots=_slots):
-    """The scanner's review-theme phase: mine the most overdue enrolled repository; never raises.
+def scan(repos, *, bot, token, gitea, database_for, state_dir, owner, now=None, attached=server_beads.attached,
+         reachable=server_beads.reachable, endpoint=_DEFAULT, log=print, fleet=None, deadline=None,
+         clock=time.monotonic, post=_post, slots=_slots):
+    """The scanner's review-theme phase: mine the most overdue enrolled repository.
 
     *database_for(repo)* is the beads database its .fleet.json names, or None
-    (not enrolled: checked again in a day). The owner is the repository's
-    owner login unless *owner_for* says otherwise; *fleet* the logins whose
-    pull requests count (the bot, plus FLEET_REVIEW_PULL_AUTHORS). Returns
-    the bead ids filed.
+    (not enrolled: checked again in a day). *owner* is the human owner's Gitea
+    login, or a callable returning it, called once and only when a repository
+    is due: on an organisation's repository the first path segment is no
+    person. *fleet* are the logins whose pull requests count (the bot, plus
+    FLEET_REVIEW_PULL_AUTHORS). *deadline* (on *clock*) is when the caller
+    must be done. Returns the bead ids filed.
+
+    Each repository is marked for retry before it is mined, so a scan killed
+    mid-mining (ScanTimeout, a BaseException, which propagates) moves on to
+    the next repository rather than repeat this one forever. Every other
+    failure is logged and retried after RETRY_SECONDS.
     """
     try:
         if not reachable():
@@ -407,34 +506,55 @@ def scan(repos, *, bot, token, gitea, database_for, state_dir, now=None, attache
         log(f"  review themes: beads server check failed ({str(exc)[:200]})")
         return []
     now = time.time() if now is None else now
-    endpoint = local_endpoint() if endpoint is _DEFAULT else endpoint
-    fleet = set(fleet or ()) | {bot} | {login.strip() for login in
-                                         os.environ.get("FLEET_REVIEW_PULL_AUTHORS", "").split(",")
-                                         if login.strip()}
-    owner_for = owner_for or (lambda repo: repo.split("/", 1)[0])
     path = Path(state_dir) / STATE_FILE
     state = _load(path)
     marks = state["repos"]
     due = sorted((repo for repo in repos if float((marks.get(repo) or {}).get("next") or 0) <= now),
                  key=lambda repo: (float((marks.get(repo) or {}).get("next") or 0), repo))
+    if not due:
+        return []
+    try:
+        login = owner() if callable(owner) else owner
+    except Exception as exc:  # noqa: BLE001 - no owner, nothing to mine; asked again next scan
+        login, reason = None, str(exc)[:200]
+    else:
+        reason = "none configured"
+    if not login:
+        log(f"  review themes: no owner login ({reason}); nothing mined")
+        return []
+    endpoint = local_endpoint() if endpoint is _DEFAULT else endpoint
+    fleet = set(fleet or ()) | {bot} | {name.strip() for name in
+                                         os.environ.get("FLEET_REVIEW_PULL_AUTHORS", "").split(",")
+                                         if name.strip()}
     filed, mined, looked = [], 0, 0
+
+    def mark(repo, seconds):
+        marks[repo] = {"next": now + seconds}
+        try:
+            _save(path, state)
+        except OSError as exc:
+            log(f"  review themes: state not saved ({exc})")
+
     for repo in due:
         if mined >= REPOS_PER_RUN or looked >= LOOKUPS_PER_RUN:
+            break
+        if deadline is not None and deadline - clock() < TIME_MARGIN:
+            log("  review themes: scan deadline near; next scan")
             break
         looked += 1
         try:
             database = database_for(repo)
             if database:
                 mined += 1
-                filed += mine_repo(repo, database, owner=owner_for(repo), fleet=fleet, gitea=gitea, token=token,
-                                   attached=attached, endpoint=endpoint, post=post, slots=slots, log=log)
-            marks[repo] = {"next": now + INTERVAL_SECONDS}
+                mark(repo, RETRY_SECONDS)  # before mining: see the docstring
+                filed += mine_repo(repo, database, owner=login, fleet=fleet, gitea=gitea, token=token,
+                                   attached=attached, endpoint=endpoint, post=post, slots=slots, log=log,
+                                   deadline=deadline, clock=clock)
+            mark(repo, INTERVAL_SECONDS)
+        except Deferred as exc:
+            log(f"  {repo}: review themes deferred ({exc})")
+            mark(repo, RETRY_SECONDS)
         except Exception as exc:  # noqa: BLE001 - retried after RETRY_SECONDS; the scan goes on
             log(f"  {repo}: review themes deferred ({str(exc)[:200]})")
-            marks[repo] = {"next": now + RETRY_SECONDS}
-    if looked:
-        try:
-            _save(path, state)
-        except OSError as exc:
-            log(f"  review themes: state not saved ({exc})")
+            mark(repo, RETRY_SECONDS)
     return filed
