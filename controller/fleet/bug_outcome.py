@@ -39,6 +39,11 @@ KEYS = {"outcome", "reason", "evidence"}
 CLEARED = {"bug_outcome": "", "bug_outcome_reason": "", "bug_outcome_evidence": "",
            "bug_outcome_files": "", "bug_outcome_run": "", "bug_outcome_closed": "",
            "bug_outcome_reported": "", "bug_outcome_noted": ""}
+# The bug step follows the numbered worker steps; this sentence makes it win
+# over step 3's "failing test and production edit within 20 tool actions",
+# which a bug that does not reproduce must not follow (vap-icp3).
+OVERRIDE = ("These bug instructions override step 3 above: reproduce before you write any test or "
+            "edit, and if the bug does not reproduce, skip steps 3 to 6 and make no code change.")
 _BUG = re.compile(r"(?:.*[:/])?bugs?", re.IGNORECASE)
 
 
@@ -196,7 +201,7 @@ def prompt_step(workdir: str, e2e_command: str | None) -> str:
     end_to_end = (f", end to end where you can: the project's end-to-end check is `{e2e_command}`"
                   if e2e_command else "")
     return (
-        "\nThis work is a bug report. Before you change any code, reproduce the bug against the "
+        f"\nThis work is a bug report. {OVERRIDE} Before you change any code, reproduce the bug against the "
         f"checkout as it is now{end_to_end}. If the repository has `.fleet/feature-map.md`, use it "
         "to find how to drive the feature. Record the attempt in `.fleet-evidence/evidence.md`: "
         "the exact commands you ran and what you observed.\n"

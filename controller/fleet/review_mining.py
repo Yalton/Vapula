@@ -2,7 +2,8 @@
 
 A comment the owner keeps writing on the fleet's pull requests is a rule only
 a human enforces. Once a day per repository, the scanner reads the owner's
-review bodies and review comments on the fleet's newest pull requests, groups
+review bodies, review comments and plain conversation comments on the
+fleet's newest pull requests, groups
 the ones that recur across pull requests, and files one bead per new theme in
 that repository's database on the shared beads server: "Add a lint or CI
 check for <pattern>", with the quoted comments and their pull requests. It
@@ -81,6 +82,26 @@ works wrong right better bad here keep move moved call called return returns
 """.split())
 
 
+# A plain conversation comment is boilerplate, not review text, when it is
+# shorter than this or made only of approval and merge words (vap-8s8q).
+MIN_CONVERSATION_CHARS = 20
+BOILERPLATE = frozenset("""
+a after again all and approve approved approving as awesome can ci done for fix fixed for go good great green
+i in is it lgtm looks manually me merge merged merging nice now once ok okay passes passing perfect pr ready
+ship shipping the thank thanks this to when will work you
+""".split())
+
+
+def boilerplate(text):
+    """Whether a conversation comment says nothing a lint could enforce:
+    "LGTM", "Thanks, merging", "Approved, merging once CI is green"."""
+    stripped = (text or "").strip()
+    if len(stripped) < MIN_CONVERSATION_CHARS:
+        return True
+    words = re.findall(r"[a-z]+", stripped.lower().replace("'", "").replace("’", ""))
+    return all(word in BOILERPLATE for word in words)
+
+
 class ModelUnavailable(RuntimeError):
     """The local model could not group the comments; the heuristic does."""
 
@@ -108,9 +129,11 @@ def newest_first(comments):
 
 def owner_comments(repo, *, owner, fleet, gitea, token, requests=REQUEST_BUDGET, deadline=None,
                    clock=time.monotonic):
-    """The owner's review bodies and review comments on *repo*'s newest fleet pull requests.
+    """The owner's review bodies, review comments and conversation comments on
+    *repo*'s newest fleet pull requests.
 
-    Each is {id, pull, url, text}: id "r<review id>" or "c<comment id>". A pull
+    Each is {id, pull, url, text}: id "r<review id>", "c<review comment id>"
+    or "i<conversation comment id>". A pull
     request counts when one of *fleet* opened it; a comment counts when the
     owner wrote it, never the fleet, even if the owner login is the fleet's.
     *requests* bounds the Gitea calls; reading stops with Deferred when
@@ -149,6 +172,14 @@ def owner_comments(repo, *, owner, fleet, gitea, token, requests=REQUEST_BUDGET,
                         found.append({"id": f"c{line['id']}", "pull": number,
                                       "url": line.get("html_url") or link, "text": line["body"],
                                       "at": line.get("created_at") or ""})
+        # Plain conversation comments on the pull request (vap-8s8q).
+        conversation = get(f"/repos/{repo}/issues/{number}/comments?limit=50")
+        if conversation is None:
+            break
+        for note in conversation:
+            if (note.get("user") or {}).get("login") == owner and not boilerplate(note.get("body")):
+                found.append({"id": f"i{note['id']}", "pull": number, "url": note.get("html_url") or link,
+                              "text": note["body"], "at": note.get("created_at") or ""})
     return found
 
 

@@ -817,7 +817,9 @@ def trusted_new_issues(repo, issues, existing, bot, token):
 
     An issue whose bead is held because the issue was edited after its
     snapshot (sync.EDITED_LABEL) is kept too, and re-snapshotted once a trusted
-    user has re-applied the label since (release_edited_hold). A new pickup
+    user has re-applied the label since (release_edited_hold). One closed as
+    not reproduced and reopened by a trusted user is queued again
+    (requeue_reopened_bug). A new pickup
     carries the id of the label event it was trusted under, which the
     projection records beside the text it snapshots.
     """
@@ -837,6 +839,11 @@ def trusted_new_issues(repo, issues, existing, bot, token):
                     user_owner = owner_is_user(repo, token)
                     trusted = trusted_labelers(repo, bot, user_owner)
                 release_edited_hold(repo, issue, bead, trusted, token)
+            if (bead.get("metadata") or {}).get("bug_outcome_closed"):
+                if trusted is None:
+                    user_owner = owner_is_user(repo, token)
+                    trusted = trusted_labelers(repo, bot, user_owner)
+                requeue_reopened_bug(repo, issue, bead, trusted, token)
             continue
         if trusted is None:
             user_owner = owner_is_user(repo, token)
@@ -958,6 +965,75 @@ def release_edited_hold(repo, issue, bead, trusted, token):
     bead["labels"] = [label for label in bead.get("labels") or [] if label != sync.EDITED_LABEL]
     print(f"  {repo}#{number}: re-snapshotted after {found[0]} re-applied the {LABEL} label; "
           "hold released")
+    return True
+
+
+# The issue's updated_at when its latest reopen was judged untrusted: until
+# the issue changes, that reopen is not read from the timeline again.
+BUG_REOPEN_JUDGED_KEY = "bug_reopen_judged"
+
+
+def requeue_reopened_bug(repo, issue, bead, trusted, token):
+    """Run again an issue the fleet closed as not reproduced, once a trusted
+    user reopened it (vap-zzhl); otherwise leave its bead closed.
+
+    The issue is open (it is in the scan's list), so its latest reopen event
+    is the one after the fleet's close. Whoever may start work with the agent
+    label may restart it this way; anyone else's reopen is ignored, and not
+    read again until the issue's updated_at moves (a new reopen moves it).
+    The bead starts over: no bug outcome, no attempts, phase queued, and the
+    issue loses bug_outcome.LABEL. bug_outcome_closed is cleared last, so a
+    failure part way is resumed on the next scan without a second reset: a
+    closed bead already queued is only reopened, and an open one (perhaps
+    already running) only loses the flag. The bead keeps its snapshot: an
+    issue edited since is still held at launch until a trusted re-label.
+    Never raises: one issue, one scan.
+    """
+    number = issue["number"]
+    metadata = bead.get("metadata") or {}
+    closed = bead.get("status") == "closed"
+    try:
+        if not closed or metadata.get("phase") == "queued":
+            if closed:
+                beads.reopen_closed(bead["id"])
+                bead["status"] = "open"
+            beads.set_metadata(bead["id"], bug_outcome_closed="")
+            metadata["bug_outcome_closed"] = ""
+            print(f"  {repo}#{number}: finished requeueing bead {bead['id']} after its reopen")
+            return True
+        if metadata.get("phase") != PHASE_NOT_REPRODUCED:
+            return False
+        judged = issue.get("updated_at") or ""
+        if judged and metadata.get(BUG_REOPEN_JUDGED_KEY) == judged:
+            return False
+        # A timeline that cannot be read is not remembered: the reopen may be the owner's.
+        events = issue_timeline(repo, number, token)
+        reopens = [event for event in events if event.get("type") == "reopen"]
+        latest = max(reopens, key=lambda event: event.get("id") or 0) if reopens else None
+        login = ((latest or {}).get("user") or {}).get("login") or ""
+        if login.lower() not in trusted:
+            print(f"  {repo}#{number}: closed as {bug_outcome.LABEL}; reopened by "
+                  f"{login or 'nobody known'}, not a trusted labeler, so not run again")
+            if judged:
+                beads.set_metadata(bead["id"], **{BUG_REOPEN_JUDGED_KEY: judged})
+                metadata[BUG_REOPEN_JUDGED_KEY] = judged
+            return False
+        label = next((item.get("id") for item in issue.get("labels") or []
+                      if isinstance(item, dict) and item.get("name") == bug_outcome.LABEL), None)
+        if label is not None:
+            gitea(f"/repos/{repo}/issues/{number}/labels/{label}", token, "DELETE")
+        fresh = {key: value for key, value in FRESH_ATTEMPT_FIELDS.items() if key != "bug_outcome_closed"}
+        set_phase(bead, "queued", **fresh, **{BUG_REOPEN_JUDGED_KEY: ""})
+        metadata.update(fresh, phase="queued")
+        beads.reopen_closed(bead["id"])
+        bead["status"] = "open"
+        beads.set_metadata(bead["id"], bug_outcome_closed="")
+        metadata["bug_outcome_closed"] = ""
+    except Exception as exc:  # noqa: BLE001 - resumed on the next scan
+        print(f"  {repo}#{number}: reopened after {bug_outcome.LABEL}, not requeued yet "
+              f"({one_line(exc, token)})", file=sys.stderr)
+        return False
+    print(f"  {repo}#{number}: reopened by {login} after {bug_outcome.LABEL}; bead {bead['id']} queued again")
     return True
 
 

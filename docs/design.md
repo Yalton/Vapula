@@ -394,9 +394,11 @@ time left minus that minute.
 `.fleet.json` names a beads database on the shared server; others are checked
 again a day later. Only pull requests the fleet opened count (the bot, plus
 any logins in `FLEET_REVIEW_PULL_AUTHORS`, e.g. Vapula's own Gitea account),
-the 30 most recently updated, and only the owner's review bodies and review
-line comments on them: not the fleet's, not other reviewers', not plain
-conversation comments. The owner is a person, not the repository's path
+the 30 most recently updated, and only the owner's comments on them: review
+bodies, review line comments and plain conversation comments (vap-8s8q), not
+the fleet's and not other reviewers'. A conversation comment under 20
+characters, or made only of approval and merge words ("LGTM", "Approved,
+merging once CI is green"), is boilerplate and skipped. The owner is a person, not the repository's path
 (organisation repositories such as `artifactory/*` have none):
 `FLEET_REVIEW_OWNER`, else the account behind the owner Gitea token
 (`~/.config/agent-fleet/owner-gitea-token`). With neither, the phase logs "no
@@ -650,8 +652,25 @@ Design calls:
   and completed work lands; a human gate would make every stale bug cost the
   owner a click. The close is cheap to undo: the label finds them, and
   reopening a repo bead requeues it (the label is not in
-  `EXCLUDED_LABELS`). A reopened Gitea issue is not picked up again, since a
-  closed mirror stays closed; file a new issue to retry.
+  `EXCLUDED_LABELS`), and so does reopening a Gitea issue (below).
+- **A trusted reopen requeues an issue (vap-zzhl).** Sync otherwise leaves a
+  closed mirror closed, since an open issue is no evidence of outstanding
+  work. A mirror closed with `bug_outcome_closed` is the exception: when its
+  issue is open again, sync reads the timeline and requeues it only if the
+  latest `reopen` event is by a trusted labeler (the owner, the bot, or
+  `fleet.trusted_labelers`), the same people whose agent label starts work;
+  anyone else's reopen is logged and ignored, since issue text goes to a
+  worker with a shell. An untrusted reopen is remembered by the issue's
+  `updated_at` (`bug_reopen_judged`), so the timeline is not read again until
+  the issue changes; an unreadable timeline is not remembered. A requeue
+  removes `fleet:not-reproduced` from the issue, clears the bug-outcome
+  fields and every attempt count (`FRESH_ATTEMPT_FIELDS`), sets the phase to
+  `queued` (with a fresh `phase_started_at`), reopens the mirror, and clears
+  `bug_outcome_closed` last. A failure part way resumes without a second
+  reset: a closed mirror already queued is only reopened, and an open one,
+  which may already be running, only loses the flag. The mirror keeps its snapshot: steps added in a comment
+  reach the worker with the issue, but an edited title or body still holds
+  the bead at launch until a trusted re-label, as for any edit.
 - **Abuse costs an attempt.** A bad, unproven or misplaced outcome (work not
   labelled bug, a CI or repair run, code changes beside it) is dropped and
   logged; a run with nothing else to show is then an ordinary failed attempt.
