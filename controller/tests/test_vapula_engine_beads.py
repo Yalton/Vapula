@@ -1175,11 +1175,22 @@ class ProjectPlanningTests(unittest.TestCase):
         self.eng._start_follow_ups()
         thread = self.store.thread(self.tid)
         self.assertEqual((thread["state"], thread["followups"]), ("queued", 1))
+        seen = {}
+
+        def started(workdir, prompt, *args, **kwargs):
+            context = Path(workdir) / ".fleet-planning"
+            seen.update({p.name: p.read_text() for p in context.iterdir()})
+            return PLANNER, ""
+
+        self.start.side_effect = started
         self.step()
         prompt = self.start.call_args.args[1]
-        self.assertIn("- planner: One part Which shell?", prompt)
-        self.assertIn("- owner: bash, please", prompt)
-        self.assertIn('"key": "add"', prompt)
+        self.assertIn("bash, please", prompt)  # the newest reply is quoted; the rest is in files
+        self.assertIn("## planner\n\nOne part Which shell?", seen["conversation.md"])
+        self.assertIn("## owner\n\nbash, please", seen["conversation.md"])
+        self.assertIn('"key": "add"', seen["breakdown.json"])
+        self.assertEqual(seen["brief.md"], "A calculator with a CLI\n")
+        self.assertNotIn('"key": "add"', prompt)
         self.assertEqual(self.store.pending_messages(self.tid), [])
 
     def test_a_usage_limit_pauses_the_chat_like_any_direct_job_and_resumes_on_its_own_override(self):
@@ -1227,6 +1238,120 @@ class ProjectPlanningTests(unittest.TestCase):
             self.eng.release(self.tid)
         with self.assertRaisesRegex(ValueError, "planning chat"):
             self.eng.handoff(self.tid, "local")
+
+
+class ProjectPlanningCleanupTests(unittest.TestCase):
+    """Review fixes: bounded prompts, no leaked checkouts, committed outputs ignored, restarts."""
+    setUp, step, breakdown = ProjectPlanningTests.setUp, ProjectPlanningTests.step, ProjectPlanningTests.breakdown
+
+    def test_the_prompt_stays_under_its_limit_however_large_the_chat_grows(self):
+        from vapula import prompts
+        huge = "\U0001F600" * 20000  # 80 KB of UTF-8 in the largest brief the page accepts
+        self.store.record_project_plan(self.project["id"], breakdown=self.breakdown(), spec="s" * 60000, note="",
+                                       turn=1)
+        with closing_db(self.store) as db:
+            db.execute("UPDATE projects SET brief = ? WHERE id = ?", (huge, self.project["id"]))
+        self.store.set_state(self.tid, "queued", "", followups=1)
+        self.store.add_message(self.tid, "\U0001F600" * 8000)
+        self.step()
+        prompt = self.start.call_args.args[1]
+        self.assertLessEqual(len(prompt.encode()), prompts.PROJECT_PROMPT_LIMIT)
+        self.assertIn(".fleet-planning/brief.md", prompt)
+        # At the limit: a brief that just fits is quoted, one byte more is pointed at.
+        base = prompts.project_planning_prompt(repo="o/r", kind="spec", brief="", latest=[], files=["brief.md"])
+        room = prompts.PROJECT_PROMPT_LIMIT - len(base.encode())
+        fits = prompts.project_planning_prompt(repo="o/r", kind="spec", brief="x" * room, latest=[],
+                                               files=["brief.md"])
+        self.assertEqual(len(fits.encode()), prompts.PROJECT_PROMPT_LIMIT)
+        self.assertIn("x" * room, fits)
+        over = prompts.project_planning_prompt(repo="o/r", kind="spec", brief="x" * (room + 1), latest=[],
+                                               files=["brief.md"])
+        self.assertNotIn("x" * 100, over)
+
+    def test_committed_output_files_are_removed_before_the_planner_runs(self):
+        def prepared(workdir, *args, **kwargs):
+            _prepared(workdir)
+            (Path(workdir) / ".fleet-breakdown.json").write_text('{"epics": []}')
+            (Path(workdir) / ".fleet-spec.md").write_text("old spec")
+            return Path(workdir), "sha0"
+
+        self.prepare.side_effect = prepared
+        seen = []
+        self.start.side_effect = lambda workdir, *a, **k: (seen.extend(
+            name for name in (".fleet-breakdown.json", ".fleet-spec.md") if (Path(workdir) / name).exists()),
+            (PLANNER, ""))[1]
+        self.step()
+        self.assertEqual(seen, [])
+
+    def test_a_failed_launch_removes_its_checkout(self):
+        self.start.side_effect = RuntimeError("docker run failed")
+        with patch("fleet.launch.stop_and_revoke"), patch("fleet.isolation.reclaim_candidate"):
+            self.step()
+        self.assertEqual(self.store.thread(self.tid)["state"], "stalled")
+        self.assertFalse(Path(self.store.attempt(1)["workspace"]).exists())
+
+    def test_stop_and_restart_remove_the_checkout(self):
+        self.step()
+        workdir = Path(self.store.attempt(1)["workspace"])
+        self.assertTrue(workdir.exists())
+        with patch("fleet.launch.stop_and_revoke"), patch("fleet.isolation.reclaim_candidate"), \
+             patch.object(self.eng, "_quiesce_attempt"), patch("vapula.worker_events.fetch_events", return_value=[]):
+            self.eng.stop(self.tid)
+        self.assertFalse(workdir.exists())
+        self.store.set_state(self.tid, "queued", "")
+        self.step()
+        workdir = Path(self.store.current_attempt(self.tid)["workspace"])
+        self.store.update_attempt(self.store.current_attempt(self.tid)["id"], endpoint="")  # lost before launch
+        with patch.object(self.eng, "_stop_attempt"), patch("fleet.isolation.reclaim_candidate"):
+            self.step()
+        self.assertEqual(self.store.thread(self.tid)["state"], "queued")
+        self.assertFalse(workdir.exists())
+
+    def test_a_restart_after_the_turn_was_recorded_does_not_plan_it_again(self):
+        self.step()
+        attempt = self.store.current_attempt(self.tid)
+        self.store.record_project_plan(self.project["id"], breakdown=self.breakdown(["Which shell?"]), spec=None,
+                                       note="", turn=1)
+        self.store.update_attempt(attempt["id"], status="FINISHED", finished_at="2026-11-02T18:00:00+00:00")
+        self.step()
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("planned", "the planner has questions for you"))
+        self.assertEqual(self.start.call_count, 1)
+
+    def test_idle_planning_chats_are_pruned_but_a_running_turn_is_not(self):
+        self.step()
+        stale = Path(self.store.attempt(1)["workspace"])
+        self.store.set_state(self.tid, "planning")
+        self.eng.clock = lambda: 4_000_000_000
+        self.assertEqual(self.eng.prune_workspaces(), [])  # planning: a turn may be running
+        self.store.update_attempt(1, status="FINISHED", finished_at="2026-11-02T18:00:00+00:00")
+        self.store.set_state(self.tid, "planned", "breakdown ready")
+        with patch("fleet.isolation.reclaim_candidate"), patch.object(self.eng, "_quiesce_attempt"):
+            self.assertEqual(self.eng.prune_workspaces(), [self.tid])
+        self.assertFalse(stale.exists())
+
+    def test_a_planning_chat_is_deleted_only_once_its_project_stops_planning(self):
+        self.store.set_state(self.tid, "planned", "breakdown ready")
+        with self.assertRaisesRegex(ValueError, "stop planning the project"):
+            self.eng.delete(self.tid)
+        self.store.release_project(self.project["id"])
+        with patch.object(self.eng, "_quiesce_attempt"):
+            self.eng.delete(self.tid)
+        self.assertIsNone(self.store.thread(self.tid))
+
+
+def closing_db(store):
+    from contextlib import closing
+
+    class Db:
+        def __enter__(self):
+            self.conn = store._connect()
+            return self.conn
+
+        def __exit__(self, *exc):
+            self.conn.commit()
+            self.conn.close()
+    return Db()
 
 
 def plan_module():

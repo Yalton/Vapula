@@ -1087,7 +1087,8 @@ class Store:
                 return False
             replies = json.loads(row[0] or "[]")
             replies.append({"turn": turn, "at": now(), "summary": (breakdown or {}).get("summary", ""),
-                            "questions": (breakdown or {}).get("questions", []), "note": note})
+                            "questions": (breakdown or {}).get("questions", []), "note": note,
+                            "new_breakdown": breakdown is not None})
             sets, args = ["plan_replies_json = ?", "updated_at = ?"], [json.dumps(replies), now()]
             if breakdown is not None:
                 sets.append("breakdown_json = ?")
@@ -1418,8 +1419,11 @@ class Store:
                 return "its review pull requests are still being opened; delete it when that finishes"
             if thread["bd_parent"] and not thread["bd_closed"]:
                 return "its beads are still being closed; try again in a minute"
-        elif kind != "direct" or state not in FINAL:
+        elif kind != "direct" or state not in FINAL | {"planned"}:
             return "stop this chat before deleting it"
+        elif thread["project_id"] and db.execute("SELECT 1 FROM projects WHERE id = ? AND state = 'planning'",
+                                                 (thread["project_id"],)).fetchone():
+            return "this is a project's planning chat; stop planning the project, then delete it"
         if db.execute("SELECT 1 FROM attempts WHERE thread_id = ? AND finished_at IS NULL",
                       (thread["id"],)).fetchone():
             return "a worker is still running; stop it first"

@@ -177,8 +177,9 @@ PROJECT_PLANNING_PROMPT = """You are planning a project in the repository {repo}
 anything: read the repository as much as you need, then break the work down into beads that
 other agents will build one at a time, each in a fresh session that knows only its bead.
 
-{brief}
-{spec}{breakdown}{conversation}
+{brief}{latest}
+Read these files first; they are in `{context_dir}/` at the root of the checkout:
+{files}
 Write `{breakdown_file}` at the root of the checkout, as JSON:
 
 {{"summary": "what you planned or changed, in one or two sentences",
@@ -190,30 +191,54 @@ Write `{breakdown_file}` at the root of the checkout, as JSON:
                           "priority": 2, "depends_on": ["key-of-a-bead-that-must-land-first"]}}]}}]}}
 
 Keys are lowercase letters, digits and dashes, unique across the file; depends_on names other
-child beads only. Each bead must stand alone and be finishable in one session. At most
-{epics} epics, {children} beads per epic and {total} beads in all; no other fields.
+child beads only. When you revise a breakdown, keep the keys of beads that stay. Each bead
+must stand alone and be finishable in one session. At most {epics} epics, {children} beads
+per epic and {total} beads in all; no other fields.
 If you need answers first, ask them in "questions" (at most {questions}) and plan what you can;
 the owner replies and you plan again with the answers.{concept}
 Do not edit any other file, commit, push, or open a pull request.
 """
 
+# Claude workers receive the prompt in one environment variable, which Linux caps at 128 KiB:
+# everything that grows with the chat lives in files, and the prompt itself stays under this.
+PROJECT_PROMPT_LIMIT = 64 * 1024
+PROJECT_CONTEXT_DIR = ".fleet-planning"
+PROJECT_CONTEXT_FILES = {
+    "brief.md": "the owner's {label}",
+    "spec.md": "the spec you wrote from the concept last time",
+    "breakdown.json": "your current breakdown, to revise",
+    "conversation.md": "the planning conversation so far, oldest first",
+}
 
-def project_planning_prompt(*, repo, kind, brief, spec, breakdown, conversation):
-    """A project planning turn's prompt. *conversation*: (who, text) pairs, oldest first, where
-    who is "owner" or "planner"; *breakdown*: the last valid one, or None."""
-    import json as _json
+
+def project_planning_prompt(*, repo, kind, brief, latest, files):
+    """A project planning turn's prompt, at most PROJECT_PROMPT_LIMIT bytes in UTF-8.
+
+    *files*: the names in PROJECT_CONTEXT_DIR the controller wrote for this turn (the brief,
+    spec, breakdown and conversation); *latest*: the owner's messages this turn answers.
+    The brief and those messages are quoted inline only while the prompt stays under the
+    limit; the files always hold them."""
     from vapula import plan
     label = "spec" if kind == "spec" else "concept"
-    text = f"The owner's {label}:\n<<<\n{brief}\n>>>\n"
-    written = (f"\nThe spec you wrote from the concept last time:\n<<<\n{spec}\n>>>\n"
-               if kind == "concept" and spec else "")
-    current = (f"\nYour current breakdown (revise it; keep the keys of beads that stay):\n"
-               f"{_json.dumps({k: breakdown[k] for k in ('epics',)}, indent=1)}\n" if breakdown else "")
-    talk = ("\nThe conversation so far (oldest first):\n"
-            + "\n".join(f"- {who}: {said}" for who, said in conversation) + "\n" if conversation else "")
+    listed = "".join(f"- `{name}`: {PROJECT_CONTEXT_FILES[name].format(label=label)}\n" for name in files)
     concept = (f"\nThis is a concept, not a spec: also write `{plan.SPEC_FILE}`, a short Markdown spec "
                "of what will be built, and plan from it." if kind == "concept" else "")
-    return PROJECT_PLANNING_PROMPT.format(
-        repo=repo, brief=text, spec=written, breakdown=current, conversation=talk,
-        breakdown_file=plan.BREAKDOWN_FILE, epics=plan.EPIC_LIMIT, children=plan.CHILD_LIMIT,
-        total=plan.BEAD_TOTAL, questions=plan.QUESTION_LIMIT, concept=concept)
+
+    def render(brief_text, latest_text):
+        return PROJECT_PLANNING_PROMPT.format(
+            repo=repo, brief=brief_text, latest=latest_text, context_dir=PROJECT_CONTEXT_DIR, files=listed,
+            breakdown_file=plan.BREAKDOWN_FILE, epics=plan.EPIC_LIMIT, children=plan.CHILD_LIMIT,
+            total=plan.BEAD_TOTAL, questions=plan.QUESTION_LIMIT, concept=concept)
+
+    inline_brief = f"The owner's {label}:\n<<<\n{brief}\n>>>\n"
+    pointer_brief = f"The owner's {label} is in `{PROJECT_CONTEXT_DIR}/brief.md`.\n"
+    inline_latest = ("\nThe owner's newest messages, which this turn answers:\n<<<\n" + "\n---\n".join(latest)
+                     + "\n>>>\n" if latest else "")
+    pointer_latest = (f"\nThe owner has replied; the newest messages are at the end of "
+                      f"`{PROJECT_CONTEXT_DIR}/conversation.md`.\n" if latest else "")
+    for brief_text, latest_text in ((inline_brief, inline_latest), (pointer_brief, inline_latest),
+                                    (pointer_brief, pointer_latest)):
+        prompt = render(brief_text, latest_text)
+        if len(prompt.encode("utf-8")) <= PROJECT_PROMPT_LIMIT:
+            return prompt
+    raise ValueError("the planning prompt is over its size limit")  # the template alone never is
