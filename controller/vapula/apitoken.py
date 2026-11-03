@@ -83,6 +83,9 @@ def main(argv=None, path=None) -> None:
                         help="direct jobs may set past_usage_gate on and run past the usage gate (default off)")
     parser.add_argument("--may-report-outcomes", action=argparse.BooleanOptionalAction, default=None,
                         help="may report closed fleet pull requests for the track record (the scanner; default off)")
+    parser.add_argument("--may-submit-goal-jobs", action=argparse.BooleanOptionalAction, default=None,
+                        help="may submit goal jobs, loops that run iterations until a stop condition or a "
+                             "cap (default off)")
     parser.add_argument("--callback-host", action="append", default=None,
                         help="host or host:port callbacks may go to (repeatable; none: no callbacks)")
     parser.add_argument("--max-open-jobs", type=int, default=None,
@@ -117,6 +120,7 @@ def main(argv=None, path=None) -> None:
                        ("may_create_repo", args.may_create_repo), ("may_merge_review", args.may_merge_review),
                        ("may_pass_usage_gate", args.may_pass_usage_gate),
                        ("may_report_outcomes", args.may_report_outcomes),
+                       ("may_submit_goal_jobs", args.may_submit_goal_jobs),
                        ("callback_hosts", args.callback_host),
                        ("max_open_jobs", args.max_open_jobs)):
         if value is not None:
@@ -127,6 +131,7 @@ def main(argv=None, path=None) -> None:
     entry.setdefault("may_merge_review", False)
     entry.setdefault("may_pass_usage_gate", False)
     entry.setdefault("may_report_outcomes", False)
+    entry.setdefault("may_submit_goal_jobs", False)
     token, entry["token_sha256"] = config.new_token()
     secret = None
     if args.rotate_secret or not entry.get("callback_secret"):

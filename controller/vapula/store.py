@@ -39,11 +39,11 @@ TEAM_STATES = {"queued", "leading", "running", "final-review", "epic-final-pendi
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation",
                   "opencode_turn_id", "opencode_user_id", "opencode_started_ms", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent", "repo_shas_json",
-                  "wip_sha"}
+                  "wip_sha", "token_budget", "tokens_spent"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
                  "stop_message_id", "completion_summary", "review_pull", "reviewed_shas_json", "merged_at",
-                 "resume_at", "usage_pauses", "released_branch", "contact"}
+                 "resume_at", "usage_pauses", "released_branch", "contact", "goal_outcome"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
                 "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed", "last_failure"}
@@ -924,21 +924,25 @@ class Store:
             return "created", thread_id
 
     def create_direct(self, contact, repo, instruction, *, api_client="", client_ref="", callback_url="",
-                      past_gate="inherit"):
+                      past_gate="inherit", goal=None):
+        """*goal*: a goal job's validated spec (vapula.goals.parse); its past_gate is always off."""
         with closing(self._connect()) as db, db:
             return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url,
-                                       past_gate)
+                                       past_gate, goal)
 
     def _insert_direct(self, db, contact, repo, instruction, api_client, client_ref, callback_url,
-                       past_gate="inherit"):
+                       past_gate="inherit", goal=None):
         if past_gate not in PAST_GATE:
             raise ValueError(f"past_gate must be one of {', '.join(PAST_GATE)}")
+        if goal is not None:
+            past_gate = "off"  # a goal loop never runs a subscription past the usage gate
         tid = f"d-{secrets.token_hex(6)}"
         v, at = self._bump(db), now()
         db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, api_client,"
-                   " client_ref, callback_url, past_gate, created_at, updated_at, version)"
-                   " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
-                   (tid, contact, repo, instruction, api_client, client_ref, callback_url, past_gate, at, at, v))
+                   " client_ref, callback_url, past_gate, goal_json, created_at, updated_at, version)"
+                   " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (tid, contact, repo, instruction, api_client, client_ref, callback_url, past_gate,
+                    json.dumps(goal) if goal is not None else "", at, at, v))
         return tid
 
     def set_past_gate(self, thread_id, value):
@@ -949,7 +953,7 @@ class Store:
                     (value,))
 
     def create_job(self, api_client, client_ref, contact, repo, instruction, callback_url="", max_open=None,
-                   past_gate="inherit"):
+                   past_gate="inherit", goal=None):
         """A direct thread for an API client: (id, True), or (existing id, False) when
         the client already has a job under *client_ref*. Raises JobLimit when the
         client already has *max_open* jobs that are not done.
@@ -963,7 +967,7 @@ class Store:
             if existing is not None:
                 return existing, False
             return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url,
-                                       past_gate), True
+                                       past_gate, goal), True
 
     @staticmethod
     def _claim_job(db, api_client, client_ref, max_open):
@@ -1412,9 +1416,13 @@ class Store:
         return row["branch"] if row else ""
 
     def job_details(self, rows):
-        """*rows* (threads) with the "prs" and "branch" jobs.view reads, over one connection for all of them."""
+        """*rows* (threads) with the "prs" and "branch" jobs.view reads, over one connection for all of them;
+        a goal job's also with its current series' "goal_iterations"."""
         with closing(self._connect()) as db:
-            return [{**row, "prs": self._pulls(db, row["id"]), "branch": self._job_branch(db, row["id"])}
+            return [{**row, "prs": self._pulls(db, row["id"]), "branch": self._job_branch(db, row["id"]),
+                     **({"goal_iterations": [dict(r) for r in db.execute(
+                         "SELECT * FROM goal_iterations WHERE thread_id = ? AND series = ? ORDER BY seq",
+                         (row["id"], row.get("followups") or 0))]} if row.get("goal_json") else {})}
                     for row in rows]
 
     def pulls(self, thread_id):
@@ -1435,6 +1443,42 @@ class Store:
             v = self._bump(db)
             db.execute("UPDATE threads SET planner = ?, updated_at = ?, version = ? WHERE id = ?",
                        (planner, now(), v, thread_id))
+
+    # -- goal jobs (vap-ec0r.9): one row per iteration, keyed by its number, so a restart never adds one
+    def goal_iteration_start(self, thread_id, series, seq, attempt_id):
+        """Record that iteration *seq* runs in *attempt_id*; a relaunch of the same iteration keeps its row."""
+        with closing(self._connect()) as db, db:
+            db.execute("INSERT INTO goal_iterations (thread_id, series, seq, attempt_id, created_at)"
+                       " VALUES (?, ?, ?, ?, ?) ON CONFLICT (thread_id, series, seq) DO UPDATE SET"
+                       " attempt_id = excluded.attempt_id WHERE goal_iterations.outcome = 'running'",
+                       (thread_id, series, seq, attempt_id, now()))
+            v = self._bump(db)
+            db.execute("UPDATE threads SET updated_at = ?, version = ? WHERE id = ?", (now(), v, thread_id))
+
+    def goal_iteration_finish(self, thread_id, series, seq, outcome, *, commit_sha="", check_result="",
+                              metric=None, detail=""):
+        """Settle iteration *seq*: outcome 'committed' or 'failed'. Repeating it rewrites the same row."""
+        with closing(self._connect()) as db, db:
+            db.execute("INSERT INTO goal_iterations (thread_id, series, seq, created_at) VALUES (?, ?, ?, ?)"
+                       " ON CONFLICT (thread_id, series, seq) DO NOTHING", (thread_id, series, seq, now()))
+            db.execute("UPDATE goal_iterations SET outcome = ?, commit_sha = ?, check_result = ?, metric = ?,"
+                       " detail = ?, finished_at = ? WHERE thread_id = ? AND series = ? AND seq = ?",
+                       (outcome, commit_sha, check_result, metric, detail[:2000], now(), thread_id, series, seq))
+            v = self._bump(db)
+            db.execute("UPDATE threads SET updated_at = ?, version = ? WHERE id = ?", (now(), v, thread_id))
+
+    def goal_iterations(self, thread_id, series):
+        return self._rows("SELECT * FROM goal_iterations WHERE thread_id = ? AND series = ? ORDER BY seq",
+                          (thread_id, series))
+
+    def goal_tokens_charged(self, thread_id, series):
+        """Frontier tokens a goal series' iteration workers spent: what the broker reported at revoke,
+        or the whole grant when it never did. Reviewers (role set) are not iterations."""
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT COALESCE(SUM(CASE WHEN tokens_spent >= 0 THEN tokens_spent"
+                             " ELSE token_budget END), 0) FROM attempts WHERE thread_id = ? AND series = ?"
+                             " AND role = '' AND bead_seq >= 1", (thread_id, series)).fetchone()
+        return int(row[0])
 
     def plan(self, thread_id, series):
         return self._rows("SELECT * FROM beads WHERE thread_id = ? AND series = ? ORDER BY seq",
@@ -1533,7 +1577,8 @@ class Store:
             if problem:
                 raise ValueError(problem)
             for table in ("attempts", "messages", "events", "beads", "callbacks", "pulls", "pieces", "reviews",
-                          "agent_messages", "team_tool_calls", "screenshots", "epics", "team_specs"):
+                          "agent_messages", "team_tool_calls", "screenshots", "epics", "team_specs",
+                          "goal_iterations"):
                 db.execute(f"DELETE FROM {table} WHERE thread_id = ?", (thread_id,))
             if row["kind"] == "ticket":
                 db.execute("INSERT OR IGNORE INTO deleted_tickets (thread_id, started_at, deleted_at)"

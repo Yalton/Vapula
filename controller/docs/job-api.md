@@ -42,6 +42,7 @@ Each client is an entry in `~/.config/vapula/config.json` under `api_clients`:
 | `may_merge_review` | Whether a team job may set `merge_review: true`. Default false; `--may-merge-review` grants it. |
 | `may_pass_usage_gate` | Whether a direct job may set `past_usage_gate: "on"` and run past the fleet usage gate. Default false; `--may-pass-usage-gate` grants it. `"off"` and `"inherit"` need no grant. |
 | `may_report_outcomes` | Whether the client may report closed fleet pull requests for the track record (`/api/v1/track-record/pulls`), for any repository. Only the scanner's client should have it. Default false; `--may-report-outcomes` grants it, and deploy grants it to the client holding the scanner's token (`~/agent-fleet/vapula-token`, matched by hash, token not rotated) before restarting Vapula (`python3 -m vapula.apitoken --grant-scanner-outcomes <token-file>`). Reading the summary needs no grant. |
+| `may_submit_goal_jobs` | Whether the client may submit `kind: "goal"` jobs (see Goal jobs below), loops that keep running iterations until a stop condition holds or a cap is reached. Default false; `--may-submit-goal-jobs` grants it. The owner's New task form needs no grant. |
 | `callback_hosts` | Required for callbacks. A callback URL's host must be one of these: either a bare `host` (any port) or `host:port`. When empty, the client cannot use `callback_url`; this allowlist is the SSRF control. |
 | `max_open_jobs` | Optional positive integer, default 10. How many of the client's jobs may be not done (any state but `merged`, `stalled` or `failed`) at once. A POST past the cap gets 429. This bounds what a leaked or looping token can queue. |
 | `public_url` | Top-level and optional. Vapula address used to build each job's `url`. Without it, `url` is a relative path. Its origin is also the one browser origin `/mcp` accepts by default. |
@@ -81,7 +82,7 @@ Errors are JSON `{"error": "..."}`:
 | Status | When |
 | --- | --- |
 | 401 | Token missing or wrong (with `WWW-Authenticate: Bearer`) |
-| 403 | Repo outside `repos`, `new_repo` without `may_create_repo`, `past_usage_gate: "on"` without `may_pass_usage_gate`, an agent that only works tickets, an archived agent, or the bot cannot write to the repo |
+| 403 | Repo outside `repos`, `new_repo` without `may_create_repo`, `past_usage_gate: "on"` without `may_pass_usage_gate`, `kind: "goal"` without `may_submit_goal_jobs`, an agent that only works tickets, an archived agent, or the bot cannot write to the repo |
 | 404 | Unknown route, a contact outside `contacts`, or a job that is not yours |
 | 400 | Invalid body |
 | 415 | POST without a JSON content type |
@@ -126,6 +127,28 @@ The owner's New team job form starts with epic mode enabled and a `main` team wo
 The response is `201 Created` with the job body (below). A repeated `client_ref` gets `200 OK` instead.
 
 When the client already has `max_open_jobs` jobs that are not done, the response is `429 Too Many Requests` with `Retry-After: 60` and nothing is created. Stalled jobs count as done, so they do not hold a slot. A stalled or merged job that gets a follow-up message is open again and counts toward the cap. However, the cap never refuses a follow-up message itself. Resending a `client_ref` the client already used still returns that job with 200, even at the cap. The `client_ref` lookup, the count, and the insert run in one database write transaction, so concurrent submissions cannot exceed the cap.
+
+### Goal jobs
+
+Submit `kind: "goal"` (needs `may_submit_goal_jobs`; otherwise 403 `goal jobs need may_submit_goal_jobs`) with the direct-job fields and a `goal` object to run a loop of iterations on one branch. Each iteration is a fresh worker that gets the instruction, the controller's log of earlier iterations (commit, check result, metric, why an iteration was not committed) and the end of the last check's output. Vapula verifies the iteration with the project's `verify_command` as for any job, commits it, then runs the goal's check on the same frozen candidate in a fresh network-less verifier container (never on the Vapula host), with the check timeout and the usual 4 MiB output cap. A committed iteration is pushed to the job's branch at once. An iteration that fails verification or changes nothing is not committed but still counts; three in a row end the loop as stuck. A failing check does not stop the loop: the next iteration is told what it printed.
+
+| `goal` field | Required | Notes |
+| --- | --- | --- |
+| `stop_command` | one of | Done when this command exits 0 |
+| `metric_command` | one of | With `target` (a number) and `direction` (`min` or `max`). The metric is the last line of its output that is a single number; done when it is `<= target` (`min`) or `>= target` (`max`). No number, or a non-zero exit, is a failed check. |
+| `max_iterations` | no | 1-50, default 5 |
+| `max_minutes` | no | 5-1440, default 480. Wall clock from the first iteration's launch, including time spent waiting on the usage gate. A worker still running when it runs out is stopped and its work dropped. |
+| `token_budget` | no | 50000-50000000, default 3000000 frontier tokens. Each iteration's broker grant is capped at what is left; an iteration is charged what the broker reports at revoke (input plus output tokens), or its whole grant when that is unknown. Local-model iterations, the publication reviewer and repairs are not charged. The loop ends once less than 20000 is left. |
+| `check_timeout_seconds` | no | 10-3600, default 600 |
+
+A goal job never runs past the usage gate: `past_usage_gate` is stored `off` and `"on"` is 400, and the owner cannot change it later. A gate pause waits in `usage-wait` and resumes the same iteration; it is not counted. `new_repo` is 400 (a goal needs code to measure). The loop ends when the condition holds or a cap is reached; then one pull request lists every iteration's commit, check result and metric, titled `Goal met: ...` or `Goal not met: ...`, through the usual publication review. Vapula never merges a goal pull request: the owner keeps or drops commits and merges it. When no iteration was committed the job fails with `goal not met: ...`. Stop keeps every committed iteration on the job's branch, and Release pushes them to a release branch. Once a loop has ended, messages are refused; submit a new goal job to continue.
+
+The job body for a goal job has `kind: "goal"`, `goal` (the parsed spec: `mode` `check` or `metric`, `command`, `target`, `direction` and the caps), `goal_outcome` (`null` while it runs, then `met` or `not met: <reason>`) and `iterations` (`seq`, `outcome` `running`/`committed`/`failed`, `commit_sha`, `check`, `metric`).
+
+```json
+{"kind":"goal","contact":"claude","repo":"example-owner/service","instruction":"Make the parser faster",
+ "goal":{"metric_command":"python bench.py","target":120,"direction":"min","max_iterations":8,"token_budget":2000000}}
+```
 
 ### GET /api/v1/jobs/{id}
 

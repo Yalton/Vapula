@@ -25,7 +25,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fleet import evidence, isolation, launch, project, recovery, usage
-from vapula import (agents, capacity, naming, plan, publication_review, review, tidy, track_record,
+from fleet.maintenance_scenario import OWNER_MERGE_MARKER
+from vapula import (agents, capacity, goals, naming, plan, publication_review, review, tidy, track_record,
                     worker_events, workflow_lifecycle)
 from vapula.config import Contact
 from vapula.gitea import GiteaError, WORKER_EVIDENCE_PENDING, RISK_PENDING
@@ -122,7 +123,11 @@ def neutralize(text):
 
 
 def pr_title(thread):
-    return neutralize(thread["instruction"].splitlines()[0][:80])
+    title = neutralize(thread["instruction"].splitlines()[0][:80])
+    outcome = thread.get("goal_outcome") or ""
+    if outcome:  # a goal job's pull request says whether the loop reached its goal
+        return f"Goal {'met' if outcome == 'met' else 'not met'}: {title}"
+    return title
 
 
 def _quote(text):
@@ -224,6 +229,12 @@ def assumptions_path(thread_repo):
     """Every bead's assumptions for one series, kept beside the thread repository."""
     thread_repo = Path(thread_repo)
     return thread_repo.parent / f"{thread_repo.name}.assumptions.md"
+
+
+def goal_check_path(thread_repo, seq):
+    """A goal iteration's check result, saved before its commit so a restart never checks it again."""
+    thread_repo = Path(thread_repo)
+    return thread_repo.parent / f"{thread_repo.name}.goal{seq}.json"
 
 
 def bead_metadata_path(thread_repo, bead_seq):
@@ -534,6 +545,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.set_state(thread["id"], "failed", f"contact {thread['contact']} cannot take direct tasks")
             return
         thread = self._ensure_repo(thread)
+        goal = self.goal(thread)
+        if goal is not None:
+            thread = self._goal_next(thread, goal)
+            if thread is None:
+                return  # the loop ended: it publishes or failed
         previous = self.store.current_attempt(thread["id"])
         if (previous and previous["finished_at"] and previous["container"]
                 and previous["container"] in isolation.running_containers("fleet-direct-")):
@@ -584,8 +600,17 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         A project's planning chat is not: its turns plan a project, they never build.
         """
         return bool(self.beads and self.cfg.contact(thread["contact"]) is not None
-                    and not thread.get("project_id")
+                    and not thread.get("project_id") and not thread.get("goal_json")
                     and self.store.coordination_help_reservation(thread["id"]) is None)
+
+    @staticmethod
+    def goal(thread):
+        """A goal job's spec (vapula.goals), or None for every other chat."""
+        return goals.load(thread)
+
+    def series_repo(self, thread):
+        """True when the thread lands its work through the thread repository: beads or goal iterations."""
+        return self.beaded(thread) or bool(thread.get("goal_json"))
 
     def _settings(self, thread):
         """The repository's settings, with a created repository held to the defaults.
@@ -681,11 +706,20 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         previous_failure = (previous["detail"] if previous and previous["detail"] and not previous["commit_sha"]
                             and previous["status"] != "launch-failed" else "")
         bead = self._current_bead(thread)
+        goal = self.goal(thread)
         agent = thread["contact"]
         # The owner replied to, or retried, a stopped or stalled thread: continue its unpublished work.
         owner_relaunch = (quota_source is None and previous is not None
                           and (thread["reason"] == RETRY_REQUESTED or self.store.pending_messages(thread["id"])))
-        if bead is None:
+        if goal is not None:
+            # A fresh worker per iteration, on the thread repository's latest committed iteration.
+            n = thread["bead_seq"]
+            count = self.store.attempt_count(thread["id"], n) + 1
+            workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-iter{n}-{count}"
+            thread_repo = self.thread_repo(thread)
+            clone, source = str(thread_repo), self._head(thread_repo)
+            previous_failure = ""  # the goal prompt's iteration log says why earlier iterations failed
+        elif bead is None:
             n = 0
             workdir = self.workspace_root / f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
             if quota_source is not None:
@@ -741,6 +775,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         name = isolation.new_direct_name()
         # Recorded before Docker can run it: the reaper stops only containers this store knows.
         self.store.update_attempt(attempt_id, container=name)
+        spawn_settings = settings
+        if goal is not None:
+            # The broker refuses this worker past the goal's remaining budget and wall clock.
+            spawn_settings = self._goal_grant(thread, goal, settings)
+            self.store.update_attempt(attempt_id, token_budget=spawn_settings["broker_budget"]
+                                      if provider in usage.PROVIDERS else 0)
+            self.store.goal_iteration_start(thread["id"], thread["followups"], n, attempt_id)
         carried = None
         try:
             paused = (self._paused_with_wip(quota_source)
@@ -764,7 +805,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.update_attempt(attempt_id, starting_sha=starting_sha)
             pending = self.store.pending_messages(thread["id"])
             follow_ups = [m["text"] for m in self._delivered(thread)] + [m["text"] for m in pending]
-            if bead is None:
+            if goal is not None:
+                iterations = self.store.goal_iterations(thread["id"], thread["followups"])
+                checked = [row for row in iterations if row["outcome"] == "committed"]
+                prompt = goals.prompt(repo=repo, instruction=thread["instruction"], goal=goal, n=n,
+                                      iterations=iterations, last_check=checked[-1]["detail"] if checked else "",
+                                      follow_ups=follow_ups, verify_command=settings["verify_command"])
+            elif bead is None:
                 prompt = direct_prompt(repo=repo, instruction=thread["instruction"], follow_ups=follow_ups,
                                        verify_command=settings["verify_command"], new_repo=created,
                                        existing_work=self._existing_work(thread),
@@ -790,11 +837,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                            "finish the unfinished work; do not repeat completed beads.")
             elif carried:
                 prompt += CARRIED_WORK
-            worker = self.spawn(attempt_id, workdir, name, prompt, provider, resolved, settings,
+            worker = self.spawn(attempt_id, workdir, name, prompt, provider, resolved, spawn_settings,
                                 use_opencode=use_opencode, resumable=True, read_only=is_help,
                                 agent_id=agent)
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
             reason = f"launch failed: {self.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)}"
+            if goal is not None:  # a failed launch revoked its grant before any request: nothing spent
+                self.store.update_attempt(attempt_id, tokens_spent=0)
             if self.store.coordination_help_reservation(thread["id"]):
                 self.store.set_state(thread["id"], "failed", reason)
                 return
@@ -1018,7 +1067,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         wip_dir = Path(attempt["workspace"] + "-wip")
         sha = ""
         try:
-            clone = (str(self.thread_repo(thread)) if self.beaded(thread) and attempt["bead_seq"] >= 1
+            clone = (str(self.thread_repo(thread)) if self.series_repo(thread) and attempt["bead_seq"] >= 1
                      else self.git.clone_url(thread["repo"]))
             candidate = recovery.import_candidate(attempt["workspace"], wip_dir, clone, attempt["branch"],
                                                   token=self.token, starting_sha=attempt["starting_sha"])
@@ -1105,11 +1154,25 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                 attempt["conversation"],
                                 WORKER_RUNTIMES.get(attempt.get("runtime"), isolation.LEGACY))
 
+    def _record_spend(self, attempt, spent):
+        """Keep what the broker said a revoked grant spent (input plus output tokens).
+
+        A record still counting open requests is charged the whole grant: they settle later."""
+        if not isinstance(spent, dict):
+            return
+        tokens = [spent.get("input_tokens"), spent.get("output_tokens")]
+        if not all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in tokens):
+            return
+        total = sum(tokens)
+        if spent.get("pending_requests"):
+            total = max(total, attempt.get("token_budget") or 0)
+        self.store.update_attempt(attempt["id"], tokens_spent=total)
+
     def _stop_attempt(self, attempt):
         if attempt["runtime"] == "opencode":
             self.opencode_runtime.stop(attempt)
         else:
-            launch.stop_and_revoke(attempt["container"])
+            self._record_spend(attempt, launch.stop_and_revoke(attempt["container"]))
         self._grants.pop(attempt["container"], None)
         if attempt["runtime"] == "claude-code":
             self._drop_claude_state(attempt)
@@ -1135,7 +1198,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     self._stop_attempt(attempt)
             else:
                 stop = isolation.stop_worker if state else lambda _name: None
-                launch.stop_and_revoke(name, stop=stop, require_revoke=True)
+                self._record_spend(attempt, launch.stop_and_revoke(name, stop=stop, require_revoke=True))
                 self._grants.pop(name, None)
                 if attempt["runtime"] == "claude-code":
                     self._drop_claude_state(attempt)
@@ -1837,6 +1900,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             # launch again, as a restart before launch does.
             self.store.set_state(thread["id"], "queued", "running with no worker attempt; relaunching")
             return
+        goal = self.goal(thread)
+        if goal is not None and not attempt["finished_at"] and self._goal_out_of_time(thread, goal):
+            return self._goal_stop_running(thread, attempt, goal)
         if attempt["status"] == "quota-switch" and attempt["finished_at"]:
             self.store.set_state(thread["id"], "queued",
                                  "frontier usage exhausted; continuing on local fallback")
@@ -1929,9 +1995,12 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return
         repo, branch = thread["repo"], attempt["branch"]
         settings = self._settings(thread)
-        beaded = self.beaded(thread) and attempt["bead_seq"] >= 1
-        # A beaded thread lands from its thread repository, which holds one commit per bead.
+        beaded = self.series_repo(thread) and attempt["bead_seq"] >= 1
+        # A beaded thread lands from its thread repository, which holds one commit per bead
+        # (a goal job's: one per committed iteration).
         trusted = self.thread_repo(thread) if beaded else Path(attempt["workspace"] + "-controller")
+        if attempt["stage"] == "launched" and beaded and thread.get("goal_json"):
+            return self._goal_iteration(thread, attempt, settings)
         if attempt["stage"] == "launched" and beaded:
             return self._publish_bead(thread, attempt, settings)
         if attempt["stage"] == "launched":
@@ -2133,7 +2202,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             raw = _read_regular(review_input_path(trusted))
             inputs = json.loads(raw) if raw else {"intent": pr_body(thread, "", self._steering(thread))}
             base = builder["starting_sha"]
-            if self.beaded(thread) and builder["bead_seq"] >= 1:
+            if self.series_repo(thread) and builder["bead_seq"] >= 1:
                 merged = recovery._git(trusted, "merge-base", "HEAD",
                                        f"origin/{settings['integration_branch']}", check=False)
                 if merged.returncode == 0:
@@ -2208,7 +2277,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.set_state(thread["id"], "stalled", f"review repair failed verification: {gated.reason}")
             return False
         proof_archive = worker_evidence_path(
-            trusted, builder["bead_seq"] if self.beaded(thread) and builder["bead_seq"] >= 1 else None)
+            trusted, builder["bead_seq"] if self.series_repo(thread) and builder["bead_seq"] >= 1 else None)
         evidence.capture_worker(Path(attempt["workspace"]), proof_archive)
         new_sha = recovery.commit(gated.candidate, f"Review repair (fleet {thread['id']})")
         self.store.update_attempt(builder["id"], commit_sha=new_sha)
@@ -2334,6 +2403,191 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if thread["reason"] != VERIFYING:
             self.store.set_state(thread["id"], thread["state"], VERIFYING)
 
+    # Goal jobs (vap-ec0r.9): queued -> running -> publishing (one iteration) -> queued at the next,
+    # until the stop condition holds or a cap is reached; then one pull request for every iteration.
+    def _goal_elapsed(self, thread):
+        """Seconds since the series' first iteration launched; None before it has."""
+        started = [_epoch(row["created_at"]) for row in self.store.goal_iterations(thread["id"], thread["followups"])]
+        started = [t for t in started if t is not None]
+        return self.clock() - min(started) if started else None
+
+    def _goal_out_of_time(self, thread, goal):
+        elapsed = self._goal_elapsed(thread)
+        return elapsed is not None and elapsed >= goal["max_minutes"] * 60
+
+    def _goal_next(self, thread, goal):
+        """Prepare the next iteration, or end the loop when a cap is reached; the thread, or None once ended.
+
+        Checked before the usage gate and the worker limit, so a loop past a cap never waits for room."""
+        if thread["bead_seq"] == 0:
+            target = self._target(thread)
+            if target is None:
+                return None
+            _, base, branch = target
+            self._ensure_thread_repo(thread, base, branch)
+            self.store.set_state(thread["id"], "queued", thread["reason"], held=bool(thread.get("held")),
+                                 bead_seq=1)
+            thread = self.store.thread(thread["id"])
+        reason = goals.cap_reason(goal, next_seq=thread["bead_seq"], elapsed_seconds=self._goal_elapsed(thread),
+                                  tokens_charged=self.store.goal_tokens_charged(thread["id"], thread["followups"]),
+                                  iterations=self.store.goal_iterations(thread["id"], thread["followups"]))
+        if reason:
+            self._goal_end(thread, f"not met: {reason}")
+            return None
+        return thread
+
+    def _goal_grant(self, thread, goal, settings):
+        """*settings* with the broker grant held to the goal's remaining tokens and wall clock."""
+        left = goal["token_budget"] - self.store.goal_tokens_charged(thread["id"], thread["followups"])
+        elapsed = self._goal_elapsed(thread) or 0
+        seconds = goal["max_minutes"] * 60 - elapsed
+        budget = settings.get("broker_budget", project.DEFAULTS["broker_budget"])
+        deadline = settings.get("broker_deadline_seconds", project.DEFAULTS["broker_deadline_seconds"])
+        return dict(settings, broker_budget=max(1, min(int(budget), int(left))),
+                    broker_deadline_seconds=max(1, int(min(deadline, seconds))))
+
+    def _goal_stop_running(self, thread, attempt, goal):
+        """The wall clock ran out mid-iteration: stop the worker, drop its work, end the loop."""
+        reason = f"wall-clock cap reached ({goal['max_minutes']} minutes)"
+        if attempt["runtime"] != "opencode":
+            self._cache_final_events(thread, attempt)
+        self._stop_attempt(attempt)  # StopFailed propagates: never end a loop over a live worker
+        self.store.update_attempt(attempt["id"], status="stopped", detail=f"stopped: {reason}", finished_at=now())
+        try:
+            isolation.reclaim_candidate(attempt["workspace"])
+        except Exception as exc:  # noqa: BLE001 - the stopped worker's files only wait for pruning
+            print(f"vapula: {thread['id']} workspace reclaim pending: {self._clean(exc)}", file=sys.stderr)
+        self.store.goal_iteration_finish(thread["id"], attempt["series"], attempt["bead_seq"], "failed",
+                                         detail=f"stopped mid-iteration: {reason}")
+        self._goal_end(self.store.thread(thread["id"]), f"not met: {reason}")
+
+    def _goal_check(self, candidate, settings, goal):
+        """On the verification thread: the project's verification, then the goal's check on the same
+        frozen candidate, in a fresh network-less verifier container (isolation.verify), never on
+        this host. (verification, (passed, output) or None when verification failed)."""
+        verification = recovery.verify(candidate, settings["verify_command"],
+                                       timeout_seconds=settings.get("verify_timeout_seconds"),
+                                       **({"e2e_command": settings["e2e_command"],
+                                           "e2e_timeout_seconds": settings.get("e2e_timeout_seconds")}
+                                          if settings.get("e2e_command") else {}))
+        if not verification.passed:
+            return verification, None
+        return verification, isolation.verify(candidate.workspace, goal["command"],
+                                              timeout_seconds=goal["check_timeout_seconds"])
+
+    def _import_goal(self, thread, attempt, trusted, thread_repo, settings, goal):
+        """Import one iteration's candidate and start its verification and check; RUNNING, the
+        result, or None once the iteration was failed here."""
+        start = attempt["starting_sha"]
+        try:
+            candidate = recovery.import_candidate(attempt["workspace"], trusted, str(thread_repo),
+                                                  attempt["branch"], token=self.token, starting_sha=start)
+            if candidate and candidate.changed and candidate.detail.startswith(tidy.CHECK_PREFIX):
+                tidy.strip_whitespace(candidate.workspace, start)
+                candidate = recovery.inspect_trusted(candidate.workspace)
+            rejected = bool(candidate and candidate.changed and recovery.publication_rejected(candidate))
+        except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed iteration
+            return self._fail_attempt(thread, attempt,
+                                      f"the candidate could not be imported: {self._clean(exc, 300)}")
+        if rejected:
+            return self._fail_attempt(thread, attempt, tidy.summarize(self._clean(candidate.detail, 4000)))
+        workspace = candidate.workspace if candidate else trusted
+        assumptions = extract_assumptions(workspace)
+        if not candidate or not candidate.changed or _no_change(workspace, start):
+            return self._fail_attempt(thread, attempt, NO_CHANGE)
+        self.verifications.start(trusted, attempt["id"], (candidate, assumptions),
+                                 lambda: self._goal_check(candidate, settings, goal))
+        return self.verifications.poll(trusted, attempt["id"])
+
+    def _goal_iteration(self, thread, attempt, settings):
+        """Verify one iteration, commit it when verification passes, run the goal's check, then advance.
+
+        The check result is saved beside the thread repository before the commit, so a restart
+        after the commit records this iteration from it and never checks or commits it again."""
+        goal = self.goal(thread)
+        tid, series, n = thread["id"], attempt["series"], attempt["bead_seq"]
+        thread_repo = self.thread_repo(thread)
+        trusted = Path(attempt["workspace"] + "-controller")
+        saved = goal_check_path(thread_repo, n)
+        if attempt["commit_sha"] and self._head(thread_repo) == attempt["commit_sha"]:
+            raw = _read_regular(saved)
+            if raw is None:
+                raise RuntimeError(f"goal iteration {n} committed without its check result")
+            result = json.loads(raw)
+        else:
+            polled = self.verifications.poll(trusted, attempt["id"])
+            if polled is None:
+                polled = self._import_goal(thread, attempt, trusted, thread_repo, settings, goal)
+                if polled is None:
+                    return  # the iteration was failed
+            if polled is Verifications.RUNNING:
+                return self._verifying(thread)
+            (candidate, assumptions), (verification, check) = polled
+            if not verification.passed:
+                return self._fail_attempt(thread, attempt, self._verification_reason(verification.detail, settings))
+            check_result, metric, met = goals.evaluate(goal, *check)
+            result = {"check_result": check_result, "metric": metric, "met": met,
+                      "output": (check[1] or "")[-goals.CHECK_TAIL:], "assumptions": assumptions}
+            evidence.capture_worker(Path(attempt["workspace"]), worker_evidence_path(thread_repo, n))
+            _write_private(saved, json.dumps(result))
+            subject = neutralize(thread["instruction"].splitlines()[0][:50])
+            sha = recovery.commit(candidate, f"Goal iteration {n}: {subject} (fleet {tid})")
+            self.store.update_attempt(attempt["id"], commit_sha=sha)
+            # Both paths are controller-owned and local: no credential, no worker git.
+            _git(thread_repo, "fetch", str(trusted), "HEAD")
+            _git(thread_repo, "merge", "--ff-only", "FETCH_HEAD")
+        sha = self.store.attempt(attempt["id"])["commit_sha"]
+        self.store.goal_iteration_finish(tid, series, n, "committed", commit_sha=sha,
+                                         check_result=result["check_result"], metric=result["metric"],
+                                         detail=result["output"])
+        if result["assumptions"]:
+            previous = _read_regular(assumptions_path(thread_repo)) or ""
+            section = f"> Iteration {n}:\n{result['assumptions']}\n\n"
+            if section not in previous:
+                _write_private(assumptions_path(thread_repo), previous + section)
+        # Every committed iteration reaches the job's branch at once: a Stop keeps them all there.
+        recovery.push(thread_repo, attempt["branch"], token=self.token,
+                      remote_url=self.git.clone_url(thread["repo"]), sha=sha)
+        metric = f", metric {result['metric']:g}" if result["metric"] is not None else ""
+        note = f"iteration {n} committed {sha[:10]}: check {result['check_result']}{metric}"
+        self.store.add_events(tid, [{"id": f"goal-iteration-{series}-{n}", "timestamp": now(), "type": "fleet.say",
+                                     "text": f"Goal {note}."}], bead_seq=n, series=series)
+        if result["met"]:
+            return self._goal_end(self.store.thread(tid), "met")
+        self.store.set_state(tid, "queued", note, bead_seq=n + 1, retries_used=0)
+
+    def _goal_end(self, thread, outcome):
+        """End the loop with *outcome* ('met' or 'not met: why'): publish every committed iteration
+        as one pull request, or fail the job when none was committed."""
+        tid, series = thread["id"], thread["followups"]
+        goal = self.goal(thread)
+        iterations = self.store.goal_iterations(tid, series)
+        for row in iterations:
+            if row["outcome"] == "running":  # never launched past its prompt: it did nothing
+                self.store.goal_iteration_finish(tid, series, row["seq"], "failed", detail="not finished")
+        iterations = self.store.goal_iterations(tid, series)
+        if not any(row["outcome"] == "committed" for row in iterations):
+            self.store.set_state(tid, "failed", f"goal {outcome}; no iteration was committed",
+                                 goal_outcome=outcome)
+            return
+        thread_repo = self.thread_repo(thread)
+        settings = self._settings(thread)
+        collected = (_read_regular(assumptions_path(thread_repo)) or "").strip()
+        section = goals.pr_section(goal, outcome, iterations, self.store.goal_tokens_charged(tid, series))
+        body = pr_body(thread, collected, self._steering(thread)) + "\n\n" + neutralize(section)
+        summary = evidence.render(thread_repo)
+        if summary:
+            body += "\n\n" + summary
+        body += "\n\n" + OWNER_MERGE_MARKER  # the owner keeps or drops commits; nothing merges it for them
+        _write_private(pr_body_path(thread_repo), body)
+        attempt = self.store.current_attempt(tid)
+        _write_private(review_input_path(thread_repo), json.dumps({
+            "intent": body, "assumptions": collected,
+            "summary": self._builder_summary(attempt), "verification": settings["verify_command"]}))
+        self.store.update_attempt(attempt["id"], stage="committed", commit_sha=self._head(thread_repo))
+        reason = "goal met" if outcome == "met" else f"goal {outcome}"
+        self.store.set_state(tid, "publishing", reason, goal_outcome=outcome)
+
     def _plan_links(self):
         """(bead, [bead before it]) for each mirrored bead of an open direct plan that is not done yet."""
         for thread in self.store.open_direct():
@@ -2424,6 +2678,14 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         return "verification failed: " + self._clean(detail, 300)
 
     def _fail_attempt(self, thread, attempt, reason):
+        if self.goal(thread) is not None and attempt["bead_seq"] >= 1:
+            # Not retried: it counts as an iteration, and the next one is told why (goals.prompt).
+            n = attempt["bead_seq"]
+            self.store.update_attempt(attempt["id"], detail=reason, finished_at=attempt["finished_at"] or now())
+            self.store.goal_iteration_finish(thread["id"], attempt["series"], n, "failed", detail=reason)
+            self.store.set_state(thread["id"], "queued", f"iteration {n} not committed: {self._clean(reason, 300)}",
+                                 bead_seq=n + 1, retries_used=0)
+            return
         if self.beaded(thread) and attempt["bead_seq"] >= 1:
             reason = f"bead {attempt['bead_seq']}/{len(self.store.plan(thread['id'], thread['followups']))}: {reason}"
         self.store.update_attempt(attempt["id"], detail=reason, finished_at=attempt["finished_at"] or now())
@@ -2446,6 +2708,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                  pr_closed=True)
             return
         state = self.git.check_state(repo, (pull.get("head") or {}).get("sha"))
+        if thread.get("goal_json"):
+            # The owner keeps or drops iterations and merges; Vapula only reports the checks.
+            reason = {"red": "CI failed", "green": "checks passed", "none": "no CI checks yet"}.get(state, "CI running")
+            reason += f" on pull request #{number}; the owner keeps or drops commits and merges"
+            if thread["reason"] != reason:
+                self.store.set_state(thread["id"], "awaiting-ci", reason)
+            return
         if state == "red":
             self.store.set_state(thread["id"], "stalled", f"CI failed on pull request #{number}")
         elif state == "none":
@@ -2495,6 +2764,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             raise PermissionError("this job has finished")  # nothing would ever read it
         if thread["kind"] == "direct" and thread["released_branch"]:
             raise PermissionError(f"this chat has finished: it was released to {thread['released_branch']}")
+        if thread["kind"] == "direct" and thread.get("goal_outcome"):
+            raise PermissionError("this goal job's loop has ended; submit a new goal job to continue")
         text = (text or "").strip()
         if not text or len(text) > MESSAGE_LIMIT:
             raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")
@@ -2519,6 +2790,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self._wake()
         elif thread and thread["kind"] == "direct" and thread["released_branch"]:
             raise ValueError(f"this chat has finished: it was released to {thread['released_branch']}")
+        elif thread and thread["kind"] == "direct" and thread.get("goal_outcome") and thread["pr_number"]:
+            raise ValueError("this goal job's loop has ended and opened its pull request; submit a new goal job")
         elif thread and thread["kind"] == "direct" and self.store.request_retry(thread_id, RETRY_REQUESTED):
             self._wake()
 
@@ -2603,8 +2876,12 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 if pushed is not None:
                     return pushed
         repo = self.thread_repo(thread)
-        if (self.beaded(thread) and (repo / ".git").is_dir()
-                and any(b["state"] == "done" for b in self.store.plan(thread["id"], thread["followups"]))):
+        landed = (any(b["state"] == "done" for b in self.store.plan(thread["id"], thread["followups"]))
+                  if self.beaded(thread) else
+                  any(row["outcome"] == "committed"
+                      for row in self.store.goal_iterations(thread["id"], thread["followups"]))
+                  if thread.get("goal_json") else False)
+        if landed and (repo / ".git").is_dir():
             sha = self._head(repo)
             recovery.push(repo, release_branch(thread["id"], sha), token=self.token, remote_url=remote, sha=sha)
             return sha, []
@@ -2615,7 +2892,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if work["wip_sha"]:
             return self._push_wip(thread, work, scratch, remote), [work]
         if Path(work["workspace"]).is_dir():
-            clone = (str(self.thread_repo(thread)) if self.beaded(thread) and work["bead_seq"] >= 1 else remote)
+            clone = (str(self.thread_repo(thread)) if self.series_repo(thread) and work["bead_seq"] >= 1 else remote)
             candidate = recovery.import_candidate(work["workspace"], scratch, clone, work["branch"],
                                                   token=self.token, starting_sha=work["starting_sha"])
             if candidate is not None and candidate.changed:
@@ -2864,6 +3141,14 @@ class Engine(workflow_lifecycle.DirectLifecycle):
     def _requeue_stalled(self, thread, reason):
         """Requeue a stalled thread; one that already has a PR gets a fresh branch."""
         self._launch_failures.pop(thread["id"], None)  # the owner asked: launches start counting afresh
+        if thread.get("goal_outcome"):
+            # The loop ended: a retry only finishes publishing it; it never starts another loop.
+            if thread["pr_number"]:
+                self.store.set_state(thread["id"], thread["state"], "this goal job's loop has ended; "
+                                     "submit a new goal job")
+            else:
+                self.store.set_state(thread["id"], "publishing", reason, retries_used=0)
+            return
         if self.beaded(thread):
             beads = self.store.plan(thread["id"], thread["followups"])
             n = thread["bead_seq"]
@@ -2896,6 +3181,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 continue  # released: the owner continues it; the bot never restarts it
             if self.store.coordination_help_reservation(thread["id"]):
                 continue
+            if thread["state"] == "merged" and thread.get("goal_json"):
+                continue  # a finished goal loop takes no follow-up; a new goal job does
             pending = self.store.pending_messages(thread["id"])
             if thread["state"] == "stopped":
                 pending = [message for message in pending if message["id"] > thread["stop_message_id"]]
