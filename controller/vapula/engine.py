@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fleet import bead_work, evidence, isolation, launch, project, recovery, server_beads, usage
+from fleet import settings as fleet_settings
 from fleet.maintenance_scenario import OWNER_MERGE_MARKER
 from vapula import (agents, capacity, goals, naming, plan, publication_review, review, tidy, track_record,
                     worker_events, workflow_lifecycle)
@@ -1029,6 +1030,16 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         job = self._job_contact(thread)
         return replace(PLANNER_CONTACT, past_gate=bool(job and job.past_gate))
 
+    def _reader(self, thread, provider):
+        """The provider a read-only role (planner, reviewer) runs on, and why when none.
+
+        *provider* itself, unless no read-only role may run there yet (Antigravity, until
+        vap-oq1a proves headless agy keeps the rules): then the Auto planner's choice,
+        which never picks such a provider."""
+        if provider not in fleet_settings.NO_READ_ONLY_PROVIDERS:
+            return provider, ""
+        return self.capacity.decide(self._planner_contact(thread))
+
     def _blocked_until(self, contact):
         """capacity.blocked_until as a finite epoch, or None (unknown, unblocked, or not a number)."""
         until = self.capacity.blocked_until(contact)
@@ -1510,7 +1521,18 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         agent = thread["contact"]
         live_agent, live_settings = self._live_agent(agent)
         resolved, refused = None, ""
-        if live_settings and live_agent is None:
+        reader, why = self._reader(thread, provider)
+        if reader is None:
+            self._wait(thread, f"waiting for a planner: {why}")
+            return
+        if reader != provider:
+            # The agent's own provider may not plan; the Auto planner does, as for a beaded task.
+            provider = reader
+            resolved = self.cfg.planner_engine(provider, agent)
+            agent = self._planner_agent(provider, agent, resolved) or agent
+            if resolved is None:
+                refused = f"no active agent resolves for {provider} to plan this project"
+        elif live_settings and live_agent is None:
             refused = f"no active agent {agent} is available to plan this project"
         else:
             try:
@@ -1771,6 +1793,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if resolved is None:
             raise launch.MissingAgentEngine(f"no agent engine for {provider}; no worker runs on a model "
                                             "without an agent")
+        if read_only and provider in fleet_settings.NO_READ_ONLY_PROVIDERS:
+            # The last guard: every read-only role picks another provider before this (vap-oq1a).
+            raise RuntimeError(f"{provider} cannot run a read-only role yet")
         if use_opencode:
             models = {"model": resolved.model, "base_url": resolved.endpoint}
             if agent_id:
@@ -2225,11 +2250,25 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return row
         return None
 
-    def _publication_engine(self, thread, builder):
-        """Recheck the selected provider and local slot; never reroute the model."""
+    def _publication_engine(self, thread, builder, role="publication-repair"):
+        """Recheck the selected provider and local slot; never reroute the model, except that a
+        reviewer of work built where no read-only role may run yet is the Auto planner's."""
         if self.running_count() >= self.cfg.max_direct_workers:
             self.store.set_state(thread["id"], "publishing", "waiting for a review worker slot")
             return None
+        if role == "publication-review" and builder["provider"] in fleet_settings.NO_READ_ONLY_PROVIDERS:
+            self.capacity.refresh()
+            provider, reason = self._reader(thread, builder["provider"])
+            resolved = self.cfg.planner_engine(provider, None) if provider else None
+            if resolved is None:
+                self.store.set_state(thread["id"], "publishing",
+                                     f"waiting for review capacity: {reason or 'no reviewer agent resolves'}")
+                return None
+            wait = self.local_slot_wait(provider, resolved)
+            if wait:
+                self.store.set_state(thread["id"], "publishing", wait)
+                return None
+            return resolved
         contact = self._job_contact(thread)
         self.capacity.refresh()
         provider, reason = self.capacity.decide(contact)
@@ -2268,9 +2307,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 f"{goal['token_budget']:,} tokens)")
 
     def _publication_start(self, thread, builder, trusted, role, round_, prompt, settings):
-        resolved = self._publication_engine(thread, builder)
+        resolved = self._publication_engine(thread, builder, role)
         if resolved is None:
             return False
+        agent = builder["agent"] or thread["contact"]
+        if resolved.provider != builder["provider"]:  # a reviewer in place of a read-only-barred provider
+            agent = self._planner_agent(resolved.provider, None, resolved) or agent
+            builder = dict(builder, provider=resolved.provider)
         left = self._goal_review_left(thread, builder)
         if left is not None:
             # Charged to the goal (Store.goal_tokens_charged); the broker refuses it past what is left.
@@ -2281,7 +2324,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         worker_id = self.store.new_attempt(
             thread["id"], builder["branch"], str(workspace), builder["provider"],
             bead_seq=builder["bead_seq"], model=resolved.model,
-            agent=builder["agent"] or thread["contact"], role=role,
+            agent=agent, role=role,
             piece_id=str(round_), continuation_of=builder["id"])
         name = isolation.new_direct_name()
         self.store.update_attempt(worker_id, container=name, starting_sha=sha, commit_sha=sha,

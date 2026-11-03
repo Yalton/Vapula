@@ -913,6 +913,29 @@ class AntigravityEngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             settings.engine_for(settings.agent("frontier"), "antigravity")
 
+    def test_no_read_only_team_role_takes_an_antigravity_agent(self):
+        # Until headless agy is proven to keep a read-only role's rules (vap-oq1a).
+        for role in fleet_settings.TEAM_ROLES:
+            with self.subTest(role=role):
+                raw = self.raw()
+                raw["team"][role] = "argon"
+                with self.assertRaises(fleet_settings.SettingsError) as caught:
+                    fleet_settings.validate(raw)
+                self.assertEqual(caught.exception.field, f"team.{role}")
+        raw = self.raw()
+        raw["team"]["builders"] = ["argon"]
+        self.assertEqual(fleet_settings.validate(raw).team.builders, ("argon",))
+
+    def test_the_default_team_never_leads_or_reviews_with_antigravity(self):
+        agents = [a for a in self.raw()["agents"]]
+        agents.insert(0, agents.pop())  # Argon first
+        team = fleet_settings.default_team(agents, 2)
+        for role in fleet_settings.TEAM_ROLES:
+            self.assertNotEqual(team[role], "argon")
+        alone = [agents[0], {**agents[1], "modes": ["direct"]}]
+        team = fleet_settings.default_team(alone, 2)
+        self.assertNotEqual(team["lead"], "argon")
+
 
 if __name__ == "__main__":
     unittest.main()

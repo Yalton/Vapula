@@ -177,12 +177,19 @@ class LaunchStartTests(unittest.TestCase):
         with patch("fleet.broker_client.register") as register, \
                 patch("fleet.antigravity.running", return_value=0), \
                 patch("fleet.antigravity_worker.start", return_value=WORKER) as start:
-            got = launch.start("/w", "p", "antigravity", settings={}, name=NAME, engine=ENGINE,
-                               read_only=True, writable=("PLAN.md",))
+            got = launch.start("/w", "p", "antigravity", settings={}, name=NAME, engine=ENGINE)
         register.assert_not_called()
         self.assertEqual(got, (WORKER, ""))
-        start.assert_called_once_with("/w", "p", name=NAME, model="gemini-4-argon-high",
-                                      read_only=True, writable=("PLAN.md",))
+        start.assert_called_once_with("/w", "p", name=NAME, model="gemini-4-argon-high")
+
+    def test_no_read_only_role_starts_on_antigravity(self):
+        # Until vap-oq1a proves headless agy keeps a read-only role's rules.
+        with patch("fleet.antigravity.running", return_value=0), \
+                patch("fleet.antigravity_worker.start") as start, \
+                self.assertRaisesRegex(RuntimeError, "read-only"):
+            launch.start("/w", "p", "antigravity", settings={}, name=NAME, engine=ENGINE,
+                         read_only=True, writable=("PLAN.md",))
+        start.assert_not_called()
 
     def test_the_provider_cap_refuses_a_second_worker(self):
         with patch("fleet.antigravity.running", return_value=antigravity.MAX_WORKERS), \

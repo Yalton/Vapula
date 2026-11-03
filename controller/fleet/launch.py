@@ -112,6 +112,10 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
     if team_token:
         models["team_token"] = team_token
     if tier == "antigravity":
+        if read_only:
+            # Headless agy is not yet proven to keep a read-only role's rules (vap-oq1a);
+            # callers pick another provider for planners and reviewers before this.
+            raise RuntimeError("antigravity cannot run a read-only role yet")
         # Team MCP is not given to agy yet; its token stays out of the worker.
         return _start_antigravity(workdir, prompt, name=name, models={"model": models["model"]}, limits=limits,
                                   on_worker=on_worker, on_launch=on_launch)

@@ -117,6 +117,34 @@ class AntigravityScannerTests(unittest.TestCase):
                          "antigravity")
         self.assertEqual(scan.run_provider({"metadata": {"worker_tier": "frontier"}}, worker), "antigravity")
 
+    def test_a_review_of_antigravity_work_runs_on_auto_frontier_without_the_pin(self):
+        import tempfile
+        metadata = {"repo": "o/r", "review_tier": "antigravity", "review_workspace": "/t", "review_commit": "c",
+                    "review_branch": "b", "review_round": 0}
+        bead = {"id": "b", "labels": ["agent:argon", "tier:frontier"], "metadata": metadata}
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(scan, "_head", return_value="c"), \
+                patch.object(scan.recovery, "prepare"), \
+                patch.object(scan, "Path", side_effect=lambda value: Path(tmp) / Path(value).name), \
+                patch.object(scan, "project_settings", return_value={}), \
+                patch.object(scan, "set_phase"), \
+                patch.object(scan.beads, "set_metadata") as saved, \
+                patch.object(scan, "wait_for_ticket_agent", return_value=False) as waits, \
+                patch.object(scan, "start_isolated") as start:
+            used = {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": {"seven_day": 99.0},
+                    "antigravity": {"quota": 0.0}}
+            self.assertEqual(scan._start_publication_worker(bead, "t", "review", "p", 1, used), 1)
+            tier, reviewer = start.call_args.args[2], start.call_args.kwargs["bead"]
+            self.assertEqual(tier, "claude")
+            self.assertNotIn("agent:argon", reviewer["labels"])
+            self.assertEqual(waits.call_args.args[0]["labels"], ["tier:frontier"])
+            # With no frontier usage, the review waits; it never falls back to Antigravity.
+            start.reset_mock()
+            self.assertEqual(scan._start_publication_worker(
+                bead, "t", "review", "p", 1, {**used, "claude": {"five_hour": 99.0, "seven_day": 99.0}}), 0)
+            start.assert_not_called()
+            saved.assert_called_with("b", review_wait="waiting for frontier review usage")
+
     def test_provider_usage_reports_antigravity_only_when_signed_in(self):
         ok = {"state": "ok", "window": {"five_hour": 1.0, "seven_day": 2.0}, "detail": ""}
         cases = (({"state": "off", "window": None, "detail": "not signed in"}, None, []),

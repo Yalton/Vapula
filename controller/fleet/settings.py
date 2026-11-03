@@ -63,6 +63,9 @@ DEFAULT_CONTACTS = (
 TOP_KEYS = {"version", "agents", "fleet", "team"}
 TEAM_KEYS = {"lead", "builders", "piece_reviewer", "final_reviewer", "max_parallel"}
 TEAM_ROLES = ("lead", "piece_reviewer", "final_reviewer")
+# Providers no read-only role (lead, reviewers, planners) may run on: headless agy
+# is not yet proven to keep a read-only role's rules (vap-oq1a).
+NO_READ_ONLY_PROVIDERS = ("antigravity",)
 TEAM_BUILDERS = 8
 TEAM_PARALLEL = 8
 TIER_COST = {"local": 1, "codex": 2, "claude": 2, "antigravity": 2, "frontier": 3}
@@ -392,21 +395,29 @@ def _agent(item, field):
     return Agent(agent_id, name, handle, avatar, engine, tuple(modes), archived, past_gate)
 
 
-def _team(raw, agent_ids, field="team"):
+def _team(raw, agents, field="team"):
+    """*agents* maps each agent id to its Agent."""
     team = _object(raw, TEAM_KEYS, field)
 
     def known(value, where):
-        if not isinstance(value, str) or not ID.fullmatch(value) or value not in agent_ids:
+        if not isinstance(value, str) or not ID.fullmatch(value) or value not in agents:
             raise SettingsError("must name an agent", where)
+        return value
+
+    def reads(value, where):
+        known(value, where)
+        if agents[value].engine.provider in NO_READ_ONLY_PROVIDERS:
+            raise SettingsError(f"{agents[value].name} runs on {RUNTIME_LABELS.get(agents[value].engine.runtime)}, "
+                                "which cannot lead or review yet; pick another agent", where)
         return value
     builders = team["builders"]
     if (not isinstance(builders, list) or not 1 <= len(builders) <= TEAM_BUILDERS
             or len(set(map(str, builders))) != len(builders)):
         raise SettingsError(f"builders must be 1-{TEAM_BUILDERS} different agents", f"{field}.builders")
-    return Team(known(team["lead"], f"{field}.lead"),
+    return Team(reads(team["lead"], f"{field}.lead"),
                 tuple(known(b, f"{field}.builders.{i}") for i, b in enumerate(builders)),
-                known(team["piece_reviewer"], f"{field}.piece_reviewer"),
-                known(team["final_reviewer"], f"{field}.final_reviewer"),
+                reads(team["piece_reviewer"], f"{field}.piece_reviewer"),
+                reads(team["final_reviewer"], f"{field}.final_reviewer"),
                 _int(team["max_parallel"], 1, TEAM_PARALLEL, f"{field}.max_parallel"))
 
 
@@ -450,7 +461,7 @@ def validate(raw) -> Settings:
                   (_repo_list(fleet_raw["bot_grant_skip"], "fleet.bot_grant_skip")
                    if "bot_grant_skip" in fleet_raw else None))
     # Archived agents stay valid team names so archiving never makes a save fail; use-time checks are elsewhere.
-    team = _team(raw["team"], ids)
+    team = _team(raw["team"], {agent.id: agent for agent in agents})
     return Settings(version, tuple(agents), fleet, team)
 
 
@@ -594,9 +605,12 @@ def default_team(agents, max_direct_workers):
         raise SettingsError("at least one agent is required", "agents")
     usable = [a for a in agents if not a.get("archived") and "direct" in a.get("modes", ())]
     usable = usable or [a for a in agents if not a.get("archived")] or list(agents)
-    first = usable[0]["id"]
-    lead = next((a["id"] for a in usable if _provider(a) == "frontier"),
-                next((a["id"] for a in usable if _provider(a) in AUTO_PROVIDERS), first))
+    # Leads and reviewers never run where a read-only role is not yet safe; builders may.
+    readers = ([a for a in usable if _provider(a) not in NO_READ_ONLY_PROVIDERS]
+               or [a for a in agents if _provider(a) not in NO_READ_ONLY_PROVIDERS] or usable)
+    first = readers[0]["id"]
+    lead = next((a["id"] for a in readers if _provider(a) == "frontier"),
+                next((a["id"] for a in readers if _provider(a) in AUTO_PROVIDERS), first))
     local = [a for a in usable if _provider(a) in LOCAL_PROVIDERS]
     builders = [a["id"] for a in local] or [lead]
     models = [a.get("engine", {}).get("model", "") for a in local]
@@ -605,7 +619,7 @@ def default_team(agents, max_direct_workers):
     if alternatives:
         reviewer = min(alternatives, key=lambda a: models.count(a.get("engine", {}).get("model", "")))["id"]
     else:
-        leader = next(a for a in usable if a["id"] == lead)
+        leader = next(a for a in agents if a["id"] == lead)
         reviewer = lead if local and leader.get("engine", {}).get("model", "") != common else builders[0]
     return {"lead": lead, "builders": builders[:TEAM_BUILDERS], "piece_reviewer": reviewer,
             "final_reviewer": lead, "max_parallel": max(1, min(3, max_direct_workers))}

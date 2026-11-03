@@ -7375,10 +7375,20 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
     if tier == "frontier":
         mark_repair_stuck(bead, token, "review lost its selected provider")
         return 0
+    reviewer_bead = bead
+    if kind == "review" and tier in fleet_settings.NO_READ_ONLY_PROVIDERS:
+        # No read-only role runs there yet (vap-oq1a): Auto's frontier pick reviews, through
+        # that tier's ticket agent, not the builder's agent:<id> pin.
+        tier = usage.choose_provider(used or {})
+        if tier is None:
+            beads.set_metadata(bead["id"], review_wait="waiting for frontier review usage")
+            return 0
+        reviewer_bead = dict(bead, labels=[label for label in bead.get("labels") or ()
+                                           if not server_beads.agent_label([label])])
     if tier in usage.PROVIDERS and not usage.available(tier, (used or {}).get(tier)):
         beads.set_metadata(bead["id"], review_wait=f"waiting for {tier} review usage")
         return 0
-    if wait_for_ticket_agent(bead, tier):
+    if wait_for_ticket_agent(reviewer_bead, tier):
         return 0
     trusted = Path(metadata["review_workspace"])
     commit = metadata["review_commit"]
@@ -7403,7 +7413,7 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
     try:
         worker = start_isolated(str(workspace), prompt, tier,
                                 project_settings(metadata["repo"], token),
-                                on_worker=on_worker, bead=bead, gitea_token=token,
+                                on_worker=on_worker, bead=reviewer_bead, gitea_token=token,
                                 read_only=kind == "review",
                                 writable=(review.PIECE_FILE,) if kind == "review" else (),
                                 view={"repo": metadata["repo"], "issue": metadata.get("issue"),
