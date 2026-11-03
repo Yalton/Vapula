@@ -359,6 +359,17 @@ class IntakeAndPromptTests(unittest.TestCase):
         self.assertIn(f"{scan.ISOLATED_WORKDIR}/{bug_outcome.OUTCOME_FILE}", prompt)
         self.assertIn("make e2e", prompt)
 
+    def test_the_bug_step_overrides_step_3(self):
+        """Step 3 asks for a failing test and a production edit within 20 actions;
+        a bug that does not reproduce must change nothing, so the bug step wins."""
+        for issue, bead in (({"number": 4, "title": "t", "body": "b", "labels": [{"name": "bug"}]}, None),
+                            ({"number": None, "bead": "vap-1", "title": "t", "body": "b"},
+                             base.mirror(bug_report="yes"))):
+            prompt = self.spawn(issue, bead)
+            self.assertIn("\n3. Keep this issue's requested deliverable", prompt)
+            self.assertIn(bug_outcome.OVERRIDE, prompt)
+            self.assertGreater(prompt.index(bug_outcome.OVERRIDE), prompt.index("\n3. Keep this issue's"))
+
     def test_a_bug_bead_is_told_to_reproduce_first(self):
         prompt = self.spawn({"number": None, "bead": "vap-1", "title": "t", "body": "b"},
                             base.mirror(bug_report="yes"))

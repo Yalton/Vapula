@@ -200,6 +200,8 @@ class TextTests(unittest.TestCase):
         self.assertIn("already_fixed", step)
         self.assertIn("not_reproducible", step)
         self.assertIn(".fleet-evidence/evidence.md", step)
+        self.assertIn(bug_outcome.OVERRIDE, step)
+        self.assertIn("step 3", bug_outcome.OVERRIDE)
         self.assertNotIn("end to end", bug_outcome.prompt_step("/workspace", None))
 
 
