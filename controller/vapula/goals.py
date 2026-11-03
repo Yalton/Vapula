@@ -2,15 +2,17 @@
 
 This module holds what does not touch Docker, Git or the store: the goal spec a
 submitter sends, how a check's output is read, the caps, the iteration prompt
-and the pull request body. vapula.engine runs the loop; the spec is
-docs/superpowers/specs/2026-11-02-goal-jobs-design.md.
+and the pull request body. vapula.engine runs the loop; docs/design.md
+("Goal jobs") explains the choices.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import posixpath
 import re
+import shlex
 
 COMMAND_LIMIT = 2000
 LIMITS = {  # field: (lowest, highest, default)
@@ -202,6 +204,25 @@ def prompt(*, repo, instruction, goal, n, iterations, last_check, follow_ups, ve
     return GOAL_PROMPT.format(repo=repo, n=n, cap=goal["max_iterations"], instruction=instruction,
                               condition=condition(goal), history=history, follow_ups=extra,
                               verify_command=verify_command)
+
+
+def check_input_warning(command, paths):
+    """A pull request warning when the loop changed files the check command names, or ''.
+
+    "Goal met" comes from a check that runs the candidate's own files: an iteration that edits
+    the benchmark or test the command runs can meet the goal without doing the work."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    names = {posixpath.normpath(w.removeprefix("./")) for w in words if w}
+    names |= {posixpath.basename(n) for n in names}
+    hit = sorted(p for p in paths if p in command or p in names or posixpath.basename(p) in names)
+    if not hit:
+        return ""
+    shown = ", ".join(f"`{p}`" for p in hit[:10]) + (" and more" if len(hit) > 10 else "")
+    return (f"**Warning:** the iterations edited files the check uses ({shown}). The check runs the "
+            "candidate's own files, so review those changes before trusting the result.")
 
 
 def pr_section(goal, outcome, iterations, tokens_charged):

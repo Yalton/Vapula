@@ -57,6 +57,11 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(goals.evaluate(goal, True, "9\n"), ("failed", 9.0, False))
         self.assertEqual(goals.evaluate(goal, False, "11\n"), ("failed", None, False))
 
+    def test_check_input_warning(self):
+        self.assertIn("bench.py", goals.check_input_warning("python bench.py --fast", ["bench.py", "src/a.py"]))
+        self.assertIn("tools/run", goals.check_input_warning("./tools/run", ["tools/run"]))
+        self.assertEqual(goals.check_input_warning("make check", ["src/a.py"]), "")
+
     def test_caps(self):
         goal = goals.parse({"stop_command": "a", "max_iterations": 2, "max_minutes": 5, "token_budget": 100_000})
         common = {"next_seq": 1, "elapsed_seconds": None, "tokens_charged": 0, "iterations": []}
@@ -285,6 +290,76 @@ class LoopTests(GoalFixture, unittest.TestCase):
         with self.assertRaises(ValueError):
             self.eng.retry(self.tid)
 
+    def test_retry_after_a_stall_publishes_a_finished_iteration_instead_of_rerunning_it(self):
+        workspace = Path(self.launch()["workspace"])
+        (workspace / "calc.py").write_text(CALC)
+        (workspace / "tests" / "test_calc.py").write_text(TEST_CALC)
+        self.step()  # running -> publishing: the worker finished
+        self.store.set_state(self.tid, "stalled", "push failed")
+        self.eng.retry(self.tid)
+        self.eng._start_follow_ups()
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("publishing", 1))
+        self.checks.append((False, "not yet"))
+        self.step()
+        self.assertEqual(self.rows(), [(1, "committed", "failed")])
+        self.assertEqual(engine.launch.start.call_count, 1)
+
+    def test_retry_after_a_committed_iteration_whose_push_failed_publishes_it(self):
+        self.push.side_effect = [RuntimeError("gitea down"), None]
+        workspace = Path(self.launch()["workspace"])
+        (workspace / "calc.py").write_text(CALC)
+        (workspace / "tests" / "test_calc.py").write_text(TEST_CALC)
+        self.step()
+        self.checks.append((False, "not yet"))
+        with self.assertRaises(RuntimeError):
+            self.eng._on_publishing(self.thread())
+        commits = self.commits()
+        self.store.set_state(self.tid, "stalled", "push failed")
+        self.eng.retry(self.tid)
+        self.eng._start_follow_ups()
+        self.step()
+        self.assertEqual(self.commits(), commits)  # never committed twice
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 2))
+        self.assertEqual(engine.launch.start.call_count, 1)
+
+    def test_the_check_never_outlasts_the_wall_clock(self):
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        workspace = Path(self.launch()["workspace"])
+        (workspace / "more.py").write_text("x = 1\n")
+        self.offset = 480 * 60 - 100  # 100 seconds left
+        self.checks.append((False, "not yet"))
+        self.step()
+        self.step()
+        self.assertEqual(self.check.call_count, 2)
+        self.assertLessEqual(self.check.call_args.kwargs["timeout_seconds"], 100)
+        self.assertLessEqual(self.verify.call_args.kwargs["timeout_seconds"], 100)
+
+    def test_no_check_starts_once_the_wall_clock_ran_out(self):
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        workspace = Path(self.launch()["workspace"])
+        (workspace / "more.py").write_text("x = 1\n")
+        self.step()  # running -> publishing
+        self.offset = 480 * 60
+        self.step()
+        thread = self.thread()
+        self.assertIn("wall-clock cap", thread["goal_outcome"])
+        self.assertEqual((self.check.call_count, self.verify.call_count), (1, 1))
+        self.assertEqual(self.rows()[-1][:2], (2, "failed"))
+
+    def test_a_check_that_reads_files_the_loop_changed_is_flagged_in_the_pull_request(self):
+        self.iterate({"done.txt": "yes\n", "tests/test_calc.py": TEST_CALC, "calc.py": CALC}, check=(True, "ok"))
+        text = engine._read_regular(engine.pr_body_path(self.repo))
+        self.assertIn("done.txt", text)
+        self.assertIn("edited files the check uses", text)
+
+    def test_a_finished_loop_with_a_pull_request_ignores_pending_messages(self):
+        self.store.set_state(self.tid, "stalled", "ci", goal_outcome="met", pr_number=7)
+        self.store.add_message(self.tid, "one more")
+        version = self.thread()["version"]
+        self.eng._start_follow_ups()
+        self.eng._start_follow_ups()
+        self.assertEqual(self.thread()["version"], version)
+
     def test_a_finished_loop_takes_no_message(self):
         self.store.set_state(self.tid, "awaiting-ci", "", goal_outcome="met", pr_number=7)
         with self.assertRaises(PermissionError):
@@ -307,6 +382,17 @@ class TokenBudgetTests(GoalFixture, unittest.TestCase):
         thread = self.thread()
         self.assertEqual(thread["state"], "publishing")
         self.assertIn("token budget spent (85,000 of 100,000", thread["goal_outcome"])
+
+    def test_a_failed_launch_is_charged_its_grant_or_what_the_broker_reported(self):
+        engine.launch.start.side_effect = RuntimeError("docker refused")
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 10, "output_tokens": 5}
+        self.step()
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 15)
+        engine.launch.stop_and_revoke.return_value = {}  # no report: the whole grant
+        self.store.set_state(self.tid, "queued", "")
+        self.step()
+        self.assertEqual(self.store.current_attempt(self.tid)["token_budget"], 100_000 - 15)
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 100_000)
 
     def test_open_requests_charge_the_whole_grant(self):
         engine.launch.stop_and_revoke.return_value = {"input_tokens": 1, "output_tokens": 1, "pending_requests": 1}

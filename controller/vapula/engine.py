@@ -842,8 +842,6 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                 agent_id=agent)
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
             reason = f"launch failed: {self.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)}"
-            if goal is not None:  # a failed launch revoked its grant before any request: nothing spent
-                self.store.update_attempt(attempt_id, tokens_spent=0)
             if self.store.coordination_help_reservation(thread["id"]):
                 self.store.set_state(thread["id"], "failed", reason)
                 return
@@ -1750,7 +1748,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if use_opencode:
                 self._stop_attempt(self.store.attempt(attempt_id))
             else:
-                launch.stop_and_revoke(name)
+                self._record_spend(self.store.attempt(attempt_id), launch.stop_and_revoke(name))
         except Exception as stop_exc:  # noqa: BLE001 - the container may still be running
             cleanup = f"; cleanup failed: {self._clean(stop_exc, 200)}"
         # Finished, with the name kept: the next tick waits for it and the reaper stops it.
@@ -2461,19 +2459,26 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                          detail=f"stopped mid-iteration: {reason}")
         self._goal_end(self.store.thread(thread["id"]), f"not met: {reason}")
 
-    def _goal_check(self, candidate, settings, goal):
+    def _goal_check(self, candidate, settings, goal, deadline):
         """On the verification thread: the project's verification, then the goal's check on the same
         frozen candidate, in a fresh network-less verifier container (isolation.verify), never on
-        this host. (verification, (passed, output) or None when verification failed)."""
-        verification = recovery.verify(candidate, settings["verify_command"],
-                                       timeout_seconds=settings.get("verify_timeout_seconds"),
-                                       **({"e2e_command": settings["e2e_command"],
-                                           "e2e_timeout_seconds": settings.get("e2e_timeout_seconds")}
-                                          if settings.get("e2e_command") else {}))
+        this host. Neither runs past *deadline* (the wall-clock cap, epoch seconds).
+        (verification, (passed, output) or None when verification failed)."""
+        def left(limit):
+            return max(1, int(min(limit, deadline - self.clock())))
+
+        verification = recovery.verify(
+            candidate, settings["verify_command"],
+            timeout_seconds=left(settings.get("verify_timeout_seconds") or recovery.VERIFY_TIMEOUT_SECONDS),
+            **({"e2e_command": settings["e2e_command"],
+                "e2e_timeout_seconds": left(settings.get("e2e_timeout_seconds") or recovery.VERIFY_TIMEOUT_SECONDS)}
+               if settings.get("e2e_command") else {}))
         if not verification.passed:
             return verification, None
+        if deadline - self.clock() < 1:
+            return verification, (False, "the wall-clock cap was reached before the check could run")
         return verification, isolation.verify(candidate.workspace, goal["command"],
-                                              timeout_seconds=goal["check_timeout_seconds"])
+                                              timeout_seconds=left(goal["check_timeout_seconds"]))
 
     def _import_goal(self, thread, attempt, trusted, thread_repo, settings, goal):
         """Import one iteration's candidate and start its verification and check; RUNNING, the
@@ -2495,8 +2500,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         assumptions = extract_assumptions(workspace)
         if not candidate or not candidate.changed or _no_change(workspace, start):
             return self._fail_attempt(thread, attempt, NO_CHANGE)
+        deadline = self.clock() + goal["max_minutes"] * 60 - (self._goal_elapsed(thread) or 0)
         self.verifications.start(trusted, attempt["id"], (candidate, assumptions),
-                                 lambda: self._goal_check(candidate, settings, goal))
+                                 lambda: self._goal_check(candidate, settings, goal, deadline))
         return self.verifications.poll(trusted, attempt["id"])
 
     def _goal_iteration(self, thread, attempt, settings):
@@ -2516,6 +2522,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             result = json.loads(raw)
         else:
             polled = self.verifications.poll(trusted, attempt["id"])
+            if polled is None and self._goal_out_of_time(thread, goal):
+                # No verification or check starts once the wall clock is spent.
+                reason = f"wall-clock cap reached ({goal['max_minutes']} minutes)"
+                self.store.goal_iteration_finish(tid, series, n, "failed", detail=f"not checked: {reason}")
+                return self._goal_end(self.store.thread(tid), f"not met: {reason}")
             if polled is None:
                 polled = self._import_goal(thread, attempt, trusted, thread_repo, settings, goal)
                 if polled is None:
@@ -2574,6 +2585,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         settings = self._settings(thread)
         collected = (_read_regular(assumptions_path(thread_repo)) or "").strip()
         section = goals.pr_section(goal, outcome, iterations, self.store.goal_tokens_charged(tid, series))
+        starts = [a["starting_sha"] for a in self.store.attempts(tid)
+                  if a["series"] == series and not a["role"] and a["bead_seq"] >= 1 and a["starting_sha"]]
+        if starts:
+            changed = _git(thread_repo, "diff", "--name-only", starts[0], "HEAD").splitlines()
+            warning = goals.check_input_warning(goal["command"], changed)
+            if warning:
+                section += "\n\n" + warning
         body = pr_body(thread, collected, self._steering(thread)) + "\n\n" + neutralize(section)
         summary = evidence.render(thread_repo)
         if summary:
@@ -3149,6 +3167,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             else:
                 self.store.set_state(thread["id"], "publishing", reason, retries_used=0)
             return
+        if thread.get("goal_json"):
+            attempt = self.store.current_attempt(thread["id"])
+            if (attempt and attempt["bead_seq"] == thread["bead_seq"] >= 1 and not attempt["role"]
+                    and (attempt["commit_sha"] or attempt["finished_at"] and attempt["status"] == "FINISHED")):
+                # This iteration's worker finished: publish it, never run iteration n again.
+                self.store.set_state(thread["id"], "publishing", reason, retries_used=0)
+                return
         if self.beaded(thread):
             beads = self.store.plan(thread["id"], thread["followups"])
             n = thread["bead_seq"]
@@ -3181,8 +3206,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 continue  # released: the owner continues it; the bot never restarts it
             if self.store.coordination_help_reservation(thread["id"]):
                 continue
-            if thread["state"] == "merged" and thread.get("goal_json"):
-                continue  # a finished goal loop takes no follow-up; a new goal job does
+            if thread.get("goal_json") and (thread["state"] == "merged"
+                                            or thread.get("goal_outcome") and thread["pr_number"]):
+                continue  # a finished goal loop takes no follow-up or retry; a new goal job does
             pending = self.store.pending_messages(thread["id"])
             if thread["state"] == "stopped":
                 pending = [message for message in pending if message["id"] > thread["stop_message_id"]]
