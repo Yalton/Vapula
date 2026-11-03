@@ -145,6 +145,19 @@ class AntigravityScannerTests(unittest.TestCase):
             start.assert_not_called()
             saved.assert_called_with("b", review_wait="waiting for frontier review usage")
 
+    def test_a_full_provider_cap_reopens_the_bead_without_an_alert(self):
+        bead = {"id": "b", "metadata": {"repo": "o/r", "issue": 1}}
+        with patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan.beads, "set_metadata") as stored, \
+                patch.object(scan.view_registry, "record_alert") as alert, \
+                patch.object(scan.server_beads, "note") as note, patch("sys.stdout"):
+            scan.provider_busy(bead, "1 Antigravity worker(s) already running")
+        reopen.assert_called_once_with("b")
+        stored.assert_not_called()
+        alert.assert_not_called()
+        note.assert_not_called()
+        self.assertTrue(issubclass(scan.launch.ProviderBusy, RuntimeError))
+
     def test_provider_usage_reports_antigravity_only_when_signed_in(self):
         ok = {"state": "ok", "window": {"five_hour": 1.0, "seven_day": 2.0}, "detail": ""}
         cases = (({"state": "off", "window": None, "detail": "not signed in"}, None, []),

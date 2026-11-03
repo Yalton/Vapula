@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 
-from fleet import broker_client, isolation, usage
+from fleet import antigravity, broker_client, isolation, usage
 from fleet import settings as fleet_settings
 
 # ChatGPT-plan accounts reject the older *-codex models (probe, 2026-09-23).
@@ -56,13 +56,16 @@ def launched_model(tier, engine):
     return _engine_args(tier, engine)["model"]
 
 
-class ProviderBusy(RuntimeError):
-    """The provider's own worker cap is full (Antigravity: antigravity.MAX_WORKERS)."""
+# The provider's own worker cap is full (Antigravity: antigravity.MAX_WORKERS). Callers
+# wait on it like a busy local slot; it is never a failed launch.
+ProviderBusy = antigravity.Busy
 
 
 def _start_antigravity(workdir, prompt, *, name, models, limits, on_worker, on_launch):
     """An agy worker: no broker grant, since the worker holds its own Antigravity sign-in."""
-    from fleet import antigravity, antigravity_worker
+    from fleet import antigravity_worker
+    # A quick look first, so a full cap records no container; antigravity_worker.start
+    # claims the slot for certain, under the cap lock.
     if antigravity.running() >= antigravity.MAX_WORKERS:
         raise ProviderBusy(f"{antigravity.MAX_WORKERS} Antigravity worker(s) already running")
     if on_worker:

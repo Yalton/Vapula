@@ -3802,6 +3802,15 @@ def launch_failed(bead, why):
         print(f"  {work_name(metadata)}: could not report the launch failure ({exc})", file=sys.stderr)
 
 
+def provider_busy(bead, why):
+    """Hand back a bead whose provider's own worker cap filled first (launch.ProviderBusy).
+
+    A wait, like a busy local slot: the bead is reopened for the next scan, with no
+    alert, no note and no recorded launch failure."""
+    beads.reopen(bead["id"])
+    print(f"  {work_name(bead.get('metadata') or {})}: waiting ({why}); bead reopened")
+
+
 def one_line(exc, token):
     """A launch failure as one printable line, with the Gitea token removed."""
     text = str(exc).replace(token, "[redacted]") if token else str(exc)
@@ -4679,6 +4688,9 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                       "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "normal"})
         except ScanTimeout:
             raise
+        except launch.ProviderBusy as exc:
+            provider_busy(bead, one_line(exc, token))
+            break
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
             launch_failed(bead, one_line(exc, token))
             # A reopened bead is immediately eligible again.  Retrying it in

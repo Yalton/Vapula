@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -187,6 +188,33 @@ class WorkerHomeTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(copy / ".gemini" / "elsewhere"))
         with self.assertRaises(ValueError):
             antigravity.copy_home(self.home, self.copies, "../escape")
+
+    def test_a_claim_counts_and_copies_under_one_lock(self):
+        import fcntl
+        import os
+        held = []
+
+        def copy(*args, **kwargs):
+            fd = os.open(self.copies / antigravity.CAP_LOCK, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(fd)
+            return real(*args, **kwargs)
+
+        real = antigravity.copy_home
+        with patch.object(antigravity, "copy_home", side_effect=copy):
+            antigravity.claim_home(self.home, self.copies, "fleet-direct-0123456789abcdef",
+                                   limit=1, states=lambda names: {})
+        self.assertEqual(held, [True])
+        # The first claim's copy counts (young, its container not created yet): a second waits.
+        with self.assertRaises(antigravity.Busy):
+            antigravity.claim_home(self.home, self.copies, "fleet-worker-0123456789abcdef",
+                                   limit=1, states=lambda names: {})
+        self.assertFalse((self.copies / "fleet-worker-0123456789abcdef").exists())
 
     def test_remove_home_drops_the_copy(self):
         antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef")

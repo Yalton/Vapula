@@ -83,7 +83,7 @@ def start(workspace: str | Path, prompt: str, *, name: str, read_only: bool = Fa
     checkout = Path(workspace).resolve()
     if not checkout.is_dir():
         raise RuntimeError(f"candidate workspace does not exist: {checkout}")
-    home = antigravity.copy_home(None, None, name, read_only=read_only, writable=writable)
+    home = antigravity.claim_home(None, None, name, read_only=read_only, writable=writable)
     session = str(uuid.uuid4())
     values = None
     try:

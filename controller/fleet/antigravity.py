@@ -74,8 +74,15 @@ LIVE_STATES = ("created", "running", "restarting", "paused")
 # the sweep leaves it alone, and the cap counts it.
 SWEEP_GRACE = 120
 LOCK_FILE = ".fleet-lock"
+# In COPIES: held across the cap's count and a new copy, so two launchers (the scanner
+# and Vapula) cannot both see a free slot.
+CAP_LOCK = ".fleet-cap-lock"
 WORKER_NAME = re.compile(r"fleet-(?:worker|direct)-[0-9a-f]{16}")
 _AUTH = ("authentication expired", "please log back in", "not signed in", "sign in to continue", "please sign in")
+
+
+class Busy(RuntimeError):
+    """The Antigravity worker cap is full: a launch waits, like one for a busy local slot."""
 
 
 class NotConfigured(subscription.CredentialMissing):
@@ -346,6 +353,26 @@ def sweep_homes(copies: Path | None, states, now=None) -> dict[str, str]:
         else:
             remove_home(copies, name)
     return {name: state for name, state in known.items() if state}
+
+
+def claim_home(home: Path | None, copies: Path | None, name: str, *, limit: int | None = None,
+               states=None, read_only=False, writable=()) -> Path:
+    """copy_home for worker *name*, or Busy when *limit* (MAX_WORKERS) other workers hold a copy.
+
+    The count and the copy happen under one exclusive lock; the new copy counts as soon as
+    it exists, so a launch on the other side of the lock sees it."""
+    copies = Path(copies or COPIES)
+    limit = MAX_WORKERS if limit is None else limit
+    copies.mkdir(mode=0o750, parents=True, exist_ok=True)
+    fd = os.open(copies / CAP_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        live = running(copies, states)
+        if live >= limit:
+            raise Busy(f"{limit} Antigravity worker(s) already running")
+        return copy_home(home, copies, name, read_only=read_only, writable=writable)
+    finally:
+        os.close(fd)
 
 
 def running(copies: Path | None = None, states=None) -> int:

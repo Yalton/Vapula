@@ -840,6 +840,23 @@ class AntigravityDirectTests(unittest.TestCase):
         self.assertEqual((thread["state"], thread["reason"]), ("queued", capacity.LOCAL_SLOT_WAIT))
         self.assertIsNone(self.store.current_attempt(tid))
 
+    def test_losing_the_last_slot_to_another_launcher_is_a_wait(self):
+        from fleet import antigravity_worker, launch
+        tid = self.store.create_direct("argon", "o/r", "x")
+        busy = launch.ProviderBusy("1 Antigravity worker(s) already running")
+        with patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")), \
+             patch("fleet.isolation.new_direct_name", return_value=self.NAME), \
+             patch("fleet.antigravity.running", return_value=0), \
+             patch("fleet.launch.stop_and_revoke", return_value=None), \
+             patch.object(antigravity_worker, "start", side_effect=busy):
+            self.eng.step(self.store.thread(tid))
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("queued", capacity.LOCAL_SLOT_WAIT))
+        self.assertNotIn(tid, self.eng._launch_failures)  # never counted toward giving up
+        with patch("fleet.launch.stop_and_revoke", return_value=None):
+            aid = self.store.new_attempt(tid, "b", "/w", "antigravity")
+            self.assertEqual(self.eng.abort_spawn(aid, self.NAME, busy), capacity.LOCAL_SLOT_WAIT)
+
     def test_no_read_only_role_runs_on_antigravity(self):
         from fleet.settings import ResolvedEngine
         resolved = ResolvedEngine("antigravity", "antigravity", "gemini-4-argon", "")

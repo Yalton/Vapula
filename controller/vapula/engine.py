@@ -916,7 +916,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                 use_opencode=use_opencode, resumable=True, read_only=is_help,
                                 agent_id=agent)
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
-            reason = f"launch failed: {self.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)}"
+            reason = self.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)
+            if reason == capacity.LOCAL_SLOT_WAIT and not self.store.coordination_help_reservation(thread["id"]):
+                self.store.set_state(thread["id"], "queued", reason, held=True)
+                return
+            reason = f"launch failed: {reason}"
             if self.store.coordination_help_reservation(thread["id"]):
                 self.store.set_state(thread["id"], "failed", reason)
                 return
@@ -1861,6 +1865,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         # Finished, with the name kept: the next tick waits for it and the reaper stops it.
         self.store.update_attempt(attempt_id, status="launch-failed", container=name,
                                   detail=self._clean(exc) + cleanup, finished_at=now())
+        if isinstance(exc, launch.ProviderBusy) and not cleanup:
+            # Another launcher took the last Antigravity slot first: a wait, never a failure.
+            return capacity.LOCAL_SLOT_WAIT
         return f"{self._clean(exc, 300)}{cleanup}"
 
     def finish_worker(self, thread, attempt, status, *, fallback_agent=None):
@@ -2348,6 +2355,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.record_worker(worker_id, worker)
         except Exception as exc:
             problem = self.abort_spawn(worker_id, name, exc)
+            if problem == capacity.LOCAL_SLOT_WAIT:
+                self.store.set_state(thread["id"], "publishing", problem)
+                return False
             self.store.set_state(thread["id"], "stalled", f"{role} could not start: {problem}")
             return False
         self.store.set_state(thread["id"], "publishing", f"{role} running")
