@@ -79,6 +79,7 @@ NO_CHANGE = "the agent finished with no change"
 # pending: the project's verification is still running off the engine thread; step again later.
 Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pending", defaults=(False,))
 VERIFYING = "verifying the candidate"
+MEASURING_BASELINE = "measuring the goal's baseline before iteration 1"
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
 USAGE_CONTINUE = ("\n\nContinue where you left off. Your previous session stopped when its usage limit ran "
                   "out; the work so far is in this workspace.")
@@ -807,9 +808,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             follow_ups = [m["text"] for m in self._delivered(thread)] + [m["text"] for m in pending]
             if goal is not None:
                 iterations = self.store.goal_iterations(thread["id"], thread["followups"])
-                checked = [row for row in iterations if row["outcome"] == "committed"]
                 prompt = goals.prompt(repo=repo, instruction=thread["instruction"], goal=goal, n=n,
-                                      iterations=iterations, last_check=checked[-1]["detail"] if checked else "",
+                                      iterations=iterations, last_check=goals.last_check(iterations),
                                       follow_ups=follow_ups, verify_command=settings["verify_command"])
             elif bead is None:
                 prompt = direct_prompt(repo=repo, instruction=thread["instruction"], follow_ups=follow_ups,
@@ -2426,6 +2426,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.set_state(thread["id"], "queued", thread["reason"], held=bool(thread.get("held")),
                                  bead_seq=1)
             thread = self.store.thread(thread["id"])
+        if not self._goal_baseline(thread, goal):
+            return None
         reason = goals.cap_reason(goal, next_seq=thread["bead_seq"], elapsed_seconds=self._goal_elapsed(thread),
                                   tokens_charged=self.store.goal_tokens_charged(thread["id"], thread["followups"]),
                                   iterations=self.store.goal_iterations(thread["id"], thread["followups"]))
@@ -2433,6 +2435,49 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self._goal_end(thread, f"not met: {reason}")
             return None
         return thread
+
+    def _goal_baseline(self, thread, goal):
+        """Run the goal's check once on the thread repository's head before iteration 1 and keep it as
+        iteration 0. True once it is recorded (or the series is past it); False while it runs or
+        when it ended the job because the goal already holds.
+
+        The check only reads the base, so a restart that forgets a running check runs it again;
+        the row's first created_at keeps the wall clock running from the first try."""
+        tid, series = thread["id"], thread["followups"]
+        rows = self.store.goal_iterations(tid, series)
+        if any(row["seq"] >= 1 for row in rows) or any(row["outcome"] == goals.BASELINE for row in rows):
+            return True  # a series that predates baselines starts without one
+        thread_repo = self.thread_repo(thread)
+        owner = f"goal-baseline-{series}"
+        polled = self.verifications.poll(thread_repo, owner)
+        if polled is None:
+            self.store.goal_iteration_start(tid, series, 0, 0)  # starts the wall clock
+            head = self._head(thread_repo)
+            deadline = self.clock() + goal["max_minutes"] * 60 - (self._goal_elapsed(thread) or 0)
+            timeout = max(1, int(min(goal["check_timeout_seconds"], deadline - self.clock())))
+            self.verifications.start(thread_repo, owner, head,
+                                     lambda: isolation.verify(thread_repo, goal["command"], timeout_seconds=timeout))
+            polled = self.verifications.poll(thread_repo, owner)
+        if polled is Verifications.RUNNING:
+            if thread["reason"] != MEASURING_BASELINE:
+                self.store.set_state(tid, "queued", MEASURING_BASELINE, held=bool(thread.get("held")))
+            return False
+        head, (passed, output) = polled
+        check_result, metric, met = goals.evaluate(goal, passed, output)
+        self.store.goal_iteration_finish(tid, series, 0, goals.BASELINE, commit_sha=head, check_result=check_result,
+                                         metric=metric, detail=(output or "")[-goals.CHECK_TAIL:])
+        measured = f", metric {metric:g}" if metric is not None else ""
+        if met:
+            text = (f"Goal already met before any change (baseline at {head[:10]}: check {check_result}{measured}); "
+                    "no change was needed, so no worker ran and no pull request was opened.")
+            self.store.add_events(tid, [{"id": f"goal-baseline-{series}", "timestamp": now(), "type": "fleet.say",
+                                         "text": text}], bead_seq=0, series=series)
+            self._merged(thread, "goal already met before any change; nothing to do", goal_outcome="already met")
+            return False
+        self.store.add_events(tid, [{"id": f"goal-baseline-{series}", "timestamp": now(), "type": "fleet.say",
+                                     "text": f"Goal baseline at {head[:10]}: check {check_result}{measured}."}],
+                              bead_seq=0, series=series)
+        return True
 
     def _goal_grant(self, thread, goal, settings):
         """*settings* with the broker grant held to the goal's remaining tokens and wall clock."""

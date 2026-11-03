@@ -855,6 +855,18 @@ then opens one pull request listing every iteration.
 Iterations land in the controller's thread repository, the one beaded chats use, so Stop,
 Release, Hand off and the publish path work unchanged.
 
+**Baseline.** Before iteration 1 the engine runs the goal's check once on the thread
+repository's head (the base) and stores it as iteration 0, outcome `baseline`, with that head's
+sha. It is not an iteration: no cap but the wall clock counts it, and its row's creation starts
+the wall clock, so the check's time counts. Iteration 1's prompt carries it (the best metric
+starts there and its output is the last check's) and the pull request table shows it as
+`0 (baseline)`, so a metric goal's improvement is visible. When the baseline already meets the
+goal, the job ends at once with no worker and no pull request: state `merged` (Vapula's only
+successful end state; managed help ends the same way without a pull request), `goal_outcome`
+`already met`, and a thread message saying so. The check only reads the base, so a restart that
+forgets a running baseline check simply runs it again; the row keeps its first creation time.
+Series that started before baselines existed go on without one.
+
 **Iteration context.** Each iteration is a fresh worker on the latest committed iteration. Its
 prompt carries a controller-written log (each earlier iteration's outcome, commit, check result
 and metric, the best metric so far), the last 2,000 characters of the last check's output, and
@@ -880,7 +892,7 @@ a goal pull request (it carries the owner-merge marker), and the owner reviews i
 the result.
 
 **Caps are hard.** Before each launch the engine checks the iteration count, the wall clock (from
-the first iteration's launch, including usage-gate waits) and the tokens charged. Each frontier
+the baseline check's start, including usage-gate waits) and the tokens charged. Each frontier
 grant is held to the tokens and time left, so the broker refuses requests past them. A worker
 still running when the wall clock runs out is stopped and not committed; verification and the
 check get at most the time left, and none starts once it is spent. An iteration is charged the

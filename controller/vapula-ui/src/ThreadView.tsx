@@ -822,7 +822,7 @@ function GoalProgress({ thread, goal }: { thread: Thread; goal: Goal }) {
     <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm font-semibold text-slate-100">
       <span>Goal{outcome ? ` · ${outcome === "met" ? "met" : outcome}` : ""}</span>
       <span className="text-xs font-normal text-slate-400" data-testid="goal-caps">
-        {iterations.filter((it) => it.outcome !== "running").length}/{goal.max_iterations} iterations · {goal.max_minutes} min · {(thread.goal_tokens ?? 0).toLocaleString()}/{goal.token_budget.toLocaleString()} tokens
+        {iterations.filter((it) => it.seq >= 1 && it.outcome !== "running").length}/{goal.max_iterations} iterations · {goal.max_minutes} min · {(thread.goal_tokens ?? 0).toLocaleString()}/{goal.token_budget.toLocaleString()} tokens
       </span>
     </div>
     <p className="mt-1 break-words font-mono text-xs text-slate-400">Stops when {condition}</p>
@@ -830,9 +830,9 @@ function GoalProgress({ thread, goal }: { thread: Thread; goal: Goal }) {
       const icon = it.outcome === "running" ? "▶" : it.outcome === "failed" ? "✗" : it.check_result === "passed" ? "✓" : "•";
       return <li key={it.seq} data-testid={`goal-iteration-${it.seq}`} className="flex items-start gap-3 text-sm leading-5">
         <span aria-hidden="true" className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs ${it.check_result === "passed" ? "bg-emerald-400/15 text-emerald-300" : it.outcome === "failed" ? "bg-rose-400/15 text-rose-300" : "bg-violet-400/20 text-violet-200"}`}>{icon}</span>
-        <span className="min-w-0 text-slate-200">Iteration {it.seq}
-          {it.outcome === "running" ? <span className="ml-2 text-xs text-slate-400">running</span>
-            : it.outcome === "committed" ? <span className="ml-2 text-xs text-slate-400">
+        <span className="min-w-0 text-slate-200">{it.seq === 0 ? "Baseline" : `Iteration ${it.seq}`}
+          {it.outcome === "running" ? <span className="ml-2 text-xs text-slate-400">{it.seq === 0 ? "checking" : "running"}</span>
+            : it.outcome === "committed" || it.outcome === "baseline" ? <span className="ml-2 text-xs text-slate-400">
               <code>{it.commit_sha.slice(0, 10)}</code> · check {it.check_result}{it.metric !== null ? ` · metric ${it.metric}` : ""}</span>
             : <span className="ml-2 break-words text-xs text-slate-400">not committed: {it.detail || "failed"}</span>}
         </span>

@@ -76,6 +76,7 @@ class ParseTests(unittest.TestCase):
 class GoalFixture:
     CONTACT = "local"
     GOAL = {"stop_command": "test -f done.txt", "max_iterations": 3}
+    BASELINE = (False, "not yet at the start")  # what the goal's check answers on the base, before iteration 1
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -111,7 +112,7 @@ class GoalFixture:
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "initial")
         self.initial = git(self.repo, "rev-parse", "HEAD")
-        self.checks = []  # (passed, output) the goal's check answers, in order
+        self.checks = [self.BASELINE]  # (passed, output) the goal's check answers, in order
         for target, kwargs in (("fleet.launch.start", {"return_value": (BEAD_WORKER, "")}),
                                ("fleet.launch.stop_and_revoke", {"return_value": {}}),
                                ("fleet.isolation.new_direct_name", {"return_value": BEAD_WORKER.container}),
@@ -155,7 +156,9 @@ class GoalFixture:
         return self.store.current_attempt(self.tid)
 
     def rows(self):
-        return [(r["seq"], r["outcome"], r["check_result"]) for r in self.store.goal_iterations(self.tid, 0)]
+        """The iterations, without the baseline (iteration 0)."""
+        return [(r["seq"], r["outcome"], r["check_result"]) for r in self.store.goal_iterations(self.tid, 0)
+                if r["seq"] >= 1]
 
     def commits(self):
         return git(self.repo, "log", "--format=%s").splitlines()
@@ -214,7 +217,7 @@ class LoopTests(GoalFixture, unittest.TestCase):
                                                "    def test(self):\n        self.fail('no')\n"})
         self.assertEqual([r[1] for r in self.rows()], ["failed"] * 3)
         self.assertEqual(self.commits(), ["initial"])
-        self.check.assert_not_called()  # a failed verification runs no check
+        self.assertEqual(self.check.call_count, 1)  # the baseline only: a failed verification runs no check
         self.step()
         thread = self.thread()
         self.assertEqual(thread["state"], "failed")
@@ -247,10 +250,10 @@ class LoopTests(GoalFixture, unittest.TestCase):
         with patch.object(restarted, "_publication_gate", return_value=True):
             restarted.step(self.thread())
         self.assertEqual(self.commits(), commits)
-        self.assertEqual(self.check.call_count, 1)  # never checked again
+        self.assertEqual(self.check.call_count, 2)  # the baseline and iteration 1: never checked again
         self.assertEqual(self.rows(), [(1, "committed", "failed")])
         self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 2))
-        self.assertEqual(self.store.goal_iterations(self.tid, 0)[0]["commit_sha"], first["commit_sha"])
+        self.assertEqual(self.store.goal_iterations(self.tid, 0)[1]["commit_sha"], first["commit_sha"])
 
     def test_wall_clock_stops_a_running_iteration_and_publishes_what_was_committed(self):
         self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
@@ -332,7 +335,7 @@ class LoopTests(GoalFixture, unittest.TestCase):
         self.checks.append((False, "not yet"))
         self.step()
         self.step()
-        self.assertEqual(self.check.call_count, 2)
+        self.assertEqual(self.check.call_count, 3)
         self.assertLessEqual(self.check.call_args.kwargs["timeout_seconds"], 100)
         self.assertLessEqual(self.verify.call_args.kwargs["timeout_seconds"], 100)
 
@@ -345,7 +348,7 @@ class LoopTests(GoalFixture, unittest.TestCase):
         self.step()
         thread = self.thread()
         self.assertIn("wall-clock cap", thread["goal_outcome"])
-        self.assertEqual((self.check.call_count, self.verify.call_count), (1, 1))
+        self.assertEqual((self.check.call_count, self.verify.call_count), (2, 1))
         self.assertEqual(self.rows()[-1][:2], (2, "failed"))
 
     def test_a_check_that_reads_files_the_loop_changed_is_flagged_in_the_pull_request(self):
@@ -366,6 +369,84 @@ class LoopTests(GoalFixture, unittest.TestCase):
         self.store.set_state(self.tid, "awaiting-ci", "", goal_outcome="met", pr_number=7)
         with self.assertRaises(PermissionError):
             self.eng.post_message(self.tid, "one more")
+
+
+class BaselineTests(GoalFixture, unittest.TestCase):
+    GOAL = {"metric_command": "python bench.py", "target": 2, "direction": "min", "max_iterations": 2}
+    BASELINE = (True, "warming up\n10\n")
+
+    def baseline(self):
+        return self.store.goal_iterations(self.tid, 0)[0]
+
+    def test_the_check_runs_on_the_base_before_iteration_1_and_is_iteration_0(self):
+        self.launch()
+        row = self.baseline()
+        self.assertEqual((row["seq"], row["outcome"], row["metric"], row["commit_sha"]),
+                         (0, "baseline", 10.0, self.initial))
+        args, kwargs = self.check.call_args_list[0]
+        self.assertEqual((Path(args[0]), args[1]), (self.repo, "python bench.py"))
+        self.assertLessEqual(kwargs["timeout_seconds"], 600)
+        prompt = engine.launch.start.call_args.args[1]
+        self.assertIn("baseline", prompt)
+        self.assertIn("Best metric so far: 10", prompt)
+        self.assertIn("warming up", prompt)  # the baseline check's output is the last check
+
+    def test_the_baseline_is_not_an_iteration_and_shows_in_the_pull_request(self):
+        first = self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC}, check=(True, "7\n"))
+        self.iterate({"tests/test_b.py": PASSING}, check=(True, "3\n"))
+        self.step()  # queued at 3: two iterations ran, the baseline does not count
+        thread = self.thread()
+        self.assertEqual(thread["goal_outcome"], "not met: iteration cap reached (2)")
+        self.assertEqual(engine.launch.start.call_count, 2)
+        text = engine._read_regular(engine.pr_body_path(self.repo))
+        self.assertIn(f"| 0 (baseline) | `{self.initial[:10]}` | failed | 10 |", text)
+        self.assertIn("| 1 | `" + first["commit_sha"][:10], text)
+
+    def test_a_baseline_check_still_running_waits_without_launching(self):
+        self.eng.verifications = engine.Verifications(background=True)
+        release = __import__("threading").Event()
+        self.check.side_effect = lambda *a, **k: (release.wait(10), self.checks.pop(0))[1]
+        self.step()
+        self.assertEqual(self.thread()["state"], "queued")
+        self.assertIn("baseline", self.thread()["reason"])
+        engine.launch.start.assert_not_called()
+        self.assertEqual(self.baseline()["outcome"], "running")
+        release.set()
+        for _ in range(100):
+            if not self.eng.verifications.busy(self.repo):
+                break
+            time.sleep(0.05)
+        self.launch()
+        self.assertEqual(self.baseline()["outcome"], "baseline")
+
+    def test_a_restart_during_the_baseline_checks_again_and_keeps_one_row(self):
+        self.store.goal_iteration_start(self.tid, 0, 0, 0)  # the baseline started before a restart
+        started = self.baseline()["created_at"]
+        self.launch()
+        rows = self.store.goal_iterations(self.tid, 0)
+        self.assertEqual([(r["seq"], r["outcome"]) for r in rows], [(0, "baseline"), (1, "running")])
+        self.assertEqual(rows[0]["created_at"], started)  # the wall clock runs from the first try
+        self.assertEqual(self.check.call_count, 1)
+
+
+class AlreadyMetTests(GoalFixture, unittest.TestCase):
+    BASELINE = (True, "ok")
+
+    def test_a_goal_already_met_ends_with_no_worker_and_no_pull_request(self):
+        self.step()
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["goal_outcome"]), ("merged", "already met"))
+        self.assertIn("already met", thread["reason"])
+        engine.launch.start.assert_not_called()
+        self.push.assert_not_called()
+        self.git.open_pull.assert_not_called()
+        self.assertEqual([(r["seq"], r["outcome"]) for r in self.store.goal_iterations(self.tid, 0)],
+                         [(0, "baseline")])
+        said = [e["event"].get("text", "") for e in self.store.events(self.tid)]
+        self.assertTrue(any("already met" in text and "no change" in text for text in said), said)
+        self.step()  # a finished job stays finished
+        self.assertEqual(self.thread()["state"], "merged")
+        engine.launch.start.assert_not_called()
 
 
 class TokenBudgetTests(GoalFixture, unittest.TestCase):
@@ -420,7 +501,7 @@ class TokenBudgetTests(GoalFixture, unittest.TestCase):
         self.assertEqual(engine.launch.start.call_args.kwargs["settings"]["broker_budget"], 50_000)
         self.assertEqual((Path(resumed["workspace"]) / "half.txt").read_text(), "half done\n")
         rows = self.store.goal_iterations(self.tid, 0)
-        self.assertEqual((len(rows), rows[1]["attempt_id"]), (2, resumed["id"]))
+        self.assertEqual((len(rows), rows[-1]["attempt_id"]), (3, resumed["id"]))  # the baseline, 1 and 2
         engine.launch.stop_and_revoke.return_value = {"input_tokens": 10_000, "output_tokens": 0}
         self.checks.append((False, "not yet"))
         self.step()

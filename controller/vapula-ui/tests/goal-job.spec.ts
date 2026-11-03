@@ -31,7 +31,9 @@ test("submit a goal job from the new task form", async ({ page }) => {
 test("a goal job shows each iteration", async ({ page }) => {
   await signIn(page);
   await page.getByRole("button", { name: /Seeded goal job/ }).click();
-  await expect(page.getByTestId("goal-caps")).toContainText("2/4 iterations");
+  await expect(page.getByTestId("goal-caps")).toContainText("2/4 iterations");  // the baseline is not one
+  await expect(page.getByTestId("goal-iteration-0")).toContainText("Baseline");
+  await expect(page.getByTestId("goal-iteration-0")).toContainText("0f1e2d3c4b · check failed · metric 180");
   await expect(page.getByTestId("goal-iteration-1")).toContainText("a1b2c3d4e5 · check failed · metric 150");
   await expect(page.getByTestId("goal-iteration-2")).toContainText("not committed: the agent finished with no change");
   await expect(page.getByTestId("goal-iteration-3")).toContainText("running");

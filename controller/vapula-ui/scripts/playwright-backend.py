@@ -183,8 +183,10 @@ goal_job = store.create_direct("local", "yalt/agent-integration-lab", "Seeded go
                                goal={"mode": "metric", "command": "python bench.py", "target": 120.0,
                                      "direction": "min", "max_iterations": 4, "max_minutes": 480,
                                      "token_budget": 3000000, "check_timeout_seconds": 600})
-for seq in (1, 2, 3):
+for seq in (0, 1, 2, 3):
     store.goal_iteration_start(goal_job, 0, seq, 0)
+store.goal_iteration_finish(goal_job, 0, 0, "baseline", commit_sha="0f1e2d3c4b5a6978", check_result="failed",
+                            metric=180.0)
 store.goal_iteration_finish(goal_job, 0, 1, "committed", commit_sha="a1b2c3d4e5f60718", check_result="failed",
                             metric=150.0)
 store.goal_iteration_finish(goal_job, 0, 2, "failed", detail="the agent finished with no change")

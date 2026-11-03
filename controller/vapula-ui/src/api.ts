@@ -108,9 +108,10 @@ export type Goal = {
   mode: "check" | "metric"; command: string; target: number | null; direction: "min" | "max" | null;
   max_iterations: number; max_minutes: number; token_budget: number; check_timeout_seconds: number;
 };
-/** One iteration of a goal job: committed, failed (not committed) or still running. */
+/** One iteration of a goal job: committed, failed (not committed) or still running; seq 0 is the
+ * baseline, the check run on the base before iteration 1 (outcome "baseline"). */
 export type GoalIteration = {
-  seq: number; outcome: "running" | "committed" | "failed"; commit_sha: string; check_result: string;
+  seq: number; outcome: "running" | "committed" | "failed" | "baseline"; commit_sha: string; check_result: string;
   metric: number | null; detail: string; created_at: string; finished_at: string;
 };
 export type Thread = {

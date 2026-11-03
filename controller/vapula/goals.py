@@ -28,6 +28,10 @@ MIN_GRANT = 20_000
 CHECK_TAIL = 2000  # characters of the last check's output a next iteration reads
 NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 FIELDS = {"stop_command", "metric_command", "target", "direction", *LIMITS}
+# Iteration 0's outcome: the check run once on the base before iteration 1. Not an iteration:
+# it counts against no cap but the wall clock, and nothing is committed for it.
+BASELINE = "baseline"
+CHECKED = ("committed", BASELINE)  # rows whose check ran on code that is on the branch
 
 
 class GoalError(ValueError):
@@ -111,10 +115,16 @@ def better(goal, a, b):
 
 
 def best_metric(goal, iterations):
-    values = [row["metric"] for row in iterations if row["outcome"] == "committed" and row["metric"] is not None]
+    values = [row["metric"] for row in iterations if row["outcome"] in CHECKED and row["metric"] is not None]
     if not values:
         return None
     return min(values) if goal["direction"] == "min" else max(values)
+
+
+def last_check(iterations):
+    """The output of the newest check that ran on the branch (the baseline's before iteration 1), or ''."""
+    checked = [row for row in iterations if row["outcome"] in CHECKED]
+    return checked[-1]["detail"] if checked else ""
 
 
 def condition(goal):
@@ -127,6 +137,9 @@ def condition(goal):
 def describe(row):
     """One line about a settled iteration, for prompts and the pull request."""
     parts = []
+    if row["outcome"] == BASELINE:
+        text = f"baseline before iteration 1 (at {row['commit_sha'][:10]}): check {row['check_result'] or 'not run'}"
+        return text + (f", metric {row['metric']:g}" if row["metric"] is not None else "")
     if row["outcome"] == "committed":
         parts.append(f"committed {row['commit_sha'][:10]}")
         parts.append(f"check {row['check_result'] or 'not run'}")
@@ -139,7 +152,7 @@ def describe(row):
 
 def stuck(iterations):
     """True when the last STUCK_AFTER settled iterations were all left uncommitted."""
-    settled = [row for row in iterations if row["outcome"] != "running"]
+    settled = [row for row in iterations if row["outcome"] not in ("running", BASELINE)]
     tail = settled[-STUCK_AFTER:]
     return len(tail) == STUCK_AFTER and all(row["outcome"] == "failed" for row in tail)
 
@@ -239,7 +252,8 @@ def pr_section(goal, outcome, iterations, tokens_charged):
         commit = f"`{row['commit_sha'][:10]}`" if row["commit_sha"] else "not committed"
         check = row["check_result"] or (row["detail"] or "failed")[:120].replace("|", "/").replace("\n", " ")
         metric = f"{row['metric']:g}" if row["metric"] is not None else ""
-        lines.append(f"| {row['seq']} | {commit} | {check} | {metric} |")
+        seq = f"{row['seq']} (baseline)" if row["outcome"] == BASELINE else row["seq"]
+        lines.append(f"| {seq} | {commit} | {check} | {metric} |")
     lines += ["", "Every committed iteration is its own commit: keep or drop commits before merging. "
                   "Vapula does not merge a goal pull request itself."]
     return "\n".join(lines)
