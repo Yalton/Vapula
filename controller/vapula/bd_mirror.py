@@ -28,15 +28,15 @@ class BeadsMirror:
         self.cache_ttl, self.clock = cache_ttl, clock
         self._cache, self._cached_at = None, 0.0
 
-    def _write(self, *args):
-        """Run a bd command that changes the workspace: create, dep add, close."""
-        return self._run(*args, _timeout=self.write_timeout)
+    def _write(self, *args, _input=None):
+        """Run a bd command that changes the workspace: create, dep add, close, note, label."""
+        return self._run(*args, _timeout=self.write_timeout, _input=_input)
 
-    def _run(self, *args, _cwd=None, _timeout=None):
+    def _run(self, *args, _cwd=None, _timeout=None, _input=None):
         cmd = [self.bd_bin]
         if _cwd is None:
             cmd += ["-C", str(self.db_dir)]
-        done = subprocess.run(cmd + list(args), capture_output=True,
+        done = subprocess.run(cmd + list(args), capture_output=True, input=_input,
                               text=True, timeout=_timeout or self.timeout, check=False, cwd=_cwd)
         if done.returncode < 0:
             # Killed from outside, e.g. by earlyoom under memory pressure; a create may have landed anyway.
@@ -161,9 +161,23 @@ class BeadsMirror:
                     if not any(item.get("id") == other for item in existing):
                         raise
 
-    def close(self, bead_id, reason):
+    def _show(self, bead_id):
         data = json.loads(self._run("show", bead_id, "--json") or "[]")
         issue = data[0] if isinstance(data, list) and data else data
-        if isinstance(issue, dict) and issue.get("status") == "closed":
+        return issue if isinstance(issue, dict) else {}
+
+    def close(self, bead_id, reason):
+        if self._show(bead_id).get("status") == "closed":
             return
         self._write("close", bead_id, "--reason", reason[:300])
+
+    def hand_to_owner(self, bead_id, text, label="human"):
+        """Note *text* on an open bead and label it for the owner, as the scanner does a server bead.
+
+        The label is added last and marks the hand-off as done, so a replay after a restart adds
+        nothing; a crash between the two writes repeats the note once, never loses it. The text goes
+        on stdin, so one that starts with "-" is never parsed as a flag."""
+        if label in (self._show(bead_id).get("labels") or ()):
+            return
+        self._write("note", bead_id, "--stdin", _input=text)
+        self._write("label", "add", bead_id, label)

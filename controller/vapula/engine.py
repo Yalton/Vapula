@@ -24,7 +24,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import evidence, isolation, launch, project, recovery, usage
+from fleet import bead_work, evidence, isolation, launch, project, recovery, server_beads, usage
 from fleet.maintenance_scenario import OWNER_MERGE_MARKER
 from vapula import (agents, capacity, goals, naming, plan, publication_review, review, tidy, track_record,
                     worker_events, workflow_lifecycle)
@@ -111,6 +111,45 @@ def extract_assumptions(workspace):
     path.unlink()
     text = raw.decode("utf-8", errors="replace")[:ASSUMPTION_LIMIT]
     return "\n".join(f"> {line}" for line in text.strip().splitlines())
+
+
+# A plan bead whose worker found no safe assumption (vap-a8m5): handed to the owner as the scanner
+# hands a repo bead (vap-a2dx.5), its work never committed, and the thread moves on to the next bead.
+NEEDS_OWNER = "needs-owner"
+NEEDS_OWNER_LEAD = "The agent found no safe assumption and needs the owner:"
+ASSUMED_BEFORE = "The agent recorded these assumptions before it stopped:"
+NEEDS_OWNER_HINT = ("Answer in the Vapula thread: a reply plans and builds the rest as a new series. "
+                    "Nothing of this bead was committed.")
+
+
+def read_needs_owner(workspace, starting_sha):
+    """The worker's question in a controller-owned checkout; None when it left none.
+
+    Only a file the repository does not track at *starting_sha* is the worker's: a
+    tracked one is project content and stays. The caller removes it with
+    drop_needs_owner once it has recorded what it read, so a crash in between
+    replays rather than loses it.
+    """
+    path = Path(workspace) / bead_work.NEEDS_OWNER_FILE
+    if (not (path.exists() or path.is_symlink()) or not (Path(workspace) / ".git").is_dir()
+            or recovery.tracked(workspace, starting_sha, bead_work.NEEDS_OWNER_FILE)):
+        return None
+    return publication_review.read_note(workspace, bead_work.NEEDS_OWNER_FILE)
+
+
+def drop_needs_owner(workspace):
+    publication_review.remove_note(workspace, bead_work.NEEDS_OWNER_FILE)
+
+
+def take_needs_owner(workspace, starting_sha, label):
+    """Remove a needs-owner note from a run that cannot hand anything to the owner (a direct task,
+    a goal iteration, a team piece), so it is never committed; the question is logged."""
+    question = read_needs_owner(workspace, starting_sha)
+    if question is None:
+        return
+    drop_needs_owner(workspace)
+    print(f"vapula: {label}: dropped its needs-owner question: {' '.join(question.split())[:200]}",
+          file=sys.stderr)
 
 
 def neutralize(text):
@@ -1811,6 +1850,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if self._network(exc):
                 raise  # the clone from Gitea failed: step() keeps the thread waiting
             return Gate(None, None, f"the candidate could not be imported: {self._clean(exc, 300)}", False)
+        take_needs_owner(candidate.workspace if candidate else trusted, start, f"attempt {attempt.get('id')}")
         if not candidate or not candidate.changed:
             return Gate(candidate, None, NO_CHANGE, True)
         if rejected:
@@ -2360,6 +2400,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         thread_repo = self.thread_repo(thread)
         trusted = Path(attempt["workspace"] + "-controller")
         assumptions, request = "", None
+        if bead["state"] == NEEDS_OWNER:  # recorded before a restart: finish the hand-off
+            return self._bead_needs_owner(thread, attempt, beads, settings)
         if attempt["commit_sha"] and self._head(thread_repo) == attempt["commit_sha"]:
             # Committed and fast-forwarded before a crash: record it, never redo it.
             raw = _read_regular(bead_metadata_path(thread_repo, n))
@@ -2376,6 +2418,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 polled = self._import_bead(thread, attempt, trusted, thread_repo, settings)
                 if polled is None:
                     return  # the attempt was failed
+                if polled == NEEDS_OWNER:
+                    return self._bead_needs_owner(thread, attempt, self.store.plan(tid, series), settings)
             if polled is Verifications.RUNNING:
                 return self._verifying(thread)
             (candidate, assumptions, request), verification = polled
@@ -2413,10 +2457,51 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if n < total:
             self.store.set_state(tid, "queued", note, bead_seq=n + 1, retries_used=0)
             return
-        # The last bead: the thread repository is ready to land (Task 6 stages).
+        self._land_series(thread, attempt, beads, settings, note)
+
+    def _bead_needs_owner(self, thread, attempt, beads, settings):
+        """Hand bead n, already recorded as needing the owner, to the owner, then move on.
+
+        Its bd mirror gets the scanner's note and human label and stays open; a mirror
+        failure is noted and never holds the thread. The next bead runs; after the last
+        one the series lands what earlier beads committed, or ends with nothing to land.
+        """
+        tid, n, total = thread["id"], attempt["bead_seq"], len(beads)
+        bead = beads[n - 1]
+        question = bead["note"].split(ASSUMED_BEFORE)[0]
+        notes = [f"bead {n}/{total} needs the owner: {' '.join(question.split())[:200]}"]
+        if self.mirror is not None and bead["bd_id"]:
+            text = (f"{NEEDS_OWNER_LEAD}\n{bead['note']}\n\nThe agent's unfinished work is in "
+                    f"{attempt['workspace']} on the Vapula host until the thread's checkouts are pruned. "
+                    f"{NEEDS_OWNER_HINT}")
+            try:
+                self.mirror.hand_to_owner(bead["bd_id"], text, label=server_beads.HUMAN_LABEL)
+            except Exception as exc:  # noqa: BLE001 - the store is the source of truth; bd is a mirror
+                notes.append(f"beads mirror failed: {self._clean(exc, 200)}")
+        note = "; ".join(notes)
+        if n < total:
+            self.store.set_state(tid, "queued", note, bead_seq=n + 1, retries_used=0)
+        elif any(b["commit_sha"] for b in beads):
+            self._land_series(thread, attempt, beads, settings, note)
+        else:
+            self._merged(thread, f"nothing to publish: {note}")
+
+    def _land_series(self, thread, attempt, beads, settings, note):
+        """After the last bead: the thread repository is ready to land (Task 6 stages)."""
+        tid, total = thread["id"], len(beads)
+        thread_repo = self.thread_repo(thread)
         collected = (_read_regular(assumptions_path(thread_repo)) or "").strip()
+        handed = [(i, b["title"], b["note"].split(ASSUMED_BEFORE)[0].strip())
+                  for i, b in enumerate(beads, 1) if b["state"] == NEEDS_OWNER]
         body = (pr_body(thread, collected, self._steering(thread)) + "\n\n**Beads**\n\n" +
-                "\n".join(f"{i}. {neutralize(b['title'])}" for i, b in enumerate(beads, 1)))
+                "\n".join(f"{i}. {neutralize(b['title'])}"
+                          + (" (handed to the owner, not built)" if b["state"] == NEEDS_OWNER else "")
+                          for i, b in enumerate(beads, 1)))
+        if handed:
+            body += ("\n\n**Handed to the owner**\n\nThe agent found no safe assumption for these beads, "
+                     "so their work is not in this pull request:\n\n" +
+                     "\n\n".join(f"{i}. {neutralize(title)}\n\n{_quote(question[:1000])}"
+                                  for i, title, question in handed))
         summary = evidence.render(thread_repo)
         if summary:
             body += "\n\n" + summary
@@ -2446,9 +2531,21 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed attempt
             return self._fail_attempt(thread, attempt,
                                       f"the candidate could not be imported: {self._clean(exc, 300)}")
+        workspace = candidate.workspace if candidate else trusted
+        question = read_needs_owner(workspace, start)
+        if question:
+            # Recorded before anything is acted on, so a restart resumes the hand-off from the store
+            # and never imports, verifies or commits this bead again.
+            assumptions = extract_assumptions(workspace)
+            note = question + (f"\n\n{ASSUMED_BEFORE}\n{assumptions}" if assumptions else "")
+            self.store.update_bead(thread["id"], thread["followups"], attempt["bead_seq"],
+                                   state=NEEDS_OWNER, note=note)
+            drop_needs_owner(workspace)
+            return NEEDS_OWNER
+        if question is not None:
+            drop_needs_owner(workspace)  # an empty note asks nothing; it is only kept out of the commit
         if rejected:
             return self._fail_attempt(thread, attempt, tidy.summarize(self._clean(candidate.detail, 4000)))
-        workspace = candidate.workspace if candidate else trusted
         done_already, why = plan.read_bead_note(workspace)
         assumptions = extract_assumptions(workspace)
         request = naming.read_request(workspace) if thread["repo_created"] else None
@@ -2612,6 +2709,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if rejected:
             return self._fail_attempt(thread, attempt, tidy.summarize(self._clean(candidate.detail, 4000)))
         workspace = candidate.workspace if candidate else trusted
+        take_needs_owner(workspace, start, f"{thread['id']} iteration {attempt['bead_seq']}")
         assumptions = extract_assumptions(workspace)
         if not candidate or not candidate.changed or _no_change(workspace, start):
             return self._fail_attempt(thread, attempt, NO_CHANGE)

@@ -191,6 +191,22 @@ class MirrorTests(unittest.TestCase):
             mirror.close(a, "done")
             self.assertEqual(mirror.missing_links({b: [a], c: [a, b]}), {c: [a, b]})
 
+    def test_real_bd_hands_a_bead_to_the_owner_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            mirror = real_mirror(Path(temp) / "ws")
+            mirror.ensure()
+            parent = mirror.create_parent("Make a calculator", "d-owner")
+            bead = mirror.create_child("Core", "add()", parent, None)
+            text = "-- Which rounding mode?\nI tried both."
+            mirror.hand_to_owner(bead, text)
+            mirror.hand_to_owner(bead, text)  # a replay after a restart adds nothing
+            shown = json.loads(mirror._run("show", bead, "--json"))
+            issue = shown[0] if isinstance(shown, list) else shown
+            self.assertEqual(issue["status"], "open")
+            self.assertIn("human", issue["labels"])
+            self.assertEqual(issue["notes"].count("Which rounding mode?"), 1)
+            self.assertIn("-- Which rounding mode?\nI tried both.", issue["notes"])
+
     def test_a_piece_depends_on_every_bead_it_waits_for(self):
         self.m.ensure()
         parent = self.m.create_parent("Team job", "d-abc")
