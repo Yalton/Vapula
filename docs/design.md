@@ -815,6 +815,67 @@ after their label (earlier attempts' reports) are held at their next launch
 and need a re-label. An edit that lands in the same second as the trusted
 label, or up to 2 seconds after it, is not detected.
 
+## Goal jobs
+
+A goal job (vap-ec0r.9; API in [controller/docs/job-api.md](../controller/docs/job-api.md#goal-jobs))
+is an instruction plus a measurable stop condition: a `stop_command` that exits 0, or a
+`metric_command` whose last numeric output line reaches a `target` in a `direction`. Vapula runs
+one worker iteration after another on one branch until the condition holds or a cap is reached,
+then opens one pull request listing every iteration.
+
+**Shape.** A goal job is a direct thread with a `goal_json` column; the iteration number is
+`threads.bead_seq` and each iteration has one row in `goal_iterations` (thread, series, seq).
+Iterations land in the controller's thread repository, the one beaded chats use, so Stop,
+Release, Hand off and the publish path work unchanged.
+
+**Iteration context.** Each iteration is a fresh worker on the latest committed iteration. Its
+prompt carries a controller-written log (each earlier iteration's outcome, commit, check result
+and metric, the best metric so far), the last 2,000 characters of the last check's output, and
+the owner's messages. No worker conversation is carried, so tokens per iteration stay bounded and
+a restart rebuilds the prompt from the store.
+
+**A failing check does not block a commit.** The check is the goal, not a gate. An iteration that
+passes the project's `verify_command` is committed and pushed to the job's branch even when the
+check fails; the next iteration is told what the check printed. A metric that got worse is still
+committed and flagged. An iteration that fails verification or changes nothing is not committed
+but counts; three such in a row end the loop as stuck.
+
+**The check runs isolated.** The stop or metric command comes from the submitter but runs against
+code the worker wrote, so it runs like `verify_command`: `fleet.isolation.verify`, a fresh
+network-less snapshot of the frozen candidate, never on the controller host, with the check
+timeout and the 4 MiB output cap.
+
+**"Goal met" is the candidate's own word.** The check runs the candidate's files, including any
+benchmark, test or script the command names, and the iterations may have edited those files. A
+loop can therefore "meet" a goal by changing the measurement instead of the code. The pull
+request says so when the iterations changed a path the check command names, Vapula never merges
+a goal pull request (it carries the owner-merge marker), and the owner reviews it before trusting
+the result.
+
+**Caps are hard.** Before each launch the engine checks the iteration count, the wall clock (from
+the first iteration's launch, including usage-gate waits) and the tokens charged. Each frontier
+grant is held to the tokens and time left, so the broker refuses requests past them. A worker
+still running when the wall clock runs out is stopped and not committed; verification and the
+check get at most the time left, and none starts once it is spent. An iteration is charged the
+input plus output tokens the broker reports at revoke, or its whole grant when there is no report
+(a failed launch included). Local iterations, the publication reviewer and repairs are not
+charged.
+
+**Usage gate.** A goal job's `past_gate` is fixed at `off`, so no iteration runs a subscription
+past the usage threshold. A gate pause waits in `usage-wait` and resumes the same iteration,
+which is not counted twice.
+
+**Restart.** Iteration rows are upserted and the number lives in `bead_seq`, so a restart never
+adds an iteration. A check result is saved beside the thread repository before its commit; after
+a restart or an owner Retry the iteration is recorded from that file, never checked or committed
+again. A Retry after the worker finished publishes that iteration instead of running it again,
+and a Retry after the loop ended only finishes publishing it.
+
+**Upgrades.** Goal jobs add columns and a table. Drain goal jobs (let them finish, or Stop them)
+before deploying an older Vapula: an older engine does not know `goal_json` and would run a
+goal job as a plain direct chat, one worker with no stop condition, and could merge its pull
+request.
+
 ## What the agents may do
 
 Agents do not merge and do not push to any shared branch. The controller pushes
