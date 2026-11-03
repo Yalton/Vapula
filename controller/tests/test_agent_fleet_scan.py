@@ -8226,6 +8226,45 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
         self.assertEqual(order, ["live", "prune"])
         self.assertTrue((self.last_state / scan.SCAN_HEARTBEAT).exists())
 
+    def test_a_scan_mines_review_themes_last_and_survives_its_failure(self):
+        queue = FakeQueue(self.bead_mirror())
+        gitea_fake = FakeGitea(self.bead_pull())
+        order = []
+
+        def mine(repos, **kwargs):
+            order.append(("mine", repos, kwargs["attached"], kwargs["reachable"]))
+            seen.update(owner=kwargs["owner"](), deadline=kwargs["deadline"])
+            raise RuntimeError("beads server down")
+
+        seen, fires = {}, time.monotonic() + 500
+        with patch.object(scan, "run_live_phase", side_effect=lambda *a, **k: order.append("live")), \
+                patch.dict(os.environ, {"FLEET_REVIEW_OWNER": "dalton"}), \
+                patch.dict(scan._deadline, {"fires": fires}):
+            self.scan_once(queue, gitea_fake, extra_patches=[
+                patch.object(scan, "prune_finished_workspaces", side_effect=lambda: order.append("prune")),
+                patch.object(scan.review_mining, "scan", side_effect=mine)])
+        self.assertEqual(order, ["live", "prune",
+                                 ("mine", ["o/r"], self.server.attached, self.server.reachable)])
+        self.assertEqual(seen["owner"], "dalton")
+        self.assertEqual(seen["deadline"], fires)
+        self.assertTrue((self.last_state / scan.SCAN_HEARTBEAT).exists())
+
+    def test_the_review_owner_is_the_owner_tokens_account_by_default(self):
+        with patch.dict(os.environ, {"FLEET_REVIEW_OWNER": ""}), \
+                patch.object(scan, "_owner_token", return_value="owner-token"), \
+                patch.object(scan, "owner_gitea", return_value={"login": "dalton"}) as call:
+            self.assertEqual(scan.review_owner(), "dalton")
+        call.assert_called_once_with("/user", "owner-token")
+
+    def test_review_themes_wait_when_the_scan_deadline_is_near(self):
+        queue = FakeQueue(self.bead_mirror())
+        with patch.dict(scan._deadline, {"fires": time.monotonic() + 10}), \
+                patch.object(scan, "run_live_phase"), \
+                patch.object(scan.review_mining, "scan") as mine:
+            self.scan_once(queue, FakeGitea(self.bead_pull()), extra_patches=[
+                patch.object(scan, "prune_finished_workspaces")])
+        mine.assert_not_called()
+
     def test_a_scan_removes_a_live_job_marker_left_by_a_killed_scan(self):
         queue = FakeQueue(self.bead_mirror())
         gitea_fake = FakeGitea(self.bead_pull())

@@ -365,6 +365,84 @@ the team review pull request (integration into the default branch), whose
 head moves with every other fleet merge into integration, so the comparison
 above does not hold for it; its pieces are recorded individually.
 
+## Review themes
+
+A review comment the owner keeps writing on the fleet's pull requests is a
+rule only a human enforces. The scanner turns each recurring one into a bead
+in that repository: "Add a lint or CI check for <pattern>", with the quoted
+comments and their pull requests (`controller/fleet/review_mining.py`,
+vap-ec0r.7). It only reads Gitea and files beads; it never edits code.
+
+**Where it runs: the last scan phase, rate limited, not a separate timer.**
+It needs the scanner's Gitea token, bot login, `.fleet.json` reader and beads
+server access, all of which a second unit would duplicate. To keep ordinary
+scans fast it mines one repository per scan, each at most once a day, and
+only when the scan has at least 180 seconds left before its deadline. When
+each repository is next due is kept in `review-mining.json` in the scanner's
+state directory; a lost file only means every repository is due again.
+Failure (Gitea, the beads server, a `.fleet.json` that cannot be read) is
+logged and that repository retried an hour later, while the others keep their
+turn; nothing here fails a scan. An unreachable beads server skips the phase.
+A repository is marked for that retry and saved *before* it is mined, so a
+scan killed mid-mining by its deadline (`ScanTimeout`) moves on next time
+instead of repeating the same repository forever. The scan's deadline is
+passed in: Gitea reads stop and the repository is deferred when less than a
+minute is left, and the model's timeout (at most 60 seconds) is cut to the
+time left minus that minute.
+
+**Scope: enrolled repositories only.** A repository is mined only when its
+`.fleet.json` names a beads database on the shared server; others are checked
+again a day later. Only pull requests the fleet opened count (the bot, plus
+any logins in `FLEET_REVIEW_PULL_AUTHORS`, e.g. Vapula's own Gitea account),
+the 30 most recently updated, and only the owner's review bodies and review
+line comments on them: not the fleet's, not other reviewers', not plain
+conversation comments. The owner is a person, not the repository's path
+(organisation repositories such as `artifactory/*` have none):
+`FLEET_REVIEW_OWNER`, else the account behind the owner Gitea token
+(`~/.config/agent-fleet/owner-gitea-token`). With neither, the phase logs "no
+owner login" and mines nothing. At most 80 Gitea requests per repository.
+
+**Grouping: the local model first, a phrase heuristic as the fallback.** The
+comments (the newest 60 by pull request, each trimmed to 300 characters) go
+to the local model at `FLEET_OPENCODE_BASE_URL` (the llama.cpp server on
+llmhost; model `FLEET_OPENCODE_MODEL`), which answers JSON themes naming the
+comment ids it groups; ids it invents are dropped. The endpoint is an
+allow-list, so this never spends money: every address it resolves to must be
+loopback or private, and it must not be the subscription broker
+(`FLEET_BROKER_URL`) or its upstream (`FLEET_BROKER_UPSTREAM`, by default port
+8787 on docker0), whatever the host name. Otherwise no model is called.
+
+When llama-server's `/slots` shows every slot busy, the repository is not
+grouped at all: nothing is filed and it is retried an hour later, so mining
+never queues behind workers and never settles for the blunter heuristic just
+because the model was busy. A free slot's id is sent as `id_slot`; the slot is
+not reserved, so a worker may still take it first and the request then waits
+for it (bounded by the timeout above, after which the heuristic groups). When
+no local endpoint is configured, or the model fails or answers nonsense, a
+deterministic heuristic groups instead: the two-word content phrase shared by
+the most pull requests, repeatedly. Single words never make a theme, nor do
+phrases made only of generic review words ("change code", "fix name"), and a
+phrase needs four distinct pull requests; a model theme needs three.
+
+**Never twice.** Each bead carries `review_theme` (its key, `model:<slug>` or
+`phrase:<slug>`), `review_repo`, `review_method` and `review_comments` (the
+comment ids it grouped) in its metadata, the label `review-theme`, and the
+external ref `review-theme:<repo>:<key>`. Before grouping, every bead with
+that label, open or closed, is read from the repository's database: their
+comments are left out, and a theme whose slug matches one already filed is
+skipped. Since covered comments never seed another theme, a theme the model
+names differently on another day needs three new pull requests' worth of
+comments to be filed again; that is the owner still repeating it, which is
+worth a second look. At most three beads are filed per run.
+
+**Filed for the owner, not straight to the fleet.** Beads carry
+`plan:pending`, so the fleet does not claim them until the owner takes the
+label off (`bd label remove <id> plan:pending`); they belong to no planning
+chat, so the Projects page's plan approval does not cover them. Owner text is quoted as single
+neutral lines (no fences, tags or control characters) and passed to bd as an
+argv list and stdin, never through a shell. The description ends with a test
+command placeholder for whoever takes it to fill in.
+
 ## Concurrency is bounded by the backend, not the design
 
 **A local model server serves a fixed number of requests at once.** A
