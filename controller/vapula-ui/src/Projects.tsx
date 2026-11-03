@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { FolderKanban, Plus, RefreshCw } from "lucide-react";
-import { api, ApiError, Contact, isAuthLost, Project, ProjectBead, ProjectEpic, ProjectEpicPin, ProjectPin, ProjectRepo,
+import { api, ApiError, Breakdown, Contact, isAuthLost, Project, ProjectBead, ProjectEpic, ProjectEpicPin, ProjectPin, ProjectRepo,
   ProjectRunState, ProjectStartReply, ProjectUsageGate } from "./api";
 import { agentIdentity } from "./AgentIdentity";
 import { BeadGraph, beadStatus } from "./BeadGraph";
@@ -70,7 +70,8 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
     const timer = window.setInterval(() => load(selected), REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [selected]);
-  const writing = list.some((p) => p.writing);
+  // While labels are written or a planning turn is queued or running, the project list is read more often.
+  const writing = list.some((p) => p.writing || (p.planning != null && PLANNING_BUSY.includes(p.planning.state)));
   useEffect(() => {
     if (!selected || !writing) return;
     const repo = selected;
@@ -152,6 +153,11 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
           }}
           agents={contacts.filter((c) => !c.archived)}
           onRelease={(row) => {
+            if (row.state === "planning") {
+              if (!window.confirm(`Stop planning this project? ${agentName(row.agent)}'s planning chat stops; nothing was written to beads.`)) return;
+              api.releaseProject(row.id).then((reply) => replace(reply.project)).catch(fail);
+              return;
+            }
             if (!window.confirm(`Release this project? The fleet stops ${agentName(row.agent)}'s work on ${row.epics.join(", ")}: `
               + "each bead it holds is labelled fleet:held, its work is pushed to a vapula/released/ branch (an open pull "
               + "request is left open, never merged), and it is handed back to you. Vapula then takes off the labels it "
@@ -172,7 +178,10 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
           <Plus size={16} aria-hidden="true" />New project</button>}
         {starting && <StartProject repo={selected} epics={data.view.epics} projects={list}
           contacts={contacts.filter((c) => !c.archived)} onCancel={() => setStarting(false)} onAuthLost={onAuthLost}
-          onStarted={(reply) => { setStarting(false); setStarted(reply); setList((rows) => [reply.project, ...rows]); load(selected); }} />}
+          onStarted={(reply) => { setStarting(false); setStarted(reply); setList((rows) => [reply.project, ...rows]); load(selected); }}
+          onPlanned={(planned) => { setStarting(false); setList((rows) => [planned, ...rows]); setShown(planned.id); }} />}
+        {project?.state === "planning" && <PlanningView project={project} agentName={agentName} onAuthLost={onAuthLost}
+          onSent={replace} />}
         {data.view.epics.length === 0 && <p className="text-sm text-slate-400">No open epics in this repository.</p>}
         {epics.map((epic) => <EpicLane key={epic.id} epic={epic} agentName={agentName} onOpen={openRun}
           beads={data.view!.beads.filter((b) => b.epic === epic.id && b.id !== epic.id)} />)}
@@ -192,17 +201,17 @@ function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGa
 }) {
   if (projects.length === 0) return null;
   return <section className="mb-6 space-y-2" aria-label="Projects in this repository">
-    {projects.map((p) => { const cancelled = p.state !== "active"; return <div key={p.id} data-testid="project"
+    {projects.map((p) => { const planning = p.state === "planning"; const cancelled = p.state !== "active" && !planning; return <div key={p.id} data-testid="project"
       className={`rounded-2xl border px-4 py-3 text-sm ${shown === p.id ? "border-violet-300/30 bg-violet-300/8" : "border-white/8 bg-white/3"} ${cancelled ? "opacity-70" : ""}`}>
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <span className="font-semibold text-white">{agentName(p.agent)}</span>
-        <span className="font-mono text-xs text-violet-300">{p.epics.join(", ")}</span>
-        <span className="text-xs text-slate-400" data-testid="project-run">{cancelled ? (p.state === "releasing" ? "Releasing: holding its beads, then taking its labels off" : "Released")
+        <span className="font-mono text-xs text-violet-300">{planning ? `planned from a ${p.source}` : p.epics.join(", ")}</span>
+        <span className="text-xs text-slate-400" data-testid="project-run">{planning ? planningState(p) : cancelled ? (p.state === "releasing" ? "Releasing: holding its beads, then taking its labels off" : "Released")
           : p.run ? runState(p.run.state, p.run.usage_wait_until) : "Beads not readable now"}
-          {!cancelled && p.run && p.run.needs_owner > 0 && ` · ${p.run.needs_owner} waiting on you`}</span>
+          {!cancelled && !planning && p.run && p.run.needs_owner > 0 && ` · ${p.run.needs_owner} waiting on you`}</span>
         <span className="flex-1" />
         <button type="button" onClick={() => onShow(shown === p.id ? null : p.id)} className="text-xs text-violet-200 hover:underline">
-          {shown === p.id ? "Show all epics" : "Show only this project"}</button>
+          {shown === p.id ? (planning ? "Hide the plan" : "Show all epics") : (planning ? "Open the plan" : "Show only this project")}</button>
       </div>
       {!cancelled && <div className="mt-2 flex flex-wrap items-center gap-3">
         <label className="flex items-center gap-2 text-xs text-slate-400">Usage gate
@@ -211,17 +220,18 @@ function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGa
             {(Object.keys(GATE_LABEL) as ProjectUsageGate[]).map((v) => <option key={v} value={v}>{GATE_LABEL[v]}</option>)}
           </select></label>
         <span className="flex-1" />
-        <label className="flex items-center gap-2 text-xs text-slate-400">Hand off to
+        {!planning && <label className="flex items-center gap-2 text-xs text-slate-400">Hand off to
           <select aria-label={`Hand off ${p.id}`} value="" onChange={(e) => e.target.value && onHandOff(p, e.target.value)}
             className="rounded-lg border border-white/10 bg-black/20 px-2 py-1 text-xs text-slate-100">
             <option value="">Choose an agent</option>
             {agents.filter((c) => c.id !== p.agent).map((c) => <option key={c.id} value={c.id}>{agentIdentity(c).name}</option>)}
-          </select></label>
-        <button type="button" onClick={() => onRelease(p)} className="text-xs text-slate-300 hover:text-red-200 hover:underline">Release project</button>
+          </select></label>}
+        <button type="button" onClick={() => onRelease(p)} className="text-xs text-slate-300 hover:text-red-200 hover:underline">
+          {planning ? "Stop planning" : "Release project"}</button>
       </div>}
       {p.writing ? <p role="status" data-testid="project-writing" className="mt-2 text-xs text-slate-400">
         {cancelled ? "Holding its beads and taking the labels off the epics…" : "Writing the agent and usage labels on the epics…"}</p>
-      : p.labels !== "applied" && <div role="alert" data-testid="project-labels" className="mt-2 rounded-lg bg-amber-300/10 px-3 py-2 text-xs text-amber-100">
+      : !planning && p.labels !== "applied" && <div role="alert" data-testid="project-labels" className="mt-2 rounded-lg bg-amber-300/10 px-3 py-2 text-xs text-amber-100">
         {cancelled ? (p.labels === "pending" ? "Its beads are not held and the labels are not taken off the epics yet."
             : <>Not every bead was held or epic cleared; the labels stay on until all are:<FailedEpics project={p} /></>)
           : p.labels === "pending" ? "The agent and usage labels are not written on the epics yet; the fleet does not know about this project."
@@ -249,10 +259,14 @@ function StartedNote({ reply, agentName, onClose }: { reply: ProjectStartReply; 
   </section>;
 }
 
-function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, onAuthLost }: {
+function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, onPlanned, onAuthLost }: {
   repo: string; epics: ProjectEpic[]; projects: Project[]; contacts: Contact[];
-  onCancel: () => void; onStarted: (reply: ProjectStartReply) => void; onAuthLost: () => void;
+  onCancel: () => void; onStarted: (reply: ProjectStartReply) => void; onPlanned: (project: Project) => void; onAuthLost: () => void;
 }) {
+  const [source, setSource] = useState<"beads" | "plan">("beads");
+  const [kind, setKind] = useState<"spec" | "concept">("concept");
+  const [text, setText] = useState("");
+  const [approval, setApproval] = useState(true);
   const taken = new Map(projects.filter((p) => p.state !== "released").flatMap((p) => p.epics.map((e) => [e, p] as const)));
   const choices = epics.filter((epic) => !epic.closed);
   const [chosen, setChosen] = useState<string[]>([]);
@@ -281,6 +295,15 @@ function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, on
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (source === "plan") {
+      if (!text.trim()) { setError(`Write the ${kind} first.`); return; }
+      if (gate === "on" && !window.confirm(`Let ${agentLabel(agent)} plan past the usage gate? It still stops at the vendor's limit.`)) return;
+      setBusy(true); setError("");
+      api.planProject({ repo, agent, kind, text, past_usage_gate: gate, approval }).then((reply) => onPlanned(reply.project))
+        .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setError(err instanceof Error ? err.message : "Could not start planning."); })
+        .finally(() => setBusy(false));
+      return;
+    }
     if (chosen.length === 0) { setError("Choose at least one epic."); return; }
     if (gate === "on" && !window.confirm(`Let ${agentLabel(agent)} keep working this project past the usage gate? `
       + "It still stops at the vendor's limit.")) return;
@@ -290,10 +313,25 @@ function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, on
     className="mb-7 rounded-2xl border border-violet-300/20 bg-violet-300/5 px-5 py-4 text-sm text-slate-200">
     <h3 className="text-base font-semibold text-white">New project</h3>
     <fieldset className="mt-3"><legend className="text-xs font-semibold uppercase tracking-wider text-slate-400">Source</legend>
-      <label className="mr-4"><input type="radio" checked readOnly className="mr-1.5" />Existing beads</label>
-      <label className="text-slate-500" title="Comes with the planning chat"><input type="radio" disabled className="mr-1.5" />Spec or concept (coming)</label>
+      <label className="mr-4"><input type="radio" name="project-source" checked={source === "beads"} onChange={() => setSource("beads")}
+        className="mr-1.5" />Existing beads</label>
+      <label><input type="radio" name="project-source" checked={source === "plan"} onChange={() => setSource("plan")}
+        className="mr-1.5" />Spec or concept</label>
     </fieldset>
-    <fieldset className="mt-3"><legend className="text-xs font-semibold uppercase tracking-wider text-slate-400">Epics</legend>
+    {source === "plan" && <div className="mt-3">
+      <label className="block"><span className="text-xs font-semibold uppercase tracking-wider text-slate-400">What you are giving</span>
+        <select aria-label="What you are giving" value={kind} onChange={(e) => setKind(e.target.value as "spec" | "concept")}
+          className="mt-1 block rounded-lg border border-white/10 bg-black/20 px-2 py-1.5 text-slate-100">
+          <option value="concept">A concept: the agent writes the spec, then the plan</option>
+          <option value="spec">A spec: the agent plans from it</option>
+        </select></label>
+      <textarea aria-label={kind === "spec" ? "Your spec" : "Your concept"} value={text} onChange={(e) => setText(e.target.value)} rows={8}
+        maxLength={20000} placeholder={kind === "spec" ? "Paste the spec" : "Describe what you want built"}
+        className="mt-2 block w-full rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-slate-100 placeholder:text-slate-500" />
+      <p className="mt-1 text-xs text-slate-400">The agent reads the repository and proposes epics and beads. It may ask you
+        questions; you answer in the project's chat. Nothing is written to beads yet.</p>
+    </div>}
+    {source === "beads" && <fieldset className="mt-3"><legend className="text-xs font-semibold uppercase tracking-wider text-slate-400">Epics</legend>
       {choices.length === 0 && <p className="text-slate-400">No open epics to start.</p>}
       {choices.map((epic) => {
         const owner = taken.get(epic.id);
@@ -305,7 +343,7 @@ function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, on
           <span className="shrink-0 text-xs text-slate-400">{epic.counts.total} beads{epic.agent ? ` · now ${epic.agent}` : ""}{why ? ` · ${why}` : ""}</span>
         </label>;
       })}
-    </fieldset>
+    </fieldset>}
     <label className="mt-3 block"><span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Agent</span>
       <select aria-label="Agent" value={agent} onChange={(e) => setAgent(e.target.value)}
         className="mt-1 block rounded-lg border border-white/10 bg-black/20 px-2 py-1.5 text-slate-100">
@@ -317,13 +355,14 @@ function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, on
         {(Object.keys(GATE_LABEL) as ProjectUsageGate[]).map((v) => <option key={v} value={v}>{GATE_LABEL[v]}</option>)}
       </select>
       <span className="mt-1 block text-xs text-slate-400">Allowing past the gate still stops at the vendor's limit.</span></label>
-    <label className="mt-3 flex items-center gap-2 text-slate-500">
-      <input type="checkbox" disabled aria-label="Wait for plan approval" />Wait for my approval of the plan
-      <span className="text-xs">(for a planned breakdown; existing beads are already your plan)</span></label>
+    <label className={`mt-3 flex items-center gap-2 ${source === "plan" ? "" : "text-slate-500"}`}>
+      <input type="checkbox" disabled={source !== "plan"} checked={source === "plan" && approval} onChange={(e) => setApproval(e.target.checked)}
+        aria-label="Wait for plan approval" />Wait for my approval of the plan
+      {source !== "plan" && <span className="text-xs">(for a planned breakdown; existing beads are already your plan)</span>}</label>
     {error && <p role="alert" className="mt-3 rounded-lg bg-red-400/10 px-3 py-2 text-red-200">{error}</p>}
     <div className="mt-4 flex gap-2">
       <button type="submit" disabled={busy || !agent} className="rounded-xl bg-violet-400/25 px-3 py-2 font-medium text-violet-50 hover:bg-violet-400/35 disabled:opacity-50">
-        {busy ? "Starting…" : "Start"}</button>
+        {busy ? "Starting…" : source === "plan" ? "Start planning" : "Start"}</button>
       <button type="button" onClick={onCancel} className="rounded-xl px-3 py-2 text-slate-300 hover:bg-white/5">Cancel</button>
     </div>
   </form>;
@@ -374,5 +413,81 @@ function Enroll({ data }: { data: ProjectRepo }) {
         <pre className="mt-1 overflow-x-auto rounded-lg bg-black/30 px-3 py-2 font-mono text-xs text-slate-100">{JSON.stringify(enroll.fleet_json ?? { beads: { database: "<DATABASE>" } }, null, 2)}</pre>
       </>}
     </>}
+  </section>;
+}
+
+const PLANNING_BUSY = ["queued", "starting", "planning"];
+
+function planningState(p: Project): string {
+  const chat = p.planning;
+  if (!chat) return "Planning";
+  if (chat.state === "planned") return chat.reason.startsWith("the planner has questions") ? "Planning: waiting on you" : "Planning: breakdown ready";
+  if (chat.state === "usage-wait") return chat.resume_at ? `Planning: waiting for usage reset until ${clockTime(when(chat.resume_at))}` : "Planning: waiting for usage reset";
+  if (PLANNING_BUSY.includes(chat.state)) return "Planning: the agent is working";
+  return `Planning: ${chat.state}${chat.reason ? ` (${chat.reason})` : ""}`;
+}
+
+/** A breakdown's child beads as graph boxes: each epic's lane, its arrows the depends_on inside it. */
+function previewBeads(breakdown: Breakdown, epic: string): ProjectBead[] {
+  const lane = breakdown.epics.find((e) => e.key === epic);
+  return (lane?.children ?? []).map((c) => ({
+    id: c.key, title: c.title, status: "open", issue_type: "task", priority: c.priority, assignee: null, labels: [],
+    parent: epic, epic, depends_on: c.depends_on, agent: null, team: null, state: "planned", assumed: false,
+    usage_wait_until: null, usage_wait_provider: null, released_branch: null, ticket: null,
+  }));
+}
+
+/** A planning project: its chat with the agent, and the breakdown it proposes, drawn as the beads it would become. */
+function PlanningView({ project, agentName, onSent, onAuthLost }:
+  { project: Project; agentName: (id: string | null) => string; onSent: (p: Project) => void; onAuthLost: () => void }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const chat = project.planning;
+  const send = (event: FormEvent) => {
+    event.preventDefault();
+    if (!text.trim()) return;
+    setBusy(true); setError("");
+    api.sendProjectMessage(project.id, text).then((reply) => { setText(""); onSent(reply.project); })
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setError(err instanceof Error ? err.message : "Not sent."); })
+      .finally(() => setBusy(false));
+  };
+  const breakdown = project.breakdown;
+  return <section className="mb-7 grid gap-5 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]" data-testid="planning" aria-label="Planning">
+    <div className="rounded-2xl border border-white/8 bg-white/3 px-4 py-3 text-sm">
+      <h3 className="text-sm font-semibold text-white">Planning with {agentName(project.agent)}</h3>
+      <details className="mt-1 text-xs text-slate-400"><summary className="cursor-pointer">Your {project.source}</summary>
+        <p className="mt-1 whitespace-pre-wrap text-slate-300">{project.brief}</p></details>
+      {project.spec && <details className="mt-1 text-xs text-slate-400" data-testid="planning-spec"><summary className="cursor-pointer">The spec it wrote</summary>
+        <pre className="mt-1 whitespace-pre-wrap font-sans text-slate-300">{project.spec}</pre></details>}
+      <ol className="mt-3 space-y-2" data-testid="planning-messages">
+        {(chat?.messages ?? []).map((m, i) => m.role === "owner"
+          ? <li key={i} data-role="owner" className="ml-6 rounded-xl bg-violet-400/12 px-3 py-2 text-slate-100 whitespace-pre-wrap">{m.text}</li>
+          : <li key={i} data-role="planner" className="mr-6 rounded-xl bg-black/20 px-3 py-2 text-slate-200">
+            {m.summary && <p>{m.summary}</p>}
+            {m.questions.length > 0 && <ul className="mt-1 list-disc pl-5" data-testid="planning-questions">{m.questions.map((q, j) => <li key={j}>{q}</li>)}</ul>}
+            {m.note && <p className="mt-1 text-xs text-amber-200">{m.note}</p>}
+          </li>)}
+      </ol>
+      <p role="status" data-testid="planning-state" className="mt-3 text-xs text-slate-400">{planningState(project)}</p>
+      <form onSubmit={send} className="mt-2">
+        <textarea aria-label="Reply to the planner" value={text} onChange={(e) => setText(e.target.value)} rows={3} maxLength={8000}
+          placeholder="Answer its questions or ask for changes"
+          className="block w-full rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-slate-100 placeholder:text-slate-500" />
+        {error && <p role="alert" className="mt-2 text-xs text-red-200">{error}</p>}
+        <button type="submit" disabled={busy || !text.trim()}
+          className="mt-2 rounded-xl bg-violet-400/25 px-3 py-1.5 text-sm font-medium text-violet-50 hover:bg-violet-400/35 disabled:opacity-50">
+          {busy ? "Sending…" : "Send"}</button>
+      </form>
+    </div>
+    <div className="min-w-0" data-testid="breakdown">
+      {!breakdown || breakdown.epics.length === 0
+        ? <p className="text-sm text-slate-400">No breakdown yet. The plan shows here once the agent proposes one.</p>
+        : breakdown.epics.map((epic) => <section key={epic.key} className="mb-6" aria-label={`Planned epic ${epic.key}`} data-testid="breakdown-epic">
+          <h3 className="text-sm font-semibold text-white"><span className="mr-2 font-mono text-xs text-violet-300">{epic.key}</span>{epic.title}</h3>
+          <p className="mb-3 mt-1 text-xs text-slate-400">{epic.description}</p>
+          <BeadGraph beads={previewBeads(breakdown, epic.key)} />
+        </section>)}
+    </div>
   </section>;
 }
