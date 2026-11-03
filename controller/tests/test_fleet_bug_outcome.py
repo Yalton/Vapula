@@ -163,6 +163,23 @@ class TextTests(unittest.TestCase):
         self.assertIn("run.log", text)
         self.assertIn("reopen", text.lower())
 
+    def test_links_and_images_in_the_reason_are_not_rendered(self):
+        record = {**self.RECORD, "reason": "Fixed, see [here](http://evil.example/x) ![p](http://evil.example/p.png)",
+                  "evidence": "saw [a](http://evil.example) and x < y"}
+        text = bug_outcome.comment(record)
+        reason = next(line for line in text.splitlines() if line.startswith("Agent's reason:"))
+        self.assertNotRegex(reason, r"(?<!\\)\]\(")  # every ](...) has its bracket escaped
+        self.assertNotIn("![", reason)
+        self.assertIn("\\[here\\]", reason)
+        self.assertIn("    saw", text)
+        self.assertIn("x < y", text)  # an indented code block shows text verbatim
+        self.assertNotIn("&lt;", text.split("Worker's reproduction attempt:")[1])
+
+    def test_a_long_comment_keeps_its_reopen_line(self):
+        text = bug_outcome.comment({**self.RECORD, "evidence": "line of output\n" * 5000})
+        self.assertLessEqual(len(text), bug_outcome.evidence.MAX_RENDER_CHARS)
+        self.assertIn("reopen this issue", text)
+
     def test_note_and_close_reason(self):
         self.assertIn("$ app --sum 2 2", bug_outcome.note(self.RECORD))
         self.assertIn("reopen", bug_outcome.note(self.RECORD).lower())

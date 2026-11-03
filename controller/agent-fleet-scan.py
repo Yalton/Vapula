@@ -4077,6 +4077,12 @@ def reconcile(token, deferred_repos=()):
             beads.close(bead["id"])
             print(f"  {work_name(metadata)}: proposed to the owner; bead closed")
             continue
+        if metadata.get("phase") == PHASE_NOT_REPRODUCED:
+            # settle_bug_outcome wrote the phase after every Gitea effect, but
+            # the close did not land: finish it, never count it as an attempt.
+            beads.close(bead["id"])
+            print(f"  {work_name(metadata)}: bug did not reproduce; bead closed")
+            continue
         if metadata.get("phase") == PHASE_RETRY_PENDING:
             requeue_unchanged_normal_worker(bead, token)
             continue
@@ -6033,6 +6039,11 @@ def project_one_bead_status(mirror, token):
             # Nothing went ahead: the owner's answer decides, so no assumed flag either.
             server_beads.note(database, bead_id, "The agent recorded these assumptions before it stopped "
                                                  f"to ask the owner:\n{metadata['bead_assumptions']}")
+        elif metadata.get("bug_outcome_closed"):
+            # Nothing went ahead either: the bug did not reproduce and no change was made.
+            server_beads.note(database, bead_id, "The agent recorded these assumptions before it closed "
+                                                 "the bug as not reproduced:\n"
+                                                 f"{metadata['bead_assumptions']}")
         else:
             server_beads.note(database, bead_id, "The agent made these assumptions; the work went ahead "
                                                  f"with them:\n{metadata['bead_assumptions']}")
@@ -6475,7 +6486,7 @@ def bug_outcome_allowed(metadata):
             and metadata.get("maintenance_issue") != "yes")
 
 
-def take_bug_outcome(bead, metadata, candidate, workspace):
+def take_bug_outcome(bead, metadata, candidate, workspace, controller_workspace):
     """Take the worker's bug outcome file out of an imported candidate.
 
     As with the other notes, only a file the repository does not track at the
@@ -6485,13 +6496,13 @@ def take_bug_outcome(bead, metadata, candidate, workspace):
     reproduction attempt; otherwise it is dropped and the run is judged as if
     it were never written, so an unchanged run still counts as a failed
     attempt. The record is saved on the mirror before the file is removed.
+    The file is looked for in the controller's clone even when the import
+    found no candidate: one the repository ignores is copied but never staged.
     Returns the re-inspected candidate and the updated metadata.
     """
-    if candidate is None:
-        return None, metadata
-    trusted = Path(candidate.workspace)
+    trusted = Path(candidate.workspace) if candidate else Path(controller_workspace)
     name = bug_outcome.OUTCOME_FILE
-    if (not ((trusted / name).exists() or (trusted / name).is_symlink())
+    if (not (trusted / ".git").is_dir() or not ((trusted / name).exists() or (trusted / name).is_symlink())
             or recovery.tracked(trusted, metadata["starting_sha"], name)):
         return candidate, metadata
     run = metadata.get(active_conversation_key(metadata)) or "run"
@@ -6769,7 +6780,7 @@ def _finalize_terminal_candidate(bead, token):
             note_view_result(worker.container, "The agent needs the owner; the work was kept "
                              "unmerged and the bead handed back.", failed=True)
             return True
-        candidate, metadata = take_bug_outcome(bead, metadata, candidate, workspace)
+        candidate, metadata = take_bug_outcome(bead, metadata, candidate, workspace, controller_workspace)
         record = bug_outcome.from_metadata(metadata, metadata.get(active_conversation_key(metadata)) or "run")
         if not candidate and record and bug_outcome_allowed(metadata):
             settle_bug_outcome(bead, metadata, record, token)

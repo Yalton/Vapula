@@ -153,23 +153,31 @@ def from_metadata(metadata: dict, run: str) -> dict | None:
             "files": [str(name) for name in files if isinstance(name, str)] if isinstance(files, list) else []}
 
 
-def _inert(text: str) -> str:
-    return evidence._inert(text)
+def _inline(text: str) -> str:
+    """Prose that renders as plain text: no mentions, issue links, HTML, or
+    markdown links and images."""
+    return evidence._inert(text).replace("[", "\\[").replace("]", "\\]")
+
+
+def _code(text: str) -> list[str]:
+    """Lines of an indented code block, which Markdown shows verbatim, so only
+    unprintable characters are dropped."""
+    printable = "".join(char for char in text if char in "\n\t" or char.isprintable())
+    return ["    " + line for line in printable.splitlines()]
 
 
 def comment(record: dict) -> str:
-    """The Gitea comment: inert, bounded, saying how to undo the close."""
+    """The Gitea comment: inert, bounded, always ending with how to undo the close."""
+    tail = (f"Labelled `{LABEL}`. If the bug is still there, reopen this issue with the steps "
+            "that show it.")
     lines = [f"The fleet closed this without a change: the bug is **{OUTCOMES[record['outcome']]}** "
-             "on the current branch.", "", f"Agent's reason: {_inert(record['reason'])}", "",
-             "Worker's reproduction attempt:", "",
-             *("    " + line for line in _inert(record["evidence"]).splitlines()), ""]
+             "on the current branch.", "", f"Agent's reason: {_inline(record['reason'])}", ""]
     if record.get("files"):
-        lines.append("Evidence files on the fleet host: " + ", ".join(
-            f"`{_inert(evidence.ROOT + '/' + name)}`" for name in record["files"]))
-        lines.append("")
-    lines.append(f"Labelled `{LABEL}`. If the bug is still there, reopen this issue with the steps "
-                 "that show it.")
-    return "\n".join(lines)[:evidence.MAX_RENDER_CHARS]
+        lines += ["Evidence files on the fleet host: " + ", ".join(
+            f"`{evidence._inert(evidence.ROOT + '/' + name)}`" for name in record["files"]), ""]
+    lines += ["Worker's reproduction attempt:", "", *_code(record["evidence"])]
+    body = "\n".join(lines)[:evidence.MAX_RENDER_CHARS - len(tail) - 2]
+    return f"{body}\n\n{tail}"
 
 
 def note(record: dict) -> str:

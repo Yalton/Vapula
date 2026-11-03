@@ -209,6 +209,79 @@ class FinalizeTests(unittest.TestCase):
         m.close.assert_not_called()
 
 
+class ReconcileReplayTests(unittest.TestCase):
+    """A scan cut off between the not-reproduced phase write and the mirror close."""
+
+    def test_reconcile_finishes_the_close_without_counting_an_attempt(self):
+        for source in (True, False):
+            row = base.mirror(phase=scan.PHASE_NOT_REPRODUCED, bug_report="yes", bug_outcome_closed="1",
+                              attempt_kind="normal", candidate_workspace="/w", candidate_branch="bead/vap-1",
+                              **base.worker_metadata(conversation="conv-7"))
+            if not source:
+                row = FinalizeTests.issue_run(row)
+            with self.subTest(source=source), \
+                    patch.object(scan.beads, "list_all", return_value=[row]), \
+                    patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                    patch.object(scan, "gitea") as gitea, \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan, "finalize_terminal_candidate") as finalize, \
+                    patch.object(scan.beads, "set_metadata") as set_metadata, \
+                    patch.object(scan.beads, "reopen") as reopen, \
+                    patch.object(scan.beads, "close") as close, \
+                    patch("builtins.print"):
+                scan.reconcile("token")
+            close.assert_called_once_with("fleet-9")
+            reopen.assert_not_called()
+            finalize.assert_not_called()
+            gitea.assert_not_called()
+            self.assertFalse([c for c in set_metadata.call_args_list
+                              if any(k.startswith("attempts_") for k in c.kwargs)])
+
+
+class IgnoredFileTests(unittest.TestCase):
+    """An outcome file the repository ignores never reaches the candidate, but is still the worker's."""
+
+    finalizing = base.ProjectRunFlagTests.finalizing
+    written = staticmethod(base.ProjectRunFlagTests.written)
+    checkouts = base.ProjectRunFlagTests.checkouts
+    git = staticmethod(base.ProjectRunFlagTests.git)
+    running = staticmethod(base.ProjectRunFlagTests.running)
+
+    def setUp(self):
+        base.AgentPinTests.setUp(self)
+
+    def controller_clone(self, root):
+        """Checkouts with the controller's clone where finalize puts it: beside the worker's."""
+        trusted, work, sha = self.checkouts(root, {".gitignore": ".fleet-*\n"}, {})
+        return trusted.rename(Path(root, "work-controller")), work, sha
+
+    def test_a_gitignored_outcome_is_still_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.controller_clone(root)
+            for place in (trusted, work):
+                Path(place, bug_outcome.OUTCOME_FILE).write_text(json.dumps(OUTCOME))
+            Path(work, ".fleet-evidence").mkdir()
+            Path(work, ".fleet-evidence", "evidence.md").write_text(PROOF)
+            with self.finalizing(trusted) as m, patch.object(scan.beads, "close") as close:
+                scan.finalize_terminal_candidate(self.running(work, sha, bug_report="yes"), "token")
+            self.assertFalse(Path(work, bug_outcome.OUTCOME_FILE).exists())
+            self.assertFalse(Path(trusted, bug_outcome.OUTCOME_FILE).exists())
+        close.assert_called_once_with("fleet-9")
+        m.requeue.assert_not_called()
+        self.assertEqual(self.written(m.set_metadata)["bug_outcome"], "already_fixed")
+
+    def test_a_gitignored_outcome_on_work_not_labelled_bug_is_removed_and_counted(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.controller_clone(root)
+            for place in (trusted, work):
+                Path(place, bug_outcome.OUTCOME_FILE).write_text(json.dumps(OUTCOME))
+            with self.finalizing(trusted) as m, patch.object(scan.beads, "close") as close:
+                scan.finalize_terminal_candidate(self.running(work, sha), "token")
+            self.assertFalse(Path(work, bug_outcome.OUTCOME_FILE).exists())
+        close.assert_not_called()
+        m.requeue.assert_called_once()
+
+
 class ProjectionTests(unittest.TestCase):
     RECORD = {"outcome": "not_reproducible", "reason": "No crash on main with the given input.",
               "evidence": PROOF.strip(), "files": ["evidence.md"]}
@@ -225,6 +298,14 @@ class ProjectionTests(unittest.TestCase):
         server.add_labels.assert_called_once_with("vap", "vap-1", [bug_outcome.LABEL])
         self.assertTrue(server.close.call_args.args[2].startswith("Not reproducible: No crash"))
         set_metadata.assert_any_call("fleet-9", bead_closed=1)
+
+    def test_assumptions_of_a_closed_bug_are_noted_without_the_assumed_label(self):
+        server, _, _, _ = base.BeadStatusTests.project(self, [self.row(bead_assumptions="Used argparse.")])
+        notes = [c.args[2] for c in server.note.call_args_list]
+        self.assertIn("Used argparse.", notes[0])
+        self.assertNotIn("went ahead", notes[0])
+        labels = [label for c in server.add_labels.call_args_list for label in c.args[2]]
+        self.assertNotIn(scan.ASSUMED_LABEL, labels)
 
     def test_a_settled_close_is_not_written_twice(self):
         server, _, _, _ = base.BeadStatusTests.project(self, [self.row(bead_closed=1)])
