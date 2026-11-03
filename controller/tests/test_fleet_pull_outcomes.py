@@ -186,6 +186,47 @@ class PullOutcomeTests(unittest.TestCase):
         self.collect([pull(31, head="v4")], FakeGitea(commits=commits))
         self.assertEqual(self.store.fleet_pull("o/r", 31)["outcome"], "merged_owner_commits")
 
+    def team_review(self, number, commits, *, head, reviewed=("r1",), user=BOT):
+        for sha in reviewed:
+            self.store.note_fleet_pull("o/r", number, source="vapula-team-review", work_ref="t1", fleet_sha=sha)
+        gitea = FakeGitea(commits={number: commits})
+        self.collect([pull(number, head=head, user=user)], gitea)
+        return self.store.fleet_pull("o/r", number)["outcome"], gitea
+
+    @staticmethod
+    def commit(sha, *parents, author=BOT):
+        return {"sha": sha, "parents": [{"sha": p} for p in parents], "author": {"login": author}}
+
+    def test_a_team_review_pull_counts_later_fleet_merges_into_integration_as_the_fleets(self):
+        # vap-71eu: r1 is what the final review checked; m1 merged another job's piece p9 into integration.
+        reviewed = [self.commit("r1", "a1"), self.commit("a1", "base", author="worker")]
+        later = [self.commit("m1", "r1", "p9"), self.commit("p9", "base", author="worker")]
+        self.assertEqual(self.team_review(40, later + reviewed, head="m1")[0], "merged_unchanged")
+        # A merge by Vapula's own account (the pull request's author) is the fleet's too.
+        later = [self.commit("m2", "r1", "p9", author="vapula"), self.commit("p9", "base", author="worker")]
+        self.assertEqual(self.team_review(41, later + reviewed, head="m2", user="vapula")[0], "merged_unchanged")
+
+    def test_a_team_review_pull_head_the_review_saw_needs_no_commit_listing(self):
+        outcome, gitea = self.team_review(42, [], head="r1")
+        self.assertEqual(outcome, "merged_unchanged")
+        self.assertFalse(any("/commits" in path for path in gitea.paths))
+
+    def test_owner_commits_on_integration_after_the_review_count(self):
+        reviewed = [self.commit("r1", "base")]
+        pushed = [self.commit("m1", "x1", "p9"), self.commit("p9", "base", author="worker"),
+                  self.commit("x1", "r1", author="owner")]
+        self.assertEqual(self.team_review(43, pushed + reviewed, head="m1")[0], "merged_owner_commits")
+        merged_by_owner = [self.commit("m1", "r1", "o9", author="owner"), self.commit("o9", "base", author="owner")]
+        self.assertEqual(self.team_review(44, merged_by_owner + reviewed, head="m1")[0], "merged_owner_commits")
+        rewritten = [self.commit("z1", "base", author="owner")]  # the reviewed commit is gone
+        self.assertEqual(self.team_review(45, rewritten, head="z1")[0], "merged_owner_commits")
+
+    def test_a_shared_team_review_pull_covers_every_job_it_reviewed(self):
+        # Two jobs shared the pull request: each final review's commit and its ancestors are covered.
+        commits = [self.commit("m2", "r2", "p9"), self.commit("p9", "base", author="worker"),
+                   self.commit("r2", "x1"), self.commit("x1", "r1", author="owner"), self.commit("r1", "base")]
+        self.assertEqual(self.team_review(46, commits, head="m2", reviewed=("r1", "r2"))[0], "merged_unchanged")
+
     def test_every_page_of_commits_is_read(self):
         commits = {17: [*[{"sha": f"c{n}", "parents": [{"sha": "p"}]} for n in range(55)],
                         {"sha": "o1", "parents": [{"sha": "p"}]}]}

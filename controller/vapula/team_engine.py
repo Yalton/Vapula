@@ -146,6 +146,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                     final_risk = next((r["risk"] for r in reversed(self.store.reviews(job["id"]))
                                        if r["kind"] == "final"), "high")
                     self.e.git.set_risk_label(repo, pull["number"], final_risk)
+                    self._note_review_pull(job, repo, pull["number"], final_risk)
                     url = pull.get("html_url") or ""
                     self.store.record_review_pull(job["id"], repo, pull["number"], url, primary=repo == repos[0])
                     link = (repo, pull["number"], url)
@@ -167,6 +168,21 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         self._review_pull_failures.pop(job["id"], None)
         self.store.set_review_pull(job["id"], "done")
         return opened
+
+    def _note_review_pull(self, job, repo, number, risk):
+        """Record the review pull request in the track record (vap-71eu) with the integration commit the
+        final review checked; the scanner judges it from that commit when it closes. Noting it again
+        (a retry, a restart, a second job sharing it) only adds that job's reviewed commit. A job with
+        no reviewed commit for *repo* has nothing to judge against and is not recorded."""
+        reviewed = json.loads(job.get("reviewed_shas_json") or "{}").get(repo)
+        if not reviewed:
+            return
+        try:
+            self.store.note_fleet_pull(repo, number, source="vapula-team-review", work_ref=job["id"],
+                                       risk=risk, fleet_sha=reviewed)
+        except Exception as exc:  # noqa: BLE001 - bookkeeping never holds back the review pull request
+            print(f"vapula: {job['id']} review pull request track record note failed: {self.e._clean(exc)}",
+                  file=sys.stderr)
 
     def _merge_review(self, job, repo, pull):
         """Merge a merge_review job's review pull request when its head's CI is green; True once settled.

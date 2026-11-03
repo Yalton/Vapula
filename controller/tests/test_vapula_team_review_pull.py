@@ -325,6 +325,26 @@ class MergeReviewTests(TeamCase):
         self.assertIn("review-pr-not-merged:o/r:41", self.ids())
         self.assertEqual(self.thread()["review_pull"], "done")
 
+    def test_the_review_pull_request_joins_the_track_record_once(self):
+        # vap-71eu: noted with what the final review checked, so the scanner can judge it on close.
+        self.git.check_state.side_effect = lambda repo, sha: "green"
+        self.finish_job()
+        reviewed = self.reviewed()
+        row = self.store.fleet_pull("o/r", 41)
+        self.assertEqual((row["source"], row["work_ref"], row["risk"], row["fleet_sha"], row["fleet_shas"]),
+                         ("vapula-team-review", self.job, "high", reviewed, reviewed))
+        self.store.set_review_pull(self.job, "pending")  # a restart opens it again
+        self.later(4000)
+        self.assertEqual(self.store.fleet_pull("o/r", 41)["fleet_shas"], reviewed)
+        self.assertIsNone(self.store.fleet_pull("o/kit", 41))
+
+    def test_a_review_pull_request_without_a_reviewed_commit_is_not_recorded(self):
+        self.head = "integration-head"
+        with patch.object(self.store, "set_reviewed_shas"):  # a job from before reviewed_shas_json
+            self.finish_job()
+        self.assertEqual(self.thread()["review_pull"], "done")
+        self.assertIsNone(self.store.fleet_pull("o/r", 41))
+
     def test_without_merge_review_never_merges(self):
         self.git.check_state.side_effect = lambda repo, sha: "green"
         self.finish_job()

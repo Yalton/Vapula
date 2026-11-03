@@ -23,7 +23,8 @@ from datetime import datetime
 from statistics import median
 
 RISKS = ("low", "medium", "high", "unrated")
-SOURCES = ("fleet-bead", "fleet-issue", "vapula-direct", "vapula-team")
+# vapula-team-review: a team job's integration -> default-branch pull request (vap-71eu).
+SOURCES = ("fleet-bead", "fleet-issue", "vapula-direct", "vapula-team", "vapula-team-review")
 OUTCOMES = ("merged_unchanged", "merged_owner_commits", "changes_requested", "closed_unmerged", "withdrawn")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 TEXT_LIMIT = 200

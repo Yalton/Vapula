@@ -25,6 +25,7 @@ COMMIT_PAGES = 10
 SCAN_BUDGET = 20  # pull requests looked up in Gitea per scan; the rest wait for the next one
 TEXT_LIMIT = 200  # vapula/track_record.py's limit on each text field
 REPORT_TIMEOUT = 5  # seconds; reporting waits on Vapula less than a job submission would
+TEAM_REVIEW = "vapula-team-review"  # a team job's integration -> default-branch pull request (vap-71eu)
 
 
 def risk(pull):
@@ -95,6 +96,33 @@ def owner_commits(repo, pull, fleet_sha, gitea, token, fleet_shas=(), opened_wit
                if item.get("sha") in later - {fleet_sha})
 
 
+def review_owner_commits(repo, pull, reviewed, fleet, gitea, token):
+    """Whether a team review pull request (integration -> default) carries a commit the fleet did not make.
+
+    Its head moves with every merge into the shared integration branch, so the rule above does not
+    hold. *reviewed* are the integration commits final reviews checked; they and their ancestors are
+    covered. From the head, the first-parent chain back to them must be merges made by the *fleet*
+    (Gitea's merge of a pull request into integration, by the bot or Vapula's account); what such
+    a merge brings in is another pull request, judged in its own row. A commit on that chain that is
+    not such a merge (a direct push, an owner's merge or update-branch) is someone's change, and so
+    is a head whose chain never meets a reviewed commit (integration rewritten).
+    """
+    head = (pull.get("head") or {}).get("sha")
+    if head in reviewed:
+        return False
+    commits = pull_commits(repo, pull["number"], gitea, token)
+    covered = set().union(*(ancestors(sha, commits) for sha in reviewed))
+    by_sha = {item.get("sha"): item for item in commits}
+    current = head
+    while current not in covered:
+        item = by_sha.get(current)
+        parents = [(parent or {}).get("sha") for parent in (item or {}).get("parents") or []]
+        if item is None or len(parents) < 2 or (item.get("author") or {}).get("login") not in fleet:
+            return True
+        current = parents[0]
+    return False
+
+
 def changes_requested(repo, number, fleet, gitea, token):
     reviews = gitea(f"/repos/{repo}/pulls/{number}/reviews?limit=50", token) or []
     return any(item.get("state") == "REQUEST_CHANGES" and (item.get("user") or {}).get("login") not in fleet
@@ -114,18 +142,24 @@ def closed_by_fleet(repo, number, fleet, gitea, token):
     return closer in fleet
 
 
-def report(repo, pull, fleet_sha, bot, gitea, token, fleet_shas=(), outside_head=False, opened_with=None):
+def report(repo, pull, fleet_sha, bot, gitea, token, fleet_shas=(), outside_head=False, opened_with=None,
+           team_review=False):
     """The facts Vapula settles *pull* from. The fleet is the bot and whoever opened the pull request
     (Vapula may hold its own Gitea account). *outside_head*: the scanner once adopted a head it did not
-    push, so someone else's commit is in the pull request whatever its head is now."""
+    push, so someone else's commit is in the pull request whatever its head is now. *team_review*:
+    *fleet_shas* are the commits final reviews checked, judged by review_owner_commits."""
     number = pull["number"]
     fleet = {bot, (pull.get("user") or {}).get("login")} - {None, ""}
     merged = bool(pull.get("merged") or pull.get("has_merged"))
+    if team_review:
+        owner = merged and review_owner_commits(repo, pull, set(fleet_shas) | {fleet_sha}, fleet, gitea, token)
+    else:
+        owner = merged and (outside_head
+                            or owner_commits(repo, pull, fleet_sha, gitea, token, fleet_shas, opened_with))
     additions, deletions = pull.get("additions"), pull.get("deletions")
     body = pull.get("body") or ""
     return {"repo": repo, "number": number, "merged": merged,
-            "owner_commits": merged and (outside_head
-                                         or owner_commits(repo, pull, fleet_sha, gitea, token, fleet_shas, opened_with)),
+            "owner_commits": owner,
             "changes_requested": changes_requested(repo, number, fleet, gitea, token),
             "closed_by_fleet": not merged and closed_by_fleet(repo, number, fleet, gitea, token),
             "opened_at": pull.get("created_at") or "",
@@ -161,10 +195,11 @@ def collect(repo, pulls, bot, token, *, gitea, work_for, call=vapula_client.call
         number = pull.get("number")
         if pull.get("state") != "closed" or not isinstance(number, int) or number in settled:
             continue
-        extra, outside, opened_with = {}, False, None
+        extra, outside, opened_with, team_review = {}, False, None, False
         if number in waiting:
             pushed = waiting[number] if isinstance(waiting[number], dict) else {"fleet_sha": waiting[number]}
             fleet_sha, shas = pushed.get("fleet_sha"), pushed.get("fleet_shas") or []
+            team_review = pushed.get("source") == TEAM_REVIEW
             # Vapula notes a pull request when it opens it: its first sha is what it opened it with.
             opened_with = shas[0] if shas else None
         else:
@@ -181,7 +216,7 @@ def collect(repo, pulls, bot, token, *, gitea, work_for, call=vapula_client.call
             break
         budget["left"] -= 1
         try:
-            facts = report(repo, pull, fleet_sha, bot, gitea, token, shas, outside, opened_with)
+            facts = report(repo, pull, fleet_sha, bot, gitea, token, shas, outside, opened_with, team_review)
             reports.append({**facts, "opened_at": clean(facts["opened_at"]),
                             "closed_at": clean(facts["closed_at"]), **extra})
         except Exception as exc:  # noqa: BLE001 - one pull request's facts are retried next scan

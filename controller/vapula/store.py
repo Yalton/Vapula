@@ -2042,12 +2042,13 @@ class Store:
         return rows[0] if rows else None
 
     def fleet_pulls_to_settle(self, repo):
-        """{settled: numbers no report changes, open: {number: {fleet_sha, fleet_shas}} Vapula waits to
-        hear about, with its last push and every sha it pushed}."""
-        rows = self._rows("SELECT number, outcome, fleet_sha, fleet_shas FROM fleet_pulls WHERE repo = ? "
+        """{settled: numbers no report changes, open: {number: {fleet_sha, fleet_shas, source}} Vapula
+        waits to hear about, with its last push, every sha it pushed (for a team review pull request,
+        every commit a final review checked) and its source}."""
+        rows = self._rows("SELECT number, outcome, fleet_sha, fleet_shas, source FROM fleet_pulls WHERE repo = ? "
                           "ORDER BY number", (repo.lower(),))
         return {"settled": [row["number"] for row in rows if row["outcome"]],
-                "open": {row["number"]: {"fleet_sha": row["fleet_sha"],
+                "open": {row["number"]: {"fleet_sha": row["fleet_sha"], "source": row["source"],
                                          "fleet_shas": [sha for sha in row["fleet_shas"].split(",") if sha]}
                          for row in rows if not row["outcome"]}}
 
