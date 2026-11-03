@@ -701,6 +701,7 @@ class FakeBd:
 
     def __init__(self):
         self.rows, self.calls, self.fail_on, self.n = {}, [], set(), 0
+        self.after_create = lambda bead_id: None  # a test's hook: something else happens mid-write
 
     def add(self, bead_id, **row):
         self.rows[bead_id] = {"id": bead_id, "status": "open", "labels": [], "dependencies": [], "priority": 2,
@@ -742,12 +743,14 @@ class FakeBd:
             if parent:
                 row["parent"] = parent
                 row["dependencies"].append({"issue_id": bead_id, "depends_on_id": parent, "type": "parent-child"})
+            self.after_create(bead_id)
             return bead_id + "\n"
         if args[0] == "update":
             row = self.rows[args[1]]
-            for name, field in (("title", "title"), ("acceptance", "acceptance_criteria"), ("status", "status")):
+            for name, field in (("title", "title"), ("acceptance", "acceptance_criteria"), ("status", "status"),
+                                ("type", "issue_type"), ("parent", "parent")):
                 if self._flag(args, name) is not None:
-                    row[field] = self._flag(args, name)
+                    row[field] = self._flag(args, name) or None
             if self._flag(args, "priority") is not None:
                 row["priority"] = int(self._flag(args, "priority"))
             if "--stdin" in args:
@@ -895,6 +898,23 @@ class WriteBreakdownTests(unittest.TestCase):
         self.assertEqual(got["closed"], [first["parse"]])
         self.assertEqual(sorted(k["key"] for k in got["kept"]), ["core", "lex"])
         self.assertEqual(got["failed"], [])
+
+    def test_a_key_that_switches_between_task_and_epic_changes_its_type(self):
+        from vapula import plan
+        first = self.write()["beads"]
+        moved = breakdown()
+        moved["epics"][0]["children"] = moved["epics"][0]["children"][:1]
+        moved["epics"].append({"key": "parse", "title": "Parser", "description": "Trees.", "children": [
+            {"key": "ast", "title": "Tree", "description": "Nodes.", "acceptance": "a"}]})
+        got = self.write(plan.validate_breakdown(moved), recorded=first)
+        self.assertEqual(got["failed"], [])
+        parse = self.bd.rows[first["parse"]]
+        self.assertEqual((parse["issue_type"], parse.get("parent")), ("epic", None))
+        self.assertIn(first["parse"], got["epics"])
+        back = self.write(self.breakdown, recorded=got["beads"])
+        self.assertEqual(back["failed"], [])
+        parse = self.bd.rows[first["parse"]]
+        self.assertEqual((parse["issue_type"], parse["parent"]), ("task", first["core"]))
 
     def test_approval_takes_plan_pending_off_every_bead(self):
         first = self.write()["beads"]

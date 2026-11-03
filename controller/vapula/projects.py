@@ -635,12 +635,15 @@ def write_breakdown(database, project_id, breakdown, recorded, *, pending):
             args.append(f"--acceptance={want['acceptance']}")
         if row.get("priority") != want["priority"]:
             args.append(f"--priority={want['priority']}")
-        if parent and row.get("parent") != parent:
-            args.append(f"--parent={parent}")
+        if (row.get("issue_type") == "epic") != epic:  # the key moved between an epic and a child
+            args.append(f"--type={'epic' if epic else 'task'}")
+        if (row.get("parent") or None) != parent:
+            args.append(f"--parent={parent or ''}")  # empty: an epic has no parent
         if pending and server_beads.PLAN_PENDING_LABEL not in _labels(row):
             args += ["--add-label", server_beads.PLAN_PENDING_LABEL]
         if len(args) > 2:
             run(args, actor=ACTOR, stdin=stdin)
+        row.update(issue_type="epic" if epic else "task", parent=parent)
         return row["id"]
 
     for epic in breakdown["epics"]:
@@ -658,7 +661,7 @@ def write_breakdown(database, project_id, breakdown, recorded, *, pending):
                 failed.append({"epic": child["key"], "error": _failure(exc)})
     ours = set(beads.values())
     for epic in breakdown["epics"]:
-        for child in epic["children"]:
+        for child in [{**epic, "depends_on": []}, *epic["children"]]:  # an epic blocks on nothing of the plan's
             bead_id = beads.get(child["key"])
             if bead_id is None:
                 continue

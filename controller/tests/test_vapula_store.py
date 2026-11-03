@@ -1377,6 +1377,24 @@ INSERT INTO project_epics (project_id, database_name, epic_id, position, wrote_a
         self.store.record_plan_beads(pid, {"beads": {"core": "w-1"}, "failed": [], "kept": []}, epics=["w-1"])
         self.assertEqual(self.store.project(pid)["epics"], ["w-1"])
 
+    def test_a_write_that_finishes_after_a_revise_or_release_still_records_its_beads(self):
+        pid = self.planned(True)
+        self.store.start_creating(pid)
+        self.assertTrue(self.store.project(pid)["plan_pending"])  # beads may carry plan:pending from here on
+        self.store.revise_project(pid)
+        result = {"beads": {"core": "w-1"}, "failed": [], "kept": []}
+        self.assertFalse(self.store.record_plan_beads(pid, result, epics=["w-1"]))
+        row = self.store.project(pid)
+        self.assertEqual((row["state"], row["plan_beads"], row["epics"]), ("planning", {"core": "w-1"}, []))
+
+    def test_a_planning_project_that_may_have_written_beads_releases_through_releasing(self):
+        pid = self.planned(True)
+        self.store.start_creating(pid)
+        self.store.revise_project(pid)  # before its write recorded anything
+        self.assertEqual(self.store.release_project(pid)["state"], "releasing")
+        never = self.planned(True)
+        self.assertEqual(self.store.release_project(never)["state"], "released")
+
     def test_an_unapproved_project_releases_through_releasing(self):
         pid = self.planned(True)
         self.store.start_creating(pid)

@@ -1877,3 +1877,41 @@ class ProjectCreateBeadsApiTests(unittest.TestCase):
         self.assertEqual(self.row()["state"], "released")
         self.assertEqual({r["status"] for r in self.bd.rows.values()}, {"open"})
         self.assertFalse(any("agent:claude" in r["labels"] for r in self.bd.rows.values()))
+
+    def once(self, action):
+        def hook(bead_id):
+            self.bd.after_create = lambda bead_id: None
+            self.post(action)
+        self.bd.after_create = hook
+
+    def test_releasing_during_the_first_create_closes_its_beads(self):
+        self.post("create-beads")
+        self.once("release")  # while the write runs, so before it recorded anything
+        self.drain()
+        self.assertEqual(self.row()["state"], "released")
+        self.assertEqual(len(self.bd.rows), 3)
+        self.assertEqual({r["status"] for r in self.bd.rows.values()}, {"closed"})
+
+    def test_a_revise_during_the_first_create_then_a_release_closes_its_beads(self):
+        self.post("create-beads")
+        self.once("revise")
+        self.drain()  # the revise lands mid-write: its beads are still recorded
+        self.assertEqual(self.row()["state"], "planning")
+        self.assertEqual(set(self.row()["plan_beads"]), {"core", "lex", "parse"})
+        with self.store._connect() as db:  # even a record that was lost: found by external ref
+            db.execute("UPDATE projects SET plan_beads_json = '{}' WHERE id = ?", (self.pid,))
+        self.assertEqual(self.post("release")[1]["project"]["state"], "releasing")
+        self.drain()
+        self.assertEqual(self.row()["state"], "released")
+        self.assertEqual({r["status"] for r in self.bd.rows.values()}, {"closed"})
+
+    def test_a_release_after_approval_but_before_the_pins_landed_closes_the_pending_beads(self):
+        self.post("create-beads")
+        self.drain()
+        self.post("approve")
+        self.post("release")  # the approval's write has not run
+        self.drain()
+        row = self.row()
+        self.assertEqual((row["state"], row["plan_pending"]), ("released", False))
+        self.assertEqual({r["status"] for r in self.bd.rows.values()}, {"closed"})
+        self.assertFalse(any("plan:pending" in r["labels"] and r["status"] != "closed" for r in self.bd.rows.values()))

@@ -1432,8 +1432,11 @@ class App(job_api.JobApiRoutes):
         if row["state"] == "creating":
             self._write_plan_beads(row)
             return
-        if row["state"] == "releasing" and row["plan_beads"] and not row["approved"]:
-            # Never approved: the fleet never ran it. Its beads are closed, not left pending.
+        if row["state"] == "releasing" and row["source"] in self.store.PLAN_SOURCES and (
+                not row["approved"] or row["plan_pending"]):
+            # Planned and never approved, or approved but released before its pins landed: the
+            # fleet never ran it. Its beads (recorded or found by external ref) are closed, not
+            # left pending forever.
             dropped = projects.drop_plan_beads(row["database"], project_id, row["plan_beads"])
             self.store.record_plan_dropped(project_id, dropped["kept"])
             result = {"failed": dropped["failed"], "wrote": {}}

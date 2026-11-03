@@ -1102,8 +1102,11 @@ class Store:
     def start_creating(self, project_id):
         """A planning project's breakdown is to be written as beads: False unless it is planning."""
         with closing(self._connect()) as db, db:
+            # plan_pending from here: beads labelled plan:pending may exist until a release drops them
+            # or an approval's pins land.
             return db.execute("UPDATE projects SET state = 'creating', labels = 'pending', labels_failed_json = '[]', "
-                              "updated_at = ? WHERE id = ? AND state = 'planning'", (now(), project_id)).rowcount > 0
+                              "plan_pending = 1, updated_at = ? WHERE id = ? AND state = 'planning'",
+                              (now(), project_id)).rowcount > 0
 
     def record_plan_beads(self, project_id, result, *, epics):
         """Record a write of the breakdown (projects.write_breakdown's *result*). With failures it
@@ -1111,17 +1114,17 @@ class Store:
         *epics* (the written ones, in order) and it waits for approval, or with no approval
         asked runs at once. Its beads carry plan:pending either way until its pins are on
         (plan_pending), so a repository's default agent never claims them first. False when
-        the project is no longer creating."""
+        the project is no longer creating: its beads are still recorded, its state left as it is,
+        so a revise or release that came mid-write still finds them."""
         failed = list(result["failed"])
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE projects SET plan_beads_json = ?, plan_kept_json = ?, updated_at = ? WHERE id = ?",
+                       (json.dumps(result["beads"]), json.dumps(result["kept"]), now(), project_id))
             row = db.execute("SELECT database_name, needs_approval FROM projects WHERE id = ? AND state = 'creating'",
                              (project_id,)).fetchone()
             if row is None:
                 return False
-            at = now()
-            db.execute("UPDATE projects SET plan_beads_json = ?, plan_kept_json = ?, updated_at = ? WHERE id = ?",
-                       (json.dumps(result["beads"]), json.dumps(result["kept"]), at, project_id))
             if failed:
                 db.execute("UPDATE projects SET labels = 'partial', labels_failed_json = ? WHERE id = ?",
                            (json.dumps(failed), project_id))
@@ -1228,12 +1231,12 @@ class Store:
     def release_project(self, project_id):
         """Start releasing an active project: it keeps holding its epics until Vapula has taken
         its labels off them (set_project_labels then marks it released). A project still
-        planning holds no epics and is released at once, unless a revision left beads written
-        from its breakdown: those are closed first (releasing). None when there is no such
-        project; a releasing or released one is returned unchanged."""
+        planning holds no epics and is released at once, unless it ever began writing its beads
+        (plan_pending, or beads recorded): those are closed first (releasing). None when there
+        is no such project; a releasing or released one is returned unchanged."""
         with closing(self._connect()) as db, db:
             db.execute("UPDATE projects SET state = 'released', updated_at = ? WHERE id = ? AND state = 'planning' "
-                       "AND plan_beads_json = '{}'", (now(), project_id))
+                       "AND plan_pending = 0 AND plan_beads_json = '{}'", (now(), project_id))
             db.execute("UPDATE projects SET state = 'releasing', labels = 'pending', labels_failed_json = '[]', "
                        "updated_at = ? WHERE id = ? AND state IN ('active', 'awaiting-approval', 'creating', 'planning')",
                        (now(), project_id))
