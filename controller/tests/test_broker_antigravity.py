@@ -57,16 +57,26 @@ class AntigravityStatusTests(unittest.TestCase):
 
     def test_a_failed_poll_is_an_error_without_a_token(self):
         def broken():
-            raise subscription.PollError("agy /usage exited 3: Bearer ya29.leaked")
+            raise subscription.PollError("agy /usage exited 3: Bearer ya29.leaked-access-token-0123456789")
         report = self.store(broken).status()["antigravity"]
         self.assertEqual(report["state"], "error")
-        self.assertNotIn("ya29.leaked", report["detail"])
+        self.assertNotIn("ya29.leaked-access-token-0123456789", report["detail"])
 
         def crashed():
-            raise OSError("ya29.leaked")
+            raise OSError("ya29.leaked-access-token-0123456789")
         report = self.store(crashed).status()["antigravity"]
         self.assertEqual(report["state"], "error")
-        self.assertNotIn("ya29.leaked", report["detail"])
+        self.assertNotIn("ya29.leaked-access-token-0123456789", report["detail"])
+
+    def test_a_reported_limit_drops_the_cached_usage(self):
+        store = self.store(lambda: {"quota": 12.0})
+        table = grants.GrantTable(self.root / "usage")
+        store.status()
+        self.assertEqual(admin.handle({"op": "forget-usage", "provider": "antigravity"}, table, store),
+                         {"ok": True})
+        store.status()
+        self.assertEqual(self.calls, 2)  # polled again at once, inside the TTL
+        self.assertFalse(admin.handle({"op": "forget-usage", "provider": "nope"}, table, store)["ok"])
 
     def test_the_broker_grants_no_antigravity_token(self):
         table = grants.GrantTable(self.root / "usage")

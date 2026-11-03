@@ -160,7 +160,7 @@ def _tool_status(message: dict) -> str:
 
 def _error_line(line: str) -> bool:
     flat = line.strip().lower()
-    return (flat.startswith(("agy_error", "error:", "fatal")) or usage.limit_error(line)
+    return (flat.startswith(("agy_error", "error:", "fatal")) or usage.limit_error(line) or usage.capacity_error(line)
             or any(sign in flat for sign in usage.AUTH_SIGNS))
 
 

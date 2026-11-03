@@ -66,6 +66,11 @@ def status() -> dict:
     return call({"op": "status"}, timeout=STATUS_TIMEOUT)["providers"]
 
 
+def forget_usage(provider: str) -> None:
+    """Make the broker poll *provider*'s usage afresh: a worker just hit its limit."""
+    call({"op": "forget-usage", "provider": provider})
+
+
 def models(provider: str = "claude", timeout: float = 15) -> list[dict]:
     """The provider's models as [{"id", "name"}], listed by the broker with its own credentials."""
     return call({"op": "models", "provider": provider}, timeout=timeout)["models"]

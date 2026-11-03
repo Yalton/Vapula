@@ -24,7 +24,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, evidence, isolation, launch, project, recovery, server_beads, usage
+from fleet import bead_work, broker_client, evidence, isolation, launch, project, recovery, server_beads, usage
 from fleet import settings as fleet_settings
 from fleet.maintenance_scenario import OWNER_MERGE_MARKER
 from vapula import (agents, capacity, goals, naming, plan, publication_review, review, tidy, track_record,
@@ -90,6 +90,13 @@ USAGE_CONTINUE = ("\n\nContinue where you left off. Your previous session stoppe
                   "out; the work so far is in this workspace.")
 # Consecutive usage-limit pauses, while usage read as available, before a thread stalls instead.
 USAGE_PAUSE_LIMIT = 3
+# Google's shared model capacity refused an Antigravity worker (usage.capacity_error): its
+# account quota may be untouched, so the attempt retries in place after a growing delay
+# (60 s, doubling to 30 min), at most CAPACITY_RETRY_LIMIT times in a row, then fails.
+CAPACITY_RETRY = "google model capacity exhausted; retrying"
+CAPACITY_BACKOFF_SECONDS = 60
+CAPACITY_BACKOFF_MAX = 1800
+CAPACITY_RETRY_LIMIT = 6
 CLAUDE_FOLLOW_UP = ("The owner sent these messages while you worked (newest last). "
                     "Apply them to the same task, then finish as before:\n")
 
@@ -1111,6 +1118,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         thread's (a planner waits on the planner's Auto contact); *save* False keeps only the local checkout."""
         contact = contact or self._job_contact(thread)
         sha = self._save_usage_wip(thread, attempt) if save else ""
+        self.forget_usage(attempt["provider"])
         self.capacity.refresh()
         available, why = self.capacity.decide(contact) if contact is not None else (None, "")
         # Admission ignores Codex's five_hour window, so decide can admit a provider that a full
@@ -1152,6 +1160,57 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         else:
             resume_at = self._resume_at(contact)
         self.store.set_state(thread["id"], "usage-wait", reason, resume_at=resume_at, usage_pauses=pauses)
+
+    @staticmethod
+    def forget_usage(provider):
+        """Have the broker poll *provider*'s usage afresh after its worker hit the limit; only
+        Antigravity's is cached there (two minutes). Best effort: the cache expires anyway."""
+        if provider != "antigravity":
+            return
+        try:
+            broker_client.forget_usage(provider)
+        except Exception as exc:  # noqa: BLE001 - a broker that is down reports no usage anyway
+            print(f"vapula: could not drop the broker's {provider} usage ({type(exc).__name__})", file=sys.stderr)
+
+    @staticmethod
+    def _capacity_delay(retries):
+        """Seconds before capacity retry number *retries* + 1, or None once the retries are spent."""
+        if retries >= CAPACITY_RETRY_LIMIT:
+            return None
+        return min(CAPACITY_BACKOFF_SECONDS * 2 ** retries, CAPACITY_BACKOFF_MAX)
+
+    def _capacity_retries(self, attempt):
+        """How many of *attempt*'s continuation predecessors were capacity retries, in a row."""
+        count, seen, prior_id = 0, set(), attempt["continuation_of"]
+        while prior_id and prior_id not in seen:
+            seen.add(prior_id)
+            prior = self.store.attempt(prior_id)
+            if prior is None or prior["detail"] != CAPACITY_RETRY:
+                break
+            count += 1
+            prior_id = prior["continuation_of"]
+        return count
+
+    def _retry_capacity(self, thread, attempt):
+        """Retry an Antigravity attempt that Google refused for capacity; False when it is not
+        one, or its retries are spent (then it fails as usual). Not a usage pause: no usage is
+        read, nothing counts toward the usage-limit stall, and the broker's usage stays."""
+        if attempt["provider"] != "antigravity":
+            return False
+        if not usage.capacity_hit([event for sign in usage.CAPACITY_SIGNS
+                                   for event in self.store.attempt_events_saying(attempt, sign)]):
+            return False
+        delay = self._capacity_delay(self._capacity_retries(attempt))
+        if delay is None:
+            return False
+        sha = self._save_usage_wip(thread, attempt)
+        # Status usage-wait: the resume continues this attempt's checkout, as after a usage pause.
+        self.store.update_attempt(attempt["id"], status="usage-wait", wip_sha=sha, detail=CAPACITY_RETRY,
+                                  finished_at=now())
+        self.store.set_state(thread["id"], "usage-wait",
+                             f"Google's model capacity is exhausted; retrying in {delay // 60 or 1} min",
+                             resume_at=_iso(self.clock() + delay), usage_pauses=thread["usage_pauses"])
+        return True
 
     def _save_usage_wip(self, thread, attempt):
         """Push a paused attempt's work to its WIP ref; its sha, or "" when it could not be saved."""
@@ -2093,6 +2152,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if self.sign_in_expired(attempt):
                 self.store.update_attempt(attempt["id"], detail=ANTIGRAVITY_SIGN_IN)
                 self.store.set_state(thread["id"], "stalled", ANTIGRAVITY_SIGN_IN, resume_at="")
+                return
+            if self._retry_capacity(thread, self.store.attempt(attempt["id"])):
                 return
             if attempt["provider"] in usage.PROVIDERS and self.usage_limit_hit(attempt):
                 return self._pause_for_usage(thread, self.store.attempt(attempt["id"]))

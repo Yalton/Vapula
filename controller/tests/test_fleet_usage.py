@@ -129,11 +129,24 @@ class AntigravityUsageTests(unittest.TestCase):
 
     def test_its_refusals_are_limit_signs(self):
         for text in ("Error: individual quota reached for gemini-4-argon",
-                     'AGY_ERROR: {"status": "RESOURCE_EXHAUSTED", "code": 429}',
-                     "MODEL_CAPACITY_EXHAUSTED: try again later",
+                     "AGY_ERROR: RESOURCE_EXHAUSTED: individual quota reached",
                      "Your AI credits balance is too low to continue."):
             with self.subTest(text=text):
                 self.assertTrue(usage.limit_hit([{"type": "error", "error": text}]))
+                self.assertFalse(usage.capacity_hit([{"type": "error", "error": text}]))
+
+    def test_googles_capacity_errors_are_transient_not_limits(self):
+        # Google's shared model capacity, or a rate limit: the account's quota may be untouched.
+        for text in ('AGY_ERROR: {"status": "RESOURCE_EXHAUSTED", "code": 429}',
+                     "MODEL_CAPACITY_EXHAUSTED: try again later"):
+            with self.subTest(text=text):
+                events = [{"type": "error", "error": text}]
+                self.assertFalse(usage.limit_hit(events))
+                self.assertFalse(usage.final_limit_hit(events))
+                self.assertTrue(usage.capacity_hit(events))
+                self.assertTrue(usage.final_capacity_hit(events))
+                self.assertTrue(usage.capacity_error(text))
+        self.assertFalse(usage.capacity_hit([{"type": "token", "content": "MODEL_CAPACITY_EXHAUSTED"}]))
 
     def test_an_expired_sign_in_is_a_credential_problem_not_a_limit(self):
         expired = [{"type": "error", "error": "Authentication expired. Please log back in."}]

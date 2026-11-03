@@ -35,10 +35,13 @@ def gate(past_gate, threshold=None):
 # Text a vendor's refusal carries when a subscription window is spent. Vapula's
 # engine and the fleet scanner both read worker error events against this list.
 LIMIT_SIGNS = ("usage limit", "usage cap", "subscription limit", "quota exhausted", "hit your limit",
-               # Antigravity (agy 1.4.x changelog): its plan quota, Google's model capacity, and
-               # the paid AI-credit overage the fleet never enables.
-               "individual quota reached", "resource_exhausted", "model_capacity_exhausted",
-               "your ai credits balance is too low to continue")
+               # Antigravity (agy 1.4.x changelog): its plan quota, and the paid AI-credit
+               # overage the fleet never enables.
+               "individual quota reached", "your ai credits balance is too low to continue")
+# Google refusing for its own shared model capacity, or a rate limit (gRPC RESOURCE_EXHAUSTED,
+# HTTP 429), not the account's quota: a transient error to retry later, never a usage pause.
+# An error that also names a LIMIT_SIGN ("RESOURCE_EXHAUSTED: individual quota reached") is a limit.
+CAPACITY_SIGNS = ("model_capacity_exhausted", "resource_exhausted")
 # Words an engine searches cached events for before it reads them against LIMIT_SIGNS.
 LIMIT_SEARCH = ("limit", "quota", "cap", "exhausted", "credits")
 # Text of a refusal that only a new sign-in fixes (agy): the owner must sign in again.
@@ -84,6 +87,17 @@ def limit_error(text):
     return any(sign in flat for sign in LIMIT_SIGNS)
 
 
+def capacity_error(text):
+    """True when *text* (an error message) is Google's transient capacity refusal, not a limit."""
+    flat = re.sub(r"\s+", " ", str(text or "")).lower()
+    return not limit_error(flat) and any(sign in flat for sign in CAPACITY_SIGNS)
+
+
+def capacity_hit(events):
+    """True when a worker's error events carry a transient capacity refusal (capacity_error)."""
+    return any(capacity_error(text) for text in _error_texts(events))
+
+
 def _error_texts(events):
     return [event.get("error") for event in events or ()
             if isinstance(event, dict) and event.get("type") == "error"]
@@ -110,17 +124,24 @@ def limit_hit(events):
                for event in events or ())
 
 
-def final_limit_hit(events):
+def final_limit_hit(events, matches=None):
     """True when the top-level session's last error names a usage limit and the session
-    said nothing after it: a refusal it recovered from, or a child session's, never counts."""
+    said nothing after it: a refusal it recovered from, or a child session's, never counts.
+    *matches* replaces limit_error as the test of that error (final_capacity_hit)."""
+    matches = matches or limit_error
     for event in reversed(list(events or ())):
         if not isinstance(event, dict) or event.get("childSessionId"):
             continue
         if event.get("type") == "token":
             return False
         if event.get("type") == "error":
-            return limit_error(event.get("error"))
+            return matches(event.get("error"))
     return False
+
+
+def final_capacity_hit(events):
+    """final_limit_hit for a transient capacity refusal (capacity_error)."""
+    return final_limit_hit(events, capacity_error)
 
 
 def _number(value):

@@ -926,6 +926,37 @@ class AntigravityDirectTests(unittest.TestCase):
         thread = self.store.thread(tid)
         self.assertEqual((thread["state"], thread["reason"]), ("stalled", engine.ANTIGRAVITY_SIGN_IN))
 
+    def test_a_capacity_error_retries_with_backoff_not_a_usage_pause(self):
+        tid, aid = self.running()
+        self.cap.decide.return_value = ("antigravity", "")
+        now_ = self.eng.clock()
+        with patch("fleet.broker_client.forget_usage") as forget:
+            self.tick(tid, "ERROR", [{"id": "e1", "type": "error",
+                                      "error": "AGY_ERROR: MODEL_CAPACITY_EXHAUSTED: try again later"}])
+        thread, attempt = self.store.thread(tid), self.store.attempt(aid)
+        self.assertEqual((thread["state"], attempt["detail"]), ("usage-wait", engine.CAPACITY_RETRY))
+        self.assertIn("model capacity", thread["reason"])
+        self.assertEqual(thread["usage_pauses"], 0)  # never counted toward the usage-limit stall
+        delay = engine._epoch(thread["resume_at"]) - now_
+        self.assertTrue(engine.CAPACITY_BACKOFF_SECONDS - 5 <= delay <= engine.CAPACITY_BACKOFF_SECONDS + 5, delay)
+        forget.assert_not_called()  # usage is untouched by Google's capacity
+
+    def test_capacity_retries_back_off_and_then_fail(self):
+        delays = [self.eng._capacity_delay(n) for n in range(engine.CAPACITY_RETRY_LIMIT)]
+        self.assertEqual(delays, sorted(delays))
+        self.assertLessEqual(delays[-1], engine.CAPACITY_BACKOFF_MAX)
+        self.assertIsNone(self.eng._capacity_delay(engine.CAPACITY_RETRY_LIMIT))
+
+    def test_a_quota_error_drops_the_brokers_cached_usage(self):
+        tid, aid = self.running()
+        self.cap.decide.return_value = (None, "antigravity at quota 100% (gate 70%)")
+        self.cap._blocked_until = None
+        with patch("fleet.broker_client.forget_usage") as forget:
+            self.tick(tid, "ERROR", [{"id": "e1", "type": "error",
+                                      "error": "AGY_ERROR: individual quota reached"}])
+        forget.assert_called_once_with("antigravity")
+        self.assertEqual(self.store.thread(tid)["state"], "usage-wait")
+
     def test_a_quota_error_pauses_for_usage(self):
         tid, aid = self.running()
         self.cap.decide.return_value = (None, "antigravity at quota 100% (gate 70%)")

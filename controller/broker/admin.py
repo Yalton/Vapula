@@ -95,6 +95,9 @@ def handle(request, grants, credentials, upstream=None) -> dict:
             return {"ok": True, "grants": grants.live()}
         if op == "status":
             return {"ok": True, "providers": credentials.status()}
+        if op == "forget-usage":
+            credentials.forget_usage(request.get("provider"))
+            return {"ok": True}
         if op == "models":
             return list_models(request.get("provider"), credentials, upstream)
     except ValueError as exc:

@@ -639,6 +639,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             return None
         sha = self._save_wip(job, attempt) if attempt["role"] == "builder" else ""
         contact = self.e.cfg.contact(attempt["agent"])
+        self.e.forget_usage(attempt["provider"])
         self.e.capacity.refresh()
         available = self.e.capacity.decide(contact)[0] if contact is not None else None
         blocked = (self.e._blocked_until(replace(contact, provider=attempt["provider"]))

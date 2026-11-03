@@ -1298,9 +1298,21 @@ def run_provider(bead, worker, ci=False):
 
 
 def worker_usage_limited(worker):
-    """True when the worker's top-level session ended on a vendor usage-limit error."""
+    """True when the worker's top-level session ended on a vendor usage-limit error, or on
+    Google's transient model-capacity refusal: both resume the saved work once usage reads
+    available, so a capacity refusal retries at the next scan without spending an attempt.
+    A real Antigravity limit also drops the broker's cached usage, so the gate sees it."""
     try:
-        return usage.final_limit_hit(worker_events.fetch_events(worker, None))
+        events = worker_events.fetch_events(worker, None)
+        if usage.final_limit_hit(events):
+            if worker.runtime == isolation.ANTIGRAVITY:
+                try:
+                    broker_client.forget_usage("antigravity")
+                except Exception as exc:  # noqa: BLE001 - the broker's cache expires on its own
+                    print(f"  antigravity: could not drop the broker's usage ({type(exc).__name__})",
+                          file=sys.stderr)
+            return True
+        return worker.runtime == isolation.ANTIGRAVITY and usage.final_capacity_hit(events)
     except Exception as exc:  # noqa: BLE001 - unreadable events: today's failed-attempt path
         print(f"  {worker.container}: events unavailable for the usage-limit check "
               f"({type(exc).__name__})", file=sys.stderr)

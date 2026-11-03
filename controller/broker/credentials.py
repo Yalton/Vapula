@@ -219,6 +219,14 @@ class CredentialStore:
         report["antigravity"] = self.antigravity_status()
         return report
 
+    def forget_usage(self, provider: str) -> None:
+        """Drop *provider*'s cached usage: a worker just reported its limit, so the next
+        status polls again instead of reporting usage the vendor already refused."""
+        if provider != "antigravity":
+            raise ValueError(f"no cached usage for {provider!r}")
+        with self._agy_lock:
+            self._agy_at = None
+
     def antigravity_status(self) -> dict:
         """Antigravity's usage as agy reports it, polled at most once per TTL.
 

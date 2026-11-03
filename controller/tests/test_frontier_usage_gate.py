@@ -145,6 +145,21 @@ class AntigravityScannerTests(unittest.TestCase):
             start.assert_not_called()
             saved.assert_called_with("b", review_wait="waiting for frontier review usage")
 
+    def test_a_quota_limit_drops_the_brokers_usage_and_capacity_retries(self):
+        worker = scan.isolation.Worker("fleet-worker-0123456789abcdef", "docker:logs", "none", "s",
+                                       scan.isolation.ANTIGRAVITY)
+        quota = [{"type": "error", "error": "AGY_ERROR: individual quota reached"}]
+        busy = [{"type": "error", "error": "AGY_ERROR: MODEL_CAPACITY_EXHAUSTED"}]
+        for events, limited, forgotten in ((quota, True, True), (busy, True, False)):
+            with patch.object(scan.worker_events, "fetch_events", return_value=events), \
+                    patch.object(scan.broker_client, "forget_usage") as forget:
+                self.assertIs(scan.worker_usage_limited(worker), limited)
+            self.assertEqual(forget.called, forgotten)
+        claude = scan.isolation.Worker("fleet-worker-0123456789abcdef", "docker:logs", "none", "s",
+                                       scan.isolation.CLAUDE_CODE)
+        with patch.object(scan.worker_events, "fetch_events", return_value=busy):
+            self.assertFalse(scan.worker_usage_limited(claude))
+
     def test_a_full_provider_cap_reopens_the_bead_without_an_alert(self):
         bead = {"id": "b", "metadata": {"repo": "o/r", "issue": 1}}
         with patch.object(scan.beads, "reopen") as reopen, \
