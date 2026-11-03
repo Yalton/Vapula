@@ -214,9 +214,12 @@ class JobApiRoutes:
         return self._json(200, self.store.track_record())
 
     def _track_record_pulls(self, client, payload=None, query=None):
-        """?repo=: the numbers already settled and the open ones Vapula noted, with their pushed commit."""
+        """?repo=: the numbers already settled and the open ones Vapula noted, with their pushed commit.
+        Without repo: the repositories where Vapula noted a pull request still open."""
         if not client.may_report_outcomes:
             return self._json(403, {"error": "this client may not report pull request outcomes"})
+        if "repo" not in (query or {}):
+            return self._json(200, {"repos": self.store.fleet_pull_repos_open()})
         repo = ((query or {}).get("repo") or [""])[0]
         if not track_record.REPO.fullmatch(repo):
             return self._json(400, {"error": "repo must be owner/name"})

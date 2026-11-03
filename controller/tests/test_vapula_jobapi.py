@@ -780,11 +780,13 @@ class TrackRecordApiTests(unittest.TestCase):
         self.store.note_fleet_pull("yalt/lab", 3, source="vapula-direct", fleet_sha="abc")
         status, body = self.call("GET", "/api/v1/track-record/pulls?repo=yalt/lab")
         self.assertEqual((status, body), (200, {"settled": [], "open": {"3": "abc"}}))
+        self.assertEqual(self.call("GET", "/api/v1/track-record/pulls"), (200, {"repos": ["yalt/lab"]}))
         status, body = self.call("POST", "/api/v1/track-record/pulls", {"reports": [
             self.report(3), self.report(4), self.report(5, source="fleet-bead", fleet_sha="c5")]})
         self.assertEqual((status, body), (200, {"results": ["recorded", "unknown", "recorded"]}))
         status, body = self.call("GET", "/api/v1/track-record/pulls?repo=yalt/lab")
         self.assertEqual(body["settled"], [3, 5])
+        self.assertEqual(self.call("GET", "/api/v1/track-record/pulls"), (200, {"repos": []}))
 
     def test_only_a_client_allowed_to_report_may_read_or_write_reports(self):
         for method, path, body in (("GET", "/api/v1/track-record/pulls?repo=yalt/lab", None),

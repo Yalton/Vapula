@@ -1,0 +1,156 @@
+"""The scanner's half of the track record (vap-ec0r.6): closed fleet pull requests reported to Vapula."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+from urllib.parse import urlsplit
+
+from fleet import pull_outcomes, vapula_client
+from vapula import config, server
+from vapula.config import Config, Contact
+from vapula.gitea import WORKER_EVIDENCE_START
+from vapula.store import Store
+from test_vapula_jobapi import TOKEN, client
+
+BOT = "vapula-bot"
+
+
+def pull(number, *, merged=True, head="f1", user=BOT, labels=("risk:low",), body="", **extra):
+    return {"number": number, "state": "closed", "merged": merged, "user": {"login": user},
+            "head": {"ref": f"fix/issue-{number}", "sha": head}, "labels": [{"name": n} for n in labels],
+            "created_at": "2026-10-01T10:00:00Z", "merged_at": "2026-10-01T10:20:00Z" if merged else None,
+            "closed_at": "2026-10-01T10:20:00Z", "additions": 30, "deletions": 5, "body": body, **extra}
+
+
+class FakeGitea:
+    def __init__(self, commits=None, reviews=None, timeline=None):
+        self.commits, self.reviews, self.timeline = commits or {}, reviews or {}, timeline or {}
+        self.paths = []
+
+    def __call__(self, path, token, method="GET", payload=None):
+        self.paths.append(path)
+        parts = urlsplit(path)
+        number = int(parts.path.split("/")[5])
+        if "/commits" in parts.path:
+            return self.commits.get(number, [])
+        if "/reviews" in parts.path:
+            return self.reviews.get(number, [])
+        if "/timeline" in parts.path:
+            return self.timeline.get(number, []) if "page=1" in parts.query else []
+        raise AssertionError(f"unexpected Gitea request {path}")
+
+
+class VapulaThroughApp:
+    """vapula_client.call against a real App and store, as the scanner's token sees it."""
+
+    def __init__(self, store, may_report=True):
+        cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),), (),
+                     config.hash_password("pw"), 2,
+                     api_clients=(client("scanner", TOKEN, may_report_outcomes=may_report),))
+        self.app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None,
+                              can_write=lambda repo: True)
+
+    def call(self, method, path, body=None):
+        status, _, payload = self.app.handle(
+            method, path, {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+            json.dumps(body).encode() if body is not None else b"")
+        answer = json.loads(payload or b"null")
+        if 400 <= status < 500:
+            raise vapula_client.Refused(status, answer.get("error"))
+        return status, answer
+
+
+class PullOutcomeTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.vapula = VapulaThroughApp(self.store)
+
+    def collect(self, pulls, gitea, work=None):
+        return pull_outcomes.collect("o/r", pulls, BOT, "token", gitea=gitea,
+                                     work_for=lambda p: (work or {}).get(p["number"]), call=self.vapula.call)
+
+    def test_scanner_work_is_recorded_once_with_its_facts(self):
+        work = {1: {"source": "fleet-bead", "work_ref": "vap-1", "tier": "local", "model": "qwen",
+                    "agent": "local", "fleet_sha": "f1"}}
+        gitea = FakeGitea()
+        body = f"x\n{WORKER_EVIDENCE_START}\nproof"
+        self.assertEqual(self.collect([pull(1, body=body)], gitea, work), 1)
+        row = self.store.fleet_pull("o/r", 1)
+        self.assertEqual((row["outcome"], row["risk"], row["lines_changed"], row["evidence"], row["merge_seconds"],
+                          row["model"]), ("merged_unchanged", "low", 35, 1, 1200, "qwen"))
+        # The head is the fleet's own commit: no commit listing, and a settled pull is never asked about again.
+        self.assertFalse(any("/commits" in path for path in gitea.paths))
+        gitea.paths.clear()
+        self.assertEqual(self.collect([pull(1)], gitea, work), 0)
+        self.assertEqual(gitea.paths, [])
+
+    def test_vapula_pulls_are_settled_from_what_vapula_pushed(self):
+        self.store.note_fleet_pull("o/r", 2, source="vapula-direct", risk="high", fleet_sha="v1")
+        commits = {2: [{"sha": "v1", "parents": [{"sha": "base"}]},
+                       {"sha": "o1", "parents": [{"sha": "v1"}]}]}
+        self.assertEqual(self.collect([pull(2, head="o1", labels=())], FakeGitea(commits=commits)), 1)
+        row = self.store.fleet_pull("o/r", 2)
+        self.assertEqual((row["outcome"], row["risk"]), ("merged_owner_commits", "high"))
+
+    def test_a_base_refresh_merge_is_not_an_owner_change(self):
+        work = {3: {"source": "fleet-issue", "work_ref": "#3", "fleet_sha": "f1"}}
+        commits = {3: [{"sha": "m1", "parents": [{"sha": "f1"}, {"sha": "main"}]},
+                       {"sha": "f1", "parents": [{"sha": "base"}]}]}
+        self.collect([pull(3, head="m1")], FakeGitea(commits=commits), work)
+        self.assertEqual(self.store.fleet_pull("o/r", 3)["outcome"], "merged_unchanged")
+
+    def test_a_head_without_the_fleet_commit_counts_as_owner_commits(self):
+        work = {4: {"source": "fleet-issue", "fleet_sha": "f1"}}
+        commits = {4: [{"sha": "r1", "parents": [{"sha": "base"}]}]}  # rebased away
+        self.collect([pull(4, head="r1")], FakeGitea(commits=commits), work)
+        self.assertEqual(self.store.fleet_pull("o/r", 4)["outcome"], "merged_owner_commits")
+
+    def test_review_requests_and_who_closed_it(self):
+        work = {n: {"source": "fleet-issue", "fleet_sha": "f1"} for n in (5, 6, 7)}
+        reviews = {5: [{"state": "REQUEST_CHANGES", "user": {"login": "owner"}}],
+                   6: [{"state": "REQUEST_CHANGES", "user": {"login": BOT}}]}
+        timeline = {6: [{"type": "comment", "user": {"login": "owner"}}, {"type": "close", "user": {"login": BOT}}],
+                    7: [{"type": "close", "user": {"login": "owner"}}]}
+        self.collect([pull(5), pull(6, merged=False), pull(7, merged=False)],
+                     FakeGitea(reviews=reviews, timeline=timeline), work)
+        outcomes = [self.store.fleet_pull("o/r", n)["outcome"] for n in (5, 6, 7)]
+        self.assertEqual(outcomes, ["changes_requested", "withdrawn", "closed_unmerged"])
+
+    def test_pulls_nobody_can_attribute_are_skipped_without_asking_gitea(self):
+        gitea = FakeGitea()
+        pulls = [pull(8), pull(9, user="someone"), pull(10)]
+        work = {9: {"source": "fleet-issue", "fleet_sha": "f1"}, 10: {"source": "fleet-issue", "fleet_sha": ""}}
+        self.assertEqual(self.collect(pulls, gitea, work), 0)
+        self.assertEqual(gitea.paths, [])
+
+    def test_a_gitea_failure_skips_only_that_pull(self):
+        work = {11: {"source": "fleet-issue", "fleet_sha": "f1"}, 12: {"source": "fleet-issue", "fleet_sha": "f1"}}
+
+        def gitea(path, token, method="GET", payload=None):
+            if "/pulls/11/" in path:
+                raise RuntimeError("Gitea 502")
+            return []
+        self.assertEqual(self.collect([pull(11), pull(12)], gitea, work), 1)
+        self.assertIsNone(self.store.fleet_pull("o/r", 11))
+
+    def test_repos_vapula_waits_on(self):
+        self.store.note_fleet_pull("A/b", 1, source="vapula-direct", fleet_sha="s")
+        self.assertEqual(pull_outcomes.waiting_repos(call=self.vapula.call), ["a/b"])
+
+    def test_a_client_without_the_grant_is_refused(self):
+        refused = VapulaThroughApp(self.store, may_report=False)
+        with self.assertRaises(vapula_client.Refused):
+            pull_outcomes.collect("o/r", [pull(1)], BOT, "token", gitea=FakeGitea(),
+                                  work_for=lambda p: None, call=refused.call)
+
+
+if __name__ == "__main__":
+    unittest.main()

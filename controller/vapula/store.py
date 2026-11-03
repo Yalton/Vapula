@@ -1994,6 +1994,10 @@ class Store:
         return {"settled": [row["number"] for row in rows if row["outcome"]],
                 "open": {row["number"]: row["fleet_sha"] for row in rows if not row["outcome"]}}
 
+    def fleet_pull_repos_open(self):
+        return [row["repo"] for row in
+                self._rows("SELECT DISTINCT repo FROM fleet_pulls WHERE outcome = '' ORDER BY repo")]
+
     def settle_fleet_pull(self, report):
         """Settle one closed pull request from a scanner report: 'recorded', 'already' when it was
         settled before, or 'unknown' when Vapula never noted it and the report cannot create it."""

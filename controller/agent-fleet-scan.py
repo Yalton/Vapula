@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 from vapula import capacity, publication_review, review, worker_events
 from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
@@ -2862,7 +2862,8 @@ def reconcile_merged_pulls(repo, branch, bot, token):
     only crash window between a successful merge request and Beads closure.
     """
     index = beads.index_by_external_ref()
-    for pull in gitea(f"/repos/{repo}/pulls?state=closed&limit=50", token) or []:
+    pulls = gitea(f"/repos/{repo}/pulls?state=closed&limit=50", token) or []
+    for pull in pulls:
         if (pull.get("user") or {}).get("login") != bot:
             continue
         if (pull.get("base") or {}).get("ref") != branch:
@@ -2882,6 +2883,7 @@ def reconcile_merged_pulls(repo, branch, bot, token):
         if not reachable:
             continue
         complete_merged_pull(repo, pull, index, token)
+    return pulls  # every closed pull request listed, for the track record
 
 
 class MergeAncestryUnavailable(Exception):
@@ -2890,11 +2892,13 @@ class MergeAncestryUnavailable(Exception):
 
 def reconcile_known_merges(repos, bot, token):
     """Repair completed work; return repos whose merge proof must wait."""
-    deferred = set()
+    deferred, fetched = set(), {}
     for repo in sorted(known_repos() & set(repos)):
         try:
             settings = project_settings(repo, token)
-            reconcile_merged_pulls(repo, settings["integration_branch"], bot, token)
+            pulls = reconcile_merged_pulls(repo, settings["integration_branch"], bot, token)
+            if isinstance(pulls, list):
+                fetched[repo] = pulls
         except MergeAncestryUnavailable as exc:
             # Publication and requeue paths fence this repo for the rest of
             # the scan. The next scan retries its merge proof from scratch.
@@ -2918,7 +2922,69 @@ def reconcile_known_merges(repos, bot, token):
         except Exception as exc:  # noqa: BLE001 - alert and continue
             view_registry.record_alert(f"Could not close promoted maintenance findings for {repo}: {exc}")
             print(f"  {repo}: maintenance default reconciliation failed ({exc})", file=sys.stderr)
+    report_pull_outcomes(fetched, bot, token)
     return deferred
+
+
+def track_work(repo, pull, cache):
+    """The scanner's own record of *pull* for the track record, or None when no bead opened it.
+
+    Only the candidate that opened this pull request counts: the bead's
+    candidate branch must be its head branch, and a recorded completion PR must
+    be this one. *cache* holds one bead index for the whole pass.
+    """
+    if "index" not in cache:
+        cache["index"] = beads.index_by_external_ref()
+    ref = pull_work_ref(repo, pull)
+    metadata = ((cache["index"].get(ref) if ref else None) or {}).get("metadata") or {}
+    if (not metadata.get("candidate_commit")
+            or metadata.get("candidate_branch") != (pull.get("head") or {}).get("ref")):
+        return None
+    if metadata.get("completion_pr") and str(metadata["completion_pr"]) != str(pull.get("number")):
+        return None
+    source = bead_source(metadata)
+    return {"source": "fleet-bead" if source else "fleet-issue",
+            "work_ref": source[1] if source else f"#{metadata.get('issue')}",
+            "tier": metadata.get("worker_tier") or "", "model": metadata.get("worker_model") or "",
+            "agent": metadata.get("worker_agent") or "", "fleet_sha": metadata["candidate_commit"]}
+
+
+def report_pull_outcomes(fetched, bot, token):
+    """Report newly closed fleet pull requests for the track record (vap-ec0r.6); never fails a scan.
+
+    *fetched* holds the closed pull requests the reconcile pass already listed
+    per repository; a repository where only Vapula opened pull requests is
+    listed here. Vapula that is down, or that refuses this token
+    (may_report_outcomes not granted), ends reporting until the next scan.
+    """
+    try:
+        seen = {repo.lower() for repo in fetched}
+        repos = sorted(fetched) + [repo for repo in pull_outcomes.waiting_repos() if repo.lower() not in seen]
+    except (vapula_client.Unavailable, vapula_client.Refused) as exc:
+        print(f"  track record: not reported this scan ({exc})", file=sys.stderr)
+        return
+    cache = {}
+    for repo in repos:
+        try:
+            pulls = fetched.get(repo)
+            if pulls is None:
+                pulls = gitea(f"/repos/{repo}/pulls?state=closed&limit=50", token) or []
+            pull_outcomes.collect(repo, pulls, bot, token, gitea=gitea,
+                                  work_for=lambda pull, repo=repo: track_work(repo, pull, cache))
+        except ScanTimeout:
+            raise
+        except (vapula_client.Unavailable, vapula_client.Refused) as exc:
+            print(f"  track record: not reported this scan ({exc})", file=sys.stderr)
+            return
+        except Exception as exc:  # noqa: BLE001 - the record waits; reconciliation must not
+            print(f"  {repo}: track record deferred ({one_line(exc, token)})", file=sys.stderr)
+
+
+def launched_identity(worker):
+    """worker_model and worker_agent as the fleet view recorded them at launch; '' when unknown,
+    so a relaunch never keeps an earlier attempt's model."""
+    entry = view_registry.load().get(getattr(worker, "container", "")) or {}
+    return {"worker_model": str(entry.get("model") or ""), "worker_agent": str(entry.get("agent_id") or "")}
 
 
 MAINTENANCE_DEFAULT_CLOSED = "maintenance_default_closed"
@@ -4473,6 +4539,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
             # leave the durable retry to the next controller cycle.
             break
         beads.set_metadata(bead["id"], **isolation.metadata(worker, "conversation_id"),
+                           **launched_identity(worker),
                            phase=PHASE_RUNNING,
                            worker_tier=current_tier(bead),
                            worker_base=destination,
