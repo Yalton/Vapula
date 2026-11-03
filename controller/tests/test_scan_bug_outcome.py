@@ -1,0 +1,315 @@
+"""Bug reports reproduce first; a bug that does not reproduce closes without a PR (vap-ec0r.11).
+
+Kept apart from test_agent_fleet_scan.py, whose fixtures it borrows, so the
+scanner's large test module stays easy to rebase.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import test_agent_fleet_scan as base  # noqa: E402
+
+scan = base.scan
+bug_outcome = scan.bug_outcome
+setUpModule = base.setUpModule
+
+PROOF = "Ran `python -m app --sum 2 2` on the starting commit: printed 4, as the report expects.\n"
+OUTCOME = {"outcome": "already_fixed", "reason": "Fixed by the parser rewrite; 2+2 prints 4 on main.",
+           "evidence": [".fleet-evidence/evidence.md"]}
+
+
+class FinalizeTests(unittest.TestCase):
+    """A worker's outcome file on a normal run, through finalize_terminal_candidate."""
+
+    written = staticmethod(base.ProjectRunFlagTests.written)
+    git = staticmethod(base.ProjectRunFlagTests.git)
+    checkouts = base.ProjectRunFlagTests.checkouts
+    running = staticmethod(base.ProjectRunFlagTests.running)
+    finalizing = base.ProjectRunFlagTests.finalizing
+
+    def setUp(self):
+        base.AgentPinTests.setUp(self)
+
+    def worker_files(self, root, *, outcome=OUTCOME, proof=PROOF, code=None, tracked=None):
+        files = {bug_outcome.OUTCOME_FILE: json.dumps(outcome)} if outcome is not None else {}
+        trusted, work, sha = self.checkouts(root, tracked or {}, {**files, **(code or {})})
+        if proof is not None:
+            Path(work, ".fleet-evidence").mkdir()
+            Path(work, ".fleet-evidence", "evidence.md").write_text(proof)
+        return trusted, work, sha
+
+    @staticmethod
+    def issue_run(bead):
+        bead["metadata"] = {k: v for k, v in bead["metadata"].items()
+                            if k not in ("source_bead", "source_database")}
+        bead["metadata"]["issue"] = 4
+        return bead
+
+    @contextmanager
+    def finishing(self, trusted, gitea=None):
+        with self.finalizing(trusted) as m, patch.object(scan.beads, "close") as close:
+            if gitea:
+                m.gitea.side_effect = gitea
+            m.close = close
+            yield m
+
+    def test_a_bug_bead_that_does_not_reproduce_closes_without_an_attempt(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.worker_files(root)
+            with self.finishing(trusted) as m:
+                self.assertTrue(scan.finalize_terminal_candidate(self.running(work, sha, bug_report="yes"),
+                                                                 "token"))
+            self.assertFalse(Path(work, bug_outcome.OUTCOME_FILE).exists())
+            self.assertFalse(Path(trusted, bug_outcome.OUTCOME_FILE).exists())
+        m.close.assert_called_once_with("fleet-9")
+        for effect in (m.requeue, m.repair, m.verify, m.commit, m.push, m.gitea, m.set_labels):
+            effect.assert_not_called()
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["bug_outcome"], "already_fixed")
+        self.assertEqual(written["bug_outcome_run"], "conv-7")
+        self.assertIn("python -m app --sum 2 2", written["bug_outcome_evidence"])
+        self.assertEqual(written["bug_outcome_closed"], "1")
+        self.assertFalse([key for key in written if key.startswith("attempts_")])
+        self.assertNotIn("bead_give_up", written)
+
+    def test_the_record_is_saved_before_the_file_is_removed(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.worker_files(root)
+            seen = {}
+
+            def set_metadata(_, **fields):
+                if "bug_outcome" in fields and fields["bug_outcome"]:
+                    seen["present"] = Path(trusted, bug_outcome.OUTCOME_FILE).exists()
+
+            with self.finishing(trusted) as m:
+                m.set_metadata.side_effect = set_metadata
+                scan.finalize_terminal_candidate(self.running(work, sha, bug_report="yes"), "token")
+        self.assertTrue(seen["present"])
+
+    def test_an_issue_is_commented_labelled_and_closed(self):
+        calls = []
+
+        def gitea(path, token, method="GET", payload=None):
+            calls.append((method, path, payload))
+            if path.startswith("/repos/o/r/labels?"):
+                return [{"id": 31, "name": bug_outcome.LABEL}]
+            return {}
+
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.worker_files(root)
+            bead = self.issue_run(self.running(work, sha, bug_report="yes"))
+            with self.finishing(trusted, gitea) as m:
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        posted = [c for c in calls if c[0] != "GET"]
+        self.assertEqual([(method, path) for method, path, _ in posted], [
+            ("POST", "/repos/o/r/issues/4/comments"),
+            ("POST", "/repos/o/r/issues/4/labels"),
+            ("PATCH", "/repos/o/r/issues/4")])
+        self.assertIn("already fixed", posted[0][2]["body"])
+        self.assertIn("python -m app --sum 2 2", posted[0][2]["body"])
+        self.assertEqual(posted[1][2], {"labels": [31]})
+        self.assertEqual(posted[2][2], {"state": "closed"})
+        m.close.assert_called_once_with("fleet-9")
+        m.requeue.assert_not_called()
+
+    def test_a_replay_does_not_comment_twice(self):
+        calls = []
+
+        def gitea(path, token, method="GET", payload=None):
+            calls.append((method, path))
+            return [{"id": 31, "name": bug_outcome.LABEL}] if "labels?" in path else {}
+
+        record = {"outcome": "not_reproducible", "reason": "No crash on main with the given input.",
+                  "evidence": PROOF.strip(), "files": ["evidence.md"]}
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.worker_files(root, outcome=None, proof=None)
+            bead = self.issue_run(self.running(work, sha, bug_report="yes", bug_outcome_reported="1",
+                                               **bug_outcome.to_metadata(record, "conv-7")))
+            with self.finishing(trusted, gitea) as m:
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        self.assertNotIn(("POST", "/repos/o/r/issues/4/comments"), calls)
+        self.assertIn(("PATCH", "/repos/o/r/issues/4"), calls)
+        m.close.assert_called_once_with("fleet-9")
+
+    def test_an_earlier_runs_record_is_not_acted_on(self):
+        record = {"outcome": "not_reproducible", "reason": "No crash on main with the given input.",
+                  "evidence": PROOF.strip(), "files": ["evidence.md"]}
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.worker_files(root, outcome=None, proof=None)
+            bead = self.running(work, sha, bug_report="yes", **bug_outcome.to_metadata(record, "conv-1"))
+            with self.finishing(trusted) as m:
+                scan.finalize_terminal_candidate(bead, "token")
+        m.close.assert_not_called()
+        m.requeue.assert_called_once()
+
+    def assert_dropped_and_counted(self, m):
+        m.close.assert_not_called()
+        m.requeue.assert_called_once()
+        self.assertFalse(self.written(m.set_metadata).get("bug_outcome"))
+
+    def test_work_not_labelled_bug_cannot_close_itself(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.worker_files(root)
+            with self.finishing(trusted) as m:
+                scan.finalize_terminal_candidate(self.running(work, sha), "token")
+            self.assertFalse(Path(work, bug_outcome.OUTCOME_FILE).exists())
+        self.assert_dropped_and_counted(m)
+
+    def test_an_outcome_without_the_reproduction_is_a_failed_attempt(self):
+        for proof in (None, "ok\n"):
+            with self.subTest(proof=proof), tempfile.TemporaryDirectory() as root:
+                trusted, work, sha = self.worker_files(root, proof=proof)
+                with self.finishing(trusted) as m:
+                    scan.finalize_terminal_candidate(self.running(work, sha, bug_report="yes"), "token")
+                self.assertFalse(Path(work, bug_outcome.OUTCOME_FILE).exists())
+                self.assert_dropped_and_counted(m)
+
+    def test_a_malformed_outcome_is_a_failed_attempt(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.worker_files(root, outcome={**OUTCOME, "outcome": "fixed"})
+            with self.finishing(trusted) as m:
+                scan.finalize_terminal_candidate(self.running(work, sha, bug_report="yes"), "token")
+        self.assert_dropped_and_counted(m)
+
+    def test_an_outcome_beside_code_changes_is_dropped_and_the_change_verified(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.worker_files(root, code={"app.py": "x = 1\n"})
+            with self.finishing(trusted) as m:
+                scan.finalize_terminal_candidate(self.running(work, sha, bug_report="yes"), "token")
+            self.assertEqual(self.git(trusted, "diff", "--cached", "--name-only").split(), ["app.py"])
+        m.close.assert_not_called()
+        m.verify.assert_called_once()
+
+    def test_a_tracked_outcome_file_is_project_content(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.worker_files(root, outcome=None,
+                                                   tracked={bug_outcome.OUTCOME_FILE: json.dumps(OUTCOME)})
+            with self.finishing(trusted) as m:
+                scan.finalize_terminal_candidate(self.running(work, sha, bug_report="yes"), "token")
+            self.assertTrue(Path(work, bug_outcome.OUTCOME_FILE).exists())
+        self.assert_dropped_and_counted(m)
+
+    def test_a_ci_repair_never_closes_on_an_outcome(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, sha = self.worker_files(root)
+            bead = self.running(work, sha, bug_report="yes", attempt_kind="ci",
+                                **base.worker_metadata("ci_conversation_id", "conv-7"))
+            with self.finishing(trusted) as m:
+                scan.finalize_terminal_candidate(bead, "token")
+            self.assertFalse(Path(work, bug_outcome.OUTCOME_FILE).exists())
+        m.close.assert_not_called()
+
+
+class ProjectionTests(unittest.TestCase):
+    RECORD = {"outcome": "not_reproducible", "reason": "No crash on main with the given input.",
+              "evidence": PROOF.strip(), "files": ["evidence.md"]}
+
+    def row(self, **extra):
+        return base.mirror(status="closed", bug_report="yes", bug_outcome_closed="1",
+                           **bug_outcome.to_metadata(self.RECORD, "conv-7"), **extra)
+
+    def test_the_source_bead_is_noted_labelled_and_closed(self):
+        server, set_metadata, _, _ = base.BeadStatusTests.project(self, [self.row()])
+        names = [c[0] for c in server.method_calls if c[0] in ("note", "add_labels", "close", "release")]
+        self.assertEqual(names, ["note", "add_labels", "close"])
+        self.assertIn("python -m app", server.note.call_args.args[2])
+        server.add_labels.assert_called_once_with("vap", "vap-1", [bug_outcome.LABEL])
+        self.assertTrue(server.close.call_args.args[2].startswith("Not reproducible: No crash"))
+        set_metadata.assert_any_call("fleet-9", bead_closed=1)
+
+    def test_a_settled_close_is_not_written_twice(self):
+        server, _, _, _ = base.BeadStatusTests.project(self, [self.row(bead_closed=1)])
+        server.close.assert_not_called()
+        server.note.assert_not_called()
+
+    def test_the_label_does_not_keep_a_reopened_bead_from_the_fleet(self):
+        self.assertNotIn(bug_outcome.LABEL, scan.server_beads.EXCLUDED_LABELS)
+
+    def test_its_wip_refs_are_cleaned(self):
+        self.assertTrue(scan.bead_work_over(self.row()["metadata"]))
+        self.assertFalse(scan.bead_work_over(base.mirror(bug_report="yes")["metadata"]))
+
+
+class IntakeAndPromptTests(unittest.TestCase):
+    SETTINGS = {"verify_command": "python -m pytest -q", "integration_branch": "integration",
+                "beads": {"database": "vap"}, "e2e_command": "make e2e"}
+
+    def test_a_bug_bead_is_marked_at_intake(self):
+        for claimed, expected in (({"labels": ["bug"]}, "yes"), ({"issue_type": "bug"}, "yes"),
+                                  ({"labels": ["size:l"]}, "")):
+            with self.subTest(claimed=claimed), \
+                    patch.object(scan.beads, "create", return_value="fleet-9") as create, \
+                    patch("builtins.print"):
+                scan.queue_repo_bead("o/r", "vap", {"id": "vap-1", "title": "Fix X", **claimed}, "local", {})
+            self.assertEqual(create.call_args.kwargs["metadata"]["bug_report"], expected)
+
+    def test_a_requeued_bead_starts_without_the_old_outcome(self):
+        old = base.mirror(status="closed", bug_outcome="already_fixed", bug_outcome_closed="1", bead_closed=1)
+        with patch.object(scan.beads, "reopen_closed"), patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "set_description"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print"):
+            scan.queue_repo_bead("o/r", "vap", {"id": "vap-1", "title": "Fix X", "labels": ["bug"]}, "local",
+                                 {"bead-o/r#vap-1": old})
+        written = set_metadata.call_args.kwargs
+        for key in bug_outcome.CLEARED:
+            self.assertEqual(written[key], "")
+        self.assertEqual(written["bug_report"], "yes")
+
+    def spawn(self, issue, bead=None):
+        with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan, "repository_memories", return_value=""), \
+                patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                patch.object(scan, "start_isolated", return_value=base.worker()) as start:
+            scan.spawn("o/r", issue, "bot", "token", False, base="integration", tier="local", used={},
+                       bead=bead)
+        return start.call_args.args[1]
+
+    def test_a_bug_issue_is_told_to_reproduce_first(self):
+        prompt = self.spawn({"number": 4, "title": "t", "body": "b", "labels": [{"name": "bug"}]})
+        self.assertIn(f"{scan.ISOLATED_WORKDIR}/{bug_outcome.OUTCOME_FILE}", prompt)
+        self.assertIn("make e2e", prompt)
+
+    def test_a_bug_bead_is_told_to_reproduce_first(self):
+        prompt = self.spawn({"number": None, "bead": "vap-1", "title": "t", "body": "b"},
+                            base.mirror(bug_report="yes"))
+        self.assertIn(bug_outcome.OUTCOME_FILE, prompt)
+
+    def test_other_work_is_not(self):
+        self.assertNotIn(bug_outcome.OUTCOME_FILE,
+                         self.spawn({"number": 4, "title": "t", "body": "b", "labels": [{"name": "feature"}]}))
+        self.assertNotIn(bug_outcome.OUTCOME_FILE,
+                         self.spawn({"number": None, "bead": "vap-1", "title": "t", "body": "b"}, base.mirror()))
+
+
+class DispatchTests(unittest.TestCase):
+    """An issue's bug label is read from the live issue at launch and kept on its mirror."""
+
+    REPO = base.IssueSnapshotTests.REPO
+    BOT = base.IssueSnapshotTests.BOT
+    setUp = base.IssueSnapshotTests.setUp
+    fake_gitea = base.IssueSnapshotTests.fake_gitea
+    bead = base.IssueSnapshotTests.bead
+    dispatch = base.IssueSnapshotTests.dispatch
+    metadata_written = base.IssueSnapshotTests.metadata_written
+
+    def test_a_bug_issue_is_marked_at_launch(self):
+        self.live["labels"] = [{"name": "bug"}]
+        self.assertEqual(self.dispatch(self.bead()), 1)
+        self.assertEqual(self.metadata_written()["bug_report"], "yes")
+
+    def test_other_issues_are_not(self):
+        self.assertEqual(self.dispatch(self.bead()), 1)
+        self.assertEqual(self.metadata_written()["bug_report"], "")
+
+
+if __name__ == "__main__":
+    unittest.main()

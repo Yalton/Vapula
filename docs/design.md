@@ -490,7 +490,8 @@ local  --fails twice-->  frontier (Claude / Codex)
 ```
 
 Attempts are counted per tier (`MAX_ATTEMPTS_PER_TIER`, 2). A worker that
-ends without a usable candidate is a failed attempt; two on a tier move the bead to the next rung of its ladder.
+ends without a usable candidate is a failed attempt (a bug report the worker
+shows does not reproduce is not; see below); two on a tier move the bead to the next rung of its ladder.
 Failing at the top of the ladder stops the bead and marks it `agent-stuck` for
 a person. The usage threshold already stops escalation once a subscription
 window is spent. Failure is a better signal than a prediction, and it is free
@@ -515,6 +516,65 @@ good.
   bead is `agent-stuck` and the issue gets that label. The runbook's
   [Resuming a stuck bead](runbook.md#resuming-a-stuck-bead) says which holds a
   person can release by removing the label.
+
+### Bug reports: reproduce first (vap-ec0r.11)
+
+Work labelled `bug` (a Gitea issue's live label, a repo bead's label, or a
+bead of bd type `bug`; scoped names such as `type:bug` count) gets an extra
+prompt step: reproduce the bug against the checkout before changing code,
+end to end with the project's `e2e_command` where there is one, and record
+the attempt in `.fleet-evidence/evidence.md`. Repo beads are marked at
+intake (`bug_report` on the mirror); issues at launch.
+
+When the bug does not reproduce, the worker changes nothing and writes
+`.fleet-bug-outcome.json`:
+
+```json
+{"outcome": "already_fixed" | "not_reproducible",
+ "reason": "20-500 characters",
+ "evidence": [".fleet-evidence/evidence.md", "... up to 5 paths in .fleet-evidence/"]}
+```
+
+The file is untrusted worker output, handled like the other worker notes: a
+copy the repository tracks is project content and is ignored; otherwise it is
+read from the controller's clone without following a link, capped at 8 KiB,
+parsed against exactly these keys, and always removed so it is never
+committed. Evidence paths must name files the controller itself copies out of
+the worker's `.fleet-evidence/` (no links, special or oversized files), and
+`evidence.md` must hold at least 40 characters of reproduction. Its text only
+ever reaches Gitea through the same inert rendering as worker evidence.
+
+The controller acts on it only for a normal run of work labelled bug, not a
+maintenance issue, with no other change. Then it closes the work and counts
+no attempt toward the tier ladder or `agent-stuck`:
+
+- An issue gets a comment with the reason and the reproduction, the
+  `fleet:not-reproduced` label, and is closed. Its mirror closes.
+- A repo bead's mirror closes; `project_bead_status` notes the reason and
+  reproduction on the server bead, labels it `fleet:not-reproduced` and closes
+  it with the reason.
+
+The ordinary close path does the rest: the worker is stopped and revoked
+before any outcome is read, the closed mirror's checkout is pruned after the
+retention, and its hidden WIP refs are deleted (`bead_work_over`).
+
+Design calls:
+
+- **Close, don't hand to a human.** The owner's rule is that agents assume
+  and completed work lands; a human gate would make every stale bug cost the
+  owner a click. The close is cheap to undo: the label finds them, and
+  reopening a repo bead requeues it (the label is not in
+  `EXCLUDED_LABELS`). A reopened Gitea issue is not picked up again, since a
+  closed mirror stays closed; file a new issue to retry.
+- **Abuse costs an attempt.** A bad, unproven or misplaced outcome (work not
+  labelled bug, a CI or repair run, code changes beside it) is dropped and
+  logged; a run with nothing else to show is then an ordinary failed attempt.
+- **Two outcomes, one label.** `already_fixed` (the worker can name the
+  change) and `not_reproducible` differ in the comment only; the owner looks
+  for one label.
+- **Vapula engine threads are unchanged.** Their plan beads carry no bug
+  labels, and they already have a no-change outcome: `.fleet-bead.json`
+  `done_already`, which is not counted as a failure.
 
 ## Who may start work: trusted labelers
 

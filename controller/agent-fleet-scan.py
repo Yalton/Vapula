@@ -45,6 +45,7 @@ from pathlib import Path
 
 from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
+from fleet import bug_outcome
 from vapula import capacity, publication_review, review, worker_events
 from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
 
@@ -2484,8 +2485,10 @@ def merged_candidate_pull(metadata, token, pages=None):
 
 
 def bead_work_over(metadata):
-    """Whether a repo bead's work has merged or been handed to a human (vap-a2dx.10)."""
-    return bool(bead_source(metadata)) and (completed_by_merge(metadata) or bool(metadata.get("bead_give_up")))
+    """Whether a repo bead's work has merged, been handed to a human (vap-a2dx.10), or
+    closed because its bug did not reproduce (vap-ec0r.11)."""
+    return bool(bead_source(metadata)) and (completed_by_merge(metadata) or bool(metadata.get("bead_give_up"))
+                                            or bool(metadata.get("bug_outcome_closed")))
 
 
 def bead_finished_for_good(bead, metadata):
@@ -4591,6 +4594,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                            maintenance_target_id=(maintenance.target_from_issue(issue.get("body")) or {}).get("id", ""),
                            maintenance_target_component=(maintenance.target_from_issue(issue.get("body")) or {}).get("component", ""),
                            maintenance_ecosystem=ecosystem,
+                           bug_report="yes" if bug_work(issue, bead) else "",
                            attempt_kind="normal",
                            publication_state="prepared",
                            **(USAGE_WAIT_CLEARED if resume else {}))
@@ -4740,7 +4744,22 @@ FRESH_ATTEMPT_FIELDS = {
     "verify_infra_failures": 0, "candidate_commit": "", "publication_state": "",
     "merge_commit_sha": "", "bead_needs_owner": "", "needs_owner_question": "", "needs_owner_kept": "",
     "issue_assumptions": "", "bead_wip_cleaned": "", "bead_branches_cleaned": "", **HELD_FIELDS,
+    **bug_outcome.CLEARED,
     **{attempts_key(t): 0 for t in project.TIERS}}
+
+
+def bug_mark(claimed):
+    """"yes" for a claimed repo bead labelled bug (or of bd type bug), else ""."""
+    return "yes" if bug_outcome.is_bug(claimed.get("labels"), claimed.get("issue_type")) else ""
+
+
+def bug_work(issue, bead):
+    """Whether a launch is a bug report: a repo bead marked at intake, or an
+    issue whose live labels (read by work_task) include bug."""
+    metadata = (bead or {}).get("metadata") or {}
+    if bead_source(metadata):
+        return metadata.get("bug_report") == "yes"
+    return bug_outcome.is_bug(issue.get("labels"))
 
 
 def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=None):
@@ -4764,7 +4783,7 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=N
     if existing is None:
         mirror = beads.create(title, body=body, external_ref=ref, labels=labels, metadata={
             "repo": repo, "source_bead": claimed["id"], "source_database": database,
-            "issue_title": title, "bead_intake_at": now})
+            "issue_title": title, "bead_intake_at": now, "bug_report": bug_mark(claimed)})
         print(f"  {repo} {claimed['id']}: claimed from the beads server as {mirror} (tier {tier}{pinned})")
         return mirror
     if existing.get("status") != "closed":
@@ -4780,7 +4799,7 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=N
     beads.set_description(existing["id"], body)
     beads.set_metadata(existing["id"], phase="queued", issue_title=title, bead_intake_at=now,
                        bead_give_up="", bead_released="", bead_closed="", bead_noted_pr="",
-                       bead_noted_attempts=0, **FRESH_ATTEMPT_FIELDS)
+                       bead_noted_attempts=0, bug_report=bug_mark(claimed), **FRESH_ATTEMPT_FIELDS)
     print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier}{pinned})")
     return existing["id"]
 
@@ -5971,6 +5990,8 @@ def _bead_status_pending(mirror):
         return True
     if metadata.get("completion_pr"):
         return not metadata.get("bead_closed")  # a merge outranks any give-up
+    if metadata.get("bug_outcome_closed"):
+        return not metadata.get("bead_closed")
     return bool(metadata.get("bead_give_up") and not metadata.get("bead_released"))
 
 
@@ -6025,6 +6046,18 @@ def project_one_bead_status(mirror, token):
             server_beads.remove_labels(database, bead_id, list(BEAD_GIVE_UP_LABELS))
         beads.set_metadata(mirror["id"], bead_closed=1)
         print(f"  {repo} {bead_id}: closed on the beads server")
+        return
+    if (mirror.get("status") == "closed" and metadata.get("bug_outcome_closed")
+            and not metadata.get("completion_pr") and not metadata.get("bead_closed")):
+        record = bug_outcome.from_metadata(metadata, metadata.get("bug_outcome_run")) or {
+            "outcome": "not_reproducible", "reason": "no reason was recorded", "evidence": "", "files": []}
+        if not metadata.get("bug_outcome_noted"):
+            server_beads.note(database, bead_id, bug_outcome.note(record))
+            beads.set_metadata(mirror["id"], bug_outcome_noted="1")
+        server_beads.add_labels(database, bead_id, [bug_outcome.LABEL])
+        server_beads.close(database, bead_id, bug_outcome.close_reason(record))
+        beads.set_metadata(mirror["id"], bead_closed=1)
+        print(f"  {repo} {bead_id}: closed on the beads server, bug {bug_outcome.OUTCOMES[record['outcome']]}")
         return
     if (metadata.get("bead_give_up") and not metadata.get("bead_released")
             and not metadata.get("completion_pr")):
@@ -6431,6 +6464,79 @@ def take_worker_notes(bead, metadata, candidate, workspace, normal, review_field
     return recovery.inspect_trusted(trusted), metadata
 
 
+# A bug report whose worker found the bug already gone (vap-ec0r.11): closed
+# without a pull request, labelled for the owner, never a failed attempt.
+PHASE_NOT_REPRODUCED = "not-reproduced"
+
+
+def bug_outcome_allowed(metadata):
+    """Only a normal run on work labelled bug may close it without a change."""
+    return (metadata.get("attempt_kind") == "normal" and metadata.get("bug_report") == "yes"
+            and metadata.get("maintenance_issue") != "yes")
+
+
+def take_bug_outcome(bead, metadata, candidate, workspace):
+    """Take the worker's bug outcome file out of an imported candidate.
+
+    As with the other notes, only a file the repository does not track at the
+    starting commit is the worker's, and it never reaches a commit. It is acted
+    on only when bug_outcome_allowed, nothing else changed, and the evidence
+    the controller copies from the worker's .fleet-evidence/ shows the
+    reproduction attempt; otherwise it is dropped and the run is judged as if
+    it were never written, so an unchanged run still counts as a failed
+    attempt. The record is saved on the mirror before the file is removed.
+    Returns the re-inspected candidate and the updated metadata.
+    """
+    if candidate is None:
+        return None, metadata
+    trusted = Path(candidate.workspace)
+    name = bug_outcome.OUTCOME_FILE
+    if (not ((trusted / name).exists() or (trusted / name).is_symlink())
+            or recovery.tracked(trusted, metadata["starting_sha"], name)):
+        return candidate, metadata
+    run = metadata.get(active_conversation_key(metadata)) or "run"
+    staged = subprocess.run(["git", "-C", str(trusted), "diff", "--cached", "--name-only", "--no-renames", "-z"],
+                            capture_output=True, text=True, check=True).stdout.split("\0")
+    try:
+        if not bug_outcome_allowed(metadata):
+            raise ValueError("only a normal run on work labelled bug may report one")
+        if any(path and path != name for path in staged):
+            raise ValueError("it came with code changes, which go ahead as usual")
+        record = bug_outcome.proven(bug_outcome.parse(bug_outcome.read(trusted) or b""), workspace)
+    except ValueError as exc:
+        print(f"  {work_name(metadata)}: ignored its bug outcome ({exc})", file=sys.stderr)
+    else:
+        fields = bug_outcome.to_metadata(record, run)
+        beads.set_metadata(bead["id"], **fields)
+        metadata = {**metadata, **fields}
+    publication_review.remove_note(trusted, name)
+    publication_review.remove_note(workspace, name)
+    return recovery.inspect_trusted(trusted), metadata
+
+
+def settle_bug_outcome(bead, metadata, record, token):
+    """Close work whose bug did not reproduce, with the worker's reason and evidence.
+
+    An issue gets a comment, the bug_outcome.LABEL label and is closed; a repo
+    bead is noted, labelled and closed by project_bead_status once the mirror
+    closes. Either way the owner can reopen it. Safe to replay: the comment is
+    posted once, labelling and closing are idempotent.
+    """
+    if not bead_source(metadata):
+        repo, number = metadata["repo"], metadata["issue"]
+        if not metadata.get("bug_outcome_reported"):
+            gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
+                  {"body": bug_outcome.comment(record)})
+            beads.set_metadata(bead["id"], bug_outcome_reported="1")
+        label = maintenance._label(gitea, repo, token, bug_outcome.LABEL, bug_outcome.LABEL_COLOR,
+                                   bug_outcome.LABEL_DESCRIPTION)
+        gitea(f"/repos/{repo}/issues/{number}/labels", token, "POST", {"labels": [label]})
+        gitea(f"/repos/{repo}/issues/{number}", token, "PATCH", {"state": "closed"})
+    set_phase(bead, PHASE_NOT_REPRODUCED, bug_outcome_closed="1")
+    beads.close(bead["id"])
+    print(f"  {work_name(metadata)}: bug {bug_outcome.OUTCOMES[record['outcome']]}; closed without a change")
+
+
 def keep_needs_owner_aside(bead, workspace, run):
     """Move the only copy of unpushed needs-owner work out of the bead's checkout
     path, which a requeued run would reset; say where it is."""
@@ -6662,6 +6768,13 @@ def _finalize_terminal_candidate(bead, token):
             hand_to_owner(bead, metadata, candidate, token)
             note_view_result(worker.container, "The agent needs the owner; the work was kept "
                              "unmerged and the bead handed back.", failed=True)
+            return True
+        candidate, metadata = take_bug_outcome(bead, metadata, candidate, workspace)
+        record = bug_outcome.from_metadata(metadata, metadata.get(active_conversation_key(metadata)) or "run")
+        if not candidate and record and bug_outcome_allowed(metadata):
+            settle_bug_outcome(bead, metadata, record, token)
+            note_view_result(worker.container, f"Bug {bug_outcome.OUTCOMES[record['outcome']]}; "
+                             "closed without a change.")
             return True
         if not candidate:
             if outcome and normal:
@@ -8154,6 +8267,8 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         memory_step=memory_step, module_step=module_prompt(modules),
         maintenance_step=maintenance_step(issue.get("body"), (bead or {}).get("metadata")),
     )
+    if bug_work(issue, bead):
+        prompt += bug_outcome.prompt_step(ISOLATED_WORKDIR, settings.get("e2e_command"))
     if dry_run:
         label = f"{repo} {bead_id}" if bead_id else f"{repo}#{number}"
         print(f"    would spawn agent for {label} in {workdir}")
