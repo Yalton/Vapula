@@ -307,6 +307,12 @@ class McpTests(unittest.TestCase):
                          ("goal", "make check", 2))
         self.assertIn("stop_command", self.refused("submit_job", kind="goal", contact="local", repo="yalt/lab",
                                                    task="y", goal={"stop_command": ""}))
+        self.assertIn("keep", self.refused("submit_job", kind="goal", contact="local", repo="yalt/lab",
+                                           task="z", goal={**goal, "keep": "worst"}))
+        job = self.tool("submit_job", kind="goal", contact="local", repo="yalt/lab", task="w",
+                        goal={"metric_command": "./bench", "target": 1, "direction": "min",
+                              "keep": "best"})["structuredContent"]["job"]
+        self.assertEqual(job["goal"]["keep"], "best")
 
     def test_submit_merge_review_needs_team_and_scope(self):
         self.app.settings_path = Path(self.dir.name) / "fleet.json"

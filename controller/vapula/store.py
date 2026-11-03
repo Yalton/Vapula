@@ -1472,12 +1472,14 @@ class Store:
                           (thread_id, series))
 
     def goal_tokens_charged(self, thread_id, series):
-        """Frontier tokens a goal series' iteration workers spent: what the broker reported at revoke,
-        or the whole grant when it never did. Reviewers (role set) are not iterations."""
+        """Frontier tokens a goal series spent: its iteration workers' and its publication reviewer's
+        and repair's (vap-me3k), each what the broker reported at revoke, or the whole grant when it
+        never did. A local worker has no grant and reports nothing, so it is charged 0."""
         with closing(self._connect()) as db:
             row = db.execute("SELECT COALESCE(SUM(CASE WHEN tokens_spent >= 0 THEN tokens_spent"
                              " ELSE token_budget END), 0) FROM attempts WHERE thread_id = ? AND series = ?"
-                             " AND role = '' AND bead_seq >= 1", (thread_id, series)).fetchone()
+                             " AND role IN ('', 'publication-review', 'publication-repair') AND bead_seq >= 1",
+                             (thread_id, series)).fetchone()
         return int(row[0])
 
     def plan(self, thread_id, series):

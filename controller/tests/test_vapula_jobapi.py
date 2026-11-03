@@ -332,6 +332,7 @@ class JobApiTests(unittest.TestCase):
                    may_create_repo=True),))
         self.app.cfg = self.cfg
         for extra, field in (({"goal": None}, "goal"), ({"goal": {"stop_command": ""}}, "stop_command"),
+                             ({"goal": {**goal, "keep": "worst"}}, "keep"),
                              ({"past_usage_gate": "on"}, "past_usage_gate")):
             with self.subTest(extra=extra):
                 status, answer, _ = self.submit(**{"kind": "goal", "goal": goal, **extra})

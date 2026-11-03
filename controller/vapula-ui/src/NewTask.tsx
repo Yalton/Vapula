@@ -6,8 +6,8 @@ const FIELD = "h-11 w-full rounded-xl border border-white/10 bg-(--surface-input
 const LABEL = "mb-2 block text-sm font-medium text-slate-200";
 
 type GoalForm = { on: boolean; mode: "check" | "metric"; command: string; target: string; direction: "min" | "max";
-  iterations: string; minutes: string; tokens: string };
-const NO_GOAL: GoalForm = { on: false, mode: "check", command: "", target: "", direction: "min", iterations: "5", minutes: "480", tokens: "3000000" };
+  keep: "all" | "best"; iterations: string; minutes: string; tokens: string };
+const NO_GOAL: GoalForm = { on: false, mode: "check", command: "", target: "", direction: "min", keep: "all", iterations: "5", minutes: "480", tokens: "3000000" };
 
 /** The goal the form describes; the server checks the ranges (vapula.goals.parse) and names a bad field. */
 function goalInput(form: GoalForm): GoalInput | undefined {
@@ -16,7 +16,7 @@ function goalInput(form: GoalForm): GoalInput | undefined {
   return form.mode === "check" ? { stop_command: form.command, ...caps }
     // A blank target stays unset, so the server names the missing field instead of reading 0.
     : { metric_command: form.command, target: form.target.trim() === "" ? undefined : Number(form.target),
-      direction: form.direction, ...caps };
+      direction: form.direction, keep: form.keep, ...caps };
 }
 
 /** Goal job fields: keep running iterations on one branch until a check passes or a cap is reached. */
@@ -44,6 +44,12 @@ function GoalFields({ form, onChange }: { form: GoalForm; onChange: (form: GoalF
             <option value="min">at most the target</option>
             <option value="max">at least the target</option>
           </select></div>
+        <div className="col-span-2"><label htmlFor="goal-keep" className={LABEL}>Iterations that make the metric worse</label>
+          <select id="goal-keep" value={form.keep} onChange={(e) => set({ keep: e.target.value as GoalForm["keep"] })} className={FIELD}>
+            <option value="all">commit them anyway</option>
+            <option value="best">discard them</option>
+          </select>
+          <p className="mt-1.5 text-xs text-slate-500">Discarded iterations are measured but never committed; the next one starts from the best so far.</p></div>
       </div>}
       <div className="grid grid-cols-3 gap-3">
         <div><label htmlFor="goal-iterations" className={LABEL}>Iterations</label>

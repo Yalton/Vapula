@@ -855,6 +855,19 @@ then opens one pull request listing every iteration.
 Iterations land in the controller's thread repository, the one beaded chats use, so Stop,
 Release, Hand off and the publish path work unchanged.
 
+**Baseline.** Before iteration 1 the engine runs the goal's check once on the thread
+repository's head (the base) and stores it as iteration 0, outcome `baseline`, with that head's
+sha. It is not an iteration: no cap but the wall clock counts it, and its row's creation starts
+the wall clock, so the check's time counts. Iteration 1's prompt carries it (the best metric
+starts there and its output is the last check's) and the pull request table shows it as
+`0 (baseline)`, so a metric goal's improvement is visible. When the baseline already meets the
+goal, the job ends at once with no worker and no pull request: state `merged` (Vapula's only
+successful end state; managed help ends the same way without a pull request), `goal_outcome`
+`already met`, and a thread message saying so. The job API and MCP report no branch for
+it, because nothing was ever pushed. The check only reads the base, so a restart that
+forgets a running baseline check simply runs it again; the row keeps its first creation time.
+Series that started before baselines existed go on without one.
+
 **Iteration context.** Each iteration is a fresh worker on the latest committed iteration. Its
 prompt carries a controller-written log (each earlier iteration's outcome, commit, check result
 and metric, the best metric so far), the last 2,000 characters of the last check's output, and
@@ -864,8 +877,21 @@ a restart rebuilds the prompt from the store.
 **A failing check does not block a commit.** The check is the goal, not a gate. An iteration that
 passes the project's `verify_command` is committed and pushed to the job's branch even when the
 check fails; the next iteration is told what the check printed. A metric that got worse is still
-committed and flagged. An iteration that fails verification or changes nothing is not committed
-but counts; three such in a row end the loop as stuck.
+committed and flagged, unless the goal says `keep: "best"`. An iteration that fails verification
+or changes nothing is not committed but counts; three such in a row end the loop as stuck.
+
+**`keep: "best"`** (vap-9es5; default `"all"`, the behavior above). For a metric goal, an
+iteration whose metric is worse than the best so far (the baseline counts), or that printed no
+metric once one was measured, is discarded instead of committed. The decision is made after
+verification and the check, before the commit, so nothing needs resetting: the candidate is
+never committed or pushed and the thread repository stays at the last kept commit, where the
+next iteration starts. The iteration is recorded with outcome `discarded`, its check result and
+metric, and shown as such in the prompt log and the pull request table. It counts as an
+iteration and, like an uncommitted one, toward stuck. An equal metric is kept. The check
+result, with the decision and the attempt id, is saved before acting on it, so a restart repeats
+the decision without checking again. Stop goals have no metric to compare and keep every
+iteration whatever `keep` says. Rebasing the pull request onto the best iteration afterwards was
+the alternative; it would rewrite commits already pushed to the job's branch.
 
 **The check runs isolated.** The stop or metric command comes from the submitter but runs against
 code the worker wrote, so it runs like `verify_command`: `fleet.isolation.verify`, a fresh
@@ -880,13 +906,33 @@ a goal pull request (it carries the owner-merge marker), and the owner reviews i
 the result.
 
 **Caps are hard.** Before each launch the engine checks the iteration count, the wall clock (from
-the first iteration's launch, including usage-gate waits) and the tokens charged. Each frontier
+the baseline check's start, including usage-gate waits) and the tokens charged. Each frontier
 grant is held to the tokens and time left, so the broker refuses requests past them. A worker
 still running when the wall clock runs out is stopped and not committed; verification and the
-check get at most the time left, and none starts once it is spent. An iteration is charged the
+check get at most the time left, and none starts once it is spent; that includes the baseline
+check, so a baseline whose verifier keeps erroring ends the job as not met at the wall clock. An iteration is charged the
 input plus output tokens the broker reports at revoke, or its whole grant when there is no report
-(a failed launch included). Local iterations, the publication reviewer and repairs are not
-charged.
+(a failed launch included).
+
+**Review spend is goal spend.** The publication reviewer and its one repair run on the builder's
+provider after the loop ends, and on a frontier provider they are charged to the same budget
+(vap-me3k): their grant is what is left, and they are charged as an iteration is. So that a
+review is not starved, the iterations leave a review reserve: 150,000 tokens (about one
+read-only frontier review; a planner, which also only reads, gets 200,000), held to a quarter of
+budgets under 600,000. Each iteration's grant excludes the reserve, and the loop ends once less
+than the 20,000-token floor plus the reserve is left. When less than the reserve is left at
+publication (a whole-grant charge or overspend took it), no reviewer starts: the pull request
+carries a "Fresh-context review" section saying it was skipped and why, and the owner reviews it
+before merging, which a goal pull request needs anyway because Vapula never merges one. The same
+section replaces a stall when a reviewer ended unfinished and left less than the reserve, since
+a Retry would only start another reviewer the budget cannot pay for. A repair the budget cannot
+pay for is skipped the same way and the section shows the reviewer's verdict with "Repair:
+skipped". When a repair changed the commit and the re-review cannot be paid for, the section
+keeps the first round's verdict and findings for the commit it reviewed and says the re-review
+was skipped. The "charged" figure in the pull request's goal section
+is the loop's, written before the review. Local workers (iterations, reviewer, repair) have no
+broker grant and report no spend, so they are charged 0: a local model costs the subscription
+nothing, and the iteration and wall-clock caps still bound a local loop.
 
 **Usage gate.** A goal job's `past_gate` is fixed at `off`, so no iteration runs a subscription
 past the usage threshold. A gate pause waits in `usage-wait` and resumes the same iteration,
