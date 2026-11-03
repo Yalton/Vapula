@@ -474,3 +474,52 @@ test("releasing a plan whose first write began says its beads are closed", async
   await cards.nth(0).getByRole("button", { name: "Release project" }).click();
   expect(asked[0]).toContain("closed as dropped");
 });
+
+test("beads waiting for approval outside any plan are approved or dismissed", async ({ page }) => {
+  const theme = (id: string, title: string) => ({ id, title, priority: 3, status: "open", issue_type: "task",
+    labels: ["review-theme", "plan:pending"] });
+  let pending = [theme("w-7", "Wrap long lines"), theme("w-8", "Name magic numbers"), theme("w-9", "Flaky retry")];
+  const calls: string[] = [];
+  const asked: string[] = [];
+  page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.accept(); });
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: { ...VIEW, pending_approval: pending },
+    enroll: { prefix: "watchtower", database: "watch", command: "beads-enroll watchtower", fleet_json: { beads: { database: "watch" } } } } }));
+  await page.route(/\/api\/projects\/pending\/(approve|dismiss)$/, (route) => {
+    const action = route.request().url().endsWith("approve") ? "approve" : "dismiss";
+    const body = route.request().postDataJSON() as { repo: string; bead: string };
+    calls.push(`${action} ${body.repo} ${body.bead}`);
+    if (body.bead === "w-9") return route.fulfill({ status: 502, json: { error: "bd failed: server unreachable" } });
+    pending = pending.filter((b) => b.id !== body.bead);
+    return route.fulfill({ json: { bead: body.bead, state: action === "approve" ? "approved" : "dismissed" } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const list = page.getByTestId("pending-approval");
+  await expect(list.getByRole("heading")).toHaveText("Waiting for approval (3)");
+  await expect(list).toContainText("Wrap long lines");
+  await expect(list).toContainText("review-theme");
+  await list.getByRole("button", { name: "Approve w-7" }).click();
+  await expect(list.getByRole("heading")).toHaveText("Waiting for approval (2)");
+  expect(asked).toEqual([]);  // approving needs no confirm
+  await list.getByRole("button", { name: "Dismiss w-8" }).click();
+  expect(asked[0]).toContain("closes w-8");
+  await expect(list.getByRole("heading")).toHaveText("Waiting for approval (1)");
+  // A beads server error is said on the list; the bead stays.
+  await list.getByRole("button", { name: "Approve w-9" }).click();
+  await expect(list.getByRole("alert")).toHaveText("bd failed: server unreachable");
+  await expect(list).toContainText("Flaky retry");
+  expect(calls).toEqual(["approve yalt/watchtower w-7", "dismiss yalt/watchtower w-8", "approve yalt/watchtower w-9"]);
+});
+
+test("no list is drawn when nothing waits for approval", async ({ page }) => {
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: { ...VIEW, pending_approval: [] },
+    enroll: { prefix: "watchtower", database: "watch", command: null, fleet_json: null } } }));
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await expect(page.getByTestId("project-state")).toContainText("Running");
+  await expect(page.getByTestId("pending-approval")).toHaveCount(0);
+});

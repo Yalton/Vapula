@@ -199,7 +199,7 @@ A bead labelled both `agent:<id>` and `team:<name>` is handed to a human rather 
 
 Labels that apply whatever the intake mode:
 
-- `plan:pending`: filed by a planning chat and not started yet. The fleet never claims it until the label is removed.
+- `plan:pending`: filed by a planning chat, or as a review theme, and not started yet. The fleet never claims it until the label is removed: by approving the plan, or, for a bead no planning chat owns, with Approve under "Waiting for approval" on Vapula's Projects page (Dismiss there closes it as "dismissed by owner").
 - `fleet:held`: the owner held the bead back. The fleet never claims it until the label is removed.
 - `usage:past-gate` and `usage:gated`: this project's override of the pinned agent's own `past_usage_gate` setting, on a bead or on an epic above it. They matter only for beads pinned with `agent:<id>` to a frontier agent. `usage:past-gate` lets that agent work the project's beads past the fleet usage gate (70%), up to the vendor limit, and never past 100%. `usage:gated` holds them at the gate even when the agent is allowed past it. The label on the bead itself, or on the nearest epic above it, wins. A bead that carries both counts as `usage:gated`, and the scan journal says so. The fleet reads the label when it claims the bead and copies it onto its queue entry as `usage:past-gate:<id>` or `usage:gated:<id>`. While any frontier agent is over the gate, each scan reads the label again for the beads still waiting in the queue, including runs paused at a usage limit, so a change reaches them before they are started or resumed. A run already in progress keeps the label it started with.
 

@@ -53,7 +53,10 @@ export type ProjectEpic = {
 export type ProjectView = {
   state: ProjectRunState; usage_wait_until: string | null; epics: ProjectEpic[]; beads: ProjectBead[];
   agents: string[]; needs_owner: ProjectBead[]; assumptions: ProjectBead[];
+  /** Open plan:pending beads no planning chat owns (review themes): the owner approves or dismisses each. */
+  pending_approval?: PendingBead[];
 };
+export type PendingBead = { id: string; title: string; priority: number | null; status: string; issue_type: string; labels: string[] };
 /** inherit: the agent's own past_usage_gate setting; on/off: this project's override (usage labels on its epics). */
 export type ProjectUsageGate = "inherit" | "on" | "off";
 /** A project: the owner's choices, stored by Vapula. labels says whether its labels reached the epics. */
@@ -308,6 +311,9 @@ export const api = {
     { method: "POST", body: "{}" }),
   reviseProject: (id: string, text: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/revise`,
     { method: "POST", body: JSON.stringify({ text }) }),
+  /** approve: plan:pending comes off and the fleet may take it; dismiss: the bead is closed "dismissed by owner". */
+  pendingBead: (action: "approve" | "dismiss", repo: string, bead: string) => call<{ bead: string; state: string }>(
+    `/api/projects/pending/${action}`, { method: "POST", body: JSON.stringify({ repo, bead }) }),
   retryProjectLabels: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/labels`,
     { method: "POST", body: "{}" }),
   setProjectUsageGate: (id: string, value: ProjectUsageGate) => call<{ project: Project }>(
