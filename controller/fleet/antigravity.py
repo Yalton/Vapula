@@ -51,7 +51,9 @@ COPIES = Path(os.environ.get("FLEET_ANTIGRAVITY_COPIES", str(Path.home() / "agen
 BINARY = os.environ.get("FLEET_AGY_BIN", str(Path.home() / "agent-fleet" / "bin" / "agy"))
 POLL_TIMEOUT = int(os.environ.get("FLEET_AGY_USAGE_TIMEOUT", "45"))
 # Comma-separated model-name fragments whose quota buckets gate Antigravity work; empty: every
-# bucket, so one exhausted bucket gates all of it (conservative).
+# bucket, so one exhausted bucket gates all of it (conservative). A fragment matches a bucket's
+# name or its quota group's name and model list: "flash" watches the "Gemini Models" group
+# (Gemini Flash, Gemini Pro) and not the separate Gemini 4 Argon bucket.
 QUOTA_MODELS = tuple(part.strip().lower() for part in os.environ.get("FLEET_ANTIGRAVITY_QUOTA_MODELS", "").split(",")
                      if part.strip())
 # Antigravity workers allowed at once (a provider cap, separate from the fleet's worker limit).
@@ -142,7 +144,31 @@ def usage_window(home: Path | None = None, *, run=None, now=None, binary=None, t
     if code != 0:
         tail = subscription.redact((err or out or "").strip())[-300:]
         raise subscription.PollError(f"agy /usage exited {code}: {tail}")
-    return parse_usage(out, now, models=QUOTA_MODELS if models is None else models)
+    window = parse_usage(out, now, models=QUOTA_MODELS if models is None else models)
+    # Overage spends only an AI credit balance. With none, a run past the plan quota has nothing
+    # to charge, whatever useG1Credits does; so any balance keeps Antigravity gated.
+    argv = [binary or BINARY, "-p", "/credits", "--output-format", "json", "--settings", json.dumps(NO_CREDITS)]
+    with _locked(home, exclusive=True):
+        code, out, err = run(argv, poll_env(home), str(home), timeout or POLL_TIMEOUT)
+    if code != 0:
+        tail = subscription.redact((err or out or "").strip())[-300:]
+        raise subscription.PollError(f"agy /credits exited {code}: {tail}")
+    credits = parse_credits(out)
+    if credits > 0:
+        raise subscription.PollError(
+            f"the Google account holds {credits:g} AI credits; Antigravity stays off so overage cannot spend them")
+    window["credits"] = credits
+    return window
+
+
+def parse_credits(text) -> float:
+    """The AI credit balance from `agy -p /credits --output-format json`, or raise PollError."""
+    for document in _json_documents(text):
+        data = ((document.get("command") or {}).get("data") or {}) if isinstance(document, dict) else {}
+        value = data.get("remaining_credits", data.get("remainingCredits"))
+        if subscription_number(value) and value >= 0:
+            return float(value)
+    raise subscription.PollError("invalid credits response: no remaining_credits in agy /credits output")
 
 
 def _json_documents(text):
@@ -198,17 +224,31 @@ def _name(entry, index):
     return f"bucket-{index}"
 
 
-def _buckets(value, found):
+def _buckets(value, found, group=None):
+    """Every quota bucket in *value* as (bucket, group), group being the enclosing quota group.
+
+    agy 1.4.12 groups its buckets: {"name": "Gemini Models", "description": "Models within
+    this group: Gemini Flash, Gemini Pro", "buckets": [...]}, and bucket names such as
+    "Weekly Limit Remaining" repeat across groups, so a bucket is known by its group too.
+    """
     if isinstance(value, dict):
         if _fraction(value) is not None:
-            found.append(value)
+            found.append((value, group))
+        if isinstance(value.get("buckets"), list) and isinstance(value.get("name"), str):
+            group = value
         for nested in value.values():
             if isinstance(nested, (dict, list)):
-                _buckets(nested, found)
+                _buckets(nested, found, group)
     elif isinstance(value, list):
         for nested in value:
-            _buckets(nested, found)
+            _buckets(nested, found, group)
     return found
+
+
+def _group_text(group) -> str:
+    if not group:
+        return ""
+    return " ".join(str(group.get(key) or "") for key in ("name", "description"))
 
 
 def parse_usage(text, now, *, models=()):
@@ -225,11 +265,15 @@ def parse_usage(text, now, *, models=()):
         raise subscription.PollError("invalid usage response: no quota buckets in agy /usage output")
     measured = {}
     worst = None
-    for index, entry in enumerate(buckets):
+    for index, (entry, group) in enumerate(buckets):
         name = _name(entry, index)
+        if group:
+            name = f"{group['name']}: {name}"
         used = round(100.0 * (1.0 - _fraction(entry)), 6)
         measured[name] = used
-        if models and not any(part in name.lower() for part in models):
+        # A watched model matches its bucket's name or its group's name and model list.
+        watched = f"{name} {_group_text(group)}".lower()
+        if models and not any(part in watched for part in models):
             continue
         reset = _reset(entry, now)
         if worst is None or used > worst[0] or (used == worst[0] and (reset or 0) > (worst[1] or 0)):

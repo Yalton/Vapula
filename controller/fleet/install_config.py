@@ -72,6 +72,8 @@ KEYS = {
     "FLEET_BEELZE_TUNNEL_HOST": ("", "ssh host of the Beelze MCP tunnel; empty for none"),
     "VAPULA_EXPOSURE": ("local", "browser exposure: local or proxy (legacy-lan only for existing installs)"),
     "VAPULA_PUBLIC_ORIGIN": ("", "HTTPS origin, such as https://vapula.example.net, for proxy exposure"),
+    "FLEET_ANTIGRAVITY_QUOTA_MODELS": ("", "comma-separated model names whose Antigravity quota gates its work, "
+                                           "such as flash; empty for every quota bucket"),
     "FLEET_DOCKER_PRUNE_BUILD_CACHE": ("", "yes to prune the host's whole Docker build cache after each worker "
                                            "image build (only where Docker serves the fleet alone); empty to "
                                            "leave it"),
@@ -192,6 +194,9 @@ def _check(key, value):
         return None if MODEL.fullmatch(value) else "must be a model ID"
     if key in ("BEADS_SERVER_HOST", "FLEET_BEELZE_TUNNEL_HOST"):
         return None if _ipv4(value) or HOSTNAME.fullmatch(value) else "must be an IPv4 address or hostname"
+    if key == "FLEET_ANTIGRAVITY_QUOTA_MODELS":
+        return None if re.fullmatch(r"[a-z0-9.-]+(,[a-z0-9.-]+)*", value) else \
+            "must be comma-separated lowercase model names, such as flash"
     if key == "FLEET_DOCKER_PRUNE_BUILD_CACHE":
         return None if value == "yes" else "must be yes, or empty to leave the build cache"
     if key == "VAPULA_EXPOSURE":
