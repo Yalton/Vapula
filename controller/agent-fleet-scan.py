@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 from fleet import bug_outcome
 from vapula import capacity, publication_review, review, worker_events
@@ -70,6 +70,8 @@ LABEL = "agent"
 SCANNER_WORKSPACE_RETENTION = timedelta(days=7)
 WORKSPACE_PRUNE_PER_PASS = 10  # a backlog takes several scans; each removal walks a whole tree
 WORKSPACE_PRUNE_MARGIN_SECONDS = 120  # stop pruning this close to the scan deadline
+# Review-theme mining may wait up to a minute on the local model plus Gitea reads.
+REVIEW_THEMES_MARGIN_SECONDS = 180
 # Vapula's own org: its repositories land on main without review, so
 # they are never fleet work even when the scanner's token can see them.
 VAPULA_ORG = os.environ.get("VAPULA_ORG", "fleet")
@@ -9385,6 +9387,18 @@ def _main():
             prune_finished_workspaces()
         except Exception as exc:  # noqa: BLE001 - cleanup must not fail the scan
             print(f"workspace prune skipped ({one_line(exc, token)})", file=sys.stderr)
+    # Recurring owner review comments become lint/CI beads (vap-ec0r.7): one
+    # repository a scan, each at most daily, after everything else is settled.
+    if (not args.dry_run and (_deadline["fires"] is None
+                              or _deadline["fires"] - time.monotonic() >= REVIEW_THEMES_MARGIN_SECONDS)):
+        phase("review-themes")
+        try:
+            review_mining.scan(repos, bot=bot, token=token, gitea=gitea, state_dir=STATE_DIR,
+                               database_for=lambda repo: project.beads_database(project_settings(repo, token)),
+                               attached=server_beads.attached, reachable=server_beads.reachable,
+                               log=lambda line: print(one_line(line, token)))
+        except Exception as exc:  # noqa: BLE001 - never fails a scan; it already logs its own failures
+            print(f"review themes skipped ({one_line(exc, token)})", file=sys.stderr)
     return 1 if queue_failed or maintenance_failed else 0
 
 

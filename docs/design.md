@@ -365,6 +365,64 @@ the team review pull request (integration into the default branch), whose
 head moves with every other fleet merge into integration, so the comparison
 above does not hold for it; its pieces are recorded individually.
 
+## Review themes
+
+A review comment the owner keeps writing on the fleet's pull requests is a
+rule only a human enforces. The scanner turns each recurring one into a bead
+in that repository: "Add a lint or CI check for <pattern>", with the quoted
+comments and their pull requests (`controller/fleet/review_mining.py`,
+vap-ec0r.7). It only reads Gitea and files beads; it never edits code.
+
+**Where it runs: the last scan phase, rate limited, not a separate timer.**
+It needs the scanner's Gitea token, bot login, `.fleet.json` reader and beads
+server access, all of which a second unit would duplicate. To keep ordinary
+scans fast it mines one repository per scan, each at most once a day, and
+only when the scan has at least 180 seconds left before its deadline. When
+each repository is next due is kept in `review-mining.json` in the scanner's
+state directory; a lost file only means every repository is due again.
+Failure (Gitea, the beads server, a `.fleet.json` that cannot be read) is
+logged and that repository retried an hour later, while the others keep their
+turn; nothing here fails a scan. An unreachable beads server skips the phase.
+
+**Scope: enrolled repositories only.** A repository is mined only when its
+`.fleet.json` names a beads database on the shared server; others are checked
+again a day later. Only pull requests the fleet opened count (the bot, plus
+any logins in `FLEET_REVIEW_PULL_AUTHORS`, e.g. Vapula's own Gitea account),
+the 30 most recently updated, and only the repository owner's review bodies
+and review line comments on them: not the fleet's, not other reviewers', not
+plain conversation comments. At most 80 Gitea requests per repository.
+
+**Grouping: the local model first, a phrase heuristic as the fallback.** The
+comments (at most 60, each trimmed to 300 characters) go to the local model
+at `FLEET_OPENCODE_BASE_URL` (the llama.cpp server on llmhost; model
+`FLEET_OPENCODE_MODEL`), which answers JSON themes naming the comment ids it
+groups; ids it invents are dropped. A paid host or the subscription broker is
+refused as an endpoint, so this never spends money. When no local endpoint is
+configured, every model slot is busy (llama-server's `/slots`, so mining never
+queues behind workers), or the model fails or answers nonsense, a
+deterministic heuristic groups instead: the content-word phrase (two words,
+or one of five letters or more) shared by the most pull requests, repeatedly.
+A theme needs comments on at least three distinct pull requests.
+
+**Never twice.** Each bead carries `review_theme` (its key, `model:<slug>` or
+`phrase:<slug>`), `review_repo`, `review_method` and `review_comments` (the
+comment ids it grouped) in its metadata, the label `review-theme`, and the
+external ref `review-theme:<repo>:<key>`. Before grouping, every bead with
+that label, open or closed, is read from the repository's database: their
+comments are left out, and a theme whose slug matches one already filed is
+skipped. Since covered comments never seed another theme, a theme the model
+names differently on another day needs three new pull requests' worth of
+comments to be filed again; that is the owner still repeating it, which is
+worth a second look. At most three beads are filed per run.
+
+**Filed for the owner, not straight to the fleet.** Beads carry
+`plan:pending`, so the fleet does not claim them until the owner takes the
+label off (`bd label remove <id> plan:pending`); they belong to no planning
+chat, so the Projects page's plan approval does not cover them. Owner text is quoted as single
+neutral lines (no fences, tags or control characters) and passed to bd as an
+argv list and stdin, never through a shell. The description ends with a test
+command placeholder for whoever takes it to fill in.
+
 ## Concurrency is bounded by the backend, not the design
 
 **A local model server serves a fixed number of requests at once.** A
