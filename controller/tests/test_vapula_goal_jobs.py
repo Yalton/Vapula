@@ -396,6 +396,39 @@ class TokenBudgetTests(GoalFixture, unittest.TestCase):
         self.assertEqual(self.store.current_attempt(self.tid)["token_budget"], 100_000 - 15)
         self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 100_000)
 
+    def test_a_usage_limit_pause_mid_iteration_is_charged_and_resumes_the_same_iteration(self):
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 30_000, "output_tokens": 0}
+        self.iterate({"tests/test_a.py": PASSING})
+        paused = self.launch()
+        self.assertEqual((paused["bead_seq"], paused["token_budget"]), (2, 70_000))
+        (Path(paused["workspace"]) / "half.txt").write_text("half done\n")
+        self.store.add_events(self.tid, [{"id": "quota-2", "type": "error", "error": "You've hit your usage limit"}],
+                              bead_seq=2)
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 15_000, "output_tokens": 5_000}
+        with patch.object(self.eng, "_worker_outcome", return_value="ERROR"), \
+                patch("fleet.recovery.save_wip", return_value="wip"):
+            self.step()
+        self.assertEqual(self.thread()["state"], "usage-wait")
+        self.assertEqual(self.store.attempt(paused["id"])["status"], "usage-wait")
+        self.assertEqual(self.store.attempt(paused["id"])["tokens_spent"], 20_000)
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 50_000)
+        self.assertEqual(self.rows(), [(1, "committed", "failed"), (2, "running", "")])
+        self.store.set_state(self.tid, "queued", "usage available again; resuming", resume_at="")
+        resumed = self.launch()
+        self.assertEqual((resumed["bead_seq"], resumed["continuation_of"]), (2, paused["id"]))
+        self.assertEqual(resumed["token_budget"], 50_000)  # held to what is left after the pause
+        self.assertEqual(engine.launch.start.call_args.kwargs["settings"]["broker_budget"], 50_000)
+        self.assertEqual((Path(resumed["workspace"]) / "half.txt").read_text(), "half done\n")
+        rows = self.store.goal_iterations(self.tid, 0)
+        self.assertEqual((len(rows), rows[1]["attempt_id"]), (2, resumed["id"]))
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 10_000, "output_tokens": 0}
+        self.checks.append((False, "not yet"))
+        self.step()
+        self.step()
+        self.assertEqual(self.rows(), [(1, "committed", "failed"), (2, "committed", "failed")])
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 60_000)
+        self.assertEqual(self.thread()["bead_seq"], 3)
+
     def test_open_requests_charge_the_whole_grant(self):
         engine.launch.stop_and_revoke.return_value = {"input_tokens": 1, "output_tokens": 1, "pending_requests": 1}
         self.iterate({"a.txt": "a\n"})
