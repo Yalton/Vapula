@@ -877,6 +877,42 @@ class DeployTests(unittest.TestCase):
         self.assertLess(build.index("docker image prune -f --filter label=io.vapula.fleet=1"),
                         build.index("docker builder prune"))
 
+    def test_a_worker_image_without_agy_deploys_and_leaves_antigravity_unavailable(self):
+        result, log = self.deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        copy = log[self.index(log, "docker cp")]
+        self.assertGreater(self.index(log, "docker cp"), self.index(log, "docker build"))
+        for has_agy in (True, False):
+            with self.subTest(has_agy=has_agy), tempfile.TemporaryDirectory() as tmp:
+                home, fake = Path(tmp) / "home", Path(tmp) / "bin"
+                (home / ".config/agent-fleet").mkdir(parents=True)
+                (home / ".config/agent-fleet/worker-image.env").write_text("FLEET_AGENT_IMAGE=sha256:abc\n")
+                (home / "agent-fleet/bin").mkdir(parents=True)
+                (home / "agent-fleet/bin/agy").write_text("old build")
+                fake.mkdir()
+                (fake / "docker").write_text(textwrap.dedent(f"""\
+                    #!/bin/sh
+                    case "$1" in
+                      create) echo cid1 ;;
+                      cp) {'printf new > "$3"' if has_agy else 'exit 1'} ;;
+                    esac
+                """))
+                (fake / "docker").chmod(0o755)
+                ran = subprocess.run(["bash", "-c", copy], capture_output=True, text=True,
+                                     env={"HOME": str(home), "PATH": f"{fake}:/usr/bin:/bin"})
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                agy = home / "agent-fleet/bin/agy"
+                if has_agy:
+                    self.assertEqual(agy.read_text(), "new")
+                    self.assertEqual(agy.stat().st_mode & 0o777, 0o755)
+                else:
+                    # No stale binary is left to report usage for an image that cannot run agy.
+                    self.assertFalse(agy.exists())
+                    self.assertIn("Antigravity stays unavailable", ran.stderr)
+                self.assertEqual((home / "agent-fleet/antigravity").stat().st_mode & 0o777, 0o700)
+        dockerfile = (SRC / "worker-image/Dockerfile").read_text()
+        self.assertIn("warning: agy not installed; Antigravity is unavailable in this image", dockerfile)
+
     def test_pinned_images_are_pulled_back_after_the_prune_and_before_the_scan_timer(self):
         _, log = self.deploy()
         build = self.index(log, "docker build")

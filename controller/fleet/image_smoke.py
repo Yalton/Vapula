@@ -79,7 +79,8 @@ SCRIPT = "; ".join([
     "umask 0007",
     "echo opencode $(opencode --version)",
     "echo claude $(claude --version)",
-    "echo agy $(agy --version)",
+    # Optional (worker-image/Dockerfile): an image without it leaves Antigravity unavailable.
+    "if command -v agy >/dev/null; then echo agy $(agy --version); else echo agy absent; fi",
     'test "$AGY_CLI_DISABLE_AUTO_UPDATE" = 1',
     "python3 --version",
     "python -m pytest --version",

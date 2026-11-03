@@ -571,7 +571,10 @@ picks it up within two minutes.
 Finally, on the Settings page, add an agent with the Antigravity engine and a
 model (`gemini-4-argon`, or `gemini-4-argon-low|medium|high` to pin a thinking
 level). The Auto (frontier) agent never picks Antigravity. Only agents set to
-it do, one worker at a time. When `agy` reports `Authentication expired`, its
+it do, one worker at a time, and only as builders: a team lead, reviewer or
+planner cannot be an Antigravity agent yet, and Antigravity work is reviewed on
+Claude or Codex. If the worker image was built while Google's download failed,
+it has no `agy` and `check` reports a poll error; deploy again to retry. When `agy` reports `Authentication expired`, its
 jobs stall with "the owner must sign in again": run `login` again.
 
 ### Shared Beads server (optional)

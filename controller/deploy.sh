@@ -525,12 +525,21 @@ tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && ta
   && FLEET_AGENT_IMAGE=\$image PYTHONPATH=${DEST} python3 -m fleet.image_smoke \
   && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
   && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env \
-  && mkdir -p \$HOME/agent-fleet/bin \$HOME/agent-fleet/antigravity \$HOME/agent-fleet/antigravity-workers \
-  && chmod 0700 \$HOME/agent-fleet/antigravity && chmod 0750 \$HOME/agent-fleet/antigravity-workers \
-  && cid=\$(docker create \$image) && docker cp \$cid:/usr/local/bin/agy \$HOME/agent-fleet/bin/agy.new \
-  && docker rm \$cid >/dev/null && chmod 0755 \$HOME/agent-fleet/bin/agy.new \
-  && mv \$HOME/agent-fleet/bin/agy.new \$HOME/agent-fleet/bin/agy \
   && { { ${PRUNE}; } || echo 'could not prune the fleet images or build cache' >&2; }"
+
+# The host's copy of the image's agy, for the broker's Antigravity usage poll. An
+# image built while Google's download failed has none (worker-image/Dockerfile):
+# then any old copy goes too, so the poll fails and Antigravity stays gated, and the
+# deploy carries on: an install that never uses Antigravity never depends on Google.
+ssh "$HOST" ". \$HOME/.config/agent-fleet/worker-image.env && bin=\$HOME/agent-fleet/bin \
+  && mkdir -p \$bin \$HOME/agent-fleet/antigravity \$HOME/agent-fleet/antigravity-workers \
+  && chmod 0700 \$HOME/agent-fleet/antigravity && chmod 0750 \$HOME/agent-fleet/antigravity-workers \
+  && cid=\$(docker create \$FLEET_AGENT_IMAGE) \
+  && if docker cp \$cid:/usr/local/bin/agy \$bin/agy.new 2>/dev/null; then \
+       chmod 0755 \$bin/agy.new && mv \$bin/agy.new \$bin/agy; \
+     else rm -f \$bin/agy \$bin/agy.new; \
+       echo 'the worker image has no agy; Antigravity stays unavailable' >&2; fi \
+  && docker rm \$cid >/dev/null"
 
 # An image pulled by digest alone has no tag, so any `docker image prune` (an
 # operator's, or this deploy's before it was scoped to the fleet label) deletes

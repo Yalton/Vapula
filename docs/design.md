@@ -656,8 +656,10 @@ no Antigravity login, mints no grant, rewrites nothing and forwards nothing.
   read-only and copied into the worker's private tmpfs home before `agy`
   starts, so a token `agy` refreshes inside the container dies with it. The
   master is never mounted. `isolation.stop_worker` removes the copy once the
-  container is proven gone, and a sweep removes any copy whose container
-  vanished (after a two-minute grace for launches in flight).
+  container is proven gone, and a sweep (each Antigravity launch, Vapula's
+  reaper and each scan) removes any copy whose container vanished, after a
+  two-minute grace for launches in flight. Copies are 0640 in 0750
+  directories: the worker (UID 10001) reads them through GID 1000.
 - **Trade-off:** the agent inside an Antigravity worker can read that token
   (its refresh token included), and the container has internet egress. A Claude
   or Codex worker holds only a short-lived, budgeted broker grant. Pick
@@ -691,12 +693,32 @@ credit balance.
 **Limits.** Antigravity is off by default: no default agent uses it, and an
 agent must pick the Antigravity engine. Auto never picks it; only agents pinned
 to it run on it. At most one Antigravity worker runs at a time
-(`FLEET_ANTIGRAVITY_MAX_WORKERS`); a full cap waits like a busy local slot.
-`individual quota reached`, `RESOURCE_EXHAUSTED`, `MODEL_CAPACITY_EXHAUSTED`
-and `Your AI credits balance is too low to continue.` pause the job for usage,
-and it never falls back to local. `Authentication expired. Please log back in.`
-stalls the job until the owner signs in again. An `AGY_ERROR` line or exit
-code 3 ends the attempt as an error.
+(`FLEET_ANTIGRAVITY_MAX_WORKERS`). `antigravity.claim_home` counts live copies
+and makes the new one under one lock, so the scanner and Vapula cannot both
+take the last slot; a full cap (`launch.ProviderBusy`) waits like a busy local
+slot and is never a failed launch. `individual quota reached` and
+`Your AI credits balance is too low to continue.` pause the job for usage, it
+never falls back to local, and the broker's cached usage is dropped so the gate
+sees the refusal at once. `MODEL_CAPACITY_EXHAUSTED` and a bare
+`RESOURCE_EXHAUSTED` are Google's shared capacity or a rate limit, not the
+account's quota: a direct job retries in place after 60 s, doubling to 30 min,
+at most six times in a row; the scanner resumes the saved work at its next
+scan. `Authentication expired. Please log back in.` stalls the job until the
+owner signs in again. An `AGY_ERROR` line or exit code 3 ends the attempt as an
+error.
+
+**Builders only.** No read-only role runs on Antigravity until vap-oq1a proves
+headless `agy` keeps a read-only role's permission rules. Settings refuse an
+Antigravity agent as team lead or reviewer, and a project planner or
+publication reviewer for Antigravity work runs on the Auto frontier pick
+instead (and waits when that has no usage). `launch.start` refuses a read-only
+Antigravity launch as the last guard.
+
+**No token in a commit.** Every candidate is scanned before it commits
+(`recovery.credential_leaks`): a Google access or refresh token in a changed
+line, or any path under `.gemini/` or `fleet-agy/`, rejects it by file name,
+never printing the match. The worker's events are redacted
+(`subscription.redact`) before they are stored or shown.
 
 **Accounting.** No grant meters `agy`, so goal-job token budgets cannot either.
 Like local workers, it is charged 0 and bounded only by the iteration and time
@@ -709,7 +731,11 @@ messages become a follow-up task rather than resuming the conversation
 **Pin.** The worker image installs the official 1.4.12 tarball named by
 Google's update manifest, checked by SHA-512, with
 `AGY_CLI_DISABLE_AUTO_UPDATE=1`. `deploy.sh` copies that binary to
-`~/agent-fleet/bin/agy`, so the host poll runs the same build.
+`~/agent-fleet/bin/agy`, so the host poll runs the same build. The layer is
+optional: when the download or its check fails, the image is built without
+`agy`, the deploy removes any old host copy and carries on, and the failing
+poll keeps Antigravity gated. An install that never uses Antigravity does not
+depend on Google being reachable.
 
 ## Routing: escalation, not prediction
 

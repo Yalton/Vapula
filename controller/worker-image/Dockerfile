@@ -113,12 +113,17 @@ RUN apt-get update \
 # which names this tarball and its SHA-512. Bump the version, URL and hash
 # together. deploy.sh copies this binary to the host for the usage poll.
 # AGY_CLI_DISABLE_AUTO_UPDATE keeps it from replacing itself.
-RUN curl -fsSL -o /tmp/agy.tar.gz \
+# Optional: when the download or its check fails, the image is built without agy
+# (and Antigravity stays unavailable), so an install that never uses Antigravity
+# does not depend on Google being reachable. A hash mismatch installs nothing.
+RUN if curl -fsSL --retry 2 -o /tmp/agy.tar.gz \
         https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.12-4768735748292608/linux-x64/cli_linux_x64.tar.gz \
     && echo "ea01c73b772187bca928852cf96235f0d846d6da5ebdac188b9ae719597465737f325540d483ee5f3f62d151029001713344972a187ddfb98cc7b97f7204b7f4  /tmp/agy.tar.gz" \
         | sha512sum -c - \
     && mkdir /tmp/agy && tar -xzf /tmp/agy.tar.gz -C /tmp/agy \
-    && install -m 0755 "$(find /tmp/agy -type f -name antigravity | head -n 1)" /usr/local/bin/agy \
+    && install -m 0755 "$(find /tmp/agy -type f -name antigravity | head -n 1)" /usr/local/bin/agy; \
+    then echo "agy installed"; \
+    else rm -f /usr/local/bin/agy; echo "warning: agy not installed; Antigravity is unavailable in this image" >&2; fi \
     && rm -rf /tmp/agy /tmp/agy.tar.gz
 # Playwright MCP (installed with the agent CLIs above): its headless Chromium
 # and system libraries, installed by the Playwright copy it bundles so the
