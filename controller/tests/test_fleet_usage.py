@@ -89,3 +89,55 @@ class FinalLimitHitTests(unittest.TestCase):
     def test_child_session_refusals_do_not_count(self):
         self.assertFalse(usage.final_limit_hit([{**self.LIMIT, "childSessionId": "ses_child"}]))
         self.assertFalse(usage.final_limit_hit([]))
+
+
+class AntigravityUsageTests(unittest.TestCase):
+    """Antigravity (agy) is usage-gated on its worst quota bucket, never picked by Auto (vap-ysdr)."""
+
+    def test_antigravity_is_gated_but_not_metered_or_auto(self):
+        self.assertEqual(usage.PROVIDERS, ("claude", "codex", "antigravity"))
+        self.assertEqual(usage.AUTO_PROVIDERS, ("claude", "codex"))
+        self.assertEqual(usage.METERED, ("claude", "codex"))
+
+    def test_its_quota_window_gates_it(self):
+        self.assertTrue(usage.available("antigravity", {"quota": 69.9}))
+        self.assertFalse(usage.available("antigravity", {"quota": 70.0}))
+        self.assertFalse(usage.available("antigravity", None))
+        self.assertFalse(usage.available("antigravity", {"seven_day": 1.0}))
+        self.assertTrue(usage.available("antigravity", {"quota": 99.0}, usage.gate(True)))
+        self.assertFalse(usage.available("antigravity", {"quota": 100.0}, usage.gate(True)))
+        self.assertTrue(usage.measured({"quota": 5.0}, "antigravity"))
+        self.assertFalse(usage.measured({"quota": float("nan")}, "antigravity"))
+
+    def test_auto_never_picks_antigravity(self):
+        used = {"claude": None, "codex": None, "antigravity": {"quota": 0.0}}
+        self.assertIsNone(usage.choose_provider(used))
+        self.assertIsNone(usage.choose_provider(used, allowed=usage.PROVIDERS))
+        self.assertEqual(usage.unavailable_tiers(used), ["tier:frontier"])
+
+    def test_it_clears_when_its_quota_resets(self):
+        window = {"quota": 100.0, "resets_at": {"quota": 500.0}}
+        self.assertEqual(usage.clears_at("antigravity", window, 70), 500.0)
+        self.assertIsNone(usage.clears_at("antigravity", {"quota": 10.0}, 70))
+        self.assertIsNone(usage.clears_at("antigravity", {"quota": 100.0}, 70))
+
+    def test_describe_names_each_window(self):
+        self.assertEqual(usage.describe({"five_hour": 12, "seven_day": 41}), "5h 12% / 7d 41%")
+        self.assertEqual(usage.describe({"seven_day": 23}), "7d 23%")
+        self.assertEqual(usage.describe({"quota": 64.4}), "quota 64%")
+        self.assertEqual(usage.describe({"quota": 64.4}, lambda value: f"~{value:.0f}"), "quota ~64")
+
+    def test_its_refusals_are_limit_signs(self):
+        for text in ("Error: individual quota reached for gemini-4-argon",
+                     'AGY_ERROR: {"status": "RESOURCE_EXHAUSTED", "code": 429}',
+                     "MODEL_CAPACITY_EXHAUSTED: try again later",
+                     "Your AI credits balance is too low to continue."):
+            with self.subTest(text=text):
+                self.assertTrue(usage.limit_hit([{"type": "error", "error": text}]))
+
+    def test_an_expired_sign_in_is_a_credential_problem_not_a_limit(self):
+        expired = [{"type": "error", "error": "Authentication expired. Please log back in."}]
+        self.assertTrue(usage.auth_expired(expired))
+        self.assertFalse(usage.limit_hit(expired))
+        self.assertFalse(usage.auth_expired([{"type": "token", "content": "Authentication expired."}]))
+        self.assertFalse(usage.auth_expired([{"type": "error", "error": "usage limit"}]))

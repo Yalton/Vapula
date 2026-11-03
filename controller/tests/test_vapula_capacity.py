@@ -252,3 +252,33 @@ class CapacityTests(unittest.TestCase):
         self.assertNotIn("abc.def-123", reason)
         self.assertNotIn("SECRETKEY", reason)
         self.assertIn("broker unavailable", reason)
+
+
+class AntigravityCapacityTests(unittest.TestCase):
+    """A pinned Antigravity contact gates on its quota window; Auto never picks it (vap-ysdr)."""
+
+    def test_a_pinned_antigravity_contact_gates_on_its_quota(self):
+        free = {"state": "ok", "window": {"quota": 20.0, "resets_at": {"quota": 5000.0}}}
+        full = {"state": "ok", "window": {"quota": 85.0, "resets_at": {"quota": 5000.0}}}
+        cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": LOW, "antigravity": free})
+        self.assertEqual(cap.decide(contact("frontier", "antigravity")), ("antigravity", ""))
+        cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": LOW, "antigravity": full})
+        self.assertEqual(cap.decide(contact("frontier", "antigravity")),
+                         (None, "antigravity at quota ~85% (gate 70%)"))
+        self.assertEqual(cap.blocked_until(contact("frontier", "antigravity")), 5000.0)
+        self.assertTrue(cap.over_fleet_gate("antigravity"))
+
+    def test_unknown_antigravity_usage_is_gated(self):
+        for report in (None, {"state": "off", "window": None}, {"state": "error", "window": None},
+                       {"state": "ok", "window": {"buckets": {}}}):
+            cap = capacity.Capacity(status=lambda: {"claude": LOW, "codex": LOW, "antigravity": report})
+            with self.subTest(report=report):
+                self.assertEqual(cap.decide(contact("frontier", "antigravity")),
+                                 (None, "antigravity usage unknown (needs login?)"))
+
+    def test_auto_ignores_antigravity(self):
+        free = {"state": "ok", "window": {"quota": 0.0}}
+        full = {"state": "ok", "window": {"five_hour": 92, "seven_day": 92}}
+        cap = capacity.Capacity(status=lambda: {"claude": full, "codex": full, "antigravity": free})
+        self.assertIsNone(cap.decide(contact("frontier"))[0])
+        self.assertEqual(cap.decide(auto_fallback())[0], "local")

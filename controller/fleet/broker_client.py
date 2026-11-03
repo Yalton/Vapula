@@ -57,8 +57,9 @@ def usage(timeout: float = 10) -> dict[str, dict]:
 
 # A status poll makes up to eight vendor HTTP calls, 15 s timeout each (per
 # provider: refresh, usage, refresh after a 401, usage again) -- 120 s at
-# worst. A poll that still times out degrades to no frontier capacity.
-STATUS_TIMEOUT = 130
+# worst -- plus Antigravity's agy /usage run (FLEET_AGY_USAGE_TIMEOUT, 45 s).
+# A poll that still times out degrades to no frontier capacity.
+STATUS_TIMEOUT = 180
 
 
 def status() -> dict:

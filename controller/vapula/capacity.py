@@ -141,7 +141,7 @@ class Capacity:
         if not self._measured(window, provider):
             return False
         gate = self._gate()
-        return any(_number(window.get(key)) and window[key] >= gate for key in ("five_hour", "seven_day"))
+        return any(_number(window.get(key)) and window[key] >= gate for key in usage.WINDOW_LABELS)
 
     def blocked_until(self, contact):
         """Epoch seconds when this frontier contact is no longer blocked by usage, or None.
@@ -155,7 +155,8 @@ class Capacity:
         if error:
             return None
         gate = self._gate(contact)
-        providers = (contact.provider,) if contact.provider else usage.PROVIDERS
+        # Auto (the umbrella contact) never picks Antigravity; only a pinned contact waits for it.
+        providers = (contact.provider,) if contact.provider else usage.AUTO_PROVIDERS
         times = [self._provider_clears_at(name, used.get(name), gate) for name in providers]
         return None if any(t is None for t in times) else min(times)
 
@@ -172,13 +173,12 @@ class Capacity:
                 return contact.provider, ""
             if not window:
                 return None, f"{contact.provider} usage unknown (needs login?)"
-            short = f"5h {_shown(window['five_hour'], gate)} / " if "five_hour" in window else ""
-            return None, (f"{contact.provider} at {short}"
-                          f"7d {_shown(window['seven_day'], gate)} (gate {gate:.0f}%)")
+            return None, (f"{contact.provider} at {usage.describe(window, lambda value: _shown(value, gate))}"
+                          f" (gate {gate:.0f}%)")
         chosen = usage.choose_provider(used, threshold=gate)
         if chosen:
             return chosen, ""
-        if contact.local_fallback and all(self._measured(used.get(name), name) for name in usage.PROVIDERS):
+        if contact.local_fallback and all(self._measured(used.get(name), name) for name in usage.AUTO_PROVIDERS):
             return "local", "both frontier providers are above the usage gate; using local fallback"
         return None, "no frontier provider under the usage gate (usage unknown for at least one provider)"
 
