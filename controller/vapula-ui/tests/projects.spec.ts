@@ -455,3 +455,22 @@ test("a planned breakdown is created as beads, then approved or revised", async 
   await expect(page.getByTestId("planning")).toHaveCount(0);
   await expect(page.getByTestId("project").locator(".font-mono").first()).toHaveText("w-9");
 });
+
+test("releasing a plan whose first write began says its beads are closed", async ({ page }) => {
+  const rows = [project({ id: "p-0000000000cc", epics: [], agent: "claude", source: "concept", state: "planning",
+    labels: "pending", run: null, plan_beads: {}, plan_pending: true, approved: false, planning: null }),
+  project({ id: "p-0000000000dd", epics: [], agent: "claude", source: "concept", state: "releasing",
+    labels: "pending", run: null, plan_beads: {}, plan_pending: true, approved: true, planning: null })];
+  const asked: string[] = [];
+  page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.dismiss(); });
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: rows } }));
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const cards = page.getByTestId("project");
+  await expect(cards.nth(1).getByTestId("project-run")).toHaveText("Releasing: closing the plan's beads");
+  await cards.nth(0).getByRole("button", { name: "Release project" }).click();
+  expect(asked[0]).toContain("closed as dropped");
+});

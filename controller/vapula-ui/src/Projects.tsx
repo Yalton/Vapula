@@ -154,13 +154,13 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
           agents={contacts.filter((c) => !c.archived)}
           onRelease={(row) => {
             const written = Object.keys(row.plan_beads ?? {}).length;
-            if (row.state === "planning" && written === 0) {
+            if (row.state === "planning" && !mayHaveBeads(row)) {
               if (!window.confirm(`Stop planning this project? ${agentName(row.agent)}'s planning chat stops; nothing was written to beads.`)) return;
               api.releaseProject(row.id).then((reply) => replace(reply.project)).catch(fail);
               return;
             }
-            if (PLAN_STATES.includes(row.state)) {
-              if (!window.confirm(`Release this project before its plan is approved? The ${written} beads written from the plan `
+            if (unapprovedPlan(row)) {
+              if (!window.confirm(`Release this project before its plan is approved? The ${written || "any"} beads written from the plan `
                 + "are closed as dropped, except any someone has started or claimed: those are left open and listed.")) return;
               api.releaseProject(row.id).then((reply) => replace(reply.project)).catch(fail);
               return;
@@ -213,7 +213,7 @@ function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGa
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <span className="font-semibold text-white">{agentName(p.agent)}</span>
         <span className="font-mono text-xs text-violet-300">{planning ? `planned from a ${p.source}` : p.epics.join(", ")}</span>
-        <span className="text-xs text-slate-400" data-testid="project-run">{planning ? planningState(p) : cancelled ? (p.state === "releasing" ? (!p.approved && Object.keys(p.plan_beads ?? {}).length > 0
+        <span className="text-xs text-slate-400" data-testid="project-run">{planning ? planningState(p) : cancelled ? (p.state === "releasing" ? (unapprovedPlan(p)
             ? "Releasing: closing the plan's beads" : "Releasing: holding its beads, then taking its labels off") : "Released")
           : p.run ? runState(p.run.state, p.run.usage_wait_until) : "Beads not readable now"}
           {!cancelled && !planning && p.run && p.run.needs_owner > 0 && ` · ${p.run.needs_owner} waiting on you`}</span>
@@ -235,7 +235,7 @@ function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGa
             {agents.filter((c) => c.id !== p.agent).map((c) => <option key={c.id} value={c.id}>{agentIdentity(c).name}</option>)}
           </select></label>}
         <button type="button" onClick={() => onRelease(p)} className="text-xs text-slate-300 hover:text-red-200 hover:underline">
-          {p.state === "planning" && Object.keys(p.plan_beads ?? {}).length === 0 ? "Stop planning" : "Release project"}</button>
+          {p.state === "planning" && !mayHaveBeads(p) ? "Stop planning" : "Release project"}</button>
       </div>}
       {p.writing ? <p role="status" data-testid="project-writing" className="mt-2 text-xs text-slate-400">
         {cancelled ? "Holding its beads and taking the labels off the epics…"
@@ -433,6 +433,11 @@ function Enroll({ data }: { data: ProjectRepo }) {
 const PLANNING_BUSY = ["queued", "starting", "planning"];
 /** A project from a spec or concept before it runs: its chat, its beads being written, or its plan awaiting approval. */
 const PLAN_STATES = ["planning", "creating", "awaiting-approval"];
+/** Its breakdown's beads may exist: a write began (plan_pending) or recorded some. */
+const mayHaveBeads = (p: Project) => !!p.plan_pending || Object.keys(p.plan_beads ?? {}).length > 0;
+/** Planned from a spec or concept and never approved, or approved but its pins not on yet: a release
+ * closes its beads as dropped instead of holding them. */
+const unapprovedPlan = (p: Project) => (p.source === "spec" || p.source === "concept") && (!p.approved || !!p.plan_pending);
 
 function planningState(p: Project): string {
   if (p.state === "creating") return "Creating its beads";
