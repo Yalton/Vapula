@@ -142,9 +142,17 @@ class CredentialFound(RuntimeError):
 # Google OAuth tokens as Antigravity stores them: an access token (ya29.) and a
 # refresh token (1//0...). Long minimums keep code such as ``n 1//2`` out.
 _GOOGLE_TOKEN = re.compile(rb"ya29\.[A-Za-z0-9_-]{20,}|1//0[A-Za-z0-9_-]{30,}")
-# Directories that only ever hold an agent's sign-in: the agy home, and its
-# read-only mount inside an Antigravity worker.
-_CREDENTIAL_DIRS = {".gemini", "fleet-agy"}
+# Google sign-in files (agy's and Gemini CLI's file storage), refused anywhere. A
+# repository's own Gemini CLI config under .gemini/ (settings.json, commands/) is
+# not: the token scan above still catches a token written into it.
+_CREDENTIAL_FILES = {"oauth_creds.json", "google_accounts.json", "mcp-oauth-tokens.json"}
+
+
+def _credential_path(name: str) -> bool:
+    """Whether *name* is a sign-in file, agy's own directory, or the worker's home mount."""
+    parts = Path(name).parts
+    return (Path(name).name in _CREDENTIAL_FILES or "fleet-agy" in parts
+            or any(a == ".gemini" and b.startswith("antigravity") for a, b in zip(parts, parts[1:])))
 
 
 def credential_leaks(workdir: str | Path) -> list[str]:
@@ -154,7 +162,7 @@ def credential_leaks(workdir: str | Path) -> list[str]:
     """
     workspace = Path(workdir)
     names = _git(workspace, "diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z").stdout.split("\0")
-    found = {name for name in names if name and _CREDENTIAL_DIRS.intersection(Path(name).parts)}
+    found = {name for name in names if name and _credential_path(name)}
     diff = subprocess.run(["git", "-c", "maintenance.auto=false", "-C", str(workspace), "diff", "--cached", "--text", "--no-color",
                            "--no-ext-diff", "--no-textconv", "-U0", "--diff-filter=ACMRT"],
                           capture_output=True, check=True).stdout

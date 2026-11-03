@@ -923,7 +923,8 @@ class CredentialScanTests(unittest.TestCase):
                     check=True, text=True, capture_output=True).stdout)
 
     def test_the_antigravity_home_is_rejected_by_path(self):
-        for name in (".gemini/oauth_creds.json", "fleet-agy/settings.json"):
+        for name in (".gemini/oauth_creds.json", "home/.gemini/google_accounts.json",
+                     "oauth_creds.json", ".gemini/antigravity-cli/settings.json", "fleet-agy/settings.json"):
             with self.subTest(name=name):
                 subprocess.run(["git", "-C", str(self.repo), "reset", "-q", "--hard"], check=True)
                 subprocess.run(["git", "-C", str(self.repo), "clean", "-qfdx"], check=True)
@@ -932,6 +933,20 @@ class CredentialScanTests(unittest.TestCase):
                 candidate = recovery.inspect_trusted(self.repo)
                 self.assertTrue(candidate.detail.startswith("credential rejected:"), candidate.detail)
                 self.assertIn(name, candidate.detail)
+
+    def test_a_repos_own_gemini_cli_config_commits(self):
+        # Projects track Gemini CLI config; only agy's own sign-in files and directory are refused.
+        for name, text in ((".gemini/settings.json", '{"theme": "dark"}\n'),
+                           (".gemini/commands/review.toml", 'prompt = "review"\n'),
+                           ("GEMINI.md", "# Notes\n")):
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text(text)
+        candidate = recovery.inspect_trusted(self.repo)
+        self.assertEqual(candidate.detail, "candidate changes found")
+        recovery.commit(candidate, "gemini config")
+        self.assertIn(".gemini/settings.json", subprocess.run(
+            ["git", "-C", str(self.repo), "ls-tree", "-r", "--name-only", "HEAD"],
+            check=True, text=True, capture_output=True).stdout)
 
     def test_ordinary_code_that_looks_close_is_not_a_token(self):
         (self.repo / "calc.py").write_text("half = n 1//2\nurl = 'ya29.short'\n")

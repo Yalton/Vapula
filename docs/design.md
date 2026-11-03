@@ -716,7 +716,8 @@ Antigravity launch as the last guard.
 
 **No token in a commit.** Every candidate is scanned before it commits
 (`recovery.credential_leaks`): a Google access or refresh token in a changed
-line, or any path under `.gemini/` or `fleet-agy/`, rejects it by file name,
+line, a Google sign-in file (`oauth_creds.json`, `google_accounts.json`,
+`mcp-oauth-tokens.json`), `.gemini/antigravity*` or `fleet-agy/` rejects it by file name,
 never printing the match. The worker's events are redacted
 (`subscription.redact`) before they are stored or shown.
 
