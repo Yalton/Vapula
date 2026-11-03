@@ -650,11 +650,15 @@ Design calls:
   latest `reopen` event is by a trusted labeler (the owner, the bot, or
   `fleet.trusted_labelers`), the same people whose agent label starts work;
   anyone else's reopen is logged and ignored, since issue text goes to a
-  worker with a shell. A requeue removes `fleet:not-reproduced` from the
-  issue, clears the bug-outcome fields and every attempt count
-  (`FRESH_ATTEMPT_FIELDS`), sets the phase to `queued`, reopens the mirror,
-  and clears `bug_outcome_closed` last, so a failure part way is retried on
-  the next scan. The mirror keeps its snapshot: steps added in a comment
+  worker with a shell. An untrusted reopen is remembered by the issue's
+  `updated_at` (`bug_reopen_judged`), so the timeline is not read again until
+  the issue changes; an unreadable timeline is not remembered. A requeue
+  removes `fleet:not-reproduced` from the issue, clears the bug-outcome
+  fields and every attempt count (`FRESH_ATTEMPT_FIELDS`), sets the phase to
+  `queued` (with a fresh `phase_started_at`), reopens the mirror, and clears
+  `bug_outcome_closed` last. A failure part way resumes without a second
+  reset: a closed mirror already queued is only reopened, and an open one,
+  which may already be running, only loses the flag. The mirror keeps its snapshot: steps added in a comment
   reach the worker with the issue, but an edited title or body still holds
   the bead at launch until a trusted re-label, as for any edit.
 - **Abuse costs an attempt.** A bad, unproven or misplaced outcome (work not

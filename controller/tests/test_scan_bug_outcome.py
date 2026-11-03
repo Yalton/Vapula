@@ -423,7 +423,8 @@ class ReopenedIssueTests(unittest.TestCase):
         labels = [{"id": 1, "name": "agent"}, {"id": 2, "name": "bug"}]
         if labelled:
             labels.append({"id": 31, "name": bug_outcome.LABEL})
-        return {"number": 4, "title": "t", "body": "b", "labels": labels}
+        return {"number": 4, "title": "t", "body": "b", "labels": labels,
+                "updated_at": "2026-11-01T10:00:00Z"}
 
     @staticmethod
     def reopened(by, event=41):
@@ -459,6 +460,7 @@ class ReopenedIssueTests(unittest.TestCase):
         self.assertEqual(names, ["gitea", "set_metadata", "reopen_closed", "set_metadata"])
         first = effects.set_metadata.call_args_list[0].kwargs
         self.assertEqual(first["phase"], "queued")
+        self.assertIn("phase_started_at", first)  # set through set_phase
         self.assertEqual(first[scan.attempts_key("local")], 0)
         self.assertEqual(first["bug_outcome"], "")
         self.assertEqual(first["bug_outcome_reported"], "")
@@ -469,6 +471,39 @@ class ReopenedIssueTests(unittest.TestCase):
         self.assertEqual(bead["status"], "open")
         self.assertIn("reopened", self.printed)
 
+    def test_a_bead_already_reopened_only_loses_the_flag(self):
+        """The last write failed after the reopen and the bead may be running:
+        it must not be reset again."""
+        bead = self.bead(phase="running", **{scan.attempts_key("local"): 1})
+        bead["status"] = "in_progress"
+        effects, calls = self.gate(bead, self.reopened("o"))
+        self.timeline.assert_not_called()
+        self.assertEqual(calls, [])
+        effects.reopen_closed.assert_not_called()
+        self.assertEqual([c.kwargs for c in effects.set_metadata.call_args_list], [{"bug_outcome_closed": ""}])
+
+    def test_a_reset_bead_whose_reopen_failed_is_reopened(self):
+        bead = self.bead(phase="queued", **{scan.attempts_key("local"): 0})
+        effects, calls = self.gate(bead, self.reopened("o"))
+        self.timeline.assert_not_called()
+        effects.reopen_closed.assert_called_once_with("fleet-1")
+        self.assertEqual([c.kwargs for c in effects.set_metadata.call_args_list], [{"bug_outcome_closed": ""}])
+
+    def test_an_untrusted_reopen_is_judged_once_until_the_issue_changes(self):
+        bead = self.bead()
+        effects, _ = self.gate(bead, self.reopened("mallory"))
+        effects.set_metadata.assert_called_once_with(
+            "fleet-1", **{scan.BUG_REOPEN_JUDGED_KEY: "2026-11-01T10:00:00Z"})
+        bead["metadata"][scan.BUG_REOPEN_JUDGED_KEY] = "2026-11-01T10:00:00Z"
+        effects, _ = self.gate(bead, self.reopened("mallory"))
+        self.timeline.assert_not_called()
+        effects.set_metadata.assert_not_called()
+        self.assertEqual(self.printed, "")
+        # The owner reopens it again later: the issue changed, so it is read.
+        issue = {**self.issue(), "updated_at": "2026-11-02T09:00:00Z"}
+        effects, _ = self.gate(bead, self.reopened("o", event=45), issue)
+        effects.reopen_closed.assert_called_once_with("fleet-1")
+
     def test_a_reopen_by_the_bot_requeues(self):
         effects, _ = self.gate(self.bead(), self.reopened(self.BOT))
         effects.reopen_closed.assert_called_once_with("fleet-1")
@@ -478,7 +513,8 @@ class ReopenedIssueTests(unittest.TestCase):
         effects, calls = self.gate(bead, self.reopened("mallory"))
         self.assertEqual(calls, [])
         effects.reopen_closed.assert_not_called()
-        effects.set_metadata.assert_not_called()
+        self.assertEqual([c.kwargs for c in effects.set_metadata.call_args_list],
+                         [{scan.BUG_REOPEN_JUDGED_KEY: "2026-11-01T10:00:00Z"}])
         self.assertEqual(bead["status"], "closed")
         self.assertIn("mallory", self.printed)
 
@@ -486,6 +522,7 @@ class ReopenedIssueTests(unittest.TestCase):
         effects, calls = self.gate(self.bead(), OSError("gitea down"))
         self.assertEqual(calls, [])
         effects.reopen_closed.assert_not_called()
+        effects.set_metadata.assert_not_called()  # not remembered: retried next scan
 
     def test_without_the_label_on_the_issue_nothing_is_deleted(self):
         effects, calls = self.gate(self.bead(), self.reopened("o"), self.issue(labelled=False))
