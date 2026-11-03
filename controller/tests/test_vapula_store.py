@@ -1428,14 +1428,14 @@ class TrackRecordStoreTests(unittest.TestCase):
         self.store.note_fleet_pull("O/R", 7, source="vapula-direct", work_ref="t1", risk="medium",
                                    tier="frontier", model="m1", agent="claude", fleet_sha="abc")
         self.assertEqual(self.store.fleet_pulls_to_settle("o/r"),
-                         {"settled": [], "open": {7: {"fleet_sha": "abc", "fleet_shas": ["abc"]}}})
+                         {"settled": [], "open": {7: {"fleet_sha": "abc", "fleet_shas": ["abc"], "source": "vapula-direct"}}})
         # Each push Vapula notes joins the shas it pushed, so a later owner commit is told apart.
         self.store.note_fleet_pull("o/r", 7, source="vapula-direct", work_ref="t1", risk="medium",
                                    tier="frontier", model="m1", agent="claude", fleet_sha="abd")
         self.store.note_fleet_pull("o/r", 7, source="vapula-direct", work_ref="t1", risk="medium",
                                    tier="frontier", model="m1", agent="claude", fleet_sha="abd")
         self.assertEqual(self.store.fleet_pulls_to_settle("o/r")["open"][7],
-                         {"fleet_sha": "abd", "fleet_shas": ["abc", "abd"]})
+                         {"fleet_sha": "abd", "fleet_shas": ["abc", "abd"], "source": "vapula-direct"})
         self.assertEqual(self.store.settle_fleet_pull(self.report(7, risk="unrated")), "recorded")
         row = self.store.fleet_pull("o/r", 7)
         self.assertEqual((row["outcome"], row["risk"], row["tier"], row["merge_seconds"], row["evidence"]),
@@ -1504,4 +1504,4 @@ class TrackRecordStoreTests(unittest.TestCase):
         with sqlite3.connect(path) as db:
             db.executescript(SCHEMA_WITHOUT_BEADS)
         Store(path).note_fleet_pull("o/r", 1, source="vapula-direct", fleet_sha="s")
-        self.assertEqual(Store(path).fleet_pulls_to_settle("o/r")["open"], {1: {"fleet_sha": "s", "fleet_shas": ["s"]}})
+        self.assertEqual(Store(path).fleet_pulls_to_settle("o/r")["open"], {1: {"fleet_sha": "s", "fleet_shas": ["s"], "source": "vapula-direct"}})

@@ -39,7 +39,7 @@ TEAM_STATES = {"queued", "leading", "running", "final-review", "epic-final-pendi
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation",
                   "opencode_turn_id", "opencode_user_id", "opencode_started_ms", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent", "repo_shas_json",
-                  "wip_sha", "token_budget", "tokens_spent"}
+                  "wip_sha", "token_budget", "tokens_spent", "review_contracts"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
                  "stop_message_id", "completion_summary", "review_pull", "reviewed_shas_json", "merged_at",
@@ -2044,12 +2044,13 @@ class Store:
         return rows[0] if rows else None
 
     def fleet_pulls_to_settle(self, repo):
-        """{settled: numbers no report changes, open: {number: {fleet_sha, fleet_shas}} Vapula waits to
-        hear about, with its last push and every sha it pushed}."""
-        rows = self._rows("SELECT number, outcome, fleet_sha, fleet_shas FROM fleet_pulls WHERE repo = ? "
+        """{settled: numbers no report changes, open: {number: {fleet_sha, fleet_shas, source}} Vapula
+        waits to hear about, with its last push, every sha it pushed (for a team review pull request,
+        every commit a final review checked) and its source}."""
+        rows = self._rows("SELECT number, outcome, fleet_sha, fleet_shas, source FROM fleet_pulls WHERE repo = ? "
                           "ORDER BY number", (repo.lower(),))
         return {"settled": [row["number"] for row in rows if row["outcome"]],
-                "open": {row["number"]: {"fleet_sha": row["fleet_sha"],
+                "open": {row["number"]: {"fleet_sha": row["fleet_sha"], "source": row["source"],
                                          "fleet_shas": [sha for sha in row["fleet_shas"].split(",") if sha]}
                          for row in rows if not row["outcome"]}}
 
@@ -2063,10 +2064,14 @@ class Store:
         report = track_record.validate(report)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT outcome, risk FROM fleet_pulls WHERE repo = ? AND number = ?",
+            row = db.execute("SELECT outcome, risk, source FROM fleet_pulls WHERE repo = ? AND number = ?",
                              (report["repo"], report["number"])).fetchone()
             if row is not None and row["outcome"]:
                 return "already"
+            if (row is not None and row["source"] == "vapula-team-review"
+                    and report["rules"] < track_record.TEAM_REVIEW_RULES):
+                # Left open: a current scanner settles it on a later scan.
+                return "rejected: a team review pull request needs a scanner that reports rules 2 or later"
             if row is None:
                 if not (report["source"] and report["fleet_sha"]):
                     return "unknown"

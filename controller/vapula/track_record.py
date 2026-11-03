@@ -23,11 +23,15 @@ from datetime import datetime
 from statistics import median
 
 RISKS = ("low", "medium", "high", "unrated")
-SOURCES = ("fleet-bead", "fleet-issue", "vapula-direct", "vapula-team")
+# vapula-team-review: a team job's integration -> default-branch pull request (vap-71eu).
+SOURCES = ("fleet-bead", "fleet-issue", "vapula-direct", "vapula-team", "vapula-team-review")
 OUTCOMES = ("merged_unchanged", "merged_owner_commits", "changes_requested", "closed_unmerged", "withdrawn")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 TEXT_LIMIT = 200
 REPORTS_LIMIT = 100  # per request; the scanner's closed-pull page holds 50
+# The scanner rules a report must follow to settle a team review pull request (fleet/pull_outcomes.py
+# RULES); an older scanner would judge it by the ordinary rule, wrongly and for good.
+TEAM_REVIEW_RULES = 2
 
 
 def fleet_tier(provider):
@@ -74,11 +78,14 @@ def validate(report):
     lines = report.get("lines_changed", -1)
     if not isinstance(lines, int) or isinstance(lines, bool) or lines < -1:
         raise ValueError("lines_changed must be a whole number, -1 when unknown")
+    rules = report.get("rules", 0)
+    if not isinstance(rules, int) or isinstance(rules, bool) or rules < 0:
+        raise ValueError("rules must be a whole number")
     source = report.get("source", "")
     if source and source not in SOURCES:
         raise ValueError(f"source must be one of {', '.join(SOURCES)}")
     cleaned = {"repo": repo.lower(), "number": number, "risk": risk, "lines_changed": lines,
-               "source": source,
+               "source": source, "rules": rules,
                **{key: _bool(report, key) for key in ("merged", "owner_commits", "changes_requested",
                                                      "closed_by_fleet", "evidence")},
                **{key: _text(report, key) for key in ("opened_at", "closed_at", "work_ref", "tier",

@@ -256,14 +256,35 @@ Design choices (vap-ec0r.8):
 - The controller, not the reviewer, decides which contracts were checked, so
   the PR line does not depend on the reviewer's output format.
 
-Vapula team piece and final reviews do not read contracts yet.
+Vapula team reviews apply the same contracts, with the same prompt section and
+PR line (vap-vzse):
+
+- **Piece review.** The base is the piece's `starting_sha`, the integration
+  commit it branched from, read in the controller's own checkout of the piece;
+  the diff runs from there to the verified commit. The piece's pull request
+  carries the `Data contracts ...` line above the risk marker.
+- **Final review.** The base is the merge base of the integration head and the
+  default branch (the reviewer clone's `origin/HEAD`), the commit the review
+  pull request merges onto, so a contract another fleet change added to
+  integration but the owner has not merged does not count. The diff runs from
+  there to the integration head, which is everything the review pull request
+  merges, and can include earlier integration work the job did not make. Without
+  a merge base the job's base commit stands in. Each repository of the job gets
+  its own section (prefixed `In owner/repo:` when there are several), and the
+  review pull request shows that repository's line from the final review whose
+  commits it reviewed.
+- The lines are kept on the review attempt (`attempts.review_contracts`, JSON
+  by repository), so a restart or a republish shows the same line once and
+  never computes it again for that attempt. A piece whose base commit is
+  unknown skips contracts.
 
 ## Track record
 
 Before auto-merge is widened, there has to be a record of how the owner
 treats what the fleet opens. For every pull request the fleet or Vapula opens,
 Vapula keeps one row (`fleet_pulls` in its SQLite store): repository, source
-(`fleet-bead`, `fleet-issue`, `vapula-direct`, `vapula-team`), review risk,
+(`fleet-bead`, `fleet-issue`, `vapula-direct`, `vapula-team`,
+`vapula-team-review`), review risk,
 tier (`local` or `frontier`), model and agent, lines changed, whether evidence
 was attached, the last commit the fleet pushed, and, once it closes, its
 outcome and time to merge. The job API serves a read-only summary per risk,
@@ -360,10 +381,53 @@ so an older controller ignores both. There is no backfill beyond what is
 cheap: the first scan records whatever scanner work is still among each
 repository's 50 newest closed pull requests and still attributable to its
 bead (risk `unrated` before vap-ec0r.5, model unknown before this change).
-Vapula's earlier pull requests have no row and are skipped. Not yet recorded:
-the team review pull request (integration into the default branch), whose
-head moves with every other fleet merge into integration, so the comparison
-above does not hold for it; its pieces are recorded individually.
+Vapula's earlier pull requests have no row and are skipped.
+
+**Team review pull requests (vap-71eu).** The pull request from a team job's
+integration branch into the default branch is recorded with source
+`vapula-team-review`, the job as `work_ref`, the final review's risk, and as
+its fleet commits the integration commit that final review checked
+(`reviewed_shas_json`). Tier, model and agent stay empty (several builders
+made it), so it counts under `unknown` there. Only a pull request Vapula's own
+Gitea account opened is recorded: the review pull request is reused whoever
+opened it, and one the owner opened would make the owner part of "the fleet"
+below. A job with no reviewed commit for a repository (from before
+`reviewed_shas_json`) is not recorded: there is nothing to judge it against.
+Noting it again on a retry or restart only adds a commit already there, and a
+pull request two jobs share holds both jobs' reviewed commits.
+
+Its head moves with every other fleet merge into integration, so the
+comparison above does not hold. The fleet changes integration only by merging
+pull requests into it, so the scanner, told the row's source, requires
+integration's first-parent chain to hold only merges made by the fleet (the
+bot or the pull request's author): from the head back to a reviewed commit,
+and from each reviewed commit back to the default branch. What such a merge
+brings in is another pull request, judged in its own row. A direct push to
+integration before or after the review, a merge by anyone else (an owner's
+merge, or the owner pressing update-branch), or a head whose chain never meets
+a reviewed commit (integration rewritten) makes it `merged_owner_commits`.
+So does a pull request with as many commits as the scanner lists (500): the
+listing may be cut short, and the end of the chain cannot be told from the
+cut, so it fails closed.
+
+The scanner sends `"rules": 2` with every report. Vapula refuses
+(`rejected: ...`, the row stays open) a report on a `vapula-team-review` row
+without it: an older scanner ignores the source and would settle it by the
+ordinary rule, which counts other jobs' merged pieces as owner commits, for
+good. Once the scanner is upgraded, the next scan settles it.
+
+Accepted gaps:
+
+- The walk recognises fleet merges by the merge commit's `author.login` in
+  Gitea's commits API. Gitea fills it by mapping the commit's author email to
+  an account; if it does not map the bot's merge commits to the bot's login,
+  every review pull request reports owner commits.
+- A fleet merge of a pull request that has no track record row (opened by
+  someone else, merged by the bot) hides any owner commits in that branch.
+- An owner who presses merge on a fleet pull request into integration, instead
+  of letting the fleet merge it, counts as an owner change.
+- When the scanner and Vapula use different Gitea accounts, the merges of
+  whichever did not open the review pull request count as owner changes.
 
 ## Review themes
 

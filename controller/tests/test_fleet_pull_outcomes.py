@@ -186,6 +186,74 @@ class PullOutcomeTests(unittest.TestCase):
         self.collect([pull(31, head="v4")], FakeGitea(commits=commits))
         self.assertEqual(self.store.fleet_pull("o/r", 31)["outcome"], "merged_owner_commits")
 
+    def team_review(self, number, commits, *, head, reviewed=("r1",), user=BOT):
+        for sha in reviewed:
+            self.store.note_fleet_pull("o/r", number, source="vapula-team-review", work_ref="t1", fleet_sha=sha)
+        gitea = FakeGitea(commits={number: commits})
+        self.collect([pull(number, head=head, user=user)], gitea)
+        return self.store.fleet_pull("o/r", number)["outcome"], gitea
+
+    @staticmethod
+    def commit(sha, *parents, author=BOT):
+        return {"sha": sha, "parents": [{"sha": p} for p in parents], "author": {"login": author}}
+
+    # "main" is on the default branch, so Gitea does not list it: integration's chain ends there.
+    def test_a_team_review_pull_counts_fleet_merges_into_integration_as_the_fleets(self):
+        # vap-71eu: r1 is what the final review checked; m1 merged another job's piece p9 into integration.
+        reviewed = [self.commit("r1", "main", "a1"), self.commit("a1", "main", author="worker")]
+        later = [self.commit("m1", "r1", "p9"), self.commit("p9", "main", author="worker")]
+        self.assertEqual(self.team_review(40, later + reviewed, head="m1")[0], "merged_unchanged")
+        # A merge by Vapula's own account (the pull request's author) is the fleet's too.
+        later = [self.commit("m2", "r1", "p9", author="vapula"), self.commit("p9", "main", author="worker")]
+        self.assertEqual(self.team_review(41, later + reviewed, head="m2", user="vapula")[0], "merged_unchanged")
+        self.assertEqual(self.team_review(42, reviewed, head="r1")[0], "merged_unchanged")
+
+    def test_owner_commits_on_integration_after_the_review_count(self):
+        reviewed = [self.commit("r1", "main", "a1"), self.commit("a1", "main", author="worker")]
+        pushed = [self.commit("m1", "x1", "p9"), self.commit("p9", "main", author="worker"),
+                  self.commit("x1", "r1", author="owner")]
+        self.assertEqual(self.team_review(43, pushed + reviewed, head="m1")[0], "merged_owner_commits")
+        merged_by_owner = [self.commit("m1", "r1", "o9", author="owner"), self.commit("o9", "main", author="owner")]
+        self.assertEqual(self.team_review(44, merged_by_owner + reviewed, head="m1")[0], "merged_owner_commits")
+        rewritten = [self.commit("z1", "main", author="owner")]  # the reviewed commit is gone
+        self.assertEqual(self.team_review(45, rewritten, head="z1")[0], "merged_owner_commits")
+
+    def test_owner_commits_on_integration_before_the_review_count(self):
+        # The final review saw x1, but nothing in the fleet made it: the owner pushed it to integration.
+        commits = [self.commit("r1", "x1", "a1"), self.commit("a1", "main", author="worker"),
+                   self.commit("x1", "main", author="owner")]
+        self.assertEqual(self.team_review(46, commits, head="r1")[0], "merged_owner_commits")
+        commits = [self.commit("r2", "r1", "p9"), self.commit("p9", "main", author="worker"),
+                   self.commit("r1", "x1", "a1"), self.commit("a1", "main", author="worker"),
+                   self.commit("x1", "main", author="owner")]
+        self.assertEqual(self.team_review(47, commits, head="r2", reviewed=("r1", "r2"))[0], "merged_owner_commits")
+
+    def test_a_shared_team_review_pull_covers_every_job_it_reviewed(self):
+        commits = [self.commit("m3", "r2", "p8"), self.commit("p8", "main", author="worker"),
+                   self.commit("r2", "r1", "p9"), self.commit("p9", "main", author="worker"),
+                   self.commit("r1", "main", "a1"), self.commit("a1", "main", author="worker")]
+        self.assertEqual(self.team_review(48, commits, head="m3", reviewed=("r1", "r2"))[0], "merged_unchanged")
+
+    def test_a_team_review_pull_longer_than_the_listing_counts_as_owner_commits(self):
+        chain = [self.commit(f"m{n}", f"m{n + 1}", f"p{n}") for n in range(pull_outcomes.COMMIT_PAGES * 25)]
+        pieces = [self.commit(f"p{n}", "main", author="worker") for n in range(pull_outcomes.COMMIT_PAGES * 25)]
+        self.assertEqual(self.team_review(49, chain + pieces, head="m0", reviewed=("m0",))[0],
+                         "merged_owner_commits")
+
+    def test_an_older_scanner_cannot_settle_a_team_review_pull(self):
+        # Its ordinary rule would misjudge the row for good: it stays open until a current scanner reports.
+        self.store.note_fleet_pull("o/r", 50, source="vapula-team-review", work_ref="t1", fleet_sha="r1")
+        old = {"repo": "o/r", "number": 50, "merged": True, "owner_commits": True, "changes_requested": False,
+               "closed_by_fleet": False, "opened_at": "", "closed_at": "", "lines_changed": -1,
+               "evidence": False, "risk": "low"}
+        results = self.vapula.call("POST", "/api/v1/track-record/pulls", {"reports": [old]})[1]["results"]
+        self.assertTrue(results[0].startswith("rejected: "), results)
+        self.assertEqual(self.store.fleet_pull("o/r", 50)["outcome"], "")
+        current = {**old, "rules": pull_outcomes.RULES}
+        results = self.vapula.call("POST", "/api/v1/track-record/pulls", {"reports": [current]})[1]["results"]
+        self.assertEqual(results, ["recorded"])
+        self.assertEqual(self.store.fleet_pull("o/r", 50)["outcome"], "merged_owner_commits")
+
     def test_every_page_of_commits_is_read(self):
         commits = {17: [*[{"sha": f"c{n}", "parents": [{"sha": "p"}]} for n in range(55)],
                         {"sha": "o1", "parents": [{"sha": "p"}]}]}

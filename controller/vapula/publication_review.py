@@ -203,6 +203,31 @@ def contracts_review(workspace, base: str, head: str, patch: str) -> dict:
                 "summary": "Data contracts could not be read; none checked.", "checked": []}
 
 
+def contracts_for(workspace, base: str, head: str) -> dict:
+    """contracts_review for base..head, reading the diff excerpt itself (vap-vzse team reviews)."""
+    try:
+        patch = diff(workspace, base, head)
+    except Exception:  # noqa: BLE001 - the excerpt only finds undeclared mentions; contracts go on
+        patch = ""
+    return contracts_review(workspace, base, head, patch)
+
+
+def merge_base(workspace, one: str, other: str) -> str | None:
+    """The best common ancestor of two commits in *workspace*, or None when git cannot say."""
+    found = _git_text(workspace, "merge-base", "--end-of-options", one, other)
+    return (found or "").strip() or None
+
+
+def is_contracts_line(line: str) -> bool:
+    """Whether a PR body line is a contracts summary contracts_line wrote (any review's)."""
+    return line.startswith(("Data contracts ", f"Candidate changes {project.CONFIG_PATH} contracts"))
+
+
+def contracts_line(summary: str) -> str:
+    """A contracts summary as a bounded PR line that cannot mention people or close issues."""
+    return _inert(summary[:CONTRACTS_SUMMARY_LIMIT]) if summary else ""
+
+
 def _contracts_review(workspace, base, head, patch):
     raw_base = _config_at(workspace, base)
     names = _git_text(workspace, "diff", "--name-only", "--no-renames", "-z",

@@ -123,7 +123,7 @@ Done when: {acceptance}
 {lead_note}
 The piece's changes since commit {starting_sha}:
 {changed}
-You can read files but cannot run commands (no shell, git or tests), so do not try; read the changed files
+{contracts}You can read files but cannot run commands (no shell, git or tests), so do not try; read the changed files
 and the code they touch. Builders already ran the tests. Your edits are thrown away; only your verdict counts.
 {team}{builder_unread}
 Write .fleet-review.json at the workspace root as your last step, then finish:
@@ -145,7 +145,7 @@ The pieces that merged:
 
 The repositories, each at its integration branch:
 {repos}
-You can read files but cannot run commands (no shell, git or tests), so do not try; read the changed files
+{contracts}You can read files but cannot run commands (no shell, git or tests), so do not try; read the changed files
 listed under each repository and the code they touch. Builders already ran the tests. Your edits are thrown away.
 {team}
 Write .fleet-final-review.json at the workspace root and finish:
@@ -335,20 +335,23 @@ def builder_unread_section(inbox):
 
 
 def piece_review_prompt(*, request, piece, starting_sha, lead_note, changed=(), inbox=None, team_tools=False,
-                        builder_unread=None):
-    """*builder_unread* is Store.unread_messages for the piece's builder: shown, labelled, not delivered."""
+                        builder_unread=None, contracts=""):
+    """*builder_unread* is Store.unread_messages for the piece's builder: shown, labelled, not delivered.
+    *contracts* is publication_review.contracts_review's prompt section for the piece's diff."""
     return PIECE_REVIEW_PROMPT.format(builder_unread=builder_unread_section(builder_unread),request_line=_first_line(request), title=piece["title"],
                                       changed="".join(f"- {line}\n" for line in changed).rstrip("\n")
                                       or "- (the list is unavailable; read the files the piece's description names)",
                                       description=piece["description"], acceptance=piece["acceptance"],
                                       lead_note=f"The lead's latest note: {lead_note}\n" if lead_note else "",
                                       starting_sha=starting_sha,
-                                      risk_rubric=RISK_RUBRIC,
+                                      risk_rubric=RISK_RUBRIC, contracts=_contracts_section(contracts),
                                       team=team_section(inbox, team_tools, builder=False))
 
 
-def final_review_prompt(*, request, messages, pieces, bases, changed=None, epic=None, inbox=None, team_tools=False):
-    """*changed* maps a repository to recovery.changed_files' lines for its base..integration range."""
+def final_review_prompt(*, request, messages, pieces, bases, changed=None, epic=None, inbox=None, team_tools=False,
+                        contracts=None):
+    """*changed* maps a repository to recovery.changed_files' lines for its base..integration range;
+    *contracts* maps a repository to its contracts_review prompt section (vap-vzse)."""
     main = next(iter(bases), "")
     repos = []
     for repo, sha in bases.items():
@@ -362,4 +365,11 @@ def final_review_prompt(*, request, messages, pieces, bases, changed=None, epic=
         request=request, messages="".join(f"The owner later added: {_quoted(m, OWNER_NOTE_CHARS)}\n" for m in messages),
         pieces="".join(f"- {p['title']} in {p['repo']} ({p.get('pr_url') or 'merged'})\n" for p in pieces),
         repos="\n".join(repos), risk_rubric=RISK_RUBRIC,
+        contracts="".join(_contracts_section(text if len(contracts) == 1 else f"In {repo}:\n{text}")
+                          for repo, text in (contracts or {}).items() if text),
         team=team_section(inbox, team_tools, builder=False))
+
+
+def _contracts_section(text):
+    """A data-contracts section (vap-vzse) as its own paragraph; nothing when there is none."""
+    return f"\n{text}\n\n" if text else ""

@@ -20,8 +20,8 @@ from pathlib import Path
 from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
 from fleet.opencode_config import team_mcp_url
 from vapula import capacity as capacity_gate, engine as base, workflow_lifecycle
-from vapula import (lead, pieces, plan, review, spec_uploads, team as team_rules, team_messages, team_prompts,
-                    track_record)
+from vapula import (lead, pieces, plan, publication_review, review, spec_uploads, team as team_rules,
+                    team_messages, team_prompts, track_record)
 from vapula.gitea import RISK_PENDING
 from vapula.store import FINAL, Store, agent_address, hash_team_token, now
 
@@ -124,6 +124,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         self._merge_refusals = {}  # (job id, piece id) -> (head, merge 409s on that unchanged head)
         self._head_ci = {}  # (repo, head sha) -> that commit has a CI workflow; a commit never changes
         self._review_progress = {}  # attempt id -> (latest inserted event seq, controller observation time)
+        self._own_login = None  # Vapula's Gitea login, read once when a review pull request is noted
 
     # -- the loop
     def _open_review_pulls(self, job):
@@ -146,6 +147,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                     final_risk = next((r["risk"] for r in reversed(self.store.reviews(job["id"]))
                                        if r["kind"] == "final"), "high")
                     self.e.git.set_risk_label(repo, pull["number"], final_risk)
+                    self._note_review_pull(job, repo, pull, final_risk)
                     url = pull.get("html_url") or ""
                     self.store.record_review_pull(job["id"], repo, pull["number"], url, primary=repo == repos[0])
                     link = (repo, pull["number"], url)
@@ -167,6 +169,27 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         self._review_pull_failures.pop(job["id"], None)
         self.store.set_review_pull(job["id"], "done")
         return opened
+
+    def _note_review_pull(self, job, repo, pull, risk):
+        """Record the review pull request in the track record (vap-71eu) with the integration commit the
+        final review checked; the scanner judges it from that commit when it closes. Noting it again
+        (a retry, a restart, a second job sharing it) only adds that job's reviewed commit. A job with
+        no reviewed commit for *repo* has nothing to judge against and is not recorded."""
+        reviewed = json.loads(job.get("reviewed_shas_json") or "{}").get(repo)
+        if not reviewed:
+            return
+        try:
+            # review_pull reuses an open pull request whoever opened it. One the owner opened makes the
+            # owner part of "the fleet" when it is judged, so only Vapula's own is recorded.
+            if self._own_login is None:
+                self._own_login = self.e.git.bot_login()
+            if ((pull.get("user") or {}).get("login") or None) != self._own_login:
+                return
+            self.store.note_fleet_pull(repo, pull["number"], source="vapula-team-review", work_ref=job["id"],
+                                       risk=risk, fleet_sha=reviewed)
+        except Exception as exc:  # noqa: BLE001 - bookkeeping never holds back the review pull request
+            print(f"vapula: {job['id']} review pull request track record note failed: {self.e._clean(exc)}",
+                  file=sys.stderr)
 
     def _merge_review(self, job, repo, pull):
         """Merge a merge_review job's review pull request when its head's CI is green; True once settled.
@@ -247,7 +270,11 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         final_risk = next((r["risk"] for r in reversed(self.store.reviews(job["id"]))
                            if r["kind"] == "final"), "high")
         rows = [p for p in self.store.pieces(job["id"]) if p["repo"] == repo]
-        lines = [f"**Risk: {final_risk}**", "",
+        reviewed = json.loads(job.get("reviewed_shas_json") or "{}")
+        contracts = self._review_contracts(
+            job, "final-review", repo,
+            reviewed=lambda a: json.loads(a.get("repo_shas_json") or "{}") == reviewed)
+        lines = [f"**Risk: {final_risk}**", *(["", contracts] if contracts else []), "",
                  (f"Vapula team job {job['id']} finished. Its final review approved; Vapula merges this "
                   f"pull request once its CI passes (merge_review)." if job.get("merge_review") else
                   f"Vapula team job {job['id']} finished. Review the integration branch and merge "
@@ -1743,6 +1770,10 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                       "tool": NOTICE_TOOL, "status": "noted", "args": {"model": same_model, "agent": reviewer},
                       "output": f"Piece {p['id']} is {detail}."}
         changed = recovery.changed_files(p["checkout"], p["starting_sha"], p["commit_sha"])
+        # Data contracts (vap-vzse) from the piece's base, the integration commit it branched from,
+        # read in the controller's checkout, never the candidate's .fleet.json.
+        contracts = (publication_review.contracts_for(p["checkout"], p["starting_sha"], p["commit_sha"])
+                     if p["starting_sha"] and p["commit_sha"] else {"prompt": "", "summary": ""})
         attempt_id, problem = self._start(
             job, role="piece-review", piece_id=p["id"], agent=reviewer, provider=provider, detail=detail,
             notice=notice,
@@ -1755,7 +1786,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                                                             changed=changed, inbox=self.inbox,
                                                             team_tools=self.team_tools,
                                                             builder_unread=self.store.unread_messages(
-                                                                job["id"], "builder", p["id"]))
+                                                                job["id"], "builder", p["id"]),
+                                                            contracts=contracts["prompt"])
                           + self._spec_hint(job, p["repo"]))
         if attempt_id is None:
             if problem == capacity_gate.LOCAL_SLOT_WAIT:
@@ -1767,6 +1799,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 return self._needs_you(job, reason)
             return self._reviewer_failed(job, p, team, settings_doc, f"the reviewer could not start: {problem}",
                                          chosen.model)
+        if contracts["summary"]:
+            self.store.update_attempt(attempt_id, review_contracts=json.dumps({p["repo"]: contracts["summary"]}))
         if p["note"] != note and not same_model:
             self.store.update_piece(job["id"], p["id"], note=note)
 
@@ -1839,6 +1873,9 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         risk = latest["risk"] if latest else "high"
         if not body.startswith("**Risk: "):
             body = f"**Risk: {risk}**\n\n" + body
+        contracts = self._review_contracts(job, "piece-review", p["repo"], p["id"],
+                                           lambda a: a["starting_sha"] == p["commit_sha"])
+        body = self._with_contracts(body, contracts)
         if RISK_PENDING not in body:
             body = body.rstrip() + "\n\n" + RISK_PENDING
         pull = self.e.git.open_pull(p["repo"], head=p["branch"], base=settings["integration_branch"],
@@ -1848,7 +1885,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             remaining = (existing_body.split("\n\n", 1)[1]
                          if existing_body.startswith("**Risk: ") and "\n\n" in existing_body
                          else existing_body)
-            updated_body = f"**Risk: {risk}**\n\n" + remaining
+            updated_body = self._with_contracts(f"**Risk: {risk}**\n\n" + remaining, contracts)
             if RISK_PENDING not in updated_body:
                 updated_body = updated_body.rstrip() + "\n\n" + RISK_PENDING
             if updated_body != existing_body:
@@ -1867,6 +1904,36 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         url = pull.get("html_url") or ""
         self.store.update_piece(job["id"], p["id"], state="awaiting-ci", pr_number=pull["number"], pr_url=url)
         self.store.record_pull(job["id"], 0, pull["number"], url, repo=p["repo"])
+
+    def _review_contracts(self, job, role, repo, piece_id="", reviewed=lambda attempt: True):
+        """The PR line naming the data contracts the newest *reviewed* review attempt checked in *repo*."""
+        for attempt in reversed(self._attempts(job, role, piece_id)):
+            if reviewed(attempt):
+                try:
+                    found = json.loads(attempt.get("review_contracts") or "{}")
+                except ValueError:
+                    return ""
+                return publication_review.contracts_line(found.get(repo) or "")
+        return ""
+
+    @staticmethod
+    def _with_contracts(body, line):
+        """*body* with the contracts *line* before the risk marker, once, and no earlier review's line."""
+        kept, skip_blank = [], False
+        for text in body.split("\n"):
+            if publication_review.is_contracts_line(text) and text != line:
+                skip_blank = True  # the paragraph break _with_contracts put after it goes too
+                continue
+            if not (skip_blank and not text):
+                kept.append(text)
+            skip_blank = False
+        body = "\n".join(kept)
+        if not line or line in body:
+            return body
+        if RISK_PENDING in body:
+            head, tail = body.split(RISK_PENDING, 1)
+            return head.rstrip() + "\n\n" + line + "\n\n" + RISK_PENDING + tail
+        return body.rstrip() + "\n\n" + line
 
     def _awaiting_ci(self, job, p, team, settings_doc):
         repo, number = p["repo"], p["pr_number"]
@@ -2187,6 +2254,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         # the prompt only after cloning every integration branch (full clones) into the workspace, so those
         # clones answer it; the controller keeps no other checkout of the integration branches.
         clones = {r: workdir / repo_dir(r) if r != repos[0] else workdir for r in repos}
+        checked = {}  # repo -> the contracts line its PR shows, filled while the prompt is built
         attempt_id, problem = self._start(
             job, role="final-review", agent=reviewer, provider=provider,
             workdir=workdir, clone=self.e.git.clone_url(repos[0]),
@@ -2199,6 +2267,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                          f"Done when: {epic['acceptance']}") if epic else job["instruction"],
                 messages=owner_messages, pieces=merged, bases=ordered, epic=epic, inbox=self.inbox,
                 changed={r: recovery.changed_files(clones[r], ordered[r], "HEAD") for r in repos},
+                contracts=self._final_contracts(clones, ordered, checked),
                 team_tools=self.team_tools) + self._spec_hint(job, repos[0]))
         if attempt_id is None:
             if problem == capacity_gate.LOCAL_SLOT_WAIT:
@@ -2217,8 +2286,29 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             if job["state"] == "epic-final-pending":
                 self.store.set_state(job["id"], "leading", f"final review could not start: {problem}")
             return
-        self.store.update_attempt(attempt_id, review_scope_hash=scope_hash)
+        self.store.update_attempt(attempt_id, review_scope_hash=scope_hash,
+                                  **({"review_contracts": json.dumps(checked)} if checked else {}))
         self.store.set_state(job["id"], "final-review", "", final_rounds=n)
+
+    @staticmethod
+    def _final_contracts(clones, bases, checked):
+        """{repo: contracts prompt section} for a final review; *checked* gets each repo's PR line.
+
+        Contracts come from the merge base of the integration branch and the default branch (the
+        clone's origin/HEAD): the commit the review pull request merges onto, which only the owner's
+        merges move. The diff runs from there to the integration head, everything that pull request
+        merges. Without a merge base the job's base commit stands in.
+        """
+        sections = {}
+        for repo, clone in clones.items():
+            start = publication_review.merge_base(clone, "HEAD", "origin/HEAD") or bases.get(repo)
+            if not start:
+                continue
+            found = publication_review.contracts_for(clone, start, "HEAD")
+            sections[repo] = found["prompt"]
+            if found["summary"]:
+                checked[repo] = found["summary"]
+        return sections
 
     def _advance_final(self, job, team, settings_doc):
         attempt = self._live(job, "final-review")
