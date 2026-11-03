@@ -275,6 +275,16 @@ class LoopTests(GoalFixture, unittest.TestCase):
         self.assertEqual(branch, engine.release_branch(self.tid, head))
         self.assertEqual(self.push.call_args.kwargs["sha"], head)
 
+    def test_a_retry_after_the_loop_ended_only_publishes_it(self):
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.store.set_state(self.tid, "stalled", "publication review stalled", goal_outcome="not met: x")
+        self.eng.retry(self.tid)  # recorded; the next tick applies it
+        self.eng._start_follow_ups()
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("publishing", 2))
+        self.store.set_state(self.tid, "stalled", "ci", pr_number=7)
+        with self.assertRaises(ValueError):
+            self.eng.retry(self.tid)
+
     def test_a_finished_loop_takes_no_message(self):
         self.store.set_state(self.tid, "awaiting-ci", "", goal_outcome="met", pr_number=7)
         with self.assertRaises(PermissionError):
