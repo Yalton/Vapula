@@ -1271,7 +1271,9 @@ class DeployTests(unittest.TestCase):
         # User-namespace sandboxing, verified on devhost 2026-10-04.
         self.assertEqual(settings["ProtectSystem"], "strict")
         self.assertEqual(settings["PrivateTmp"], "yes")
-        self.assertEqual(settings["ReadWritePaths"], "%h/agent-fleet/broker")
+        # The broker's own state, and the Antigravity home agy may rewrite during its usage poll.
+        self.assertEqual(self.unit_values("fleet-broker.service")["ReadWritePaths"],
+                         ["%h/agent-fleet/broker", "-%h/agent-fleet/antigravity"])
 
     @staticmethod
     def unit_values(name):

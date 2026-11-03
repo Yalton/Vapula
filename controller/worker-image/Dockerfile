@@ -107,6 +107,19 @@ RUN apt-get update \
     && unzip -q /tmp/godot.zip -d /tmp/godot \
     && install -m 0755 /tmp/godot/Godot_v4.6.3-stable_linux.x86_64 /usr/local/bin/godot \
     && rm -rf /tmp/godot /tmp/godot.zip
+# Google Antigravity's agy CLI, the official build at a pinned version: the
+# install script (antigravity.google/cli/install.sh) reads the manifest at
+# antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json,
+# which names this tarball and its SHA-512. Bump the version, URL and hash
+# together. deploy.sh copies this binary to the host for the usage poll.
+# AGY_CLI_DISABLE_AUTO_UPDATE keeps it from replacing itself.
+RUN curl -fsSL -o /tmp/agy.tar.gz \
+        https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.12-4768735748292608/linux-x64/cli_linux_x64.tar.gz \
+    && echo "ea01c73b772187bca928852cf96235f0d846d6da5ebdac188b9ae719597465737f325540d483ee5f3f62d151029001713344972a187ddfb98cc7b97f7204b7f4  /tmp/agy.tar.gz" \
+        | sha512sum -c - \
+    && mkdir /tmp/agy && tar -xzf /tmp/agy.tar.gz -C /tmp/agy \
+    && install -m 0755 "$(find /tmp/agy -type f -name antigravity | head -n 1)" /usr/local/bin/agy \
+    && rm -rf /tmp/agy /tmp/agy.tar.gz
 # Playwright MCP (installed with the agent CLIs above): its headless Chromium
 # and system libraries, installed by the Playwright copy it bundles so the
 # browser build matches.
@@ -130,6 +143,7 @@ RUN groupadd --gid 10001 worker \
 # install's FLEET_OPENCODE_BASE_URL or the agent's endpoint, which overrides it.
 COPY opencode.json /etc/fleet/opencode.json
 ENV OPENCODE_CONFIG=/etc/fleet/opencode.json \
+    AGY_CLI_DISABLE_AUTO_UPDATE=1 \
     CARGO_HOME=/workspace/.fleet-cache/cargo \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8

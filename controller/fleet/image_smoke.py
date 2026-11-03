@@ -79,6 +79,8 @@ SCRIPT = "; ".join([
     "umask 0007",
     "echo opencode $(opencode --version)",
     "echo claude $(claude --version)",
+    "echo agy $(agy --version)",
+    'test "$AGY_CLI_DISABLE_AUTO_UPDATE" = 1',
     "python3 --version",
     "python -m pytest --version",
     'python -c "import xdist"',

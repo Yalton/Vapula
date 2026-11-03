@@ -228,7 +228,8 @@ case "$owner_state" in
   *) echo "could not check who owns ${DEST} on ${HOST}" >&2; exit 1 ;;
 esac
 
-files=("agent-fleet-scan.py" "agent-fleet-watchdog.py")
+# scripts/antigravity-login.sh is the owner's Antigravity sign-in, run by hand on the host.
+files=("agent-fleet-scan.py" "agent-fleet-watchdog.py" "scripts/antigravity-login.sh")
 while IFS= read -r module; do
   files+=("$module")
 done < <(git -C "$SRC" ls-files -- 'fleet/*.py' 'broker/*.py' 'catalog/*.py' 'vapula/*.py' | sort)
@@ -237,7 +238,10 @@ done < <(git -C "$SRC" ls-files -- 'fleet/*.py' 'broker/*.py' 'catalog/*.py' 'va
 # running broker in place and records a pending restart: restarting drops grants.
 broker_files=""
 for f in "${files[@]}"; do
-  case "$f" in broker/*|fleet/__init__.py|fleet/subscription.py) broker_files="${broker_files} ${DEST}/${f}" ;; esac
+  # fleet/antigravity.py: the broker's Antigravity usage poll; fleet/usage.py: what subscription imports.
+  case "$f" in broker/*|fleet/__init__.py|fleet/subscription.py|fleet/usage.py|fleet/antigravity.py)
+    broker_files="${broker_files} ${DEST}/${f}" ;;
+  esac
 done
 # The install configuration carries the broker's listen and upstream addresses.
 broker_unit='$HOME/.config/systemd/user/fleet-broker.service'
@@ -408,7 +412,7 @@ done
 # compiled, never a stale module left in the controller directory.
 remote_files=""
 for f in "${files[@]}"; do
-  remote_files="${remote_files} ${DEST}/${f}"
+  case "$f" in *.py) remote_files="${remote_files} ${DEST}/${f}" ;; esac
 done
 ssh "$HOST" "python3 -m py_compile ${remote_files}"
 
@@ -521,6 +525,11 @@ tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && ta
   && FLEET_AGENT_IMAGE=\$image PYTHONPATH=${DEST} python3 -m fleet.image_smoke \
   && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
   && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env \
+  && mkdir -p \$HOME/agent-fleet/bin \$HOME/agent-fleet/antigravity \$HOME/agent-fleet/antigravity-workers \
+  && chmod 0700 \$HOME/agent-fleet/antigravity && chmod 0750 \$HOME/agent-fleet/antigravity-workers \
+  && cid=\$(docker create \$image) && docker cp \$cid:/usr/local/bin/agy \$HOME/agent-fleet/bin/agy.new \
+  && docker rm \$cid >/dev/null && chmod 0755 \$HOME/agent-fleet/bin/agy.new \
+  && mv \$HOME/agent-fleet/bin/agy.new \$HOME/agent-fleet/bin/agy \
   && { { ${PRUNE}; } || echo 'could not prune the fleet images or build cache' >&2; }"
 
 # An image pulled by digest alone has no tag, so any `docker image prune` (an
