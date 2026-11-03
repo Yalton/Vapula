@@ -365,6 +365,13 @@ test("the ticket hint names both ticket tiers", async ({ page }) => {
   await expect(page.getByText("only the local and frontier ticket tiers exist today")).toBeVisible();
 });
 
+test("an agent can run on Antigravity, typing its model, under the same ticket hint", async ({ page }) => {
+  await editAnvil(page);
+  await page.getByLabel("Engine").selectOption("antigravity/antigravity");
+  await expect(page.getByText("only the local and frontier ticket tiers exist today")).toBeVisible();
+  await expect(page.getByLabel("Model")).toHaveValue("gemini-4-argon");
+});
+
 test("upload a picture, cropped to a 256 pixel square", async ({ page }) => {
   await editAnvil(page);
   await page.getByLabel("Picture").setInputFiles({ name: "anvil.png", mimeType: "image/png", buffer: PNG_1x1 });

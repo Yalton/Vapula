@@ -531,6 +531,45 @@ written against how Headroom routes requests. The upstream must be a plain
 `http://` URL on a trusted address: the broker's worker proxy does not open
 TLS connections.
 
+#### Google Antigravity (optional)
+
+An Antigravity agent runs Google's own `agy` CLI, pinned in the worker image.
+Unlike Claude and Codex, its login is not held by the broker: Antigravity's
+terms forbid third-party software from using or refreshing its token, so `agy`
+itself holds it (see [the design](../docs/design.md#antigravity)). One owner
+sign-in fills a master home on the host, and each worker gets a throwaway copy.
+To sign in, after the first deploy, on the host as the fleet account in an
+interactive SSH session (`ssh -t`):
+
+```bash
+~/agent-fleet/controller/scripts/antigravity-login.sh login
+```
+
+The script runs `agy` interactively in the worker image with
+`~/agent-fleet/antigravity` (mode 0700) as its home. Sign in with the Google
+account whose plan the fleet should use, then leave `agy` (`/quit`). The script
+then sets `useG1Credits: false` in that home's `settings.json`, so the fleet
+never spends paid AI credits. Then check what the fleet will gate on:
+
+```bash
+~/agent-fleet/controller/scripts/antigravity-login.sh check
+```
+
+It prints `usage: antigravity quota N%` and each quota bucket. This runs
+`agy -p /usage`, exactly as the broker's status poll does, which spends no
+quota. If the check says the usage is unreadable, Antigravity stays gated; file
+the printed error against the parser in `fleet/antigravity.py`. Restart the
+broker so its next poll sees the sign-in sooner
+(`systemctl --user restart fleet-broker.service`; this drops running Claude and
+Codex grants, so do it while no frontier worker runs). Otherwise the poll
+picks it up within two minutes.
+
+Finally, on the Settings page, add an agent with the Antigravity engine and a
+model (`gemini-4-argon`, or `gemini-4-argon-low|medium|high` to pin a thinking
+level). The Auto (frontier) agent never picks Antigravity. Only agents set to
+it do, one worker at a time. When `agy` reports `Authentication expired`, its
+jobs stall with "the owner must sign in again": run `login` again.
+
 ### Shared Beads server (optional)
 
 Most installs do not need this. With `BEADS_SERVER_HOST=` blank, the scanner

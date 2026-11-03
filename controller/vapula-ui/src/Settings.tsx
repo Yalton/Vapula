@@ -449,7 +449,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             {MODES.map((mode) => <label key={mode.value} className="flex items-center gap-2 text-sm text-slate-200">
               <input type="checkbox" checked={draft.modes.includes(mode.value)} onChange={(e) => toggleMode(mode.value, e.target.checked)} />
               {mode.label}</label>)}
-            {["claude", "codex"].includes(draft.engine.provider) &&
+            {["claude", "codex", "antigravity"].includes(draft.engine.provider) &&
               <span className="self-center text-xs text-amber-300">only the local and frontier ticket tiers exist today</span>}
           </div>
           <FieldMessage error={error} field={at("modes")} name="modes" />
