@@ -6,13 +6,18 @@ ones are given. The token is printed once; config.json keeps only its
 SHA-256. A new client also gets a callback signing secret, printed once and
 kept in config.json (it must sign); --rotate-secret replaces it.
 Restart vapula.service to apply.
+
+--grant-scanner-outcomes TOKEN_FILE sets may_report_outcomes on the client holding that
+token (deploy runs it for ~/agent-fleet/vapula-token) without rotating anything.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+from pathlib import Path
 
 from fleet import settings as fleet_settings
 from vapula import config
@@ -26,6 +31,36 @@ def _save(path, data):
     os.replace(temporary, path)
 
 
+def grant_scanner_outcomes(token_file, path):
+    """Set may_report_outcomes on the client whose token is in token_file; return a log line.
+
+    Matches by SHA-256 of the stripped file contents (as the server hashes a
+    bearer token), so the token is not rotated and the client's name does not
+    matter. Changes nothing but that one flag; never prints the token.
+    """
+    token_file, path = Path(token_file), Path(path)
+    try:
+        token = token_file.read_text().strip()
+    except OSError:
+        token = ""
+    if not token:
+        return f"no token at {token_file}; scanner client unchanged"
+    try:
+        data = json.loads(path.read_text())
+    except OSError:
+        return f"no config at {path}; scanner client unchanged"
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    entry = next((c for c in data.get("api_clients", [])
+                  if isinstance(c, dict) and c.get("token_sha256") == digest), None)
+    if entry is None:
+        return f"no api client in {path} has the token at {token_file}; unchanged"
+    if entry.get("may_report_outcomes") is True:
+        return f"api client {entry.get('name')} already has may_report_outcomes"
+    entry["may_report_outcomes"] = True
+    _save(path, data)
+    return f"granted may_report_outcomes to api client {entry.get('name')}; restart vapula.service to apply"
+
+
 def _agent_ids():
     """The settings' agent ids once the settings file exists; None (config.json contacts) before."""
     if not fleet_settings.default_path().exists():
@@ -35,7 +70,10 @@ def _agent_ids():
 
 def main(argv=None, path=None) -> None:
     parser = argparse.ArgumentParser(prog="python3 -m vapula.apitoken", description=__doc__.splitlines()[0])
-    parser.add_argument("name", help="client name, e.g. ancilla")
+    parser.add_argument("name", nargs="?", help="client name, e.g. ancilla")
+    parser.add_argument("--grant-scanner-outcomes", metavar="TOKEN_FILE", default=None,
+                        help="set may_report_outcomes on the client holding the token in TOKEN_FILE "
+                             "(no rotation; deploy runs this)")
     parser.add_argument("--contact", action="append", default=None, help="contact id it may use (repeatable)")
     parser.add_argument("--repo", action="append", default=None, help="owner/name glob it may use (repeatable)")
     parser.add_argument("--may-create-repo", action=argparse.BooleanOptionalAction, default=None)
@@ -52,6 +90,11 @@ def main(argv=None, path=None) -> None:
     parser.add_argument("--rotate-secret", action="store_true", help="also replace the callback signing secret")
     parser.add_argument("--revoke", action="store_true", help="remove the client and its token")
     args = parser.parse_args(argv)
+    if args.grant_scanner_outcomes:
+        print(grant_scanner_outcomes(args.grant_scanner_outcomes, path or config.default_path()))
+        return
+    if not args.name:
+        parser.error("a client name is required")
     if not config.CLIENT_NAME.match(args.name):
         raise SystemExit("client name must be 1-40 of a-z, 0-9 and -")
     path = path or config.default_path()
