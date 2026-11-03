@@ -124,6 +124,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         self._merge_refusals = {}  # (job id, piece id) -> (head, merge 409s on that unchanged head)
         self._head_ci = {}  # (repo, head sha) -> that commit has a CI workflow; a commit never changes
         self._review_progress = {}  # attempt id -> (latest inserted event seq, controller observation time)
+        self._own_login = None  # Vapula's Gitea login, read once when a review pull request is noted
 
     # -- the loop
     def _open_review_pulls(self, job):
@@ -146,7 +147,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                     final_risk = next((r["risk"] for r in reversed(self.store.reviews(job["id"]))
                                        if r["kind"] == "final"), "high")
                     self.e.git.set_risk_label(repo, pull["number"], final_risk)
-                    self._note_review_pull(job, repo, pull["number"], final_risk)
+                    self._note_review_pull(job, repo, pull, final_risk)
                     url = pull.get("html_url") or ""
                     self.store.record_review_pull(job["id"], repo, pull["number"], url, primary=repo == repos[0])
                     link = (repo, pull["number"], url)
@@ -169,7 +170,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         self.store.set_review_pull(job["id"], "done")
         return opened
 
-    def _note_review_pull(self, job, repo, number, risk):
+    def _note_review_pull(self, job, repo, pull, risk):
         """Record the review pull request in the track record (vap-71eu) with the integration commit the
         final review checked; the scanner judges it from that commit when it closes. Noting it again
         (a retry, a restart, a second job sharing it) only adds that job's reviewed commit. A job with
@@ -178,7 +179,13 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         if not reviewed:
             return
         try:
-            self.store.note_fleet_pull(repo, number, source="vapula-team-review", work_ref=job["id"],
+            # review_pull reuses an open pull request whoever opened it. One the owner opened makes the
+            # owner part of "the fleet" when it is judged, so only Vapula's own is recorded.
+            if self._own_login is None:
+                self._own_login = self.e.git.bot_login()
+            if ((pull.get("user") or {}).get("login") or None) != self._own_login:
+                return
+            self.store.note_fleet_pull(repo, pull["number"], source="vapula-team-review", work_ref=job["id"],
                                        risk=risk, fleet_sha=reviewed)
         except Exception as exc:  # noqa: BLE001 - bookkeeping never holds back the review pull request
             print(f"vapula: {job['id']} review pull request track record note failed: {self.e._clean(exc)}",

@@ -26,6 +26,9 @@ SCAN_BUDGET = 20  # pull requests looked up in Gitea per scan; the rest wait for
 TEXT_LIMIT = 200  # vapula/track_record.py's limit on each text field
 REPORT_TIMEOUT = 5  # seconds; reporting waits on Vapula less than a job submission would
 TEAM_REVIEW = "vapula-team-review"  # a team job's integration -> default-branch pull request (vap-71eu)
+# Sent with every report: Vapula settles a team review pull request only from a scanner that judges it
+# by review_owner_commits (rules 2). An older scanner sends none, and its report is refused, not kept.
+RULES = 2
 
 
 def risk(pull):
@@ -100,26 +103,40 @@ def review_owner_commits(repo, pull, reviewed, fleet, gitea, token):
     """Whether a team review pull request (integration -> default) carries a commit the fleet did not make.
 
     Its head moves with every merge into the shared integration branch, so the rule above does not
-    hold. *reviewed* are the integration commits final reviews checked; they and their ancestors are
-    covered. From the head, the first-parent chain back to them must be merges made by the *fleet*
-    (Gitea's merge of a pull request into integration, by the bot or Vapula's account); what such
-    a merge brings in is another pull request, judged in its own row. A commit on that chain that is
-    not such a merge (a direct push, an owner's merge or update-branch) is someone's change, and so
-    is a head whose chain never meets a reviewed commit (integration rewritten).
+    hold. The fleet changes integration only by merging pull requests into it (Gitea merge commits by
+    the bot or Vapula's account, *fleet*); what such a merge brings in is another pull request, judged
+    in its own row. So integration's first-parent chain must hold only such merges: from the head
+    back to a *reviewed* commit (what a final review checked), and from each reviewed commit back to
+    the default branch (commits Gitea does not list). Any other commit on it (a direct push, an
+    owner's merge or update-branch) is someone's change, and so is a head whose chain never meets a
+    reviewed commit (integration rewritten). A listing as long as the scanner reads may be cut
+    short, so the end of the chain cannot be told from the cut: it counts as someone's change.
     """
     head = (pull.get("head") or {}).get("sha")
-    if head in reviewed:
-        return False
     commits = pull_commits(repo, pull["number"], gitea, token)
-    covered = set().union(*(ancestors(sha, commits) for sha in reviewed))
+    if len(commits) >= COMMIT_PAGES * 50:
+        return True
     by_sha = {item.get("sha"): item for item in commits}
+
+    def first_parent(sha):
+        """The first parent of a fleet merge; None for any other listed commit; "" off the list."""
+        item = by_sha.get(sha)
+        if item is None:
+            return ""
+        parents = [(parent or {}).get("sha") for parent in item.get("parents") or []]
+        return parents[0] if len(parents) >= 2 and (item.get("author") or {}).get("login") in fleet else None
+
     current = head
-    while current not in covered:
-        item = by_sha.get(current)
-        parents = [(parent or {}).get("sha") for parent in (item or {}).get("parents") or []]
-        if item is None or len(parents) < 2 or (item.get("author") or {}).get("login") not in fleet:
+    while current not in reviewed:
+        current = first_parent(current)
+        if not current:  # someone's commit, or off the list without meeting a reviewed commit
             return True
-        current = parents[0]
+    for sha in reviewed:
+        current = sha
+        while current:
+            current = first_parent(current)
+            if current is None:
+                return True
     return False
 
 
@@ -218,7 +235,7 @@ def collect(repo, pulls, bot, token, *, gitea, work_for, call=vapula_client.call
         try:
             facts = report(repo, pull, fleet_sha, bot, gitea, token, shas, outside, opened_with, team_review)
             reports.append({**facts, "opened_at": clean(facts["opened_at"]),
-                            "closed_at": clean(facts["closed_at"]), **extra})
+                            "closed_at": clean(facts["closed_at"]), "rules": RULES, **extra})
         except Exception as exc:  # noqa: BLE001 - one pull request's facts are retried next scan
             print(f"  {repo}!{number}: track record deferred ({str(exc)[:200]})")
     if reports:

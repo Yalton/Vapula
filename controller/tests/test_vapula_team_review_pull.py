@@ -216,8 +216,11 @@ class MergeReviewTests(TeamCase):
     def setUp(self):
         super().setUp()
         self.head = None  # None: the integration commit the final review checked out
+        self.author = "vapula"  # who opened the review pull request; Vapula's own login below
+        self.git.bot_login.return_value = "vapula"
         self.git.review_pull.side_effect = lambda repo, **kw: (
-            {"number": 41, "html_url": "https://g/o/r/pulls/41", "head": {"sha": self.head or self.reviewed()}}
+            {"number": 41, "html_url": "https://g/o/r/pulls/41", "head": {"sha": self.head or self.reviewed()},
+             "user": {"login": self.author}}
             if repo == "o/r" else None)
         self.on_default = True  # False: the integration branch holds commits the default branch lacks
         self.git.on_default.side_effect = lambda repo, sha: self.on_default
@@ -342,6 +345,13 @@ class MergeReviewTests(TeamCase):
         self.head = "integration-head"
         with patch.object(self.store, "set_reviewed_shas"):  # a job from before reviewed_shas_json
             self.finish_job()
+        self.assertEqual(self.thread()["review_pull"], "done")
+        self.assertIsNone(self.store.fleet_pull("o/r", 41))
+
+    def test_a_review_pull_request_someone_else_opened_is_not_recorded(self):
+        # review_pull reuses the owner's own integration -> default pull request; its merges are not the fleet's.
+        self.author = "owner"
+        self.finish_job()
         self.assertEqual(self.thread()["review_pull"], "done")
         self.assertIsNone(self.store.fleet_pull("o/r", 41))
 

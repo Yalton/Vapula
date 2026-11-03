@@ -2062,10 +2062,14 @@ class Store:
         report = track_record.validate(report)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT outcome, risk FROM fleet_pulls WHERE repo = ? AND number = ?",
+            row = db.execute("SELECT outcome, risk, source FROM fleet_pulls WHERE repo = ? AND number = ?",
                              (report["repo"], report["number"])).fetchone()
             if row is not None and row["outcome"]:
                 return "already"
+            if (row is not None and row["source"] == "vapula-team-review"
+                    and report["rules"] < track_record.TEAM_REVIEW_RULES):
+                # Left open: a current scanner settles it on a later scan.
+                return "rejected: a team review pull request needs a scanner that reports rules 2 or later"
             if row is None:
                 if not (report["source"] and report["fleet_sha"]):
                     return "unknown"
