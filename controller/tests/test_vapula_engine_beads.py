@@ -1326,7 +1326,8 @@ class ProjectPlanningCleanupTests(unittest.TestCase):
         self.assertEqual(self.eng.prune_workspaces(), [])  # planning: a turn may be running
         self.store.update_attempt(1, status="FINISHED", finished_at="2026-11-02T18:00:00+00:00")
         self.store.set_state(self.tid, "planned", "breakdown ready")
-        with patch("fleet.isolation.reclaim_candidate"), patch.object(self.eng, "_quiesce_attempt"):
+        with patch("fleet.isolation.reclaim_candidate"), patch.object(self.eng, "_quiesce_attempt"), \
+                patch("vapula.engine.isolation.container_states", return_value={}):
             self.assertEqual(self.eng.prune_workspaces(), [self.tid])
         self.assertFalse(stale.exists())
 
