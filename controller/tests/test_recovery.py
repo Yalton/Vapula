@@ -879,5 +879,74 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue((workspace / "work.txt").is_file())
 
 
+class CredentialScanTests(unittest.TestCase):
+    """A candidate that carries a Google sign-in token or the Antigravity home never commits."""
+
+    # Built at run time, so this file never holds anything shaped like a real token.
+    ACCESS = "ya29." + "A" * 40
+    REFRESH = "1//0" + "g" * 40
+
+    def setUp(self):
+        quiet_git = patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1",
+                                            "GIT_CONFIG_KEY_0": "maintenance.auto",
+                                            "GIT_CONFIG_VALUE_0": "false"})
+        quiet_git.start()
+        self.addCleanup(quiet_git.stop)
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        self.repo = Path(tempdir.name) / "repo"
+        self.repo.mkdir()
+        for args in (("init",), ("config", "user.email", "fleet@example.test"),
+                     ("config", "user.name", "Fleet")):
+            subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
+        (self.repo / "work.txt").write_text("base\n")
+        subprocess.run(["git", "-C", str(self.repo), "add", "work.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "base"], check=True, capture_output=True)
+
+    def _head(self):
+        return subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True,
+                              text=True, capture_output=True).stdout.strip()
+
+    def test_a_token_in_a_changed_file_rejects_the_candidate_without_printing_it(self):
+        for secret in (self.ACCESS, self.REFRESH):
+            with self.subTest(secret=secret[:4]):
+                (self.repo / "notes.txt").write_text(f"token = {secret}\n")
+                candidate = recovery.inspect_trusted(self.repo)
+                self.assertTrue(candidate.detail.startswith("credential rejected:"), candidate.detail)
+                self.assertIn("notes.txt", candidate.detail)
+                self.assertNotIn(secret, candidate.detail)
+                self.assertTrue(recovery.publication_rejected(candidate))
+                with self.assertRaises(recovery.CredentialFound):
+                    recovery.commit(candidate, "leak")
+                self.assertNotIn("notes.txt", subprocess.run(
+                    ["git", "-C", str(self.repo), "ls-tree", "-r", "--name-only", "HEAD"],
+                    check=True, text=True, capture_output=True).stdout)
+
+    def test_the_antigravity_home_is_rejected_by_path(self):
+        for name in (".gemini/oauth_creds.json", "fleet-agy/settings.json"):
+            with self.subTest(name=name):
+                subprocess.run(["git", "-C", str(self.repo), "reset", "-q", "--hard"], check=True)
+                subprocess.run(["git", "-C", str(self.repo), "clean", "-qfdx"], check=True)
+                (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / name).write_text("{}\n")
+                candidate = recovery.inspect_trusted(self.repo)
+                self.assertTrue(candidate.detail.startswith("credential rejected:"), candidate.detail)
+                self.assertIn(name, candidate.detail)
+
+    def test_ordinary_code_that_looks_close_is_not_a_token(self):
+        (self.repo / "calc.py").write_text("half = n 1//2\nurl = 'ya29.short'\n")
+        candidate = recovery.inspect_trusted(self.repo)
+        self.assertEqual(candidate.detail, "candidate changes found")
+        self.assertNotEqual(recovery.commit(candidate, "ok"), "")
+
+    def test_save_wip_refuses_a_token_before_it_commits(self):
+        head = self._head()
+        (self.repo / "notes.txt").write_text(self.ACCESS + "\n")
+        with self.assertRaises(recovery.CredentialFound) as caught:
+            recovery.save_wip(self.repo, "refs/heads/wip", "wip", token="", remote_url=str(self.repo))
+        self.assertNotIn(self.ACCESS, str(caught.exception))
+        self.assertEqual(self._head(), head)
+
+
 if __name__ == "__main__":
     unittest.main()

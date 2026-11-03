@@ -293,7 +293,9 @@ class AntigravitySummaryTests(unittest.TestCase):
                          "usage: claude unknown; codex unknown; antigravity unknown")
 
     def test_google_tokens_are_redacted(self):
-        text = subscription.redact("token ya29.a0AfB_secret and refresh 1//0gSecret-refresh")
-        self.assertNotIn("ya29.a0AfB_secret", text)
-        self.assertNotIn("1//0gSecret-refresh", text)
+        access, refresh = "ya29.a0AfB_" + "s" * 30, "1//0gSecret-refresh" + "r" * 30
+        text = subscription.redact(f"token {access} and refresh {refresh}; half = n 1//2")
+        self.assertNotIn(access, text)
+        self.assertNotIn(refresh, text)
+        self.assertIn("n 1//2", text)
 

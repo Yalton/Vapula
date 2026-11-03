@@ -27,7 +27,7 @@ import time
 import uuid
 from pathlib import Path
 
-from fleet import antigravity, isolation, usage
+from fleet import antigravity, isolation, subscription, usage
 from fleet.harness_contract import stable_event_id
 from fleet.opencode_event_size import truncate_tool_call
 
@@ -206,6 +206,18 @@ def fetch_events(worker: isolation.Worker, since: str | None = None, timeout: fl
     for stamp, line, message in _messages(claude_worker._log_lines(worker.container, since, timeout)):
         digest = hashlib.sha256(f"{stamp} {line}".encode()).hexdigest()
         for index, activity in _activities(message, line, worker.conversation):
-            events.append({**activity, "id": stable_event_id(worker.conversation, f"{digest}:{index}"),
+            events.append({**_redacted(activity), "id": stable_event_id(worker.conversation, f"{digest}:{index}"),
                            "timestamp": stamp})
     return events
+
+
+def _redacted(value):
+    """*value* with every string passed through subscription.redact: the agent holds a
+    Google token, and anything it prints is stored and shown."""
+    if isinstance(value, str):
+        return subscription.redact(value)
+    if isinstance(value, dict):
+        return {key: _redacted(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redacted(item) for item in value]
+    return value

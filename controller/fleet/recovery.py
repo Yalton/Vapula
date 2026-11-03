@@ -126,10 +126,51 @@ def inspect_trusted(workdir: str | Path) -> Candidate | None:
     if generated:
         names = ", ".join(sorted(generated)[:10])
         return Candidate(workspace, head, True, f"generated artifacts rejected: {names}")
+    leaked = credential_leaks(workspace)
+    if leaked:
+        return Candidate(workspace, head, True, f"credential rejected: {', '.join(leaked[:10])}")
     checked = _git(workspace, "diff", "--cached", "--check", check=False)
     if checked.returncode:
         return Candidate(workspace, head, True, f"git diff --check failed: {checked.stdout}{checked.stderr}".strip())
     return Candidate(workspace, head, True, "candidate changes found")
+
+
+class CredentialFound(RuntimeError):
+    """A staged change carries a sign-in token or an agent's credential home."""
+
+
+# Google OAuth tokens as Antigravity stores them: an access token (ya29.) and a
+# refresh token (1//0...). Long minimums keep code such as ``n 1//2`` out.
+_GOOGLE_TOKEN = re.compile(rb"ya29\.[A-Za-z0-9_-]{20,}|1//0[A-Za-z0-9_-]{30,}")
+# Directories that only ever hold an agent's sign-in: the agy home, and its
+# read-only mount inside an Antigravity worker.
+_CREDENTIAL_DIRS = {".gemini", "fleet-agy"}
+
+
+def credential_leaks(workdir: str | Path) -> list[str]:
+    """Staged paths that hold a Google token or sit in a credential home, sorted.
+
+    Only names are returned, never the matched text: the result is shown to the owner.
+    """
+    workspace = Path(workdir)
+    names = _git(workspace, "diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z").stdout.split("\0")
+    found = {name for name in names if name and _CREDENTIAL_DIRS.intersection(Path(name).parts)}
+    diff = subprocess.run(["git", "-c", "maintenance.auto=false", "-C", str(workspace), "diff", "--cached", "--text", "--no-color",
+                           "--no-ext-diff", "--no-textconv", "-U0", "--diff-filter=ACMRT"],
+                          capture_output=True, check=True).stdout
+    current = ""
+    for line in diff.splitlines():
+        if line.startswith(b"+++ "):
+            current = line[4:].decode(errors="replace").removeprefix("b/")
+        elif line.startswith(b"+") and _GOOGLE_TOKEN.search(line):
+            found.add(current)
+    return sorted(found)
+
+
+def _refuse_credentials(workspace: Path) -> None:
+    leaked = credential_leaks(workspace)
+    if leaked:
+        raise CredentialFound(f"credential rejected: {', '.join(leaked[:10])}")
 
 
 def tracked(workdir: str | Path, sha: str, name: str) -> bool:
@@ -144,7 +185,8 @@ def _generated_artifact(name: str) -> bool:
 
 
 def publication_rejected(candidate: Candidate) -> bool:
-    return candidate.detail.startswith(("git diff --check failed", "generated artifacts rejected:"))
+    return candidate.detail.startswith(("git diff --check failed", "generated artifacts rejected:",
+                                        "credential rejected:"))
 
 
 def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None = None,
@@ -406,6 +448,7 @@ def save_wip(workspace: Path, ref: str, message: str, *, token: str, remote_url:
     """
     _stage_evidence(workspace)
     _git(workspace, "add", "-A")
+    _refuse_credentials(workspace)
     _git(workspace, *_identity(workspace), "commit", "--allow-empty", "-m", message)
     sha = _git(workspace, "rev-parse", "HEAD").stdout.strip()
     try:
@@ -513,6 +556,7 @@ def commit(candidate: Candidate, message: str) -> str:
     status = _git(candidate.workspace, "status", "--porcelain=v1").stdout.strip()
     if status:
         _git(candidate.workspace, "add", "-A")
+        _refuse_credentials(candidate.workspace)
         _git(candidate.workspace, *_identity(candidate.workspace), "commit", "-m", message)
     return _git(candidate.workspace, "rev-parse", "HEAD").stdout.strip()
 

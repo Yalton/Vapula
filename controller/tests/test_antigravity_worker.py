@@ -123,6 +123,7 @@ class EventTests(unittest.TestCase):
         kinds = [event["type"] for event in got]
         self.assertEqual(kinds, ["token", "tool_call", "token", "step_finish"])
         self.assertEqual(got[1]["tool"], "run_command")
+
         self.assertEqual(got[1]["status"], "completed")
         self.assertEqual(got[3]["cost"], 0)
         self.assertEqual(len({event["id"] for event in got}), len(got))
@@ -132,6 +133,16 @@ class EventTests(unittest.TestCase):
                            "status": "done", "tool_info": {"command": "ls"}},
                           {"type": "result", "result": "All done", "usage": {"input_tokens": 3}}))
 
+    def test_a_token_in_the_stream_is_redacted_everywhere(self):
+        secret = "ya29." + "B" * 40
+        got = self.events({"type": "step_update", "step_type": "planner_response", "step_id": "1",
+                           "text": f"found {secret}"},
+                          {"type": "step_update", "step_type": "tool", "step_id": "2", "tool_name": "run_command",
+                           "status": "done", "tool_info": {"command": f"cat x # {secret}"}},
+                          f"AGY_ERROR: bad token {secret}")
+        self.assertTrue(got)
+        self.assertNotIn(secret, json.dumps(got))
+        self.assertIn("[redacted]", json.dumps(got))
     def test_limit_and_sign_in_lines_are_errors_the_engine_can_read(self):
         got = self.events("AGY_ERROR: individual quota reached for gemini-4-argon",
                           "error: Authentication expired. Please log back in.", "plain progress line")

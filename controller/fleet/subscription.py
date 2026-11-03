@@ -34,7 +34,7 @@ CODEX_STALE_S = 24 * 60 * 60
 PROVIDERS = ("claude", "codex")
 # Google's access (ya29.) and refresh (1//) tokens too: an agy error may echo them.
 _SECRET = re.compile(r"(sk-ant-[A-Za-z0-9_-]+|Bearer [^\s'\"]+|eyJ[A-Za-z0-9_.-]+|rt-[A-Za-z0-9_-]+"
-                     r"|ya29\.[A-Za-z0-9_.-]+|1//[A-Za-z0-9_-]+)")
+                     r"|ya29\.[A-Za-z0-9_.-]{20,}|1//0[A-Za-z0-9_-]{30,})")
 
 
 class PollError(RuntimeError):
