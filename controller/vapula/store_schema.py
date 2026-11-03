@@ -325,7 +325,10 @@ MIGRATIONS = {
                  "wip_sha": "TEXT NOT NULL DEFAULT ''",
                  # A frontier worker's broker grant budget, and the input plus output tokens the broker
                  # reported when the grant was revoked (-1: never reported). Goal jobs charge these.
-                 "token_budget": "INTEGER NOT NULL DEFAULT 0", "tokens_spent": "INTEGER NOT NULL DEFAULT -1"},
+                 "token_budget": "INTEGER NOT NULL DEFAULT 0", "tokens_spent": "INTEGER NOT NULL DEFAULT -1",
+                 # A team piece or final review: {repo: the PR line naming the data contracts it checked}
+                 # (vap-vzse), as JSON; '' when none were read.
+                 "review_contracts": "TEXT NOT NULL DEFAULT ''"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
     "messages": {"delivery_kind": "TEXT NOT NULL DEFAULT ''"},

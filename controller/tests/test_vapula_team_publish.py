@@ -1,12 +1,10 @@
-import os
-import subprocess
 import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import call, patch
 
 from fleet import launch
-from team_fixture import TeamCase, piece
+from team_fixture import RealGitTeamCase, TeamCase, git, piece
 
 
 class PublishTests(TeamCase):
@@ -165,38 +163,8 @@ class PublishTests(TeamCase):
         self.git.close_pull.assert_called_once()
 
 
-def git(*args):
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
-
-
-class RealGitPublishTests(TeamCase):
+class RealGitPublishTests(RealGitTeamCase):
     """Real clones, commits and pushes into local bare repositories standing in for Gitea."""
-    real_git = True
-
-    def setUp(self):
-        super().setUp()
-        identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
-                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
-        env = patch.dict(os.environ, identity)
-        env.start()
-        self.addCleanup(env.stop)
-        self.bare = {}
-        for repo in ("o/r", "o/kit"):
-            seed = self.root / "seed" / repo
-            seed.mkdir(parents=True)
-            git("-C", str(seed), "init", "-q", "-b", "integration")
-            (seed / "README").write_text(repo)
-            git("-C", str(seed), "add", "-A")
-            git("-C", str(seed), "commit", "-q", "-m", "init")
-            self.bare[repo] = self.root / "gitea" / f"{repo}.git"
-            git("clone", "-q", "--bare", str(seed), str(self.bare[repo]))
-        self.git.clone_url.side_effect = lambda repo: str(self.bare[repo])
-
-    def build(self, name, text):
-        workspace = Path(self.live("builder", "p1")["workspace"])
-        (workspace / name).write_text(text)
-        self.finish("builder", "p1")
-        self.tick()
 
     def test_a_piece_rebuilt_after_changes_is_pushed_to_gitea(self):
         self.tick()

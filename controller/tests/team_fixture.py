@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -137,4 +139,52 @@ class TeamCase(unittest.TestCase):
 
     def review(self, piece_id, verdict, notes=()):
         self.finish("piece-review", piece_id, {".fleet-review.json": {"verdict": verdict, "notes": list(notes)}})
+        self.tick()
+
+
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class RealGitTeamCase(TeamCase):
+    """Real clones, commits and pushes into local bare repositories standing in for Gitea.
+
+    Each repository starts with *seed_files* on its integration branch. With *default_branch*
+    set, that branch holds the same commit and is the bare repository's HEAD (Gitea's default).
+    """
+    real_git = True
+    seed_files = {}
+    default_branch = ""
+
+    def setUp(self):
+        super().setUp()
+        identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        env = patch.dict(os.environ, identity)
+        env.start()
+        self.addCleanup(env.stop)
+        self.bare = {}
+        for repo in ("o/r", "o/kit"):
+            seed = self.root / "seed" / repo
+            seed.mkdir(parents=True)
+            git("-C", str(seed), "init", "-q", "-b", "integration")
+            (seed / "README").write_text(repo)
+            for name, text in self.seed_files.items():
+                (seed / name).parent.mkdir(parents=True, exist_ok=True)
+                (seed / name).write_text(text)
+            git("-C", str(seed), "add", "-A")
+            git("-C", str(seed), "commit", "-q", "-m", "init")
+            if self.default_branch:
+                git("-C", str(seed), "branch", self.default_branch)
+            self.bare[repo] = self.root / "gitea" / f"{repo}.git"
+            git("clone", "-q", "--bare", str(seed), str(self.bare[repo]))
+            if self.default_branch:
+                git("--git-dir", str(self.bare[repo]), "symbolic-ref", "HEAD", f"refs/heads/{self.default_branch}")
+        self.git.clone_url.side_effect = lambda repo: str(self.bare[repo])
+
+    def build(self, name, text, piece_id="p1"):
+        workspace = Path(self.live("builder", piece_id)["workspace"])
+        (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / name).write_text(text)
+        self.finish("builder", piece_id)
         self.tick()

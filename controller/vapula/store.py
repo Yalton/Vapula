@@ -39,7 +39,7 @@ TEAM_STATES = {"queued", "leading", "running", "final-review", "epic-final-pendi
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation",
                   "opencode_turn_id", "opencode_user_id", "opencode_started_ms", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent", "repo_shas_json",
-                  "wip_sha", "token_budget", "tokens_spent"}
+                  "wip_sha", "token_budget", "tokens_spent", "review_contracts"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
                  "stop_message_id", "completion_summary", "review_pull", "reviewed_shas_json", "merged_at",

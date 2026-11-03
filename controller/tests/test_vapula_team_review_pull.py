@@ -3,12 +3,13 @@
 import json
 import unittest
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from vapula import gitea
 from vapula.gitea import GiteaError
 from vapula.team_engine import SAY_TYPE, review_body_quote
-from team_fixture import TeamCase, piece
+from team_fixture import RealGitTeamCase, TeamCase, git, piece
 
 
 class ReviewPullTests(TeamCase):
@@ -332,6 +333,80 @@ class MergeReviewTests(TeamCase):
         self.assertEqual(self.git.merge.call_count, self.piece_merge_calls)
         self.assertNotIn("review-pr-merged:o/r:41", self.ids())
 
+
+CONTRACTS = {"contracts": [{"resource": "orders", "kind": "table", "description": "totals are net of discount",
+                            "paths": ["app/orders.py", "reports/**"]}]}
+
+
+class TeamContractTests(RealGitTeamCase):
+    """vap-vzse: team piece and final reviews apply the base commit's .fleet.json data contracts."""
+    default_branch = "main"
+    seed_files = {".fleet.json": json.dumps(CONTRACTS), "app/orders.py": "TOTAL = 1\n",
+                  "reports/nightly.py": "from app.orders import TOTAL\n"}
+
+    def prompt_of(self, role, piece_id=""):
+        self.assertIsNotNone(self.live(role, piece_id))
+        return self.launch.call_args.args[1]  # the newest worker is the one under review
+
+    def merged_into_integration(self, piece_id="p1"):
+        p = self.store.piece(self.job, piece_id)
+        git("--git-dir", str(self.bare[p["repo"]]), "update-ref", "refs/heads/integration", p["commit_sha"])
+        self.git.pull.return_value = {"state": "closed", "merged": True}
+        self.tick()
+
+    def test_piece_and_final_reviews_check_contracts_and_record_them(self):
+        self.git.review_pull.side_effect = lambda repo, **kw: (
+            {"number": 41, "html_url": "https://g/o/r/pulls/41"} if repo == "o/r" else None)
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.build("app/orders.py", "TOTAL = 2\n")
+        prompt = self.prompt_of("piece-review", "p1")
+        self.assertIn("Data contracts touched by this change", prompt)
+        self.assertIn("orders (table): totals are net of discount", prompt)
+        self.assertIn('Other readers and writers: "reports/nightly.py"', prompt)
+        self.review("p1", "approve")
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertIn("Data contracts checked: orders (table).", body)
+        self.assertTrue(body.rstrip().endswith(gitea.RISK_PENDING))
+        self.tick()  # publishing again (a restart) neither repeats nor drops the line
+        self.assertEqual(self.git.open_pull.call_args.kwargs["body"].count("Data contracts checked"), 1)
+        self.merged_into_integration()
+        self.lead_says({"final_review": True})
+        prompt = self.prompt_of("final-review")
+        self.assertIn("Data contracts touched by this change", prompt)
+        self.assertIn('Changed here: "app/orders.py"', prompt)
+        self.finish("final-review", files={".fleet-final-review.json": {"verdict": "approve"}})
+        self.tick()
+        self.tick()
+        self.lead_says({"done": "Orders are in."})
+        body = self.git.review_pull.call_args_list[0].kwargs["body"]
+        self.assertIn("Data contracts checked: orders (table).", body)
+
+    def test_a_piece_that_drops_a_contract_is_reviewed_against_its_base(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        workspace = Path(self.live("builder", "p1")["workspace"])
+        (workspace / ".fleet.json").write_text(json.dumps({"contracts": []}))
+        self.build("reports/nightly.py", "TOTAL = 3\n")
+        prompt = self.prompt_of("piece-review", "p1")
+        self.assertIn("changes the .fleet.json contracts", prompt)
+        self.assertIn("Data contracts touched by this change", prompt)
+
+
+
+class TeamWithoutContractsTests(RealGitTeamCase):
+    default_branch = "main"
+    seed_files = {"app/orders.py": "TOTAL = 1\n"}
+
+    def test_a_repository_without_contracts_adds_nothing(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.build("app/orders.py", "TOTAL = 2\n")
+        self.assertIsNotNone(self.live("piece-review", "p1"))
+        prompt = self.launch.call_args.args[1]
+        self.assertNotIn("Data contracts", prompt)
+        self.review("p1", "approve")
+        self.assertNotIn("Data contracts", self.git.open_pull.call_args.kwargs["body"])
 
 class ClientReviewPullTests(unittest.TestCase):
     def client(self, routes):

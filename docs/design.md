@@ -256,7 +256,27 @@ Design choices (vap-ec0r.8):
 - The controller, not the reviewer, decides which contracts were checked, so
   the PR line does not depend on the reviewer's output format.
 
-Vapula team piece and final reviews do not read contracts yet.
+Vapula team reviews apply the same contracts, with the same prompt section and
+PR line (vap-vzse):
+
+- **Piece review.** The base is the piece's `starting_sha`, the integration
+  commit it branched from, read in the controller's own checkout of the piece;
+  the diff runs from there to the verified commit. The piece's pull request
+  carries the `Data contracts ...` line above the risk marker.
+- **Final review.** The base is the merge base of the integration head and the
+  default branch (the reviewer clone's `origin/HEAD`), the commit the review
+  pull request merges onto, so a contract another fleet change added to
+  integration but the owner has not merged does not count. The diff runs from
+  there to the integration head, which is everything the review pull request
+  merges, and can include earlier integration work the job did not make. Without
+  a merge base the job's base commit stands in. Each repository of the job gets
+  its own section (prefixed `In owner/repo:` when there are several), and the
+  review pull request shows that repository's line from the final review whose
+  commits it reviewed.
+- The lines are kept on the review attempt (`attempts.review_contracts`, JSON
+  by repository), so a restart or a republish shows the same line once and
+  never computes it again for that attempt. A piece whose base commit is
+  unknown skips contracts.
 
 ## Track record
 
