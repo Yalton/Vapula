@@ -882,7 +882,7 @@ class AntigravityDirectTests(unittest.TestCase):
         builder = {"provider": "antigravity", "model": "gemini-4-argon", "agent": "argon"}
         with patch.object(self.eng.cfg, "planner_engine", return_value=claude, create=True) as planner, \
                 patch.object(self.eng, "running_count", return_value=0):
-            got = self.eng._publication_engine(self.store.thread(tid), builder, "publication-review")
+            got = self.eng._publication_reader(self.store.thread(tid), builder)
             self.assertEqual(got, claude)
             planner.assert_called_once_with("claude", None)
             # The repair writes; it stays on the builder's own provider.

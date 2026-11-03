@@ -396,7 +396,8 @@ def _agent(item, field):
 
 
 def _team(raw, agents, field="team"):
-    """*agents* maps each agent id to its Agent."""
+    """*agents* maps each agent id to its Agent, or is a set of ids (a stored roster, read
+    without the agents' engines: only names are checked)."""
     team = _object(raw, TEAM_KEYS, field)
 
     def known(value, where):
@@ -406,7 +407,7 @@ def _team(raw, agents, field="team"):
 
     def reads(value, where):
         known(value, where)
-        if agents[value].engine.provider in NO_READ_ONLY_PROVIDERS:
+        if isinstance(agents, dict) and agents[value].engine.provider in NO_READ_ONLY_PROVIDERS:
             raise SettingsError(f"{agents[value].name} runs on {RUNTIME_LABELS.get(agents[value].engine.runtime)}, "
                                 "which cannot lead or review yet; pick another agent", where)
         return value

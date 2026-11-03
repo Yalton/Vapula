@@ -2318,25 +2318,30 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return row
         return None
 
-    def _publication_engine(self, thread, builder, role="publication-repair"):
-        """Recheck the selected provider and local slot; never reroute the model, except that a
-        reviewer of work built where no read-only role may run yet is the Auto planner's."""
+    def _publication_reader(self, thread, builder):
+        """The reviewer of work built where no read-only role may run yet (Antigravity): the
+        Auto planner's frontier pick, or None while it waits."""
         if self.running_count() >= self.cfg.max_direct_workers:
             self.store.set_state(thread["id"], "publishing", "waiting for a review worker slot")
             return None
-        if role == "publication-review" and builder["provider"] in fleet_settings.NO_READ_ONLY_PROVIDERS:
-            self.capacity.refresh()
-            provider, reason = self._reader(thread, builder["provider"])
-            resolved = self.cfg.planner_engine(provider, None) if provider else None
-            if resolved is None:
-                self.store.set_state(thread["id"], "publishing",
-                                     f"waiting for review capacity: {reason or 'no reviewer agent resolves'}")
-                return None
-            wait = self.local_slot_wait(provider, resolved)
-            if wait:
-                self.store.set_state(thread["id"], "publishing", wait)
-                return None
-            return resolved
+        self.capacity.refresh()
+        provider, reason = self._reader(thread, builder["provider"])
+        resolved = self.cfg.planner_engine(provider, None) if provider else None
+        if resolved is None:
+            self.store.set_state(thread["id"], "publishing",
+                                 f"waiting for review capacity: {reason or 'no reviewer agent resolves'}")
+            return None
+        wait = self.local_slot_wait(provider, resolved)
+        if wait:
+            self.store.set_state(thread["id"], "publishing", wait)
+            return None
+        return resolved
+
+    def _publication_engine(self, thread, builder):
+        """Recheck the selected provider and local slot; never reroute the model."""
+        if self.running_count() >= self.cfg.max_direct_workers:
+            self.store.set_state(thread["id"], "publishing", "waiting for a review worker slot")
+            return None
         contact = self._job_contact(thread)
         self.capacity.refresh()
         provider, reason = self.capacity.decide(contact)
@@ -2375,7 +2380,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 f"{goal['token_budget']:,} tokens)")
 
     def _publication_start(self, thread, builder, trusted, role, round_, prompt, settings):
-        resolved = self._publication_engine(thread, builder, role)
+        resolved = (self._publication_reader(thread, builder)
+                    if role == "publication-review" and builder["provider"] in fleet_settings.NO_READ_ONLY_PROVIDERS
+                    else self._publication_engine(thread, builder))
         if resolved is None:
             return False
         agent = builder["agent"] or thread["contact"]
