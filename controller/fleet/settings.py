@@ -25,14 +25,15 @@ HANDLE = re.compile(r"[a-z0-9_]{1,24}")
 # <agent id>-<12 hex of the image's sha256>.<kind>, as avatar_name() makes them.
 AVATAR = re.compile(r"[a-z][a-z0-9-]{0,31}-[0-9a-f]{12}\.(?:webp|png)")
 MODES = ("direct", "tickets")
-PROVIDERS = ("local", "claude", "codex", "frontier")
+PROVIDERS = ("local", "claude", "codex", "antigravity", "frontier")
 # The providers that run OpenCode on the fleet endpoint (fleet.local_endpoint).
 LOCAL_PROVIDERS = usage.LOCAL_TIERS
 # The one table of allowed engines: (runtime, provider) -> the model field it takes.
 # A new engine type is added here (and taught to fleet/launch.py), nowhere else.
-ENGINES = {("opencode", "local"): "model", ("opencode", "codex"): "model", ("claude-code", "claude"): "model", ("auto", "frontier"): "models"}
+ENGINES = {("opencode", "local"): "model", ("opencode", "codex"): "model", ("claude-code", "claude"): "model",
+           ("antigravity", "antigravity"): "model", ("auto", "frontier"): "models"}
 AUTO_PROVIDERS = ("claude", "codex")
-RUNTIME_LABELS = {"opencode": "OpenCode", "claude-code": "Claude Code", "auto": "Auto"}
+RUNTIME_LABELS = {"opencode": "OpenCode", "claude-code": "Claude Code", "antigravity": "Antigravity", "auto": "Auto"}
 MODEL_LIMIT = 200
 NAME_LIMIT = 40
 ENDPOINT_LIMIT = 500
@@ -40,6 +41,8 @@ ENDPOINT_LIMIT = 500
 CODEX_MODEL = "gpt-5.6-terra"
 DEFAULT_LOCAL_MODEL = "ornith-1.5-q4"  # the llama.cpp server on llmhost
 DEFAULT_CLAUDE_MODEL = "opus"  # an alias for the current Opus model
+# agy's base Gemini slug: agy picks its default thinking level (gemini-4-argon-high etc. pin one).
+DEFAULT_ANTIGRAVITY_MODEL = "gemini-4-argon"
 # The retired local-small tier (Nemotron on mlbox, ticket agent Pip). A settings
 # file that still names it is upgraded without it (upgrade()).
 RETIRED_PROVIDER = "local-small"
@@ -62,7 +65,7 @@ TEAM_KEYS = {"lead", "builders", "piece_reviewer", "final_reviewer", "max_parall
 TEAM_ROLES = ("lead", "piece_reviewer", "final_reviewer")
 TEAM_BUILDERS = 8
 TEAM_PARALLEL = 8
-TIER_COST = {"local": 1, "codex": 2, "claude": 2, "frontier": 3}
+TIER_COST = {"local": 1, "codex": 2, "claude": 2, "antigravity": 2, "frontier": 3}
 AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
 # Optional agent keys: a settings file written before them stays valid.
 AGENT_OPTIONAL_KEYS = {"past_usage_gate"}
@@ -495,7 +498,8 @@ def default_models():
     """Today's models: the env values the runtimes read, else their defaults."""
     return {"local": os.environ.get("FLEET_OPENCODE_MODEL") or DEFAULT_LOCAL_MODEL,
             "claude": os.environ.get("FLEET_CLAUDE_MODEL") or DEFAULT_CLAUDE_MODEL,
-            "codex": CODEX_MODEL}
+            "codex": CODEX_MODEL,
+            "antigravity": os.environ.get("FLEET_AGY_MODEL") or DEFAULT_ANTIGRAVITY_MODEL}
 
 
 def ui_engine_options():

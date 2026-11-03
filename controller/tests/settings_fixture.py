@@ -66,7 +66,9 @@ def plain_engines():
     from fleet import claude_worker, launch, opencode_worker
     return {"local": fleet_settings.ResolvedEngine("opencode", "local", opencode_worker.MODEL, opencode_worker.BASE_URL),
             "claude": fleet_settings.ResolvedEngine("claude-code", "claude", claude_worker.MODEL),
-            "codex": fleet_settings.ResolvedEngine("opencode", "codex", launch.CODEX_MODEL)}
+            "codex": fleet_settings.ResolvedEngine("opencode", "codex", launch.CODEX_MODEL),
+            "antigravity": fleet_settings.ResolvedEngine("antigravity", "antigravity",
+                                                         fleet_settings.DEFAULT_ANTIGRAVITY_MODEL)}
 
 
 

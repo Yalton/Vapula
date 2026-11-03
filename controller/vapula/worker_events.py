@@ -32,6 +32,9 @@ def fetch_events(worker, since):
     if worker.runtime == isolation.CLAUDE_CODE:
         from fleet import claude_worker
         return claude_worker.fetch_events(worker, since, timeout=REQUEST_TIMEOUT)
+    if worker.runtime == isolation.ANTIGRAVITY:
+        from fleet import antigravity_worker
+        return antigravity_worker.fetch_events(worker, since, timeout=REQUEST_TIMEOUT)
     return []
 
 
@@ -49,6 +52,8 @@ def send_message(worker, text, *, provider="local", model=None):
         return
     if worker.runtime == isolation.CLAUDE_CODE:
         raise RuntimeError("a Claude Code worker cannot take a message mid-turn")
+    if worker.runtime == isolation.ANTIGRAVITY:
+        raise RuntimeError("an Antigravity worker cannot take a message mid-turn")
     raise RuntimeError(f"a {worker.runtime} worker cannot take a message")
 
 

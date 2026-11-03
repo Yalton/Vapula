@@ -56,6 +56,22 @@ def launched_model(tier, engine):
     return _engine_args(tier, engine)["model"]
 
 
+class ProviderBusy(RuntimeError):
+    """The provider's own worker cap is full (Antigravity: antigravity.MAX_WORKERS)."""
+
+
+def _start_antigravity(workdir, prompt, *, name, models, limits, on_worker, on_launch):
+    """An agy worker: no broker grant, since the worker holds its own Antigravity sign-in."""
+    from fleet import antigravity, antigravity_worker
+    if antigravity.running() >= antigravity.MAX_WORKERS:
+        raise ProviderBusy(f"{antigravity.MAX_WORKERS} Antigravity worker(s) already running")
+    if on_worker:
+        on_worker(name)
+    if on_launch:
+        on_launch()
+    return antigravity_worker.start(workdir, prompt, name=name, model=models["model"], **limits), ""
+
+
 def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=None,
           claude_state=None, read_only=False, writable=(), engine=None, team_token=None, agent_id=None):
     """Launch one isolated worker; return it with its broker token ("" for local).
@@ -63,7 +79,9 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
     Local (any non-subscription tier) and codex workers serve OpenCode
     (fleet/opencode_worker.py); claude workers run the Claude Code CLI
     (fleet/claude_worker.py), since the Claude subscription serves only Claude
-    Code. ``frontier`` must be resolved to a provider before launch.
+    Code. antigravity workers run Google's agy (fleet/antigravity_worker.py)
+    with no broker grant, at most antigravity.MAX_WORKERS at once (else
+    ProviderBusy). ``frontier`` must be resolved to a provider before launch.
 
     *claude_state*: a controller-owned directory a Claude Code worker keeps its
     session in, so the caller can resume it later (claude_worker.state_dir).
@@ -93,6 +111,10 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
         models["agent_id"] = agent_id
     if team_token:
         models["team_token"] = team_token
+    if tier == "antigravity":
+        # Team MCP is not given to agy yet; its token stays out of the worker.
+        return _start_antigravity(workdir, prompt, name=name, models={"model": models["model"]}, limits=limits,
+                                  on_worker=on_worker, on_launch=on_launch)
     # Imported per call: opencode_worker imports this module.
     from fleet import claude_worker, opencode_worker
     if tier not in usage.PROVIDERS:
