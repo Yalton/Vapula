@@ -10,6 +10,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -401,6 +402,102 @@ class DispatchTests(unittest.TestCase):
     def test_other_issues_are_not(self):
         self.assertEqual(self.dispatch(self.bead()), 1)
         self.assertEqual(self.metadata_written()["bug_report"], "")
+
+
+class ReopenedIssueTests(unittest.TestCase):
+    """An issue the fleet closed as not reproduced and its owner reopened runs again (vap-zzhl)."""
+
+    REPO = "o/r"
+    BOT = "fleet-bot"
+
+    def setUp(self):
+        base.AgentPinTests.setUp(self)
+
+    def bead(self, **metadata):
+        return {"id": "fleet-1", "status": "closed", "labels": ["tier:local"],
+                "metadata": {"repo": self.REPO, "issue": 4, "phase": scan.PHASE_NOT_REPRODUCED,
+                             "bug_outcome_closed": "1", "bug_outcome": "already_fixed",
+                             "bug_outcome_reported": "1", scan.attempts_key("local"): 2, **metadata}}
+
+    def issue(self, labelled=True):
+        labels = [{"id": 1, "name": "agent"}, {"id": 2, "name": "bug"}]
+        if labelled:
+            labels.append({"id": 31, "name": bug_outcome.LABEL})
+        return {"number": 4, "title": "t", "body": "b", "labels": labels}
+
+    @staticmethod
+    def reopened(by, event=41):
+        return [{"id": 40, "type": "close", "user": {"login": "fleet-bot"}},
+                {"id": event, "type": "reopen", "user": {"login": by}}]
+
+    def gate(self, bead, timeline, issue=None):
+        calls = []
+        effects = unittest.mock.MagicMock()
+        effects.gitea.side_effect = lambda path, token, method="GET", payload=None: calls.append(
+            (method, path)) or {}
+        timeline_mock = (unittest.mock.MagicMock(side_effect=timeline) if isinstance(timeline, Exception)
+                         else unittest.mock.MagicMock(return_value=timeline))
+        existing = {f"gitea-{self.REPO}#4": bead}
+        with patch.object(scan, "gitea", effects.gitea), \
+                patch.object(scan, "issue_timeline", timeline_mock), \
+                patch.object(scan, "owner_is_user", return_value=True), \
+                patch.object(scan, "FLEET_SETTINGS", None), \
+                patch.object(scan.beads, "reopen_closed", effects.reopen_closed), \
+                patch.object(scan.beads, "set_metadata", effects.set_metadata), \
+                patch("builtins.print") as printed:
+            kept = scan.trusted_new_issues(self.REPO, [issue or self.issue()], existing, self.BOT, "token")
+        self.assertEqual([item["number"] for item in kept], [4])
+        self.printed = " ".join(str(c.args[0]) for c in printed.call_args_list)
+        self.timeline = timeline_mock
+        return effects, calls
+
+    def test_an_owner_reopen_requeues_the_bead_from_the_start(self):
+        bead = self.bead()
+        effects, calls = self.gate(bead, self.reopened("o"))
+        self.assertEqual(calls, [("DELETE", "/repos/o/r/issues/4/labels/31")])
+        names = [name for name, *_ in effects.mock_calls]
+        self.assertEqual(names, ["gitea", "set_metadata", "reopen_closed", "set_metadata"])
+        first = effects.set_metadata.call_args_list[0].kwargs
+        self.assertEqual(first["phase"], "queued")
+        self.assertEqual(first[scan.attempts_key("local")], 0)
+        self.assertEqual(first["bug_outcome"], "")
+        self.assertEqual(first["bug_outcome_reported"], "")
+        # Kept until the bead is open, so a failure part way is retried next scan.
+        self.assertNotIn("bug_outcome_closed", first)
+        self.assertEqual(effects.set_metadata.call_args_list[1].kwargs, {"bug_outcome_closed": ""})
+        effects.reopen_closed.assert_called_once_with("fleet-1")
+        self.assertEqual(bead["status"], "open")
+        self.assertIn("reopened", self.printed)
+
+    def test_a_reopen_by_the_bot_requeues(self):
+        effects, _ = self.gate(self.bead(), self.reopened(self.BOT))
+        effects.reopen_closed.assert_called_once_with("fleet-1")
+
+    def test_a_reopen_by_anyone_else_leaves_it_closed(self):
+        bead = self.bead()
+        effects, calls = self.gate(bead, self.reopened("mallory"))
+        self.assertEqual(calls, [])
+        effects.reopen_closed.assert_not_called()
+        effects.set_metadata.assert_not_called()
+        self.assertEqual(bead["status"], "closed")
+        self.assertIn("mallory", self.printed)
+
+    def test_an_unreadable_timeline_leaves_it_closed(self):
+        effects, calls = self.gate(self.bead(), OSError("gitea down"))
+        self.assertEqual(calls, [])
+        effects.reopen_closed.assert_not_called()
+
+    def test_without_the_label_on_the_issue_nothing_is_deleted(self):
+        effects, calls = self.gate(self.bead(), self.reopened("o"), self.issue(labelled=False))
+        self.assertEqual(calls, [])
+        effects.reopen_closed.assert_called_once_with("fleet-1")
+
+    def test_a_bead_closed_for_another_reason_is_left_alone(self):
+        bead = self.bead(bug_outcome_closed="", completion_pr="https://git.example/o/r/pulls/9")
+        effects, calls = self.gate(bead, self.reopened("o"))
+        self.timeline.assert_not_called()
+        effects.reopen_closed.assert_not_called()
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

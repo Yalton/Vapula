@@ -642,8 +642,21 @@ Design calls:
   and completed work lands; a human gate would make every stale bug cost the
   owner a click. The close is cheap to undo: the label finds them, and
   reopening a repo bead requeues it (the label is not in
-  `EXCLUDED_LABELS`). A reopened Gitea issue is not picked up again, since a
-  closed mirror stays closed; file a new issue to retry.
+  `EXCLUDED_LABELS`), and so does reopening a Gitea issue (below).
+- **A trusted reopen requeues an issue (vap-zzhl).** Sync otherwise leaves a
+  closed mirror closed, since an open issue is no evidence of outstanding
+  work. A mirror closed with `bug_outcome_closed` is the exception: when its
+  issue is open again, sync reads the timeline and requeues it only if the
+  latest `reopen` event is by a trusted labeler (the owner, the bot, or
+  `fleet.trusted_labelers`), the same people whose agent label starts work;
+  anyone else's reopen is logged and ignored, since issue text goes to a
+  worker with a shell. A requeue removes `fleet:not-reproduced` from the
+  issue, clears the bug-outcome fields and every attempt count
+  (`FRESH_ATTEMPT_FIELDS`), sets the phase to `queued`, reopens the mirror,
+  and clears `bug_outcome_closed` last, so a failure part way is retried on
+  the next scan. The mirror keeps its snapshot: steps added in a comment
+  reach the worker with the issue, but an edited title or body still holds
+  the bead at launch until a trusted re-label, as for any edit.
 - **Abuse costs an attempt.** A bad, unproven or misplaced outcome (work not
   labelled bug, a CI or repair run, code changes beside it) is dropped and
   logged; a run with nothing else to show is then an ordinary failed attempt.
