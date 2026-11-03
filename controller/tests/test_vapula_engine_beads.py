@@ -492,8 +492,6 @@ class BeadFixture:
                                ("fleet.isolation.running_containers", {"return_value": set()}),
                                ("fleet.isolation.reclaim_candidate", {}),
                                ("fleet.recovery.verify", {"side_effect": run_unittests}),
-                               # A needs-owner bead's work is pushed to a side branch: never to a network.
-                               ("fleet.recovery.save_wip", {"return_value": "5a7ed0000000abc"}),
                                ("fleet.recovery.import_candidate", {"wraps": recovery.import_candidate}),
                                ("vapula.worker_events.fetch_events", {"return_value": []})):
             patcher = patch(target, **kwargs)
@@ -524,6 +522,13 @@ class BeadFixture:
         self.assertEqual(self.thread()["state"], "publishing", self.thread()["reason"])
         self.step()  # publishing: the bead is verified and committed, or refused
         return self.store.current_attempt(self.tid)
+
+    def no_push(self):
+        """A needs-owner bead's work is pushed to a side branch: never to a network in these tests.
+        Only the tests that hand a bead off patch it, so a usage pause still saves its WIP for real."""
+        patcher = patch("fleet.recovery.save_wip", return_value="5a7ed0000000abc")
+        self.addCleanup(patcher.stop)
+        return patcher.start()
 
     def subjects(self):
         return git(self.repo, "log", "--format=%s").splitlines()
@@ -613,9 +618,7 @@ class BeadTests(BeadFixture, unittest.TestCase):
         self.assertFalse((Path(attempt["workspace"] + "-controller") / ".fleet-bead.json").exists())
 
     def test_a_bead_that_needs_the_owner_is_handed_off_and_the_next_bead_runs(self):
-        save = patch("fleet.recovery.save_wip", return_value="5a7ed0000000abc")
-        save_wip = save.start()
-        self.addCleanup(save.stop)
+        save_wip = self.no_push()
         attempt = self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC,
                                  ".fleet-needs-owner.md": "Which rounding mode?\n",
                                  ".fleet-assumptions.md": "used ints\n"})
@@ -664,6 +667,7 @@ class BeadTests(BeadFixture, unittest.TestCase):
         self.assertNotIn("used ints", body)  # nothing went ahead with that bead's assumptions
 
     def test_a_last_bead_that_needs_the_owner_publishes_the_earlier_beads(self):
+        self.no_push()
         first = self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
         core_sha = git(self.repo, "rev-parse", "HEAD")
         self.store.add_events(self.tid, [{"id": "t1", "type": "token", "content": "built core"}],
@@ -694,8 +698,8 @@ class BeadTests(BeadFixture, unittest.TestCase):
     def test_a_plan_whose_only_bead_needs_the_owner_stalls_for_the_owner(self):
         self.store.set_plan(self.tid, 0, [CORE], "local")
         self.store.update_bead(self.tid, 0, 1, bd_id="msg-1")
-        with patch("fleet.recovery.save_wip", return_value="5a7ed0000000abc"):
-            self.run_bead({"calc.py": CALC, ".fleet-needs-owner.md": "Which rounding mode?"})
+        self.no_push()
+        self.run_bead({"calc.py": CALC, ".fleet-needs-owner.md": "Which rounding mode?"})
         thread = self.thread()
         # Not merged: nothing was built, and merged reads as success and is pruned.
         self.assertEqual((thread["state"], thread["bead_seq"]), ("stalled", 2))
@@ -711,6 +715,7 @@ class BeadTests(BeadFixture, unittest.TestCase):
         self.assertEqual((thread["state"], thread["followups"], thread["bead_seq"]), ("queued", 1, 0))
 
     def test_a_restart_mid_hand_off_neither_repeats_it_nor_commits_the_file(self):
+        self.no_push()
         real_remove = engine.publication_review.remove_note
         calls = []
 

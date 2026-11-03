@@ -191,6 +191,7 @@ class MirrorTests(unittest.TestCase):
             mirror.close(a, "done")
             self.assertEqual(mirror.missing_links({b: [a], c: [a, b]}), {c: [a, b]})
 
+    @unittest.skipUnless(REAL_BD and shutil.which("git"), "real bd and git required")
     def test_real_bd_hands_a_bead_to_the_owner_once(self):
         with tempfile.TemporaryDirectory() as temp:
             mirror = real_mirror(Path(temp) / "ws")
