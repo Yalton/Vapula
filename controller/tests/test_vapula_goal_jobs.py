@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -99,9 +100,9 @@ class GoalFixture:
                                  mirror=MagicMock(), beads=True, clock=lambda: time.time() + self.offset)
         self.tid = self.store.create_direct(self.CONTACT, "o/r", "Make a calculator", past_gate="on",
                                             goal=goals.parse(self.GOAL))
-        gate = patch.object(self.eng, "_publication_gate", return_value=True)
-        gate.start()
-        self.addCleanup(gate.stop)
+        self.gate = patch.object(self.eng, "_publication_gate", return_value=True)
+        self.gate.start()
+        self.addCleanup(lambda: self.gate.stop() if self.gate is not None else None)
         self.branch = f"direct/{self.tid}"
         # The thread repository as _ensure_thread_repo leaves it: a checkout of the base.
         self.repo = self.eng.thread_repo(self.store.thread(self.tid))
@@ -514,6 +515,103 @@ class TokenBudgetTests(GoalFixture, unittest.TestCase):
         engine.launch.stop_and_revoke.return_value = {"input_tokens": 1, "output_tokens": 1, "pending_requests": 1}
         self.iterate({"a.txt": "a\n"})
         self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 100_000)
+
+
+class ReviewBudgetTests(GoalFixture, unittest.TestCase):
+    """The publication reviewer and repair spend the goal's frontier budget too (vap-me3k)."""
+    CONTACT = "claude"
+    GOAL = {"stop_command": "test -f done.txt", "token_budget": 100_000}
+
+    def setUp(self):
+        super().setUp()
+        self.gate.stop()  # the real publication review runs here
+        self.gate = None
+        self.git.settings.return_value = dict(SETTINGS, publication_review=True)
+        self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
+        self.spawn = patch.object(self.eng, "spawn", return_value=BEAD_WORKER)
+        self.spawn.start()
+        self.addCleanup(self.spawn.stop)
+        resolved = patch.object(self.eng, "_publication_engine",
+                                side_effect=lambda thread, builder: self.eng.cfg.engine_for("claude", "claude"))
+        resolved.start()
+        self.addCleanup(resolved.stop)
+
+    def meet(self, spent):
+        """One iteration that meets the goal, its worker charged *spent* tokens; the loop ends publishing."""
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": spent, "output_tokens": 0}
+        with patch.object(self.eng, "_publication_gate", return_value=False):
+            self.iterate({"done.txt": "yes\n", "calc.py": CALC, "tests/test_calc.py": TEST_CALC},
+                         check=(True, "ok"))
+        self.assertEqual((self.thread()["state"], self.thread()["goal_outcome"]), ("publishing", "met"))
+
+    def reviewer(self, role):
+        return next(a for a in self.store.attempts(self.tid) if a["role"] == role)
+
+    def finish(self, role, verdict=None, spent=0):
+        """The *role* worker finishes, having spent *spent* tokens and written *verdict*."""
+        attempt = self.reviewer(role)
+        if verdict is not None:
+            (Path(attempt["workspace"]) / ".fleet-review.json").write_text(json.dumps(verdict))
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": spent, "output_tokens": 0}
+        with patch.object(self.eng, "worker_status", return_value="FINISHED"):
+            self.step()
+
+    def test_the_reviewer_is_charged_and_its_grant_held_to_what_is_left(self):
+        self.meet(50_000)
+        self.step()  # the reviewer starts
+        attempt = self.reviewer("publication-review")
+        self.assertEqual(self.eng.spawn.call_args.args[6]["broker_budget"], 50_000)
+        self.assertEqual(attempt["token_budget"], 50_000)
+        self.finish("publication-review", {"verdict": "approve", "notes": [], "risk": "low",
+                                           "risk_reasons": ["small"]}, spent=12_000)
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 62_000)
+        self.step()  # the verdict is consumed: push and open the pull request
+        self.assertEqual(self.thread()["state"], "awaiting-ci")
+        self.assertIn("Fresh-context review", self.git.open_pull.call_args.kwargs["body"])
+
+    def test_a_spent_budget_skips_the_review_and_the_pull_request_says_so(self):
+        self.meet(85_000)  # 15,000 left: below a useful grant
+        self.step()
+        self.assertEqual(self.eng.spawn.call_count, 1)  # the iteration only: no reviewer
+        self.assertEqual(self.thread()["state"], "awaiting-ci")
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertIn("**Fresh-context review**", body)
+        self.assertIn("Skipped for commit", body)
+        self.assertIn("token budget is spent (85,000 of 100,000", body)
+        self.git.set_risk_label.assert_not_called()
+
+    def test_a_repair_the_budget_cannot_pay_for_is_skipped(self):
+        self.meet(50_000)
+        self.step()
+        self.finish("publication-review", {"verdict": "changes", "notes": ["rename x"], "risk": "medium",
+                                           "risk_reasons": ["naming"]}, spent=35_000)  # 15,000 left
+        self.step()  # no repair: publish with the reviewer's verdict
+        self.assertFalse(any(a["role"] == "publication-repair" for a in self.store.attempts(self.tid)))
+        self.assertEqual(self.thread()["state"], "awaiting-ci")
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertIn("Verdict: **changes**", body)
+        self.assertIn("skipped", body)
+        self.assertIn("rename x", body)
+
+    def test_a_repair_is_charged_and_its_grant_held_to_what_is_left(self):
+        self.meet(40_000)
+        self.step()
+        self.finish("publication-review", {"verdict": "changes", "notes": ["rename x"], "risk": "medium",
+                                           "risk_reasons": ["naming"]}, spent=20_000)
+        self.step()  # the repair starts with what is left
+        repair = self.reviewer("publication-repair")
+        self.assertEqual((self.eng.spawn.call_args.args[6]["broker_budget"], repair["token_budget"]),
+                         (40_000, 40_000))
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 0, "output_tokens": 0, "pending_requests": 1}
+        with patch.object(self.eng, "worker_status", return_value="ERROR"):
+            self.step()
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 100_000)  # the open grant, whole
+
+    def test_local_reviewers_are_not_charged(self):
+        aid = self.store.new_attempt(self.tid, self.branch, str(self.root / "r"), "local", bead_seq=1,
+                                     role="publication-review", continuation_of=1)
+        self.store.update_attempt(aid, tokens_spent=-1)
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 0)
 
 
 if __name__ == "__main__":

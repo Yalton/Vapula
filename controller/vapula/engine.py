@@ -2128,10 +2128,32 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return None
         return replace(resolved, model=builder["model"] or resolved.model)
 
+    def _goal_review_left(self, thread, builder):
+        """For a goal job's frontier reviewer or repair: the goal tokens left, or None when the
+        budget does not apply (not a goal job, or a local model, which is charged nothing)."""
+        if not thread.get("goal_json") or builder["provider"] not in usage.PROVIDERS:
+            return None
+        goal = self.goal(thread)
+        return goal["token_budget"] - self.store.goal_tokens_charged(thread["id"], thread["followups"])
+
+    def _goal_review_spent(self, thread, builder):
+        """Why a goal job's review or repair cannot start for lack of budget, or ''."""
+        left = self._goal_review_left(thread, builder)
+        if left is None or left >= goals.MIN_GRANT:
+            return ""
+        goal = self.goal(thread)
+        return (f"the goal's token budget is spent ({goal['token_budget'] - left:,} of "
+                f"{goal['token_budget']:,} tokens)")
+
     def _publication_start(self, thread, builder, trusted, role, round_, prompt, settings):
         resolved = self._publication_engine(thread, builder)
         if resolved is None:
             return False
+        left = self._goal_review_left(thread, builder)
+        if left is not None:
+            # Charged to the goal (Store.goal_tokens_charged); the broker refuses it past what is left.
+            budget = settings.get("broker_budget", project.DEFAULTS["broker_budget"])
+            settings = dict(settings, broker_budget=max(1, min(int(budget), int(left))))
         workspace = Path(f"{trusted}-{role}-{round_}")
         sha = builder["commit_sha"]
         worker_id = self.store.new_attempt(
@@ -2140,7 +2162,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             agent=builder["agent"] or thread["contact"], role=role,
             piece_id=str(round_), continuation_of=builder["id"])
         name = isolation.new_direct_name()
-        self.store.update_attempt(worker_id, container=name, starting_sha=sha, commit_sha=sha)
+        self.store.update_attempt(worker_id, container=name, starting_sha=sha, commit_sha=sha,
+                                  **({"token_budget": settings["broker_budget"]} if left is not None else {}))
         try:
             recovery.prepare(workspace, str(trusted), builder["branch"], token="", source=sha)
             if role == "publication-review":
@@ -2173,7 +2196,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         current = next((row for row in reversed(history) if row["scope_hash"] == sha), None)
         if current is not None:
             repair_attempt = self._publication_attempt(thread, builder, "publication-repair")
-            if current["verdict"] == "changes" and current["round"] == 1 and not (
+            # A goal job's budget may not pay for a repair: publish the verdict as it is.
+            unpaid = "" if repair_attempt else self._goal_review_spent(thread, builder)
+            if current["verdict"] == "changes" and current["round"] == 1 and not unpaid and not (
                     repair_attempt and repair_attempt["status"] == "no-change"):
                 return self._publication_repair(thread, builder, trusted, current, settings)
             body_path = pr_body_path(trusted)
@@ -2181,7 +2206,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if "**Fresh-context review**" not in body:
                 verdict = {"verdict": current["verdict"], "notes": current["notes"],
                            "risk": current["risk"], "risk_reasons": current["risk_reasons"]}
-                repair = "one repair attempted" if repair_attempt else ""
+                repair = ("one repair attempted" if repair_attempt
+                          else f"skipped, {unpaid}" if unpaid and current["verdict"] == "changes" else "")
                 section = publication_review.section(sha, current["agent"], current["model"],
                                                      verdict, repair, _review_contracts(trusted, sha))
                 _write_private(body_path, publication_review.with_risk(body, current["risk"])
@@ -2190,6 +2216,16 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if len(history) >= 2:
             self.store.set_state(thread["id"], "stalled", "reviewed head changed after the final review")
             return False
+        reviewing = self._publication_attempt(thread, builder, "publication-review")
+        unpaid = ("" if reviewing and reviewing["starting_sha"] == sha  # a reviewer of this commit started
+                  else self._goal_review_spent(thread, builder))
+        if unpaid:
+            # Like a loop that ran out of budget: no reviewer starts, and the pull request says so.
+            body_path = pr_body_path(trusted)
+            body = _read_regular(body_path) or pr_body(thread, "", self._steering(thread))
+            if "**Fresh-context review**" not in body:
+                _write_private(body_path, body + "\n\n" + publication_review.skipped_section(sha, unpaid))
+            return True
         return self._publication_review(thread, builder, trusted, settings, len(history) + 1)
 
     def _publication_review(self, thread, builder, trusted, settings, round_):

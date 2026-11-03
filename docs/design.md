@@ -897,8 +897,19 @@ grant is held to the tokens and time left, so the broker refuses requests past t
 still running when the wall clock runs out is stopped and not committed; verification and the
 check get at most the time left, and none starts once it is spent. An iteration is charged the
 input plus output tokens the broker reports at revoke, or its whole grant when there is no report
-(a failed launch included). Local iterations, the publication reviewer and repairs are not
-charged.
+(a failed launch included).
+
+**Review spend is goal spend.** The publication reviewer and its one repair run on the builder's
+provider after the loop ends, and on a frontier provider they are charged to the same budget
+(vap-me3k): their grant is held to what is left, and they are charged as an iteration is. When
+less than the 20,000-token floor is left (the same floor that ends the loop), no reviewer starts:
+the pull request carries a "Fresh-context review" section saying it was skipped and why, and
+the owner reviews it before merging, which a goal pull request needs anyway because Vapula never
+merges one. A repair the budget cannot pay for is skipped the same way and the section shows the
+reviewer's verdict with "Repair: skipped". The "charged" figure in the pull request's goal section
+is the loop's, written before the review. Local workers (iterations, reviewer, repair) have no
+broker grant and report no spend, so they are charged 0: a local model costs the subscription
+nothing, and the iteration and wall-clock caps still bound a local loop.
 
 **Usage gate.** A goal job's `past_gate` is fixed at `off`, so no iteration runs a subscription
 past the usage threshold. A gate pause waits in `usage-wait` and resumes the same iteration,

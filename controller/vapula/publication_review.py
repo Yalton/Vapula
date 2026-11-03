@@ -302,6 +302,13 @@ def _inert(text: str) -> str:
         "#", "#\u200b").replace("@", "@\u200b").replace("<", "&lt;")
 
 
+def skipped_section(sha: str, why: str) -> str:
+    """The PR section for a commit no fresh-context reviewer saw, and why."""
+    return "\n".join(["**Fresh-context review**", "",
+                      f"Skipped for commit `{sha[:40]}`: {_inert(why[:300])}.",
+                      "No reviewer read this change; review it yourself before merging."])
+
+
 def section(sha: str, agent: str, model: str, verdict: dict,
            repair: str = "", contracts: str = "") -> str:
     """Render a bounded PR section that cannot mention people or close issues."""
