@@ -10181,6 +10181,121 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                 scan.advance_publication_review(bead, "token")
                 publish.assert_called_once()
                 self.assertEqual(publish.call_args.args[3], head)
+
+    def test_ticket_review_checks_base_branch_data_contracts(self):
+        # vap-ec0r.8: the reviewer sees the other readers; the PR verdict names the contract.
+        with tempfile.TemporaryDirectory() as directory:
+            trusted = Path(directory) / "candidate"
+            subprocess.run(["git", "init", "-q", str(trusted)], check=True)
+            def git(*args):
+                return subprocess.run(["git", "-C", str(trusted), *args], check=True,
+                                      text=True, capture_output=True).stdout.strip()
+            (trusted / ".fleet.json").write_text(json.dumps({"contracts": [
+                {"resource": "orders", "kind": "table", "paths": ["writer.py", "reports/**"]}]}))
+            (trusted / "writer.py").write_text("write\n")
+            (trusted / "reports").mkdir()
+            (trusted / "reports" / "nightly.py").write_text("read\n")
+            git("add", "-A")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            (trusted / "writer.py").write_text("write net\n")
+            git("add", "-A")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "change")
+            head = git("rev-parse", "HEAD")
+            metadata = {"repo": "o/r", "issue": 7, "issue_title": "Fix product flow",
+                        "phase": scan.PHASE_PUBLICATION_REVIEW,
+                        "review_state": "pending", "review_workspace": str(trusted),
+                        "review_commit": head, "review_branch": "fix/issue-7",
+                        "review_tier": "local", "review_ci": "no", "review_round": 0,
+                        "review_intent": "Fix product flow", "starting_sha": base,
+                        "review_enabled": "yes"}
+            bead = {"id": "fleet-review", "status": "in_progress", "metadata": metadata}
+            worker = scan.isolation.Worker("fleet-worker-review", "http://e", "k", "c",
+                                           scan.isolation.OPENCODE)
+            with patch.object(scan.beads, "set_metadata", side_effect=lambda _, **f: metadata.update(f)), \
+                    patch.object(scan, "wait_for_ticket_agent", return_value=False), \
+                    patch.object(scan, "provider_usage", return_value={}), \
+                    patch.object(scan, "project_settings", return_value={"verify_command": "true"}), \
+                    patch.object(scan, "start_isolated", return_value=worker) as launch, \
+                    patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan, "stop_and_revoke"):
+                scan.advance_publication_review(bead, "token", max_spawn=1)
+                self.assertIn('"reports/nightly.py"', launch.call_args.args[1])
+                (Path(metadata["review_worker_workspace"]) / scan.review.PIECE_FILE).write_text(
+                    '{"verdict":"approve","notes":[],"risk":"medium","risk_reasons":["shared table"]}')
+                scan.advance_publication_review(bead, "token")
+                scan.advance_publication_review(bead, "token")
+            self.assertEqual(metadata["review_risk"], "medium")
+            self.assertIn("Data contracts checked: orders (table).", metadata["review_section"])
+
+    def test_a_waiting_review_does_not_recompute_contracts(self):
+        # Review fix: a review waiting for a slot reruns pending every scan.
+        with tempfile.TemporaryDirectory() as directory:
+            trusted = Path(directory) / "candidate"
+            subprocess.run(["git", "init", "-q", str(trusted)], check=True)
+            def git(*args):
+                return subprocess.run(["git", "-C", str(trusted), *args], check=True,
+                                      text=True, capture_output=True).stdout.strip()
+            (trusted / ".fleet.json").write_text(json.dumps({"contracts": [
+                {"resource": "orders", "kind": "table", "paths": ["writer.py", "report.py"]}]}))
+            (trusted / "writer.py").write_text("write\n")
+            (trusted / "report.py").write_text("read\n")
+            git("add", "-A")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            (trusted / "writer.py").write_text("write net\n")
+            git("add", "-A")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "change")
+            head = git("rev-parse", "HEAD")
+            metadata = {"repo": "o/r", "issue": 7, "phase": scan.PHASE_PUBLICATION_REVIEW,
+                        "review_state": "pending", "review_workspace": str(trusted),
+                        "review_commit": head, "review_branch": "fix/issue-7",
+                        "review_tier": "local", "review_round": 0, "starting_sha": base}
+            bead = {"id": "fleet-review", "status": "in_progress", "metadata": metadata}
+            saves = []
+            def save(_, **fields):
+                saves.append(fields)
+                metadata.update(fields)
+            real = scan.publication_review.contracts_review
+            with patch.object(scan.beads, "set_metadata", side_effect=save), \
+                    patch.object(scan, "provider_usage", return_value={}), \
+                    patch.object(scan.publication_review, "contracts_review", side_effect=real) as built, \
+                    patch.object(scan, "_start_publication_worker", return_value=0) as start:
+                scan.advance_publication_review(bead, "token", max_spawn=0)
+                scan.advance_publication_review(bead, "token", max_spawn=0)
+            self.assertEqual(built.call_count, 1)
+            self.assertEqual(len([f for f in saves if "review_contracts" in f]), 1)
+            self.assertEqual(start.call_args_list[0].args[3], start.call_args_list[1].args[3])
+            self.assertIn('"report.py"', start.call_args.args[3])
+
+    def test_review_without_a_base_commit_skips_contracts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trusted = Path(directory) / "candidate"
+            subprocess.run(["git", "init", "-q", str(trusted)], check=True)
+            (trusted / ".fleet.json").write_text(json.dumps({"contracts": [
+                {"resource": "orders", "paths": ["writer.py", "report.py"]}]}))
+            (trusted / "writer.py").write_text("w\n")
+            subprocess.run(["git", "-C", str(trusted), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(trusted), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-q", "-m", "only"], check=True)
+            head = subprocess.run(["git", "-C", str(trusted), "rev-parse", "HEAD"], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+            metadata = {"repo": "o/r", "issue": 7, "phase": scan.PHASE_PUBLICATION_REVIEW,
+                        "review_state": "pending", "review_workspace": str(trusted),
+                        "review_commit": head, "review_branch": "fix/issue-7",
+                        "review_tier": "local", "review_round": 0}
+            bead = {"id": "fleet-review", "status": "in_progress", "metadata": metadata}
+            with patch.object(scan.beads, "set_metadata", side_effect=lambda _, **f: metadata.update(f)), \
+                    patch.object(scan, "provider_usage", return_value={}), \
+                    patch.object(scan.publication_review, "contracts_review") as built, \
+                    patch.object(scan, "_start_publication_worker", return_value=0) as start:
+                scan.advance_publication_review(bead, "token")
+            built.assert_not_called()
+            self.assertIn("Controller diff excerpt", start.call_args.args[3])
+            self.assertNotIn("Data contracts", start.call_args.args[3])
+            self.assertEqual(metadata.get("review_contracts", ""), "")
+
+
 class ScannerWorkerEvidenceTests(unittest.TestCase):
     def test_green_pr_waits_while_attachment_is_pending(self):
         pull = {"number": 9, "user": {"login": "bot"}, "head": {"ref": "fix/issue-7", "sha": "head"},

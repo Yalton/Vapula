@@ -184,6 +184,80 @@ and any required live proof before publication. Reviewer and repair launches
 are retained across scanner restarts, so recovery does not silently skip the
 review gate.
 
+### Declared data contracts
+
+Search-based context misses coupling through shared state: an order writer and
+a nightly report can share a table with no code reference between them. A
+repository can declare such resources in `.fleet.json`, and the publication
+reviewer then checks the other side of each one the candidate touches:
+
+```json
+{
+  "contracts": [
+    {"resource": "orders", "kind": "table",
+     "description": "order totals are stored net of discount",
+     "paths": ["app/orders/writer.py", "reports/nightly/**"]}
+  ]
+}
+```
+
+- `resource` (required): the shared thing's name as code spells it, 1–100
+  printable characters, unique (ignoring case) within the list.
+- `paths` (required): 1–20 repository-relative patterns naming every file that
+  reads or writes the resource. Matching is case-sensitive. `*`, `?` and `[...]`
+  match within one path segment, dot files included; `**` as a whole segment
+  matches zero or more segments (`**` inside a segment, such as `a/**.py`, is
+  rejected). A pattern with no wildcard names a file or a directory and matches
+  everything beneath it. At most 200 characters, no leading `/`, `\`, empty,
+  `.` or `..` segments.
+- `kind` (optional): `table`, `schema`, `file`, `queue`, `endpoint` or `other`
+  (the default).
+- `description` (optional): up to 300 characters the reviewer reads as the
+  contract's meaning.
+
+At most 20 contracts. Validation is all or nothing: one bad entry, an unknown
+key, or a `.fleet.json` that is not a JSON object drops every contract. The
+review still runs; the controller prints why, the reviewer prompt says the
+contracts were ignored, and the PR verdict reads
+`Data contracts ignored: invalid .fleet.json (...)`. A git error reading the
+file is handled the same way (`Data contracts could not be read`).
+
+When the candidate's diff changes a file under a contract's paths, the reviewer
+prompt names the contract, its description and patterns, the changed files,
+and up to 20 other files at the candidate commit matching the patterns, and
+asks the reviewer to open those readers and writers and check they still hold.
+The prompt lists paths only, never file contents, and the whole contract
+section is capped at 6000 characters. The PR's **Fresh-context review**
+section records `Data contracts checked: orders (table).` (or
+`Data contracts: none touched.`); a repository without contracts gets no line.
+The verdict file's shape and the risk rating are unchanged, so the risk label
+gate is unaffected.
+
+Design choices (vap-ec0r.8):
+
+- **Trusted copy.** Contracts come from `.fleet.json` at the review's base
+  commit (the commit the candidate started from), read from the controller's
+  trusted checkout, never from the candidate. A candidate therefore cannot drop
+  or narrow a contract to dodge its check. A candidate that changes the
+  `contracts` value is reviewed against the base contracts, and both the prompt
+  and the PR verdict say it edited them, so the reviewer judges whether the edit
+  belongs to the task. Edits to other `.fleet.json` keys are not flagged. A
+  scanner review with no recorded base commit skips contracts. The scanner
+  computes the contract section once per reviewed commit, so a review waiting
+  for a worker slot does not repeat it.
+- **Undeclared mentions are flagged.** When a changed line (added or removed,
+  within the reviewed diff excerpt) names a contract's resource as a whole
+  token in a file outside that contract's paths, the reviewer is asked whether
+  that file is an undeclared reader or writer, and the PR verdict lists up to
+  ten such files per contract. Names shorter than three characters are not
+  searched, and a longer identifier containing the name (`reorders`) does not
+  count. This is advisory and best-effort: the controller does not change the
+  declared paths.
+- The controller, not the reviewer, decides which contracts were checked, so
+  the PR line does not depend on the reviewer's output format.
+
+Vapula team piece and final reviews do not read contracts yet.
+
 ## Track record
 
 Before auto-merge is widened, there has to be a record of how the owner

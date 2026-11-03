@@ -513,3 +513,100 @@ class CiCommandsTests(unittest.TestCase):
 
     def test_no_workflows_means_no_commands(self):
         self.assertEqual(project.ci_commands(self.checkout({"README.md": "run: x\n"})), [])
+
+
+class ContractTests(unittest.TestCase):
+    """vap-ec0r.8: declared data contracts, validated strictly, never fatal."""
+
+    ORDERS = {"resource": "orders", "kind": "table", "description": "net totals after discount",
+              "paths": ["app/orders/writer.py", "reports/nightly/**"]}
+
+    def read(self, contracts):
+        return project.contracts(json.dumps({"verify_command": "true", "contracts": contracts}))
+
+    def test_absent_file_or_key_means_no_contracts_and_no_problem(self):
+        self.assertEqual(project.contracts(None), ([], ""))
+        self.assertEqual(project.contracts(json.dumps({"tier": "local"})), ([], ""))
+
+    def test_a_valid_contract_is_normalized(self):
+        found, problem = self.read([dict(self.ORDERS, paths=["a.py", "a.py", "b/**"])])
+        self.assertEqual(problem, "")
+        self.assertEqual(found, [{"resource": "orders", "kind": "table",
+                                  "description": "net totals after discount",
+                                  "paths": ["a.py", "b/**"]}])
+        found, _ = self.read([{"resource": "jobs", "paths": ["q.py"]}])
+        self.assertEqual(found[0]["kind"], "other")
+        self.assertEqual(found[0]["description"], "")
+
+    def test_any_bad_entry_drops_every_contract_with_a_reason(self):
+        many_paths = [f"p{i}.py" for i in range(project.MAX_CONTRACT_PATHS + 1)]
+        bad = {
+            "not a list": "orders",
+            "too many": [dict(self.ORDERS, resource=f"r{i}") for i in range(project.MAX_CONTRACTS + 1)],
+            "unknown key": [dict(self.ORDERS, owner="me")],
+            "no resource": [{"paths": ["a.py"]}],
+            "empty resource": [dict(self.ORDERS, resource=" ")],
+            "padded resource": [dict(self.ORDERS, resource=" orders")],
+            "long resource": [dict(self.ORDERS, resource="r" * (project.CONTRACT_TEXT_LIMIT + 1))],
+            "control char": [dict(self.ORDERS, resource="ord\x1bers")],
+            "bad kind": [dict(self.ORDERS, kind="view")],
+            "long description": [dict(self.ORDERS, description="d" * (project.CONTRACT_DESCRIPTION_LIMIT + 1))],
+            "no paths": [dict(self.ORDERS, paths=[])],
+            "path not string": [dict(self.ORDERS, paths=[3])],
+            "too many paths": [dict(self.ORDERS, paths=many_paths)],
+            "absolute": [dict(self.ORDERS, paths=["/etc/passwd"])],
+            "dotdot": [dict(self.ORDERS, paths=["../x"])],
+            "dot": [dict(self.ORDERS, paths=["./x"])],
+            "backslash": [dict(self.ORDERS, paths=["a\\b"])],
+            "empty segment": [dict(self.ORDERS, paths=["a//b"])],
+            "partial double star": [dict(self.ORDERS, paths=["a/**.py"])],
+            "long path": [dict(self.ORDERS, paths=["a" * (project.CONTRACT_PATTERN_LIMIT + 1)])],
+            "duplicate resource": [self.ORDERS, dict(self.ORDERS, resource="Orders")],
+            "entry not object": ["orders"],
+        }
+        for label, contracts in bad.items():
+            with self.subTest(label):
+                found, problem = self.read(contracts)
+                self.assertEqual(found, [])
+                self.assertTrue(problem.startswith("contracts"), problem)
+
+    def test_an_unreadable_file_is_a_problem_not_an_exception(self):
+        self.assertEqual(project.contracts("{")[0], [])
+        self.assertIn("not valid JSON", project.contracts("{")[1])
+        self.assertIn("object", project.contracts("[]")[1])
+
+
+class ContractGlobTests(unittest.TestCase):
+    def test_glob_semantics(self):
+        cases = [
+            ("app/orders.py", "app/orders.py", True),
+            ("app/orders.py", "app/orders.pyc", False),
+            # A pattern without wildcards also covers everything beneath it.
+            ("reports", "reports/nightly/run.py", True),
+            ("reports", "reportsx/run.py", False),
+            # * and ? stay within one path segment.
+            ("app/*.py", "app/a.py", True),
+            ("app/*.py", "app/sub/a.py", False),
+            ("app/?.py", "app/a.py", True),
+            ("app/[ab].py", "app/b.py", True),
+            ("app/[ab].py", "app/c.py", False),
+            # ** is a whole segment matching zero or more segments.
+            ("reports/**", "reports/a.py", True),
+            ("reports/**", "reports/x/y/z.sql", True),
+            ("reports/**/*.sql", "reports/q.sql", True),
+            ("reports/**/*.sql", "reports/a/b/q.sql", True),
+            ("reports/**/*.sql", "reports/a/b/q.py", False),
+            ("**/schema.sql", "schema.sql", True),
+            ("**/schema.sql", "db/v2/schema.sql", True),
+            # Case-sensitive, and dot files are ordinary names.
+            ("App/*.py", "app/a.py", False),
+            ("conf/*", "conf/.env", True),
+        ]
+        for pattern, path, expected in cases:
+            with self.subTest(pattern=pattern, path=path):
+                self.assertIs(project.path_matches(pattern, path), expected)
+
+    def test_many_double_stars_stay_fast(self):
+        pattern = "/".join(["**"] * 10 + ["x"])
+        path = "/".join(["a"] * 30 + ["y"])
+        self.assertFalse(project.path_matches(pattern, path))

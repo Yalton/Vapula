@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import isolation, recovery, settings as fleet_settings
-from vapula import engine
+from vapula import engine, publication_review
 from vapula.config import Config, Contact
 from vapula.store import Store
 
@@ -101,6 +101,54 @@ class PublicationReviewTests(unittest.TestCase):
                           noted["agent"], noted["fleet_sha"], noted["outcome"]),
                          ("vapula-direct", self.tid, "low", "local", "chosen-model", "local", self.head, ""))
 
+    def test_declared_contracts_reach_the_reviewer_and_the_pull_request(self):
+        # vap-ec0r.8: contracts come from the reviewed base commit, not the candidate.
+        (self.trusted / ".fleet.json").write_text(json.dumps({"contracts": [
+            {"resource": "orders", "kind": "table", "paths": ["writer.py", "report.py"]}]}))
+        (self.trusted / "report.py").write_text("read orders\n")
+        (self.trusted / "writer.py").write_text("write orders\n")
+        self._git("add", "-A")
+        self._git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "contracts")
+        base = self._git("rev-parse", "HEAD").stdout.strip()
+        (self.trusted / "writer.py").write_text("write orders net of discount\n")
+        (self.trusted / ".fleet.json").write_text("{}")
+        self._git("add", "-A")
+        self._git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "writer")
+        head = self._git("rev-parse", "HEAD").stdout.strip()
+        self.store.update_attempt(self.aid, starting_sha=base, commit_sha=head)
+        resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
+        worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker) as spawn, \
+                patch("fleet.recovery.push"):
+            self.eng.step(self.store.thread(self.tid))
+            prompt = spawn.call_args.args[3]
+            self.assertIn("orders (table)", prompt)
+            self.assertIn('"report.py"', prompt)
+            self.assertIn("changes the .fleet.json contracts", prompt)
+            review_attempt = next(a for a in self.store.attempts(self.tid)
+                                  if a["role"] == "publication-review")
+            (Path(review_attempt["workspace"]) / ".fleet-review.json").write_text(
+                '{"verdict":"approve","notes":[],"risk":"medium","risk_reasons":["shared table"]}')
+            with patch.object(self.eng, "worker_status", return_value="FINISHED"), \
+                    patch.object(self.eng, "finish_worker", side_effect=lambda t, a, s:
+                                 self.store.update_attempt(a["id"], status=s, finished_at="now")):
+                self.eng.step(self.store.thread(self.tid))
+            self.eng.step(self.store.thread(self.tid))
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertTrue(body.startswith("**Risk: medium**\n\n"))
+        self.assertIn("Data contracts checked: orders (table).", body)
+        self.git.set_risk_label.assert_called_once_with("o/r", 4, "medium")
+
+    def test_the_contract_line_belongs_to_one_reviewed_commit(self):
+        engine._write_private(engine.review_contracts_path(self.trusted), json.dumps(
+            {"sha": self.base, "summary": "Data contracts checked: orders (table)."}))
+        self.assertEqual(engine._review_contracts(self.trusted, self.head), "")
+        self.assertEqual(engine._review_contracts(self.trusted, self.base),
+                         "Data contracts checked: orders (table).")
+        engine._write_private(engine.review_contracts_path(self.trusted), "{not json")
+        self.assertEqual(engine._review_contracts(self.trusted, self.base), "")
+
     def test_a_track_record_failure_never_stops_publishing(self):
         # vap-ec0r.6 review: noting the pull request is bookkeeping; the pull request still goes out.
         resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
@@ -169,3 +217,167 @@ class PublicationReviewTests(unittest.TestCase):
         result = subprocess.run(["git", "-C", str(self.remote), "rev-parse",
                                  f"refs/heads/{branch}"], capture_output=True, text=True)
         return result.stdout.strip() if result.returncode == 0 else ""
+
+
+class ContractReviewTests(unittest.TestCase):
+    """vap-ec0r.8: the reviewer sees declared readers and writers of what a diff touches."""
+
+    CONTRACTS = [{"resource": "orders", "kind": "table", "description": "net totals after discount",
+                  "paths": ["app/orders_writer.py", "reports/**"]},
+                 {"resource": "invoices", "kind": "queue", "paths": ["billing/*.py"]}]
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.write({"app/orders_writer.py": "def write(): pass\n",
+                    "reports/nightly.py": "SELECT total FROM orders\n",
+                    "reports/weekly.py": "SELECT total FROM orders\n",
+                    "billing/send.py": "send()\n", "app/other.py": "x = 1\n",
+                    ".fleet.json": json.dumps({"contracts": self.CONTRACTS})})
+        self.base = self.commit("base")
+
+    def write(self, files):
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def commit(self, message):
+        git = ["git", "-C", str(self.repo)]
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", message],
+                       check=True)
+        return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def review(self, files):
+        self.write(files)
+        head = self.commit("change")
+        return publication_review.contracts_review(
+            self.repo, self.base, head, publication_review.diff(self.repo, self.base, head))
+
+    def test_touching_a_writer_lists_the_other_readers_and_writers(self):
+        result = self.review({"app/orders_writer.py": "def write(): discount()\n"})
+        self.assertIn("orders (table)", result["prompt"])
+        self.assertIn("net totals after discount", result["prompt"])
+        self.assertIn("reports/nightly.py", result["prompt"])
+        self.assertIn("reports/weekly.py", result["prompt"])
+        self.assertIn("reports/**", result["prompt"])
+        self.assertNotIn("SELECT total", result["prompt"])  # paths only, never file contents
+        self.assertNotIn("invoices", result["prompt"])
+        self.assertEqual(result["checked"], ["orders"])
+        self.assertIn("Data contracts checked: orders (table)", result["summary"])
+
+    def test_no_touched_contract_says_none_were_touched(self):
+        result = self.review({"app/other.py": "x = 2\n"})
+        self.assertEqual(result["checked"], [])
+        self.assertEqual(result["prompt"], "")
+        self.assertIn("none touched", result["summary"])
+
+    def test_no_contracts_declared_adds_nothing(self):
+        (self.repo / ".fleet.json").unlink()
+        self.base = self.commit("drop config")
+        result = self.review({"app/other.py": "x = 2\n"})
+        self.assertEqual((result["prompt"], result["summary"], result["checked"]), ("", "", []))
+
+    def test_the_resource_named_outside_declared_paths_is_flagged(self):
+        result = self.review({"app/other.py": "rows = db.query('orders')\n"})
+        self.assertIn("app/other.py", result["prompt"])
+        self.assertIn("not declared", result["prompt"])
+        self.assertIn("orders", result["summary"])
+        self.assertIn("app/other.py", result["summary"])
+        # A longer identifier containing the name is not the resource.
+        result = self.review({"app/other.py": "reorders_total = 1\n"})
+        self.assertNotIn("not declared", result["prompt"])
+
+    def test_the_base_branch_contracts_apply_when_the_candidate_drops_them(self):
+        result = self.review({"app/orders_writer.py": "def write(): discount()\n",
+                              ".fleet.json": json.dumps({"contracts": []})})
+        self.assertEqual(result["checked"], ["orders"])
+        self.assertIn("reports/nightly.py", result["prompt"])
+        self.assertIn("changes the .fleet.json contracts", result["prompt"])
+        self.assertIn("changes .fleet.json contracts", result["summary"])
+
+    def test_an_unrelated_fleet_json_edit_is_not_flagged(self):
+        changed = dict(json.loads((self.repo / ".fleet.json").read_text()), tier="frontier")
+        result = self.review({".fleet.json": json.dumps(changed)})
+        self.assertNotIn("contracts", result["prompt"].replace("Data contracts", ""))
+
+    def test_invalid_contracts_fall_back_to_none_and_say_so(self):
+        (self.repo / ".fleet.json").write_text(json.dumps({"contracts": [{"resource": "orders"}]}))
+        self.base = self.commit("break config")
+        with patch("builtins.print") as printed:
+            result = self.review({"app/orders_writer.py": "def write(): discount()\n"})
+        self.assertEqual(result["checked"], [])
+        self.assertIn("ignored", result["summary"])
+        self.assertIn("ignored", result["prompt"])
+        self.assertTrue(printed.called)
+
+    def test_file_names_come_from_the_patch_headers(self):
+        # Review fix: a name holding " b/" must not be misread from the diff --git line.
+        self.write({"app/odd b/x.py": "pass\n", "reports/a b/q.py": "pass\n"})
+        self.base = self.commit("odd names")
+        result = self.review({"app/odd b/x.py": "orders = 1\n", "reports/a b/q.py": "orders\n"})
+        self.assertIn('"app/odd b/x.py"', result["prompt"])
+        self.assertNotIn('"x.py"', result["prompt"])
+        self.assertNotIn('"reports/a b/q.py"', result["prompt"].split("not declared")[1])
+        # A deleted file is attributed from its --- line; a removed line starting "--" is content.
+        (self.repo / "app/odd b/x.py").unlink()
+        self.base = self.commit("restore")
+        self.write({"app/gone.py": "-- orders\nkeep\n"})
+        self.base = self.commit("gone")
+        (self.repo / "app/gone.py").unlink()
+        result = self.review({"app/other.py": "x = 3\n"})
+        self.assertIn('"app/gone.py"', result["prompt"])
+
+    def test_other_readers_are_listed_only_from_pattern_directories(self):
+        calls = []
+        real = publication_review._git_text
+        def spy(workspace, *args):
+            calls.append(args)
+            return real(workspace, *args)
+        with patch.object(publication_review, "_git_text", side_effect=spy):
+            result = self.review({"app/orders_writer.py": "def write(): discount()\n"})
+        self.assertIn('"reports/nightly.py"', result["prompt"])
+        listing = [args for args in calls if "ls-tree" in args]
+        self.assertEqual(len(listing), 1)
+        self.assertEqual(listing[0][listing[0].index("--") + 1:], ("app/orders_writer.py", "reports"))
+        self.assertTrue(all("--end-of-options" in args for args in calls
+                            if {"show", "diff", "ls-tree", "cat-file"} & set(args)))
+
+    def test_a_git_failure_never_breaks_the_review(self):
+        with patch("builtins.print"):
+            result = publication_review.contracts_review(self.repo / "missing", self.base, "f" * 40, "")
+        self.assertEqual(result["checked"], [])
+        self.assertIn("could not be read", result["summary"])
+
+    def test_the_prompt_section_is_bounded(self):
+        many = [{"resource": f"table_{i:02d}", "kind": "table", "description": "d" * 300,
+                 "paths": [f"t{i}/" + "x" * 150 + f"/{j}.py" for j in range(20)] + ["shared/**"]}
+                for i in range(20)]
+        for entry in many:
+            entry["paths"] = entry["paths"][:20]
+            entry["paths"][-1] = "shared/**"
+        self.write({".fleet.json": json.dumps({"contracts": many}),
+                    **{f"shared/f{i}.py": "x\n" for i in range(200)}})
+        self.base = self.commit("many")
+        result = self.review({"shared/f0.py": "y\n"})
+        self.assertEqual(len(result["checked"]), 20)
+        self.assertLessEqual(len(result["prompt"]), publication_review.CONTRACTS_LIMIT + 200)
+        self.assertLessEqual(len(result["summary"]), publication_review.CONTRACTS_SUMMARY_LIMIT)
+
+    def test_prompt_and_section_carry_contracts_without_changing_the_verdict_shape(self):
+        text = publication_review.prompt(intent="i", summary="s", assumptions="a", verification="v",
+                                         changed="app/orders_writer.py", patch="+x", sha="a" * 40,
+                                         contracts="Data contracts touched by this change:\n- orders")
+        self.assertIn("Data contracts touched by this change", text)
+        self.assertIn('{"verdict":"approve|changes"', text)
+        verdict = {"verdict": "approve", "notes": [], "risk": "low", "risk_reasons": ["x"]}
+        section = publication_review.section("a" * 40, "agent", "model", verdict,
+                                             contracts="Data contracts checked: orders (table) @here")
+        self.assertIn("Data contracts checked: orders (table)", section)
+        self.assertNotIn("@here", section)  # inert like the rest of the section
+        self.assertEqual(publication_review.with_risk(section, "low").split("\n\n", 1)[0], "**Risk: low**")
+        self.assertNotIn("Data contracts", publication_review.section("a" * 40, "agent", "model", verdict))

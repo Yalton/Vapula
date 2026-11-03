@@ -7216,12 +7216,25 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
             return 0
         base = metadata.get("starting_sha") or commit
         changed = "\n".join(recovery.changed_files(trusted, base, commit))
+        patch = publication_review.diff(trusted, base, commit)
+        # vap-ec0r.8: contracts from the base commit's .fleet.json, never the candidate's,
+        # computed once per reviewed commit (pending repeats while it waits for a slot).
+        # Without a recorded base there is no trusted copy, so contracts are skipped.
+        if metadata.get("review_contracts_sha") == commit:
+            contracts = {"summary": metadata.get("review_contracts") or "",
+                         "prompt": metadata.get("review_contracts_prompt") or ""}
+        else:
+            contracts = (publication_review.contracts_review(trusted, base, commit, patch)
+                         if metadata.get("starting_sha") else {"summary": "", "prompt": ""})
+            beads.set_metadata(bead["id"], review_contracts=contracts["summary"],
+                               review_contracts_prompt=contracts["prompt"],
+                               review_contracts_sha=commit)
         prompt = publication_review.prompt(
             intent=metadata.get("review_intent") or metadata.get("issue_title") or "",
             summary=metadata.get("review_summary") or "",
             assumptions=metadata.get("review_assumptions") or "",
             verification=metadata.get("verification_result") or "passed",
-            changed=changed, patch=publication_review.diff(trusted, base, commit), sha=commit)
+            changed=changed, patch=patch, sha=commit, contracts=contracts["prompt"])
         return _start_publication_worker(bead, token, "review", prompt, max_spawn,
                                          provider_usage() if used is None else used)
     if state == "review-running":
@@ -7258,7 +7271,8 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
         model = ticket_engine(tier, bead).model if agent else tier
         section = publication_review.section(commit, agent.id if agent else tier,
                                              model, verdict,
-                                             "one repair attempted" if metadata.get("review_repair_used") == "yes" else "")
+                                             "one repair attempted" if metadata.get("review_repair_used") == "yes" else "",
+                                             metadata.get("review_contracts") or "")
         set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="approved",
                   reviewed_commit=commit, review_section=section, review_risk=verdict["risk"])
         return 0
