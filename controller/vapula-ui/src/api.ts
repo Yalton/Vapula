@@ -69,9 +69,13 @@ export type Project = {
    * the spec a concept's planner wrote, the last valid breakdown, and its planning chat. */
   brief?: string; spec?: string; breakdown?: Breakdown | null; planning_thread?: string;
   planning?: PlanningChat | null;
+  /** Its breakdown written as beads (states "creating", then "awaiting-approval" or "active"): {key: bead id},
+   * the beads a revision dropped but could not close, whether they still carry plan:pending, and the approval. */
+  plan_beads?: Record<string, string>; plan_kept?: PlanKept[]; plan_pending?: boolean; approved?: boolean;
   /** Live, from the cached beads read; null while the beads server cannot be read. */
   run?: { state: ProjectRunState; usage_wait_until: string | null; needs_owner: number } | null;
 };
+export type PlanKept = { key: string; id: string; why: string; epic: boolean };
 export type BreakdownBead = { key: string; title: string; description: string; acceptance: string; priority: number;
   depends_on: string[] };
 export type BreakdownEpic = { key: string; title: string; description: string; children: BreakdownBead[] };
@@ -270,6 +274,12 @@ export const api = {
     approval: boolean }) => call<{ project: Project }>("/api/projects/plan", { method: "POST", body: JSON.stringify(body) }),
   sendProjectMessage: (id: string, text: string) => call<{ project: Project }>(
     `/api/projects/${encodeURIComponent(id)}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
+  createProjectBeads: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/create-beads`,
+    { method: "POST", body: "{}" }),
+  approveProject: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/approve`,
+    { method: "POST", body: "{}" }),
+  reviseProject: (id: string, text: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/revise`,
+    { method: "POST", body: JSON.stringify({ text }) }),
   retryProjectLabels: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/labels`,
     { method: "POST", body: "{}" }),
   setProjectUsageGate: (id: string, value: ProjectUsageGate) => call<{ project: Project }>(
