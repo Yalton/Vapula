@@ -1053,6 +1053,51 @@ class Store:
                            [(project_id, database, epic, i, replace.get(epic)) for i, epic in enumerate(epics)])
         return self.project(project_id)
 
+    PLAN_SOURCES = ("spec", "concept")
+
+    def create_planning_project(self, *, repo, database, agent, past_gate, needs_approval, kind, brief):
+        """A project planned from the owner's spec or concept (*kind*), with its planning chat:
+        a direct thread on *agent* whose turns plan and never build. Both in one transaction.
+        The project holds no epics until its breakdown is written as beads."""
+        if kind not in self.PLAN_SOURCES:
+            raise ValueError(f"kind must be one of {self.PLAN_SOURCES}")
+        if past_gate not in PAST_GATE:
+            raise ValueError(f"past_gate must be one of {PAST_GATE}")
+        project_id = f"p-{secrets.token_hex(6)}"
+        at = now()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            thread_id = self._insert_direct(db, agent, repo, brief, "", "", "", past_gate)
+            db.execute("UPDATE threads SET project_id = ? WHERE id = ?", (project_id, thread_id))
+            db.execute("INSERT INTO projects (id, repo, database_name, agent, past_gate, needs_approval, source, "
+                       "state, created_at, updated_at, brief, planning_thread) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, 'planning', ?, ?, ?, ?)",
+                       (project_id, repo, database, agent, past_gate, int(bool(needs_approval)), kind, at, at,
+                        brief, thread_id))
+        return self.project(project_id)
+
+    def record_project_plan(self, project_id, *, breakdown, spec, note, turn):
+        """One planning turn's outcome: its reply is kept, and *breakdown* / *spec* replace the
+        stored ones unless None (a refused or missing file keeps the last good one). False when
+        the project is no longer planning."""
+        with closing(self._connect()) as db, db:
+            row = db.execute("SELECT plan_replies_json FROM projects WHERE id = ? AND state = 'planning'",
+                             (project_id,)).fetchone()
+            if row is None:
+                return False
+            replies = json.loads(row[0] or "[]")
+            replies.append({"turn": turn, "at": now(), "summary": (breakdown or {}).get("summary", ""),
+                            "questions": (breakdown or {}).get("questions", []), "note": note})
+            sets, args = ["plan_replies_json = ?", "updated_at = ?"], [json.dumps(replies), now()]
+            if breakdown is not None:
+                sets.append("breakdown_json = ?")
+                args.append(json.dumps(breakdown))
+            if spec is not None:
+                sets.append("spec = ?")
+                args.append(spec)
+            db.execute(f"UPDATE projects SET {', '.join(sets)} WHERE id = ?", (*args, project_id))
+        return True
+
     def _project_rows(self, where, args):
         rows = self._rows(f"SELECT * FROM projects {where} ORDER BY created_at DESC, rowid DESC", args)
         if not rows:
@@ -1071,6 +1116,10 @@ class Store:
                  "labels": row["labels"], "labels_failed": json.loads(row["labels_failed_json"] or "[]"),
                  "epic_labels": labels.get(row["id"], {}), "unhold_pending": bool(row["unhold_pending"]),
                  "unheld": json.loads(row["unheld_json"] or "[]"), "previous_agents": row["previous_agents"].split(),
+                 "brief": row["brief"], "spec": row["spec"],
+                 "breakdown": json.loads(row["breakdown_json"]) if row["breakdown_json"] else None,
+                 "plan_replies": json.loads(row["plan_replies_json"] or "[]"),
+                 "planning_thread": row["planning_thread"],
                  "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
 
     def project(self, project_id):
@@ -1109,9 +1158,12 @@ class Store:
 
     def release_project(self, project_id):
         """Start releasing an active project: it keeps holding its epics until Vapula has taken
-        its labels off them (set_project_labels then marks it released). None when there is
-        no such project; a releasing or released one is returned unchanged."""
+        its labels off them (set_project_labels then marks it released). A project still
+        planning holds no epics and is released at once. None when there is no such project;
+        a releasing or released one is returned unchanged."""
         with closing(self._connect()) as db, db:
+            db.execute("UPDATE projects SET state = 'released', updated_at = ? WHERE id = ? AND state = 'planning'",
+                       (now(), project_id))
             db.execute("UPDATE projects SET state = 'releasing', labels = 'pending', labels_failed_json = '[]', "
                        "updated_at = ? WHERE id = ? AND state = 'active'", (now(), project_id))
         return self.project(project_id)
@@ -1150,13 +1202,21 @@ class Store:
                        (json.dumps(unheld), project_id))
 
     def set_project_past_gate(self, project_id, past_gate):
-        """Change an active project's usage override; its labels are pending until written
-        again. False when the project is not active (releasing, released or missing)."""
+        """Change an active or planning project's usage override; its labels are pending until
+        written again. A planning project's chat takes the same override (a turn waiting for
+        usage checks again). False when the project is releasing, released or missing."""
         if past_gate not in PAST_GATE:
             raise ValueError(f"past_gate must be one of {PAST_GATE}")
         with closing(self._connect()) as db, db:
-            return db.execute("UPDATE projects SET past_gate = ?, labels = 'pending', updated_at = ? "
-                              "WHERE id = ? AND state = 'active'", (past_gate, now(), project_id)).rowcount > 0
+            changed = db.execute("UPDATE projects SET past_gate = ?, labels = 'pending', updated_at = ? "
+                                 "WHERE id = ? AND state IN ('active', 'planning')",
+                                 (past_gate, now(), project_id)).rowcount > 0
+            if changed:
+                db.execute("UPDATE threads SET past_gate = ?, resume_at = CASE WHEN state = 'usage-wait' "
+                           "THEN '' ELSE resume_at END, version = ?, updated_at = ? "
+                           "WHERE project_id = ? AND kind = 'direct'",
+                           (past_gate, self._bump(db), now(), project_id))
+            return changed
 
     def ticket_threads(self, repo):
         """*repo*'s scanner runs (ticket threads), newest first."""
@@ -1178,7 +1238,7 @@ class Store:
 
     def open_direct(self):
         return self._rows("SELECT * FROM threads WHERE kind = 'direct' AND state NOT IN"
-                          " ('merged', 'stalled', 'failed', 'stopped') "
+                          " ('merged', 'stalled', 'failed', 'stopped', 'planned') "
                           "ORDER BY CASE WHEN state = 'queued' AND EXISTS "
                           "(SELECT 1 FROM coordination_help_reservations r WHERE r.thread_id = threads.id "
                           "AND r.released_at IS NULL) THEN 0 ELSE 1 END, created_at, rowid")

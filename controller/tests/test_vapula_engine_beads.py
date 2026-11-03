@@ -1066,3 +1066,169 @@ class QuotaHandoffTests(BeadFixture, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProjectPlanningTests(unittest.TestCase):
+    """A project's planning chat (vap-a2dx.6 E1): read-only turns that write only a breakdown."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+        self.store = Store(self.root / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.return_value = "https://g/o/r.git"
+        self.cap = MagicMock()
+        self.cap.decide.return_value = ("claude", "")
+        self.cap.blocked_until.return_value = None
+        self.mirror = MagicMock()
+        self.eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T",
+                                 mirror=self.mirror, beads=True)
+        self.project = self.store.create_planning_project(repo="o/r", database="watch", agent="claude",
+                                                          past_gate="inherit", needs_approval=False,
+                                                          kind="concept", brief="A calculator with a CLI")
+        self.tid = self.project["planning_thread"]
+        for target, kwargs in (("fleet.recovery.prepare", {"side_effect": _prepared}),
+                               ("fleet.isolation.new_direct_name", {"return_value": PLANNER.container}),
+                               ("fleet.isolation.running_containers", {"return_value": set()})):
+            patcher = patch(target, **kwargs)
+            setattr(self, target.rsplit(".", 1)[1], patcher.start())
+            self.addCleanup(patcher.stop)
+        patcher = patch("fleet.launch.start", return_value=(PLANNER, ""))
+        self.start = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def step(self):
+        self.eng.step(self.store.thread(self.tid))
+
+    def finish(self, files, status="FINISHED"):
+        workdir = Path(self.store.current_attempt(self.tid)["workspace"])
+        workdir.mkdir(parents=True, exist_ok=True)
+        for name, data in files.items():
+            (workdir / name).write_text(data if isinstance(data, str) else json.dumps(data))
+        with patch.object(engine.Engine, "_worker_outcome", return_value=status), \
+             patch("fleet.launch.stop_and_revoke"), patch("fleet.isolation.reclaim_candidate"), \
+             patch("vapula.worker_events.fetch_events", return_value=[]):
+            self.step()
+        return workdir
+
+    def breakdown(self, questions=()):
+        return {"summary": "One part", "questions": list(questions),
+                "epics": [{"key": "core", "title": "Core", "description": "The core",
+                           "children": [{"key": "add", "title": "Add", "description": "Add numbers",
+                                         "acceptance": "tests pass"}]}]}
+
+    def test_a_turn_runs_the_projects_agent_read_only_on_a_fresh_clone_and_pushes_nothing(self):
+        self.step()
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "planning")
+        args, kwargs = self.start.call_args
+        self.assertEqual(args[2], "claude")
+        self.assertEqual((kwargs["read_only"], kwargs["writable"]), (True, (".fleet-breakdown.json", ".fleet-spec.md")))
+        self.assertEqual(kwargs["agent_id"], "claude")
+        self.assertNotIn("team_token", kwargs)
+        self.assertLessEqual(kwargs["settings"]["broker_budget"], engine.PLANNER_BUDGET)
+        self.assertIn("A calculator with a CLI", args[1])
+        self.assertIn(".fleet-spec.md", args[1])  # a concept: the planner writes the spec too
+        # Cloned from Gitea by the controller (its token stays out of the checkout), at the integration branch.
+        clone_args, clone_kwargs = self.prepare.call_args
+        self.assertEqual((clone_args[1], clone_args[2], clone_kwargs["source"]),
+                         ("https://g/o/r.git", engine.PROJECT_PLAN_BRANCH, "integration"))
+        self.mirror.create_parent.assert_not_called()
+        self.assertFalse(self.eng.beaded(thread))
+
+    def test_a_finished_turn_keeps_the_breakdown_and_spec_and_waits_for_the_owner(self):
+        self.step()
+        workdir = self.finish({".fleet-breakdown.json": self.breakdown(["Which shell?"]), ".fleet-spec.md": "# Calc"})
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("planned", "the planner has questions for you"))
+        row = self.store.project(self.project["id"])
+        self.assertEqual(row["breakdown"]["epics"][0]["children"][0]["key"], "add")
+        self.assertEqual(row["spec"], "# Calc")
+        self.assertEqual([(r["turn"], r["questions"]) for r in row["plan_replies"]], [(1, ["Which shell?"])])
+        self.assertFalse(workdir.exists())
+        self.git.push.assert_not_called()
+        self.git.open_pull.assert_not_called()
+        self.mirror.create_child.assert_not_called()
+
+    def test_a_refused_breakdown_keeps_the_last_good_one_and_says_why(self):
+        self.step()
+        self.finish({".fleet-breakdown.json": self.breakdown()})
+        self.store.add_message(self.tid, "add subtraction")
+        self.eng._start_follow_ups()
+        self.step()
+        bad = self.breakdown()
+        bad["epics"][0]["children"][0]["depends_on"] = ["add"]
+        self.finish({".fleet-breakdown.json": bad})
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "planned")
+        self.assertIn("not another child bead", thread["reason"])
+        row = self.store.project(self.project["id"])
+        self.assertEqual(row["breakdown"], plan_module().validate_breakdown(self.breakdown()))
+        self.assertIn("refused", row["plan_replies"][-1]["note"])
+
+    def test_the_owners_reply_starts_the_next_turn_with_the_conversation_and_current_breakdown(self):
+        self.step()
+        self.finish({".fleet-breakdown.json": self.breakdown(["Which shell?"])})
+        self.store.add_message(self.tid, "bash, please")
+        self.eng._start_follow_ups()
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["followups"]), ("queued", 1))
+        self.step()
+        prompt = self.start.call_args.args[1]
+        self.assertIn("- planner: One part Which shell?", prompt)
+        self.assertIn("- owner: bash, please", prompt)
+        self.assertIn('"key": "add"', prompt)
+        self.assertEqual(self.store.pending_messages(self.tid), [])
+
+    def test_a_usage_limit_pauses_the_chat_like_any_direct_job_and_resumes_on_its_own_override(self):
+        self.step()
+        self.store.add_events(self.tid, [{"id": "quota", "type": "error", "error": "You've hit your usage limit"}])
+        self.cap.decide.return_value = (None, "over the usage gate")
+        self.cap.blocked_until.return_value = 4_000_000_000
+        with patch("fleet.recovery.save_wip") as save:
+            self.finish({}, status="ERROR")
+        save.assert_not_called()  # nothing to save: the next turn plans from a fresh clone
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "usage-wait")
+        self.assertEqual(self.store.attempt(1)["status"], "usage-wait")
+        # The owner lets this project past the gate: the chat checks again at once and resumes.
+        self.assertTrue(self.store.set_project_past_gate(self.project["id"], "on"))
+        self.assertEqual(self.store.thread(self.tid)["resume_at"], "")
+        self.cap.decide.side_effect = lambda c: ("claude", "") if c.past_gate else (None, "over the usage gate")
+        self.cap.blocked_until.return_value = None
+        self.step()  # usage-wait -> queued
+        self.step()  # queued -> planning
+        self.assertEqual(self.store.thread(self.tid)["state"], "planning")
+        self.assertEqual(self.store.attempt(1)["status"], "continued")
+        self.assertTrue(self.cap.decide.call_args.args[0].past_gate)
+
+    def test_a_released_project_records_no_turn_and_stops_its_chat(self):
+        self.step()
+        self.store.release_project(self.project["id"])
+        self.finish({".fleet-breakdown.json": self.breakdown()})
+        self.assertEqual(self.store.thread(self.tid)["state"], "stopped")
+        self.assertIsNone(self.store.project(self.project["id"])["breakdown"])
+        self.store.set_state(self.tid, "queued", "")
+        self.step()
+        self.assertEqual(self.store.thread(self.tid)["state"], "stopped")
+
+    def test_restart_while_planning_plans_the_turn_again(self):
+        self.store.new_attempt(self.tid, engine.PROJECT_PLAN_BRANCH, str(self.root / "p"), "claude")
+        self.store.set_state(self.tid, "planning")
+        self.step()
+        self.assertEqual(self.store.thread(self.tid)["state"], "queued")
+        self.assertEqual(self.store.attempt(1)["status"], "interrupted")
+
+    def test_a_planning_chat_cannot_be_released_or_handed_off_as_a_chat(self):
+        self.store.set_state(self.tid, "stalled", "x")
+        with self.assertRaisesRegex(ValueError, "planning chat"):
+            self.eng.release(self.tid)
+        with self.assertRaisesRegex(ValueError, "planning chat"):
+            self.eng.handoff(self.tid, "local")
+
+
+def plan_module():
+    from vapula import plan
+    return plan

@@ -566,3 +566,131 @@ class StartProjectTests(unittest.TestCase):
         self.assertEqual(attach.call_count, 1)
         self.assertEqual(result["failed"], [{"epic": "w-1", "error": "no route"}, {"epic": "w-2", "error": "no route"}])
 
+
+
+def breakdown(**over):
+    data = {"summary": "Two parts", "questions": [],
+            "epics": [{"key": "core", "title": "Core", "description": "The core.",
+                       "children": [{"key": "lex", "title": "Lexer", "description": "Tokens.",
+                                     "acceptance": "Lexer tests pass.", "priority": 1},
+                                    {"key": "parse", "title": "Parser", "description": "Trees.",
+                                     "acceptance": "Parser tests pass.", "depends_on": ["lex"]}]}]}
+    data.update(over)
+    return data
+
+
+class BreakdownTests(unittest.TestCase):
+    """A planner's breakdown is untrusted: read once, never through a link, strictly checked."""
+
+    def setUp(self):
+        import tempfile
+        from vapula import plan
+        self.plan = plan
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+
+    def write(self, data, name=None):
+        import json
+        path = self.root / (name or self.plan.BREAKDOWN_FILE)
+        path.write_text(data if isinstance(data, str) else json.dumps(data))
+        return path
+
+    def refused(self, data):
+        with self.assertRaises(self.plan.BreakdownInvalid) as caught:
+            self.plan.validate_breakdown(data)
+        return str(caught.exception)
+
+    def test_a_good_breakdown_is_read_once_and_removed(self):
+        path = self.write(breakdown())
+        got, note = self.plan.read_breakdown(self.root)
+        self.assertEqual(note, "")
+        self.assertFalse(path.exists())
+        self.assertEqual([c["key"] for c in got["epics"][0]["children"]], ["lex", "parse"])
+        self.assertEqual(got["epics"][0]["children"][1], {"key": "parse", "title": "Parser", "description": "Trees.",
+                                                         "acceptance": "Parser tests pass.", "priority": 2,
+                                                         "depends_on": ["lex"]})
+
+    def test_a_symlinked_breakdown_is_refused_and_its_target_kept(self):
+        target = self.root / "secret.json"
+        target.write_text('{"epics": []}')
+        (self.root / self.plan.BREAKDOWN_FILE).symlink_to(target)
+        got, note = self.plan.read_breakdown(self.root)
+        self.assertIsNone(got)
+        self.assertIn("wrote no", note)
+        self.assertTrue(target.exists())
+        self.assertFalse((self.root / self.plan.BREAKDOWN_FILE).is_symlink())
+
+    def test_an_oversized_breakdown_is_refused(self):
+        self.write("x" * (self.plan.BREAKDOWN_LIMIT + 10))
+        got, note = self.plan.read_breakdown(self.root)
+        self.assertIsNone(got)
+        self.assertIn("larger than", note)
+
+    def test_unknown_fields_bad_keys_and_bad_priorities_are_refused(self):
+        self.assertIn("unknown field", self.refused(breakdown(extra=1)))
+        bad = breakdown()
+        bad["epics"][0]["children"][0]["shell"] = "$(rm -rf /)"
+        self.assertIn("unknown field", self.refused(bad))
+        for key in ("Core", "-x", "a b", "a;b", "", "x" * 41, 7):
+            bad = breakdown()
+            bad["epics"][0]["key"] = key
+            self.assertIn("needs a key", self.refused(bad))
+        for priority in (True, 5, -1, "1", 1.5):
+            bad = breakdown()
+            bad["epics"][0]["children"][0]["priority"] = priority
+            self.assertIn("priority", self.refused(bad))
+
+    def test_duplicate_keys_unknown_dependencies_and_cycles_are_refused(self):
+        bad = breakdown()
+        bad["epics"][0]["children"][1]["key"] = "lex"
+        self.assertIn("used twice", self.refused(bad))
+        bad = breakdown()
+        bad["epics"][0]["children"][1]["depends_on"] = ["core"]
+        self.assertIn("not another child bead", self.refused(bad))
+        bad = breakdown()
+        bad["epics"][0]["children"][0]["depends_on"] = ["parse"]
+        self.assertIn("loop", self.refused(bad))
+        bad = breakdown()
+        bad["epics"][0]["children"][0]["depends_on"] = ["lex"]
+        self.assertIn("not another child bead", self.refused(bad))
+
+    def test_size_limits_refuse_the_whole_breakdown(self):
+        child = lambda i: {"key": f"c{i}", "title": "T", "description": "D", "acceptance": "A"}
+        bad = breakdown()
+        bad["epics"][0]["children"] = [child(i) for i in range(self.plan.CHILD_LIMIT + 1)]
+        self.assertIn("children", self.refused(bad))
+        bad = breakdown()
+        bad["epics"][0]["children"][0]["title"] = "t" * 81
+        self.assertIn("title", self.refused(bad))
+        self.assertIn("questions", self.refused(breakdown(questions=["q"] * (self.plan.QUESTION_LIMIT + 1))))
+        many = [{"key": f"e{e}", "title": "E", "description": "D", "children": [child(f"{e}x{i}") for i in range(40)]}
+                for e in range(4)]
+        self.assertIn("more than", self.refused(breakdown(epics=many)))
+
+    def test_text_is_stripped_of_controls_and_leading_dashes(self):
+        bad = breakdown()
+        bad["epics"][0]["children"][0]["title"] = "--force\x1b[31m Lexer‮\nnext"
+        bad["epics"][0]["children"][0]["description"] = "- line one\r\n\x00line two\n\n\n\nend"
+        got = self.plan.validate_breakdown(bad)
+        lex = got["epics"][0]["children"][0]
+        self.assertEqual(lex["title"], "force[31m Lexer next")
+        self.assertEqual(lex["description"], "line one\nline two\n\nend")
+
+    def test_questions_alone_are_a_breakdown_but_nothing_at_all_is_not(self):
+        got = self.plan.validate_breakdown({"questions": ["Which database?"], "epics": []})
+        self.assertEqual((got["questions"], got["epics"]), (["Which database?"], []))
+        self.assertIn("no epics", self.refused({"epics": []}))
+
+    def test_a_concept_spec_is_read_once_as_plain_text(self):
+        path = self.root / self.plan.SPEC_FILE
+        path.write_text("# Spec\r\n\x07Build it.\n")
+        self.assertEqual(self.plan.read_spec(self.root), ("# Spec\nBuild it.", ""))
+        self.assertFalse(path.exists())
+        path.write_bytes(b"\xff\xfe")
+        self.assertEqual(self.plan.read_spec(self.root)[0], None)
+        target = self.root / "t.md"
+        target.write_text("secret")
+        path.symlink_to(target)
+        self.assertEqual(self.plan.read_spec(self.root), (None, ""))
+        self.assertTrue(target.exists())

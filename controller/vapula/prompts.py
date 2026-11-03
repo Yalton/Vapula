@@ -171,3 +171,49 @@ def bead_prompt(*, repo, task_line, bead, n, total, done_titles, verify_command,
     if previous_failure:
         text += PREVIOUS_FAILURE.format(reason=previous_failure[:500])
     return text
+
+
+PROJECT_PLANNING_PROMPT = """You are planning a project in the repository {repo} for its owner. You do not build
+anything: read the repository as much as you need, then break the work down into beads that
+other agents will build one at a time, each in a fresh session that knows only its bead.
+
+{brief}
+{spec}{breakdown}{conversation}
+Write `{breakdown_file}` at the root of the checkout, as JSON:
+
+{{"summary": "what you planned or changed, in one or two sentences",
+ "questions": ["anything you must ask the owner before the plan can be final"],
+ "epics": [{{"key": "short-key", "title": "Epic title", "description": "what this part delivers",
+            "children": [{{"key": "another-key", "title": "Bead title (at most 80 characters)",
+                          "description": "what to change, which files or modules",
+                          "acceptance": "the command or check that proves it is done",
+                          "priority": 2, "depends_on": ["key-of-a-bead-that-must-land-first"]}}]}}]}}
+
+Keys are lowercase letters, digits and dashes, unique across the file; depends_on names other
+child beads only. Each bead must stand alone and be finishable in one session. At most
+{epics} epics, {children} beads per epic and {total} beads in all; no other fields.
+If you need answers first, ask them in "questions" (at most {questions}) and plan what you can;
+the owner replies and you plan again with the answers.{concept}
+Do not edit any other file, commit, push, or open a pull request.
+"""
+
+
+def project_planning_prompt(*, repo, kind, brief, spec, breakdown, conversation):
+    """A project planning turn's prompt. *conversation*: (who, text) pairs, oldest first, where
+    who is "owner" or "planner"; *breakdown*: the last valid one, or None."""
+    import json as _json
+    from vapula import plan
+    label = "spec" if kind == "spec" else "concept"
+    text = f"The owner's {label}:\n<<<\n{brief}\n>>>\n"
+    written = (f"\nThe spec you wrote from the concept last time:\n<<<\n{spec}\n>>>\n"
+               if kind == "concept" and spec else "")
+    current = (f"\nYour current breakdown (revise it; keep the keys of beads that stay):\n"
+               f"{_json.dumps({k: breakdown[k] for k in ('epics',)}, indent=1)}\n" if breakdown else "")
+    talk = ("\nThe conversation so far (oldest first):\n"
+            + "\n".join(f"- {who}: {said}" for who, said in conversation) + "\n" if conversation else "")
+    concept = (f"\nThis is a concept, not a spec: also write `{plan.SPEC_FILE}`, a short Markdown spec "
+               "of what will be built, and plan from it." if kind == "concept" else "")
+    return PROJECT_PLANNING_PROMPT.format(
+        repo=repo, brief=text, spec=written, breakdown=current, conversation=talk,
+        breakdown_file=plan.BREAKDOWN_FILE, epics=plan.EPIC_LIMIT, children=plan.CHILD_LIMIT,
+        total=plan.BEAD_TOTAL, questions=plan.QUESTION_LIMIT, concept=concept)

@@ -12,6 +12,7 @@ never sent by a browser on its own, so CSRF does not apply.
 from __future__ import annotations
 
 import json
+import math
 import hashlib
 import hmac
 import mimetypes
@@ -292,6 +293,8 @@ class App(job_api.JobApiRoutes):
             ("GET", r"/api/projects/repo", self._project_repo),
             ("GET", r"/api/projects", self._projects),
             ("POST", r"/api/projects", self._start_project),
+            ("POST", r"/api/projects/plan", self._plan_project),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/messages", self._project_message),
             ("GET", r"/api/projects/(p-[0-9a-f]{12})", self._project),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/labels", self._project_labels),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/cancel", self._release_project),
@@ -1335,9 +1338,26 @@ class App(job_api.JobApiRoutes):
             return "unavailable", None
 
     def _project_reply(self, row):
-        """*row* as the page shows it: writing says a label write is queued or running."""
+        """*row* as the page shows it: writing says a label write is queued or running; a
+        planned project's chat is its planning thread's state and messages, oldest first."""
         with self._project_guard:
-            return {**row, "writing": row["id"] in self.project_writes}
+            reply = {**row, "writing": row["id"] in self.project_writes}
+        reply["planning"] = self._planning_chat(row) if row["planning_thread"] else None
+        return reply
+
+    def _planning_chat(self, row):
+        thread = self.store.thread(row["planning_thread"])
+        if thread is None:
+            return None
+        # By turn: a turn's owner messages, then its reply; messages no turn has read yet come last.
+        said = []
+        for m in self.store.messages(thread["id"]):
+            attempt = self.store.attempt(m["attempt_id"]) if m["attempt_id"] is not None else None
+            turn = attempt["series"] + 1 if attempt else math.inf
+            said.append(((turn, 0, m["created_at"]), {"role": "owner", "text": m["text"], "at": m["created_at"]}))
+        said += [((reply["turn"], 1, reply["at"]), {"role": "planner", **reply}) for reply in row["plan_replies"]]
+        return {"thread_id": thread["id"], "state": thread["state"], "reason": thread["reason"],
+                "resume_at": thread["resume_at"], "messages": [m for _, m in sorted(said, key=lambda x: x[0])]}
 
     def _projects(self, payload=None, query=None):
         values = (query or {}).get("repo") or []
@@ -1490,12 +1510,65 @@ class App(job_api.JobApiRoutes):
         return self._json(201, {"project": self._project_reply(self.store.project(row["id"])), "replaced": pins,
                                 "other_pins": others})
 
+    BRIEF_LIMIT = 20000
+
+    def _plan_project(self, payload=None, query=None):
+        """Start a project from the owner's spec or concept: a planning chat on the chosen agent
+        (vap-a2dx.6 E1). Each turn runs read-only and writes a breakdown that is kept on the
+        project; nothing is written to beads until the owner creates them."""
+        body = payload if isinstance(payload, dict) else {}
+        repo = body.get("repo").strip() if isinstance(body.get("repo"), str) else ""
+        if not config.REPO.fullmatch(repo):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        kind = body.get("kind")
+        if kind not in self.store.PLAN_SOURCES:
+            raise BadInput("kind", "kind must be spec or concept.")
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > self.BRIEF_LIMIT:
+            raise BadInput("text", f"Write the {kind} in 1-{self.BRIEF_LIMIT} characters.")
+        approval = body.get("approval", False)
+        if not isinstance(approval, bool):
+            raise BadInput("approval", "approval must be true or false.")
+        past_gate = self._past_gate_input(body)
+        try:
+            agent = projects.check_agent(fleet_settings.current(self.settings_path), body.get("agent"))
+        except projects.StartRefused as exc:
+            raise BadInput(exc.field, exc.message)
+        database, failed = self._project_database(repo)
+        if failed:
+            return failed
+        row = self.store.create_planning_project(repo=repo, database=database, agent=agent.id, past_gate=past_gate,
+                                                 needs_approval=approval, kind=kind, brief=text.strip())
+        self.wake.set()
+        return self._json(201, {"project": self._project_reply(row)})
+
+    def _project_message(self, project_id, payload=None, query=None):
+        """The owner's reply in a planning project's chat; the next turn reads it."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        if row["state"] != "planning" or not row["planning_thread"]:
+            return self._json(409, {"error": "Only a project that is still being planned has a chat."})
+        text = payload.get("text") if isinstance(payload, dict) else None
+        try:
+            self.engine.post_message(row["planning_thread"], text if isinstance(text, str) else "")
+        except KeyError:
+            return self._json(404, {"error": "no such project chat"})
+        except PermissionError as exc:
+            return self._json(409, {"error": str(exc)})
+        except ValueError as exc:
+            return self._json(400, {"error": str(exc)})
+        self.wake.set()
+        return self._json(202, {"project": self._project_reply(self.store.project(project_id))})
+
     def _project_labels(self, project_id, payload=None, query=None):
         """Write the project's labels again: a retry after a partial start or change. For a
         cancelled project, take them off again."""
         row = self.store.project(project_id)
         if row is None:
             return self._json(404, {"error": "no such project"})
+        if row["state"] == "planning":
+            return self._json(409, {"error": "This project is still being planned; it has no labels yet."})
         if row["state"] != "released":
             self._queue_project_labels(project_id)
         return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
@@ -1509,7 +1582,10 @@ class App(job_api.JobApiRoutes):
             raise BadInput("past_usage_gate", "past_usage_gate is required.")
         if not self.store.set_project_past_gate(project_id, self._past_gate_input(payload)):
             return self._json(409, {"error": "This project is cancelled."})
-        self._queue_project_labels(project_id)
+        if row["state"] == "planning":
+            self.wake.set()  # its chat is the only thing the override reaches yet
+        else:
+            self._queue_project_labels(project_id)
         return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
 
     def _release_project(self, project_id, payload=None, query=None):
@@ -1521,11 +1597,17 @@ class App(job_api.JobApiRoutes):
         labels it added to the epics. Released, its epics free, once all of that is done.
         A project whose labels never applied holds nothing: this is also its cancel.
         """
-        if self.store.project(project_id) is None:
+        before = self.store.project(project_id)
+        if before is None:
             return self._json(404, {"error": "no such project"})
         row = self.store.release_project(project_id)
         if row["state"] == "releasing":
             self._queue_project_labels(project_id)
+        if before["state"] == "planning" and row["planning_thread"]:
+            try:
+                self.engine.stop(row["planning_thread"])  # a turn still running is stopped, never recorded
+            except (KeyError, ValueError) as exc:
+                print(f"vapula: project {project_id}: planning chat not stopped ({exc})", file=sys.stderr)
         return self._json(200, {"project": self._project_reply(row)})
 
     def _hand_off_project(self, project_id, payload=None, query=None):
@@ -1540,6 +1622,8 @@ class App(job_api.JobApiRoutes):
             agent = projects.check_agent(fleet_settings.current(self.settings_path), body.get("agent"))
         except projects.StartRefused as exc:
             raise BadInput(exc.field, exc.message)
+        if row["state"] == "planning":
+            return self._json(409, {"error": "This project is still being planned; create its beads first."})
         if agent.id == row["agent"]:
             raise BadInput("agent", f"The project already runs on {agent.id}; choose another agent.")
         if not self.store.hand_off_project(project_id, agent.id):
