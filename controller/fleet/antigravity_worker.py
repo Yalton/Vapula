@@ -60,7 +60,7 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
     env = {
         **isolation.WORKER_PYTHON_ENV,
         "FLEET_PROMPT": prompt, "FLEET_AGY_MODEL": model or MODEL, "FLEET_SESSION": session,
-        "FLEET_AGY_TIMEOUT": f"{MAX_SECONDS}s", "FLEET_AGY_SETTINGS": json.dumps(antigravity.NO_CREDITS),
+        "FLEET_AGY_TIMEOUT": f"{MAX_SECONDS}s", "FLEET_AGY_SETTINGS": f"{HOME_MOUNT}/{antigravity.SESSION_SETTINGS}",
         # The image pins agy; its self-updater must never replace it mid-run.
         "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
         **isolation.catalog_env(),

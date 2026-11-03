@@ -157,6 +157,18 @@ class WorkerHomeTests(unittest.TestCase):
         master = json.loads((self.home / ".gemini" / "antigravity-cli" / "settings.json").read_text())
         self.assertNotIn("useG1Credits", master)
 
+    def test_the_session_settings_sit_outside_the_home_the_agent_can_write(self):
+        copy = antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef",
+                                     read_only=True, writable=("PLAN.md",))
+        # Outside .gemini: the worker copies .gemini into its writable home; this file it
+        # only reads, from the read-only mount, through --settings.
+        session = copy / antigravity.SESSION_SETTINGS
+        self.assertEqual(session.parent, copy)
+        loaded = json.loads(session.read_text())
+        self.assertIs(loaded["useG1Credits"], False)
+        self.assertEqual(loaded["permissions"]["deny"][0], "command(*)")
+        self.assertFalse(session.stat().st_mode & 0o222 & ~0o200)
+
     def test_a_read_only_copy_allows_only_reading_and_the_named_files(self):
         copy = antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef",
                                      read_only=True, writable=("PLAN.md",))

@@ -60,6 +60,11 @@ MAX_WORKERS = int(os.environ.get("FLEET_ANTIGRAVITY_MAX_WORKERS", "1"))
 # runs out. Passed with --settings (session-only) and written into each worker's settings.json.
 NO_CREDITS = {"useG1Credits": False}
 SETTINGS_FILE = Path(".gemini") / "antigravity-cli" / "settings.json"
+# The worker's settings again, beside (not inside) the copied .gemini. The worker
+# reads it from its read-only mount with --settings, so an agent that edits the
+# settings.json in its writable home still runs this turn with credits off and,
+# for a read-only role, under these permissions. agy reads it at start only.
+SESSION_SETTINGS = "session-settings.json"
 WORKSPACE = "/workspace"
 # What a worker copy leaves out of the master's .gemini: transcripts and logs nothing needs.
 SKIPPED = {"conversations", "brain", "crashes", "log", "tmp"}
@@ -291,8 +296,12 @@ def copy_home(home: Path | None, copies: Path | None, name: str, *, read_only=Fa
             current = json.loads(path.read_text())
         except (OSError, ValueError):
             current = {}
-        path.write_text(json.dumps(worker_settings(current, read_only=read_only, writable=writable), indent=2))
+        chosen = json.dumps(worker_settings(current, read_only=read_only, writable=writable), indent=2)
+        path.write_text(chosen)
         path.chmod(0o640)
+        session = target / SESSION_SETTINGS
+        session.write_text(chosen)
+        session.chmod(0o440)
     except BaseException:
         remove_home(copies, name)
         raise

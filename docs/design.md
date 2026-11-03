@@ -639,7 +639,7 @@ have no utilisation window, a spending cap belongs in the model proxy.
 Google Antigravity is a third frontier provider beside Claude and Codex
 (vap-ysdr). Its workers run Google's own `agy` CLI headless:
 `agy -p "$prompt" --output-format stream-json --dangerously-skip-permissions
---print-timeout 3600s --settings '{"useG1Credits":false}'`, the container's
+--print-timeout 3600s --settings /fleet-agy/session-settings.json`, the container's
 main process, read from `docker logs` like Claude Code
 (`fleet/antigravity_worker.py`).
 
@@ -678,9 +678,15 @@ the fields come from the `retrieveUserQuota` shape described by
 [agy-quota](https://github.com/tingyi365/agy-quota).
 
 **Never paid credits.** `useG1Credits` is false in the master's settings, in
-each worker copy's settings and in `--settings` on every run. That key is
-`omitempty` in `agy`, and whether an explicit false beats the account's
-server-side `use_ai_credits` setting is unverified.
+each worker copy's settings and in the session settings file every run passes
+with `--settings`. That file (mode 0440) sits beside the copied `.gemini` on the
+read-only mount, so the agent cannot edit it, and the `agy` process already
+running keeps its argv. This guards against an accident, not an agent: one
+holding the token can start its own `agy`. Whether `agy` rewrites its own
+`settings.json`, and whether an explicit false beats the account's server-side
+`use_ai_credits` setting, are unverified (vap-oq1a). Only the account is
+authoritative, so the owner turns off AI-credit overage there and keeps no
+credit balance.
 
 **Limits.** Antigravity is off by default: no default agent uses it, and an
 agent must pick the Antigravity engine. Auto never picks it; only agents pinned

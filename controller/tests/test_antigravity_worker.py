@@ -38,7 +38,9 @@ class LaunchArgsTests(unittest.TestCase):
         self.assertIn('agy -p "$FLEET_PROMPT" --output-format stream-json', command)
         self.assertIn("--dangerously-skip-permissions", command)
         self.assertIn('--print-timeout "$FLEET_AGY_TIMEOUT"', command)
-        self.assertEqual(json.loads(env["FLEET_AGY_SETTINGS"]), {"useG1Credits": False})
+        # A file on the read-only mount, not inline JSON: nothing the agent runs can change it.
+        self.assertEqual(env["FLEET_AGY_SETTINGS"], f"/fleet-agy/{antigravity.SESSION_SETTINGS}")
+        self.assertIn('cp -R /fleet-agy/.gemini/. "$HOME/.gemini/"', command)
         self.assertEqual(env["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
         self.assertEqual(env["FLEET_AGY_MODEL"], antigravity_worker.MODEL)
         self.assertNotIn("do it", flat)  # the prompt travels in the environment

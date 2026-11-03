@@ -548,8 +548,12 @@ interactive SSH session (`ssh -t`):
 The script runs `agy` interactively in the worker image with
 `~/agent-fleet/antigravity` (mode 0700) as its home. Sign in with the Google
 account whose plan the fleet should use, then leave `agy` (`/quit`). The script
-then sets `useG1Credits: false` in that home's `settings.json`, so the fleet
-never spends paid AI credits. Then check what the fleet will gate on:
+then sets `useG1Credits: false` in that home's `settings.json`, and each
+worker starts `agy` with the same setting from a read-only file. That guards
+against an accident only: a worker holds the token, so an agent could start its
+own `agy` without the setting. **Also turn off AI-credit overage on the Google
+account and keep no AI-credit balance there.** Only the account setting stops
+paid spend. Then check what the fleet will gate on:
 
 ```bash
 ~/agent-fleet/controller/scripts/antigravity-login.sh check
