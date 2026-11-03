@@ -220,7 +220,11 @@ CREATE TABLE IF NOT EXISTS projects (
   -- breakdown (plain data, validated by plan.validate_breakdown); plan_replies_json: the
   -- planner's answer per turn; planning_thread: the direct thread that runs the turns.
   brief TEXT NOT NULL DEFAULT '', spec TEXT NOT NULL DEFAULT '', breakdown_json TEXT NOT NULL DEFAULT '',
-  plan_replies_json TEXT NOT NULL DEFAULT '[]', planning_thread TEXT NOT NULL DEFAULT '');
+  plan_replies_json TEXT NOT NULL DEFAULT '[]', planning_thread TEXT NOT NULL DEFAULT '',
+  -- slice E2: the beads written from the breakdown ({key: id}), those a revision could not
+  -- close ([{key, id, why}]), whether they still carry plan:pending, and the owner's approval.
+  plan_beads_json TEXT NOT NULL DEFAULT '{}', plan_kept_json TEXT NOT NULL DEFAULT '[]',
+  plan_pending INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS project_epics (
   project_id TEXT NOT NULL, database_name TEXT NOT NULL, epic_id TEXT NOT NULL, position INTEGER NOT NULL,
   replace_from TEXT, wrote_agent INTEGER NOT NULL DEFAULT 0, wrote_usage TEXT,
@@ -234,7 +238,9 @@ MIGRATIONS = {
                  "previous_agents": "TEXT NOT NULL DEFAULT ''",
                  "brief": "TEXT NOT NULL DEFAULT ''", "spec": "TEXT NOT NULL DEFAULT ''",
                  "breakdown_json": "TEXT NOT NULL DEFAULT ''", "plan_replies_json": "TEXT NOT NULL DEFAULT '[]'",
-                 "planning_thread": "TEXT NOT NULL DEFAULT ''"},
+                 "planning_thread": "TEXT NOT NULL DEFAULT ''",
+                 "plan_beads_json": "TEXT NOT NULL DEFAULT '{}'", "plan_kept_json": "TEXT NOT NULL DEFAULT '[]'",
+                 "plan_pending": "INTEGER NOT NULL DEFAULT 0", "approved": "INTEGER NOT NULL DEFAULT 0"},
     "project_epics": {"wrote_pin": "TEXT"},
     # The shared-server Beads database a session says its repository uses (vap-fywr).
     "coordination_sessions": {"beads_database": "TEXT NOT NULL DEFAULT ''"},

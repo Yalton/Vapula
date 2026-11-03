@@ -297,6 +297,9 @@ class App(job_api.JobApiRoutes):
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/messages", self._project_message),
             ("GET", r"/api/projects/(p-[0-9a-f]{12})", self._project),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/labels", self._project_labels),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/create-beads", self._create_project_beads),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/approve", self._approve_project),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/revise", self._revise_project),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/cancel", self._release_project),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/release", self._release_project),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/handoff", self._hand_off_project),
@@ -1424,9 +1427,19 @@ class App(job_api.JobApiRoutes):
 
     def _write_project_labels(self, project_id):
         row = self.store.project(project_id)
-        if row is None or row["state"] == "released":
+        if row is None or row["state"] in ("released", "awaiting-approval", "planning"):
             return
-        if row["state"] == "releasing":
+        if row["state"] == "creating":
+            self._write_plan_beads(row)
+            return
+        if row["state"] == "releasing" and row["plan_beads"] and not row["approved"]:
+            # Never approved: the fleet never ran it. Its beads are closed, not left pending.
+            dropped = projects.drop_plan_beads(row["database"], project_id, row["plan_beads"])
+            self.store.record_plan_dropped(project_id, dropped["kept"])
+            result = {"failed": dropped["failed"], "wrote": {}}
+            for kept in dropped["kept"]:
+                print(f"vapula: project {project_id}: {kept['id']} left open ({kept['why']})", file=sys.stderr)
+        elif row["state"] == "releasing":
             # Held first: a bead loses its pin only once the fleet will no longer claim it.
             self.project_beads.forget(row["database"])
             view = projects.repo_view(self.project_beads.rows(row["database"]))
@@ -1447,6 +1460,11 @@ class App(job_api.JobApiRoutes):
                 result["failed"] = projects.unhold_beads(row["database"], unheld)
                 if not result["failed"]:
                     self.store.record_project_unheld(project_id, unheld)
+            if row["plan_pending"] and not result["failed"]:
+                # An approved plan: its pins are on, so plan:pending comes off and the fleet takes it.
+                result["failed"] = projects.clear_plan_pending(row["database"], sorted(set(row["plan_beads"].values())))
+                if not result["failed"]:
+                    self.store.record_plan_pending_cleared(project_id)
         # What reached the epics is recorded whatever changed since: a cancel takes off only that.
         self.store.record_project_epic_labels(project_id, result["wrote"])
         self.store.set_project_labels(project_id, result["failed"], wrote=(row["state"], row["past_gate"], row["agent"]))
@@ -1457,6 +1475,74 @@ class App(job_api.JobApiRoutes):
         for failure in result["failed"]:
             print(f"vapula: project {project_id}: labels on {failure['epic']} not written ({failure['error']})",
                   file=sys.stderr)
+
+    def _write_plan_beads(self, row):
+        """Write a creating project's breakdown as beads (projects.write_breakdown) and record
+        it: a partial write stays creating with its failures, for a retry; a whole one waits
+        for approval, or without approval goes on at once to its pins."""
+        project_id = row["id"]
+        self.project_beads.forget(row["database"])
+        result = projects.write_breakdown(row["database"], project_id, row["breakdown"], row["plan_beads"],
+                                          pending=True)
+        self.project_beads.forget(row["database"])
+        recorded = self.store.record_plan_beads(project_id, result, epics=result["epics"])
+        for kept in result["kept"]:
+            print(f"vapula: project {project_id}: {kept['id']} not closed ({kept['why']})", file=sys.stderr)
+        for failure in result["failed"]:
+            print(f"vapula: project {project_id}: bead {failure['epic']} not written ({failure['error']})",
+                  file=sys.stderr)
+        if recorded and not result["failed"] and self.store.project(project_id)["state"] == "active":
+            self._queue_project_labels(project_id)  # no approval asked: the pins follow in this write's next pass
+
+    def _create_project_beads(self, project_id, payload=None, query=None):
+        """Write the planned breakdown as beads (vap-a2dx.6 E2), in the background: the planning
+        chat must be idle and its breakdown have epics. Each bead is labelled plan:pending until
+        its pins are on, so no agent claims it first."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        if row["state"] != "planning":
+            return self._json(409, {"error": "Only a project that is being planned can create its beads."})
+        thread = self.store.thread(row["planning_thread"]) if row["planning_thread"] else None
+        if thread is not None and thread["state"] in ("queued", "planning", "usage-wait"):
+            return self._json(409, {"error": "The planner is still working on the breakdown; wait for its reply."})
+        breakdown = row["breakdown"]
+        if not breakdown or not breakdown.get("epics"):
+            raise BadInput("breakdown", "There is no breakdown with epics to create yet.")
+        if not self.store.start_creating(project_id):
+            return self._json(409, {"error": "This project is no longer being planned."})
+        self._queue_project_labels(project_id)
+        return self._json(202, {"project": self._project_reply(self.store.project(project_id))})
+
+    def _approve_project(self, project_id, payload=None, query=None):
+        """The owner approves the created plan: its epics are pinned to the project's agent,
+        then plan:pending comes off every bead and the fleet takes the work."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        if not self.store.approve_project(project_id):
+            return self._json(409, {"error": "Only a plan awaiting approval can be approved."})
+        self._queue_project_labels(project_id)
+        return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
+
+    def _revise_project(self, project_id, payload=None, query=None):
+        """Back to the planning chat from a plan awaiting approval (or a create that failed part
+        way), with the owner's message when given. The next create reconciles the beads."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        text = payload.get("text") if isinstance(payload, dict) else None
+        if text is not None and not isinstance(text, str):
+            raise BadInput("text", "text must be a string.")
+        if not self.store.revise_project(project_id):
+            return self._json(409, {"error": "Only a plan awaiting approval can be revised."})
+        if text and text.strip() and row["planning_thread"]:
+            try:
+                self.engine.post_message(row["planning_thread"], text)
+            except (KeyError, PermissionError, ValueError) as exc:
+                print(f"vapula: project {project_id}: revision message not posted ({exc})", file=sys.stderr)
+            self.wake.set()
+        return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
 
     def _start_project(self, payload=None, query=None):
         """Start a project from a repository's existing epics: pin them to one agent.
@@ -1567,8 +1653,8 @@ class App(job_api.JobApiRoutes):
         row = self.store.project(project_id)
         if row is None:
             return self._json(404, {"error": "no such project"})
-        if row["state"] == "planning":
-            return self._json(409, {"error": "This project is still being planned; it has no labels yet."})
+        if row["state"] in ("planning", "awaiting-approval"):
+            return self._json(409, {"error": "This project's plan is not approved; it has no labels yet."})
         if row["state"] != "released":
             self._queue_project_labels(project_id)
         return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
@@ -1582,7 +1668,7 @@ class App(job_api.JobApiRoutes):
             raise BadInput("past_usage_gate", "past_usage_gate is required.")
         if not self.store.set_project_past_gate(project_id, self._past_gate_input(payload)):
             return self._json(409, {"error": "This project is cancelled."})
-        if row["state"] == "planning":
+        if row["state"] in ("planning", "awaiting-approval", "creating"):
             self.wake.set()  # its chat is the only thing the override reaches yet
         else:
             self._queue_project_labels(project_id)
@@ -1627,7 +1713,7 @@ class App(job_api.JobApiRoutes):
         if agent.id == row["agent"]:
             raise BadInput("agent", f"The project already runs on {agent.id}; choose another agent.")
         if not self.store.hand_off_project(project_id, agent.id):
-            return self._json(409, {"error": "This project is released; it cannot be handed off."})
+            return self._json(409, {"error": "Only a running project can be handed off."})
         self._queue_project_labels(project_id)
         return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
 

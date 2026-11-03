@@ -1099,6 +1099,71 @@ class Store:
             db.execute(f"UPDATE projects SET {', '.join(sets)} WHERE id = ?", (*args, project_id))
         return True
 
+    def start_creating(self, project_id):
+        """A planning project's breakdown is to be written as beads: False unless it is planning."""
+        with closing(self._connect()) as db, db:
+            return db.execute("UPDATE projects SET state = 'creating', labels = 'pending', labels_failed_json = '[]', "
+                              "updated_at = ? WHERE id = ? AND state = 'planning'", (now(), project_id)).rowcount > 0
+
+    def record_plan_beads(self, project_id, result, *, epics):
+        """Record a write of the breakdown (projects.write_breakdown's *result*). With failures it
+        stays creating, labels 'partial' with them, for a retry. Without, its epics become
+        *epics* (the written ones, in order) and it waits for approval, or with no approval
+        asked runs at once. Its beads carry plan:pending either way until its pins are on
+        (plan_pending), so a repository's default agent never claims them first. False when
+        the project is no longer creating."""
+        failed = list(result["failed"])
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT database_name, needs_approval FROM projects WHERE id = ? AND state = 'creating'",
+                             (project_id,)).fetchone()
+            if row is None:
+                return False
+            at = now()
+            db.execute("UPDATE projects SET plan_beads_json = ?, plan_kept_json = ?, updated_at = ? WHERE id = ?",
+                       (json.dumps(result["beads"]), json.dumps(result["kept"]), at, project_id))
+            if failed:
+                db.execute("UPDATE projects SET labels = 'partial', labels_failed_json = ? WHERE id = ?",
+                           (json.dumps(failed), project_id))
+                return True
+            database, approval = row[0], bool(row[1])
+            db.execute(f"DELETE FROM project_epics WHERE project_id = ? AND epic_id NOT IN "
+                       f"({','.join('?' for _ in epics) or 'NULL'})", (project_id, *epics))
+            for position, epic in enumerate(epics):
+                db.execute("INSERT INTO project_epics (project_id, database_name, epic_id, position) VALUES "
+                           "(?, ?, ?, ?) ON CONFLICT (project_id, epic_id) DO UPDATE SET position = excluded.position",
+                           (project_id, database, epic, position))
+            db.execute("UPDATE projects SET state = ?, labels = ?, labels_failed_json = '[]', plan_pending = ?, "
+                       "approved = ?, unhold_pending = 1 WHERE id = ?",
+                       ("awaiting-approval" if approval else "active", "applied" if approval else "pending",
+                        1, int(not approval), project_id))
+        return True
+
+    def approve_project(self, project_id):
+        """The owner approves the written plan: it runs, its labels pending until written."""
+        with closing(self._connect()) as db, db:
+            return db.execute("UPDATE projects SET state = 'active', approved = 1, labels = 'pending', "
+                              "unhold_pending = 1, updated_at = ? WHERE id = ? AND state = 'awaiting-approval'",
+                              (now(), project_id)).rowcount > 0
+
+    def revise_project(self, project_id):
+        """Back to the planning chat from a plan awaiting approval (or a write that failed part
+        way); the next create reconciles the beads by external ref."""
+        with closing(self._connect()) as db, db:
+            return db.execute("UPDATE projects SET state = 'planning', labels = 'pending', labels_failed_json = '[]', "
+                              "updated_at = ? WHERE id = ? AND state IN ('awaiting-approval', 'creating')",
+                              (now(), project_id)).rowcount > 0
+
+    def record_plan_pending_cleared(self, project_id):
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE projects SET plan_pending = 0 WHERE id = ?", (project_id,))
+
+    def record_plan_dropped(self, project_id, kept):
+        """A released, never approved plan's beads were closed; *kept* the ones that could not be."""
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE projects SET plan_kept_json = ?, plan_pending = CASE WHEN ? THEN plan_pending ELSE 0 END "
+                       "WHERE id = ?", (json.dumps(kept), int(bool(kept)), project_id))
+
     def _project_rows(self, where, args):
         rows = self._rows(f"SELECT * FROM projects {where} ORDER BY created_at DESC, rowid DESC", args)
         if not rows:
@@ -1121,6 +1186,9 @@ class Store:
                  "breakdown": json.loads(row["breakdown_json"]) if row["breakdown_json"] else None,
                  "plan_replies": json.loads(row["plan_replies_json"] or "[]"),
                  "planning_thread": row["planning_thread"],
+                 "plan_beads": json.loads(row["plan_beads_json"] or "{}"),
+                 "plan_kept": json.loads(row["plan_kept_json"] or "[]"),
+                 "plan_pending": bool(row["plan_pending"]), "approved": bool(row["approved"]),
                  "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
 
     def project(self, project_id):
@@ -1160,13 +1228,15 @@ class Store:
     def release_project(self, project_id):
         """Start releasing an active project: it keeps holding its epics until Vapula has taken
         its labels off them (set_project_labels then marks it released). A project still
-        planning holds no epics and is released at once. None when there is no such project;
-        a releasing or released one is returned unchanged."""
+        planning holds no epics and is released at once, unless a revision left beads written
+        from its breakdown: those are closed first (releasing). None when there is no such
+        project; a releasing or released one is returned unchanged."""
         with closing(self._connect()) as db, db:
-            db.execute("UPDATE projects SET state = 'released', updated_at = ? WHERE id = ? AND state = 'planning'",
-                       (now(), project_id))
+            db.execute("UPDATE projects SET state = 'released', updated_at = ? WHERE id = ? AND state = 'planning' "
+                       "AND plan_beads_json = '{}'", (now(), project_id))
             db.execute("UPDATE projects SET state = 'releasing', labels = 'pending', labels_failed_json = '[]', "
-                       "updated_at = ? WHERE id = ? AND state = 'active'", (now(), project_id))
+                       "updated_at = ? WHERE id = ? AND state IN ('active', 'awaiting-approval', 'creating', 'planning')",
+                       (now(), project_id))
         return self.project(project_id)
 
     def hand_off_project(self, project_id, agent):
@@ -1210,7 +1280,7 @@ class Store:
             raise ValueError(f"past_gate must be one of {PAST_GATE}")
         with closing(self._connect()) as db, db:
             changed = db.execute("UPDATE projects SET past_gate = ?, labels = 'pending', updated_at = ? "
-                                 "WHERE id = ? AND state IN ('active', 'planning')",
+                                 "WHERE id = ? AND state IN ('active', 'planning', 'awaiting-approval', 'creating')",
                                  (past_gate, now(), project_id)).rowcount > 0
             if changed:
                 db.execute("UPDATE threads SET past_gate = ?, resume_at = CASE WHEN state = 'usage-wait' "
@@ -1421,8 +1491,9 @@ class Store:
                 return "its beads are still being closed; try again in a minute"
         elif kind != "direct" or state not in FINAL | {"planned"}:
             return "stop this chat before deleting it"
-        elif thread["project_id"] and db.execute("SELECT 1 FROM projects WHERE id = ? AND state = 'planning'",
-                                                 (thread["project_id"],)).fetchone():
+        elif thread["project_id"] and db.execute(
+                "SELECT 1 FROM projects WHERE id = ? AND state IN ('planning', 'creating', 'awaiting-approval')",
+                (thread["project_id"],)).fetchone():
             return "this is a project's planning chat; stop planning the project, then delete it"
         if db.execute("SELECT 1 FROM attempts WHERE thread_id = ? AND finished_at IS NULL",
                       (thread["id"],)).fetchone():

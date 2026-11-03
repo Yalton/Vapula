@@ -1734,3 +1734,146 @@ class ProjectStartApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProjectCreateBeadsApiTests(unittest.TestCase):
+    """E2: a planned breakdown written as beads by Vapula, then approved, revised or released."""
+    call, json = ServerTests.call, ServerTests.json
+    BREAKDOWN = {"summary": "s", "questions": [], "epics": [
+        {"key": "core", "title": "Core", "description": "The core.", "children": [
+            {"key": "lex", "title": "Lexer", "description": "Tokens.", "acceptance": "tests pass", "priority": 1,
+             "depends_on": []},
+            {"key": "parse", "title": "Parser", "description": "Trees.", "acceptance": "tests pass", "priority": 2,
+             "depends_on": ["lex"]}]}]}
+    ROWS = []
+
+    def setUp(self):
+        from test_vapula_projects import FakeBd
+        ProjectStartApiTests.setUp(self)
+        self.bd = FakeBd()
+        for name, fake in (("attached", self.bd.attached),
+                           ("run_existing_json", lambda database, args, actor=None: self.bd.read(args))):
+            patcher = patch(f"vapula.server.server_beads.{name}", side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        _, body = self.json("POST", "/api/projects/plan", {"repo": "o/r", "agent": "claude", "kind": "spec",
+                                                           "text": "A calculator", "approval": True})
+        self.project = body["project"]
+        self.pid = self.project["id"]
+        self.store.record_project_plan(self.pid, breakdown=self.BREAKDOWN, spec=None, note="", turn=1)
+        self.store.set_state(self.project["planning_thread"], "planned", "breakdown ready")
+
+    drain = ProjectStartApiTests.drain
+
+    def post(self, action, body=None):
+        return self.json("POST", f"/api/projects/{self.pid}/{action}", body or {})
+
+    def row(self):
+        return self.store.project(self.pid)
+
+    def test_create_writes_pending_beads_and_waits_for_approval(self):
+        status, body = self.post("create-beads")
+        self.assertEqual((status, body["project"]["state"], body["project"]["writing"]), (202, "creating", True))
+        self.drain()
+        row = self.row()
+        self.assertEqual(row["state"], "awaiting-approval")
+        self.assertEqual(row["epics"], [row["plan_beads"]["core"]])
+        self.assertTrue(all("plan:pending" in r["labels"] for r in self.bd.rows.values()))
+        self.assertFalse(any(a[0] == "update" and "--add-label" in a and "agent:claude" in a for a, _, _ in self.bd.calls))
+        # Approval: pins and override on the epic, then plan:pending off every bead.
+        self.assertEqual(self.post("approve")[0], 200)
+        self.drain()
+        row = self.row()
+        self.assertEqual((row["state"], row["labels"], row["plan_pending"]), ("active", "applied", False))
+        self.assertTrue(all("plan:pending" not in r["labels"] for r in self.bd.rows.values()))
+        self.assertIn(("vapula", ["update", row["epics"][0], "--add-label", "agent:claude"]),
+                      [(actor, args) for args, actor, _ in self.bd.calls])
+        pins = [i for i, (args, _, _) in enumerate(self.bd.calls) if "agent:claude" in args]
+        cleared = [i for i, (args, _, _) in enumerate(self.bd.calls) if "--remove-label" in args]
+        self.assertLess(max(pins), min(cleared))  # pinned before any bead is released to the fleet
+        self.assertEqual(self.post("approve")[0], 409)
+
+    def test_without_approval_pins_are_written_at_once(self):
+        with self.store._connect() as db:
+            db.execute("UPDATE projects SET needs_approval = 0 WHERE id = ?", (self.pid,))
+        self.post("create-beads")
+        self.drain()
+        row = self.row()
+        self.assertEqual((row["state"], row["labels"], row["plan_pending"]), ("active", "applied", False))
+        self.assertTrue(all("plan:pending" not in r["labels"] for r in self.bd.rows.values()))
+
+    def test_a_partial_create_is_recorded_and_its_retry_duplicates_nothing(self):
+        self.bd.fail_on = {"Parser"}
+        self.post("create-beads")
+        self.drain()
+        row = self.row()
+        self.assertEqual((row["state"], row["labels"], [f["epic"] for f in row["labels_failed"]]),
+                         ("creating", "partial", ["parse"]))
+        self.bd.fail_on = set()
+        self.assertEqual(self.post("labels")[0], 200)
+        self.drain()
+        self.assertEqual(self.row()["state"], "awaiting-approval")
+        self.assertEqual(len(self.bd.rows), 3)
+
+    def test_create_needs_a_finished_breakdown(self):
+        self.store.set_state(self.project["planning_thread"], "planning")
+        self.assertEqual(self.post("create-beads")[0], 409)  # the planner is still working
+        self.store.set_state(self.project["planning_thread"], "planned")
+        with self.store._connect() as db:
+            db.execute("UPDATE projects SET breakdown_json = ? WHERE id = ?",
+                       (json.dumps({"summary": "", "questions": ["q"], "epics": []}), self.pid))
+        self.assertEqual(self.post("create-beads")[1].get("field"), "breakdown")
+        self.assertEqual(self.json("POST", "/api/projects/p-000000000000/create-beads", {})[0], 404)
+
+    def test_revise_returns_to_the_chat_and_the_next_create_reconciles(self):
+        self.post("create-beads")
+        self.drain()
+        first = self.row()["plan_beads"]
+        self.engine.post_message.reset_mock()
+        status, body = self.post("revise", {"text": "drop the parser"})
+        self.assertEqual((status, body["project"]["state"]), (200, "planning"))
+        self.engine.post_message.assert_called_once_with(self.project["planning_thread"], "drop the parser")
+        smaller = json.loads(json.dumps(self.BREAKDOWN))
+        smaller["epics"][0]["children"] = smaller["epics"][0]["children"][:1]
+        self.store.record_project_plan(self.pid, breakdown=smaller, spec=None, note="", turn=2)
+        self.post("create-beads")
+        self.drain()
+        row = self.row()
+        self.assertEqual(row["state"], "awaiting-approval")
+        self.assertEqual(self.bd.rows[first["parse"]]["close_reason"], "dropped in planning")
+        self.assertEqual(set(row["plan_beads"]), {"core", "lex"})
+        self.assertEqual(len(self.bd.rows), 3)
+
+    def test_releasing_an_unapproved_plan_closes_its_beads(self):
+        self.post("create-beads")
+        self.drain()
+        status, body = self.post("release")
+        self.assertEqual(body["project"]["state"], "releasing")
+        self.engine.stop.assert_not_called()  # its chat is idle: nothing to stop
+        self.drain()
+        self.assertEqual(self.row()["state"], "released")
+        self.assertEqual({r["status"] for r in self.bd.rows.values()}, {"closed"})
+        self.assertEqual({r["close_reason"] for r in self.bd.rows.values()},
+                         {"dropped: project released before its plan was approved"})
+
+    def test_releasing_a_revised_plan_still_closes_the_beads_it_wrote(self):
+        self.post("create-beads")
+        self.drain()
+        self.post("revise")
+        status, body = self.post("release")
+        self.assertEqual(body["project"]["state"], "releasing")
+        self.engine.stop.assert_called_once_with(self.project["planning_thread"])
+        self.drain()
+        self.assertEqual(self.row()["state"], "released")
+        self.assertEqual({r["status"] for r in self.bd.rows.values()}, {"closed"})
+
+    def test_an_approved_plan_releases_like_any_project(self):
+        self.post("create-beads")
+        self.drain()
+        self.post("approve")
+        self.drain()
+        self.post("release")
+        self.drain()
+        self.assertEqual(self.row()["state"], "released")
+        self.assertEqual({r["status"] for r in self.bd.rows.values()}, {"open"})
+        self.assertFalse(any("agent:claude" in r["labels"] for r in self.bd.rows.values()))

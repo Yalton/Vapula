@@ -694,3 +694,209 @@ class BreakdownTests(unittest.TestCase):
         path.symlink_to(target)
         self.assertEqual(self.plan.read_spec(self.root), (None, ""))
         self.assertTrue(target.exists())
+
+
+class FakeBd:
+    """An in-memory beads database behind server_beads.attached: create, update, dep, close."""
+
+    def __init__(self):
+        self.rows, self.calls, self.fail_on, self.n = {}, [], set(), 0
+
+    def add(self, bead_id, **row):
+        self.rows[bead_id] = {"id": bead_id, "status": "open", "labels": [], "dependencies": [], "priority": 2,
+                              "description": "", "issue_type": "task", **row}
+        return self.rows[bead_id]
+
+    def attached(self, database):
+        return self.run, self.read
+
+    def read(self, args, actor=None):
+        if args[0] == "list":
+            return [dict(row) for row in self.rows.values()]
+        row = self.rows.get(args[1])
+        return [dict(row)] if row else []
+
+    @staticmethod
+    def _flag(args, name):
+        for arg in args:
+            if arg.startswith(f"--{name}="):
+                return arg.split("=", 1)[1]
+        return None
+
+    def run(self, args, actor=None, stdin=None):
+        import subprocess
+        self.calls.append((args, actor, stdin))
+        key = self._flag(args, "title") or (args[1] if len(args) > 1 else "")
+        if any(f in key for f in self.fail_on) or (args[0] == "dep" and args[2] in self.fail_on):
+            raise subprocess.CalledProcessError(1, "bd", stderr="bd timed out")
+        if args[0] == "create":
+            self.n += 1
+            parent = self._flag(args, "parent")
+            bead_id = f"{parent}.{self.n}" if parent else f"w-{self.n}"
+            ref = args[args.index("--external-ref") + 1]
+            labels = args[args.index("--labels") + 1].split(",") if "--labels" in args else []
+            row = self.add(bead_id, title=self._flag(args, "title"), description=stdin,
+                           acceptance_criteria=self._flag(args, "acceptance") or "",
+                           priority=int(self._flag(args, "priority")), issue_type=self._flag(args, "type"),
+                           external_ref=ref, labels=labels)
+            if parent:
+                row["parent"] = parent
+                row["dependencies"].append({"issue_id": bead_id, "depends_on_id": parent, "type": "parent-child"})
+            return bead_id + "\n"
+        if args[0] == "update":
+            row = self.rows[args[1]]
+            for name, field in (("title", "title"), ("acceptance", "acceptance_criteria"), ("status", "status")):
+                if self._flag(args, name) is not None:
+                    row[field] = self._flag(args, name)
+            if self._flag(args, "priority") is not None:
+                row["priority"] = int(self._flag(args, "priority"))
+            if "--stdin" in args:
+                row["description"] = stdin
+            for flag, value in zip(args, args[1:]):
+                if flag == "--add-label" and value not in row["labels"]:
+                    row["labels"].append(value)
+                if flag == "--remove-label" and value in row["labels"]:
+                    row["labels"].remove(value)
+            return ""
+        if args[0] == "dep":
+            row = self.rows[args[2]]
+            if args[1] == "add":
+                row["dependencies"].append({"issue_id": args[2], "depends_on_id": args[3], "type": "blocks"})
+            else:
+                row["dependencies"] = [d for d in row["dependencies"] if d["depends_on_id"] != args[3]]
+            return ""
+        if args[0] == "close":
+            self.rows[args[1]]["status"] = "closed"
+            self.rows[args[1]]["close_reason"] = args[args.index("--reason") + 1]
+            return ""
+        raise AssertionError(args)
+
+
+class WriteBreakdownTests(unittest.TestCase):
+    """E2: the controller writes a validated breakdown as beads, idempotent by external ref."""
+
+    def setUp(self):
+        from vapula import plan
+        self.bd = FakeBd()
+        patcher = patch.object(projects.server_beads, "attached", side_effect=self.bd.attached)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.breakdown = plan.validate_breakdown(breakdown())
+
+    def write(self, data=None, recorded=None, pending=True):
+        return projects.write_breakdown("watch", "p-1", data or self.breakdown, recorded or {}, pending=pending)
+
+    def test_every_bead_is_written_from_argument_lists_and_stdin_with_its_ref(self):
+        got = self.write()
+        self.assertEqual(got["failed"], [])
+        beads = got["beads"]
+        self.assertEqual(set(beads), {"core", "lex", "parse"})
+        lex = self.bd.rows[beads["lex"]]
+        self.assertEqual((lex["title"], lex["description"], lex["acceptance_criteria"], lex["priority"], lex["parent"],
+                          lex["external_ref"], lex["labels"]),
+                         ("Lexer", "Tokens.", "Lexer tests pass.", 1, beads["core"], "vapula-project:p-1:lex",
+                          ["plan:pending"]))
+        self.assertEqual(self.bd.rows[beads["core"]]["issue_type"], "epic")
+        self.assertIn(beads["lex"], projects.server_beads.blockers_of(self.bd.rows[beads["parse"]]))
+        for args, actor, stdin in self.bd.calls:
+            self.assertEqual(actor, "vapula")
+            self.assertIsInstance(args, list)
+            if args[0] == "create":
+                self.assertIn("--stdin", args)
+                self.assertIn("--no-inherit-labels", args)
+                self.assertTrue(all(a.startswith("--") or a in ("create", "vapula-project:p-1:core",
+                                    "vapula-project:p-1:lex", "vapula-project:p-1:parse", "plan:pending")
+                                    for a in args), args)  # text only ever as --flag=value or stdin
+
+    def test_approval_off_writes_no_plan_pending(self):
+        got = self.write(pending=False)
+        self.assertTrue(all("plan:pending" not in self.bd.rows[i]["labels"] for i in got["beads"].values()))
+
+    def test_a_retry_after_a_partial_write_creates_nothing_twice(self):
+        self.bd.fail_on = {"Parser"}
+        first = self.write()
+        self.assertEqual([f["epic"] for f in first["failed"]], ["parse"])
+        self.bd.fail_on = set()
+        second = self.write(recorded={})  # even a lost record: found again by external ref
+        self.assertEqual(second["failed"], [])
+        self.assertEqual(len(self.bd.rows), 3)
+        self.assertEqual({k: v for k, v in second["beads"].items() if k != "parse"},
+                         {k: v for k, v in first["beads"].items()})
+        third = self.write(recorded=second["beads"])
+        self.assertEqual(len(self.bd.rows), 3)
+        self.assertEqual([a for a, _, _ in self.bd.calls[-len(self.bd.calls):] if a[0] in ("create", "dep")][-1:],
+                         [["dep", "add", second["beads"]["parse"], second["beads"]["lex"]]])
+        self.assertEqual(third["beads"], second["beads"])
+
+    def test_children_of_an_epic_that_failed_are_not_written(self):
+        self.bd.fail_on = {"Core"}
+        got = self.write()
+        self.assertEqual(sorted(f["epic"] for f in got["failed"]), ["core", "lex", "parse"])
+        self.assertEqual(self.bd.rows, {})
+
+    def test_a_revision_updates_changed_beads_and_closes_dropped_unclaimed_ones(self):
+        from vapula import plan
+        first = self.write()["beads"]
+        revised = breakdown()
+        revised["epics"][0]["children"] = [
+            {"key": "lex", "title": "Lexer v2", "description": "Tokens and spans.", "acceptance": "Lexer tests pass.",
+             "priority": 0},
+            {"key": "eval", "title": "Evaluator", "description": "Run it.", "acceptance": "Eval tests pass.",
+             "depends_on": ["lex"]}]
+        self.bd.calls.clear()
+        got = self.write(plan.validate_breakdown(revised), recorded=first)
+        self.assertEqual(got["failed"], [])
+        lex = self.bd.rows[first["lex"]]
+        self.assertEqual((lex["title"], lex["description"], lex["priority"]), ("Lexer v2", "Tokens and spans.", 0))
+        self.assertEqual(self.bd.rows[first["parse"]]["status"], "closed")
+        self.assertEqual(self.bd.rows[first["parse"]]["close_reason"], "dropped in planning")
+        self.assertNotIn("parse", got["beads"])
+        self.assertEqual(got["closed"], [first["parse"]])
+        self.assertIn("eval", got["beads"])
+        unchanged = [a for a, _, _ in self.bd.calls if a[0] == "update" and a[1] == first["core"]]
+        self.assertEqual(unchanged, [])  # nothing changed on the epic: nothing written
+
+    def test_a_dropped_bead_the_fleet_claimed_or_worked_is_kept_and_reported(self):
+        from vapula import plan
+        first = self.write()["beads"]
+        self.bd.rows[first["parse"]].update(status="in_progress", assignee="fleet")
+        smaller = breakdown()
+        smaller["epics"][0]["children"] = smaller["epics"][0]["children"][:1]
+        got = self.write(plan.validate_breakdown(smaller), recorded=first)
+        self.assertEqual(self.bd.rows[first["parse"]]["status"], "in_progress")
+        self.assertEqual([(k["key"], k["id"]) for k in got["kept"]], [("parse", first["parse"])])
+        self.assertIn("claimed", got["kept"][0]["why"])
+        self.assertEqual(got["beads"]["parse"], first["parse"])  # still the project's
+        # A dropped epic whose child is kept stays open too.
+        self.bd.rows[first["lex"]].update(metadata={projects.RELEASED_BRANCH: "vapula/released/x"})
+        other = {"epics": [{"key": "docs", "title": "Docs", "description": "d", "children": [
+            {"key": "readme", "title": "Readme", "description": "r", "acceptance": "a"}]}]}
+        got = self.write(plan.validate_breakdown(other), recorded=first)
+        self.assertEqual(self.bd.rows[first["core"]]["status"], "open")
+        self.assertEqual(sorted(k["key"] for k in got["kept"]), ["core", "lex", "parse"])
+
+    def test_a_dropped_bead_with_a_pull_request_or_a_past_claim_is_kept(self):
+        from vapula import plan
+        first = self.write()["beads"]
+        self.bd.rows[first["lex"]]["metadata"] = {"ci_pull": "12"}
+        self.bd.rows[first["parse"]]["started_at"] = "2026-11-02T18:00:00Z"
+        empty = {"epics": [{"key": "docs", "title": "Docs", "description": "d", "children": [
+            {"key": "readme", "title": "Readme", "description": "r", "acceptance": "a"}]}]}
+        got = self.write(plan.validate_breakdown(empty), recorded=first)
+        whys = {k["key"]: k["why"] for k in got["kept"]}
+        self.assertIn("pull request #12", whys["lex"])
+        self.assertIn("started", whys["parse"])
+        self.assertEqual({self.bd.rows[i]["status"] for i in first.values()}, {"open"})
+
+    def test_dropping_the_whole_plan_closes_only_unclaimed_beads(self):
+        first = self.write()["beads"]
+        self.bd.rows[first["lex"]].update(status="in_progress", assignee="fleet")
+        got = projects.drop_plan_beads("watch", "p-1", first, "dropped: project released before approval")
+        self.assertEqual(got["closed"], [first["parse"]])
+        self.assertEqual(sorted(k["key"] for k in got["kept"]), ["core", "lex"])
+        self.assertEqual(got["failed"], [])
+
+    def test_approval_takes_plan_pending_off_every_bead(self):
+        first = self.write()["beads"]
+        self.assertEqual(projects.clear_plan_pending("watch", list(first.values())), [])
+        self.assertTrue(all("plan:pending" not in row["labels"] for row in self.bd.rows.values()))
