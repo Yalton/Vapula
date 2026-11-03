@@ -863,7 +863,8 @@ starts there and its output is the last check's) and the pull request table show
 `0 (baseline)`, so a metric goal's improvement is visible. When the baseline already meets the
 goal, the job ends at once with no worker and no pull request: state `merged` (Vapula's only
 successful end state; managed help ends the same way without a pull request), `goal_outcome`
-`already met`, and a thread message saying so. The check only reads the base, so a restart that
+`already met`, and a thread message saying so. The job API and MCP report no branch for
+it, because nothing was ever pushed. The check only reads the base, so a restart that
 forgets a running baseline check simply runs it again; the row keeps its first creation time.
 Series that started before baselines existed go on without one.
 
@@ -908,18 +909,27 @@ the result.
 the baseline check's start, including usage-gate waits) and the tokens charged. Each frontier
 grant is held to the tokens and time left, so the broker refuses requests past them. A worker
 still running when the wall clock runs out is stopped and not committed; verification and the
-check get at most the time left, and none starts once it is spent. An iteration is charged the
+check get at most the time left, and none starts once it is spent; that includes the baseline
+check, so a baseline whose verifier keeps erroring ends the job as not met at the wall clock. An iteration is charged the
 input plus output tokens the broker reports at revoke, or its whole grant when there is no report
 (a failed launch included).
 
 **Review spend is goal spend.** The publication reviewer and its one repair run on the builder's
 provider after the loop ends, and on a frontier provider they are charged to the same budget
-(vap-me3k): their grant is held to what is left, and they are charged as an iteration is. When
-less than the 20,000-token floor is left (the same floor that ends the loop), no reviewer starts:
-the pull request carries a "Fresh-context review" section saying it was skipped and why, and
-the owner reviews it before merging, which a goal pull request needs anyway because Vapula never
-merges one. A repair the budget cannot pay for is skipped the same way and the section shows the
-reviewer's verdict with "Repair: skipped". The "charged" figure in the pull request's goal section
+(vap-me3k): their grant is what is left, and they are charged as an iteration is. So that a
+review is not starved, the iterations leave a review reserve: 150,000 tokens (about one
+read-only frontier review; a planner, which also only reads, gets 200,000), held to a quarter of
+budgets under 600,000. Each iteration's grant excludes the reserve, and the loop ends once less
+than the 20,000-token floor plus the reserve is left. When less than the reserve is left at
+publication (a whole-grant charge or overspend took it), no reviewer starts: the pull request
+carries a "Fresh-context review" section saying it was skipped and why, and the owner reviews it
+before merging, which a goal pull request needs anyway because Vapula never merges one. The same
+section replaces a stall when a reviewer ended unfinished and left less than the reserve, since
+a Retry would only start another reviewer the budget cannot pay for. A repair the budget cannot
+pay for is skipped the same way and the section shows the reviewer's verdict with "Repair:
+skipped". When a repair changed the commit and the re-review cannot be paid for, the section
+keeps the first round's verdict and findings for the commit it reviewed and says the re-review
+was skipped. The "charged" figure in the pull request's goal section
 is the loop's, written before the review. Local workers (iterations, reviewer, repair) have no
 broker grant and report no spend, so they are charged 0: a local model costs the subscription
 nothing, and the iteration and wall-clock caps still bound a local loop.

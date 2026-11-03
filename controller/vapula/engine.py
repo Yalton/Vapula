@@ -2137,11 +2137,14 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         return goal["token_budget"] - self.store.goal_tokens_charged(thread["id"], thread["followups"])
 
     def _goal_review_spent(self, thread, builder):
-        """Why a goal job's review or repair cannot start for lack of budget, or ''."""
+        """Why a goal job's review or repair cannot start for lack of budget, or ''.
+
+        The loop leaves goals.review_reserve; less than that left means the reserve is gone, and a
+        reviewer on a smaller grant would only run out mid-review."""
         left = self._goal_review_left(thread, builder)
-        if left is None or left >= goals.MIN_GRANT:
-            return ""
         goal = self.goal(thread)
+        if left is None or left >= max(1, goals.review_reserve(goal)):
+            return ""
         return (f"the goal's token budget is spent ({goal['token_budget'] - left:,} of "
                 f"{goal['token_budget']:,} tokens)")
 
@@ -2221,12 +2224,28 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                   else self._goal_review_spent(thread, builder))
         if unpaid:
             # Like a loop that ran out of budget: no reviewer starts, and the pull request says so.
-            body_path = pr_body_path(trusted)
-            body = _read_regular(body_path) or pr_body(thread, "", self._steering(thread))
-            if "**Fresh-context review**" not in body:
-                _write_private(body_path, body + "\n\n" + publication_review.skipped_section(sha, unpaid))
-            return True
+            return self._publication_skipped(thread, trusted, sha, unpaid, history[-1] if history else None)
         return self._publication_review(thread, builder, trusted, settings, len(history) + 1)
+
+    def _publication_skipped(self, thread, trusted, sha, why, earlier=None):
+        """Publish without a (further) review, saying why: a goal job's budget cannot pay for it.
+
+        *earlier*: the review of the commit before a repair changed it, kept as the verdict."""
+        body_path = pr_body_path(trusted)
+        body = _read_regular(body_path) or pr_body(thread, "", self._steering(thread))
+        if "**Fresh-context review**" not in body:
+            if earlier is None:
+                section = publication_review.skipped_section(sha, why)
+            else:
+                verdict = {"verdict": earlier["verdict"], "notes": earlier["notes"],
+                           "risk": earlier["risk"], "risk_reasons": earlier["risk_reasons"]}
+                section = publication_review.section(
+                    earlier["scope_hash"], earlier["agent"], earlier["model"], verdict,
+                    f"one repair attempted (now `{sha[:40]}`); re-review skipped, {why}",
+                    _review_contracts(trusted, earlier["scope_hash"]))
+                body = publication_review.with_risk(body, earlier["risk"])
+            _write_private(body_path, body + "\n\n" + section)
+        return True
 
     def _publication_review(self, thread, builder, trusted, settings, round_):
         attempt = self._publication_attempt(thread, builder, "publication-review")
@@ -2260,6 +2279,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if not attempt["finished_at"]:
             self.finish_worker(thread, attempt, status)
         if status != "FINISHED":
+            spent = self._goal_review_spent(thread, builder)
+            if spent:  # a Retry would only start another reviewer the budget cannot pay for
+                earlier = [row for row in self.store.reviews(thread["id"])
+                           if row["kind"] == "publication" and row["piece_id"] == str(builder["id"])]
+                return self._publication_skipped(thread, trusted, builder["commit_sha"],
+                                                 f"the reviewer ended {status} and {spent}",
+                                                 earlier[-1] if earlier else None)
             self.store.set_state(thread["id"], "stalled", f"reviewer ended with {status}")
             return False
         saved = review_result_path(trusted, round_)
@@ -2486,6 +2512,12 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         thread_repo = self.thread_repo(thread)
         owner = f"goal-baseline-{series}"
         polled = self.verifications.poll(thread_repo, owner)
+        if polled is None and self._goal_out_of_time(thread, goal):
+            # A baseline check that kept failing (a verifier error retries it) ends with the clock.
+            reason = f"wall-clock cap reached ({goal['max_minutes']} minutes)"
+            self.store.goal_iteration_finish(tid, series, 0, "failed", detail=f"baseline not measured: {reason}")
+            self._goal_end(self.store.thread(tid), f"not met: {reason}")
+            return False
         if polled is None:
             self.store.goal_iteration_start(tid, series, 0, 0)  # starts the wall clock
             head = self._head(thread_repo)
@@ -2516,8 +2548,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         return True
 
     def _goal_grant(self, thread, goal, settings):
-        """*settings* with the broker grant held to the goal's remaining tokens and wall clock."""
-        left = goal["token_budget"] - self.store.goal_tokens_charged(thread["id"], thread["followups"])
+        """*settings* with the broker grant held to the goal's remaining tokens, less the review
+        reserve, and wall clock."""
+        left = (goal["token_budget"] - self.store.goal_tokens_charged(thread["id"], thread["followups"])
+                - goals.review_reserve(goal))
         elapsed = self._goal_elapsed(thread) or 0
         seconds = goal["max_minutes"] * 60 - elapsed
         budget = settings.get("broker_budget", project.DEFAULTS["broker_budget"])

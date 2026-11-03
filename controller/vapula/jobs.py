@@ -68,7 +68,8 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
         "pr_url": row.get("pr_url"),
         "pr_state": current["state"] if current else None,
         "prs": pulls,
-        "branch": row.get("branch") or None,
+        # A goal already met at its baseline never ran or pushed anything.
+        "branch": (row.get("branch") or None) if row.get("goal_outcome") != "already met" else None,
         "released_branch": row.get("released_branch") or None,
         "summary": row.get("completion_summary") or None,
         "client_ref": row.get("client_ref") or None,

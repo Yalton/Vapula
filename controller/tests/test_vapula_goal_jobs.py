@@ -77,6 +77,11 @@ class ParseTests(unittest.TestCase):
         self.assertIn("iteration cap", goals.cap_reason(goal, **{**common, "next_seq": 3}))
         self.assertIn("wall-clock", goals.cap_reason(goal, **{**common, "elapsed_seconds": 300}))
         self.assertIn("token budget", goals.cap_reason(goal, **{**common, "tokens_charged": 90_000}))
+        # The loop also leaves the review its reserve: a quarter of a small budget, 25,000 here.
+        self.assertEqual(goals.review_reserve(goal), 25_000)
+        self.assertEqual(goals.cap_reason(goal, **{**common, "tokens_charged": 55_000}), "")
+        self.assertIn("token budget", goals.cap_reason(goal, **{**common, "tokens_charged": 55_001}))
+        self.assertEqual(goals.review_reserve(goals.parse({"stop_command": "a"})), goals.REVIEW_RESERVE)
         failed = [{"seq": i, "outcome": "failed"} for i in (1, 2, 3)]
         self.assertIn("stuck", goals.cap_reason(goal, **{**common, "iterations": failed}))
 
@@ -437,6 +442,22 @@ class BaselineTests(GoalFixture, unittest.TestCase):
         self.assertEqual(self.check.call_count, 1)
 
 
+class BaselineWallClockTests(GoalFixture, unittest.TestCase):
+    def test_a_baseline_check_that_keeps_failing_ends_at_the_wall_clock(self):
+        self.check.side_effect = OSError("verifier unavailable")
+        self.step()
+        self.step()
+        self.assertEqual(self.thread()["state"], "queued")
+        calls = self.check.call_count
+        self.offset += 480 * 60
+        self.step()
+        thread = self.thread()
+        self.assertEqual(thread["state"], "failed", thread["reason"])
+        self.assertIn("wall-clock cap", thread["goal_outcome"])
+        self.assertEqual(self.check.call_count, calls)  # no check starts once the clock is spent
+        engine.launch.start.assert_not_called()
+
+
 class AlreadyMetTests(GoalFixture, unittest.TestCase):
     BASELINE = (True, "ok")
 
@@ -455,6 +476,14 @@ class AlreadyMetTests(GoalFixture, unittest.TestCase):
         self.step()  # a finished job stays finished
         self.assertEqual(self.thread()["state"], "merged")
         engine.launch.start.assert_not_called()
+
+    def test_the_job_shows_no_branch_it_never_pushed(self):
+        from vapula import jobs, mcp
+        self.step()
+        row = self.store.thread(self.tid)
+        body = jobs.view(dict(row, branch=row.get("branch") or self.branch))
+        self.assertIsNone(body["branch"])
+        self.assertNotIn("Branch ", mcp.describe(body))
 
 
 class KeepBestTests(GoalFixture, unittest.TestCase):
@@ -532,17 +561,18 @@ class TokenBudgetTests(GoalFixture, unittest.TestCase):
     GOAL = {"stop_command": "test -f done.txt", "max_iterations": 9, "token_budget": 100_000}
 
     def test_each_grant_is_held_to_what_is_left_and_the_budget_ends_the_loop(self):
-        engine.launch.stop_and_revoke.return_value = {"input_tokens": 50_000, "output_tokens": 10_000}
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 20_000, "output_tokens": 10_000}
         self.iterate({"tests/test_a.py": PASSING})
-        self.assertEqual(engine.launch.start.call_args.kwargs["settings"]["broker_budget"], 100_000)
-        self.assertEqual(self.store.current_attempt(self.tid)["tokens_spent"], 60_000)
-        engine.launch.stop_and_revoke.return_value = {"input_tokens": 25_000, "output_tokens": 0}
+        # The grant leaves the review reserve (25,000 of a 100,000 budget) untouched.
+        self.assertEqual(engine.launch.start.call_args.kwargs["settings"]["broker_budget"], 75_000)
+        self.assertEqual(self.store.current_attempt(self.tid)["tokens_spent"], 30_000)
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 26_000, "output_tokens": 0}
         self.iterate({"tests/test_b.py": PASSING})
-        self.assertEqual(engine.launch.start.call_args.kwargs["settings"]["broker_budget"], 40_000)
-        self.step()  # 15,000 left: below a useful grant
+        self.assertEqual(engine.launch.start.call_args.kwargs["settings"]["broker_budget"], 45_000)
+        self.step()  # 44,000 left: below a useful grant plus the review reserve
         thread = self.thread()
         self.assertEqual(thread["state"], "publishing")
-        self.assertIn("token budget spent (85,000 of 100,000", thread["goal_outcome"])
+        self.assertIn("token budget spent (56,000 of 100,000", thread["goal_outcome"])
 
     def test_a_failed_launch_is_charged_its_grant_or_what_the_broker_reported(self):
         engine.launch.start.side_effect = RuntimeError("docker refused")
@@ -552,14 +582,14 @@ class TokenBudgetTests(GoalFixture, unittest.TestCase):
         engine.launch.stop_and_revoke.return_value = {}  # no report: the whole grant
         self.store.set_state(self.tid, "queued", "")
         self.step()
-        self.assertEqual(self.store.current_attempt(self.tid)["token_budget"], 100_000 - 15)
-        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 100_000)
+        self.assertEqual(self.store.current_attempt(self.tid)["token_budget"], 75_000 - 15)
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 75_000)
 
     def test_a_usage_limit_pause_mid_iteration_is_charged_and_resumes_the_same_iteration(self):
         engine.launch.stop_and_revoke.return_value = {"input_tokens": 30_000, "output_tokens": 0}
         self.iterate({"tests/test_a.py": PASSING})
         paused = self.launch()
-        self.assertEqual((paused["bead_seq"], paused["token_budget"]), (2, 70_000))
+        self.assertEqual((paused["bead_seq"], paused["token_budget"]), (2, 45_000))
         (Path(paused["workspace"]) / "half.txt").write_text("half done\n")
         self.store.add_events(self.tid, [{"id": "quota-2", "type": "error", "error": "You've hit your usage limit"}],
                               bead_seq=2)
@@ -575,8 +605,8 @@ class TokenBudgetTests(GoalFixture, unittest.TestCase):
         self.store.set_state(self.tid, "queued", "usage available again; resuming", resume_at="")
         resumed = self.launch()
         self.assertEqual((resumed["bead_seq"], resumed["continuation_of"]), (2, paused["id"]))
-        self.assertEqual(resumed["token_budget"], 50_000)  # held to what is left after the pause
-        self.assertEqual(engine.launch.start.call_args.kwargs["settings"]["broker_budget"], 50_000)
+        self.assertEqual(resumed["token_budget"], 25_000)  # held to what is left after the pause and reserve
+        self.assertEqual(engine.launch.start.call_args.kwargs["settings"]["broker_budget"], 25_000)
         self.assertEqual((Path(resumed["workspace"]) / "half.txt").read_text(), "half done\n")
         rows = self.store.goal_iterations(self.tid, 0)
         self.assertEqual((len(rows), rows[-1]["attempt_id"]), (3, resumed["id"]))  # the baseline, 1 and 2
@@ -591,13 +621,13 @@ class TokenBudgetTests(GoalFixture, unittest.TestCase):
     def test_open_requests_charge_the_whole_grant(self):
         engine.launch.stop_and_revoke.return_value = {"input_tokens": 1, "output_tokens": 1, "pending_requests": 1}
         self.iterate({"a.txt": "a\n"})
-        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 100_000)
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 75_000)
 
 
 class ReviewBudgetTests(GoalFixture, unittest.TestCase):
     """The publication reviewer and repair spend the goal's frontier budget too (vap-me3k)."""
     CONTACT = "claude"
-    GOAL = {"stop_command": "test -f done.txt", "token_budget": 100_000}
+    GOAL = {"stop_command": "test -f done.txt", "token_budget": 1_000_000}  # review reserve 150,000
 
     def setUp(self):
         super().setUp()
@@ -634,34 +664,35 @@ class ReviewBudgetTests(GoalFixture, unittest.TestCase):
             self.step()
 
     def test_the_reviewer_is_charged_and_its_grant_held_to_what_is_left(self):
-        self.meet(50_000)
+        self.meet(700_000)
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 700_000)
         self.step()  # the reviewer starts
         attempt = self.reviewer("publication-review")
-        self.assertEqual(self.eng.spawn.call_args.args[6]["broker_budget"], 50_000)
-        self.assertEqual(attempt["token_budget"], 50_000)
+        self.assertEqual(self.eng.spawn.call_args.args[6]["broker_budget"], 300_000)
+        self.assertEqual(attempt["token_budget"], 300_000)
         self.finish("publication-review", {"verdict": "approve", "notes": [], "risk": "low",
-                                           "risk_reasons": ["small"]}, spent=12_000)
-        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 62_000)
+                                           "risk_reasons": ["small"]}, spent=120_000)
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 820_000)
         self.step()  # the verdict is consumed: push and open the pull request
         self.assertEqual(self.thread()["state"], "awaiting-ci")
         self.assertIn("Fresh-context review", self.git.open_pull.call_args.kwargs["body"])
 
     def test_a_spent_budget_skips_the_review_and_the_pull_request_says_so(self):
-        self.meet(85_000)  # 15,000 left: below a useful grant
+        self.meet(900_000)  # 100,000 left: less than the review reserve
         self.step()
         self.assertEqual(self.eng.spawn.call_count, 1)  # the iteration only: no reviewer
         self.assertEqual(self.thread()["state"], "awaiting-ci")
         body = self.git.open_pull.call_args.kwargs["body"]
         self.assertIn("**Fresh-context review**", body)
         self.assertIn("Skipped for commit", body)
-        self.assertIn("token budget is spent (85,000 of 100,000", body)
+        self.assertIn("token budget is spent (900,000 of 1,000,000", body)
         self.git.set_risk_label.assert_not_called()
 
     def test_a_repair_the_budget_cannot_pay_for_is_skipped(self):
-        self.meet(50_000)
+        self.meet(700_000)
         self.step()
         self.finish("publication-review", {"verdict": "changes", "notes": ["rename x"], "risk": "medium",
-                                           "risk_reasons": ["naming"]}, spent=35_000)  # 15,000 left
+                                           "risk_reasons": ["naming"]}, spent=200_000)  # 100,000 left
         self.step()  # no repair: publish with the reviewer's verdict
         self.assertFalse(any(a["role"] == "publication-repair" for a in self.store.attempts(self.tid)))
         self.assertEqual(self.thread()["state"], "awaiting-ci")
@@ -671,18 +702,61 @@ class ReviewBudgetTests(GoalFixture, unittest.TestCase):
         self.assertIn("rename x", body)
 
     def test_a_repair_is_charged_and_its_grant_held_to_what_is_left(self):
-        self.meet(40_000)
+        self.meet(500_000)
         self.step()
         self.finish("publication-review", {"verdict": "changes", "notes": ["rename x"], "risk": "medium",
-                                           "risk_reasons": ["naming"]}, spent=20_000)
+                                           "risk_reasons": ["naming"]}, spent=100_000)
         self.step()  # the repair starts with what is left
         repair = self.reviewer("publication-repair")
         self.assertEqual((self.eng.spawn.call_args.args[6]["broker_budget"], repair["token_budget"]),
-                         (40_000, 40_000))
+                         (400_000, 400_000))
         engine.launch.stop_and_revoke.return_value = {"input_tokens": 0, "output_tokens": 0, "pending_requests": 1}
         with patch.object(self.eng, "worker_status", return_value="ERROR"):
             self.step()
-        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 100_000)  # the open grant, whole
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 1_000_000)  # the open grant, whole
+
+    def test_a_reviewer_that_ran_out_of_budget_falls_back_to_the_skip_section(self):
+        self.meet(700_000)
+        self.step()
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 0, "output_tokens": 0, "pending_requests": 1}
+        with patch.object(self.eng, "worker_status", return_value="ERROR"):
+            self.step()  # the reviewer ended unfinished and its whole grant is charged: nothing is left
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 1_000_000)
+        self.assertEqual(self.thread()["state"], "awaiting-ci", self.thread()["reason"])
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertIn("Skipped for commit", body)
+        self.assertIn("ended ERROR", body)
+
+    def test_a_reviewer_that_ended_unfinished_with_budget_left_still_stalls(self):
+        self.meet(500_000)
+        self.step()
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 10_000, "output_tokens": 0}
+        with patch.object(self.eng, "worker_status", return_value="ERROR"):
+            self.step()
+        self.assertEqual(self.thread()["state"], "stalled")
+        self.assertIn("reviewer ended with ERROR", self.thread()["reason"])
+
+    def test_a_re_review_the_budget_cannot_pay_for_keeps_the_first_verdict(self):
+        self.meet(500_000)
+        self.step()
+        first = self.reviewer("publication-review")
+        reviewed = first["starting_sha"]
+        self.finish("publication-review", {"verdict": "changes", "notes": ["rename x"], "risk": "medium",
+                                           "risk_reasons": ["naming"]}, spent=100_000)
+        self.step()  # the repair starts
+        repair = self.reviewer("publication-repair")
+        (Path(repair["workspace"]) / "notes.txt").write_text("renamed\n")
+        self.finish("publication-repair", spent=300_000)  # 100,000 left: no re-review
+        builder = self.store.current_attempt(self.tid)
+        self.assertNotEqual(builder["commit_sha"], reviewed)  # the repair was committed
+        self.step()
+        self.assertEqual(self.thread()["state"], "awaiting-ci", self.thread()["reason"])
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertIn(f"Reviewed commit `{reviewed}`", body)
+        self.assertIn("Verdict: **changes**", body)
+        self.assertIn("rename x", body)
+        self.assertIn("re-review skipped", body)
+        self.assertNotIn("No reviewer read this change", body)
 
     def test_local_reviewers_are_not_charged(self):
         aid = self.store.new_attempt(self.tid, self.branch, str(self.root / "r"), "local", bead_seq=1,

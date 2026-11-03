@@ -25,6 +25,10 @@ DIRECTIONS = ("min", "max")
 STUCK_AFTER = 3  # uncommitted iterations in a row that end the loop
 # Budget left below this is spent: a frontier grant this small cannot finish an iteration.
 MIN_GRANT = 20_000
+# Tokens the loop leaves for the publication reviewer (and its repair), which the goal budget pays
+# for too: about what one read-only frontier review spends (a planner, which also only reads, gets
+# 200,000), held to a quarter of a small budget so the iterations keep most of it.
+REVIEW_RESERVE = 150_000
 CHECK_TAIL = 2000  # characters of the last check's output a next iteration reads
 NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 KEEPS = ("all", "best")  # keep every verified iteration, or (metric goals) only those no worse than the best
@@ -181,6 +185,11 @@ def stuck(iterations):
     return len(tail) == STUCK_AFTER and all(row["outcome"] in ("failed", DISCARDED) for row in tail)
 
 
+def review_reserve(goal):
+    """The tokens this goal's iterations leave for its publication review."""
+    return min(REVIEW_RESERVE, goal["token_budget"] // 4)
+
+
 def cap_reason(goal, *, next_seq, elapsed_seconds, tokens_charged, iterations):
     """Why the loop must not start iteration *next_seq*, or ''."""
     if stuck(iterations):
@@ -189,7 +198,7 @@ def cap_reason(goal, *, next_seq, elapsed_seconds, tokens_charged, iterations):
         return f"iteration cap reached ({goal['max_iterations']})"
     if elapsed_seconds is not None and elapsed_seconds >= goal["max_minutes"] * 60:
         return f"wall-clock cap reached ({goal['max_minutes']} minutes)"
-    if goal["token_budget"] - tokens_charged < MIN_GRANT:
+    if goal["token_budget"] - tokens_charged < MIN_GRANT + review_reserve(goal):
         return f"token budget spent ({tokens_charged:,} of {goal['token_budget']:,} tokens)"
     return ""
 
