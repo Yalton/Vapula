@@ -35,7 +35,8 @@ def client(name="ancilla", token=TOKEN, **scope):
                      tuple(scope.get("repos", ("yalt/*",))), scope.get("may_create_repo", False),
                      tuple(scope.get("callback_hosts", ())), scope.get("callback_secret", "s" * 40),
                      scope.get("max_open_jobs", config.MAX_OPEN_JOBS), scope.get("may_merge_review", False),
-                     scope.get("may_pass_usage_gate", False), scope.get("may_report_outcomes", False))
+                     scope.get("may_pass_usage_gate", False), scope.get("may_report_outcomes", False),
+                     scope.get("may_submit_goal_jobs", False))
 
 
 class ConfigTests(unittest.TestCase):
@@ -187,6 +188,13 @@ class ApiTokenCliTests(unittest.TestCase):
         token = self.run_cli("ancilla", "--no-may-pass-usage-gate").strip().splitlines()[-1]
         self.assertFalse(config.load(self.path).api_client(token).may_pass_usage_gate)
 
+    def test_may_submit_goal_jobs_defaults_false_and_is_granted(self):
+        token = self.run_cli("ancilla", "--contact", "local", "--repo", "yalt/*").strip().splitlines()[-1]
+        self.assertFalse(config.load(self.path).api_client(token).may_submit_goal_jobs)
+        self.assertFalse(json.loads(self.path.read_text())["api_clients"][0]["may_submit_goal_jobs"])
+        token = self.run_cli("ancilla", "--may-submit-goal-jobs").strip().splitlines()[-1]
+        self.assertTrue(config.load(self.path).api_client(token).may_submit_goal_jobs)
+
     def test_new_client_needs_scopes_and_bad_scopes_change_nothing(self):
         before = self.path.read_text()
         with self.assertRaises(SystemExit):
@@ -312,6 +320,40 @@ class JobApiTests(unittest.TestCase):
                                                              "repos": ["yalt/lab"], "past_usage_gate": "on"})
         self.assertEqual(status, 400)
         self.assertIn("past_usage_gate", body["error"])
+
+    def test_goal_jobs_need_the_grant_and_keep_the_usage_gate(self):
+        goal = {"metric_command": "./bench", "target": 2, "direction": "min", "max_iterations": 4}
+        status, body, _ = self.submit(kind="goal", goal=goal)
+        self.assertEqual(status, 403)
+        self.assertIn("may_submit_goal_jobs", body["error"])
+        self.assertEqual(self.store.open_direct(), [])
+        self.cfg = dataclasses.replace(self.cfg, api_clients=(
+            client(contacts=("local", "claude", "frontier"), may_submit_goal_jobs=True, may_pass_usage_gate=True,
+                   may_create_repo=True),))
+        self.app.cfg = self.cfg
+        for extra, field in (({"goal": None}, "goal"), ({"goal": {"stop_command": ""}}, "stop_command"),
+                             ({"past_usage_gate": "on"}, "past_usage_gate")):
+            with self.subTest(extra=extra):
+                status, answer, _ = self.submit(**{"kind": "goal", "goal": goal, **extra})
+                self.assertEqual((status, answer.get("field")), (400, field), answer)
+        status, answer, _ = self.call("POST", "/api/v1/jobs", {"contact": "local", "instruction": "x",
+                                                               "kind": "goal", "goal": goal, "new_repo": True})
+        self.assertEqual((status, answer.get("field")), (400, "repo"), answer)
+        status, answer, _ = self.submit(goal=goal)  # goal without kind goal
+        self.assertEqual((status, answer.get("field")), (400, "goal"))
+        status, job, _ = self.submit(kind="goal", goal=goal)
+        self.assertEqual(status, 201, job)
+        self.assertEqual((job["kind"], job["past_usage_gate"], job["goal_outcome"], job["iterations"]),
+                         ("goal", "off", None, []))
+        self.assertEqual(job["goal"]["target"], 2.0)
+        row = self.store.thread(job["id"])
+        self.assertEqual((row["kind"], row["past_gate"]), ("direct", "off"))
+        self.store.goal_iteration_start(job["id"], 0, 1, 0)
+        self.store.goal_iteration_finish(job["id"], 0, 1, "committed", commit_sha="abc", check_result="failed",
+                                         metric=3.5)
+        _, job, _ = self.call("GET", f"/api/v1/jobs/{job['id']}")
+        self.assertEqual(job["iterations"], [{"seq": 1, "outcome": "committed", "commit_sha": "abc",
+                                              "check": "failed", "metric": 3.5}])
 
     def test_the_ui_sees_which_client_made_a_thread(self):
         _, job, _ = self.submit()

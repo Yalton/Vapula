@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS threads (
   epic_mode INTEGER NOT NULL DEFAULT 0, standing_team_id TEXT NOT NULL DEFAULT '',
   context_json TEXT NOT NULL DEFAULT '[]', completion_summary TEXT NOT NULL DEFAULT '',
   past_gate TEXT NOT NULL DEFAULT 'inherit',
+  goal_json TEXT NOT NULL DEFAULT '', goal_outcome TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS team_specs (
   thread_id TEXT PRIMARY KEY, docs_json TEXT NOT NULL,
@@ -63,6 +64,12 @@ CREATE TABLE IF NOT EXISTS beads (
   tier TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (thread_id, series, seq));
 CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
+CREATE TABLE IF NOT EXISTS goal_iterations (
+  thread_id TEXT NOT NULL, series INTEGER NOT NULL, seq INTEGER NOT NULL, attempt_id INTEGER NOT NULL DEFAULT 0,
+  outcome TEXT NOT NULL DEFAULT 'running', commit_sha TEXT NOT NULL DEFAULT '',
+  check_result TEXT NOT NULL DEFAULT '', metric REAL, detail TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, finished_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (thread_id, series, seq));
 CREATE TABLE IF NOT EXISTS callbacks (
   id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL,
   client TEXT NOT NULL, url TEXT NOT NULL, event TEXT NOT NULL, snapshot TEXT NOT NULL,
@@ -289,7 +296,10 @@ MIGRATIONS = {
                 # The branch Release pushed the job's unpublished work to; '' when never released.
                 "released_branch": "TEXT NOT NULL DEFAULT ''",
                 # A project's planning chat (vap-a2dx.6 E1): its turns plan, they never build.
-                "project_id": "TEXT NOT NULL DEFAULT ''"},
+                "project_id": "TEXT NOT NULL DEFAULT ''",
+                # A goal job (vap-ec0r.9): its stop condition and caps as JSON, '' for every other chat;
+                # goal_outcome: '' while looping, then 'met' or 'not met: <why>'.
+                "goal_json": "TEXT NOT NULL DEFAULT ''", "goal_outcome": "TEXT NOT NULL DEFAULT ''"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # Written before each OpenCode prompt submission so a new process can observe,
@@ -312,7 +322,10 @@ MIGRATIONS = {
                  # SHA-256 of the team worker's /team-mcp token; '' once revoked. The token itself is kept nowhere.
                  "team_token_hash": "TEXT NOT NULL DEFAULT ''",
                  # A usage-wait attempt's work as pushed to refs/vapula/wip/...; '' when not saved off this machine.
-                 "wip_sha": "TEXT NOT NULL DEFAULT ''"},
+                 "wip_sha": "TEXT NOT NULL DEFAULT ''",
+                 # A frontier worker's broker grant budget, and the input plus output tokens the broker
+                 # reported when the grant was revoked (-1: never reported). Goal jobs charge these.
+                 "token_budget": "INTEGER NOT NULL DEFAULT 0", "tokens_spent": "INTEGER NOT NULL DEFAULT -1"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
     "messages": {"delivery_kind": "TEXT NOT NULL DEFAULT ''"},

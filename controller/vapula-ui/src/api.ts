@@ -95,6 +95,21 @@ export type ProjectRepo = {
   enroll: { prefix: string | null; database: string | null; command: string | null;
     fleet_json: { beads: { database: string } } | null };
 };
+/** What a goal job's form submits (vapula.goals.parse). */
+export type GoalInput = {
+  stop_command?: string; metric_command?: string; target?: number; direction?: "min" | "max";
+  max_iterations?: number; max_minutes?: number; token_budget?: number; check_timeout_seconds?: number;
+};
+/** A goal job's parsed spec. */
+export type Goal = {
+  mode: "check" | "metric"; command: string; target: number | null; direction: "min" | "max" | null;
+  max_iterations: number; max_minutes: number; token_budget: number; check_timeout_seconds: number;
+};
+/** One iteration of a goal job: committed, failed (not committed) or still running. */
+export type GoalIteration = {
+  seq: number; outcome: "running" | "committed" | "failed"; commit_sha: string; check_result: string;
+  metric: number | null; detail: string; created_at: string; finished_at: string;
+};
 export type Thread = {
   id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
@@ -109,6 +124,8 @@ export type Thread = {
   api_client?: string | null;
   /** A direct job's usage gate override, and (thread detail) what its agent allows on "inherit". */
   past_usage_gate?: PastGate; agent_past_usage_gate?: boolean;
+  /** Goal jobs only: the spec, "" or "met" / "not met: why" once the loop ended, and (detail) each iteration. */
+  goal?: Goal | null; goal_outcome?: string; goal_iterations?: GoalIteration[]; goal_tokens?: number;
   messages?: OwnerMessage[]; live_usage?: LiveUsage | null;
   /** While a worker is busy on the thread: its liveness for the working indicator; null otherwise. */
   activity?: Activity | null;
@@ -317,8 +334,9 @@ export const api = {
   threads: (contact: string) => call<Thread[]>(`/api/contacts/${contact}/threads`),
   thread: (id: string) => call<Thread>(`/api/threads/${id}`),
   events: (id: string, after = 0) => call<{ items: CachedEvent[]; next: number }>(`/api/threads/${id}/events?after=${after}`),
-  create: (contact: string, repo: string, instruction: string, pastGate: PastGate = "inherit") =>
-    call<Thread>(`/api/contacts/${contact}/threads`, { method: "POST", body: JSON.stringify({ repo, instruction, past_usage_gate: pastGate }) }),
+  create: (contact: string, repo: string, instruction: string, pastGate: PastGate = "inherit", goal?: GoalInput) =>
+    call<Thread>(`/api/contacts/${contact}/threads`, { method: "POST",
+      body: JSON.stringify({ repo, instruction, past_usage_gate: pastGate, ...(goal ? { goal } : {}) }) }),
   setPastGate: (id: string, value: PastGate) =>
     call<Thread>(`/api/threads/${id}/usage-gate`, { method: "PUT", body: JSON.stringify({ past_usage_gate: value }) }),
   message: (id: string, text: string) =>

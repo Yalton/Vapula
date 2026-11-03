@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
+from vapula import goals
 from vapula.store import JOB_DONE, Store
 
 CLIENT_REF_LIMIT = 200
@@ -80,6 +81,15 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
     }
     if row.get("kind") == "direct":
         body["past_usage_gate"] = row.get("past_gate") or "inherit"
+    goal = goals.load(row)
+    if goal is not None:
+        # kind stays "direct" in the store; a client asked for, and sees, a goal job.
+        body["kind"] = "goal"
+        body["goal"] = goal
+        body["goal_outcome"] = row.get("goal_outcome") or None
+        body["iterations"] = [{"seq": it["seq"], "outcome": it["outcome"], "commit_sha": it["commit_sha"] or None,
+                               "check": it["check_result"] or None, "metric": it["metric"]}
+                              for it in row.get("goal_iterations") or ()]
     if row.get("kind") == "team":
         body.update(repos=Store.repos(row), team=Store.team(row),
                     branches=[{"name": piece["id"], "branch": piece.get("branch") or None,

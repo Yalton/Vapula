@@ -160,6 +160,26 @@ class ServerTests(unittest.TestCase):
         status, body = self.json("POST", "/api/contacts/local/threads", {"repo": "o/r", "instruction": "do X"})
         self.assertEqual(body["past_usage_gate"], "inherit")
 
+    def test_the_owner_submits_a_goal_job_that_keeps_the_usage_gate(self):
+        goal = {"stop_command": "make check", "max_iterations": 3}
+        status, body = self.json("POST", "/api/contacts/local/threads",
+                                 {"repo": "o/r", "instruction": "do X", "goal": goal})
+        self.assertEqual(status, 201, body)
+        self.assertEqual((body["goal"]["command"], body["past_usage_gate"], body["goal_outcome"]),
+                         ("make check", "off", ""))
+        tid = body["id"]
+        status, body = self.json("GET", f"/api/threads/{tid}")
+        self.assertEqual((body["goal_iterations"], body["goal_tokens"]), ([], 0))
+        status, body = self.json("PUT", f"/api/threads/{tid}/usage-gate", {"past_usage_gate": "on"})
+        self.assertEqual((status, body["field"]), (400, "past_usage_gate"))
+        for payload, field in (({"repo": "o/r", "goal": {"stop_command": "x"}, "past_usage_gate": "on"},
+                                "past_usage_gate"),
+                               ({"goal": {"stop_command": "x"}}, "repo"),
+                               ({"repo": "o/r", "goal": {"metric_command": "x"}}, "target")):
+            with self.subTest(payload=payload):
+                status, body = self.json("POST", "/api/contacts/local/threads", {"instruction": "do X", **payload})
+                self.assertEqual((status, body.get("field")), (400, field), body)
+
     def test_a_bad_usage_gate_override_is_refused(self):
         status, body = self.json("POST", "/api/contacts/local/threads",
                                  {"repo": "o/r", "instruction": "do X", "past_usage_gate": True})

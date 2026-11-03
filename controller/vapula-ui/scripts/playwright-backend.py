@@ -178,6 +178,17 @@ store.set_state(stalled_beads, "stalled", bead_seq=2)
 created = store.create_direct("local", "", "Seeded created repository")
 store.set_repo(created, "fleet/kindling-dating-app", created=True)
 store.set_state(created, "merged")
+# A goal job mid-loop: two settled iterations and a third paused; stalled so the engine leaves it alone.
+goal_job = store.create_direct("local", "yalt/agent-integration-lab", "Seeded goal job",
+                               goal={"mode": "metric", "command": "python bench.py", "target": 120.0,
+                                     "direction": "min", "max_iterations": 4, "max_minutes": 480,
+                                     "token_budget": 3000000, "check_timeout_seconds": 600})
+for seq in (1, 2, 3):
+    store.goal_iteration_start(goal_job, 0, seq, 0)
+store.goal_iteration_finish(goal_job, 0, 1, "committed", commit_sha="a1b2c3d4e5f60718", check_result="failed",
+                            metric=150.0)
+store.goal_iteration_finish(goal_job, 0, 2, "failed", detail="the agent finished with no change")
+store.set_state(goal_job, "stalled", "seeded goal stall", bead_seq=3)
 # A job an API client submitted; stalled so the engine leaves it alone.
 api_job, _ = store.create_job("ancilla", "seeded-ref", "local", "yalt/agent-integration-lab", "Seeded API job")
 store.set_state(api_job, "stalled", "seeded api stall")

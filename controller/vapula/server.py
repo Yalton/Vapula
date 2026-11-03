@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import maintenance_view, project, server_beads, usage, view_registry
-from vapula import avatars, capacity, config, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, spec_uploads, team, team_messages, tickets
+from vapula import avatars, capacity, config, goals, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
 from vapula.http_errors import BadInput
 from vapula.store import TEAM_FINISHED, JobLimit, ProjectEpicTaken, Store
@@ -136,6 +136,8 @@ def public_thread(row):
     data["api_client"] = row.get("api_client") or None
     data["past_usage_gate"] = row.get("past_gate") or "inherit"
     data["beads"] = []
+    data["goal"] = goals.load(row)
+    data["goal_outcome"] = row.get("goal_outcome") or ""
     return data
 
 
@@ -1268,11 +1270,12 @@ class App(job_api.JobApiRoutes):
 
     def _create(self, contact_id, payload=None, query=None):
         past_gate = self._past_gate_input(payload)
+        goal = self._goal_input(payload, past_gate)
         checked = self._direct_task(contact_id, payload)
         if not isinstance(checked[1], str):
             return checked  # an error response
         repo, instruction = checked
-        tid = self.store.create_direct(contact_id, repo, instruction, past_gate=past_gate)
+        tid = self.store.create_direct(contact_id, repo, instruction, past_gate=past_gate, goal=goal)
         self.wake.set()
         return self._json(201, public_thread(self.store.thread(tid)))
 
@@ -1285,7 +1288,10 @@ class App(job_api.JobApiRoutes):
             payload = payload if isinstance(payload, dict) else {}
             if "past_usage_gate" not in payload:
                 raise BadInput("past_usage_gate", "past_usage_gate is required.")
-            self.store.set_past_gate(thread_id, self._past_gate_input(payload))
+            value = self._past_gate_input(payload)
+            if row.get("goal_json") and value != "off":
+                raise BadInput("past_usage_gate", "A goal job never runs past the usage gate.")
+            self.store.set_past_gate(thread_id, value)
         self.wake.set()
         return self._json(200, self._thread_data(self.store.thread(thread_id)))
 
@@ -2197,6 +2203,23 @@ class App(job_api.JobApiRoutes):
         return repo, instruction
 
     @staticmethod
+    def _goal_input(payload, past_gate):
+        """A goal job's validated spec from payload["goal"], or None for a plain chat (vapula.goals.parse).
+
+        A goal loop needs an existing repository to measure, and never runs past the usage gate."""
+        if not isinstance(payload, dict) or payload.get("goal") is None:
+            return None
+        try:
+            goal = goals.parse(payload["goal"])
+        except goals.GoalError as exc:
+            raise BadInput(exc.field, exc.message) from None
+        if payload.get("new_repo") or not (isinstance(payload.get("repo"), str) and payload["repo"].strip()):
+            raise BadInput("repo", "A goal job works in an existing repository; name one.")
+        if past_gate == "on":
+            raise BadInput("past_usage_gate", "A goal job never runs past the usage gate.")
+        return goal
+
+    @staticmethod
     def _past_gate_input(payload):
         """A direct job's past_usage_gate: inherit (default), on or off; anything else is refused."""
         value = payload.get("past_usage_gate", "inherit") if isinstance(payload, dict) else "inherit"
@@ -2231,6 +2254,14 @@ class App(job_api.JobApiRoutes):
             # What "inherit" means for this job: its agent's own usage gate setting.
             agent = self.cfg.contact(row["contact"])
             data["agent_past_usage_gate"] = bool(agent and agent.past_gate)
+        if row.get("goal_json"):
+            series = row.get("followups", 0)
+            data["goal_iterations"] = [{
+                "seq": it["seq"], "outcome": it["outcome"], "commit_sha": it["commit_sha"],
+                "check_result": it["check_result"], "metric": it["metric"],
+                "detail": (it["detail"] or "")[-300:], "created_at": it["created_at"],
+                "finished_at": it["finished_at"]} for it in self.store.goal_iterations(row["id"], series)]
+            data["goal_tokens"] = self.store.goal_tokens_charged(row["id"], series)
         data["stage"] = attempt["stage"] if attempt else ""
         data["verify_command"] = self._verify_command(row, attempt)
         try:

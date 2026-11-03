@@ -1,0 +1,406 @@
+"""Goal jobs (vap-ec0r.9): iterations on one branch until a stop condition holds or a cap is reached."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import recovery
+from fleet.maintenance_scenario import OWNER_MERGE_MARKER
+from test_vapula_engine_beads import BEAD_WORKER, CALC, CFG, SETTINGS, TEST_CALC, git, run_unittests
+from vapula import engine, goals
+from vapula.store import Store
+
+
+PASSING = "import unittest\nclass T(unittest.TestCase):\n    def test(self):\n        pass\n"
+
+
+class ParseTests(unittest.TestCase):
+    def test_stop_command_with_defaults(self):
+        goal = goals.parse({"stop_command": "make check"})
+        self.assertEqual(goal, {"mode": "check", "command": "make check", "target": None, "direction": None,
+                                "max_iterations": 5, "max_minutes": 480, "token_budget": 3_000_000,
+                                "check_timeout_seconds": 600})
+
+    def test_metric_command(self):
+        goal = goals.parse({"metric_command": "./bench", "target": 2, "direction": "min", "max_iterations": 9})
+        self.assertEqual((goal["mode"], goal["target"], goal["direction"], goal["max_iterations"]),
+                         ("metric", 2.0, "min", 9))
+
+    def test_refusals_name_the_field(self):
+        for raw, field in (([], "goal"), ({}, "goal"), ({"stop_command": "a", "metric_command": "b"}, "goal"),
+                           ({"stop_command": " "}, "stop_command"), ({"stop_command": "a", "target": 1}, "goal"),
+                           ({"metric_command": "b", "direction": "min"}, "target"),
+                           ({"metric_command": "b", "target": True, "direction": "min"}, "target"),
+                           ({"metric_command": "b", "target": 1, "direction": "up"}, "direction"),
+                           ({"stop_command": "a", "max_iterations": 51}, "max_iterations"),
+                           ({"stop_command": "a", "max_minutes": 1}, "max_minutes"),
+                           ({"stop_command": "a", "token_budget": 10}, "token_budget"),
+                           ({"stop_command": "a", "check_timeout_seconds": True}, "check_timeout_seconds"),
+                           ({"stop_command": "a", "shell": "x"}, "goal"),
+                           ({"stop_command": "x" * 2001}, "stop_command")):
+            with self.subTest(raw=raw), self.assertRaises(goals.GoalError) as caught:
+                goals.parse(raw)
+            self.assertEqual(caught.exception.field, field)
+
+    def test_metric_is_the_last_line_that_is_one_number(self):
+        self.assertEqual(goals.read_metric("ran 3 tests\n12.5\nok\n"), 12.5)
+        self.assertIsNone(goals.read_metric("score: 4\n"))
+        goal = goals.parse({"metric_command": "b", "target": 10, "direction": "max"})
+        self.assertEqual(goals.evaluate(goal, True, "11\n"), ("passed", 11.0, True))
+        self.assertEqual(goals.evaluate(goal, True, "9\n"), ("failed", 9.0, False))
+        self.assertEqual(goals.evaluate(goal, False, "11\n"), ("failed", None, False))
+
+    def test_check_input_warning(self):
+        self.assertIn("bench.py", goals.check_input_warning("python bench.py --fast", ["bench.py", "src/a.py"]))
+        self.assertIn("tools/run", goals.check_input_warning("./tools/run", ["tools/run"]))
+        self.assertEqual(goals.check_input_warning("make check", ["src/a.py"]), "")
+
+    def test_caps(self):
+        goal = goals.parse({"stop_command": "a", "max_iterations": 2, "max_minutes": 5, "token_budget": 100_000})
+        common = {"next_seq": 1, "elapsed_seconds": None, "tokens_charged": 0, "iterations": []}
+        self.assertEqual(goals.cap_reason(goal, **common), "")
+        self.assertIn("iteration cap", goals.cap_reason(goal, **{**common, "next_seq": 3}))
+        self.assertIn("wall-clock", goals.cap_reason(goal, **{**common, "elapsed_seconds": 300}))
+        self.assertIn("token budget", goals.cap_reason(goal, **{**common, "tokens_charged": 90_000}))
+        failed = [{"seq": i, "outcome": "failed"} for i in (1, 2, 3)]
+        self.assertIn("stuck", goals.cap_reason(goal, **{**common, "iterations": failed}))
+
+
+class GoalFixture:
+    CONTACT = "local"
+    GOAL = {"stop_command": "test -f done.txt", "max_iterations": 3}
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+        env = patch.dict(os.environ, {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                                      "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+                                      "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "maintenance.auto",
+                                      "GIT_CONFIG_VALUE_0": "false"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = Store(self.root / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.return_value = "https://g/o/r.git"
+        self.cap = MagicMock()
+        self.cap.decide.return_value = ("claude" if self.CONTACT == "claude" else "local", "")
+        self.offset = 0  # seconds the engine's clock runs ahead of real time
+        self.eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T",
+                                 mirror=MagicMock(), beads=True, clock=lambda: time.time() + self.offset)
+        self.tid = self.store.create_direct(self.CONTACT, "o/r", "Make a calculator", past_gate="on",
+                                            goal=goals.parse(self.GOAL))
+        gate = patch.object(self.eng, "_publication_gate", return_value=True)
+        gate.start()
+        self.addCleanup(gate.stop)
+        self.branch = f"direct/{self.tid}"
+        # The thread repository as _ensure_thread_repo leaves it: a checkout of the base.
+        self.repo = self.eng.thread_repo(self.store.thread(self.tid))
+        (self.repo / "tests").mkdir(parents=True)
+        (self.repo / "tests" / "__init__.py").write_text("")
+        (self.repo / ".gitignore").write_text("__pycache__/\n*.pyc\n")
+        git(self.repo, "init", "-q", "-b", self.branch)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "initial")
+        self.initial = git(self.repo, "rev-parse", "HEAD")
+        self.checks = []  # (passed, output) the goal's check answers, in order
+        for target, kwargs in (("fleet.launch.start", {"return_value": (BEAD_WORKER, "")}),
+                               ("fleet.launch.stop_and_revoke", {"return_value": {}}),
+                               ("fleet.isolation.new_direct_name", {"return_value": BEAD_WORKER.container}),
+                               ("fleet.isolation.running_containers", {"return_value": set()}),
+                               ("fleet.isolation.reclaim_candidate", {}),
+                               ("fleet.isolation.verify", {"side_effect": lambda *a, **k: self.checks.pop(0)}),
+                               ("fleet.recovery.verify", {"side_effect": run_unittests}),
+                               ("fleet.recovery.push", {}),
+                               ("fleet.recovery.import_candidate", {"wraps": recovery.import_candidate}),
+                               ("vapula.worker_events.fetch_events", {"return_value": []})):
+            patcher = patch(target, **kwargs)
+            # fleet.isolation.verify (the goal's check) is self.check; fleet.recovery.verify self.verify.
+            name = "check" if target == "fleet.isolation.verify" else target.rsplit(".", 1)[1]
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(engine.Engine, "_worker_outcome", return_value="FINISHED")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def thread(self):
+        return self.store.thread(self.tid)
+
+    def step(self):
+        self.eng.step(self.thread())
+
+    def launch(self):
+        self.step()  # queued -> running
+        self.assertEqual(self.thread()["state"], "running", self.thread()["reason"])
+        return self.store.current_attempt(self.tid)
+
+    def iterate(self, files, check=(False, "not yet")):
+        """Run one iteration: its worker writes *files*, verification runs, the check answers *check*."""
+        workspace = Path(self.launch()["workspace"])
+        for name, text in files.items():
+            (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+            (workspace / name).write_text(text)
+        self.checks.append(check)
+        self.step()  # running -> publishing
+        self.assertEqual(self.thread()["state"], "publishing", self.thread()["reason"])
+        self.step()  # publishing: verified, committed and checked, or refused
+        return self.store.current_attempt(self.tid)
+
+    def rows(self):
+        return [(r["seq"], r["outcome"], r["check_result"]) for r in self.store.goal_iterations(self.tid, 0)]
+
+    def commits(self):
+        return git(self.repo, "log", "--format=%s").splitlines()
+
+
+class LoopTests(GoalFixture, unittest.TestCase):
+    def test_goal_job_never_runs_past_the_usage_gate(self):
+        self.assertEqual(self.thread()["past_gate"], "off")
+
+    def test_iterations_commit_until_the_check_passes_then_one_pull_request(self):
+        first = self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 2))
+        self.assertEqual(first["workspace"], str(self.root / f"{self.tid}-1-iter1-1"))
+        self.assertEqual(self.rows(), [(1, "committed", "failed")])
+        # Each committed iteration reaches the job's branch at once.
+        self.push.assert_called_once_with(self.repo, self.branch, token="T", remote_url="https://g/o/r.git",
+                                          sha=first["commit_sha"])
+        # The check ran in the isolated verifier on the candidate, with the goal's timeout.
+        args, kwargs = self.check.call_args
+        self.assertEqual((args[1], kwargs), ("test -f done.txt", {"timeout_seconds": 600}))
+        second = self.iterate({"done.txt": "yes\n"}, check=(True, "ok"))
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["goal_outcome"], second["stage"]), ("publishing", "met", "committed"))
+        self.assertEqual(self.commits()[:2], [f"Goal iteration 2: Make a calculator (fleet {self.tid})",
+                                              f"Goal iteration 1: Make a calculator (fleet {self.tid})"])
+        prompt = engine.launch.start.call_args.args[1]
+        self.assertIn("iteration 1: committed", prompt)
+        self.assertIn("not yet", prompt)  # the last check's output
+        self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
+        self.step()  # publishing -> awaiting-ci
+        self.assertEqual((self.thread()["state"], self.thread()["pr_number"]), ("awaiting-ci", 7))
+        text = repr(self.git.open_pull.call_args)
+        self.assertIn("Goal met: Make a calculator", text)
+        self.assertIn(OWNER_MERGE_MARKER.replace("\n", "\\n"), text)
+        self.assertIn("| 1 | `" + first["commit_sha"][:10], text)
+        self.assertIn("| 2 | `" + second["commit_sha"][:10] + "` | passed", text)
+        # Green CI never merges a goal pull request: the owner keeps or drops iterations.
+        self.git.pull.return_value = {"state": "open", "merged": False, "head": {"sha": second["commit_sha"]}}
+        self.git.check_state.return_value = "green"
+        self.step()
+        self.assertEqual(self.thread()["state"], "awaiting-ci")
+        self.git.merge.assert_not_called()
+
+    def test_iteration_cap_opens_a_not_met_pull_request(self):
+        for i in range(3):
+            self.iterate({f"tests/test_f{i}.py": PASSING})
+        self.step()  # queued at 4: the cap ends the loop
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["goal_outcome"]), ("publishing", "not met: iteration cap reached (3)"))
+        self.assertEqual(engine.launch.start.call_count, 3)
+        self.assertTrue(engine.pr_title(thread).startswith("Goal not met: "))
+
+    def test_failed_verification_is_not_committed_but_counts_and_three_end_the_loop(self):
+        for _ in range(3):
+            self.iterate({"tests/test_bad.py": "import unittest\nclass T(unittest.TestCase):\n"
+                                               "    def test(self):\n        self.fail('no')\n"})
+        self.assertEqual([r[1] for r in self.rows()], ["failed"] * 3)
+        self.assertEqual(self.commits(), ["initial"])
+        self.check.assert_not_called()  # a failed verification runs no check
+        self.step()
+        thread = self.thread()
+        self.assertEqual(thread["state"], "failed")
+        self.assertIn("stuck", thread["reason"])
+        self.assertIn("no iteration was committed", thread["reason"])
+        self.push.assert_not_called()
+
+    def test_gate_pause_waits_without_counting_an_iteration(self):
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.cap.decide.return_value = (None, "usage over the gate")
+        self.step()
+        thread = self.thread()
+        self.assertEqual(thread["reason"], "usage over the gate")
+        self.assertEqual(engine.launch.start.call_count, 1)
+        self.assertEqual((thread["bead_seq"], len(self.rows())), (2, 1))
+        self.assertFalse(self.cap.decide.call_args.args[0].past_gate)
+        self.cap.decide.return_value = ("local", "")
+        self.store.set_state(self.tid, "queued", "", resume_at="")
+        self.launch()
+        self.assertEqual(self.rows()[-1][:2], (2, "running"))
+
+    def test_restart_after_the_commit_records_the_iteration_without_redoing_it(self):
+        first = self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        commits = self.commits()
+        # A crash between the commit and recording it: the row still running, the thread publishing.
+        self.store.goal_iteration_finish(self.tid, 0, 1, "running")
+        self.store.set_state(self.tid, "publishing", "", bead_seq=1)
+        restarted = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T",
+                                  mirror=MagicMock(), beads=True, clock=lambda: time.time() + self.offset)
+        with patch.object(restarted, "_publication_gate", return_value=True):
+            restarted.step(self.thread())
+        self.assertEqual(self.commits(), commits)
+        self.assertEqual(self.check.call_count, 1)  # never checked again
+        self.assertEqual(self.rows(), [(1, "committed", "failed")])
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 2))
+        self.assertEqual(self.store.goal_iterations(self.tid, 0)[0]["commit_sha"], first["commit_sha"])
+
+    def test_wall_clock_stops_a_running_iteration_and_publishes_what_was_committed(self):
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.launch()
+        self.offset += 480 * 60  # the default wall-clock cap, from the first iteration's launch
+        self.step()
+        thread = self.thread()
+        self.assertEqual(thread["state"], "publishing")
+        self.assertIn("wall-clock cap", thread["goal_outcome"], (thread["state"], thread["reason"]))
+        self.assertEqual(self.rows()[-1][:2], (2, "failed"))
+        engine.launch.stop_and_revoke.assert_called()
+
+    def test_stop_mid_loop_keeps_committed_iterations_on_the_branch(self):
+        first = self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.launch()
+        with patch.object(self.eng, "_quiesce_attempt"):  # CI has no Docker
+            self.eng.stop(self.tid)
+        self.assertEqual(self.thread()["state"], "stopped")
+        self.assertEqual(self.push.call_args.kwargs["sha"], first["commit_sha"])
+        self.assertEqual(self.push.call_args.args[1], self.branch)
+
+    def test_release_mid_loop_pushes_the_committed_iterations(self):
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.launch()
+        with patch.object(self.eng, "_quiesce_attempt"):  # CI has no Docker
+            self.eng.stop(self.tid)
+        branch = self.eng.release(self.tid)
+        self.assertEqual(branch, engine.release_branch(self.tid, head))
+        self.assertEqual(self.push.call_args.kwargs["sha"], head)
+
+    def test_a_retry_after_the_loop_ended_only_publishes_it(self):
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.store.set_state(self.tid, "stalled", "publication review stalled", goal_outcome="not met: x")
+        self.eng.retry(self.tid)  # recorded; the next tick applies it
+        self.eng._start_follow_ups()
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("publishing", 2))
+        self.store.set_state(self.tid, "stalled", "ci", pr_number=7)
+        with self.assertRaises(ValueError):
+            self.eng.retry(self.tid)
+
+    def test_retry_after_a_stall_publishes_a_finished_iteration_instead_of_rerunning_it(self):
+        workspace = Path(self.launch()["workspace"])
+        (workspace / "calc.py").write_text(CALC)
+        (workspace / "tests" / "test_calc.py").write_text(TEST_CALC)
+        self.step()  # running -> publishing: the worker finished
+        self.store.set_state(self.tid, "stalled", "push failed")
+        self.eng.retry(self.tid)
+        self.eng._start_follow_ups()
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("publishing", 1))
+        self.checks.append((False, "not yet"))
+        self.step()
+        self.assertEqual(self.rows(), [(1, "committed", "failed")])
+        self.assertEqual(engine.launch.start.call_count, 1)
+
+    def test_retry_after_a_committed_iteration_whose_push_failed_publishes_it(self):
+        self.push.side_effect = [RuntimeError("gitea down"), None]
+        workspace = Path(self.launch()["workspace"])
+        (workspace / "calc.py").write_text(CALC)
+        (workspace / "tests" / "test_calc.py").write_text(TEST_CALC)
+        self.step()
+        self.checks.append((False, "not yet"))
+        with self.assertRaises(RuntimeError):
+            self.eng._on_publishing(self.thread())
+        commits = self.commits()
+        self.store.set_state(self.tid, "stalled", "push failed")
+        self.eng.retry(self.tid)
+        self.eng._start_follow_ups()
+        self.step()
+        self.assertEqual(self.commits(), commits)  # never committed twice
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 2))
+        self.assertEqual(engine.launch.start.call_count, 1)
+
+    def test_the_check_never_outlasts_the_wall_clock(self):
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        workspace = Path(self.launch()["workspace"])
+        (workspace / "more.py").write_text("x = 1\n")
+        self.offset = 480 * 60 - 100  # 100 seconds left
+        self.checks.append((False, "not yet"))
+        self.step()
+        self.step()
+        self.assertEqual(self.check.call_count, 2)
+        self.assertLessEqual(self.check.call_args.kwargs["timeout_seconds"], 100)
+        self.assertLessEqual(self.verify.call_args.kwargs["timeout_seconds"], 100)
+
+    def test_no_check_starts_once_the_wall_clock_ran_out(self):
+        self.iterate({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        workspace = Path(self.launch()["workspace"])
+        (workspace / "more.py").write_text("x = 1\n")
+        self.step()  # running -> publishing
+        self.offset = 480 * 60
+        self.step()
+        thread = self.thread()
+        self.assertIn("wall-clock cap", thread["goal_outcome"])
+        self.assertEqual((self.check.call_count, self.verify.call_count), (1, 1))
+        self.assertEqual(self.rows()[-1][:2], (2, "failed"))
+
+    def test_a_check_that_reads_files_the_loop_changed_is_flagged_in_the_pull_request(self):
+        self.iterate({"done.txt": "yes\n", "tests/test_calc.py": TEST_CALC, "calc.py": CALC}, check=(True, "ok"))
+        text = engine._read_regular(engine.pr_body_path(self.repo))
+        self.assertIn("done.txt", text)
+        self.assertIn("edited files the check uses", text)
+
+    def test_a_finished_loop_with_a_pull_request_ignores_pending_messages(self):
+        self.store.set_state(self.tid, "stalled", "ci", goal_outcome="met", pr_number=7)
+        self.store.add_message(self.tid, "one more")
+        version = self.thread()["version"]
+        self.eng._start_follow_ups()
+        self.eng._start_follow_ups()
+        self.assertEqual(self.thread()["version"], version)
+
+    def test_a_finished_loop_takes_no_message(self):
+        self.store.set_state(self.tid, "awaiting-ci", "", goal_outcome="met", pr_number=7)
+        with self.assertRaises(PermissionError):
+            self.eng.post_message(self.tid, "one more")
+
+
+class TokenBudgetTests(GoalFixture, unittest.TestCase):
+    CONTACT = "claude"
+    GOAL = {"stop_command": "test -f done.txt", "max_iterations": 9, "token_budget": 100_000}
+
+    def test_each_grant_is_held_to_what_is_left_and_the_budget_ends_the_loop(self):
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 50_000, "output_tokens": 10_000}
+        self.iterate({"tests/test_a.py": PASSING})
+        self.assertEqual(engine.launch.start.call_args.kwargs["settings"]["broker_budget"], 100_000)
+        self.assertEqual(self.store.current_attempt(self.tid)["tokens_spent"], 60_000)
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 25_000, "output_tokens": 0}
+        self.iterate({"tests/test_b.py": PASSING})
+        self.assertEqual(engine.launch.start.call_args.kwargs["settings"]["broker_budget"], 40_000)
+        self.step()  # 15,000 left: below a useful grant
+        thread = self.thread()
+        self.assertEqual(thread["state"], "publishing")
+        self.assertIn("token budget spent (85,000 of 100,000", thread["goal_outcome"])
+
+    def test_a_failed_launch_is_charged_its_grant_or_what_the_broker_reported(self):
+        engine.launch.start.side_effect = RuntimeError("docker refused")
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 10, "output_tokens": 5}
+        self.step()
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 15)
+        engine.launch.stop_and_revoke.return_value = {}  # no report: the whole grant
+        self.store.set_state(self.tid, "queued", "")
+        self.step()
+        self.assertEqual(self.store.current_attempt(self.tid)["token_budget"], 100_000 - 15)
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 100_000)
+
+    def test_open_requests_charge_the_whole_grant(self):
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 1, "output_tokens": 1, "pending_requests": 1}
+        self.iterate({"a.txt": "a\n"})
+        self.assertEqual(self.store.goal_tokens_charged(self.tid, 0), 100_000)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -293,6 +293,21 @@ class McpTests(unittest.TestCase):
         self.assertIn("past_usage_gate", self.refused("submit_job", contact="local", repo="yalt/lab", task="x",
                                                       past_usage_gate="maybe"))
 
+    def test_submit_goal_job(self):
+        self.app.settings_path = Path(self.dir.name) / "fleet.json"
+        write_settings(self.app.settings_path)
+        goal = {"stop_command": "make check", "max_iterations": 2}
+        self.assertIn("may_submit_goal_jobs", self.refused("submit_job", kind="goal", contact="local",
+                                                           repo="yalt/lab", task="x", goal=goal))
+        self.app.cfg = dataclasses.replace(self.cfg, api_clients=(
+            client(contacts=("local", "claude", "frontier"), may_submit_goal_jobs=True),))
+        job = self.tool("submit_job", kind="goal", contact="local", repo="yalt/lab", task="x",
+                        goal=goal)["structuredContent"]["job"]
+        self.assertEqual((job["kind"], job["goal"]["command"], job["goal"]["max_iterations"]),
+                         ("goal", "make check", 2))
+        self.assertIn("stop_command", self.refused("submit_job", kind="goal", contact="local", repo="yalt/lab",
+                                                   task="y", goal={"stop_command": ""}))
+
     def test_submit_merge_review_needs_team_and_scope(self):
         self.app.settings_path = Path(self.dir.name) / "fleet.json"
         write_settings(self.app.settings_path)

@@ -55,10 +55,24 @@ TOOLS = [
     {"name": "submit_job", "title": "Submit a fleet job",
      "description": "Queue a direct task in one repository or a coordinated team task across repos. The agent works on a branch, opens a "
                     "PR and merges it when checks pass. Name the agent with contact, or a tier (local, frontier) "
-                    "to take the first of this token's agents in it. Returns the job (see job_status); created is "
+                    "to take the first of this token's agents in it. kind goal (needs may_submit_goal_jobs) runs "
+                    "iterations on one branch until goal's stop condition holds or a cap is reached, then opens one "
+                    "PR listing every iteration that the owner merges. Returns the job (see job_status); created is "
                     "false when client_ref named a job this token already submitted.",
      "inputSchema": {"type": "object", "properties": {
-         "kind": {"type": "string", "enum": ["direct", "team"]},
+         "kind": {"type": "string", "enum": ["direct", "team", "goal"]},
+         "goal": {"type": "object", "description": "kind goal only: exactly one of stop_command (done when it "
+                                                   "exits 0) or metric_command with target and direction (min or "
+                                                   "max; the metric is the last output line that is one number); "
+                                                   "optional caps max_iterations (1-50, default 5), max_minutes "
+                                                   "(5-1440, default 480), token_budget (frontier tokens, default "
+                                                   "3000000) and check_timeout_seconds (10-3600, default 600). "
+                                                   "The check runs in an isolated, network-less container",
+                  "properties": {"stop_command": {"type": "string"}, "metric_command": {"type": "string"},
+                                 "target": {"type": "number"}, "direction": {"type": "string", "enum": ["min", "max"]},
+                                 "max_iterations": {"type": "integer"}, "max_minutes": {"type": "integer"},
+                                 "token_budget": {"type": "integer"}, "check_timeout_seconds": {"type": "integer"}},
+                  "additionalProperties": False},
          "repo": {"type": "string", "description": "owner/name, within this token's repos"},
          "repos": {"type": "array", "items": {"type": "string"},
                    "description": "One to five writable owner/name repositories for a team job"},
@@ -346,8 +360,8 @@ class Server(Transport):
 
     def _submit_job(self, client, arguments):
         kind = arguments.get("kind", "direct")
-        if kind not in ("direct", "team"):
-            raise ToolError("kind must be direct or team")
+        if kind not in ("direct", "team", "goal"):
+            raise ToolError("kind must be direct, team or goal")
         if kind == "team":
             task = self._text(arguments, "task", required=True)
             if not task.strip():
@@ -373,7 +387,9 @@ class Server(Transport):
             instruction = f"{title}\n\n{task.strip()}"  # the engine titles the PR with the first line
         payload = {"contact": contact if contact is not None else self._contact_for(client, tier),
                    "instruction": instruction}
-        for key in ("repo", "new_repo", "merge_review", "client_ref", "callback_url", "past_usage_gate"):
+        if kind == "goal":
+            payload["kind"] = "goal"
+        for key in ("repo", "new_repo", "merge_review", "client_ref", "callback_url", "past_usage_gate", "goal"):
             if key in arguments:
                 payload[key] = arguments[key]
         status, job = self._create(client, payload)

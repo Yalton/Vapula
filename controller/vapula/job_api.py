@@ -76,7 +76,14 @@ class JobApiRoutes:
             return self._json(400, {"error": "body must be a JSON object"})
         contact_id, ref = payload.get("contact"), payload.get("client_ref", "")
         callback = payload.get("callback_url", "")
-        team_job = payload.get("kind") == "team"  # a team job names repos and a team, not a contact
+        kind = payload.get("kind", "direct")
+        if kind not in ("direct", "team", "goal"):
+            return self._json(400, {"error": "kind must be direct, team or goal"})
+        team_job = kind == "team"  # a team job names repos and a team, not a contact
+        if kind == "goal" and not client.may_submit_goal_jobs:
+            return self._json(403, {"error": "goal jobs need may_submit_goal_jobs"})
+        if kind != "goal" and payload.get("goal") is not None:
+            raise BadInput("goal", "goal goes with kind goal")
         merge_review = payload.get("merge_review", False)
         if not isinstance(merge_review, bool):
             return self._json(400, {"error": "merge_review must be true or false"})
@@ -109,6 +116,11 @@ class JobApiRoutes:
             return self._json(400, {"error": "new_repo must be true or false"})
         if new_repo == (isinstance(repo, str) and bool(repo.strip())):
             return self._json(400, {"error": "give exactly one of repo or new_repo: true"})
+        goal = None
+        if kind == "goal":
+            if payload.get("goal") is None:
+                raise BadInput("goal", "a goal job needs goal")
+            goal = self._goal_input(payload, past_gate)
         if new_repo:
             # The owner's form reads a missing repo as "create one"; here it must be asked for.
             payload = {key: value for key, value in payload.items() if key != "repo"}
@@ -118,7 +130,8 @@ class JobApiRoutes:
         repo, instruction = checked
         try:
             tid, created = self.store.create_job(client.name, ref, contact_id, repo, instruction, callback,
-                                                 max_open=client.max_open_jobs, past_gate=past_gate)
+                                                 max_open=client.max_open_jobs, past_gate=past_gate,
+                                                 goal=goal)
         except JobLimit as exc:
             return self._job_limit(exc)
         if created:
