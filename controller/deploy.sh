@@ -811,6 +811,10 @@ if [[ "$vapula_state" == *"vapula: enabled"* || "$vapula_state" == *"vapula: mig
       root_actions+=("rm /usr/local/sbin/messenger-firewall")
       echo "vapula: moved from fleet-messenger.service"
     fi
+    # The scanner's client must be allowed to report outcomes (no token
+    # rotation); done before the restart so the restart applies it.
+    ssh "$HOST" "PYTHONPATH=${DEST} python3 -m vapula.apitoken --grant-scanner-outcomes \$HOME/agent-fleet/vapula-token" \
+      || echo "vapula: could not check the scanner client's may_report_outcomes" >&2
     # The port rules change what workers can reach, so they are applied with
     # the restart and never under a running job; the unit's ExecStartPre
     # applies them again before Vapula can launch a worker. ROOT.
