@@ -234,7 +234,13 @@ scanner's bead keeps `fleet_shas`, extended each time `set_phase` stores a new
 lists the pull request's commits: a non-merge commit outside the fleet's shas
 is someone's change, merge commits only bring the base in (Gitea's
 update-branch), and a pull request that no longer contains the fleet's last
-commit was rewritten by someone else. Comparing only the head with the fleet's
+commit was rewritten by someone else. A pull request's first noted Vapula
+sha and its ancestors in the pull request are Vapula's: nobody else could have
+pushed before it opened, and a multi-bead thread commits once per bead but
+pushes only the last. The scanner needs no such rule: each candidate it pushes
+is one controller commit over the worker's imported tree
+(`recovery.import_candidate` flattens any commits a worker made), so its
+`fleet_shas` already names every commit it made. Comparing only the head with the fleet's
 last commit is not enough: fleet C1, owner X, then a CI fix C2 built on X
 leaves the fleet's own commit at the head.
 
@@ -254,9 +260,7 @@ commits to new shas, so the pull request counts as `merged_owner_commits`
 although nobody changed the work; update-branch by merge is fine. A merge
 commit counts as base refresh whoever made it, so an owner who resolves a
 conflict by merging the base and edits files in that merge is not seen; the
-fleet's own conflict merges are two-parent commits it records anyway. A
-worker that commits inside its workspace against its instructions leaves a
-commit outside `fleet_shas`, counted as someone else's.
+fleet's own conflict merges are two-parent commits it records anyway.
 
 Outcomes, first match wins: `merged_owner_commits`; `changes_requested`
 (a REQUEST_CHANGES review by anyone but the bot or the pull request's author,

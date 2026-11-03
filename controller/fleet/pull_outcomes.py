@@ -45,7 +45,21 @@ def pull_commits(repo, number, gitea, token):
     return commits
 
 
-def owner_commits(repo, pull, fleet_sha, gitea, token, fleet_shas=()):
+def ancestors(sha, commits):
+    """*sha* and every commit among *commits* it reaches through parents."""
+    parents = {item.get("sha"): [(parent or {}).get("sha") for parent in item.get("parents") or []]
+               for item in commits}
+    found, todo = set(), [sha]
+    while todo:
+        current = todo.pop()
+        if current in found or current not in parents:
+            continue
+        found.add(current)
+        todo += parents[current]
+    return found
+
+
+def owner_commits(repo, pull, fleet_sha, gitea, token, fleet_shas=(), opened_with=None):
     """Whether the pull request carries a commit the fleet did not make.
 
     *fleet_shas* are every commit the fleet pushed to it. Known, any commit in
@@ -54,7 +68,11 @@ def owner_commits(repo, pull, fleet_sha, gitea, token, fleet_shas=()):
     pushed on top of someone else's. Unknown (a record from before
     fleet_shas), only commits after *fleet_sha* count, and a head equal to it
     settles it without a request. A head that no longer contains the fleet's
-    last commit was rewritten by someone else.
+    last commit was rewritten by someone else. *opened_with* is the commit the
+    pull request was opened with: nobody else had pushed yet, so it and its
+    ancestors in the pull request are the fleet's (Vapula commits once per bead
+    of a thread and pushes the last). The scanner needs no such commit: each
+    candidate is one controller commit over the worker's imported tree.
     """
     head = (pull.get("head") or {}).get("sha")
     if head == fleet_sha and not fleet_shas:
@@ -63,7 +81,7 @@ def owner_commits(repo, pull, fleet_sha, gitea, token, fleet_shas=()):
     if not any(item.get("sha") == fleet_sha for item in commits):
         return True
     if fleet_shas:
-        own = set(fleet_shas) | {fleet_sha}
+        own = set(fleet_shas) | {fleet_sha} | (ancestors(opened_with, commits) if opened_with else set())
         return any(len(item.get("parents") or []) < 2 and item.get("sha") not in own for item in commits)
     later, grew = {fleet_sha}, True
     while grew:
@@ -96,7 +114,7 @@ def closed_by_fleet(repo, number, fleet, gitea, token):
     return closer in fleet
 
 
-def report(repo, pull, fleet_sha, bot, gitea, token, fleet_shas=(), outside_head=False):
+def report(repo, pull, fleet_sha, bot, gitea, token, fleet_shas=(), outside_head=False, opened_with=None):
     """The facts Vapula settles *pull* from. The fleet is the bot and whoever opened the pull request
     (Vapula may hold its own Gitea account). *outside_head*: the scanner once adopted a head it did not
     push, so someone else's commit is in the pull request whatever its head is now."""
@@ -107,7 +125,7 @@ def report(repo, pull, fleet_sha, bot, gitea, token, fleet_shas=(), outside_head
     body = pull.get("body") or ""
     return {"repo": repo, "number": number, "merged": merged,
             "owner_commits": merged and (outside_head
-                                         or owner_commits(repo, pull, fleet_sha, gitea, token, fleet_shas)),
+                                         or owner_commits(repo, pull, fleet_sha, gitea, token, fleet_shas, opened_with)),
             "changes_requested": changes_requested(repo, number, fleet, gitea, token),
             "closed_by_fleet": not merged and closed_by_fleet(repo, number, fleet, gitea, token),
             "opened_at": pull.get("created_at") or "",
@@ -143,10 +161,12 @@ def collect(repo, pulls, bot, token, *, gitea, work_for, call=vapula_client.call
         number = pull.get("number")
         if pull.get("state") != "closed" or not isinstance(number, int) or number in settled:
             continue
-        extra, outside = {}, False
+        extra, outside, opened_with = {}, False, None
         if number in waiting:
             pushed = waiting[number] if isinstance(waiting[number], dict) else {"fleet_sha": waiting[number]}
             fleet_sha, shas = pushed.get("fleet_sha"), pushed.get("fleet_shas") or []
+            # Vapula notes a pull request when it opens it: its first sha is what it opened it with.
+            opened_with = shas[0] if shas else None
         else:
             if (pull.get("user") or {}).get("login") != bot:
                 continue
@@ -161,7 +181,7 @@ def collect(repo, pulls, bot, token, *, gitea, work_for, call=vapula_client.call
             break
         budget["left"] -= 1
         try:
-            facts = report(repo, pull, fleet_sha, bot, gitea, token, shas, outside)
+            facts = report(repo, pull, fleet_sha, bot, gitea, token, shas, outside, opened_with)
             reports.append({**facts, "opened_at": clean(facts["opened_at"]),
                             "closed_at": clean(facts["closed_at"]), **extra})
         except Exception as exc:  # noqa: BLE001 - one pull request's facts are retried next scan

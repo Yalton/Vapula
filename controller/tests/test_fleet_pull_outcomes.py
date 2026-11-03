@@ -171,6 +171,21 @@ class PullOutcomeTests(unittest.TestCase):
         self.collect([pull(16, head="v2")], FakeGitea(commits=commits))
         self.assertEqual(self.store.fleet_pull("o/r", 16)["outcome"], "merged_unchanged")
 
+    def test_commits_vapula_opened_the_pull_with_are_all_its_own(self):
+        # A multi-bead thread commits once per bead and pushes the last: v1 and v2 are Vapula's too.
+        self.store.note_fleet_pull("o/r", 30, source="vapula-direct", fleet_sha="v3")
+        commits = {30: [{"sha": "v3", "parents": [{"sha": "v2"}]}, {"sha": "v2", "parents": [{"sha": "v1"}]},
+                        {"sha": "v1", "parents": [{"sha": "base"}]}]}
+        self.collect([pull(30, head="v3")], FakeGitea(commits=commits))
+        self.assertEqual(self.store.fleet_pull("o/r", 30)["outcome"], "merged_unchanged")
+        # An owner commit after that push, even under a later Vapula push, is still the owner's.
+        self.store.note_fleet_pull("o/r", 31, source="vapula-direct", fleet_sha="v3")
+        self.store.note_fleet_pull("o/r", 31, source="vapula-direct", fleet_sha="v4")
+        commits[31] = [{"sha": "v4", "parents": [{"sha": "x1"}]}, {"sha": "x1", "parents": [{"sha": "v3"}]},
+                       *commits[30]]
+        self.collect([pull(31, head="v4")], FakeGitea(commits=commits))
+        self.assertEqual(self.store.fleet_pull("o/r", 31)["outcome"], "merged_owner_commits")
+
     def test_every_page_of_commits_is_read(self):
         commits = {17: [*[{"sha": f"c{n}", "parents": [{"sha": "p"}]} for n in range(55)],
                         {"sha": "o1", "parents": [{"sha": "p"}]}]}
