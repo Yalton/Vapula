@@ -761,6 +761,13 @@ class BeadTests(BeadFixture, unittest.TestCase):
         self.assertTrue((Path(attempt["workspace"]) / "calc.py").is_file())
         self.assertEqual(self.thread()["bead_seq"], 2)
 
+    def test_bead_prompt_offers_the_needs_owner_note_as_the_scanner_does(self):
+        self.step()
+        prompt = " ".join(self.start.call_args.args[1].split())
+        self.assertIn("Only if no safe assumption exists (any choice could do real harm or be costly to undo), "
+                      "stop: write the question the owner must answer, and what you tried, to "
+                      "`.fleet-needs-owner.md`, then finish.", prompt)
+
     def test_after_the_last_bead_landing_pushes_the_thread_repository(self):
         self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
         self.run_bead({"cli.py": CLI_PY, "tests/test_cli.py": TEST_CLI})

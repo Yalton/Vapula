@@ -745,6 +745,37 @@ Design calls:
   labels, and they already have a no-change outcome: `.fleet-bead.json`
   `done_already`, which is not counted as a failure.
 
+### Needs the owner inside a Vapula thread (vap-a8m5)
+
+The scanner's `.fleet-needs-owner.md` handling (see [beads.md](beads.md)) also applies to the plan
+beads of a beaded Vapula thread, under the owner's standing rule: agents assume rather than ask,
+finished work always lands, and one bead that needs the owner never blocks the rest.
+
+- **The bead is skipped, not the thread.** When a bead's worker leaves the note (and the
+  repository does not track that file at the bead's starting commit), the engine records the
+  hand-off on the bead's store row first: state `needs-owner`, the question as its note, with any
+  assumptions the worker wrote before it stopped. Only then is the note removed from the
+  controller's checkout. None of the bead's changes are verified or committed, since its work is
+  not trusted as done. The worker's own checkout keeps them on the Vapula host until the thread's
+  checkouts are pruned.
+- **Same place as the scanner.** The bead's bd mirror gets the scanner's note ("The agent found no
+  safe assumption and needs the owner: ...") and the `human` label, and stays open. Adding the
+  label is the mirror's last write, so a replay sees it and adds nothing. A mirror failure is
+  noted on the thread and never holds it.
+- **The thread moves on.** The next bead runs on the thread repository without the skipped
+  bead's work, and the skipped bead is not listed as done in its prompt. After the last bead the
+  series lands what earlier beads committed. Its pull request lists the skipped bead as "handed to
+  the owner, not built" and quotes the question under **Handed to the owner**. If no bead committed
+  anything, the thread ends as `merged` with a "nothing to publish" reason and opens no pull request.
+  The owner answers by replying in the thread, which plans a new series.
+- **Restart safety.** A restart that finds the bead recorded as `needs-owner` resumes the hand-off
+  from the store. It never imports, verifies or commits that bead again.
+- **Elsewhere the note is only dropped.** Direct single-session tasks, goal iterations, team
+  pieces and publication repairs have no bead to hand off, and their prompts do not offer the
+  note. If a worker writes one anyway, the gate (or a goal iteration's import) removes it before
+  the commit and logs the question. The run is then judged as if the note were never written, so
+  a note alone is no change.
+
 ## Who may start work: trusted labelers
 
 Issue text is untrusted input to the worker. The title and body go into the

@@ -128,6 +128,9 @@ Done when: {acceptance}
 Rules:
 1. Do only this bead. Never ask the owner a question and never wait for an answer. When something is
    ambiguous, choose the most reasonable option and add one line about it to `.fleet-assumptions.md`.
+   Only if no safe assumption exists (any choice could do real harm or be costly to undo), stop:
+   write the question the owner must answer, and what you tried, to `.fleet-needs-owner.md`, then
+   finish. That bead's work is not committed; the owner gets the question and the next bead runs.
 2. cd /workspace. Write only inside it. Do not commit, push, open or merge a pull request, or
    use credentials. The controller verifies and publishes the change after you finish.
 3. Keep earlier work working. Put tests in a top-level `tests/` directory as `tests/test_*.py`, and as
