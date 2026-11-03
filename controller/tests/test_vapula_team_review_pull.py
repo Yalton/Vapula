@@ -402,6 +402,24 @@ class TeamContractTests(RealGitTeamCase):
         body = self.git.review_pull.call_args_list[0].kwargs["body"]
         self.assertIn("Data contracts checked: orders (table).", body)
 
+    def test_a_reused_piece_pull_request_trades_its_old_contracts_line_for_the_new_one(self):
+        stale = ("**Risk: high**\n\nPiece p1\n\nData contracts checked: refunds (table).\n\n"
+                 "Candidate changes .fleet.json contracts; base-branch contracts applied.\n\n" + gitea.RISK_PENDING)
+        self.git.open_pull.side_effect = lambda repo, **kw: {"number": 9, "html_url": "https://g/o/r/pulls/9",
+                                                             "body": stale}
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.build("app/orders.py", "TOTAL = 2\n")
+        self.review("p1", "approve")
+        self.assertNotIn("Data contracts", self.git.open_pull.call_args.kwargs["body"].replace(
+            "Data contracts checked: orders (table).", ""))
+        patched = [c.args[2]["body"] for c in self.git.request.call_args_list
+                   if c.args[:2] == ("/repos/o/r/pulls/9", "PATCH")]
+        self.assertTrue(patched)
+        self.assertNotIn("refunds", patched[-1])
+        self.assertNotIn("Candidate changes", patched[-1])
+        self.assertEqual(patched[-1].count("Data contracts checked: orders (table)."), 1)
+
     def test_a_piece_that_drops_a_contract_is_reviewed_against_its_base(self):
         self.tick()
         self.lead_says({"add_pieces": [piece("p1")]})

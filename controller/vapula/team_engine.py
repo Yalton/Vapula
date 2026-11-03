@@ -1911,7 +1911,16 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
 
     @staticmethod
     def _with_contracts(body, line):
-        """*body* with the contracts *line* before the risk marker, once."""
+        """*body* with the contracts *line* before the risk marker, once, and no earlier review's line."""
+        kept, skip_blank = [], False
+        for text in body.split("\n"):
+            if publication_review.is_contracts_line(text) and text != line:
+                skip_blank = True  # the paragraph break _with_contracts put after it goes too
+                continue
+            if not (skip_blank and not text):
+                kept.append(text)
+            skip_blank = False
+        body = "\n".join(kept)
         if not line or line in body:
             return body
         if RISK_PENDING in body:

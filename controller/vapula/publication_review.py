@@ -218,6 +218,11 @@ def merge_base(workspace, one: str, other: str) -> str | None:
     return (found or "").strip() or None
 
 
+def is_contracts_line(line: str) -> bool:
+    """Whether a PR body line is a contracts summary contracts_line wrote (any review's)."""
+    return line.startswith(("Data contracts ", f"Candidate changes {project.CONFIG_PATH} contracts"))
+
+
 def contracts_line(summary: str) -> str:
     """A contracts summary as a bounded PR line that cannot mention people or close issues."""
     return _inert(summary[:CONTRACTS_SUMMARY_LIMIT]) if summary else ""
