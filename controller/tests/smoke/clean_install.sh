@@ -184,8 +184,10 @@ admin_token="$(docker exec -u git "$GITEA_CT" gitea admin user generate-access-t
 printf 'Authorization: token %s\n' "$admin_token" | in_deployer sh -c 'umask 077; cat > /smoke/admin-header'
 
 step "scratch repository ${SCRATCH} and ops repository ${OPS}"
+# Through the admin route: POST /user/repos would need a write:user scope the
+# README's administrator token does not have.
 for name in scratch fleet-ops; do
-  on_gitea POST /user/repos "{\"name\":\"${name}\",\"auto_init\":true,\"default_branch\":\"main\",\"private\":false}" >/dev/null
+  on_gitea POST "/admin/users/${OWNER}/repos" "{\"name\":\"${name}\",\"auto_init\":true,\"default_branch\":\"main\",\"private\":false}" >/dev/null
 done
 # What the README's "Prove one local job" asks of the scratch repository: tests
 # the verifier finds and a .gitignore. Its CI is this script (see below).
