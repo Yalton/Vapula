@@ -1856,10 +1856,14 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                                    {"body": updated_body})
         self.e.git.set_risk_label(p["repo"], pull["number"], risk)
         builder = (self._attempts(job, "builder", p["id"]) or [{}])[-1]
-        self.store.note_fleet_pull(p["repo"], pull["number"], source="vapula-team", work_ref=f"{job['id']} {p['id']}",
-                                   risk=risk, tier=track_record.fleet_tier(builder.get("provider")),
-                                   model=builder.get("model") or "", agent=builder.get("agent") or "",
-                                   fleet_sha=p["commit_sha"])
+        try:
+            self.store.note_fleet_pull(p["repo"], pull["number"], source="vapula-team",
+                                       work_ref=f"{job['id']} {p['id']}", risk=risk,
+                                       tier=track_record.fleet_tier(builder.get("provider")),
+                                       model=builder.get("model") or "", agent=builder.get("agent") or "",
+                                       fleet_sha=p["commit_sha"])
+        except Exception as exc:  # noqa: BLE001 - bookkeeping never holds back a published pull request
+            print(f"vapula: {job['id']} {p['id']} track record note failed: {self.e._clean(exc)}", file=sys.stderr)
         url = pull.get("html_url") or ""
         self.store.update_piece(job["id"], p["id"], state="awaiting-ci", pr_number=pull["number"], pr_url=url)
         self.store.record_pull(job["id"], 0, pull["number"], url, repo=p["repo"])

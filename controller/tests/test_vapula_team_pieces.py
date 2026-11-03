@@ -663,6 +663,14 @@ class ReviewTests(Planned):
         builder = self.eng.team._attempts(self.thread(), "builder", "p1")[-1]
         self.assertEqual((noted["model"], noted["agent"]), (builder["model"], builder["agent"]))
 
+    def test_a_track_record_failure_never_stops_publishing(self):
+        self.built()
+        with patch.object(self.store, "note_fleet_pull", side_effect=sqlite3.OperationalError("locked")), \
+                patch("builtins.print") as printed:
+            self.review("p1", "approve")
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
+        self.assertTrue(any("track record" in str(c.args[0]) for c in printed.call_args_list))
+
     def test_changes_go_back_to_a_builder_with_the_notes_then_stick_after_two_rounds(self):
         self.built()
         self.review("p1", "changes", ["add a test"])

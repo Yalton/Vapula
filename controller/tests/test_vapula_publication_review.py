@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -99,6 +100,26 @@ class PublicationReviewTests(unittest.TestCase):
         self.assertEqual((noted["source"], noted["work_ref"], noted["risk"], noted["tier"], noted["model"],
                           noted["agent"], noted["fleet_sha"], noted["outcome"]),
                          ("vapula-direct", self.tid, "low", "local", "chosen-model", "local", self.head, ""))
+
+    def test_a_track_record_failure_never_stops_publishing(self):
+        # vap-ec0r.6 review: noting the pull request is bookkeeping; the pull request still goes out.
+        resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
+        worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker), patch("fleet.recovery.push"), \
+                patch.object(self.store, "note_fleet_pull", side_effect=sqlite3.OperationalError("locked")), \
+                patch("builtins.print") as printed:
+            self.eng.step(self.store.thread(self.tid))
+            review_attempt = next(a for a in self.store.attempts(self.tid) if a["role"] == "publication-review")
+            (Path(review_attempt["workspace"]) / ".fleet-review.json").write_text(
+                '{"verdict":"approve","notes":[],"risk":"low","risk_reasons":["one module"]}')
+            with patch.object(self.eng, "worker_status", return_value="FINISHED"), \
+                    patch.object(self.eng, "finish_worker", side_effect=lambda t, a, s:
+                                 self.store.update_attempt(a["id"], status=s, finished_at="now")):
+                self.eng.step(self.store.thread(self.tid))
+            self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
+        self.assertTrue(any("track record" in str(c.args[0]) for c in printed.call_args_list))
 
     def test_changes_get_one_verified_repair_then_final_changes_publish(self):
         resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")

@@ -1990,11 +1990,14 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     self.git.request(f"/repos/{repo}/pulls/{pull['number']}", "PATCH",
                                      {"body": (pull.get("body") or "").rstrip() + "\n\n" + RISK_PENDING})
                 self.git.set_risk_label(repo, pull["number"], risk_review["risk"])
-            self.store.note_fleet_pull(repo, pull["number"], source="vapula-direct", work_ref=thread["id"],
-                                       risk=risk_review["risk"] if risk_review else "unrated",
-                                       tier=track_record.fleet_tier(attempt["provider"]), model=attempt["model"],
-                                       agent=attempt["agent"] or thread["contact"] or "",
-                                       fleet_sha=attempt["commit_sha"])
+            try:
+                self.store.note_fleet_pull(repo, pull["number"], source="vapula-direct", work_ref=thread["id"],
+                                           risk=risk_review["risk"] if risk_review else "unrated",
+                                           tier=track_record.fleet_tier(attempt["provider"]),
+                                           model=attempt["model"], agent=attempt["agent"] or thread["contact"] or "",
+                                           fleet_sha=attempt["commit_sha"])
+            except Exception as exc:  # noqa: BLE001 - bookkeeping never holds back a published pull request
+                print(f"vapula: {thread['id']} track record note failed: {self._clean(exc)}", file=sys.stderr)
             if has_worker_evidence:
                 if WORKER_EVIDENCE_PENDING not in (pull.get("body") or ""):
                     self.git.request(f"/repos/{repo}/pulls/{pull['number']}", "PATCH",
