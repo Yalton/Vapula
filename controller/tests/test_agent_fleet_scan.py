@@ -6272,6 +6272,47 @@ class UsageLimitPauseTests(unittest.TestCase):
     def setUp(self):
         AgentPinTests.setUp(self)
 
+    def test_clean_worker_usage_pause_saves_a_real_wip_ref(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed, remote = root / "seed", root / "remote.git"
+            seed.mkdir()
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+            subprocess.run(["git", "init", str(seed)], check=True, capture_output=True)
+            (seed / "work.txt").write_text("base\n")
+            subprocess.run(["git", "-C", str(seed), "add", "work.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "-c", "user.name=Fleet", "-c",
+                            "user.email=fleet@example.test", "commit", "-m", "base"],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "push", str(remote), "HEAD:integration"],
+                           check=True, capture_output=True)
+            workspace, base = scan.recovery.prepare(root / "worker", str(remote), "bead/vap-1",
+                                                    token="", source="origin/integration")
+            ref = scan.recovery.wip_bead_ref("vap-1", "run-1")
+            bead = mirror(candidate_workspace=str(workspace), candidate_branch="bead/vap-1",
+                          starting_sha=base, attempt_kind="normal", conversation_id="run-1")
+            bead["labels"] = ["tier:frontier", "agent:codex"]
+            with patch.object(scan, "repo_url", return_value=str(remote)), \
+                    patch.object(scan.beads, "set_metadata") as set_metadata, \
+                    patch.object(scan.beads, "set_labels") as set_labels, \
+                    patch.object(scan.beads, "reopen") as reopen:
+                scan.pause_for_usage(bead, "codex", "")
+            saved = [call.kwargs for call in set_metadata.call_args_list if "usage_wip_sha" in call.kwargs]
+            self.assertEqual(saved[-1]["usage_wip_failures"], 0)
+            sha = saved[-1]["usage_wip_sha"]
+            self.assertTrue(sha)
+            self.assertIn("agent:codex", set_labels.call_args.args[1])
+            self.assertIn(scan.USAGE_WAIT_LABEL, set_labels.call_args.args[1])
+            reopen.assert_called_once_with(bead["id"])
+            published = subprocess.run(["git", "ls-remote", str(remote), ref], check=True,
+                                       text=True, capture_output=True).stdout.split()
+            self.assertEqual(published[0], sha)
+            base_tree = subprocess.run(["git", "-C", str(seed), "rev-parse", "HEAD^{tree}"],
+                                       check=True, text=True, capture_output=True).stdout.strip()
+            wip_tree = subprocess.run(["git", "--git-dir", str(remote), "rev-parse", f"{sha}^{{tree}}"],
+                                      check=True, text=True, capture_output=True).stdout.strip()
+            self.assertEqual(wip_tree, base_tree)
+
     def running(self, directory, runtime="claude-code", agent="claude", **extra):
         row = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace=directory,
                      candidate_branch="bead/vap-1", starting_sha="base", worker_runtime=runtime,

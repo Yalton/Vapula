@@ -249,7 +249,7 @@ def _link_escapes(relative: Path, target: str) -> bool:
 
 
 def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url: str, branch: str,
-                     *, token: str, starting_sha: str) -> Candidate | None:
+                     *, token: str, starting_sha: str, allow_unchanged: bool = False) -> Candidate | None:
     """Copy a stopped worker's files into a fresh controller-owned checkout.
 
     The worker checkout is read only as plain files; its Git configuration,
@@ -278,7 +278,7 @@ def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url:
             files.add(relative)
         else:
             raise RuntimeError(f"candidate contains special file: {relative}")
-    trusted, _ = prepare(workdir, clean_url, branch, token=token, source=starting_sha)
+    trusted, head = prepare(workdir, clean_url, branch, token=token, source=starting_sha)
     # Remove tracked files the worker deleted or replaced with a directory.
     # Runtime paths are never read from the worker, so any tracked copy stays
     # as the clean clone has it rather than being treated as deleted.
@@ -319,7 +319,9 @@ def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url:
             shutil.copy2(source / relative, target, follow_symlinks=False)
     candidate = inspect_trusted(trusted)
     if candidate and core_dumps.drop(trusted):
-        return inspect_trusted(trusted)
+        candidate = inspect_trusted(trusted)
+    if candidate is None and allow_unchanged:
+        return Candidate(trusted, head, False, "no candidate changes")
     return candidate
 
 

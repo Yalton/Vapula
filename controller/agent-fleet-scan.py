@@ -1472,7 +1472,7 @@ def save_usage_wip(bead, token):
     try:
         candidate = recovery.import_candidate(
             workspace, controller_workspace, repo_url(metadata["repo"]), metadata["candidate_branch"],
-            token=token, starting_sha=metadata["usage_wip_base"])
+            token=token, starting_sha=metadata["usage_wip_base"], allow_unchanged=True)
         if candidate is None:
             raise RuntimeError("the worker checkout is missing")
         sha = recovery.save_wip(Path(candidate.workspace), metadata["usage_wip_ref"],
