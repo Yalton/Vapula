@@ -167,6 +167,20 @@ class RecoveryTests(unittest.TestCase):
             "https://example.invalid/o/r.git", "main", token="", starting_sha="head"))
         self.assertFalse((Path(self.tempdir.name) / "trusted").exists())
 
+    def test_unchanged_worker_can_be_imported_for_usage_wip(self):
+        worker, start, remote = self._worker()
+        self.assertIsNone(self._import(worker, start, remote))
+        candidate = recovery.import_candidate(
+            worker, Path(self.tempdir.name) / "trusted", remote, "fix/issue-1",
+            token="", starting_sha=start, allow_unchanged=True)
+        self.assertIsNotNone(candidate)
+        self.assertFalse(candidate.changed)
+        self.assertEqual(candidate.head, start)
+        self.assertEqual(candidate.workspace, Path(self.tempdir.name) / "trusted")
+        self.assertIsNone(recovery.import_candidate(
+            Path(self.tempdir.name) / "missing", Path(self.tempdir.name) / "trusted-missing",
+            remote, "fix/issue-1", token="", starting_sha=start, allow_unchanged=True))
+
     def test_worker_conversation_runtime_state_is_not_a_candidate_change(self):
         worker, start, remote = self._worker()
         runtime = worker / "workspace" / "conversations" / "run-1"
