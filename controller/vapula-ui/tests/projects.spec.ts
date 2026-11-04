@@ -114,6 +114,61 @@ const project = (extra: Record<string, unknown> = {}) => ({
   run: { state: "queued", usage_wait_until: null, needs_owner: 0 }, ...extra,
 });
 
+test("an epic's Assign agent action starts a project for only that epic", async ({ page }) => {
+  const posted: Record<string, unknown>[] = [];
+  let listed = [project({ id: "p-aaaaaaaaaaaa", epics: ["w-1"] })];
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { projects: listed } });
+    posted.push(route.request().postDataJSON());
+    const started = project({ agent: "codex", past_gate: "inherit" });
+    listed = [started, ...listed];
+    return route.fulfill({ status: 201, json: { project: started,
+      replaced: [], other_pins: [] } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await expect(page.getByRole("region", { name: "Epic w-1" }).getByRole("button", { name: /Assign w-1/ })).toHaveCount(0);
+  await page.getByRole("region", { name: "Epic w-2" }).getByRole("button", { name: "Assign w-2 to an agent" }).click();
+  const form = page.getByTestId("start-project");
+  await expect(form.getByLabel("Epic w-2")).toBeChecked();
+  await expect(form.getByLabel("Epic w-1")).not.toBeChecked();
+  await form.getByLabel("Agent").selectOption("codex");
+  await form.getByRole("button", { name: "Start" }).click();
+  await expect.poll(() => posted).toEqual([{
+    repo: "yalt/watchtower", epics: ["w-2"], agent: "codex", past_usage_gate: "inherit",
+  }]);
+  await expect(page.getByTestId("project").filter({ hasText: "w-2" })).toContainText("Vector");
+});
+
+test("Assign all open epics preselects the repository's available epics", async ({ page }) => {
+  const posted: Record<string, unknown>[] = [];
+  const view = { ...TWO_EPICS, epics: TWO_EPICS.epics.map((epic) => ({ ...epic, agent: null, team: null })) };
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { projects: [] } });
+    posted.push(route.request().postDataJSON());
+    return route.fulfill({ status: 201, json: { project: project({ epics: ["w-1", "w-2", "w-3"], agent: "codex" }),
+      replaced: [], other_pins: [] } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await page.getByRole("button", { name: "Assign all open epics" }).click();
+  await page.getByTestId("start-project").getByLabel("Epic w-2").uncheck();
+  await page.getByRole("button", { name: "Assign all open epics" }).click();
+  const form = page.getByTestId("start-project");
+  for (const id of ["w-1", "w-2", "w-3"]) await expect(form.getByLabel(`Epic ${id}`)).toBeChecked();
+  await form.getByLabel("Agent").selectOption("codex");
+  await form.getByRole("button", { name: "Start" }).click();
+  await expect.poll(() => posted).toEqual([{
+    repo: "yalt/watchtower", epics: ["w-1", "w-2", "w-3"], agent: "codex", past_usage_gate: "inherit",
+  }]);
+});
+
 test("a project starts from chosen epics, and a partial label write is shown and retried", async ({ page }) => {
   let listed: unknown[] = [project({ id: "p-aaaaaaaaaaaa", epics: ["w-1"], agent: "frontier", past_gate: "inherit" })];
   const posted: Record<string, unknown>[] = [];

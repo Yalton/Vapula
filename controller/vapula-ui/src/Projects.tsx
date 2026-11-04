@@ -43,7 +43,9 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
   const [data, setData] = useState<ProjectRepo | null>(null);
   const [list, setList] = useState<Project[]>([]);
   const [shown, setShown] = useState<string | null>(null);  // a project whose epics alone are drawn
-  const [starting, setStarting] = useState(false);
+  const [starting, setStarting] = useState<{ ids: string[]; nonce: number } | null>(null);
+  const startSeq = useRef(0);
+  const startFormRef = useRef<HTMLDivElement>(null);
   const [started, setStarted] = useState<ProjectStartReply | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -64,7 +66,7 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
     }).finally(() => { inFlight.current.delete(repo); if (selectedRef.current === repo) setLoading(false); });
   };
   useEffect(() => {
-    setData(null); setList([]); setShown(null); setStarting(false); setStarted(null); setError("");
+    setData(null); setList([]); setShown(null); setStarting(null); setStarted(null); setError("");
     if (!selected) return;
     load(selected);
     const timer = window.setInterval(() => load(selected), REFRESH_MS);
@@ -81,6 +83,12 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
     }, WRITING_MS);
     return () => window.clearInterval(timer);
   }, [selected, writing]);
+  useEffect(() => {
+    if (starting !== null) {
+      startFormRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      startFormRef.current?.focus();
+    }
+  }, [starting]);
 
   const open = (event: FormEvent) => {
     event.preventDefault();
@@ -101,6 +109,10 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
   const replace = (project: Project) => setList((rows) => rows.map((row) => row.id === project.id ? { ...row, ...project } : row));
   const project = list.find((row) => row.id === shown) ?? null;
   const epics = data?.view ? data.view.epics.filter((epic) => !project || project.epics.includes(epic.id)) : [];
+  const taken = new Set(list.filter((row) => row.state !== "released").flatMap((row) => row.epics));
+  const available = data?.view?.epics.filter((epic) => !epic.closed && !epic.team && !taken.has(epic.id)) ?? [];
+  const openEpics = data?.view?.epics.filter((epic) => !epic.closed) ?? [];
+  const assign = (ids: string[]) => { setShown(null); setStarting({ ids, nonce: ++startSeq.current }); };
 
   return <div className="col-span-2 flex min-h-0 min-w-0 bg-(--surface-main) max-sm:col-span-1 max-sm:flex-col">
     <section className="flex w-[22rem] shrink-0 flex-col border-r border-white/8 bg-(--surface-band) max-sm:h-60 max-sm:w-full max-sm:border-b" aria-label="Project repositories">
@@ -182,17 +194,25 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
           beads={data.view.beads.filter((b) => b.state === "held"
             && (!project || project.epics.includes(b.epic)))} onOpen={openRun} />}
         {started && <StartedNote reply={started} agentName={agentName} onClose={() => setStarted(null)} />}
-        {!starting && <button type="button" onClick={() => setStarting(true)}
-          className="mb-6 inline-flex items-center gap-1.5 rounded-xl bg-violet-400/15 px-3 py-2 text-sm font-medium text-violet-100 hover:bg-violet-400/25">
-          <Plus size={16} aria-hidden="true" />New project</button>}
-        {starting && <StartProject repo={selected} epics={data.view.epics} projects={list}
-          contacts={contacts.filter((c) => !c.archived)} onCancel={() => setStarting(false)} onAuthLost={onAuthLost}
-          onStarted={(reply) => { setStarting(false); setStarted(reply); setList((rows) => [reply.project, ...rows]); load(selected); }}
-          onPlanned={(planned) => { setStarting(false); setList((rows) => [planned, ...rows]); setShown(planned.id); }} />}
+        <div className="mb-6 flex flex-wrap gap-2">
+          {starting === null && <button type="button" onClick={() => assign([])}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-violet-400/15 px-3 py-2 text-sm font-medium text-violet-100 hover:bg-violet-400/25">
+            <Plus size={16} aria-hidden="true" />New project</button>}
+          {available.length > 0 && <button type="button" onClick={() => assign(available.map((epic) => epic.id))}
+            className="rounded-xl bg-violet-400/15 px-3 py-2 text-sm font-medium text-violet-100 hover:bg-violet-400/25">
+            {available.length === openEpics.length ? "Assign all open epics" : `Assign ${available.length} available epic${available.length === 1 ? "" : "s"}`}
+          </button>}
+        </div>
+        {starting !== null && <div ref={startFormRef} tabIndex={-1}><StartProject key={starting.nonce} repo={selected} epics={data.view.epics}
+          initialEpics={starting.ids} projects={list} contacts={contacts.filter((c) => !c.archived)}
+          onCancel={() => setStarting(null)} onAuthLost={onAuthLost}
+          onStarted={(reply) => { setStarting(null); setStarted(reply); setList((rows) => [reply.project, ...rows]); load(selected); }}
+          onPlanned={(planned) => { setStarting(null); setList((rows) => [planned, ...rows]); setShown(planned.id); }} /></div>}
         {project && PLAN_STATES.includes(project.state) && <PlanningView project={project} agentName={agentName}
           onAuthLost={onAuthLost} onSent={replace} />}
         {data.view.epics.length === 0 && <p className="text-sm text-slate-400">No open epics in this repository.</p>}
         {epics.map((epic) => <EpicLane key={epic.id} epic={epic} agentName={agentName} onOpen={openRun}
+          onAssign={!epic.closed && !epic.team && !taken.has(epic.id) ? () => assign([epic.id]) : null}
           beads={data.view!.beads.filter((b) => b.epic === epic.id && b.id !== epic.id)} />)}
       </>}
     </main>
@@ -275,8 +295,8 @@ function StartedNote({ reply, agentName, onClose }: { reply: ProjectStartReply; 
   </section>;
 }
 
-function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, onPlanned, onAuthLost }: {
-  repo: string; epics: ProjectEpic[]; projects: Project[]; contacts: Contact[];
+function StartProject({ repo, epics, initialEpics, projects, contacts, onCancel, onStarted, onPlanned, onAuthLost }: {
+  repo: string; epics: ProjectEpic[]; initialEpics: string[]; projects: Project[]; contacts: Contact[];
   onCancel: () => void; onStarted: (reply: ProjectStartReply) => void; onPlanned: (project: Project) => void; onAuthLost: () => void;
 }) {
   const [source, setSource] = useState<"beads" | "plan">("beads");
@@ -285,7 +305,7 @@ function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, on
   const [approval, setApproval] = useState(true);
   const taken = new Map(projects.filter((p) => p.state !== "released").flatMap((p) => p.epics.map((e) => [e, p] as const)));
   const choices = epics.filter((epic) => !epic.closed);
-  const [chosen, setChosen] = useState<string[]>([]);
+  const [chosen, setChosen] = useState<string[]>(initialEpics);
   const [agent, setAgent] = useState(contacts[0]?.id ?? "");
   const [gate, setGate] = useState<ProjectUsageGate>("inherit");
   const [busy, setBusy] = useState(false);
@@ -384,12 +404,18 @@ function StartProject({ repo, epics, projects, contacts, onCancel, onStarted, on
   </form>;
 }
 
-function EpicLane({ epic, beads, agentName, onOpen }:
-  { epic: ProjectEpic; beads: ProjectBead[]; agentName: (id: string | null) => string; onOpen: (b: ProjectBead) => void }) {
+function EpicLane({ epic, beads, agentName, onOpen, onAssign }:
+  { epic: ProjectEpic; beads: ProjectBead[]; agentName: (id: string | null) => string;
+    onOpen: (b: ProjectBead) => void; onAssign: (() => void) | null }) {
   const who = epic.team ? `team ${epic.team}` : agentName(epic.agent);
   return <section className="mb-7" aria-label={`Epic ${epic.id}`} data-testid="epic-lane">
-    <h3 className="text-sm font-semibold text-white"><span className="mr-2 font-mono text-xs text-violet-300">{epic.id}</span>{epic.title}
-      {epic.closed && <span data-testid="epic-closed" className="ml-2 text-xs font-normal text-amber-200">closed epic with open beads left under it</span>}</h3>
+    <div className="flex flex-wrap items-center gap-2">
+      <h3 className="text-sm font-semibold text-white"><span className="mr-2 font-mono text-xs text-violet-300">{epic.id}</span>{epic.title}
+        {epic.closed && <span data-testid="epic-closed" className="ml-2 text-xs font-normal text-amber-200">closed epic with open beads left under it</span>}</h3>
+      {onAssign && <button type="button" onClick={onAssign} aria-label={`Assign ${epic.id} to an agent`}
+        className="rounded-lg bg-violet-400/15 px-2 py-1 text-xs font-medium text-violet-100 hover:bg-violet-400/25">
+        Assign agent</button>}
+    </div>
     <p className="mb-3 mt-1 text-xs text-slate-400" data-testid="epic-state">
       {runState(epic.state, epic.usage_wait_until)} · {who} · {epic.counts.done}/{epic.counts.total} done
       {epic.counts.needs_owner > 0 && ` · ${epic.counts.needs_owner} waiting on you`}</p>
