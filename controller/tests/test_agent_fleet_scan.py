@@ -6950,6 +6950,25 @@ class RetainedUsagePauseTests(unittest.TestCase):
                          ("fleet-9", ["tier:frontier", "agent:codex"]))
         m.reopen.assert_not_called()
 
+    def test_a_due_review_repair_keeps_its_partial_workspace_and_first_verdict(self):
+        used = {"codex": {"five_hour": 5, "seven_day": 30}}
+        due = retained_usage_wait("review-repair", agent="codex",
+                                  usage_wait_until=scan._usage_iso(NOW - 1),
+                                  review_state="repair-running", review_round=1,
+                                  review_verdict='{"verdict":"changes","notes":["fix both"]}',
+                                  review_repair_resume_workspace="/retained/repair",
+                                  review_commit="verified-head", review_repair_used="no",
+                                  review_observed_status="ERROR")
+        m = self.wake([due], used)
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["phase"], scan.PHASE_PUBLICATION_REVIEW)
+        self.assertEqual(written["review_state"], "repair-pending")
+        self.assertEqual(written["review_observed_status"], "")
+        self.assertNotIn("review_repair_resume_workspace", written)
+        self.assertEqual(due["metadata"]["review_repair_resume_workspace"], "/retained/repair")
+        self.assertEqual(due["metadata"]["review_round"], 1)
+        self.assertEqual(due["metadata"]["review_repair_used"], "no")
+
     def test_an_auto_review_waits_for_its_actual_provider_even_if_another_is_free(self):
         used = {"codex": {"five_hour": 100, "seven_day": 30,
                            "resets_at": {"five_hour": NOW + 3600}},
@@ -10091,6 +10110,152 @@ class ScannerLifecycleProofTests(unittest.TestCase):
 
 
 class ScannerPublicationReviewTests(unittest.TestCase):
+    def test_fresh_candidate_discards_stale_review_repair_resume_workspace(self):
+        metadata = {"repo": "o/r", "review_enabled": "yes", "reviewed_commit": "old-head",
+                    "review_commit": "old-head", "review_repair_used": "no",
+                    "review_repair_resume_workspace": "/retained/old-repair"}
+        with patch.object(scan, "set_phase") as phase:
+            scan.publish_committed_candidate({"id": "requeued"}, metadata, Path("/retained/new"),
+                                             "new-head", "fix/new", False, "token", None)
+        self.assertEqual(phase.call_args.kwargs["review_state"], "pending")
+        self.assertEqual(phase.call_args.kwargs["review_repair_resume_workspace"], "")
+        self.assertEqual(phase.call_args.kwargs["review_commit"], "new-head")
+
+    def test_non_quota_review_repair_error_still_stops_for_inspection(self):
+        metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW,
+                    "review_state": "repair-running", "review_tier": "codex",
+                    "review_workspace": "/retained/candidate", "review_commit": "verified-head",
+                    "review_worker_workspace": "/retained/repair",
+                    "review_repair_container": "repair", "review_repair_endpoint": "http://e",
+                    "review_repair_key": "k", "review_repair_conversation": "c",
+                    "review_repair_runtime": scan.isolation.OPENCODE}
+        bead = {"id": "failed-repair", "status": "in_progress", "metadata": metadata}
+        with patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
+                patch.object(scan.worker_events, "fetch_events",
+                             return_value=[{"type": "error", "error": "model crashed"}]), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan, "pause_retained_for_usage") as pause, \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            scan.advance_publication_review(bead, "token")
+        pause.assert_not_called()
+        stuck.assert_called_once_with(bead, "token", "review repair ended with ERROR")
+
+    def test_fallback_review_repair_waits_for_builder_provider(self):
+        metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW,
+                    "review_state": "repair-running", "review_tier": "antigravity",
+                    "review_provider": "codex", "review_repair_provider": "antigravity",
+                    "review_workspace": "/retained/candidate", "review_commit": "verified-head",
+                    "review_worker_workspace": "/retained/repair",
+                    "review_repair_container": "repair", "review_repair_endpoint": "http://e",
+                    "review_repair_key": "k", "review_repair_conversation": "c",
+                    "review_repair_runtime": scan.isolation.ANTIGRAVITY}
+        bead = {"id": "fallback-repair", "status": "in_progress", "metadata": metadata}
+        with patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
+                patch.object(scan, "worker_usage_limited", return_value=True), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan, "pause_retained_for_usage") as pause:
+            scan.advance_publication_review(bead, "token")
+        pause.assert_called_once_with(bead, "antigravity", "review-repair", "token")
+
+    def test_quota_paused_review_repair_keeps_partial_edits_through_interrupted_relaunch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trusted = Path(directory) / "candidate"
+            subprocess.run(["git", "init", "-q", str(trusted)], check=True)
+            def git(*args):
+                return subprocess.run(["git", "-C", str(trusted), *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            (trusted / "feature.txt").write_text("base\n")
+            git("add", "-A")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "base")
+            (trusted / "feature.txt").write_text("verified\n")
+            git("add", "-A")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "candidate")
+            commit = git("rev-parse", "HEAD")
+            repair = Path(f"{trusted}-review-repair-1")
+            repair_base = Path(f"{trusted}-review-repair-base")
+            for workspace in (repair, repair_base):
+                scan.recovery.prepare(workspace, str(trusted), "fix/issue-7", token="", source=commit)
+            (repair / "feature.txt").write_text("partial repair\n")
+            proof = repair / ".fleet-evidence"
+            proof.mkdir()
+            (proof / "evidence.md").write_text("Partial check.\n")
+            notes = ["Keep the result route reachable", "Build cards from quiz feedback"]
+            metadata = {"repo": "o/r", "issue": 7, "phase": scan.PHASE_PUBLICATION_REVIEW,
+                        "review_state": "repair-running", "review_workspace": str(trusted),
+                        "review_worker_workspace": str(repair), "review_commit": commit,
+                        "review_branch": "fix/issue-7", "review_tier": "codex",
+                        "review_round": 1, "review_repair_used": "no",
+                        "review_verdict": json.dumps({"verdict": "changes", "notes": notes}),
+                        "review_repair_container": "old-repair", "review_repair_endpoint": "http://e",
+                        "review_repair_key": "k", "review_repair_conversation": "old-run",
+                        "review_repair_runtime": scan.isolation.OPENCODE}
+            bead = {"id": "fleet-review-repair-quota", "status": "in_progress",
+                    "labels": ["agent:codex"], "metadata": metadata}
+            def save(_bead_id, **fields):
+                metadata.update(fields)
+            def labels(_bead_id, updated):
+                bead["labels"] = updated
+            events = [{"type": "error", "error": "The usage limit has been reached"}]
+            available = {"codex": {"five_hour": 50, "seven_day": 30}}
+            launched = []
+            def launch(workspace, prompt, tier, settings, **kwargs):
+                launched.append((Path(workspace), prompt, tier, kwargs["read_only"]))
+                if not kwargs["read_only"]:
+                    self.assertEqual((Path(workspace) / "feature.txt").read_text(), "partial repair\n")
+                    self.assertEqual((Path(workspace) / ".fleet-evidence/evidence.md").read_text(),
+                                     "Partial check.\n")
+                    self.assertTrue(all(note in prompt for note in notes))
+                    if len(launched) == 1:
+                        kwargs["on_worker"]("interrupted-repair")
+                        raise RuntimeError("interrupted launch")
+                kwargs["on_worker"]("new-worker")
+                return scan.isolation.Worker("new-worker", "http://e", "k", "new-run",
+                                             scan.isolation.OPENCODE)
+            with patch.object(scan.beads, "set_metadata", side_effect=save), \
+                    patch.object(scan.beads, "set_labels", side_effect=labels), \
+                    patch.object(scan, "worker_terminal_status", side_effect=["ERROR", "FINISHED"]), \
+                    patch.object(scan.worker_events, "fetch_events", return_value=events), \
+                    patch.object(scan, "stop_and_revoke") as stop, \
+                    patch.object(scan, "mark_repair_stuck") as stuck, \
+                    patch.object(scan, "wait_for_ticket_agent", return_value=False), \
+                    patch.object(scan, "project_settings", return_value={"verify_command": "true"}), \
+                    patch.object(scan, "provider_usage", return_value=available), \
+                    patch.object(scan, "start_isolated", side_effect=launch), \
+                    patch.object(scan, "worker_final_summary", return_value="Repair finished"), \
+                    patch.object(scan, "verify_candidate", return_value=scan.recovery.Verification(True, "ok")), \
+                    patch.object(scan.tamper, "candidate_findings", return_value=[]), \
+                    patch.object(scan.evidence, "capture_worker", return_value=False):
+                scan.advance_publication_review(bead, "token")
+                self.assertEqual(metadata["phase"], scan.PHASE_USAGE_WAIT)
+                self.assertEqual(metadata["usage_wait_kind"], "review-repair")
+                self.assertEqual(metadata["review_repair_resume_workspace"], str(repair))
+                self.assertEqual(metadata["review_round"], 1)
+                self.assertEqual(metadata["review_repair_used"], "no")
+                metadata["usage_wait_until"] = scan._usage_iso(NOW - 1)
+                scan._wake_usage_wait(bead, available, "token", NOW)
+                self.assertEqual(metadata["review_state"], "repair-pending")
+                scan.advance_publication_review(bead, "token", max_spawn=1, used=available)
+                self.assertEqual(metadata["review_state"], "repair-preparing")
+                self.assertEqual((repair / "feature.txt").read_text(), "partial repair\n")
+                scan.advance_publication_review(bead, "token")
+                self.assertEqual(metadata["review_state"], "repair-pending")
+                scan.advance_publication_review(bead, "token", max_spawn=1, used=available)
+                self.assertEqual(metadata["review_state"], "repair-running")
+                scan.advance_publication_review(bead, "token")
+                self.assertEqual(metadata["review_state"], "pending")
+                self.assertEqual(metadata["review_repair_used"], "yes")
+                self.assertEqual(metadata["review_repair_resume_workspace"], "")
+                self.assertNotEqual(metadata["review_commit"], commit)
+                self.assertEqual((trusted / "feature.txt").read_text(), "partial repair\n")
+                scan.advance_publication_review(bead, "token", max_spawn=1, used=available)
+                self.assertEqual(metadata["review_state"], "review-running")
+                self.assertTrue(launched[-1][3])
+                self.assertEqual(scan._head(launched[-1][0]), metadata["review_commit"])
+            stuck.assert_not_called()
+            self.assertGreaterEqual(stop.call_count, 3)
+
     def test_parked_review_waits_while_another_maintenance_worker_owns_the_repo(self):
         bead = {"id": "parked-review", "status": "in_progress", "labels": [],
                 "metadata": {"repo": "o/r", "maintenance_issue": "yes",

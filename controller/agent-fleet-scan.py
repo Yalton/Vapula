@@ -1374,9 +1374,10 @@ def finish_usage_pause(bead):
 # the retained checkout, which stays on this host as it does between any two
 # repairs, so nothing is pushed. A CI fix's attempt marker is refunded; its
 # partial edits are dropped, since the next fix starts from the pull request head.
-RETAINED_USAGE_KINDS = ("repair", "ci", "review")
+RETAINED_USAGE_KINDS = ("repair", "ci", "review", "review-repair")
 RETAINED_USAGE_RESUME = {"repair": "verification-failed", "ci": PHASE_CI_RESUME,
-                         "review": PHASE_PUBLICATION_REVIEW}
+                         "review": PHASE_PUBLICATION_REVIEW,
+                         "review-repair": PHASE_PUBLICATION_REVIEW}
 
 
 def retained_usage_wait(bead):
@@ -1729,7 +1730,7 @@ def _wake_usage_wait(bead, used, token, now):
     run = metadata.get("usage_wait_provider")
     # A read-only reviewer already selected a provider. Waiting for a different
     # account would relaunch the refused provider before its five-hour reset.
-    providers = ((metadata["usage_wait_provider"],) if kind == "review"
+    providers = ((metadata["usage_wait_provider"],) if kind in {"review", "review-repair"}
                  else usage_wait_providers(bead))
     pinned = pinned_agent_id(bead)
     agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
@@ -1759,10 +1760,14 @@ def _wake_usage_wait(bead, used, token, now):
         metadata.update(avoid)
         # A retained run goes back to the phase that launches it again, in this
         # same write, parked so it waits for its repository's maintenance turn.
+        review_fields = ({"review_state": "pending", "review_observed_status": "", "review_raw": ""}
+                         if kind == "review" else
+                         {"review_state": "repair-pending", "review_observed_status": "",
+                          "review_repair_summary": "", "worker_container": "", "review_container": ""}
+                         if kind == "review-repair" else {})
         resume = ({"phase": RETAINED_USAGE_RESUME[kind], "usage_wait_kind": "",
                    "capacity_wait_reason": f"resuming after a {run} usage limit",
-                   **({"review_state": "pending", "review_observed_status": "", "review_raw": ""}
-                      if kind == "review" else {})} if kind else {})
+                   **review_fields} if kind else {})
         beads.set_labels(bead["id"], with_usage_labels(
             bead, [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL], now=now))
         beads.set_metadata(bead["id"], usage_wait_until="", usage_wait_noted="", **avoid, **resume)
@@ -1792,7 +1797,9 @@ def note_usage_wait(bead, stamp):
     database, source_id = source
     ref, sha = metadata.get("usage_wip_ref"), metadata.get("usage_wip_sha")
     kind = metadata.get("usage_wait_kind")
-    saved = ("The verified candidate stays in its retained checkout; a fresh reviewer will "
+    saved = ("The review repair's partial work stays in its retained checkout; the same agent "
+             "continues the repair after the reset." if kind == "review-repair" else
+             "The verified candidate stays in its retained checkout; a fresh reviewer will "
              "review the same commit after the reset." if kind == "review" else
              "The repair's work so far stays in the retained checkout on the fleet host, "
              "and the repair continues there; it is not counted as a failed attempt." if kind == "repair" else
@@ -7134,7 +7141,7 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
                   review_branch=branch, review_ci="yes" if ci else "no",
                   review_round=1 if same_repaired_candidate else 0,
                   review_repair_used="yes" if same_repaired_candidate else "no", review_verdict="",
-                  review_state="pending", review_section="",
+                  review_state="pending", review_section="", review_repair_resume_workspace="",
                   review_container="", publication_state="review-pending", **fields)
         return
     reviewed = (metadata.get("review_enabled") == "yes"
@@ -7445,14 +7452,28 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
         mark_repair_stuck(bead, token, "verified candidate changed before review")
         return 0
     workspace = Path(f"{trusted}-{'review' if kind == 'review' else 'review-repair'}-{metadata.get('review_round', 0)}")
-    recovery.prepare(workspace, str(trusted), metadata["review_branch"], token="", source=commit)
+    resume_repair = metadata.get("review_repair_resume_workspace") if kind == "repair" else ""
+    if resume_repair:
+        base = Path(f"{trusted}-review-repair-base")
+        if (Path(resume_repair) != workspace or workspace.is_symlink() or not workspace.is_dir()
+                or base.is_symlink() or not base.is_dir() or _head(base) != commit):
+            mark_repair_stuck(bead, token, "retained review repair workspace or base is missing or changed")
+            return 0
+        # The previous worker has been stopped. Keep its files, including any
+        # partial edits; never run host Git inside this worker-owned checkout.
+        isolation.reclaim_candidate(workspace)
+        isolation.make_worker_writable(workspace)
+        prompt += ("\n\nThe previous repair stopped at a usage limit. Partial edits may already "
+                   "be in this workspace. Inspect them and finish both review findings; do not start over.")
+    else:
+        recovery.prepare(workspace, str(trusted), metadata["review_branch"], token="", source=commit)
     if kind == "review":
         verdict_path = workspace / review.PIECE_FILE
         if verdict_path.is_dir() and not verdict_path.is_symlink():
             shutil.rmtree(verdict_path)
         else:
             verdict_path.unlink(missing_ok=True)
-    else:
+    elif not resume_repair:
         recovery.prepare(Path(f"{trusted}-review-repair-base"), str(trusted),
                          metadata["review_branch"], token="", source=commit)
     prefix = "review" if kind == "review" else "review_repair"
@@ -7460,7 +7481,8 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
         set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state=f"{kind}-preparing",
                   review_container=name, worker_container=name,
                   capacity_wait_reason="",
-                  **({"review_provider": tier} if kind == "review" else {}))
+                  **({"review_provider": tier} if kind == "review" else
+                     {"review_repair_provider": tier}))
     try:
         worker = start_isolated(str(workspace), prompt, tier,
                                 project_settings(metadata["repo"], token),
@@ -7475,7 +7497,8 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
         return 0  # a recorded preparing phase is reconciled before another launch
     set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state=f"{kind}-running",
               review_worker_workspace=str(workspace), worker_container=worker.container,
-              **({"review_provider": tier} if kind == "review" else {}),
+              **({"review_provider": tier} if kind == "review" else
+                 {"review_repair_provider": tier}),
               **{f"{prefix}_{name}": value for name, value in zip(
                   ("container", "endpoint", "key", "conversation", "runtime"),
                   (worker.container, worker.endpoint, worker.key, worker.conversation, worker.runtime))},
@@ -7587,10 +7610,19 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
         status = metadata.get("review_observed_status") or worker_terminal_status(worker)
         if not status:
             return 0
+        limited = (metadata.get("usage_limited") or
+                   ((metadata.get("review_repair_provider") or metadata.get("review_tier"))
+                    if status != "FINISHED" and worker_usage_limited(worker) else ""))
         summary = (metadata.get("review_repair_summary") or
                    (worker_final_summary(worker) if status == "FINISHED" else ""))
-        beads.set_metadata(bead["id"], review_observed_status=status, review_repair_summary=summary)
+        beads.set_metadata(bead["id"], review_observed_status=status, review_repair_summary=summary,
+                           **({"usage_limited": limited,
+                              "review_repair_resume_workspace": metadata["review_worker_workspace"]}
+                             if limited in usage.PROVIDERS else {}))
         stop_and_revoke(bead, worker, status=status)
+        if limited in usage.PROVIDERS:
+            pause_retained_for_usage(bead, limited, "review-repair", token)
+            return 0
         if status != "FINISHED":
             mark_repair_stuck(bead, token, f"review repair ended with {status}")
             return 0
@@ -7601,7 +7633,8 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
         if candidate is None:
             set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="verdict",
                       review_repair_used="yes", review_round=2,
-                      worker_container="", review_container="")
+                      worker_container="", review_container="",
+                      review_repair_resume_workspace="")
             # No code changed: the original changes verdict still describes this head.
             return 0
         settings = project_settings(metadata["repo"], token)
@@ -7678,12 +7711,12 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
                                 review_summary=summary, review_state="pending",
                                 review_verdict="", review_raw="",
                                 review_observed_status="", worker_container="",
-                                review_container="")
+                                review_container="", review_repair_resume_workspace="")
             return 0
         set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="pending", review_round=1,
                   review_repair_used="yes", review_commit=new_sha, candidate_commit=new_sha,
                   review_summary=summary, worker_container="", review_container="", review_raw="",
-                  review_observed_status="")
+                  review_observed_status="", review_repair_resume_workspace="")
         return 0
     if state == "approved":
         if _head(trusted) != commit or metadata.get("reviewed_commit") != commit:
