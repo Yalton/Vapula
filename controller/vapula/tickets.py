@@ -31,7 +31,7 @@ def sync(store, gitea_token=""):
             # A repo bead run has no issue number; its bead id labels it instead.
             title = f"{entry['source_bead']} {title}".strip()
         try:
-            store.upsert_ticket(thread_id, contact_tier=entry["tier"], repo=entry["repo"],
+            store.upsert_ticket(thread_id, contact_tier=entry["tier"], contact_id=entry.get("agent_id"), repo=entry["repo"],
                                 title=title, issue=entry.get("issue"),
                                 container=entry["container"], started_at=entry["started_at"],
                                 stopped_at=entry.get("stopped_at"))
@@ -110,3 +110,13 @@ def prune(days=7):
 
 def ticket_tiers(contact):
     return {contact.tier} if "tickets" in contact.modes and contact.provider is None else set()
+
+
+def ticket_contact(row, contacts):
+    """Resolve a scanner ticket's recorded agent, with tier fallback for legacy runs only."""
+    contact_id = row.get("contact")
+    if contact_id:
+        return next((contact.id for contact in contacts if contact.id == contact_id), None)
+    listing = [contact for contact in contacts if row.get("tier") in ticket_tiers(contact)]
+    listing.sort(key=lambda contact: bool(getattr(contact, "archived", False)))
+    return listing[0].id if listing else None

@@ -222,18 +222,24 @@ class TicketLinkTests(unittest.TestCase):
     def test_newest_ticket_per_bead_with_the_contact_that_lists_it(self):
         contacts = (Contact("local", "Local", "local", None, ("tickets",)),
                     Contact("frontier", "Frontier", "frontier", None, ("tickets",)),
-                    Contact("claude", "Claude", "frontier", "claude", ("direct",)))
+                    Contact("claude", "Claude", "frontier", "claude", ("direct",)),
+                    Contact("codex", "Vector", "frontier", "codex", ("direct",), archived=True))
         threads = [  # newest first, as the store returns them
-            {"id": "t-c3", "title": "p-1.1 Again", "tier": "frontier", "state": "running"},
+            {"id": "t-c3", "title": "p-1.1 Again", "contact": "codex", "tier": "frontier", "state": "running"},
             {"id": "t-c2", "title": "p-1.1 First go", "tier": "local", "state": "finished"},
             {"id": "t-c1", "title": "p-1.10 Other", "tier": "local", "state": "finished"},
             {"id": "t-c0", "title": "Fix #4", "tier": "local", "state": "finished"},
             {"id": "t-c9", "title": "p-1.2 Nobody lists", "tier": "gpu", "state": "running"},
+            {"id": "t-c8", "title": "p-1.3 Unknown agent", "contact": "deleted", "tier": "frontier",
+             "state": "finished"},
+            {"id": "t-c7", "title": "p-1.4 Legacy", "tier": "frontier", "state": "finished"},
         ]
         links = projects.ticket_links(threads, contacts)
-        self.assertEqual(links["p-1.1"], {"thread_id": "t-c3", "contact": "frontier", "state": "running"})
+        self.assertEqual(links["p-1.1"], {"thread_id": "t-c3", "contact": "codex", "state": "running"})
         self.assertEqual(links["p-1.10"]["thread_id"], "t-c1")
         self.assertIsNone(links["p-1.2"]["contact"])
+        self.assertIsNone(links["p-1.3"]["contact"])
+        self.assertEqual(links["p-1.4"]["contact"], "frontier")
         self.assertNotIn("Fix", links)
 
 

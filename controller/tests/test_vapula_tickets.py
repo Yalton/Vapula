@@ -46,6 +46,26 @@ class TicketTests(unittest.TestCase):
         self.assertIsNone(thread["issue"])
         self.assertEqual(thread["title"], "vap-1 Fix it")
 
+    def test_sync_backfills_finished_ticket_agent_without_losing_events(self):
+        entry = dict(ENTRY, stopped_at="2026-10-02T01:00:00+00:00", agent_id="codex")
+        self.store.upsert_ticket("t-fleet-worker-1", contact_tier="frontier", repo="o/r",
+                                 title="Fix it", issue=3, container="fleet-worker-1",
+                                 started_at=entry["started_at"], stopped_at=entry["stopped_at"])
+        self.store.add_events("t-fleet-worker-1", [{"id": "existing", "type": "fleet.say",
+                                                    "timestamp": entry["started_at"], "text": "Earlier work"}])
+        before = self.store.thread("t-fleet-worker-1")
+        with patch("fleet.view_registry.load", return_value={entry["container"]: entry}):
+            tickets.sync(self.store)
+            after = self.store.thread("t-fleet-worker-1")
+            self.assertEqual(after["contact"], "codex")
+            self.assertGreater(after["version"], before["version"])
+            self.assertEqual(after["created_at"], before["created_at"])
+            self.assertEqual(len(self.store.events("t-fleet-worker-1")), 1)
+            tickets.sync(self.store)
+        self.assertEqual(self.store.thread("t-fleet-worker-1")["version"], after["version"])
+        self.assertEqual([r["id"] for r in self.store.threads_for("codex", set())], ["t-fleet-worker-1"])
+        self.assertEqual(self.store.threads_for("frontier", {"frontier"}), [])
+
     def test_malformed_entries_are_skipped(self):
         with patch("fleet.view_registry.load", return_value={"x": {"container": "x"}, "y": "junk"}):
             self.assertEqual(tickets.sync(self.store), [])
