@@ -6932,6 +6932,37 @@ class RetainedUsagePauseTests(unittest.TestCase):
         self.assertEqual(m.set_labels.call_args.args, ("fleet-9", ["tier:frontier", "agent:claude"]))
         m.reopen.assert_not_called()
 
+    def test_a_due_review_retries_the_same_verified_commit_on_its_pinned_agent(self):
+        used = {"codex": {"five_hour": 5, "seven_day": 30}}
+        due = retained_usage_wait("review", agent="codex",
+                                  usage_wait_until=scan._usage_iso(NOW - 1),
+                                  usage_wait_noted="x", review_state="review-running",
+                                  review_observed_status="ERROR", review_commit="verified-head",
+                                  review_workspace="/retained/candidate")
+        m = self.wake([due], used)
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["phase"], scan.PHASE_PUBLICATION_REVIEW)
+        self.assertEqual(written["review_state"], "pending")
+        self.assertEqual(written["review_observed_status"], "")
+        self.assertNotIn("review_commit", written)
+        self.assertEqual(due["metadata"]["review_commit"], "verified-head")
+        self.assertEqual(m.set_labels.call_args.args,
+                         ("fleet-9", ["tier:frontier", "agent:codex"]))
+        m.reopen.assert_not_called()
+
+    def test_an_auto_review_waits_for_its_actual_provider_even_if_another_is_free(self):
+        used = {"codex": {"five_hour": 100, "seven_day": 30,
+                           "resets_at": {"five_hour": NOW + 3600}},
+                "claude": {"five_hour": 5, "seven_day": 30}}
+        due = retained_usage_wait("review", agent=None, usage_wait_provider="codex",
+                                  usage_wait_until=scan._usage_iso(NOW - 1),
+                                  review_state="review-running")
+        m = self.wake([due], used)
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["usage_wait_until"], scan._usage_iso(NOW + 3600))
+        self.assertNotIn("phase", written)
+        m.set_labels.assert_not_called()
+
     def test_a_due_ci_fix_replays_its_refund_then_resumes_as_a_ci_fix(self):
         used = {"claude": {"five_hour": 5, "seven_day": 30}}
         due = retained_usage_wait("ci", usage_wait_until=scan._usage_iso(NOW - 1), usage_wait_noted="x",
@@ -10060,6 +10091,94 @@ class ScannerLifecycleProofTests(unittest.TestCase):
 
 
 class ScannerPublicationReviewTests(unittest.TestCase):
+    def test_parked_review_waits_while_another_maintenance_worker_owns_the_repo(self):
+        bead = {"id": "parked-review", "status": "in_progress", "labels": [],
+                "metadata": {"repo": "o/r", "maintenance_issue": "yes",
+                             "phase": scan.PHASE_PUBLICATION_REVIEW,
+                             "review_state": "pending", "review_tier": "codex",
+                             "capacity_wait_reason": "resuming after a codex usage limit"}}
+        competing = {"id": "other-maintenance", "status": "in_progress",
+                     "metadata": {"repo": "o/r", "maintenance_issue": "yes",
+                                  "phase": scan.PHASE_RUNNING}}
+        with patch.object(scan.beads, "list_all", return_value=[bead, competing]), \
+                patch.object(scan, "start_isolated") as launch:
+            self.assertEqual(scan._start_publication_worker(
+                bead, "token", "review", "prompt", 1,
+                {"codex": {"five_hour": 5, "seven_day": 30}}), 0)
+        launch.assert_not_called()
+
+    def test_fallback_review_uses_its_provider_for_quota_wait(self):
+        metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW,
+                    "review_state": "review-running", "review_tier": "antigravity",
+                    "review_workspace": "/retained/candidate",
+                    "review_commit": "verified-head", "review_worker_workspace": "/retained/reviewer",
+                    "review_container": "reviewer", "review_endpoint": "http://e",
+                    "review_key": "k", "review_conversation": "c",
+                    "review_runtime": scan.isolation.OPENCODE}
+        bead = {"id": "fallback-review", "status": "in_progress", "metadata": metadata}
+        with patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
+                patch.object(scan, "worker_usage_limited", return_value=True), \
+                patch.object(scan.publication_review, "verdict_text", return_value=""), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan, "pause_retained_for_usage") as pause:
+            scan.advance_publication_review(bead, "token")
+        pause.assert_called_once_with(bead, "codex", "review", "token")
+        self.assertEqual(scan.reviewer_provider(
+            {"review_tier": "antigravity"},
+            scan.isolation.Worker("reviewer", "http://e", "k", "c",
+                                  scan.isolation.CLAUDE_CODE)), "claude")
+
+    def test_review_quota_pause_replays_after_worker_was_stopped(self):
+        metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW,
+                    "review_state": "review-running", "review_tier": "codex",
+                    "usage_limited": "codex", "review_observed_status": "ERROR",
+                    "review_workspace": "/retained/candidate", "review_commit": "verified-head",
+                    "review_worker_workspace": "/retained/reviewer",
+                    "review_container": "reviewer", "review_endpoint": "http://e",
+                    "review_key": "k", "review_conversation": "c",
+                    "review_runtime": scan.isolation.OPENCODE}
+        bead = {"id": "replay-review", "status": "in_progress", "metadata": metadata}
+        with patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "worker_usage_limited") as inspect_events, \
+                patch.object(scan.publication_review, "verdict_text", return_value=""), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan, "pause_retained_for_usage") as pause:
+            scan.advance_publication_review(bead, "token")
+        inspect_events.assert_not_called()
+        pause.assert_called_once_with(bead, "codex", "review", "token")
+
+    def test_reviewer_usage_limit_parks_verified_candidate_without_failed_review(self):
+        metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW,
+                    "review_state": "review-running", "review_tier": "codex",
+                    "review_workspace": "/retained/candidate", "review_commit": "verified-head",
+                    "review_worker_workspace": "/retained/reviewer",
+                    "review_container": "reviewer", "review_endpoint": "http://e",
+                    "review_key": "k", "review_conversation": "c",
+                    "review_runtime": scan.isolation.OPENCODE}
+        bead = {"id": "fleet-review-limit", "status": "in_progress",
+                "labels": ["agent:codex"], "metadata": metadata}
+        writes = []
+        def save(_bead_id, **fields):
+            writes.append(fields.copy())
+            metadata.update(fields)
+        with patch.object(scan.beads, "set_metadata", side_effect=save), \
+                patch.object(scan.beads, "set_labels") as labels, \
+                patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
+                patch.object(scan, "worker_usage_limited", return_value=True), \
+                patch.object(scan.publication_review, "verdict_text", return_value=""), \
+                patch.object(scan, "stop_and_revoke") as stop, \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            scan.advance_publication_review(bead, "token")
+        self.assertEqual(metadata["phase"], scan.PHASE_USAGE_WAIT)
+        self.assertEqual(metadata["usage_wait_kind"], "review")
+        self.assertEqual(metadata["usage_wait_provider"], "codex")
+        self.assertEqual(metadata["review_commit"], "verified-head")
+        self.assertTrue(any(write.get("usage_limited") == "codex" for write in writes))
+        labels.assert_called_once()
+        stop.assert_called_once()
+        stuck.assert_not_called()
+
     def test_retained_builder_review_keeps_its_escalated_tier(self):
         worker = scan.isolation.Worker("worker", "http://e", "k", "c",
                                        scan.isolation.OPENCODE)

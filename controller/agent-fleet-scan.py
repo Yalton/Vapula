@@ -120,7 +120,8 @@ PHASE_AWAITING_CI = "awaiting-ci"
 PHASE_STUCK = "stuck"
 # Retained-repair phases with no worker running. A bead here that is waiting
 # for provider usage (capacity_wait_reason) is parked, not busy (vap-lqtc).
-CAPACITY_PARKED_PHASES = {"verification-failed", "ci-failed", PHASE_CI_RESUME}
+CAPACITY_PARKED_PHASES = {"verification-failed", "ci-failed", PHASE_CI_RESUME,
+                          PHASE_PUBLICATION_REVIEW}
 # publication_state once the completion PR merged. Written before any close, so
 # a failed close can never read as a dead worker to requeue (vap-uyy).
 PUBLICATION_MERGED = "merged"
@@ -1373,8 +1374,9 @@ def finish_usage_pause(bead):
 # the retained checkout, which stays on this host as it does between any two
 # repairs, so nothing is pushed. A CI fix's attempt marker is refunded; its
 # partial edits are dropped, since the next fix starts from the pull request head.
-RETAINED_USAGE_KINDS = ("repair", "ci")
-RETAINED_USAGE_RESUME = {"repair": "verification-failed", "ci": PHASE_CI_RESUME}
+RETAINED_USAGE_KINDS = ("repair", "ci", "review")
+RETAINED_USAGE_RESUME = {"repair": "verification-failed", "ci": PHASE_CI_RESUME,
+                         "review": PHASE_PUBLICATION_REVIEW}
 
 
 def retained_usage_wait(bead):
@@ -1725,7 +1727,10 @@ def _wake_usage_wait(bead, used, token, now):
                 beads.set_metadata(bead["id"], usage_wip_ref="")
                 metadata["usage_wip_ref"] = ""
     run = metadata.get("usage_wait_provider")
-    providers = usage_wait_providers(bead)
+    # A read-only reviewer already selected a provider. Waiting for a different
+    # account would relaunch the refused provider before its five-hour reset.
+    providers = ((metadata["usage_wait_provider"],) if kind == "review"
+                 else usage_wait_providers(bead))
     pinned = pinned_agent_id(bead)
     agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
     gate = agent_gate(agent, bead) if agent is not None else None  # as launch_tier
@@ -1755,7 +1760,9 @@ def _wake_usage_wait(bead, used, token, now):
         # A retained run goes back to the phase that launches it again, in this
         # same write, parked so it waits for its repository's maintenance turn.
         resume = ({"phase": RETAINED_USAGE_RESUME[kind], "usage_wait_kind": "",
-                   "capacity_wait_reason": f"resuming after a {run} usage limit"} if kind else {})
+                   "capacity_wait_reason": f"resuming after a {run} usage limit",
+                   **({"review_state": "pending", "review_observed_status": "", "review_raw": ""}
+                      if kind == "review" else {})} if kind else {})
         beads.set_labels(bead["id"], with_usage_labels(
             bead, [label for label in bead.get("labels") or [] if label != USAGE_WAIT_LABEL], now=now))
         beads.set_metadata(bead["id"], usage_wait_until="", usage_wait_noted="", **avoid, **resume)
@@ -1785,7 +1792,9 @@ def note_usage_wait(bead, stamp):
     database, source_id = source
     ref, sha = metadata.get("usage_wip_ref"), metadata.get("usage_wip_sha")
     kind = metadata.get("usage_wait_kind")
-    saved = ("The repair's work so far stays in the retained checkout on the fleet host, "
+    saved = ("The verified candidate stays in its retained checkout; a fresh reviewer will "
+             "review the same commit after the reset." if kind == "review" else
+             "The repair's work so far stays in the retained checkout on the fleet host, "
              "and the repair continues there; it is not counted as a failed attempt." if kind == "repair" else
              "The CI fix is not counted as an attempt; it starts again from the pull request branch, "
              "which holds the published work." if kind == "ci" else
@@ -7394,9 +7403,22 @@ def _publication_worker(metadata, kind):
     return isolation.Worker(*fields)
 
 
+def reviewer_provider(metadata, worker):
+    """The reviewer's provider, including reviews launched before it was recorded."""
+    if metadata.get("review_provider"):
+        return metadata["review_provider"]
+    tier = metadata.get("review_tier") or "local"
+    if tier in fleet_settings.NO_READ_ONLY_PROVIDERS:
+        return ("claude" if worker.runtime == isolation.CLAUDE_CODE else
+                "codex" if worker.runtime == isolation.OPENCODE else tier)
+    return tier
+
+
 def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
     metadata = bead.get("metadata") or {}
     if max_spawn <= 0:
+        return 0
+    if parked_turn_taken(bead):
         return 0
     tier = metadata.get("review_tier") or "local"
     if tier == "frontier":
@@ -7436,7 +7458,9 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
     prefix = "review" if kind == "review" else "review_repair"
     def on_worker(name):
         set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state=f"{kind}-preparing",
-                  review_container=name, worker_container=name)
+                  review_container=name, worker_container=name,
+                  capacity_wait_reason="",
+                  **({"review_provider": tier} if kind == "review" else {}))
     try:
         worker = start_isolated(str(workspace), prompt, tier,
                                 project_settings(metadata["repo"], token),
@@ -7451,6 +7475,7 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
         return 0  # a recorded preparing phase is reconciled before another launch
     set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state=f"{kind}-running",
               review_worker_workspace=str(workspace), worker_container=worker.container,
+              **({"review_provider": tier} if kind == "review" else {}),
               **{f"{prefix}_{name}": value for name, value in zip(
                   ("container", "endpoint", "key", "conversation", "runtime"),
                   (worker.container, worker.endpoint, worker.key, worker.conversation, worker.runtime))},
@@ -7508,9 +7533,16 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
         if not status:
             return 0
         raw = publication_review.verdict_text(metadata["review_worker_workspace"])
+        limited = (metadata.get("usage_limited") or
+                   (reviewer_provider(metadata, worker) if status != "FINISHED"
+                    and worker_usage_limited(worker) else ""))
         beads.set_metadata(bead["id"], review_observed_status=status,
-                           **({"review_raw": raw} if raw else {}))
+                           **({"review_raw": raw} if raw else {}),
+                           **({"usage_limited": limited} if limited else {}))
         stop_and_revoke(bead, worker, status=status)
+        if limited in usage.PROVIDERS:
+            pause_retained_for_usage(bead, limited, "review", token)
+            return 0
         if status != "FINISHED":
             mark_repair_stuck(bead, token, f"reviewer ended with {status}")
             return 0
