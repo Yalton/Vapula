@@ -7441,7 +7441,10 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
             return 0
         reviewer_bead = dict(bead, labels=[label for label in bead.get("labels") or ()
                                            if not server_beads.agent_label([label])])
-    if tier in usage.PROVIDERS and not usage.available(tier, (used or {}).get(tier)):
+    pin = pinned_agent_id(reviewer_bead)
+    agent = FLEET_SETTINGS.agent(pin) if pin and FLEET_SETTINGS is not None else None
+    threshold = agent_gate(agent, reviewer_bead) if agent is not None else None
+    if tier in usage.PROVIDERS and not usage.available(tier, (used or {}).get(tier), threshold):
         beads.set_metadata(bead["id"], review_wait=f"waiting for {tier} review usage")
         return 0
     if wait_for_ticket_agent(reviewer_bead, tier):
