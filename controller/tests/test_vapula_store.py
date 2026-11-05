@@ -247,6 +247,24 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
                                  issue=3, container="fleet-worker-1", started_at="s", stopped_at="e")
         self.assertEqual(self.store.thread("t-fleet-worker-1")["state"], "finished")
 
+    def test_ticket_identity_survives_missing_same_run_identity_but_not_container_reuse(self):
+        args = dict(contact_tier="frontier", repo="yalt/lab", title="Fix", issue=3,
+                    container="fleet-worker-1", stopped_at=None)
+        self.store.upsert_ticket("t-fleet-worker-1", started_at="first", contact_id="codex", **args)
+        first = self.store.thread("t-fleet-worker-1")
+        self.assertFalse(self.store.upsert_ticket("t-fleet-worker-1", started_at="first", **args))
+        self.assertEqual(self.store.thread("t-fleet-worker-1")["contact"], "codex")
+        self.assertEqual(self.store.thread("t-fleet-worker-1")["version"], first["version"])
+        self.assertTrue(self.store.upsert_ticket("t-fleet-worker-1", started_at="second", **args))
+        self.assertIsNone(self.store.thread("t-fleet-worker-1")["contact"])
+
+    def test_unknown_ticket_identity_does_not_fall_back_to_tier_contact(self):
+        self.store.upsert_ticket("t-unknown", contact_tier="frontier", contact_id="removed-agent",
+                                 repo="yalt/lab", title="Fix", issue=3, container="worker-1",
+                                 started_at="first", stopped_at=None)
+        self.assertEqual(self.store.threads_for("frontier", {"frontier"}), [])
+        self.assertEqual([r["id"] for r in self.store.threads_for("removed-agent", set())], ["t-unknown"])
+
     def test_changes_since_tracks_versions(self):
         tid = self.store.create_direct("local", "yalt/lab", "x")
         mark = self.store.thread(tid)["version"]

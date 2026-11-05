@@ -1182,8 +1182,7 @@ class App(job_api.JobApiRoutes):
                 row = self.store.ticket_for(item["repo"], item["issue"])
                 if row is not None:
                     item["thread"] = row["id"]
-                    item["contact"] = next((c.id for c in sorted(self.cfg.all_contacts, key=lambda c: c.archived)
-                                            if row.get("tier") in tickets.ticket_tiers(c)), None)
+                    item["contact"] = tickets.ticket_contact(row, self.cfg.all_contacts)
             result.append(item)
         return self._json(200, result)
 

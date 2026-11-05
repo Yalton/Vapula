@@ -99,9 +99,7 @@ def ticket_links(threads, contacts):
         found = TICKET_BEAD.match(row.get("title") or "")
         if row.get("issue") is not None or not found or found.group(1) in links:
             continue
-        listing = [c for c in contacts if row.get("tier") in tickets.ticket_tiers(c)]
-        listing.sort(key=lambda c: bool(getattr(c, "archived", False)))
-        links[found.group(1)] = {"thread_id": row["id"], "contact": listing[0].id if listing else None,
+        links[found.group(1)] = {"thread_id": row["id"], "contact": tickets.ticket_contact(row, contacts),
                                  "state": row.get("state")}
     return links
 

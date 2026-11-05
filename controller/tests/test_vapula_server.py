@@ -11,12 +11,13 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import broker_client, view_registry
-from vapula import capacity, config, server
+from vapula import capacity, config, server, tickets
 from vapula.config import Config, Contact
 from vapula.store import Store
 
@@ -1326,6 +1327,33 @@ class ProjectsApiTests(unittest.TestCase):
                                                     "state": "running"})
         self.assertIsNone(beads["w-1.2"]["ticket"])  # another repository's run
         self.assertEqual([item["id"] for item in view["needs_owner"]], ["w-1.2"])
+
+    def test_codex_registry_tickets_route_to_vector_in_lists_projects_and_alerts(self):
+        self.cfg = replace(self.cfg, contacts=(*self.cfg.contacts,
+                           Contact("codex", "Vector", "frontier", "codex", ("direct", "tickets"))))
+        self.app.cfg = self.cfg
+        stamp = "2026-11-02T09:00:00Z"
+        base = {"endpoint": "http://e", "key": "k", "conversation": "c", "tier": "frontier",
+                "repo": "o/r", "started_at": stamp, "stopped_at": stamp, "agent_id": "codex"}
+        bead = {**base, "container": "fleet-bead", "title": "Lexer", "issue": None,
+                "source_bead": "w-1.1"}
+        issue = {**base, "container": "fleet-issue", "title": "Fix", "issue": 12}
+        with patch("fleet.view_registry.load", return_value={"fleet-bead": bead, "fleet-issue": issue}):
+            tickets.sync(self.store)
+        self.assertEqual({t["id"] for t in self.json("GET", "/api/contacts/codex/threads")[1]},
+                         {"t-fleet-bead", "t-fleet-issue"})
+        self.assertEqual(self.json("GET", "/api/contacts/frontier/threads"), (200, []))
+
+        self.engine.git.settings.return_value = {"beads": {"database": "watch"}}
+        with patch("vapula.server.server_beads.run_existing_json", return_value=self.ROWS):
+            status, body = self.json("GET", "/api/projects/repo?repo=o/r")
+        self.assertEqual(status, 200)
+        linked = next(item for item in body["view"]["beads"] if item["id"] == "w-1.1")
+        self.assertEqual(linked["ticket"], {"thread_id": "t-fleet-bead", "contact": "codex",
+                                            "state": "finished"})
+
+        view_registry.record_alert("Could not publish o/r#12: push rejected", at=stamp)
+        self.assertEqual(self.json("GET", "/api/alerts")[1][0]["contact"], "codex")
 
     def test_repository_without_a_beads_database_gets_enrollment_steps(self):
         for settings in ({}, {"beads": None}, None):

@@ -1002,8 +1002,8 @@ class Store:
         return rows[0] if rows else None
 
     def upsert_ticket(self, thread_id, *, contact_tier, repo, title, issue, container,
-                      started_at, stopped_at):
-        """Mirror one scanner worker; True when the thread was created or changed state."""
+                      started_at, stopped_at, contact_id=None):
+        """Mirror one scanner worker; update existing runs when their agent becomes known."""
         state = "finished" if stopped_at else "running"
         with closing(self._connect()) as db, db:
             # The owner deleted this run; the registry keeps it for days, so it must not come back.
@@ -1011,17 +1011,25 @@ class Store:
             if db.execute("SELECT 1 FROM deleted_tickets WHERE thread_id = ? AND started_at = ?",
                           (thread_id, started_at)).fetchone():
                 return False
-            current = db.execute("SELECT state FROM threads WHERE id = ?", (thread_id,)).fetchone()
-            if current and current["state"] == state:
+            current = db.execute("SELECT state, contact, created_at FROM threads WHERE id = ?",
+                                 (thread_id,)).fetchone()
+            contact_id = contact_id if isinstance(contact_id, str) and contact_id else None
+            # A same-run registry entry with no identity must not erase a known agent.
+            # A reused container name starts a new run and must not inherit it.
+            if current and current["created_at"] == started_at and contact_id is None:
+                contact_id = current["contact"] or None
+            if (current and current["state"] == state and current["contact"] == contact_id
+                    and current["created_at"] == started_at):
                 return False
             v = self._bump(db)
-            db.execute("INSERT INTO threads (id, kind, tier, repo, title, issue, container, state,"
-                       " created_at, updated_at, version) VALUES (?, 'ticket', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            db.execute("INSERT INTO threads (id, kind, contact, tier, repo, title, issue, container, state,"
+                       " created_at, updated_at, version) VALUES (?, 'ticket', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                        # A container name can run again; created_at is the current run's start,
                        # which is what a deleted run's tombstone records.
-                       " ON CONFLICT(id) DO UPDATE SET state = excluded.state, created_at = excluded.created_at,"
+                       " ON CONFLICT(id) DO UPDATE SET contact = excluded.contact, state = excluded.state,"
+                       " created_at = excluded.created_at,"
                        " updated_at = excluded.updated_at, version = excluded.version",
-                       (thread_id, contact_tier, repo, title, issue, container, state,
+                       (thread_id, contact_id, contact_tier, repo, title, issue, container, state,
                         started_at, stopped_at or started_at, v))
         return True
 
@@ -1298,7 +1306,7 @@ class Store:
 
     def ticket_threads(self, repo):
         """*repo*'s scanner runs (ticket threads), newest first."""
-        return self._rows("SELECT id, title, issue, tier, state FROM threads WHERE kind = 'ticket' AND repo = ?"
+        return self._rows("SELECT id, title, issue, contact, tier, state FROM threads WHERE kind = 'ticket' AND repo = ?"
                           " ORDER BY created_at DESC, version DESC", (repo,))
 
     def ticket_for(self, repo, issue):
@@ -1311,8 +1319,9 @@ class Store:
         tiers = sorted(ticket_tiers)
         marks = ",".join("?" for _ in tiers) or "NULL"
         return self._rows(f"SELECT * FROM threads WHERE (kind = 'direct' AND contact = ?)"
-                          f" OR (kind = 'ticket' AND tier IN ({marks}))"
-                          f" ORDER BY updated_at DESC, version DESC", (contact_id, *tiers))
+                          f" OR (kind = 'ticket' AND (contact = ? OR"
+                          f" ((contact IS NULL OR contact = '') AND tier IN ({marks}))))"
+                          f" ORDER BY updated_at DESC, version DESC", (contact_id, contact_id, *tiers))
 
     def open_direct(self):
         return self._rows("SELECT * FROM threads WHERE kind = 'direct' AND state NOT IN"
