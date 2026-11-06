@@ -339,7 +339,7 @@ export const api = {
     `/api/projects/${encodeURIComponent(id)}/handoff`, { method: "POST", body: JSON.stringify({ agent }) }),
   /** Give one open, unclaimed bead under the project's epics to *agent*; null puts it back on its epic's agent. */
   pinProjectBead: (id: string, bead: string, agent: string | null) => call<{ project: Project; bead: string;
-    agent: string | null; before: string | null }>(
+    agent: string | null; before: string | null; retried: boolean }>(
     `/api/projects/${encodeURIComponent(id)}/beads/${encodeURIComponent(bead)}/agent`,
     { method: "POST", body: JSON.stringify({ agent }) }),
   maintenanceRepos: () => call<{ repos: Record<string, MaintainedRepo>; gitea_url: string }>("/api/maintenance/repos"),

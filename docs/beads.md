@@ -222,7 +222,7 @@ These files count only when the repository does not track them: a committed `.fl
 
 A pinned run ends when no ready bead is left that the agent can take; a usage pause is not an end.
 
-Two behaviours to expect. If a bead's tier is blocked (for example frontier over its usage gate), the scanner claims it and releases it again on every scan while it stays blocked; that is normal, not a stuck claim. To retry a bead the fleet gave up on, remove its `human` and `fleet:failed` labels (and reopen it if it is closed).
+Two behaviours to expect. If a bead's tier is blocked (for example frontier over its usage gate), the scanner claims it and releases it again on every scan while it stays blocked; that is normal, not a stuck claim. To retry a bead the fleet gave up on, remove its `human` and `fleet:failed` labels (and reopen it if it is closed). Under a running project, choosing an agent for it on the Projects page does the same in one step: Vapula removes both labels with the new `agent:` pin, so the fleet's next scan claims it afresh on that agent.
 
 ### Step 7 (owner): backups
 

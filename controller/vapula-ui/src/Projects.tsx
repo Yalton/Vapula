@@ -460,6 +460,7 @@ function BeadAgent({ project, bead, epicAgent, agents, agentName, onDone, onClos
   onDone: (p: Project) => void; onClose: () => void; onAuthLost: () => void;
 }) {
   const own = ownPin(bead);
+  const failed = bead.state === "failed";  // the fleet gave up on it: a choice here tries it again
   const [agent, setAgent] = useState(own ?? agents.find((c) => c.id !== bead.agent)?.id ?? agents[0]?.id ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -474,14 +475,16 @@ function BeadAgent({ project, bead, epicAgent, agents, agentName, onDone, onClos
     <p><span className="mr-1.5 font-mono text-xs text-violet-300">{bead.id}</span>{bead.title}</p>
     <p className="mt-0.5 text-xs text-slate-400">Now {own ? `pinned to ${agentName(own)}` : `on the epic's agent, ${agentName(epicAgent)}`}.
       {" "}Only this bead changes; the rest of the epic stays on {agentName(epicAgent)}. A hand-off of the project leaves this choice; a release stops it with the rest.</p>
+    {failed && <p data-testid="bead-retry" className="mt-1 text-xs text-amber-200">
+      The fleet gave up on this bead. Choosing an agent tries it again there, from a fresh start.</p>}
     <div className="mt-2 flex flex-wrap items-center gap-2">
       <select aria-label={`Agent for ${bead.id}`} value={agent} onChange={(e) => setAgent(e.target.value)}
         className="rounded-lg border border-white/10 bg-black/20 px-2 py-1.5 text-slate-100">
         {agents.map((c) => <option key={c.id} value={c.id}>{agentIdentity(c).name}</option>)}
       </select>
-      <button type="button" disabled={busy || !agent || agent === own} onClick={() => send(agent)}
+      <button type="button" disabled={busy || !agent || (agent === own && !failed)} onClick={() => send(agent)}
         className="rounded-xl bg-violet-400/25 px-3 py-1.5 font-medium text-violet-50 hover:bg-violet-400/35 disabled:opacity-50">
-        {busy ? "Saving…" : "Give it to this agent"}</button>
+        {busy ? "Saving…" : failed ? "Try it again on this agent" : "Give it to this agent"}</button>
       {own && <button type="button" disabled={busy} onClick={() => send(null)}
         className="rounded-xl bg-white/8 px-3 py-1.5 text-slate-100 hover:bg-white/12 disabled:opacity-50">Back to {agentName(epicAgent)}</button>}
       <button type="button" onClick={onClose} className="rounded-xl px-3 py-1.5 text-slate-300 hover:bg-white/5">Cancel</button>

@@ -609,7 +609,8 @@ class StartProjectTests(unittest.TestCase):
         with patch.object(projects.server_beads, "attached",
                           return_value=(lambda args, actor=None: writes.append((args, actor)),
                                         lambda args, actor=None: [record] if record else [])):
-            before = projects.pin_bead("watch", "w-1.1", agent)
+            before, retried = projects.pin_bead("watch", "w-1.1", agent)
+        self.assertFalse(retried)
         return before, writes
 
     def test_pin_bead_replaces_the_beads_own_agent_label_as_vapula(self):
@@ -622,6 +623,30 @@ class StartProjectTests(unittest.TestCase):
         self.assertEqual((before, writes), ("local", []))  # already there: nothing written
         before, writes = self.pin({"id": "w-1.1", "status": "blocked", "labels": ["agent:local"]}, None)
         self.assertEqual((before, writes[0][0]), ("local", ["update", "w-1.1", "--remove-label", "agent:local"]))
+
+    def test_a_failed_bead_given_to_an_agent_is_tried_again(self):
+        record = {"id": "w-1.1", "status": "open", "labels": ["fleet:failed", "human", "agent:codex", "size:l"]}
+        writes = []
+        with patch.object(projects.server_beads, "attached",
+                          return_value=(lambda args, actor=None: writes.append(args),
+                                        lambda args, actor=None: [record])):
+            self.assertEqual(projects.pin_bead("watch", "w-1.1", "local"), ("codex", True))
+        self.assertEqual(writes, [["update", "w-1.1", "--add-label", "agent:local", "--remove-label", "agent:codex",
+                                   "--remove-label", "fleet:failed", "--remove-label", "human"]])
+
+    def test_a_retried_bead_claimed_after_the_write_is_left_running(self):
+        shown = [{"id": "w-1.1", "status": "open", "labels": ["fleet:failed", "human"]},
+                 {"id": "w-1.1", "status": "in_progress", "assignee": "fleet", "labels": ["agent:local"]}]
+        writes = []
+        with patch.object(projects.server_beads, "attached",
+                          return_value=(lambda args, actor=None: writes.append(args),
+                                        lambda args, actor=None: [shown.pop(0)])):
+            self.assertEqual(projects.pin_bead("watch", "w-1.1", "local"), (None, True))
+        self.assertEqual(len(writes), 1)  # never undone: that claim is the retry
+
+    def test_a_bead_only_waiting_on_the_owner_keeps_its_human_label(self):
+        _, writes = self.pin({"id": "w-1.1", "status": "open", "labels": ["human"]}, "local")
+        self.assertEqual(writes[0][0], ["update", "w-1.1", "--add-label", "agent:local"])  # vap-kwlc decides these
 
     def test_a_claim_between_the_read_and_the_write_is_undone(self):
         shown = [{"id": "w-1.1", "status": "open", "labels": ["agent:codex"]},
