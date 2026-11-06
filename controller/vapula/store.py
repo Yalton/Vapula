@@ -1204,6 +1204,7 @@ class Store:
                  "plan_beads": json.loads(row["plan_beads_json"] or "{}"),
                  "plan_kept": json.loads(row["plan_kept_json"] or "[]"),
                  "plan_pending": bool(row["plan_pending"]), "approved": bool(row["approved"]),
+                 "bead_pins": json.loads(row["bead_pins_json"] or "{}"),
                  "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
 
     def project(self, project_id):
@@ -1274,6 +1275,34 @@ class Store:
                     db.execute("UPDATE project_epics SET replace_from = ? WHERE project_id = ? AND epic_id = ?",
                                (" ".join([*agents, old]), project_id, epic))
         return True
+
+    def set_project_bead_pin(self, project_id, bead_id, agent):
+        """Record that Vapula pinned *bead_id* to *agent* for a project, or with *agent* None that
+        its pin is off. Recorded while the project is active or releasing: a release that began
+        during the write reads it and holds the bead too. False when released or missing."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT bead_pins_json FROM projects WHERE id = ? AND state IN ('active', 'releasing')",
+                             (project_id,)).fetchone()
+            if row is None:
+                return False
+            pins = json.loads(row[0] or "{}")
+            if agent is None:
+                pins.pop(bead_id, None)
+            else:
+                pins[bead_id] = agent
+            db.execute("UPDATE projects SET bead_pins_json = ?, updated_at = ? WHERE id = ?",
+                       (json.dumps(pins, sort_keys=True), now(), project_id))
+            return True
+
+    def record_project_bead_pins_cleared(self, project_id, bead_ids):
+        """A release took Vapula's pins off *bead_ids*: they are no longer the project's."""
+        with closing(self._connect()) as db, db:
+            row = db.execute("SELECT bead_pins_json FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if row is None:
+                return
+            pins = {bead: agent for bead, agent in json.loads(row[0] or "{}").items() if bead not in bead_ids}
+            db.execute("UPDATE projects SET bead_pins_json = ? WHERE id = ?", (json.dumps(pins, sort_keys=True), project_id))
 
     def record_project_unheld(self, project_id, bead_ids):
         """fleet:held is off *bead_ids*, the held work under the project's epics: recorded,

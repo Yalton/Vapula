@@ -79,6 +79,25 @@ test("an open ticket replaces a provisional stop error with the controller resul
   await expect(page.getByText("Error: Worker stopped before its final events could be read.")).toHaveCount(0);
 });
 
+test("a run with only tool activity says so and shows the work open", async ({ page }) => {
+  const id = "t-fleet-worker-prompted";
+  const tool = (seq: number, command: string) => ({ seq, series: 0, bead_seq: 0, event: {
+    id: `tool-${seq}`, source: "agent", kind: "ActionEvent", timestamp: `2026-10-15T15:2${seq}:00Z`,
+    thought: [], thinking_blocks: [], tool_name: "terminal", tool_call_id: `call-${seq}`,
+    action: { kind: "TerminalAction", command, is_input: false, timeout: null, reset: false } } });
+  await page.route(`**/api/threads/${id}/events?*`, (route) => {
+    const after = Number(new URL(route.request().url()).searchParams.get("after") ?? 0);
+    return route.fulfill({ json: { items: after ? [] : [tool(1, "git diff"), tool(2, "pytest -q")], next: after || 2 } });
+  });
+  await page.route(`**/api/threads/${id}/stream?*`, (route) =>
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: ": idle\n\n" }));
+  await signIn(page);
+  await page.getByRole("button", { name: /#9 Add Public Holidays capability/ }).click();
+  await expect(page.getByTestId("activity-only")).toContainText("wrote no messages in this run");
+  await expect(page.locator("details.activity-group").last()).toHaveAttribute("open");
+  await expect(page.getByText("Ran pytest -q")).toBeVisible();
+});
+
 const NOW = Date.parse("2026-10-12T12:00:00Z");
 const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 

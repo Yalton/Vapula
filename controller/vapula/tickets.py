@@ -16,6 +16,7 @@ from vapula import worker_events
 
 REQUIRED = ("container", "endpoint", "key", "conversation", "tier", "repo", "started_at")
 DEAD_GRACE_SECONDS = 10
+REVIEW_TITLE = "Review: "  # after the bead id in a reviewer run's title
 _missing_since = {}
 
 
@@ -30,6 +31,10 @@ def sync(store, gitea_token=""):
         if entry.get("issue") is None and entry.get("source_bead"):
             # A repo bead run has no issue number; its bead id labels it instead.
             title = f"{entry['source_bead']} {title}".strip()
+            if entry.get("attempt") == "review":
+                # The read-only reviewer of the bead's candidate (vap-86bm): linked to the bead as its
+                # live run while it works, never in place of the run that built the candidate.
+                title = f"{entry['source_bead']} {REVIEW_TITLE}{entry.get('title') or ''}".strip()
         try:
             store.upsert_ticket(thread_id, contact_tier=entry["tier"], contact_id=entry.get("agent_id"), repo=entry["repo"],
                                 title=title, issue=entry.get("issue"),

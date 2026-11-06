@@ -307,6 +307,8 @@ class App(job_api.JobApiRoutes):
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/cancel", self._release_project),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/release", self._release_project),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/handoff", self._hand_off_project),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/beads/([A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9.]+)/agent",
+             self._pin_project_bead),
             ("PUT", r"/api/projects/(p-[0-9a-f]{12})/usage-gate", self._project_usage_gate),
             ("GET", r"/api/repositories/resolve", self._resolve_repository),
             ("POST", r"/api/repositories", self._create_repository),
@@ -1491,7 +1493,12 @@ class App(job_api.JobApiRoutes):
             self.project_beads.forget(row["database"])
             view = projects.repo_view(self.project_beads.rows(row["database"]))
             failed = projects.hold_beads(row["database"], projects.hold_targets(
-                view, row["epics"], row["agent"], previous=row["previous_agents"]))
+                view, row["epics"], row["agent"], previous=row["previous_agents"], bead_pins=row["bead_pins"]))
+            if not failed:
+                # The owner's per-bead pins made through the project come off with the project's own.
+                failed = projects.unpin_beads(row["database"], row["bead_pins"])
+                if not failed:
+                    self.store.record_project_bead_pins_cleared(project_id, list(row["bead_pins"]))
             if failed:
                 result = {"failed": failed, "wrote": {}}
             else:
@@ -1763,6 +1770,60 @@ class App(job_api.JobApiRoutes):
             return self._json(409, {"error": "Only a running project can be handed off."})
         self._queue_project_labels(project_id)
         return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
+
+    def _pin_project_bead(self, project_id, bead_id, payload=None, query=None):
+        """Give one bead under an active project's epics to an agent (vap-54fm): Vapula writes
+        agent:<id> on that bead alone and records it on the project, so a release holds it and
+        takes the pin off. agent null takes the bead's own pin off: it follows its epic again.
+        A hand-off of the project moves the epic pins only; this pin stays. 409 for a bead
+        that is running, claimed, closed, held, a team's or an epic, or a project not active."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        body = payload if isinstance(payload, dict) else {}
+        if "agent" not in body:
+            raise BadInput("agent", "agent is required: an agent id, or null for the epic's agent.")
+        agent_id = None
+        if body["agent"] is not None:
+            try:
+                agent_id = projects.check_agent(fleet_settings.current(self.settings_path), body["agent"]).id
+            except projects.StartRefused as exc:
+                raise BadInput(exc.field, exc.message)
+        with self._project_lock(project_id):
+            row = self.store.project(project_id)
+            if row["state"] != "active":
+                return self._json(409, {"error": "Only a running project's beads can be given to an agent."})
+            state, view = self._project_run(row)
+            if view is None:
+                return self._json(503, {"error": "The shared beads server could not be read; nothing was changed."})
+            item = next((b for b in view["beads"] if b["id"] == bead_id), None)
+            if item is None or item["id"] == item["epic"]:
+                return self._json(409, {"error": f"{bead_id} is not a bead under this project's epics."})
+            ours = bead_id in row["bead_pins"]
+            try:
+                before = projects.pin_bead(row["database"], bead_id, agent_id)
+            except projects.StartRefused as exc:
+                return self._json(409, {"error": exc.message, "field": exc.field})
+            except Exception as exc:  # noqa: BLE001 - the write may still have landed: read back what it did
+                print(f"vapula: project {project_id}: pin of {bead_id} failed ({exc})", file=sys.stderr)
+                try:
+                    landed = projects.own_agent(row["database"], bead_id) == agent_id
+                except Exception:  # noqa: BLE001 - unknown: recorded so a release still holds and clears it
+                    landed = agent_id is not None
+                if landed and agent_id is not None:
+                    self.store.set_project_bead_pin(project_id, bead_id, agent_id)
+                return self._json(502, {"error": projects._failure(exc)})
+            finally:
+                self.project_beads.forget(row["database"])
+            # The owner's own label already naming this agent is left as theirs: nothing was written.
+            if before != agent_id or ours:
+                self.store.set_project_bead_pin(project_id, bead_id, agent_id)
+            if self.store.project(project_id)["state"] != "active":
+                return self._json(409, {"error": "The project was released meanwhile; this bead is held with the rest of its work."})
+        print(f"vapula: project {project_id}: {bead_id} pinned to {agent_id or 'its epic'} (was {before or 'its epic'})",
+              file=sys.stderr)
+        return self._json(200, {"project": self._project_reply(self.store.project(project_id)),
+                                "bead": bead_id, "agent": agent_id, "before": before})
 
     def _resolve_repository(self, payload=None, query=None):
         values = (query or {}).get("q") or []

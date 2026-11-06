@@ -5658,6 +5658,41 @@ def mirror(status="in_progress", **metadata):
                          "issue_title": "Add X", **metadata}}
 
 
+class SourcePhaseMirrorTests(unittest.TestCase):
+    """The queue phase copied onto the source bead for the Projects page (vap-86bm)."""
+
+    def run_pass(self, rows, fail=False):
+        with patch.object(scan.beads, "set_metadata") as queue_set, \
+                patch.object(scan.server_beads, "set_metadata",
+                             side_effect=RuntimeError("bd down") if fail else None) as source_set, \
+                patch("builtins.print"):
+            written = scan.mirror_source_phases(rows)
+        return written, source_set, queue_set
+
+    def test_a_changed_phase_is_copied_once_with_its_review_step(self):
+        review = mirror(phase="publication-review", review_state="review-running", phase_started_at="2026-11-06T19:00:00Z")
+        written, source_set, queue_set = self.run_pass([review])
+        self.assertEqual(written, 1)
+        source_set.assert_called_once_with("vap", "vap-1", fleet_phase="publication-review:review-running",
+                                           fleet_phase_at="2026-11-06T19:00:00Z")
+        queue_set.assert_called_once_with("fleet-9", phase_mirrored="publication-review:review-running")
+        copied = mirror(phase="publication-review", review_state="review-running",
+                        phase_mirrored="publication-review:review-running")
+        self.assertEqual(self.run_pass([copied])[0], 0)
+
+    def test_issues_closed_beads_and_empty_phases_are_skipped(self):
+        issue = {"id": "fleet-1", "status": "open", "metadata": {"repo": "o/r", "issue": 3, "phase": "running"}}
+        closed = mirror(status="closed", phase="running")
+        written, source_set, _ = self.run_pass([issue, closed, mirror()])
+        self.assertEqual(written, 0)
+        source_set.assert_not_called()
+
+    def test_a_failed_copy_is_retried_next_scan(self):
+        written, _, queue_set = self.run_pass([mirror(phase="awaiting-ci")], fail=True)
+        self.assertEqual(written, 0)
+        queue_set.assert_not_called()
+
+
 class BeadWorkerTests(unittest.TestCase):
     SETTINGS = {"verify_command": "python -m pytest -q", "broker_budget": 1000,
                 "broker_deadline_seconds": 60, "integration_branch": "integration",

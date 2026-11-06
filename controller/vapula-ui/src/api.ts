@@ -27,21 +27,29 @@ export type RepoBeads = {
   repository: string; state: string; counts: RepoBeadCounts; ready: RepoBead[]; inProgress: RepoBead[]; databases?: string[];
 };
 /** One bead of a project lane (GET /api/projects/repo). state drives its colour. */
-export type ProjectBeadState = "epic" | "done" | "in-progress" | "usage-wait" | "needs-owner" | "failed"
+/** in-progress: a worker of it is live now; between-runs: claimed, but none is (the scanner's next pass moves it on). */
+export type ProjectBeadState = "epic" | "done" | "in-progress" | "between-runs" | "usage-wait" | "needs-owner" | "failed"
   | "blocked" | "deferred" | "ready" | "held" | "planned";
 export type ProjectBead = {
   id: string; title: string; status: string; issue_type: string; priority: number | null; assignee: string | null;
   labels: string[]; parent: string | null; epic: string; depends_on: string[];
   /** The agent its nearest agent:<id> pin names; a team:<name> pin sets team instead. */
   agent: string | null; team: string | null; state: ProjectBeadState; assumed: boolean;
+  /** Its newest worker session is live now. */
+  live?: boolean;
+  /** While claimed: the fleet scanner's phase ("verifying", "awaiting-ci", "publication-review:review-running", ...)
+   * and when it began, as the scanner last copied them onto the bead. */
+  phase?: string | null; phase_at?: string | null;
   usage_wait_until: string | null; usage_wait_provider: string | null;
   /** held (fleet:held, from a project release): the branch the fleet pushed its work to, once pushed. */
   released_branch: string | null;
   /** The newest scanner run of this bead, and the agent whose list shows it. */
-  ticket: { thread_id: string; contact: string | null; state: string } | null;
+  ticket: { thread_id: string; contact: string | null; state: string;
+    /** Its newest run whose worker is live now, a reviewer's included. */
+    live?: { thread_id: string; contact: string | null } | null } | null;
 };
 /** needs-owner: nothing left the agent can do, but beads wait on the owner. */
-export type ProjectRunState = "running" | "usage-wait" | "queued" | "not-started" | "needs-owner" | "held" | "finished"
+export type ProjectRunState = "running" | "between-runs" | "usage-wait" | "queued" | "not-started" | "needs-owner" | "held" | "finished"
   | "empty";
 export type ProjectEpic = {
   id: string; title: string; priority: number | null; agent: string | null; team: string | null;
@@ -75,6 +83,9 @@ export type Project = {
   /** Its breakdown written as beads (states "creating", then "awaiting-approval" or "active"): {key: bead id},
    * the beads a revision dropped but could not close, whether they still carry plan:pending, and the approval. */
   plan_beads?: Record<string, string>; plan_kept?: PlanKept[]; plan_pending?: boolean; approved?: boolean;
+  /** Single beads under its epics the owner gave to an agent from the graph: {bead id: agent id}. A hand-off
+   * leaves these; a release holds them and takes the pins off. */
+  bead_pins?: Record<string, string>;
   /** Live, from the cached beads read; null while the beads server cannot be read. */
   run?: { state: ProjectRunState; usage_wait_until: string | null; needs_owner: number } | null;
 };
@@ -326,6 +337,11 @@ export const api = {
     { method: "POST", body: "{}" }),
   handOffProject: (id: string, agent: string) => call<{ project: Project }>(
     `/api/projects/${encodeURIComponent(id)}/handoff`, { method: "POST", body: JSON.stringify({ agent }) }),
+  /** Give one open, unclaimed bead under the project's epics to *agent*; null puts it back on its epic's agent. */
+  pinProjectBead: (id: string, bead: string, agent: string | null) => call<{ project: Project; bead: string;
+    agent: string | null; before: string | null }>(
+    `/api/projects/${encodeURIComponent(id)}/beads/${encodeURIComponent(bead)}/agent`,
+    { method: "POST", body: JSON.stringify({ agent }) }),
   maintenanceRepos: () => call<{ repos: Record<string, MaintainedRepo>; gitea_url: string }>("/api/maintenance/repos"),
   maintenancePreview: (repo: string) => call<MaintenancePreview>(
     `/api/maintenance/repos/preview?repo=${encodeURIComponent(repo)}`),

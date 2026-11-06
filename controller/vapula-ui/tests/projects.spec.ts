@@ -9,8 +9,8 @@ const bead = (id: string, state: string, extra: Record<string, unknown> = {}) =>
 
 const asked = bead("w-1.3", "needs-owner", { labels: ["human"], depends_on: ["w-1.1"] });
 const assumed = bead("w-1.1", "done", { assumed: true, labels: ["assumed"] });
-const running = bead("w-1.2", "in-progress", { depends_on: ["w-1.1"],
-  ticket: { thread_id: "t-fleet-1", contact: "local", state: "running" } });
+const running = bead("w-1.2", "in-progress", { depends_on: ["w-1.1"], live: true, phase: "running",
+  ticket: { thread_id: "t-fleet-1", contact: "local", state: "running", live: { thread_id: "t-fleet-1", contact: "local" } } });
 const VIEW = {
   state: "running", usage_wait_until: null, agents: ["claude"],
   epics: [{ id: "w-1", title: "Parser", priority: 1, agent: "claude", team: null, state: "running", usage_wait_until: null,
@@ -38,6 +38,8 @@ test("a repository's epics show as a bead graph with what waits on the owner", a
   await page.getByLabel("Repository").fill("yalt/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page.getByTestId("project-state")).toContainText("Running");
+  await expect(page.getByTestId("project-focus")).toContainText("w-1.2 agent working");
+  await expect(page.getByTestId("project-focus").getByRole("button", { name: "Open the live run" })).toBeVisible();
   expect(asks[0]).toBe("yalt/watchtower");
   const lane = page.getByTestId("epic-lane");
   await expect(lane.getByTestId("epic-state")).toContainText("1/3 done · 1 waiting on you");
@@ -45,10 +47,30 @@ test("a repository's epics show as a bead graph with what waits on the owner", a
   await expect(lane.locator('[data-bead-id="w-1.3"]')).toHaveAttribute("data-state", "needs-owner");
   await expect(lane.getByTestId("bead-edge")).toHaveCount(2);
   await expect(lane.locator('[data-bead-id="w-1.2"]').getByRole("button", { name: "Open run" })).toBeVisible();
+  await expect(lane.getByRole("button", { name: /^Choose the agent/ })).toHaveCount(0);  // in no project: no per-bead pin
   await expect(page.getByTestId("needs-owner")).toContainText("w-1.3");
   await expect(page.getByTestId("assumptions")).toContainText("w-1.1");
   // The repository is remembered in the pane's list.
   await expect(page.getByRole("button", { name: "yalt/watchtower" })).toHaveAttribute("aria-current", "page");
+});
+
+test("a claimed bead with no live worker is between runs, never Running", async ({ page }) => {
+  const waiting = bead("w-1.2", "between-runs", { depends_on: ["w-1.1"], status: "in_progress", live: false,
+    phase: "publication-review:approved", ticket: { thread_id: "t-fleet-1", contact: "local", state: "finished" } });
+  const view = { ...VIEW, state: "between-runs",
+    epics: [{ ...VIEW.epics[0], state: "between-runs" }], beads: [VIEW.beads[0], assumed, waiting, asked] };
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await expect(page.getByTestId("project-state")).toContainText("Between runs: no agent working now");
+  await expect(page.getByTestId("project-state")).not.toContainText("Running");
+  const box = page.locator('[data-bead-id="w-1.2"]');
+  await expect(box).toContainText("approved, waiting to publish");  // the fleet's own phase, copied by the scanner
+  await expect(page.getByTestId("project-focus")).toContainText("w-1.2 approved, waiting to publish");
+  await expect(page.getByTestId("project-focus").getByRole("button")).toHaveCount(0);  // no live run to open
+  await expect(box.getByRole("button", { name: "Open run" })).toBeVisible();  // its finished run is still readable
 });
 
 test("an unenrolled repository shows how to enroll it", async ({ page }) => {
@@ -357,6 +379,43 @@ test("a hand-off is confirmed first and names who finishes running work", async 
   await choose.selectOption("claude");
   await expect.poll(() => posted).toEqual([{ agent: "claude" }]);
   await expect(page.getByTestId("project").getByTestId("project-writing")).toBeVisible();
+});
+
+test("one bead of a running project is given to another agent from its graph box", async ({ page }) => {
+  const posted: { url: string; body: unknown }[] = [];
+  const ready = bead("w-1.4", "ready");
+  let pinned = false;
+  const view = () => ({ ...VIEW, beads: [...VIEW.beads, pinned ? { ...ready, labels: ["agent:local"], agent: "local" } : ready] });
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: view(), enroll: ENROLLED } }));
+  const running = project({ epics: ["w-1"], agent: "claude", run: { state: "running", usage_wait_until: null, needs_owner: 1 } });
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [running] } }));
+  await page.route("**/api/projects/p-0123456789ab/beads/**", (route) => {
+    posted.push({ url: new URL(route.request().url()).pathname, body: route.request().postDataJSON() });
+    pinned = (route.request().postDataJSON() as { agent: string | null }).agent !== null;
+    return route.fulfill({ json: { project: { ...running, bead_pins: pinned ? { "w-1.4": "local" } : {} },
+      bead: "w-1.4", agent: pinned ? "local" : null, before: pinned ? null : "local" } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const lane = page.getByTestId("epic-lane");
+  // Running, done and owner-held beads keep their agent; only open, unclaimed work can be given.
+  await expect(lane.locator('[data-bead-id="w-1.2"]').getByRole("button", { name: /^Choose the agent/ })).toHaveCount(0);
+  await expect(lane.locator('[data-bead-id="w-1.1"]').getByRole("button", { name: /^Choose the agent/ })).toHaveCount(0);
+  await lane.locator('[data-bead-id="w-1.4"]').click();
+  const panel = page.getByTestId("bead-agent");
+  await expect(panel).toContainText("Only this bead changes");
+  await panel.getByLabel("Agent for w-1.4").selectOption("local");
+  await panel.getByRole("button", { name: "Give it to this agent" }).click();
+  await expect.poll(() => posted).toEqual([{ url: "/api/projects/p-0123456789ab/beads/w-1.4/agent", body: { agent: "local" } }]);
+  await expect(panel).toHaveCount(0);
+  await expect(lane.locator('[data-bead-id="w-1.4"]')).toContainText("· Forge");
+  // Back on the epic's agent: the bead's own pin comes off.
+  await lane.locator('[data-bead-id="w-1.4"]').getByRole("button", { name: "Choose the agent for w-1.4" }).click();
+  await page.getByTestId("bead-agent").getByRole("button", { name: /^Back to/ }).click();
+  await expect.poll(() => posted.length).toBe(2);
+  expect(posted[1].body).toEqual({ agent: null });
 });
 
 test("starting a project past the usage gate is confirmed first", async ({ page }) => {
