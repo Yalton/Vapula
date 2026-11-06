@@ -24,7 +24,7 @@ function saveRecent(list: string[]) {
 }
 
 export const RUN_STATE_LABEL: Record<ProjectRunState, string> = {
-  running: "Running", "usage-wait": "Waiting for usage reset", queued: "Queued for the fleet",
+  running: "Running", "between-runs": "Between runs: no agent working now, waiting for the fleet's next pass", "usage-wait": "Waiting for usage reset", queued: "Queued for the fleet",
   "not-started": "Not started: no agent pinned", "needs-owner": "Waiting on you", held: "Handed back to you", finished: "Finished", empty: "No open epics",
 };
 
@@ -151,6 +151,16 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
           title={data.view.usage_wait_until ? fullTime(when(data.view.usage_wait_until)) : undefined}>
           {runState(data.view.state, data.view.usage_wait_until)}
           {data.view.agents.length > 0 && <span className="text-slate-400"> · {data.view.agents.map(agentName).join(", ")}</span>}
+          {(() => {
+            // Which bead the headline is about: the live one while running, else the first between runs.
+            const focus = data.view.state === "running" ? data.view.beads.find((b) => b.state === "in-progress")
+              : data.view.state === "between-runs" ? data.view.beads.find((b) => b.state === "between-runs") : undefined;
+            if (!focus) return null;
+            return <span data-testid="project-focus" className="text-slate-400"> · <span className="font-mono text-xs text-violet-300">{focus.id}</span>
+              {" "}{beadStatus(focus)}
+              {focus.ticket?.live?.contact && <button type="button" onClick={() => onOpenThread(focus.ticket!.live!.contact!, focus.ticket!.live!.thread_id)}
+                className="ml-2 text-xs text-violet-200 hover:underline">Open the live run</button>}</span>;
+          })()}
         </p>
         {data.view.needs_owner.length > 0 && <BeadList title={`Waiting on you (${data.view.needs_owner.length})`}
           testId="needs-owner" beads={data.view.needs_owner} onOpen={openRun} />}
@@ -179,15 +189,19 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
               api.releaseProject(row.id).then((reply) => replace(reply.project)).catch(fail);
               return;
             }
-            if (!window.confirm(`Release this project? The fleet stops ${agentName(row.agent)}'s work on ${row.epics.join(", ")}: `
+            const pinned = Object.keys(row.bead_pins ?? {}).length;
+            if (!window.confirm(`Release this project? The fleet stops ${agentName(row.agent)}'s work on ${row.epics.join(", ")}`
+              + (pinned ? ` and the ${pinned} bead${pinned === 1 ? "" : "s"} you gave to another agent` : "") + ": "
               + "each bead it holds is labelled fleet:held, its work is pushed to a vapula/released/ branch (an open pull "
               + "request is left open, never merged), and it is handed back to you. Vapula then takes off the labels it "
               + "wrote and the epics are free. Remove fleet:held from a bead to let the fleet take it again.")) return;
             api.releaseProject(row.id).then((reply) => replace(reply.project)).catch(fail);
           }}
           onHandOff={(row, agent) => {
+            const pinned = Object.keys(row.bead_pins ?? {}).length;
             if (!window.confirm(`Hand this project from ${agentName(row.agent)} to ${agentName(agent)}? Queued and paused `
-              + `beads move to ${agentName(agent)}; a bead already running finishes on ${agentName(row.agent)}.`)) return;
+              + `beads move to ${agentName(agent)}; a bead already running finishes on ${agentName(row.agent)}.`
+              + (pinned ? ` The ${pinned} bead${pinned === 1 ? "" : "s"} you gave to an agent of your own choosing stay${pinned === 1 ? "s" : ""} there.` : ""))) return;
             api.handOffProject(row.id, agent).then((reply) => replace(reply.project)).catch(fail);
           }} />
         {data.view.beads.some((b) => b.state === "held") && <BeadList title="Handed back to you" testId="held"
@@ -213,6 +227,9 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
         {data.view.epics.length === 0 && <p className="text-sm text-slate-400">No open epics in this repository.</p>}
         {epics.map((epic) => <EpicLane key={epic.id} epic={epic} agentName={agentName} onOpen={openRun}
           onAssign={!epic.closed && !epic.team && !taken.has(epic.id) ? () => assign([epic.id]) : null}
+          project={list.find((row) => row.state === "active" && row.epics.includes(epic.id)) ?? null}
+          agents={contacts.filter((c) => !c.archived)} onAuthLost={onAuthLost}
+          onPinned={(row) => { replace(row); load(selected); }}
           beads={data.view!.beads.filter((b) => b.epic === epic.id && b.id !== epic.id)} />)}
       </>}
     </main>
@@ -404,10 +421,19 @@ function StartProject({ repo, epics, initialEpics, projects, contacts, onCancel,
   </form>;
 }
 
-function EpicLane({ epic, beads, agentName, onOpen, onAssign }:
+/** The agent a bead's own agent:<id> label names, not the one it inherits from its epic. */
+const ownPin = (b: ProjectBead) => b.labels.find((l) => l.startsWith("agent:") && l.length > 6)?.slice(6) ?? null;
+/** A bead the owner can give to an agent: open work no one has claimed, not held and not a team's. */
+const pickable = (b: ProjectBead) => b.issue_type !== "epic" && b.status !== "closed" && b.status !== "in_progress"
+  && !b.assignee && !b.team && b.state !== "held";
+
+function EpicLane({ epic, beads, agentName, onOpen, onAssign, project, agents, onPinned, onAuthLost }:
   { epic: ProjectEpic; beads: ProjectBead[]; agentName: (id: string | null) => string;
-    onOpen: (b: ProjectBead) => void; onAssign: (() => void) | null }) {
+    onOpen: (b: ProjectBead) => void; onAssign: (() => void) | null; project: Project | null; agents: Contact[];
+    onPinned: (p: Project) => void; onAuthLost: () => void }) {
   const who = epic.team ? `team ${epic.team}` : agentName(epic.agent);
+  const [picking, setPicking] = useState<string | null>(null);
+  const picked = beads.find((b) => b.id === picking && pickable(b)) ?? null;
   return <section className="mb-7" aria-label={`Epic ${epic.id}`} data-testid="epic-lane">
     <div className="flex flex-wrap items-center gap-2">
       <h3 className="text-sm font-semibold text-white"><span className="mr-2 font-mono text-xs text-violet-300">{epic.id}</span>{epic.title}
@@ -419,8 +445,49 @@ function EpicLane({ epic, beads, agentName, onOpen, onAssign }:
     <p className="mb-3 mt-1 text-xs text-slate-400" data-testid="epic-state">
       {runState(epic.state, epic.usage_wait_until)} · {who} · {epic.counts.done}/{epic.counts.total} done
       {epic.counts.needs_owner > 0 && ` · ${epic.counts.needs_owner} waiting on you`}</p>
-    <BeadGraph beads={beads} onOpen={onOpen} />
+    <BeadGraph beads={beads} onOpen={onOpen} picked={picked?.id ?? null}
+      onPick={project ? (b) => setPicking(picking === b.id ? null : b.id) : undefined} canPick={pickable}
+      pinnedTo={(b) => { const own = ownPin(b); return own && own !== epic.agent ? agentName(own) : null; }} />
+    {project && picked && <BeadAgent key={picked.id} project={project} bead={picked} epicAgent={epic.agent} agents={agents}
+      agentName={agentName} onAuthLost={onAuthLost} onClose={() => setPicking(null)}
+      onDone={(row) => { setPicking(null); onPinned(row); }} />}
   </section>;
+}
+
+/** Give one bead of a running project to an agent; the rest of its epic stays on the epic's agent. */
+function BeadAgent({ project, bead, epicAgent, agents, agentName, onDone, onClose, onAuthLost }: {
+  project: Project; bead: ProjectBead; epicAgent: string | null; agents: Contact[]; agentName: (id: string | null) => string;
+  onDone: (p: Project) => void; onClose: () => void; onAuthLost: () => void;
+}) {
+  const own = ownPin(bead);
+  const [agent, setAgent] = useState(own ?? agents.find((c) => c.id !== bead.agent)?.id ?? agents[0]?.id ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const send = (to: string | null) => {
+    setBusy(true); setError("");
+    api.pinProjectBead(project.id, bead.id, to).then((reply) => onDone(reply.project))
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setError(err instanceof Error ? err.message : "Not changed."); })
+      .finally(() => setBusy(false));
+  };
+  return <div role="group" aria-label={`Agent for ${bead.id}`} data-testid="bead-agent"
+    className="mt-2 rounded-xl border border-violet-300/20 bg-violet-300/5 px-4 py-3 text-sm text-slate-200">
+    <p><span className="mr-1.5 font-mono text-xs text-violet-300">{bead.id}</span>{bead.title}</p>
+    <p className="mt-0.5 text-xs text-slate-400">Now {own ? `pinned to ${agentName(own)}` : `on the epic's agent, ${agentName(epicAgent)}`}.
+      {" "}Only this bead changes; the rest of the epic stays on {agentName(epicAgent)}. A hand-off of the project leaves this choice; a release stops it with the rest.</p>
+    <div className="mt-2 flex flex-wrap items-center gap-2">
+      <select aria-label={`Agent for ${bead.id}`} value={agent} onChange={(e) => setAgent(e.target.value)}
+        className="rounded-lg border border-white/10 bg-black/20 px-2 py-1.5 text-slate-100">
+        {agents.map((c) => <option key={c.id} value={c.id}>{agentIdentity(c).name}</option>)}
+      </select>
+      <button type="button" disabled={busy || !agent || agent === own} onClick={() => send(agent)}
+        className="rounded-xl bg-violet-400/25 px-3 py-1.5 font-medium text-violet-50 hover:bg-violet-400/35 disabled:opacity-50">
+        {busy ? "Saving…" : "Give it to this agent"}</button>
+      {own && <button type="button" disabled={busy} onClick={() => send(null)}
+        className="rounded-xl bg-white/8 px-3 py-1.5 text-slate-100 hover:bg-white/12 disabled:opacity-50">Back to {agentName(epicAgent)}</button>}
+      <button type="button" onClick={onClose} className="rounded-xl px-3 py-1.5 text-slate-300 hover:bg-white/5">Cancel</button>
+    </div>
+    {error && <p role="alert" className="mt-2 rounded-lg bg-red-400/10 px-3 py-2 text-xs text-red-200">{error}</p>}
+  </div>;
 }
 
 function BeadList({ title, testId, beads, onOpen }:

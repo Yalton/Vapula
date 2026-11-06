@@ -34,6 +34,12 @@ def by_id(items):
     return {item["id"]: item for item in items}
 
 
+def live(*bead_ids):
+    """Ticket links for *bead_ids* whose newest worker is live now."""
+    return {bead_id: {"thread_id": f"t-{bead_id}", "contact": "claude", "state": "running",
+                      "live": {"thread_id": f"t-{bead_id}", "contact": "claude"}} for bead_id in bead_ids}
+
+
 class RepoViewTests(unittest.TestCase):
     def test_epics_hold_their_descendants_with_blocking_edges_only(self):
         rows = [
@@ -89,7 +95,7 @@ class RepoViewTests(unittest.TestCase):
             bead("p-1.9", parent="p-1", status="blocked"),
             bead("p-1.10", parent="p-1", status="deferred"),
         ]
-        states = {item["id"]: item["state"] for item in projects.repo_view(rows)["beads"]}
+        states = {item["id"]: item["state"] for item in projects.repo_view(rows, live("p-1.2"))["beads"]}
         self.assertEqual(states, {
             "p-1": "epic", "p-1.1": "done", "p-1.2": "in-progress", "p-1.3": "usage-wait",
             "p-1.4": "needs-owner", "p-1.5": "failed", "p-1.6": "blocked", "p-1.7": "ready",
@@ -108,16 +114,20 @@ class RepoViewTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in view["assumptions"]], ["p-1.1"])
 
     def test_epic_and_overall_run_state(self):
-        def state(*children, labels=("agent:claude",)):
+        def state(*children, labels=("agent:claude",), tickets=None):
             rows = [bead("p-1", kind="epic", labels=list(labels))]
             rows += [bead(f"p-1.{n}", parent="p-1", **spec) for n, spec in enumerate(children, 1)]
-            view = projects.repo_view(rows)
+            view = projects.repo_view(rows, live("p-1.1") if tickets is None else tickets)
             return view["epics"][0]["state"], view["state"]
 
         wait = {"status": "in_progress", "metadata": {"fleet_usage_wait_until": "2026-11-02T20:00:00Z"}}
         self.assertEqual(state({"status": "in_progress"}, {}), ("running", "running"))
         self.assertEqual(state({"status": "in_progress"}, wait), ("running", "running"))
         self.assertEqual(state(wait, {}), ("usage-wait", "usage-wait"))
+        # Claimed, but its builder and reviewer finished and the scanner has not published it yet.
+        finished = {"p-1.1": {"thread_id": "t-1", "contact": "claude", "state": "finished"}}
+        self.assertEqual(state({"status": "in_progress"}, wait, tickets=finished), ("between-runs", "between-runs"))
+        self.assertEqual(state({"status": "in_progress"}, {}, tickets={}), ("between-runs", "between-runs"))
         self.assertEqual(state({"status": "closed"}, {}), ("queued", "queued"))
         self.assertEqual(state({}, labels=()), ("not-started", "not-started"))
         self.assertEqual(state({"status": "closed"}, {"labels": ["human"]}), ("needs-owner", "needs-owner"))
@@ -132,7 +142,7 @@ class RepoViewTests(unittest.TestCase):
         self.assertEqual([epic["state"] for epic in view["epics"]], ["finished", "needs-owner"])
         self.assertEqual(view["state"], "needs-owner")
         rows.append(bead("p-2.2", parent="p-2", status="in_progress"))
-        self.assertEqual(projects.repo_view(rows)["state"], "running")  # work still going outranks it
+        self.assertEqual(projects.repo_view(rows, live("p-2.2"))["state"], "running")  # work still going outranks it
 
     def test_a_bad_reset_time_does_not_break_the_view(self):
         rows = [bead("p-1", kind="epic"),
@@ -196,7 +206,7 @@ class RepoViewTests(unittest.TestCase):
         self.assertIsNone(items["p-1.1"]["released_branch"])
         self.assertEqual((view["epics"][0]["state"], view["state"]), ("held", "held"))
         rows.append(bead("p-1.4", parent="p-1", status="in_progress"))
-        self.assertEqual(projects.repo_view(rows)["state"], "running")
+        self.assertEqual(projects.repo_view(rows, live("p-1.4"))["state"], "running")
 
     def test_rows_that_are_not_beads_are_refused(self):
         for rows in ({"id": "x"}, [{"title": "no id"}], ["p-1"], [{"id": 3}]):
@@ -209,6 +219,15 @@ class RepoViewTests(unittest.TestCase):
                 bead("p-1.1", parent="p-1")]
         view = projects.repo_view(rows)
         self.assertEqual(set(by_id(view["beads"])), {"p-1", "p-2", "p-1.1"})  # each shown once
+
+    def test_the_scanners_phase_is_shown_only_while_the_bead_is_claimed(self):
+        phase = {"fleet_phase": "publication-review:review-running", "fleet_phase_at": "2026-11-06T19:00:00Z"}
+        rows = [bead("p-1", kind="epic"), bead("p-1.1", parent="p-1", status="in_progress", metadata=phase),
+                bead("p-1.2", parent="p-1", status="closed", metadata=phase), bead("p-1.3", parent="p-1")]
+        items = by_id(projects.repo_view(rows)["beads"])
+        self.assertEqual((items["p-1.1"]["phase"], items["p-1.1"]["phase_at"], items["p-1.1"]["state"]),
+                         ("publication-review:review-running", "2026-11-06T19:00:00Z", "between-runs"))
+        self.assertEqual((items["p-1.2"]["phase"], items["p-1.3"]["phase"]), (None, None))
 
     def test_ticket_threads_link_their_beads(self):
         rows = [bead("p-1", kind="epic"), bead("p-1.1", parent="p-1", status="in_progress")]
@@ -235,12 +254,24 @@ class TicketLinkTests(unittest.TestCase):
             {"id": "t-c7", "title": "p-1.4 Legacy", "tier": "frontier", "state": "finished"},
         ]
         links = projects.ticket_links(threads, contacts)
-        self.assertEqual(links["p-1.1"], {"thread_id": "t-c3", "contact": "codex", "state": "running"})
+        self.assertEqual(links["p-1.1"], {"thread_id": "t-c3", "contact": "codex", "state": "running",
+                                          "live": {"thread_id": "t-c3", "contact": "codex"}})
+        self.assertIsNone(links["p-1.10"]["live"])
         self.assertEqual(links["p-1.10"]["thread_id"], "t-c1")
         self.assertIsNone(links["p-1.2"]["contact"])
         self.assertIsNone(links["p-1.3"]["contact"])
         self.assertEqual(links["p-1.4"]["contact"], "frontier")
         self.assertNotIn("Fix", links)
+
+    def test_a_live_review_is_the_beads_live_run_but_not_its_run(self):
+        threads = [{"id": "t-r", "title": "p-1.1 Review: Add X", "tier": "local", "state": "running"},
+                   {"id": "t-b", "title": "p-1.1 Add X", "tier": "local", "state": "finished"},
+                   {"id": "t-r2", "title": "p-1.2 Review: Only a review", "tier": "local", "state": "finished"}]
+        contacts = (Contact("local", "Local", "local", None, ("tickets",)),)
+        links = projects.ticket_links(threads, contacts)
+        self.assertEqual((links["p-1.1"]["thread_id"], links["p-1.1"]["live"]),
+                         ("t-b", {"thread_id": "t-r", "contact": "local"}))
+        self.assertEqual((links["p-1.2"]["thread_id"], links["p-1.2"]["live"]), ("t-r2", None))
 
 
 class EnrollHintTests(unittest.TestCase):
@@ -565,6 +596,65 @@ class StartProjectTests(unittest.TestCase):
         _, writes = self.apply({"w-1": ["agent:local"]}, remove=True,
                                marks={"w-1": {"replace": "local", "agent": True, "usage": None, "pin": "claude"}})
         self.assertEqual(writes, [])
+
+    def test_a_release_holds_the_beads_the_owner_pinned_through_the_project(self):
+        view = projects.repo_view([*self.ROWS, bead("w-1.4", parent="w-1", labels=["agent:local"]),
+                                   bead("w-1.5", parent="w-1", labels=["agent:codex"])])
+        # w-1.2 and w-1.4 were pinned through the project; w-1.5's pin was changed by hand since.
+        pins = {"w-1.2": "codex", "w-1.4": "local", "w-1.5": "local"}
+        self.assertEqual(projects.hold_targets(view, ["w-1"], "claude", bead_pins=pins), ["w-1.2", "w-1.4"])
+
+    def pin(self, record, agent):
+        writes = []
+        with patch.object(projects.server_beads, "attached",
+                          return_value=(lambda args, actor=None: writes.append((args, actor)),
+                                        lambda args, actor=None: [record] if record else [])):
+            before = projects.pin_bead("watch", "w-1.1", agent)
+        return before, writes
+
+    def test_pin_bead_replaces_the_beads_own_agent_label_as_vapula(self):
+        before, writes = self.pin({"id": "w-1.1", "status": "open", "labels": ["size:l"]}, "local")
+        self.assertEqual((before, writes), (None, [(["update", "w-1.1", "--add-label", "agent:local"], "vapula")]))
+        before, writes = self.pin({"id": "w-1.1", "status": "open", "labels": ["agent:codex"]}, "local")
+        self.assertEqual((before, writes[0][0]),
+                         ("codex", ["update", "w-1.1", "--add-label", "agent:local", "--remove-label", "agent:codex"]))
+        before, writes = self.pin({"id": "w-1.1", "status": "open", "labels": ["agent:local"]}, "local")
+        self.assertEqual((before, writes), ("local", []))  # already there: nothing written
+        before, writes = self.pin({"id": "w-1.1", "status": "blocked", "labels": ["agent:local"]}, None)
+        self.assertEqual((before, writes[0][0]), ("local", ["update", "w-1.1", "--remove-label", "agent:local"]))
+
+    def test_a_claim_between_the_read_and_the_write_is_undone(self):
+        shown = [{"id": "w-1.1", "status": "open", "labels": ["agent:codex"]},
+                 {"id": "w-1.1", "status": "in_progress", "assignee": "fleet", "labels": ["agent:local"]}]
+        writes = []
+        with patch.object(projects.server_beads, "attached",
+                          return_value=(lambda args, actor=None: writes.append(args),
+                                        lambda args, actor=None: [shown.pop(0)])):
+            with self.assertRaises(projects.StartRefused):
+                projects.pin_bead("watch", "w-1.1", "local")
+        self.assertEqual(writes, [["update", "w-1.1", "--add-label", "agent:local", "--remove-label", "agent:codex"],
+                                  ["update", "w-1.1", "--add-label", "agent:codex", "--remove-label", "agent:local"]])
+
+    def test_pin_bead_refuses_running_closed_claimed_and_handed_back_beads(self):
+        for record in (None, {"id": "w-1.1", "status": "in_progress"}, {"id": "w-1.1", "status": "closed"},
+                       {"id": "w-1.1", "status": "open", "assignee": "fleet"},
+                       {"id": "w-1.1", "status": "open", "issue_type": "epic"},
+                       {"id": "w-1.1", "status": "open", "labels": ["team:docs"]},
+                       {"id": "w-1.1", "status": "open", "labels": ["fleet:held"]}):
+            with self.subTest(record=record):
+                with self.assertRaises(projects.StartRefused) as caught:
+                    self.pin(record, "local")
+                self.assertEqual(caught.exception.field, "bead")
+
+    def test_unpin_beads_takes_off_only_the_pin_still_recorded(self):
+        shown = {"w-1.1": {"id": "w-1.1", "labels": ["agent:local", "size:l"]},
+                 "w-1.2": {"id": "w-1.2", "labels": ["agent:claude"]}}  # changed by hand since
+        writes = []
+        with patch.object(projects.server_beads, "attached",
+                          return_value=(lambda args, actor=None: writes.append((args, actor)),
+                                        lambda args, actor=None: [shown[args[1]]] if args[1] in shown else [])):
+            failed = projects.unpin_beads("watch", {"w-1.1": "local", "w-1.2": "local", "w-1.9": "local"})
+        self.assertEqual((failed, writes), ([], [(["update", "w-1.1", "--remove-label", "agent:local"], "vapula")]))
 
     def test_an_unreachable_database_fails_every_epic_once(self):
         with patch.object(projects.server_beads, "attached", side_effect=RuntimeError("no route")) as attach:

@@ -1562,6 +1562,45 @@ def mirror_usage_wait(bead, stamp):
     metadata["usage_wait_mirrored"] = stamp
 
 
+# The queue phase, copied onto the source bead for Vapula's Projects page (vap-86bm), so it can
+# say "in review" or "waiting for checks" instead of "Running" while no worker is live. The queue
+# bead's phase_mirrored records the value last copied; only a change is written.
+SOURCE_PHASE_KEY, SOURCE_PHASE_AT_KEY = "fleet_phase", "fleet_phase_at"
+
+
+def source_phase(metadata):
+    """The phase the Projects page shows: the queue phase, with the review step while in review."""
+    phase = str(metadata.get("phase") or "")
+    if phase == PHASE_PUBLICATION_REVIEW and metadata.get("review_state"):
+        return f"{phase}:{metadata['review_state']}"
+    return phase
+
+
+def mirror_source_phases(rows):
+    """Copy each open repo bead's queue phase onto its source bead when it changed. A failure
+    is said and retried next scan; it never holds work up. Returns how many were written."""
+    written = 0
+    for bead in rows:
+        metadata = bead.get("metadata") or {}
+        source = bead_source(metadata)
+        value = source_phase(metadata)
+        if bead.get("status") == "closed" or not source or not value or metadata.get("phase_mirrored") == value:
+            continue
+        try:
+            server_beads.set_metadata(*source, **{SOURCE_PHASE_KEY: value,
+                                                  SOURCE_PHASE_AT_KEY: metadata.get("phase_started_at") or ""})
+            beads.set_metadata(bead["id"], phase_mirrored=value)
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - only the Projects page reads it
+            # One failure ends the pass: a down beads server must not cost a timeout per bead.
+            print(f"  {work_name(metadata)}: could not show the phase on the source bead ({exc}); "
+                  "the rest wait for the next scan", file=sys.stderr)
+            break
+        written += 1
+    return written
+
+
 def clear_usage_wait_mirror(bead):
     """Take the wait off the source bead; a failure is retried next scan."""
     metadata = bead.setdefault("metadata", {})
@@ -7494,7 +7533,7 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
                                 writable=(review.PIECE_FILE,) if kind == "review" else (),
                                 view={"repo": metadata["repo"], "issue": metadata.get("issue"),
                                       "title": metadata.get("issue_title", ""), "bead": bead["id"],
-                                      "attempt": kind})
+                                      "source_bead": source_bead_id(metadata), "attempt": kind})
     except Exception as exc:
         print(f"  {work_name(metadata)}: {kind} launch deferred ({one_line(exc, token)})", file=sys.stderr)
         return 0  # a recorded preparing phase is reconciled before another launch
@@ -9544,6 +9583,16 @@ def _main():
             raise
         except Exception as exc:  # noqa: BLE001 - team jobs must not stop the scan
             print(f"team job step failed ({one_line(exc, token)})", file=sys.stderr)
+
+    if not args.dry_run and not queue_failed:
+        phase("bead-phases")
+        try:
+            mirror_source_phases([row for row in beads.list_all()
+                                  if (row.get("metadata") or {}).get("repo") not in deferred_repos])
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the page's phase must not fail a scan
+            print(f"bead phase pass failed ({one_line(exc, token)})", file=sys.stderr)
 
     # A project with nothing left in the queue has finished its chain. One
     # review pull request for the whole thing, opened and left for a human.

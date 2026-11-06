@@ -173,10 +173,10 @@ function ChildActivity({ events }: { events: { event: CachedEvent["event"] }[] }
   </details>;
 }
 
-function ActivityBlock({ events, all, visibleLength, subagents, actor }: { events: EventEntry[]; all: CachedEvent["event"][]; visibleLength: number; subagents: Map<string, { event: CachedEvent["event"] }[]>; actor: Actor | null }) {
-  const [open, setOpen] = useState(false);
+function ActivityBlock({ events, all, visibleLength, subagents, actor, defaultOpen = false }: { events: EventEntry[]; all: CachedEvent["event"][]; visibleLength: number; subagents: Map<string, { event: CachedEvent["event"] }[]>; actor: Actor | null; defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
   return <details className="activity-group group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400"
-    onToggle={(event) => setOpen(event.currentTarget.open)}>
+    open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />
       <span>{actor?.label ?? "Agent"} activity · {events.length} update{events.length === 1 ? "" : "s"}</span><span className="ml-auto truncate text-slate-500 max-sm:hidden">{toolSummary(events.map((item) => item.event)) || activityLabel(events[0].event)}</span>
       <Stamp at={events[0].at} className="text-slate-500 max-sm:ml-auto" /></summary>
@@ -400,6 +400,11 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const entries = useMemo(() => timeline(visible, piece === null ? thread?.messages ?? [] : [], thread),
     [visible, piece, thread?.messages, thread?.team, thread?.pieces]);
   const grouped = useMemo(() => groupEntries(entries), [entries]);
+  // No word from the agent itself, only tool activity: the owner should see the work, not a blank chat.
+  const silentRun = grouped.some((e) => e.kind === "activity") && !grouped.some((e) => e.kind === "tokens"
+    || (e.kind === "event" && e.event.type !== PROMPT && e.event.type !== SAY && !isUserMessage(e.event)
+      && isConversationEvent(e.event)));
+  const lastActivity = grouped.map((e) => e.kind).lastIndexOf("activity");
   const spans = useMemo(() => sectionSpans(entries), [entries]);
 
   /** "2:05 PM · 3 min" beside a section's label; no duration while it may still be running. */
@@ -713,6 +718,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
           </li>})}</ol>
         </details>}
         {thread.goal && <GoalProgress thread={thread} goal={thread.goal} />}
+        {/* A run that wrote no text (a read-only reviewer mostly runs tools) is not an empty chat:
+            say so and open its last activity, so the work shows without a click (vap-86bm). */}
+        {silentRun && <p data-testid="activity-only" className="text-xs text-slate-400">
+          This agent wrote no messages in this run; its work is the activity below.</p>}
         {grouped.map((entry, position) => {
           const hasSection = entry.kind !== "message" && entry.sectionStart &&
             (thread.bead_plans?.some((plan) => plan.series === entry.series)
@@ -726,7 +735,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
                 {!entry.message.delivered && <span className="ml-2 rounded bg-amber-400/15 px-1.5 py-0.5 text-amber-200">queued</span>}</div>
             </div> : entry.kind === "event" && entry.event.type === PROMPT ? <KickoffPrompt text={contentText(entry.event.text)} at={entry.at} />
             : entry.kind === "event" && entry.event.type === AGENT_MESSAGE ? <AgentMessageRow event={entry.event} at={entry.at} seq={entry.seq} label={label} />
-            : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} subagents={subagents} actor={entry.actor} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
+            : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} subagents={subagents} actor={entry.actor}
+              defaultOpen={silentRun && position === lastActivity} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
               <details data-testid="controller-prompt" className="group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400">
                 <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />Instructions sent to agent</summary>
                 <div className="border-t border-white/8 px-4 py-3 text-sm text-slate-300"><EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} /></div>

@@ -1324,7 +1324,8 @@ class ProjectsApiTests(unittest.TestCase):
         self.assertEqual([epic["id"] for epic in view["epics"]], ["w-1"])
         beads = {item["id"]: item for item in view["beads"]}
         self.assertEqual(beads["w-1.1"]["ticket"], {"thread_id": "t-fleet-1", "contact": "local",
-                                                    "state": "running"})
+                                                    "state": "running",
+                                                    "live": {"thread_id": "t-fleet-1", "contact": "local"}})
         self.assertIsNone(beads["w-1.2"]["ticket"])  # another repository's run
         self.assertEqual([item["id"] for item in view["needs_owner"]], ["w-1.2"])
 
@@ -1350,7 +1351,7 @@ class ProjectsApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         linked = next(item for item in body["view"]["beads"] if item["id"] == "w-1.1")
         self.assertEqual(linked["ticket"], {"thread_id": "t-fleet-bead", "contact": "codex",
-                                            "state": "finished"})
+                                            "state": "finished", "live": None})
 
         view_registry.record_alert("Could not publish o/r#12: push rejected", at=stamp)
         self.assertEqual(self.json("GET", "/api/alerts")[1][0]["contact"], "codex")
@@ -1470,6 +1471,7 @@ class ProjectStartApiTests(unittest.TestCase):
                              ("POST", "/api/projects/p-000000000000/cancel"),
                              ("POST", "/api/projects/p-000000000000/release"),
                              ("POST", "/api/projects/p-000000000000/handoff"),
+                             ("POST", "/api/projects/p-000000000000/beads/w-1.1/agent"),
                              ("PUT", "/api/projects/p-000000000000/usage-gate"),
                              ("POST", "/api/projects/plan"),
                              ("POST", "/api/projects/p-000000000000/messages")):
@@ -1700,6 +1702,102 @@ class ProjectStartApiTests(unittest.TestCase):
         self.assertEqual(self.labels["w-1"], [])  # the hand-off's pin is Vapula's too
         self.assertEqual(self.json("POST", f"/api/projects/{project_id}/handoff", {"agent": "claude"})[0], 409)
         self.assertEqual(self.json("POST", "/api/projects/p-000000000000/handoff", {"agent": "claude"})[0], 404)
+
+    def with_open_bead(self):
+        self.ROWS = [*self.ROWS, {"id": "w-1.2", "title": "Parse", "status": "open", "issue_type": "task",
+                                  "parent": "w-1"},
+                     {"id": "w-1.3", "title": "Run", "status": "in_progress", "issue_type": "task", "parent": "w-1"},
+                     {"id": "w-2.1", "title": "Other", "status": "open", "issue_type": "task", "parent": "w-2"}]
+        self.labels.update({"w-1.2": [], "w-1.3": [], "w-2.1": []})
+        return self.start(epics=["w-1"])[1]["project"]["id"]
+
+    def pin(self, project_id, bead_id, agent):
+        return self.json("POST", f"/api/projects/{project_id}/beads/{bead_id}/agent", {"agent": agent})
+
+    def test_one_bead_is_given_to_another_agent_and_the_rest_of_its_epic_stays(self):
+        project_id = self.with_open_bead()
+        self.writes.clear()
+        status, body = self.pin(project_id, "w-1.2", "local")
+        self.assertEqual((status, body["bead"], body["agent"], body["before"]), (200, "w-1.2", "local", None), body)
+        self.assertEqual([w[1] for w in self.writes], [["update", "w-1.2", "--add-label", "agent:local"]])
+        self.assertEqual(body["project"]["bead_pins"], {"w-1.2": "local"})
+        self.assertEqual(self.labels["w-1"], ["agent:claude"])  # the epic keeps the project's agent
+        _, page = self.json("GET", "/api/projects/repo?repo=o/r")  # read fresh, not from the cache
+        self.assertEqual({b["id"]: b["agent"] for b in page["view"]["beads"]}["w-1.2"], "local")
+        # Back to the epic's agent: the bead's own pin comes off and the project forgets it.
+        status, body = self.pin(project_id, "w-1.2", None)
+        self.assertEqual((status, body["before"], body["project"]["bead_pins"]), (200, "local", {}))
+        self.assertEqual(self.labels["w-1.2"], [])
+
+    def test_a_bead_pin_is_refused_for_running_foreign_or_unknown_beads(self):
+        project_id = self.with_open_bead()
+        self.writes.clear()
+        for bead_id, agent, status in (("w-1.3", "local", 409), ("w-2.1", "local", 409), ("w-1", "local", 409),
+                                       ("w-1.2", "codex", 400), ("w-1.2", "ghost", 400)):
+            with self.subTest(bead=bead_id, agent=agent):
+                self.assertEqual(self.pin(project_id, bead_id, agent)[0], status)
+        self.assertEqual(self.json("POST", f"/api/projects/{project_id}/beads/w-1.2/agent", {})[0], 400)
+        self.assertEqual(self.pin("p-000000000000", "w-1.2", "local")[0], 404)
+        self.assertEqual(self.writes, [])
+        self.failing.add("w-1.2")
+        status, body = self.pin(project_id, "w-1.2", "local")
+        self.assertEqual((status, body["error"]), (502, "bd timed out"))
+        # Not knowing whether it landed, the project records it: a release skips a pin that is not there.
+        self.assertEqual(self.project(project_id)["bead_pins"], {"w-1.2": "local"})
+        self.failing.clear()
+        self.json("POST", f"/api/projects/{project_id}/release", {})
+        self.assertEqual(self.pin(project_id, "w-1.2", "local")[0], 409)  # releasing: no new pins
+
+    def test_the_owners_own_pin_is_not_taken_over_by_the_project(self):
+        project_id = self.with_open_bead()
+        self.labels["w-1.2"] = ["agent:local"]  # set by hand before
+        self.writes.clear()
+        status, body = self.pin(project_id, "w-1.2", "local")
+        self.assertEqual((status, body["before"], body["project"]["bead_pins"], self.writes), (200, "local", {}, []))
+        self.json("POST", f"/api/projects/{project_id}/release", {})
+        self.drain()
+        self.assertEqual(self.labels["w-1.2"], ["agent:local"])  # left as the owner set it
+
+    def test_a_write_that_landed_before_bd_failed_is_still_recorded(self):
+        project_id = self.with_open_bead()
+
+        def landed_then_failed():  # bd wrote the label, then timed out answering
+            self.after_write = lambda: None
+            self.labels["w-1.2"].append("agent:local")
+            raise RuntimeError("bd timed out")
+        self.after_write = landed_then_failed
+        status, _ = self.pin(project_id, "w-1.2", "local")
+        self.assertEqual(status, 502)
+        self.assertEqual(self.project(project_id)["bead_pins"], {"w-1.2": "local"})
+
+    def test_a_release_during_the_pin_write_holds_that_bead_too(self):
+        project_id = self.with_open_bead()
+
+        def release_now():
+            self.after_write = lambda: None
+            self.json("POST", f"/api/projects/{project_id}/release", {})
+        self.after_write = release_now
+        status, body = self.pin(project_id, "w-1.2", "local")
+        self.assertEqual(status, 409, body)
+        self.assertEqual(self.project(project_id)["bead_pins"], {"w-1.2": "local"})
+        self.drain()
+        self.assertEqual((self.labels["w-1.2"], self.project(project_id)["state"]), (["fleet:held"], "released"))
+
+    def test_a_hand_off_keeps_the_bead_pin_and_a_release_takes_it_off(self):
+        project_id = self.with_open_bead()
+        self.pin(project_id, "w-1.2", "local")
+        self.json("POST", f"/api/projects/{project_id}/handoff", {"agent": "frontier"})
+        self.drain()
+        self.assertEqual((self.labels["w-1"], self.labels["w-1.2"]), (["agent:frontier"], ["agent:local"]))
+        self.writes.clear()
+        self.json("POST", f"/api/projects/{project_id}/release", {})
+        self.drain()
+        self.assertEqual([w[1] for w in self.writes], [["update", "w-1.2", "--add-label", "fleet:held"],
+                                                       ["update", "w-1.3", "--add-label", "fleet:held"],
+                                                       ["update", "w-1.2", "--remove-label", "agent:local"],
+                                                       ["update", "w-1", "--remove-label", "agent:frontier"]])
+        got = self.project(project_id)
+        self.assertEqual((got["state"], got["bead_pins"]), ("released", {}))
 
     def plan(self, **body):
         return self.json("POST", "/api/projects/plan", {"repo": "o/r", "agent": "claude", "kind": "concept",

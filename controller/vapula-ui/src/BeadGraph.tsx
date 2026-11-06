@@ -7,25 +7,52 @@ const W = 216, H = 72, GX = 48, GY = 14;
 
 /** A bead box's colour, borrowed from the team graph so both read the same way. */
 const STATE_CLASS: Record<ProjectBeadState, string> = {
-  epic: "piece-lead", done: "piece-merged", "in-progress": "piece-building", "usage-wait": "piece-awaiting-ci",
+  epic: "piece-lead", done: "piece-merged", "in-progress": "piece-building", "between-runs": "piece-awaiting-ci", "usage-wait": "piece-awaiting-ci",
   "needs-owner": "piece-stuck", failed: "piece-stuck", blocked: "piece-cancelled", deferred: "piece-cancelled", ready: "",
   held: "piece-cancelled", planned: "",
 };
 
 export const BEAD_STATE_LABEL: Record<ProjectBeadState, string> = {
-  epic: "epic", done: "done", "in-progress": "in progress", "usage-wait": "waiting for usage reset",
+  epic: "epic", done: "done", "in-progress": "agent working", "between-runs": "between runs: waiting for the fleet", "usage-wait": "waiting for usage reset",
   "needs-owner": "waiting on you", failed: "failed, waiting on you", blocked: "blocked", deferred: "deferred", ready: "ready",
   held: "handed back to you", planned: "planned",
 };
 
-/** What a box says under its title: the state, with the reset time while it waits for usage. */
+/** The fleet scanner's phase of a claimed bead, in the owner's words (agent-fleet-scan.py PHASE_*). */
+const PHASE_LABEL: Record<string, string> = {
+  preparing: "starting an agent", running: "agent working", "interrupted-launch": "launch interrupted, retrying",
+  verifying: "waiting for the fleet to verify", "retry-pending": "waiting to try again",
+  "publication-review:pending": "waiting for review", "publication-review:review-preparing": "starting review",
+  "publication-review:review-running": "in review", "publication-review:verdict": "reviewed, waiting for the fleet",
+  "publication-review:repair-pending": "review asked for changes", "publication-review:repair-preparing": "starting repair",
+  "publication-review:repair-running": "repairing after review", "publication-review:approved": "approved, waiting to publish",
+  "publication-review": "in review", "awaiting-ci": "pull request open, waiting for checks",
+  "ci-preparing": "fixing failed checks", "ci-running": "fixing failed checks", "ci-resume": "fixing failed checks",
+  "ci-failed": "checks failed", "owner-review": "pull request waiting for your review",
+  "awaiting-live-proof": "waiting for a live check", queued: "queued", held: "handed back to you",
+};
+
+export function phaseLabel(phase: string | null | undefined): string | null {
+  if (!phase) return null;
+  return PHASE_LABEL[phase] ?? (phase.startsWith("publication-review:") ? "in review" : phase.replace(/[-:]/g, " "));
+}
+
+/** What a box says under its title: the state, with the reset time while it waits for usage, and the
+ * fleet's phase while it is claimed. Only a live worker reads as working. */
 export function beadStatus(b: ProjectBead): string {
   if (b.state === "usage-wait" && b.usage_wait_until) return `usage reset ${clockTime(when(b.usage_wait_until))}`;
+  const phase = phaseLabel(b.phase);
+  if (b.state === "between-runs") return phase && phase !== "agent working" ? phase : "waiting for the fleet's next pass";
+  if (b.state === "in-progress" && phase && phase !== "queued") return phase;
   return BEAD_STATE_LABEL[b.state];
 }
 
-/** One epic's beads left to right by blocking dependency; a box with a scanner run opens it. */
-export function BeadGraph({ beads, onOpen }: { beads: ProjectBead[]; onOpen?: (b: ProjectBead) => void }) {
+/** One epic's beads left to right by blocking dependency; a box with a scanner run opens it. With *onPick*, a
+ * box *canPick* allows is clicked to choose that bead's agent; *pinnedTo* names the agent of a bead's own pin. */
+export function BeadGraph({ beads, onOpen, onPick, canPick, picked, pinnedTo }: {
+  beads: ProjectBead[]; onOpen?: (b: ProjectBead) => void; onPick?: (b: ProjectBead) => void;
+  canPick?: (b: ProjectBead) => boolean; picked?: string | null; pinnedTo?: (b: ProjectBead) => string | null;
+}) {
   const arrow = `bead-arrow-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   if (beads.length === 0) return <p className="px-1 py-3 text-sm text-slate-400">No beads under this epic yet.</p>;
   const layout = layoutPieces(beads);
@@ -50,14 +77,21 @@ export function BeadGraph({ beads, onOpen }: { beads: ProjectBead[]; onOpen?: (b
         const b = byId.get(n.id)!, p = at.get(n.id)!;
         const open = onOpen && b.ticket?.contact ? () => onOpen(b) : undefined;
         const wait = b.state === "usage-wait" && b.usage_wait_until ? fullTime(when(b.usage_wait_until)) : "";
+        const pick = onPick && canPick?.(b) ? () => onPick(b) : undefined;
+        const pin = pinnedTo?.(b);
         return <div key={b.id} data-testid="bead-node" data-bead-id={b.id} data-state={b.state}
-          className={`piece-box absolute rounded-lg border-[1.5px] px-2.5 py-1.5 ${STATE_CLASS[b.state]}`}
+          onClick={pick} data-picked={picked === b.id ? "" : undefined}
+          className={`piece-box absolute rounded-lg border-[1.5px] px-2.5 py-1.5 ${STATE_CLASS[b.state]} ${pick ? "cursor-pointer" : ""} ${picked === b.id ? "ring-2 ring-violet-300" : ""}`}
           style={{ left: p.x, top: p.y, width: W, height: H }} title={wait ? `${b.title}\nResumes ${wait}` : b.title}>
           <div className="piece-title line-clamp-2 text-[13px] font-medium leading-[17px]">
             <span className="piece-id mr-1.5 rounded px-1 py-px align-[1px] font-mono text-[10px] font-semibold">{b.id}</span>{b.title}</div>
           <div className="piece-meta mt-0.5 flex items-center justify-between gap-2 text-[11px] leading-4">
-            <span className="truncate">{beadStatus(b)}{b.assumed ? " · assumed" : ""}</span>
-            {open && <button type="button" onClick={open} className="shrink-0 underline-offset-2 hover:underline">Open run</button>}
+            <span className="truncate">{beadStatus(b)}{b.assumed ? " · assumed" : ""}{pin ? ` · ${pin}` : ""}</span>
+            <span className="flex shrink-0 gap-2">
+              {pick && <button type="button" onClick={(e) => { e.stopPropagation(); pick(); }} aria-label={`Choose the agent for ${b.id}`}
+                className="underline-offset-2 hover:underline">Agent</button>}
+              {open && <button type="button" onClick={(e) => { e.stopPropagation(); open(); }} className="underline-offset-2 hover:underline">Open run</button>}
+            </span>
           </div>
         </div>;
       })}

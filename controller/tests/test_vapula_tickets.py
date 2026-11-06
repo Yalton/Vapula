@@ -46,6 +46,12 @@ class TicketTests(unittest.TestCase):
         self.assertIsNone(thread["issue"])
         self.assertEqual(thread["title"], "vap-1 Fix it")
 
+    def test_a_reviewer_run_of_a_bead_is_titled_as_its_review(self):
+        entry = dict(ENTRY, issue=None, source_bead="vap-1", attempt="review")
+        with patch("fleet.view_registry.load", return_value={"fleet-worker-1": entry}):
+            tickets.sync(self.store)
+        self.assertEqual(self.store.thread("t-fleet-worker-1")["title"], "vap-1 Review: Fix it")
+
     def test_sync_backfills_finished_ticket_agent_without_losing_events(self):
         entry = dict(ENTRY, stopped_at="2026-10-02T01:00:00+00:00", agent_id="codex")
         self.store.upsert_ticket("t-fleet-worker-1", contact_tier="frontier", repo="o/r",

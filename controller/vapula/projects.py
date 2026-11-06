@@ -22,9 +22,14 @@ ASSUMED_LABEL = "assumed"  # agent-fleet-scan.ASSUMED_LABEL: went ahead on recor
 USAGE_WAIT_UNTIL = "fleet_usage_wait_until"  # source-bead metadata the scanner sets while paused
 USAGE_WAIT_PROVIDER = "fleet_usage_wait_provider"
 RELEASED_BRANCH = "fleet_released_branch"  # where the scanner pushed a held bead's work
+PHASE = "fleet_phase"  # agent-fleet-scan.SOURCE_PHASE_KEY: the queue phase, review step after a colon
+PHASE_AT = "fleet_phase_at"
 # How an epic's run state ranks when the page sums several epics into one. needs-owner:
 # nothing left the agent can do, but beads wait on the owner; never shown as finished.
-RUN_STATES = ("running", "usage-wait", "queued", "not-started", "needs-owner", "held", "finished")
+# between-runs (vap-86bm): a bead is claimed (in_progress) but no worker of it is live now, such as
+# after its builder and reviewer finished and before the scanner verifies and publishes it. "running"
+# means a worker session is live.
+RUN_STATES = ("running", "between-runs", "usage-wait", "queued", "not-started", "needs-owner", "held", "finished")
 ENROLL_PREFIX = re.compile(r"^[A-Za-z]([A-Za-z0-9_-]*[A-Za-z0-9_])?$")  # bin/beads-enroll's PREFIX rule
 TICKET_BEAD = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9.]+) ")
 
@@ -88,20 +93,28 @@ def enroll_hint(repo, database=None):
 
 
 def ticket_links(threads, contacts):
-    """{bead id: {thread_id, contact, state}} for the newest scanner run of each repo bead.
+    """{bead id: {thread_id, contact, state, live}} for the newest scanner run of each repo bead
+    that worked on it (a reviewer's run only when there is no other), and *live*: the newest
+    run of it whose worker is live now, reviewer included, as {thread_id, contact}, or None.
 
     *threads* are one repository's ticket threads, newest first; a repo bead's run is
-    titled "<bead id> <title>" (vapula.tickets.sync). *contact* is the agent whose
-    list shows the thread, or None when no agent lists that tier.
+    titled "<bead id> <title>", a reviewer's "<bead id> Review: <title>" (vapula.tickets.sync).
+    *contact* is the agent whose list shows the thread, or None when no agent lists that tier.
     """
-    links = {}
+    work, review, live = {}, {}, {}
     for row in threads:
-        found = TICKET_BEAD.match(row.get("title") or "")
-        if row.get("issue") is not None or not found or found.group(1) in links:
+        title = row.get("title") or ""
+        found = TICKET_BEAD.match(title)
+        if row.get("issue") is not None or not found:
             continue
-        links[found.group(1)] = {"thread_id": row["id"], "contact": tickets.ticket_contact(row, contacts),
-                                 "state": row.get("state")}
-    return links
+        bead_id = found.group(1)
+        link = {"thread_id": row["id"], "contact": tickets.ticket_contact(row, contacts), "state": row.get("state")}
+        reviewer = title[found.end():].startswith(tickets.REVIEW_TITLE)
+        (review if reviewer else work).setdefault(bead_id, link)
+        if row.get("state") == "running":
+            live.setdefault(bead_id, {"thread_id": link["thread_id"], "contact": link["contact"]})
+    return {bead_id: {**(work.get(bead_id) or review[bead_id]), "live": live.get(bead_id)}
+            for bead_id in {*work, *review}}
 
 
 def _parent(row):
@@ -152,6 +165,8 @@ def _epic_state(items):
     waits = sorted(item["usage_wait_until"] for item in open_work if item["state"] == "usage-wait")
     if any(item["state"] == "in-progress" for item in open_work):
         return "running", None
+    if any(item["state"] == "between-runs" for item in open_work):
+        return "between-runs", None
     if waits:
         return "usage-wait", waits[0]
     if any(item["agent"] or item["team"] for item in items):
@@ -226,18 +241,26 @@ def repo_view(rows, tickets=None):
                 if agent or team:
                     break
             wait = metadata.get(USAGE_WAIT_UNTIL)
+            ticket = tickets.get(bead_id)
+            state = _bead_state(row, labels, metadata, by_id)
+            live = bool(ticket and ticket.get("live"))
+            if state == "in-progress" and not live:
+                state = "between-runs"  # claimed, but no worker of it is live: never shown as running
             lane.append({
                 "id": bead_id, "title": row.get("title") or "", "status": row.get("status"),
                 "issue_type": row.get("issue_type"), "priority": row.get("priority"),
                 "assignee": row.get("assignee"), "labels": labels,
                 "parent": _parent(row) if bead_id != top else None, "epic": top,
                 "depends_on": [], "agent": agent, "team": team,
-                "state": _bead_state(row, labels, metadata, by_id),
+                "state": state, "live": live,
                 "assumed": ASSUMED_LABEL in labels,
                 "usage_wait_until": str(wait) if wait else None,
                 "usage_wait_provider": str(metadata.get(USAGE_WAIT_PROVIDER) or "") or None,
                 "released_branch": str(metadata.get(RELEASED_BRANCH) or "") or None,
-                "ticket": tickets.get(bead_id),
+                # The scanner's last phase while claimed; stale once the bead is closed, held or back to open.
+                "phase": str(metadata.get(PHASE) or "") or None if row.get("status") == "in_progress" else None,
+                "phase_at": str(metadata.get(PHASE_AT) or "") or None if row.get("status") == "in_progress" else None,
+                "ticket": ticket,
             })
         known = set(members)
         for item in lane:
@@ -251,7 +274,7 @@ def repo_view(rows, tickets=None):
                       "agents": sorted({item["agent"] for item in lane if item["agent"]}),
                       "counts": {"total": len(work),
                                  "done": sum(item["state"] == "done" for item in work),
-                                 "in_progress": sum(item["state"] in ("in-progress", "usage-wait") for item in work),
+                                 "in_progress": sum(item["state"] in ("in-progress", "between-runs", "usage-wait") for item in work),
                                  "needs_owner": sum(item["state"] in ("needs-owner", "failed") for item in work)}})
         beads += lane
     rank = lambda item: (not isinstance(item.get("priority"), int), item.get("priority") or 0, item["id"])
@@ -453,15 +476,72 @@ def _open_work(view, epics):
             if item["epic"] in epics and item["issue_type"] != "epic" and item["status"] != "closed"]
 
 
-def hold_targets(view, epics, agent_id, previous=()):
+def hold_targets(view, epics, agent_id, previous=(), bead_pins=None):
     """Open work under *epics* that runs on the project's agent *agent_id* (its nearest
     pin), or inherits an epic pin of an agent the project was handed off from (*previous*:
-    a hand-off whose write did not reach that epic): what a release holds. Beads with their
-    own pin elsewhere, epics and closed work are left; so is everything under an epic the
-    project's pin never reached."""
+    a hand-off whose write did not reach that epic), or carries a pin the owner gave it
+    through the project (*bead_pins*: {bead id: agent}, while that pin is still on): what a
+    release holds. Beads with their own pin elsewhere, epics and closed work are left; so
+    is everything under an epic the project's pin never reached."""
+    bead_pins = bead_pins or {}
     return [item["id"] for item in _open_work(view, epics) if not item["team"] and (
         item["agent"] == agent_id
-        or (item["agent"] in previous and not server_beads.agent_label(item["labels"])))]
+        or (item["agent"] in previous and not server_beads.agent_label(item["labels"]))
+        or (item["id"] in bead_pins and server_beads.agent_label(item["labels"]) == bead_pins[item["id"]]))]
+
+
+def pin_bead(database, bead_id, agent_id):
+    """Pin one open, unclaimed bead (not an epic) to *agent_id* as Vapula, or with *agent_id*
+    None take its own agent: pin off so it follows its epic again. The bead is read fresh:
+    StartRefused("bead") when it is gone, closed, running or claimed, an epic, handed to a
+    team, or held. Its other agent: labels are replaced; the rest of its epic is untouched.
+    Returns the agent id its own pin named before, or None."""
+    run, read = server_beads.attached(database)
+    record = _first(read(["show", bead_id]))
+    if record is None:
+        raise StartRefused("bead", f"{bead_id} was not found.")
+    labels = _labels(record)
+    if record.get("issue_type") == "epic":
+        raise StartRefused("bead", f"{bead_id} is an epic; assign the epic's whole project instead.")
+    if record.get("status") == "closed":
+        raise StartRefused("bead", f"{bead_id} is closed.")
+    if record.get("status") == "in_progress" or record.get("assignee"):
+        raise StartRefused("bead", f"{bead_id} is already being worked; it finishes on the agent it started on.")
+    if server_beads.team_label(labels):
+        raise StartRefused("bead", f"{bead_id} is handed to team {server_beads.team_label(labels)}.")
+    if server_beads.HELD_LABEL in labels:
+        raise StartRefused("bead", f"{bead_id} is handed back to you; remove {server_beads.HELD_LABEL} first.")
+    pin = f"{server_beads.AGENT_LABEL}{agent_id}" if agent_id else None
+    others = [label for label in labels if label.startswith(server_beads.AGENT_LABEL) and label != pin]
+    add = [pin] if pin and pin not in labels else []
+    _update(run, bead_id, add, others)
+    if add or others:
+        # The fleet may have claimed it between the read and the write: then it keeps the pin it ran on.
+        after = _first(read(["show", bead_id]))
+        if after is not None and (after.get("status") == "in_progress" or after.get("assignee")):
+            _update(run, bead_id, others, add)
+            raise StartRefused("bead", f"{bead_id} was claimed by the fleet just now; it finishes on the agent it started on.")
+    return server_beads.agent_label(labels)
+
+
+def own_agent(database, bead_id):
+    """The agent the bead's own agent: label names now, or None; raises when bd fails."""
+    _, read = server_beads.attached(database)
+    record = _first(read(["show", bead_id]))
+    return server_beads.agent_label(_labels(record)) if record else None
+
+
+def unpin_beads(database, bead_pins):
+    """Take each pin *bead_pins* ({bead id: agent}) records off its bead, as Vapula, only
+    while that pin is still there: what a release does after holding the beads. A missing
+    bead is skipped. Returns [{epic: bead id, error}] for the ones that failed."""
+    def write(bead_id, run, read):
+        record = _first(read(["show", bead_id]))
+        pin = f"{server_beads.AGENT_LABEL}{bead_pins[bead_id]}"
+        if record is not None and pin in _labels(record):
+            _update(run, bead_id, [], [pin])
+
+    return _each_epic(database, sorted(bead_pins), write) if bead_pins else []
 
 
 def held_under(view, epics):
