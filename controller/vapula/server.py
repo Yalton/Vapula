@@ -1801,7 +1801,7 @@ class App(job_api.JobApiRoutes):
                 return self._json(409, {"error": f"{bead_id} is not a bead under this project's epics."})
             ours = bead_id in row["bead_pins"]
             try:
-                before = projects.pin_bead(row["database"], bead_id, agent_id)
+                before, retried = projects.pin_bead(row["database"], bead_id, agent_id)
             except projects.StartRefused as exc:
                 return self._json(409, {"error": exc.message, "field": exc.field})
             except Exception as exc:  # noqa: BLE001 - the write may still have landed: read back what it did
@@ -1820,10 +1820,10 @@ class App(job_api.JobApiRoutes):
                 self.store.set_project_bead_pin(project_id, bead_id, agent_id)
             if self.store.project(project_id)["state"] != "active":
                 return self._json(409, {"error": "The project was released meanwhile; this bead is held with the rest of its work."})
-        print(f"vapula: project {project_id}: {bead_id} pinned to {agent_id or 'its epic'} (was {before or 'its epic'})",
-              file=sys.stderr)
+        print(f"vapula: project {project_id}: {bead_id} pinned to {agent_id or 'its epic'} (was {before or 'its epic'})"
+              + ("; retried after the fleet gave up" if retried else ""), file=sys.stderr)
         return self._json(200, {"project": self._project_reply(self.store.project(project_id)),
-                                "bead": bead_id, "agent": agent_id, "before": before})
+                                "bead": bead_id, "agent": agent_id, "before": before, "retried": retried})
 
     def _resolve_repository(self, payload=None, query=None):
         values = (query or {}).get("q") or []

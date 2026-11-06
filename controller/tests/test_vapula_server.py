@@ -1718,7 +1718,8 @@ class ProjectStartApiTests(unittest.TestCase):
         project_id = self.with_open_bead()
         self.writes.clear()
         status, body = self.pin(project_id, "w-1.2", "local")
-        self.assertEqual((status, body["bead"], body["agent"], body["before"]), (200, "w-1.2", "local", None), body)
+        self.assertEqual((status, body["bead"], body["agent"], body["before"], body["retried"]),
+                         (200, "w-1.2", "local", None, False), body)
         self.assertEqual([w[1] for w in self.writes], [["update", "w-1.2", "--add-label", "agent:local"]])
         self.assertEqual(body["project"]["bead_pins"], {"w-1.2": "local"})
         self.assertEqual(self.labels["w-1"], ["agent:claude"])  # the epic keeps the project's agent
@@ -1747,6 +1748,13 @@ class ProjectStartApiTests(unittest.TestCase):
         self.failing.clear()
         self.json("POST", f"/api/projects/{project_id}/release", {})
         self.assertEqual(self.pin(project_id, "w-1.2", "local")[0], 409)  # releasing: no new pins
+
+    def test_a_failed_bead_given_to_an_agent_is_tried_again_there(self):
+        project_id = self.with_open_bead()
+        self.labels["w-1.2"] = ["fleet:failed", "human"]
+        status, body = self.pin(project_id, "w-1.2", "local")
+        self.assertEqual((status, body["retried"], self.labels["w-1.2"]), (200, True, ["agent:local"]), body)
+        self.assertEqual(body["project"]["bead_pins"], {"w-1.2": "local"})
 
     def test_the_owners_own_pin_is_not_taken_over_by_the_project(self):
         project_id = self.with_open_bead()

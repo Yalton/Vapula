@@ -495,7 +495,9 @@ def pin_bead(database, bead_id, agent_id):
     None take its own agent: pin off so it follows its epic again. The bead is read fresh:
     StartRefused("bead") when it is gone, closed, running or claimed, an epic, handed to a
     team, or held. Its other agent: labels are replaced; the rest of its epic is untouched.
-    Returns the agent id its own pin named before, or None."""
+    A bead the fleet gave up on (fleet:failed) is tried again: its fleet:failed and human
+    labels come off with the same write, and the fleet's next scan claims it afresh.
+    Returns (the agent id its own pin named before or None, whether it is retried)."""
     run, read = server_beads.attached(database)
     record = _first(read(["show", bead_id]))
     if record is None:
@@ -514,14 +516,18 @@ def pin_bead(database, bead_id, agent_id):
     pin = f"{server_beads.AGENT_LABEL}{agent_id}" if agent_id else None
     others = [label for label in labels if label.startswith(server_beads.AGENT_LABEL) and label != pin]
     add = [pin] if pin and pin not in labels else []
+    retried = server_beads.FAILED_LABEL in labels
+    if retried:
+        others += [label for label in (server_beads.FAILED_LABEL, server_beads.HUMAN_LABEL) if label in labels]
     _update(run, bead_id, add, others)
-    if add or others:
+    # A failed bead could not be claimed before this write; any claim after it is the retry.
+    if (add or others) and not retried:
         # The fleet may have claimed it between the read and the write: then it keeps the pin it ran on.
         after = _first(read(["show", bead_id]))
         if after is not None and (after.get("status") == "in_progress" or after.get("assignee")):
             _update(run, bead_id, others, add)
             raise StartRefused("bead", f"{bead_id} was claimed by the fleet just now; it finishes on the agent it started on.")
-    return server_beads.agent_label(labels)
+    return server_beads.agent_label(labels), retried
 
 
 def own_agent(database, bead_id):

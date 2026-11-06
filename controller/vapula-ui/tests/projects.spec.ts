@@ -418,6 +418,29 @@ test("one bead of a running project is given to another agent from its graph box
   expect(posted[1].body).toEqual({ agent: null });
 });
 
+test("a bead the fleet gave up on is tried again on the agent chosen for it", async ({ page }) => {
+  const posted: unknown[] = [];
+  const failed = bead("w-1.4", "failed", { labels: ["fleet:failed", "human"] });
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: { ...VIEW, beads: [...VIEW.beads, failed] }, enroll: ENROLLED } }));
+  const running = project({ epics: ["w-1"], agent: "claude", run: { state: "running", usage_wait_until: null, needs_owner: 1 } });
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [running] } }));
+  await page.route("**/api/projects/p-0123456789ab/beads/**", (route) => {
+    posted.push(route.request().postDataJSON());
+    return route.fulfill({ json: { project: { ...running, bead_pins: { "w-1.4": "local" } },
+      bead: "w-1.4", agent: "local", before: null, retried: true } });
+  });
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await page.getByTestId("epic-lane").locator('[data-bead-id="w-1.4"]').click();
+  const panel = page.getByTestId("bead-agent");
+  await expect(panel.getByTestId("bead-retry")).toContainText("tries it again there");
+  await panel.getByLabel("Agent for w-1.4").selectOption("local");
+  await panel.getByRole("button", { name: "Try it again on this agent" }).click();
+  await expect.poll(() => posted).toEqual([{ agent: "local" }]);
+});
+
 test("starting a project past the usage gate is confirmed first", async ({ page }) => {
   const posted: unknown[] = [];
   page.on("dialog", (dialog) => void dialog.dismiss());
