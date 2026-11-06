@@ -10110,6 +10110,49 @@ class ScannerLifecycleProofTests(unittest.TestCase):
 
 
 class ScannerPublicationReviewTests(unittest.TestCase):
+    def test_publication_review_uses_only_its_pinned_agents_usage_override(self):
+        cases = (
+            ("matching override", ["agent:codex", "usage:past-gate:codex"], 71, False, "codex", True),
+            ("no override", ["agent:codex"], 71, False, "codex", False),
+            ("other agents override", ["agent:codex", "usage:past-gate:claude"], 71, False, "codex", False),
+            ("explicit gate", ["agent:codex", "usage:gated:codex"], 71, True, "codex", False),
+            ("vendor limit", ["agent:codex", "usage:past-gate:codex"], 100, False, "codex", False),
+            ("unmeasured", ["agent:codex", "usage:past-gate:codex"], None, False, "codex", False),
+            ("unpinned", [], 71, True, "codex", False),
+            ("fallback strips pin", ["agent:codex", "usage:past-gate:codex"],
+             71, True, "antigravity", False),
+        )
+        for name, labels, weekly, agent_past_gate, tier, expected in cases:
+            with self.subTest(name=name):
+                raw = settings_fixture.sample()
+                raw["agents"][2]["past_usage_gate"] = agent_past_gate
+                settings = scan.fleet_settings.validate(raw)
+                bead = {"id": "review-gate", "status": "in_progress", "labels": labels,
+                        "metadata": {"repo": "o/r", "review_tier": tier, "review_workspace": "/retained/candidate",
+                                     "review_commit": "exact-head", "review_branch": "fix/issue-7", "review_round": 1}}
+                used = {"codex": {"seven_day": weekly}} if weekly is not None else {}
+                worker = scan.isolation.Worker("reviewer", "http://e", "k", "c", scan.isolation.OPENCODE)
+                with patch.object(scan, "FLEET_SETTINGS", settings), \
+                        patch.object(scan, "parked_turn_taken", return_value=False), \
+                        patch.object(scan.usage, "choose_provider", return_value="codex"), \
+                        patch.object(scan, "wait_for_ticket_agent", return_value=False), \
+                        patch.object(scan, "_head", return_value="exact-head"), \
+                        patch.object(scan.recovery, "prepare"), \
+                        patch.object(scan, "project_settings", return_value={}), \
+                        patch.object(scan, "set_phase") as phase, \
+                        patch.object(scan.beads, "set_metadata") as update, \
+                        patch.object(scan, "start_isolated", return_value=worker) as launch:
+                    count = scan._start_publication_worker(bead, "token", "review", "prompt", 1, used)
+                self.assertEqual(count, int(expected))
+                if expected:
+                    self.assertEqual(launch.call_args.args[2], "codex")
+                    self.assertEqual(launch.call_args.kwargs["bead"]["metadata"]["review_commit"], "exact-head")
+                    self.assertEqual(phase.call_args.kwargs["review_state"], "review-running")
+                    update.assert_not_called()
+                else:
+                    launch.assert_not_called()
+                    update.assert_called_once_with("review-gate", review_wait="waiting for codex review usage")
+
     def test_fresh_candidate_discards_stale_review_repair_resume_workspace(self):
         metadata = {"repo": "o/r", "review_enabled": "yes", "reviewed_commit": "old-head",
                     "review_commit": "old-head", "review_repair_used": "no",
@@ -10192,13 +10235,13 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                         "review_repair_key": "k", "review_repair_conversation": "old-run",
                         "review_repair_runtime": scan.isolation.OPENCODE}
             bead = {"id": "fleet-review-repair-quota", "status": "in_progress",
-                    "labels": ["agent:codex"], "metadata": metadata}
+                    "labels": ["agent:codex", "usage:past-gate:codex"], "metadata": metadata}
             def save(_bead_id, **fields):
                 metadata.update(fields)
             def labels(_bead_id, updated):
                 bead["labels"] = updated
             events = [{"type": "error", "error": "The usage limit has been reached"}]
-            available = {"codex": {"five_hour": 50, "seven_day": 30}}
+            available = {"codex": {"five_hour": 50, "seven_day": 71}}
             launched = []
             def launch(workspace, prompt, tier, settings, **kwargs):
                 launched.append((Path(workspace), prompt, tier, kwargs["read_only"]))
