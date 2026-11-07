@@ -1325,7 +1325,15 @@ USAGE_CONTINUE = ("\n\nContinue where you left off. Your previous session stoppe
                   "the task; do not start over.\n")
 USAGE_WAIT_CLEARED = {"usage_wip_ref": "", "usage_wip_sha": "", "usage_wip_base": "", "usage_wip_error": "",
                       "usage_wip_failures": 0, "usage_wait_until": "", "usage_wait_noted": "",
-                      "usage_limited": "", "usage_wait_kind": ""}
+                      "usage_limited": "", "usage_wait_kind": "", "resume_reason": ""}
+# A needs-owner bead the owner answered resumes from the work its run pushed to its
+# needs-owner branch, through the usage resume above (vap-7al4.2).
+OWNER_ANSWER_CONTINUE = ("\n\nContinue where you left off. Your previous session stopped to ask the owner; "
+                         "their answers are in the task's \"Owner answers\" section. The work so far is in "
+                         "this workspace as uncommitted changes. Check it, apply the answers and finish the "
+                         "task; do not start over. If the answers still leave a question only the owner can "
+                         "answer, ask it as before.\n")
+RESUME_REASON_OWNER = "owner-answer"
 
 
 def _usage_iso(epoch):
@@ -5241,14 +5249,16 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=N
     if ADOPT_HEAD_LABEL in (claimed.get("labels") or []):
         return adopt_fixed_conflict_head(repo, database, claimed, existing, labels, token)
     # Worked before (merged or given up) and made ready again by a human.
+    resume = owner_answer_resume(claimed, existing.get("metadata"))
     beads.reopen_closed(existing["id"])
     beads.set_labels(existing["id"], labels)
     beads.set_description(existing["id"], body)
     beads.set_metadata(existing["id"], phase="queued", issue_title=title, bead_intake_at=now,
                        bead_give_up="", bead_released="", bead_closed="", bead_noted_pr="",
                        bead_noted_attempts=0, bug_report=bug_mark(claimed), **FRESH_ATTEMPT_FIELDS,
-                       ask_first=ask_first(claimed))
-    print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier}{pinned})")
+                       ask_first=ask_first(claimed), needs_owner_resume="", **resume)
+    resumed = f", resuming its work from {resume['usage_wip_ref']} with the owner's answer" if resume else ""
+    print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier}{pinned}){resumed}")
     return existing["id"]
 
 
@@ -5256,6 +5266,23 @@ def ask_first(claimed):
     """"yes" when the owner gave this bead to an agent while it waited on them (fleet:ask):
     its run asks the owner what it needs before building (vap-kwlc)."""
     return "yes" if server_beads.ASK_LABEL in (claimed.get("labels") or []) else ""
+
+
+def owner_answer_resume(claimed, metadata):
+    """The usage resume fields for a requeued needs-owner bead the owner answered after
+    its run handed it back, or {} for a fresh start (vap-7al4.2). A bead requeued by
+    hand (human removed, no recorded answer since) starts fresh, as it always did."""
+    try:
+        saved = json.loads((metadata or {}).get("needs_owner_resume") or "null")
+    except ValueError:
+        return {}
+    if not isinstance(saved, dict) or not all(saved.get(key) for key in ("ref", "sha", "base", "at")):
+        return {}
+    answers = bead_work.owner_answers((claimed.get("metadata") or {}).get(server_beads.OWNER_ANSWERS_KEY))
+    if not any(str(item.get("at") or "") >= saved["at"] for item in answers):
+        return {}
+    return {"usage_wip_ref": saved["ref"], "usage_wip_sha": saved["sha"], "usage_wip_base": saved["base"],
+            "resume_reason": RESUME_REASON_OWNER}
 
 
 def blocker_names(blockers):
@@ -7057,8 +7084,13 @@ def hand_to_owner(bead, metadata, candidate, token):
             where = f"The unfinished work is on branch {branch} ({sha[:12]}); it was not merged."
             # Recorded so cleanup deletes exactly what was pushed, never a lookalike name.
             recorded = recorded_needs_owner_branches(metadata)
+            # Where an answered bead resumes (vap-7al4.2): kept through the requeue's fresh fields.
+            resume = (json.dumps({"ref": f"refs/heads/{branch}", "sha": sha, "base": metadata["starting_sha"],
+                                  "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                      if metadata.get("starting_sha") else "")
             beads.set_metadata(bead["id"], needs_owner_branches=" ".join([*recorded, branch]
-                                                                          if branch not in recorded else recorded))
+                                                                          if branch not in recorded else recorded),
+                               needs_owner_resume=resume)
     note = f"{metadata['needs_owner_question'].strip()}\n\n{where}"
     reason = "the agent found no safe assumption and needs the owner"
     beads.set_labels(bead["id"], stuck_labels(bead))
@@ -8930,7 +8962,8 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         _, starting_sha = recovery.prepare_resume(
             workdir, repo_url(repo), work_branch(number, bead_id), token=token, base=resume["base"],
             wip_ref=resume["ref"], wip_sha=resume["sha"])
-        prompt += USAGE_CONTINUE
+        prompt += (OWNER_ANSWER_CONTINUE if ((bead or {}).get("metadata") or {}).get("resume_reason")
+                   == RESUME_REASON_OWNER else USAGE_CONTINUE)
     else:
         _, starting_sha = prepare_worker_workspace(workdir, repo, work_branch(number, bead_id), bot, token, base)
     # Resolve frontier to a concrete provider once: the agent configuration and
