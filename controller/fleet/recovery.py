@@ -34,6 +34,12 @@ class Candidate:
 class Verification:
     passed: bool
     detail: str
+    # The verifier ran out of time: a slow or loaded host as often as the candidate (vap-jxf7).
+    timed_out: bool = False
+
+
+def _timed_out(passed, detail):
+    return not passed and detail.rsplit("\n", 1)[-1].startswith(isolation.TIMED_OUT)
 
 
 # Tool caches the worker image keeps inside the checkout (CARGO_HOME lives
@@ -214,7 +220,7 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
     if passed and "unittest" in command and _ZERO_UNITTESTS.search(detail):
         return Verification(False, f"verification rejected: unittest discovered zero tests\n{detail}".strip())
     if not passed or not e2e_command:
-        return Verification(passed, detail)
+        return Verification(passed, detail, _timed_out(passed, detail))
     try:
         destination = evidence.new_run(candidate.workspace)
     except ValueError as exc:
@@ -223,7 +229,8 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
                                               timeout_seconds=e2e_timeout_seconds,
                                               evidence_dir=destination,
                                               **({"ecosystem": ecosystem} if ecosystem else {}))
-    return Verification(e2e_passed, f"E2E {'passed' if e2e_passed else 'failed'}:\n{e2e_detail}".strip())
+    return Verification(e2e_passed, f"E2E {'passed' if e2e_passed else 'failed'}:\n{e2e_detail}".strip(),
+                        _timed_out(e2e_passed, e2e_detail))
 
 
 def _destination(trusted: Path, relative: Path) -> Path:

@@ -6090,6 +6090,33 @@ class BeadWorkerTests(unittest.TestCase):
                          "Python verify could not reach PyPI/registry after 3 attempts: "
                          "PyPI did not answer the Python prefetch")
 
+    def test_a_verify_timeout_is_retried_not_failed_then_goes_to_the_owner(self):
+        """vap-jxf7: a correct candidate on a loaded host must not lose an attempt or its tier."""
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        slow = scan.recovery.Verification(False, "ok cmd/los 29s\nverification timed out after 900s", True)
+        for previous in (0, 1):
+            bead = mirror(verify_infra_failures=previous)
+            with self.subTest(previous=previous), \
+                    patch.object(scan.recovery, "verify", return_value=slow), \
+                    patch.object(scan.beads, "set_metadata") as set_metadata, \
+                    patch.object(scan, "mark_repair_stuck") as stuck, \
+                    self.assertRaisesRegex(scan.isolation.InfrastructureError, "timed out after 900s"):
+                scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token", retry_timeout=True)
+            set_metadata.assert_called_once_with(bead["id"], verify_infra_failures=previous + 1)
+            stuck.assert_not_called()
+        bead = mirror(verify_infra_failures=2)
+        with patch.object(scan.recovery, "verify", return_value=slow), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            self.assertIsNone(scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token",
+                                                    retry_timeout=True))
+        self.assertEqual(stuck.call_args.args[2],
+                         "verification kept timing out after 3 attempts: verification timed out after 900s; "
+                         "a slower suite sets verify_timeout_seconds (up to 3600) in .fleet.json")
+        # A caller without its own re-entry gets the timeout back as a failed verification.
+        with patch.object(scan.recovery, "verify", return_value=slow), patch.object(scan.beads, "set_metadata"):
+            self.assertIs(scan.verify_candidate(mirror(), candidate, dict(self.SETTINGS), "token"), slow)
+
     def test_a_verify_that_answers_resets_the_infrastructure_count(self):
         candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
         bead = mirror(maintenance_ecosystem="python", verify_infra_failures=2)

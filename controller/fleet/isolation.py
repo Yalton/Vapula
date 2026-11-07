@@ -29,6 +29,8 @@ import uuid
 IMAGE = os.environ.get("FLEET_AGENT_IMAGE", "fleet-worker:latest")
 DOCKER = os.environ.get("FLEET_DOCKER", "docker")
 VERIFY_TIMEOUT_SECONDS = int(os.environ.get("FLEET_VERIFY_TIMEOUT", "300"))
+# The last line of a verify that ran out of time (recovery.Verification.timed_out).
+TIMED_OUT = "verification timed out after"
 VERIFY_OUTPUT_LIMIT = 4 * 1024 * 1024
 # `docker create` only prepares the container; it is not the verification.
 CREATE_TIMEOUT_SECONDS = 60
@@ -872,7 +874,7 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
                                              timeout=timeout)
                 except subprocess.TimeoutExpired as exc:
                     output = output_tail(timeout_error=exc)
-                    result = (False, f"{output}\nverification timed out after {timeout}s".strip())
+                    result = (False, f"{output}\n{TIMED_OUT} {timeout}s".strip())
         finally:
             try:
                 try:
