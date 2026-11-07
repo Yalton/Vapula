@@ -122,6 +122,12 @@ class McpTests(unittest.TestCase):
            "FLEET_BEELZE_MCP_URL": "http://172.20.0.1:8793/mcp", "FLEET_BEELZE_GEMINI_TOKEN": "beelze-secret-1",
            "FLEET_MLBOX_MCP_URL": "", "FLEET_MLBOX_MCP_TOKEN": ""}
 
+    def setUp(self):
+        # These cases are about the team and remote servers; LocalMcpTests covers the stdio ones.
+        no_local = patch("fleet.claude_worker.MCP", ())
+        no_local.start()
+        self.addCleanup(no_local.stop)
+
     def launch(self, **kwargs):
         with patch.dict(os.environ, self.ENV):
             return antigravity_worker.launch_args(NAME, Path("/w"), "p", "s", Path("/c"), **kwargs)
@@ -176,6 +182,48 @@ class McpTests(unittest.TestCase):
         _, env = self.launch(agent_id="claude")
         self.assertNotIn("FLEET_MCP_CONFIG", env)
 
+
+
+class LocalMcpTests(unittest.TestCase):
+    """The image's stdio MCP servers, as a Claude Code worker gets them (vap-ukd4)."""
+
+    def launch(self, **kwargs):
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "", "FLEET_BEELZE_MCP_URL": "",
+                                     "FLEET_MLBOX_MCP_URL": ""}):
+            return antigravity_worker.launch_args(NAME, Path("/w"), "p", "s", Path("/c"), **kwargs)
+
+    def test_a_writing_worker_gets_the_images_stdio_servers_in_agys_format(self):
+        from fleet import claude_worker
+        with patch("fleet.claude_worker.MCP", ("serena", "playwright", "eyesol8")):
+            args, env = self.launch(agent_id="gemini")
+        servers = json.loads(env["FLEET_MCP_CONFIG"])["mcpServers"]
+        self.assertEqual(set(servers), {"serena", "playwright", "eyesol8"})
+        for name, entry in servers.items():
+            # The shape `agy mcp add` writes for a command; the same programs Claude Code starts.
+            self.assertEqual(set(entry), {"command", "args", "disabled"})
+            self.assertFalse(entry["disabled"])
+            self.assertEqual(entry["command"], claude_worker.MCP_SERVERS[name]["command"])
+        self.assertEqual(servers["playwright"]["args"], claude_worker.MCP_SERVERS["playwright"]["args"])
+        serena = servers["serena"]["args"]
+        self.assertEqual(serena[serena.index("--context") + 1], "antigravity")
+        self.assertIn("/workspace", serena)
+        # Claude Code's own entry is left as it was.
+        self.assertIn("claude-code", claude_worker.MCP_SERVERS["serena"]["args"])
+        self.assertIn("mcp_config.json", args[-1])
+
+    def test_fleet_claude_mcp_chooses_the_servers(self):
+        with patch("fleet.claude_worker.MCP", ("eyesol8",)):
+            _, env = self.launch()
+        self.assertEqual(set(json.loads(env["FLEET_MCP_CONFIG"])["mcpServers"]), {"eyesol8"})
+        with patch("fleet.claude_worker.MCP", ("nope",)), self.assertRaises(ValueError):
+            self.launch()
+
+    def test_a_read_only_worker_gets_no_stdio_server(self):
+        # Its deny rules allow only the team tools; Serena's tools can edit.
+        with patch("fleet.claude_worker.MCP", ("serena", "playwright", "eyesol8")):
+            args, env = self.launch(read_only=True)
+        self.assertNotIn("FLEET_MCP_CONFIG", env)
+        self.assertNotIn("mcp_config", args[-1])
 
 class StartTests(unittest.TestCase):
     def setUp(self):
