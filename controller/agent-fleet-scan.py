@@ -2098,20 +2098,57 @@ def merge_ready_pulls(repo, branch, bot, token):
             if not reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 continue
         try:
-            gitea(f"/repos/{repo}/pulls/{pull['number']}/merge", token, "POST",
-                  {"Do": "merge", "head_commit_id": sha} if metadata.get("maintenance_issue") == "yes"
-                  else {"Do": "merge"})
+            gitea(f"/repos/{repo}/pulls/{pull['number']}/merge", token, "POST", merge_payload(pull, sha))
         except RuntimeError as exc:
             print(f"  {repo}!{pull['number']}: merge deferred ({exc})")
             continue
         merged += 1
         print(f"  {repo}!{pull['number']}: green, merged into {branch}")
+        report_branch_left(repo, pull, token)
 
         issue_number = pull_issue_number(pull)
         if issue_number is None and not bead_work.pull_bead_id(pull):
             continue
         complete_merged_pull(repo, pull, index, token)
     return merged
+
+
+def merge_payload(pull, sha):
+    """The Forgejo merge request for a green *pull* (vap-lh3p).
+
+    head_commit_id makes Forgejo refuse the merge when the head moved past
+    *sha*, the commit whose checks were read, so a later push is never merged
+    unchecked. A fleet branch (not Vapula's own direct/ branch) is deleted with
+    the merge: this host's repositories keep merged branches by default.
+    """
+    payload = {"Do": "merge", "head_commit_id": sha}
+    if not is_direct_pull(pull):
+        payload["delete_branch_after_merge"] = True
+    return payload
+
+
+def report_branch_left(repo, pull, token):
+    """Say in the scan journal when a merged fleet branch is still there; never raises."""
+    head = pull.get("head") or {}
+    name = head.get("ref") or ""
+    same_repo = ((head.get("repo") or {}).get("full_name") or repo) == repo
+    if is_direct_pull(pull) or not name or not same_repo:
+        return
+    try:
+        gitea(f"/repos/{repo}/branches/{urllib.parse.quote(name, safe='')}", token)
+    except ScanTimeout:
+        raise
+    except GiteaHTTPError as exc:
+        if exc.status == 404:
+            return  # deleted with the merge
+        print(f"  {repo}!{pull['number']}: could not check that {name} was deleted ({one_line(exc, token)})",
+              file=sys.stderr)
+        return
+    except Exception as exc:  # noqa: BLE001 - the merge stands; this is only a report
+        print(f"  {repo}!{pull['number']}: could not check that {name} was deleted ({one_line(exc, token)})",
+              file=sys.stderr)
+        return
+    print(f"  {repo}!{pull['number']}: merged, but branch {name} was not deleted", file=sys.stderr)
 
 
 # Upkeep kinds whose fixes no controller check proves. Their candidates fail
