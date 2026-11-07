@@ -10618,7 +10618,9 @@ class ScannerPublicationReviewTests(unittest.TestCase):
             ("vendor limit", ["agent:codex", "usage:past-gate:codex"], 100, False, "codex", False),
             ("unmeasured", ["agent:codex", "usage:past-gate:codex"], None, False, "codex", False),
             ("unpinned", [], 71, True, "codex", False),
-            ("fallback strips pin", ["agent:codex", "usage:past-gate:codex"],
+            # Antigravity reviews its own work (vap-cfs7): no frontier fallback, so the wait
+            # is for Antigravity usage, which this snapshot does not measure.
+            ("antigravity review", ["agent:codex", "usage:past-gate:codex"],
              71, True, "antigravity", False),
         )
         for name, labels, weekly, agent_past_gate, tier, expected in cases:
@@ -10650,7 +10652,7 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                     update.assert_not_called()
                 else:
                     launch.assert_not_called()
-                    update.assert_called_once_with("review-gate", review_wait="waiting for codex review usage")
+                    update.assert_called_once_with("review-gate", review_wait=f"waiting for {tier} review usage")
 
     def test_fresh_candidate_discards_stale_review_repair_resume_workspace(self):
         metadata = {"repo": "o/r", "review_enabled": "yes", "reviewed_commit": "old-head",
