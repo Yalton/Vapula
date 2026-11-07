@@ -12031,8 +12031,9 @@ class HandOffPinTests(unittest.TestCase):
         set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:codex", "usage:past-gate:codex"])
         self.assertEqual(walk.call_args.args, ("vap", "vap-1"))
 
-    def hand_off(self, row, mark=("agent", "claude"), override="past-gate"):
-        """Run the wake pass over one in-progress mirror; returns its labels and metadata after."""
+    def hand_off(self, row, mark=("agent", "claude"), override="past-gate", running=frozenset()):
+        """Run the wake pass over one in-progress mirror; returns its labels and metadata after.
+        *running*: the worker containers Docker lists as running (an exception: Docker fails)."""
         def save(_id, **fields):
             row["metadata"].update(fields)
         def relabel(_id, labels):
@@ -12043,6 +12044,9 @@ class HandOffPinTests(unittest.TestCase):
                 patch.object(scan.server_beads, "handoff", return_value=(mark, override)), \
                 patch.object(scan.server_beads, "note"), patch.object(scan.server_beads, "set_metadata"), \
                 patch.object(scan.server_beads, "unset_metadata"), \
+                patch.object(scan.isolation, "running_workers",
+                             **({"side_effect": running} if isinstance(running, Exception)
+                                else {"return_value": set(running)})), \
                 patch.object(scan.view_registry, "record_alert"), patch("builtins.print"):
             scan.wake_usage_waits(self.USED, "token", now=NOW)
         return row["labels"], row["metadata"]
@@ -12094,6 +12098,25 @@ class HandOffPinTests(unittest.TestCase):
         self.assertEqual(metadata["phase"], scan.PHASE_PUBLICATION_REVIEW)
         self.assertEqual(metadata["review_state"], "pending")
 
+    def test_a_parked_repair_still_naming_its_finished_worker_moves(self):
+        """vap-qwd2: avs.9's mirror kept worker_container from its first attempt after
+        verification failed, so three scans after the deploy parked it on codex again."""
+        row = self.queued(list(self.CODEX), status="in_progress", phase="verification-failed",
+                          capacity_wait_reason="retained repair blocked; frontier usage unavailable",
+                          candidate_workspace="/retained/avs-9", attempts_frontier=1, attempt_kind="normal",
+                          worker_container="fleet-worker-dc7f71fd56b84559", worker_agent="codex",
+                          worker_runtime="opencode", review_tier="codex")
+        labels, metadata = self.hand_off(row, running={"fleet-worker-other"})
+        self.assertEqual(labels, ["tier:frontier", "agent:claude", "usage:past-gate:claude"])
+        self.assertEqual(metadata["capacity_wait_reason"], "")
+        self.assertEqual(scan.launch_tier(row, "frontier", self.USED), "claude")
+
+    def test_a_recorded_worker_blocks_the_move_when_docker_cannot_list_workers(self):
+        row = self.queued(list(self.CODEX), status="in_progress", phase="verification-failed",
+                          capacity_wait_reason="x", worker_container="fleet-worker-1")
+        labels, _ = self.hand_off(row, running=RuntimeError("docker down"))
+        self.assertEqual(labels, self.CODEX)
+
     def test_a_running_worker_or_an_unhanded_bead_is_not_moved(self):
         running = self.queued(list(self.CODEX), status="in_progress", phase="verification-failed",
                               capacity_wait_reason="x", worker_container="fleet-worker-1")
@@ -12101,7 +12124,7 @@ class HandOffPinTests(unittest.TestCase):
                                 review_state="review-running", review_tier="codex")
         for row in (running, reviewing):
             with self.subTest(row["metadata"]["phase"]):
-                labels, metadata = self.hand_off(row)
+                labels, metadata = self.hand_off(row, running={"fleet-worker-1"})
                 self.assertEqual(labels, self.CODEX)
                 self.assertEqual(metadata.get("review_tier", "codex"), "codex")
         parked = self.queued(list(self.CODEX), status="in_progress", phase="verification-failed",
