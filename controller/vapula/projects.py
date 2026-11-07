@@ -24,6 +24,7 @@ USAGE_WAIT_PROVIDER = "fleet_usage_wait_provider"
 RELEASED_BRANCH = "fleet_released_branch"  # where the scanner pushed a held bead's work
 PHASE = "fleet_phase"  # agent-fleet-scan.SOURCE_PHASE_KEY: the queue phase, review step after a colon
 PHASE_AT = "fleet_phase_at"
+WAIT = "fleet_wait"  # agent-fleet-scan.SOURCE_WAIT_KEY: why a due publication review has not started
 # How an epic's run state ranks when the page sums several epics into one. needs-owner:
 # nothing left the agent can do, but beads wait on the owner; never shown as finished.
 # between-runs (vap-86bm): a bead is claimed (in_progress) but no worker of it is live now, such as
@@ -260,6 +261,7 @@ def repo_view(rows, tickets=None):
                 # The scanner's last phase while claimed; stale once the bead is closed, held or back to open.
                 "phase": str(metadata.get(PHASE) or "") or None if row.get("status") == "in_progress" else None,
                 "phase_at": str(metadata.get(PHASE_AT) or "") or None if row.get("status") == "in_progress" else None,
+                "wait": str(metadata.get(WAIT) or "") or None if row.get("status") == "in_progress" else None,
                 "ticket": ticket,
             })
         known = set(members)
