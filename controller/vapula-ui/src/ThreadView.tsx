@@ -284,6 +284,42 @@ function LiveUsageBar({ usage }: { usage: LiveUsage }) {
 const teamOpen = (thread: Thread) => thread.kind === "team" && Boolean(thread.team)
   && !["merged", "failed", "stopping", "stopped"].includes(thread.state);
 
+/** A ticket thread's bead waits on the owner: its question, and a box to answer it.
+ * The answer is kept on the bead and its agent's next run reads it (vap-kwlc). */
+function OwnerAnswer({ threadId, question, onAnswered, onAuthLost }:
+  { threadId: string; question: { bead: string; question: string }; onAnswered: () => void; onAuthLost: () => void }) {
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const [notice, setNotice] = useState("");
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!text.trim()) return;
+    setSending(true);
+    setNotice("");
+    api.message(threadId, text)
+      .then(() => { setText(""); setNotice("Answer saved — the bead goes back to its agent"); onAnswered(); })
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setNotice(err.message); })
+      .finally(() => setSending(false));
+  };
+  return (
+    <form onSubmit={submit} data-testid="owner-answer" className="border-t border-white/8 bg-(--surface-panel) px-4 py-4 sm:px-7">
+      <div className="mx-auto max-w-4xl">
+        <p className="mb-1 text-sm font-medium text-amber-200">{question.bead} is waiting on you</p>
+        {question.question
+          ? <div className="mb-3 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-200">{question.question}</div>
+          : <p className="mb-3 text-sm text-slate-400">The agent's question is in the bead's notes.</p>}
+        {notice && <p className="mb-2 text-sm text-amber-200" role="status">{notice}</p>}
+        <div className="flex items-end gap-2 rounded-2xl border border-white/10 bg-(--surface-composer) p-1.5 focus-within:border-violet-300/50">
+          <textarea aria-label="Answer" value={text} maxLength={4000} rows={3} onChange={(e) => setText(e.target.value)}
+            className="min-w-0 flex-1 resize-y bg-transparent px-3 py-2 text-sm text-white outline-none placeholder:text-slate-400"
+            placeholder="Answer the agent's questions…" />
+          <button disabled={sending || !text.trim()} aria-label="Send answer" className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-400 text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-40"><ArrowUp size={18} /></button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
 export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onAuthLost }:
   { threadId: string; contact: Contact | null; contacts: Contact[]; onBack: () => void;
     onDeleted: () => void; onAuthLost: () => void }) {
@@ -761,7 +797,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
         {thread.state === "merged" && thread.repo_created && thread.repo && <CreatedRepo thread={thread} />}
         </div>
       </div>
-      {thread.kind === "team" && ["stopping", "stopped"].includes(thread.state) ? null : thread.readonly ? (
+      {thread.kind === "team" && ["stopping", "stopped"].includes(thread.state) ? null : thread.owner_question ? (
+        <OwnerAnswer threadId={threadId} question={thread.owner_question} onAuthLost={onAuthLost}
+          onAnswered={() => api.thread(threadId).then((t) => setThread((prev) => ({ ...prev, ...t }))).catch(() => undefined)} />
+      ) : thread.readonly ? (
         <div className="border-t border-white/8 bg-(--surface-panel) px-6 py-4 text-center text-sm text-slate-500">Ticket thread · discuss on the Gitea issue</div>
       ) : thread.released_branch ? (
         // Released is terminal for the bot: the owner continues the work from the branch.

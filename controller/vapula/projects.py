@@ -35,6 +35,39 @@ ENROLL_PREFIX = re.compile(r"^[A-Za-z]([A-Za-z0-9_-]*[A-Za-z0-9_])?$")  # bin/be
 TICKET_BEAD = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9.]+) ")
 
 
+NEEDS_OWNER_NOTE = "The agent found no safe assumption and needs the owner:"
+OWNER_QUESTION_CHARS = 4000
+
+
+def owner_question(notes):
+    """The agent's latest needs-owner question in a bead's *notes*, or "" (vap-kwlc)."""
+    notes = notes if isinstance(notes, str) else ""
+    at = notes.rfind(NEEDS_OWNER_NOTE)
+    if at < 0:
+        return ""
+    text = notes[at + len(NEEDS_OWNER_NOTE):].strip()
+    # The scanner ends the note with how to answer; the thread shows its own way.
+    hint = text.rfind("\n\nAnswer in the bead")
+    text = (text[:hint] if hint >= 0 else text).strip()
+    return text if len(text) <= OWNER_QUESTION_CHARS else text[:OWNER_QUESTION_CHARS].rstrip() + "\n[cut; read the bead for the rest]"
+
+
+def waiting_ticket_bead(title, rows):
+    """(bead id, question) when the ticket thread titled *title* is for a bead in *rows*
+    that waits on the owner (needs-owner), else None."""
+    match = TICKET_BEAD.match(title or "")
+    if not match:
+        return None
+    row = next((item for item in rows if item.get("id") == match.group(1)), None)
+    if row is None:
+        return None
+    labels = _labels(row)
+    by_id = {item["id"]: item for item in rows}
+    if _bead_state(row, labels, row.get("metadata") or {}, by_id) != "needs-owner":
+        return None
+    return row["id"], owner_question(row.get("notes"))
+
+
 class BeadsCache:
     """Checked rows per database, reloaded after *ttl* seconds.
 
@@ -62,6 +95,11 @@ class BeadsCache:
         if cached[2] is not None:
             raise cached[2]
         return cached[1]
+
+    def forget(self, database):
+        """Reload *database* on its next read: a write just changed it."""
+        with self._lock:
+            self._entries.pop(database, None)
 
     def forget(self, database):
         """Drop *database*'s entry: the next read loads it again (after Vapula wrote to it)."""

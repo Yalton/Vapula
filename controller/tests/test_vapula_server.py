@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import broker_client, view_registry
+from fleet import broker_client, server_beads, view_registry
 from vapula import capacity, config, server, tickets
 from vapula.config import Config, Contact
 from vapula.store import Store
@@ -312,6 +312,54 @@ class ServerTests(unittest.TestCase):
         _, events = self.json("GET", f"/api/threads/{tid}/events")
         self.assertEqual([(e["event"]["id"], e["series"]) for e in events["items"]],
                          [("series-one", 0), ("series-two", 1)])
+
+    NEEDS_OWNER_NOTES = ("Fleet attempt 1 failed.\n\nThe agent found no safe assumption and needs the owner:\n"
+                         "1. Postgres or SQLite?\n\nThe agent made no changes.\n\nAnswer in the bead (its "
+                         "description or a note), then remove the human label to let the fleet try again.")
+
+    def waiting_ticket(self, labels=("human", "fleet:ask")):
+        self.engine.git.settings.return_value = {"beads": {"database": "watch"}}
+        self.store.upsert_ticket("t-w", contact_tier="local", repo="o/r", title="w-1.1 Store", issue=None,
+                                 container="fleet-worker-w", started_at="s", stopped_at="e")
+        return [{"id": "w-1.1", "status": "open", "labels": list(labels), "notes": self.NEEDS_OWNER_NOTES}]
+
+    def test_a_ticket_thread_for_a_bead_waiting_on_the_owner_shows_its_question(self):
+        """vap-kwlc: the owner answers the agent's question on the bead's thread."""
+        rows = self.waiting_ticket()
+        with patch("vapula.server.server_beads.run_existing_json", return_value=rows):
+            _, body = self.json("GET", "/api/threads/t-w")
+        self.assertEqual(body["owner_question"], {"bead": "w-1.1",
+                                                  "question": "1. Postgres or SQLite?\n\nThe agent made no changes."})
+        self.assertTrue(body["readonly"])  # still no chat with the worker; only the answer box
+        with patch("vapula.server.server_beads.run_existing_json", return_value=rows), \
+                patch("vapula.server.server_beads.add_owner_answer") as answer:
+            status, reply = self.json("POST", "/api/threads/t-w/messages", {"text": "SQLite."})
+        self.assertEqual((status, reply), (202, {"ok": True, "result": "answered"}))
+        answer.assert_called_once_with("watch", "w-1.1", "SQLite.", actor="vapula")
+        self.engine.post_message.assert_not_called()
+
+    def test_an_answered_or_unknown_bead_leaves_the_ticket_thread_read_only(self):
+        for rows in (self.waiting_ticket(labels=("fleet:ask",)), [], None):
+            with self.subTest(rows=rows):
+                self.engine.post_message.side_effect = PermissionError("read-only")
+                self.app.project_beads.forget("watch")
+                load = (patch("vapula.server.server_beads.run_existing_json", side_effect=RuntimeError("down"))
+                        if rows is None else patch("vapula.server.server_beads.run_existing_json", return_value=rows))
+                with load:
+                    _, body = self.json("GET", "/api/threads/t-w")
+                    status, _ = self.json("POST", "/api/threads/t-w/messages", {"text": "hi"})
+                self.assertIsNone(body["owner_question"])
+                self.assertEqual(status, 403)
+
+    def test_a_refused_answer_reports_why(self):
+        rows = self.waiting_ticket()
+        for error, code in ((ValueError("an answer must be 1-4000 characters"), 400),
+                            (server_beads.Unreachable("beads server down"), 502)):
+            with self.subTest(code=code), \
+                    patch("vapula.server.server_beads.run_existing_json", return_value=rows), \
+                    patch("vapula.server.server_beads.add_owner_answer", side_effect=error):
+                self.app.project_beads.forget("watch")
+                self.assertEqual(self.json("POST", "/api/threads/t-w/messages", {"text": "x"})[0], code)
 
     def test_ticket_threads_are_readonly(self):
         self.store.upsert_ticket("t-w", contact_tier="local", repo="o/r", title="T", issue=1,

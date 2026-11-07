@@ -1113,3 +1113,25 @@ class StandalonePendingTests(unittest.TestCase):
         self.assertEqual((state, message), ("failed", "bd failed: bd timed out"))
         with patch.object(projects.server_beads, "attached", side_effect=RuntimeError("server down")):
             self.assertEqual(projects.release_pending("watch", "w-7", dismiss=True), ("failed", "server down"))
+
+
+class OwnerQuestionTests(unittest.TestCase):
+    """vap-kwlc: the question a ticket thread shows the owner."""
+
+    def test_the_latest_needs_owner_note_without_the_answer_hint(self):
+        notes = ("The agent found no safe assumption and needs the owner:\nOld?\n\nOwner answered:\nYes.\n\n"
+                 "The agent found no safe assumption and needs the owner:\nNew?\n\nAnswer in the bead (its note)")
+        self.assertEqual(projects.owner_question(notes), "New?")
+        self.assertEqual(projects.owner_question("Fleet gave up."), "")
+        self.assertEqual(projects.owner_question(None), "")
+        long = projects.owner_question(projects.NEEDS_OWNER_NOTE + "x" * 5000)
+        self.assertTrue(long.endswith("[cut; read the bead for the rest]"))
+
+    def test_only_a_ticket_for_a_bead_waiting_on_the_owner_counts(self):
+        rows = [{"id": "w-1.1", "status": "open", "labels": ["human"], "notes": ""},
+                {"id": "w-1.2", "status": "open", "labels": ["human", "fleet:failed"]},
+                {"id": "w-1.3", "status": "open", "labels": []}]
+        self.assertEqual(projects.waiting_ticket_bead("w-1.1 Store", rows), ("w-1.1", ""))
+        for title in ("w-1.2 Failed", "w-1.3 Ready", "w-9 Gone", "Store", None):
+            with self.subTest(title=title):
+                self.assertIsNone(projects.waiting_ticket_bead(title, rows))

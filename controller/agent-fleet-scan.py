@@ -6428,7 +6428,8 @@ ASSUMED_LABEL = "assumed"
 BEAD_NEEDS_OWNER_LABELS = (server_beads.HUMAN_LABEL,)
 BEAD_ASSUMPTIONS_LIMIT = 4000
 NEEDS_OWNER_HINT = (f"Answer in the bead (its description or a note), then remove the "
-                    f"{server_beads.HUMAN_LABEL} label to let the fleet try again.")
+                    f"{server_beads.HUMAN_LABEL} label to let the fleet try again; or reply on "
+                    f"the bead's ticket thread in Vapula, which does both.")
 
 
 def total_attempts(metadata):

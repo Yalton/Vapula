@@ -139,6 +139,8 @@ export type Thread = {
   /** The branch the owner's Release pushed the chat's unpublished work to; empty when never released. */
   released_branch?: string;
   followups: number; repo_created: boolean; created_at: string; updated_at: string; readonly: boolean;
+  /** Thread detail: a ticket thread's bead waits on the owner, who may answer here (vap-kwlc). */
+  owner_question?: { bead: string; question: string } | null;
   planner: string; bead_seq: number; beads: Bead[]; bead_plans?: BeadPlan[];
   /** The job API client that submitted this thread; null for the owner's own. */
   api_client?: string | null;
