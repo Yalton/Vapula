@@ -394,6 +394,23 @@ test("a hand-off is confirmed first and names who finishes running work", async 
   await expect(page.getByTestId("project").getByTestId("project-writing")).toBeVisible();
 });
 
+test("after a hand-off the card says the fleet starts now, not at its next pass (vap-4l0m)", async ({ page }) => {
+  let scan = "starting";
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [project({
+    scan, run: { state: "between-runs", usage_wait_until: null, needs_owner: 0 } })] } }));
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const run = page.getByTestId("project").getByTestId("project-run");
+  await expect(run).toHaveText("Starting now: the fleet is scanning for work");
+  scan = "queued";
+  await expect(run).toHaveText("Starting soon: queued behind the scan already running");
+  scan = "";  // the scan ended; the card says what the fleet left
+  await expect(run).toContainText("Between runs: no agent working now");
+});
+
 test("one bead of a running project is given to another agent from its graph box", async ({ page }) => {
   const posted: { url: string; body: unknown }[] = [];
   const ready = bead("w-1.4", "ready");

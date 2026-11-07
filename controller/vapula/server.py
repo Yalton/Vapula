@@ -165,7 +165,7 @@ class App(job_api.JobApiRoutes):
                  gitea_url="", settings_path=None, model_list=None, avatars_dir=None,
                  frontier_models=None, resolve_coord_repo=None, coord_clock=time.time, handoff=None,
                  exposure="local", public_origin="", operator_config_path=None, operator_install_path=None,
-                 operator_token_paths=None, browser_bind_host="127.0.0.1"):
+                 operator_token_paths=None, browser_bind_host="127.0.0.1", scan_trigger=None):
         if exposure not in ("local", "proxy", "legacy-lan"):
             raise ValueError("invalid Vapula browser exposure")
         origin = urlsplit(public_origin)
@@ -222,6 +222,9 @@ class App(job_api.JobApiRoutes):
         self._project_guard = threading.Lock()
         self.run_project_write = lambda work: threading.Thread(target=work, name="vapula-project-labels",
                                                                daemon=True).start()
+        # Starts the fleet's scan once the owner's change has landed (vapula/scan_trigger.py);
+        # None (tests, a local hand-off server) leaves the scan to its timer.
+        self.scan_trigger = scan_trigger
         self.handoff = handoff
         if handoff is not None:
             handoff.app = self
@@ -1439,6 +1442,7 @@ class App(job_api.JobApiRoutes):
         planned project's chat is its planning thread's state and messages, oldest first."""
         with self._project_guard:
             reply = {**row, "writing": row["id"] in self.project_writes}
+        reply["scan"] = self.scan_trigger.status() if self.scan_trigger is not None else ""
         reply["planning"] = self._planning_chat(row) if row["planning_thread"] else None
         return reply
 
@@ -1502,15 +1506,22 @@ class App(job_api.JobApiRoutes):
             while True:
                 with self._project_guard:
                     self.project_writes[project_id] = "running"
+                written = False
                 try:
                     with lock:
                         self._write_project_labels(project_id)
+                    written = True
                 except Exception as exc:  # noqa: BLE001 - labels stay pending and the page offers a retry
                     print(f"vapula: project {project_id}: label write failed ({exc})", file=sys.stderr)
                 with self._project_guard:
-                    if self.project_writes.get(project_id) != "again":
+                    done = self.project_writes.get(project_id) != "again"
+                    if done:
                         self.project_writes.pop(project_id, None)
-                        return
+                if done:
+                    # The labels say who runs the work now: scan at once, not at the next timer pass.
+                    if written:
+                        self._request_scan(f"project {project_id} labels written")
+                    return
 
         try:
             self.run_project_write(work)
@@ -1518,6 +1529,15 @@ class App(job_api.JobApiRoutes):
             with self._project_guard:
                 self.project_writes.pop(project_id, None)
             print(f"vapula: project {project_id}: label write not started ({exc})", file=sys.stderr)
+
+    def _request_scan(self, why):
+        """Start the fleet's scan now (vap-4l0m); never fails the caller."""
+        if self.scan_trigger is None:
+            return
+        try:
+            self.scan_trigger.request(why)
+        except Exception as exc:  # noqa: BLE001 - the timer still scans
+            print(f"vapula: scan request failed ({exc})", file=sys.stderr)
 
     def _write_project_labels(self, project_id):
         row = self.store.project(project_id)
@@ -1870,6 +1890,7 @@ class App(job_api.JobApiRoutes):
                 return self._json(409, {"error": "The project was released meanwhile; this bead is held with the rest of its work."})
         print(f"vapula: project {project_id}: {bead_id} pinned to {agent_id or 'its epic'} (was {before or 'its epic'})"
               + ("; retried after the fleet gave up" if retried else ""), file=sys.stderr)
+        self._request_scan(f"project {project_id}: {bead_id} pinned")
         return self._json(200, {"project": self._project_reply(self.store.project(project_id)),
                                 "bead": bead_id, "agent": agent_id, "before": before, "retried": retried})
 
@@ -2590,6 +2611,7 @@ class App(job_api.JobApiRoutes):
             return self._json(502, {"error": f"The beads server did not take the answer: {str(exc)[:200]}"})
         finally:
             self.project_beads.forget(database)
+        self._request_scan(f"{bead_id} answered")
         return self._json(202, {"ok": True, "result": "answered"})
 
     def _agent_message(self, thread_id, payload=None, query=None):
