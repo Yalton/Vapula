@@ -210,6 +210,8 @@ class App(job_api.JobApiRoutes):
         self.coord_clock = coord_clock
         self.project_beads = projects.BeadsCache(
             lambda database: server_beads.run_existing_json(database, ["list", "--all", "--limit", "0"]))
+        # repo -> (read at, beads database or None): a ticket thread polls, .fleet.json rarely changes.
+        self.repo_databases, self.repo_databases_lock = {}, threading.Lock()
         # Project label writes (up to two bd calls per epic) run off the request thread, one
         # project at a time under its own lock; the page polls while any is queued.
         self.project_writes = {}  # project id -> "queued", "running", or "again" (changed while running)
@@ -2327,9 +2329,43 @@ class App(job_api.JobApiRoutes):
             return self._json(404, {"error": "no such thread"})
         return self._json(200, self._thread_data(row))
 
+    REPO_DATABASE_SECONDS = 300
+
+    def _repo_database(self, repo):
+        """*repo*'s beads database from its .fleet.json, cached; None when it has none or Gitea fails."""
+        now = time.monotonic()
+        with self.repo_databases_lock:
+            cached = self.repo_databases.get(repo)
+        if cached and now - cached[0] < self.REPO_DATABASE_SECONDS:
+            return cached[1]
+        try:
+            settings = self.engine.git.settings(repo)
+            database = project.beads_database(settings) if isinstance(settings, dict) else None
+        except Exception:  # noqa: BLE001 - the thread stays read-only; asked again next time
+            return None
+        with self.repo_databases_lock:
+            self.repo_databases[repo] = (now, database)
+        return database
+
+    def _waiting_ticket(self, row):
+        """(database, bead id, question) when ticket thread *row* is for a bead waiting on
+        the owner, whom it lets answer from this thread (vap-kwlc); else None."""
+        if row.get("kind") != "ticket" or not row.get("repo") or not projects.TICKET_BEAD.match(row.get("title") or ""):
+            return None
+        database = self._repo_database(row["repo"])
+        if not database:
+            return None
+        try:
+            found = projects.waiting_ticket_bead(row.get("title"), self.project_beads.rows(database))
+        except Exception:  # noqa: BLE001 - beads server down: read-only until it answers
+            return None
+        return (database, *found) if found else None
+
     def _thread_data(self, row):
         """A public thread with the owner's messages; attempt ids stay private."""
         data = public_thread(row)
+        waiting = self._waiting_ticket(row)
+        data["owner_question"] = {"bead": waiting[1], "question": waiting[2]} if waiting else None
         data["messages"] = [{"text": m["text"], "created_at": m["created_at"],
                              "delivered": m["attempt_id"] is not None}
                             for m in self.store.messages(row["id"])]
@@ -2460,6 +2496,9 @@ class App(job_api.JobApiRoutes):
         if row["kind"] == "team" and row["state"] in TEAM_FINISHED:
             return self._json(409, {"error": "this job has finished"})
         text = payload.get("text") if isinstance(payload, dict) else None
+        waiting = self._waiting_ticket(row)
+        if waiting:
+            return self._owner_answer(waiting, text if isinstance(text, str) else "")
         try:
             result = self.engine.post_message(thread_id, text if isinstance(text, str) else "")
         except KeyError:
@@ -2470,6 +2509,21 @@ class App(job_api.JobApiRoutes):
             return self._json(400, {"error": str(exc)})
         self.wake.set()
         return self._json(202, {"ok": True, "result": result})
+
+    def _owner_answer(self, waiting, text):
+        """The owner's answer to a bead's question, kept on the bead for its next run."""
+        database, bead_id, _ = waiting
+        try:
+            server_beads.add_owner_answer(database, bead_id, text, actor="vapula")
+        except ValueError as exc:
+            return self._json(400, {"error": str(exc)})
+        except LookupError as exc:
+            return self._json(404, {"error": str(exc)})
+        except (server_beads.Unreachable, subprocess.CalledProcessError, OSError) as exc:
+            return self._json(502, {"error": f"The beads server did not take the answer: {str(exc)[:200]}"})
+        finally:
+            self.project_beads.forget(database)
+        return self._json(202, {"ok": True, "result": "answered"})
 
     def _agent_message(self, thread_id, payload=None, query=None):
         """The owner's message to one agent of a team job, or to all its builders

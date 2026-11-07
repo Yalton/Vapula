@@ -242,6 +242,35 @@ test("seeded ticket thread is read-only", async ({ page }) => {
   await expect(page.getByLabel("Message", { exact: true })).toHaveCount(0);
 });
 
+test("a ticket thread whose bead waits on the owner shows the question and takes an answer", async ({ page }) => {
+  // vap-kwlc: the backend sets owner_question only for a bead labelled human on the beads server.
+  let answered = "";
+  await page.route("**/api/threads/t-seeded", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    await route.fulfill({ response, json: { ...body, owner_question: answered ? null
+      : { bead: "w-1.1", question: "1. Postgres or SQLite?" } } });
+  });
+  // The live stream resends the thread as the seeded backend sees it (no bead waiting); keep it quiet.
+  await page.route("**/api/threads/t-seeded/stream**", (route) =>
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: "" }));
+  await page.route("**/api/threads/t-seeded/messages", async (route) => {
+    answered = JSON.parse(route.request().postData() || "{}").text;
+    await route.fulfill({ status: 202, json: { ok: true, result: "answered" } });
+  });
+  await signIn(page);
+  await page.getByRole("button", { name: /#7 Seeded ticket/ }).click();
+  const box = page.getByTestId("owner-answer");
+  await expect(box.getByText("w-1.1 is waiting on you")).toBeVisible();
+  await expect(box.getByText("1. Postgres or SQLite?")).toBeVisible();
+  await expect(page.getByText(/discuss on the Gitea issue/)).toHaveCount(0);
+  await box.getByLabel("Answer", { exact: true }).fill("SQLite.");
+  await box.getByRole("button", { name: "Send answer" }).click();
+  await expect.poll(() => answered).toBe("SQLite.");
+  // Answered: the bead no longer waits, so the thread is read-only again.
+  await expect(page.getByText(/discuss on the Gitea issue/)).toBeVisible();
+});
+
 test("a finished ticket thread can be deleted, a running one cannot", async ({ page }) => {
   await signIn(page);
   await page.getByRole("button", { name: /#8 Live usage ticket/ }).click();
