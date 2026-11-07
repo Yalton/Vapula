@@ -88,13 +88,30 @@ def choose_tier(labels, ladder, start=None):
 
 
 def render_task(bead):
-    """The bead as an issue body: description, then acceptance and design."""
+    """The bead as an issue body: description, the owner's answers to its
+    questions (vap-kwlc), then acceptance and design."""
     parts = [(bead.get("description") or "").strip()]
+    answers = owner_answers((bead.get("metadata") or {}).get("fleet_owner_answers"))
+    if answers:
+        parts.append("## Owner answers\n\n" + "\n\n".join(
+            f"{item.get('at') or 'Earlier'}:\n{item['text'].strip()}" for item in answers))
     for heading, key in (("Acceptance criteria", "acceptance_criteria"), ("Design notes", "design")):
         text = (bead.get(key) or "").strip()
         if text:
             parts.append(f"## {heading}\n\n{text}")
     return "\n\n".join(part for part in parts if part)
+
+
+def owner_answers(value):
+    """The answers in a bead's fleet_owner_answers value (a JSON list, or its text)."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value) if value else []
+        except ValueError:
+            return []
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict) and isinstance(item.get("text"), str)]
 
 
 def parse_learned(text):

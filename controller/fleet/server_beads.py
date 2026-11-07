@@ -17,6 +17,7 @@ devhost, where dolt is installed, that would silently fork the database.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 import os
 import shutil
 import socket
@@ -25,7 +26,7 @@ from pathlib import Path
 
 import re
 
-from . import beads, project, server_stub
+from . import bead_work, beads, project, server_stub
 from . import settings as fleet_settings
 
 # The install configuration sets the server's LAN address; loopback is only a
@@ -647,6 +648,41 @@ def remove_labels(database, bead_id, labels):
     for label in labels:
         args += ["--remove-label", label]
     run(database, args, actor=ACTOR)
+
+
+# The owner's answers to a bead's needs-owner questions (vap-kwlc): a JSON list of
+# {"at", "text"} in the bead's metadata, which bead_work.render_task shows the next run.
+OWNER_ANSWERS_KEY = "fleet_owner_answers"
+OWNER_ANSWER_LIMIT = 4000   # characters in one answer
+OWNER_ANSWERS_KEPT = 10     # the newest answers kept
+
+
+def owner_answers(metadata):
+    """The owner's answers recorded in a bead's *metadata*, oldest first; [] when none or unreadable."""
+    return bead_work.owner_answers((metadata or {}).get(OWNER_ANSWERS_KEY))
+
+
+def add_owner_answer(database, bead_id, text, *, actor=ACTOR, now=None):
+    """Record the owner's answer on *bead_id* and give the bead back to its agent.
+
+    The answer is kept before human comes off, so a claim that follows the
+    removal always sees it. The bead keeps its agent: pin and fleet:ask, so its
+    agent's next run reads the answer and asks again only if something is
+    still open. A note records the answer in the bead's history.
+    """
+    text = (text or "").strip()
+    if not text or len(text) > OWNER_ANSWER_LIMIT:
+        raise ValueError(f"an answer must be 1-{OWNER_ANSWER_LIMIT} characters")
+    row = show(database, bead_id)
+    if row is None:
+        raise LookupError(f"{bead_id} was not found")
+    stamp = (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")
+    answers = (owner_answers(row.get("metadata")) + [{"at": stamp, "text": text}])[-OWNER_ANSWERS_KEPT:]
+    run(database, ["update", bead_id, "--set-metadata", f"{OWNER_ANSWERS_KEY}={json.dumps(answers)}"], actor=actor)
+    run(database, ["note", bead_id, "--stdin"], actor=actor, stdin=f"Owner answered:\n{text}")
+    if HUMAN_LABEL in (row.get("labels") or []):
+        run(database, ["update", bead_id, "--remove-label", HUMAN_LABEL], actor=actor)
+    return answers
 
 
 def remember(database, key, text):
