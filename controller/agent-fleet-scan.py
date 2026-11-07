@@ -5225,7 +5225,8 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=N
     if existing is None:
         mirror = beads.create(title, body=body, external_ref=ref, labels=labels, metadata={
             "repo": repo, "source_bead": claimed["id"], "source_database": database,
-            "issue_title": title, "bead_intake_at": now, "bug_report": bug_mark(claimed)})
+            "issue_title": title, "bead_intake_at": now, "bug_report": bug_mark(claimed),
+            "ask_first": ask_first(claimed)})
         print(f"  {repo} {claimed['id']}: claimed from the beads server as {mirror} (tier {tier}{pinned})")
         return mirror
     if existing.get("status") != "closed":
@@ -5233,6 +5234,8 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=N
         refreshed = [label for label in current if not str(label).startswith(server_beads.USAGE_LABEL)] + overrides
         if refreshed != current:
             beads.set_labels(existing["id"], refreshed)
+        if (existing.get("metadata") or {}).get("ask_first", "") != ask_first(claimed):
+            beads.set_metadata(existing["id"], ask_first=ask_first(claimed))
         print(f"  {repo} {claimed['id']}: already queued as {existing['id']}; claim kept")
         return existing["id"]
     if ADOPT_HEAD_LABEL in (claimed.get("labels") or []):
@@ -5243,9 +5246,16 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=N
     beads.set_description(existing["id"], body)
     beads.set_metadata(existing["id"], phase="queued", issue_title=title, bead_intake_at=now,
                        bead_give_up="", bead_released="", bead_closed="", bead_noted_pr="",
-                       bead_noted_attempts=0, bug_report=bug_mark(claimed), **FRESH_ATTEMPT_FIELDS)
+                       bead_noted_attempts=0, bug_report=bug_mark(claimed), **FRESH_ATTEMPT_FIELDS,
+                       ask_first=ask_first(claimed))
     print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier}{pinned})")
     return existing["id"]
+
+
+def ask_first(claimed):
+    """"yes" when the owner gave this bead to an agent while it waited on them (fleet:ask):
+    its run asks the owner what it needs before building (vap-kwlc)."""
+    return "yes" if server_beads.ASK_LABEL in (claimed.get("labels") or []) else ""
 
 
 def blocker_names(blockers):
@@ -8488,11 +8498,22 @@ help the next agent (a test command, a layout rule, a pitfall), write them one
 per line, each under 300 characters, to `{workdir}/.fleet-learned.txt`. They are
 kept only if your change merges. Do not write anything else there.
 """
+# A bead that waited on the owner and was given to an agent from the Projects page (vap-kwlc).
+ASK_FIRST_STEP = """
+This bead was waiting on the owner. The owner gave it to you so you can ask what you
+need: this run may ask instead of building. Read the bead, including any "Owner
+answers" section. If it still leaves a question only the owner can answer (a design
+choice, a requirement, access you do not have), write each question, numbered, with
+the options you see, to `{workdir}/.fleet-needs-owner.md` and finish without building.
+The owner answers on the bead's thread and the next run builds it. If the bead and its
+answers settle everything you need, build it as usual instead.
+"""
 BEAD_WORKER_PROMPT = WORKER_PROMPT.replace("Work issue #{number}", "Work bead {number}", 1).replace(
     "The controller creates the remote issue.", "The controller files it as a child bead.", 1) + LEARNED_STEP
 assert BEAD_WORKER_PROMPT.startswith("Work bead {number}")
 assert bead_work.LEARNED_FILE in LEARNED_STEP
 assert bead_work.NEEDS_OWNER_FILE in LEARNED_STEP and publication_review.ASSUMPTIONS in LEARNED_STEP
+assert bead_work.NEEDS_OWNER_FILE in ASK_FIRST_STEP
 
 
 def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt=0,
@@ -8899,6 +8920,8 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
     )
     if bug_work(issue, bead):
         prompt += bug_outcome.prompt_step(ISOLATED_WORKDIR, settings.get("e2e_command"))
+    if bead_id and ((bead or {}).get("metadata") or {}).get("ask_first") == "yes":
+        prompt += ASK_FIRST_STEP.format(workdir=ISOLATED_WORKDIR)
     if dry_run:
         label = f"{repo} {bead_id}" if bead_id else f"{repo}#{number}"
         print(f"    would spawn agent for {label} in {workdir}")

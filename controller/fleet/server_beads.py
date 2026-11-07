@@ -47,6 +47,9 @@ WAITING_LABEL = "fleet:waiting"
 # not yet started, and beads the owner held back from the fleet.
 PLAN_PENDING_LABEL = "plan:pending"
 HELD_LABEL = "fleet:held"
+# A bead that waited on the owner (human) and that the owner gave to an agent from the
+# Projects page: its run asks the owner what it needs before building (vap-kwlc).
+ASK_LABEL = "fleet:ask"
 EXCLUDED_LABELS = (FAILED_LABEL, HUMAN_LABEL, WAITING_LABEL, PLAN_PENDING_LABEL, HELD_LABEL)
 BLOCKED_BY_KEY = "fleet_blocked_by"
 # agent:<settings agent id> pins a bead, or every bead under an epic, to that agent (vap-nwzg.2).

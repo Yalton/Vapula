@@ -653,9 +653,17 @@ class StartProjectTests(unittest.TestCase):
             self.assertEqual(projects.pin_bead("watch", "w-1.1", "local"), (None, True))
         self.assertEqual(len(writes), 1)  # never undone: that claim is the retry
 
-    def test_a_bead_only_waiting_on_the_owner_keeps_its_human_label(self):
+    def test_a_bead_waiting_on_the_owner_given_to_an_agent_asks_first(self):
+        """vap-kwlc: the owner gives a needs-owner bead to an agent, which asks what it needs."""
         _, writes = self.pin({"id": "w-1.1", "status": "open", "labels": ["human"]}, "local")
-        self.assertEqual(writes[0][0], ["update", "w-1.1", "--add-label", "agent:local"])  # vap-kwlc decides these
+        self.assertEqual(writes[0][0], ["update", "w-1.1", "--add-label", "agent:local", "--add-label", "fleet:ask",
+                                        "--remove-label", "human"])
+        _, writes = self.pin({"id": "w-1.1", "status": "open", "labels": ["human", "fleet:ask"]}, "local")
+        self.assertEqual(writes[0][0], ["update", "w-1.1", "--add-label", "agent:local", "--remove-label", "human"])
+
+    def test_taking_a_pin_off_a_bead_waiting_on_the_owner_leaves_it_waiting(self):
+        _, writes = self.pin({"id": "w-1.1", "status": "open", "labels": ["human", "agent:codex"]}, None)
+        self.assertEqual(writes[0][0], ["update", "w-1.1", "--remove-label", "agent:codex"])
 
     def test_a_claim_between_the_read_and_the_write_is_undone(self):
         shown = [{"id": "w-1.1", "status": "open", "labels": ["agent:codex"]},

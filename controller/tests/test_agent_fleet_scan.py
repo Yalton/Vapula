@@ -5991,6 +5991,34 @@ class BeadWorkerTests(unittest.TestCase):
         self.assertIn("tests use unittest", prompt)
         self.assertIn(scan.bead_work.LEARNED_FILE, prompt)
 
+    def test_a_bead_given_to_an_agent_while_waiting_on_the_owner_asks_first(self):
+        """vap-kwlc: its run may ask the owner instead of building."""
+        prompts = {}
+        for ask in ("yes", ""):
+            with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                    patch.object(scan.server_beads, "memories", return_value=""), \
+                    patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                    patch.object(scan, "start_isolated", return_value=worker()) as start:
+                scan.spawn("o/r", {"number": None, "bead": "vap-1", "title": "Add X", "body": "Do X."},
+                           "bot", "token", False, base="integration", tier="local", used={},
+                           bead={"id": "fleet-1", "metadata": {"ask_first": ask}})
+            prompts[ask] = start.call_args.args[1]
+        self.assertIn("This bead was waiting on the owner", prompts["yes"])
+        self.assertIn(f"/workspace/{scan.bead_work.NEEDS_OWNER_FILE}", prompts["yes"])
+        self.assertNotIn("This bead was waiting on the owner", prompts[""])
+
+    def test_intake_marks_an_ask_bead_and_clears_the_mark_when_the_label_goes(self):
+        with patch.object(scan.beads, "create", return_value="fleet-1") as create, patch("builtins.print"):
+            scan.queue_repo_bead("o/r", "vap", {"id": "vap-1", "title": "Add X", "labels": ["fleet:ask"]},
+                                 "local", {})
+        self.assertEqual(create.call_args.kwargs["metadata"]["ask_first"], "yes")
+        queued = {**mirror(ask_first="yes"), "status": "open", "labels": ["tier:local"]}
+        with patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print"):
+            scan.queue_repo_bead("o/r", "vap", {"id": "vap-1", "title": "Add X", "labels": []}, "local",
+                                 {"bead-o/r#vap-1": queued})
+        set_metadata.assert_called_once_with(queued["id"], ask_first="")
+
     def test_issue_prompts_do_not_ask_for_learned_facts(self):
         with patch.object(scan, "project_settings", return_value={**self.SETTINGS, "beads": None}), \
                 patch.object(scan, "repository_memories", return_value=""), \
