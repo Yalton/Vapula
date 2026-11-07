@@ -30,8 +30,9 @@ import time
 import uuid
 from pathlib import Path
 
-from fleet import antigravity, isolation, subscription, usage
+from fleet import antigravity, isolation, remote_mcp, subscription, usage
 from fleet.harness_contract import stable_event_id
+from fleet.opencode_config import TEAM_MCP_NAME, team_mcp_url
 from fleet.opencode_event_size import truncate_tool_call
 
 MODEL = os.environ.get("FLEET_AGY_MODEL", "gemini-4-argon")
@@ -56,10 +57,31 @@ COMMAND = (
 # refuses every tool action its settings.json does not allow (antigravity.worker_settings).
 READ_ONLY_COMMAND = COMMAND.replace(" --dangerously-skip-permissions", "")
 
+# A worker with MCP servers gets agy's mcp_config.json in the environment, and the shell
+# writes it into the private home after the copy, replacing any the master had. The file
+# holds bearer tokens (agy does not expand ${VAR} in headers), so it is written by printf,
+# a builtin, under umask 077: never on the docker or agy argv, never in the host copy. The
+# variable is unset before agy starts, so its tools do not inherit it.
+MCP_FILE = '"$HOME/.gemini/config/mcp_config.json"'
+MCP_WRITE = (f'mkdir -p "$HOME/.gemini/config" && (umask 077; printf \'%s\' "$FLEET_MCP_CONFIG" > {MCP_FILE}); '
+             "unset FLEET_MCP_CONFIG; ")
+
+
+def mcp_servers(team_token: str | None, agent_id: str | None) -> dict:
+    """agy mcpServers entries: the team endpoint for a team worker, and the agent's remote servers."""
+    url = team_mcp_url(team_token)
+    team = {TEAM_MCP_NAME: remote_mcp.antigravity_entry(url, team_token)} if url else {}
+    return {**team, **remote_mcp.servers(agent_id, harness="antigravity")}
+
 
 def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path, *,
-                read_only: bool = False, model: str | None = None) -> tuple[list[str], dict[str, str]]:
-    """The docker argv and the environment values it forwards (`isolation.env_args`)."""
+                read_only: bool = False, model: str | None = None, team_token: str | None = None,
+                agent_id: str | None = None) -> tuple[list[str], dict[str, str]]:
+    """The docker argv and the environment values it forwards (`isolation.env_args`).
+
+    A writing worker gets the team endpoint (with *team_token*) and *agent_id*'s remote
+    MCP servers through FLEET_MCP_CONFIG (MCP_WRITE). A read-only worker gets none.
+    """
     env = {
         **isolation.WORKER_PYTHON_ENV,
         "FLEET_PROMPT": prompt, "FLEET_AGY_MODEL": model or MODEL, "FLEET_SESSION": session,
@@ -69,6 +91,10 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
         **isolation.catalog_env(),
     }
     command = READ_ONLY_COMMAND if read_only else COMMAND
+    servers = {} if read_only else mcp_servers(team_token, agent_id)
+    if servers:
+        env["FLEET_MCP_CONFIG"] = json.dumps({"mcpServers": servers})
+        command = command.replace("umask 0007; ", "umask 0007; " + MCP_WRITE, 1)
     return isolation._hardening_args(name, checkout, network=isolation.WORKER_NETWORK, detached=True) + [
         "--label", LABEL,
         "--mount", f"type=bind,src={home},dst={HOME_MOUNT},readonly",
@@ -77,11 +103,13 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
 
 
 def start(workspace: str | Path, prompt: str, *, name: str, read_only: bool = False,
-          writable: tuple[str, ...] = (), model: str | None = None, **_unused) -> isolation.Worker:
+          writable: tuple[str, ...] = (), model: str | None = None, team_token: str | None = None,
+          agent_id: str | None = None, **_unused) -> isolation.Worker:
     """Start agy on *prompt*; return once its container is running.
 
     Refused (antigravity.NotConfigured) before anything starts when the owner
-    has not signed in. Team and remote MCP servers are not given to agy yet.
+    has not signed in. A team worker's *team_token* and *agent_id*'s remote MCP
+    servers reach agy only through the container's environment (launch_args).
     """
     checkout = Path(workspace).resolve()
     if not checkout.is_dir():
@@ -90,7 +118,8 @@ def start(workspace: str | Path, prompt: str, *, name: str, read_only: bool = Fa
     session = str(uuid.uuid4())
     values = None
     try:
-        args, values = launch_args(name, checkout, prompt, session, home, read_only=read_only, model=model)
+        args, values = launch_args(name, checkout, prompt, session, home, read_only=read_only, model=model,
+                                   team_token=team_token, agent_id=agent_id)
         isolation._run(args, env=values, timeout=60)
     except subprocess.CalledProcessError as exc:
         isolation.stop_worker(name)

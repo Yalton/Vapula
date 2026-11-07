@@ -11,6 +11,7 @@ in fixtures/antigravity are real agy 1.4.12 worker runs from 2026-11-07
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import antigravity, antigravity_worker, isolation, launch, usage
+from fleet.opencode_config import TEAM_MCP_NAME
 from fleet.settings import ResolvedEngine
 from vapula import worker_events
 
@@ -73,6 +75,64 @@ class LaunchArgsTests(unittest.TestCase):
                                                    model="gemini-4-argon-low")
         self.assertNotIn("--dangerously-skip-permissions", args[-1])
         self.assertEqual(env["FLEET_AGY_MODEL"], "gemini-4-argon-low")
+
+
+class McpTests(unittest.TestCase):
+    ENV = {"FLEET_TEAM_MCP_URL": "http://172.20.0.1:8790/team-mcp",
+           "FLEET_BEELZE_MCP_URL": "http://172.20.0.1:8793/mcp", "FLEET_BEELZE_GEMINI_TOKEN": "beelze-secret-1",
+           "FLEET_MLBOX_MCP_URL": "", "FLEET_MLBOX_MCP_TOKEN": ""}
+
+    def launch(self, **kwargs):
+        with patch.dict(os.environ, self.ENV):
+            return antigravity_worker.launch_args(NAME, Path("/w"), "p", "s", Path("/c"), **kwargs)
+
+    def test_a_team_worker_gets_the_team_and_its_remote_servers_in_agys_format(self):
+        args, env = self.launch(team_token="team-secret-1", agent_id="gemini")
+        servers = json.loads(env["FLEET_MCP_CONFIG"])["mcpServers"]
+        # The shape `agy mcp add --header` writes; agy sends the header text as written.
+        self.assertEqual(servers[TEAM_MCP_NAME], {"serverUrl": self.ENV["FLEET_TEAM_MCP_URL"],
+                                                  "headers": {"Authorization": "Bearer team-secret-1"},
+                                                  "disabled": False})
+        self.assertEqual(servers["beelze"]["headers"], {"Authorization": "Bearer beelze-secret-1"})
+        command = args[-1]
+        # Written into the private home after the master's copy, then unset before agy runs.
+        self.assertLess(command.index("cp -R"), command.index("FLEET_MCP_CONFIG"))
+        self.assertLess(command.index("unset FLEET_MCP_CONFIG"), command.index("exec agy"))
+        self.assertIn('> "$HOME/.gemini/config/mcp_config.json"', command)
+        flat = " ".join(args)
+        self.assertNotIn("team-secret-1", flat)
+        self.assertNotIn("beelze-secret-1", flat)
+        detail = isolation.launch_diagnostic("Bearer team-secret-1 and Bearer beelze-secret-1 rejected", env)
+        self.assertNotIn("secret-1", detail)
+
+    def test_the_written_file_is_what_agy_reads(self):
+        # Run the command's MCP step in a real shell, agy replaced by a reader.
+        args, env = self.launch(team_token="team-secret-1", agent_id="gemini")
+        with tempfile.TemporaryDirectory() as home:
+            step = args[-1].split("umask 0007; ", 1)[1].split("git config", 1)[0]
+            result = subprocess.run(["sh", "-c", step + 'stat -c %a "$HOME/.gemini/config/mcp_config.json"; '
+                                     'echo "${FLEET_MCP_CONFIG-unset}"'],
+                                    env={"HOME": home, "PATH": os.environ["PATH"], **env},
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.split(), ["600", "unset"])
+            written = json.loads((Path(home) / ".gemini/config/mcp_config.json").read_text())
+        self.assertEqual(written, json.loads(env["FLEET_MCP_CONFIG"]))
+
+    def test_no_servers_leaves_the_command_as_before(self):
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "", "FLEET_BEELZE_MCP_URL": "",
+                                     "FLEET_MLBOX_MCP_URL": ""}):
+            args, env = antigravity_worker.launch_args(NAME, Path("/w"), "p", "s", Path("/c"), agent_id="gemini")
+        self.assertNotIn("FLEET_MCP_CONFIG", env)
+        self.assertEqual(args[-1], antigravity_worker.COMMAND)
+
+    def test_a_read_only_worker_gets_no_servers(self):
+        args, env = self.launch(read_only=True, team_token="team-secret-1", agent_id="gemini")
+        self.assertNotIn("FLEET_MCP_CONFIG", env)
+        self.assertNotIn("mcp_config", args[-1])
+
+    def test_a_missing_agent_token_never_borrows_another(self):
+        _, env = self.launch(agent_id="claude")
+        self.assertNotIn("FLEET_MCP_CONFIG", env)
 
 
 class StartTests(unittest.TestCase):
@@ -232,11 +292,20 @@ class LaunchStartTests(unittest.TestCase):
             launch.start("/w", "p", "antigravity", settings={}, name=NAME, engine=ENGINE)
         start.assert_not_called()
 
-    def test_a_team_token_is_never_given_to_agy(self):
+    def test_the_team_token_and_agent_reach_the_worker(self):
         with patch("fleet.antigravity.running", return_value=0), \
                 patch("fleet.antigravity_worker.start", return_value=WORKER) as start:
-            launch.start("/w", "p", "antigravity", settings={}, name=NAME, engine=ENGINE, team_token="t")
-        self.assertNotIn("team_token", start.call_args.kwargs)
+            launch.start("/w", "p", "antigravity", settings={}, name=NAME, engine=ENGINE, team_token="team-secret-1",
+                         agent_id="gemini")
+        self.assertEqual(start.call_args.kwargs["team_token"], "team-secret-1")
+        self.assertEqual(start.call_args.kwargs["agent_id"], "gemini")
+
+    def test_a_failed_start_never_shows_the_team_token(self):
+        with patch("fleet.antigravity.running", return_value=0), \
+                patch("fleet.antigravity_worker.start", side_effect=RuntimeError("bad Bearer team-secret-1")), \
+                self.assertRaises(RuntimeError) as caught:
+            launch.start("/w", "p", "antigravity", settings={}, name=NAME, engine=ENGINE, team_token="team-secret-1")
+        self.assertNotIn("team-secret-1", str(caught.exception))
 
 
 if __name__ == "__main__":
