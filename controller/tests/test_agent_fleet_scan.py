@@ -9615,6 +9615,35 @@ class PinnedIntakeTests(unittest.TestCase):
         release.assert_not_called()
         self.assertEqual(create.call_args.kwargs["labels"], ["tier:frontier", "agent:claude"])
 
+    OUT = {"claude": {"five_hour": 99, "seven_day": 99}, "codex": {"seven_day": 10}}
+
+    def test_an_agent_without_usage_takes_no_second_claim(self):
+        # vap-uven: Codex at 7d 100% kept one more pinned bead claimed each scan, none running.
+        waiting = {"bead-o/r#vap-0": {"id": "fleet-8", "status": "open", "external_ref": "bead-o/r#vap-0",
+                                      "labels": ["tier:frontier", "agent:claude", scan.USAGE_WAIT_LABEL]}}
+        count, claim, release, create, printed = self.intake([self.CLAIMED, None], pinned="claude", used=self.OUT,
+                                                             index=waiting)
+        self.assertEqual((count, claim.call_count), (0, 1))
+        create.assert_not_called()
+        self.assertEqual(release.call_args.args, ("vap", "vap-1", "agent claude has no usage left"))
+        self.assertIn("fleet-8 already waits for it", " ".join(str(c.args[0]) for c in printed.call_args_list))
+
+    def test_one_claim_per_agent_without_usage_in_a_scan(self):
+        second = {**self.CLAIMED, "id": "vap-2"}
+        count, claim, release, create, _ = self.intake([self.CLAIMED, second, None], pinned="claude",
+                                                       used=self.OUT, budget=3)
+        self.assertEqual((count, create.call_count, claim.call_count), (1, 1, 2))
+        self.assertEqual(release.call_args.args[:2], ("vap", "vap-2"))
+
+    def test_an_agent_with_usage_keeps_claiming(self):
+        second = {**self.CLAIMED, "id": "vap-2"}
+        held = {"bead-o/r#vap-0": {"id": "fleet-8", "status": "open", "labels": ["agent:claude"]}}
+        count, _, release, create, _ = self.intake(
+            [self.CLAIMED, second, None], pinned="claude", budget=3, index=held, created=("fleet-9", "fleet-10"),
+            used={"claude": {"five_hour": 10, "seven_day": 10}})
+        self.assertEqual((count, create.call_count), (2, 2))
+        release.assert_not_called()
+
     def test_a_failed_pin_lookup_hands_the_claim_back(self):
         with patch.object(scan.server_beads, "handoff", side_effect=RuntimeError("bd down")), \
                 patch.object(scan.server_beads, "claim", side_effect=[self.CLAIMED, None]), \
@@ -10289,11 +10318,17 @@ class ProjectUsageOverrideTests(unittest.TestCase):
     def test_a_queued_mirror_takes_a_changed_override(self):
         row = self.queued(["tier:frontier", "agent:claude", "usage:past-gate:claude"])
         set_labels, walk = self.refresh([row], self.OVER, override="gated")
-        set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:claude", "usage:gated:claude"])
+        gated = ["tier:frontier", "agent:claude", "usage:gated:claude"]
+        # Gated, claude at 85% has no usage left for it, so it then waits for the reset (vap-uven).
+        self.assertEqual([c.args for c in set_labels.call_args_list],
+                         [("fleet-9", gated), ("fleet-9", [*gated, scan.USAGE_WAIT_LABEL])])
         self.assertEqual(walk.call_args.args, ("vap", "vap-1"))
         row = self.queued(["tier:frontier", "agent:claude", "usage:gated:claude"])
         set_labels, _ = self.refresh([row], self.OVER, override=None)
-        set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:claude"])
+        # Claude's own gate holds at 85% too, so it waits as well.
+        self.assertEqual([c.args for c in set_labels.call_args_list],
+                         [("fleet-9", ["tier:frontier", "agent:claude"]),
+                          ("fleet-9", ["tier:frontier", "agent:claude", scan.USAGE_WAIT_LABEL])])
 
     def test_a_handed_off_mirror_loses_the_old_agents_override(self):
         row = self.queued(["tier:frontier", "agent:claude", "usage:past-gate:codex"])
@@ -10331,7 +10366,11 @@ class ProjectUsageOverrideTests(unittest.TestCase):
         rows = [self.queued(["tier:frontier", "agent:claude", "usage:past-gate:claude"]),
                 self.queued(["tier:frontier", "agent:claude"], bead_id="fleet-10", source="vap-2")]
         set_labels, walk = self.refresh(rows, self.OVER, override=[RuntimeError("bd down"), "gated"])
-        set_labels.assert_called_once_with("fleet-10", ["tier:frontier", "agent:claude", "usage:gated:claude"])
+        # fleet-9 keeps its label (past the gate, so it still has usage); fleet-10 takes the
+        # gated label and, at 85%, waits for the reset (vap-uven).
+        gated = ["tier:frontier", "agent:claude", "usage:gated:claude"]
+        self.assertEqual([c.args for c in set_labels.call_args_list],
+                         [("fleet-10", gated), ("fleet-10", [*gated, scan.USAGE_WAIT_LABEL])])
 
     # An auto agent's bead that must avoid a provider is held by label when that
     # provider is the only one its pass could use, never claimed and handed back.
@@ -12455,3 +12494,60 @@ class HandOffPinTests(unittest.TestCase):
         set_labels, walk = self.refresh([row], ("agent", "codex"))
         walk.assert_not_called()
         set_labels.assert_not_called()
+
+
+class PinUsageWaitTests(unittest.TestCase):
+    """vap-uven: a queued mirror whose pinned agent has no usage waits, visibly, for the reset."""
+
+    NOW = 1_800_000_000.0
+    OUT = {"claude": {"five_hour": 99, "seven_day": 40, "resets_at": {"five_hour": NOW + 3600}},
+           "codex": {"five_hour": 1, "seven_day": 1}}
+
+    def bead(self, labels, status="open"):
+        return {"id": "fleet-9", "status": status, "labels": list(labels),
+                "metadata": {"repo": "o/r", "source_bead": "vap-1", "source_database": "vap"}}
+
+    def hold(self, bead, used):
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.server_beads, "set_metadata") as source, patch("builtins.print"):
+            held = scan.hold_pin_for_usage(bead, used, self.NOW)
+        return held, set_labels, set_metadata, source
+
+    def test_a_pinned_mirror_without_usage_waits_for_the_reset(self):
+        bead = self.bead(["tier:frontier", "agent:claude"])
+        held, set_labels, set_metadata, source = self.hold(bead, self.OUT)
+        self.assertTrue(held)
+        stamp = scan._usage_iso(self.NOW + 3600)
+        set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:claude", scan.USAGE_WAIT_LABEL])
+        self.assertEqual(set_metadata.call_args_list[0].kwargs,
+                         {"usage_wait_until": stamp, "usage_wait_provider": "claude"})
+        # The source bead says so, which the Projects page shows as a usage wait.
+        self.assertEqual(source.call_args.args, ("vap", "vap-1"))
+        self.assertEqual(source.call_args.kwargs["fleet_usage_wait_until"], stamp)
+
+    def test_nothing_waits_with_usage_without_a_frontier_pin_or_already_waiting(self):
+        for name, bead, used in (
+                ("usage left", self.bead(["agent:claude"]), {"claude": {"five_hour": 5, "seven_day": 5}}),
+                ("unpinned", self.bead(["tier:frontier"]), self.OUT),
+                ("local agent", self.bead(["tier:local", "agent:local"]), self.OUT),
+                ("running", self.bead(["agent:claude"], status="in_progress"), self.OUT),
+                ("waiting", self.bead(["agent:claude", scan.USAGE_WAIT_LABEL]), self.OUT)):
+            with self.subTest(name):
+                held, set_labels, _, _ = self.hold(bead, used)
+                self.assertFalse(held)
+                set_labels.assert_not_called()
+
+    def test_the_wait_ends_when_the_agent_has_usage_again(self):
+        bead = self.bead(["tier:frontier", "agent:claude"])
+        self.hold(bead, self.OUT)
+        free = {"claude": {"five_hour": 5, "seven_day": 40}}
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "refresh_usage_labels"), \
+                patch.object(scan.server_beads, "unset_metadata") as unset, \
+                patch.object(scan.server_beads, "set_metadata"), patch("builtins.print"):
+            scan.wake_usage_waits(free, "token", now=self.NOW + 3601)
+        self.assertNotIn(scan.USAGE_WAIT_LABEL, set_labels.call_args.args[1])
+        unset.assert_called_once()
