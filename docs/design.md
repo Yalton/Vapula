@@ -696,20 +696,33 @@ worst bucket becomes one `quota` window, with its `resetTime` as the reset.
 That window feeds the same 70% gate and the per-agent and per-project
 overrides. No sign-in reads as `off`, an expired one as `needs-login`, and
 output with no bucket is a poll error. All three are unknown usage, which is
-gated. **The parser is unverified**: the `/usage` JSON is not documented, and
-the fields come from the `retrieveUserQuota` shape described by
-[agy-quota](https://github.com/tingyi365/agy-quota).
+gated. The `/usage` JSON is not documented. The parser was first written from
+the `retrieveUserQuota` shape described by
+[agy-quota](https://github.com/tingyi365/agy-quota), then checked against real
+agy 1.4.12 replies on a Google AI Pro account (2026-11-03 and 2026-11-07,
+vap-oq1a). Its buckets sit in `command.data.groups[].buckets[]`, each with
+`remaining_fraction` and `reset_time`.
 
 **Never paid credits.** `useG1Credits` is false in the master's settings, in
 each worker copy's settings and in the session settings file every run passes
 with `--settings`. That file (mode 0440) sits beside the copied `.gemini` on the
 read-only mount, so the agent cannot edit it, and the `agy` process already
 running keeps its argv. This guards against an accident, not an agent: one
-holding the token can start its own `agy`. Whether `agy` rewrites its own
-`settings.json`, and whether an explicit false beats the account's server-side
-`use_ai_credits` setting, are unverified (vap-oq1a). Only the account is
-authoritative, so the owner turns off AI-credit overage there and keeps no
-credit balance.
+holding the token can start its own `agy`. Whether an explicit false beats the
+account's server-side `use_ai_credits` setting is unverified: the account holds
+no credits, so no run could spend any. Only the account is authoritative, so
+the owner turns off AI-credit overage there and keeps no credit balance. The
+usage poll reads that balance with `agy -p /credits` and keeps Antigravity gated
+while it is above zero.
+
+**Worker output.** Each stream-json line is `{"event": KIND, KIND: {...}}`, for
+`init`, `step_update` and `result` (checked on real runs, vap-oq1a).
+`step_update` carries `step_index`, `state` (`ACTIVE`, `DONE`, `ERROR`) and
+`step_type`. A tool step adds `tool_name` and `tool_info.parameters`, plus
+`tool_info.output` or `tool_info.error`. An agent response adds `text_delta`.
+The `result` has `status` (`SUCCESS` or `ERROR`), `error`, `response` and
+`usage`. A permission headless agy cannot ask for is denied with a plain
+`... auto-denied ...` line, which Vapula shows as an error.
 
 **Limits.** Antigravity is off by default: no default agent uses it, and an
 agent must pick the Antigravity engine. Auto never picks it; only agents pinned
@@ -728,8 +741,11 @@ scan. `Authentication expired. Please log back in.` stalls the job until the
 owner signs in again. An `AGY_ERROR` line or exit code 3 ends the attempt as an
 error.
 
-**Builders only.** No read-only role runs on Antigravity until vap-oq1a proves
-headless `agy` keeps a read-only role's permission rules. Settings refuse an
+**Builders only.** No read-only role runs on Antigravity yet. Real headless
+runs did keep a read-only worker's rules (vap-oq1a): agy denied `write_file`
+and refused `run_command` through the deny rule, while `read_file` worked.
+Lifting the refusal is vap-cfs7, which first proves that an allowed named file
+(a planner's `PLAN.md`) can still be written. Settings refuse an
 Antigravity agent as team lead or reviewer, and a project planner or
 publication reviewer for Antigravity work runs on the Auto frontier pick
 instead (and waits when that has no usage). `launch.start` refuses a read-only

@@ -12,9 +12,12 @@ home's .gemini (fleet/antigravity.copy_home), mounted read-only and copied into
 its private tmpfs home before agy starts; a token agy refreshes there dies with
 the container. The copy on the host is removed when the worker stops.
 
-UNVERIFIED until a real sign-in: the stream-json event fields beyond `type`
-(init, step_update, result) are read defensively, and a read-only worker relies
-on agy's settings.json permission rules (antigravity.worker_settings).
+Each stream-json line is {"event": KIND, KIND: {...}}, with KIND one of init,
+step_update and result. That was checked against real agy 1.4.12 runs on
+2026-11-07 (vap-oq1a), which are kept in tests/fixtures/antigravity. The same
+runs showed a read-only worker's settings.json rules hold headless: agy denied
+both the write_file and the run_command it was not allowed
+(antigravity.worker_settings).
 """
 
 from __future__ import annotations
@@ -109,10 +112,16 @@ def _messages(lines):
         yield stamp, line, message if isinstance(message, dict) else None
 
 
+def _event(message: dict) -> tuple[str, dict]:
+    """An agy stream-json line {"event": KIND, KIND: {...}} as (KIND, its body)."""
+    kind = message.get("event")
+    body = message.get(kind) if isinstance(kind, str) else None
+    return (kind, body) if isinstance(body, dict) else ("", {})
+
+
 def _failed(result: dict) -> bool:
-    status = str(result.get("status") or result.get("subtype") or "").lower()
-    return bool(result.get("is_error") or result.get("error") or result.get("finished_reason")
-                or status in ("error", "failed", "failure"))
+    status = str(result.get("status") or "").lower()
+    return bool(result.get("error") or result.get("finished_reason") or status in ("error", "failed", "failure"))
 
 
 def terminal_status(worker: isolation.Worker) -> str | None:
@@ -133,34 +142,37 @@ def terminal_status(worker: isolation.Worker) -> str | None:
     if state != "exited" or code != 0:
         return "ERROR"
     try:
-        results = [message for _, _, message in _messages(claude_worker._log_lines(worker.container))
-                   if message is not None and message.get("type") == "result"]
+        results = [body for _, _, message in _messages(claude_worker._log_lines(worker.container))
+                   if message is not None for kind, body in (_event(message),) if kind == "result"]
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return "ERROR"
     return "ERROR" if results and _failed(results[-1]) else "FINISHED"
 
 
-def _text(message: dict):
-    for source in (message, message.get("step") if isinstance(message.get("step"), dict) else {}):
-        for key in ("text", "content", "delta", "message", "output", "response", "result"):
-            value = source.get(key)
-            if isinstance(value, str) and value:
-                return value
-    return ""
-
-
-def _tool_status(message: dict) -> str:
-    status = str(message.get("status") or message.get("state") or "").lower()
-    if any(word in status for word in ("error", "fail", "denied", "cancel")):
+def _tool_status(state) -> str:
+    """A step's state (ACTIVE, DONE, ERROR, ...) as a Vapula tool-call status."""
+    state = str(state or "").lower()
+    if any(word in state for word in ("error", "fail", "denied", "cancel")):
         return "error"
-    if any(word in status for word in ("done", "complete", "success", "finished")):
+    if any(word in state for word in ("done", "complete", "success", "finished")):
         return "completed"
     return "running"
 
 
+def _tool_output(info: dict) -> str:
+    output = info.get("output")
+    if isinstance(output, str) and output:
+        return output
+    error = info.get("error")
+    if isinstance(error, dict):
+        error = error.get("message")
+    return error if isinstance(error, str) else ""
+
+
 def _error_line(line: str) -> bool:
     flat = line.strip().lower()
-    return (flat.startswith(("agy_error", "error:", "fatal")) or usage.limit_error(line) or usage.capacity_error(line)
+    return (flat.startswith(("agy_error", "error:", "fatal")) or "auto-denied" in flat
+            or usage.limit_error(line) or usage.capacity_error(line)
             or any(sign in flat for sign in usage.AUTH_SIGNS))
 
 
@@ -170,33 +182,28 @@ def _activities(message: dict | None, line: str, session: str):
         if _error_line(line):
             yield 0, {"type": "error", "error": line.strip()[:2000], "messageId": session}
         return
-    kind = message.get("type")
+    kind, body = _event(message)
     if kind == "step_update":
-        step = message.get("step") if isinstance(message.get("step"), dict) else {}
-        tool = message.get("tool_name") or step.get("tool_name")
-        text = _text(message)
+        step = str(body.get("step_index", ""))
+        tool = body.get("tool_name")
         if tool:
-            args = message.get("tool_info") if isinstance(message.get("tool_info"), dict) else {}
+            info = body.get("tool_info") if isinstance(body.get("tool_info"), dict) else {}
+            args = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
             yield 0, truncate_tool_call({
-                "type": "tool_call", "tool": str(tool), "args": args,
-                "callId": str(message.get("step_id") or message.get("id") or ""),
-                "status": _tool_status(message), "output": text, "messageId": session})
-        elif text:
-            yield 0, {"type": "token", "content": text, "messageId": session,
-                      "partId": str(message.get("step_id") or message.get("id") or "")}
-    elif kind == "result":
-        if _failed(message):
-            why = (message.get("error") if isinstance(message.get("error"), str) else "") or _text(message) \
-                or str(message.get("finished_reason") or "agy ended with an error")
-            yield 0, {"type": "error", "error": why[:2000], "messageId": session}
+                "type": "tool_call", "tool": str(tool), "args": args, "callId": step,
+                "status": _tool_status(body.get("state")), "output": _tool_output(info), "messageId": session})
         else:
-            text = _text(message)
-            if text:
-                yield 2, {"type": "token", "content": text, "messageId": session, "partId": "result"}
+            text = body.get("text_delta")
+            if isinstance(text, str) and text.strip():
+                yield 0, {"type": "token", "content": text, "messageId": session, "partId": step}
+    elif kind == "result":
+        if _failed(body):
+            error = body.get("error")
+            why = (error if isinstance(error, str) else "") or str(body.get("finished_reason") or "") \
+                or "agy ended with an error"
+            yield 0, {"type": "error", "error": why[:2000], "messageId": session}
         yield 1, {"type": "step_finish", "messageId": session, "stepId": "result",
-                  "tokens": message.get("usage") if isinstance(message.get("usage"), dict) else {}, "cost": 0}
-    elif kind == "error":
-        yield 0, {"type": "error", "error": (_text(message) or json.dumps(message))[:2000], "messageId": session}
+                  "tokens": body.get("usage") if isinstance(body.get("usage"), dict) else {}, "cost": 0}
 
 
 def fetch_events(worker: isolation.Worker, since: str | None = None, timeout: float = 4) -> list[dict]:
