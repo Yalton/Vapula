@@ -331,11 +331,13 @@ test("scanner trust rules save through the Settings API without replacing built-
   const labelers = page.getByLabel("Trusted labelers");
   await labelers.fill("reviewer-one\nreviewer-two");
   await page.getByLabel("Repository labelers").fill("owner/repo = repo-reviewer");
+  await page.getByLabel("Organisation owners").fill("agents = repo-owner");
   await page.getByRole("button", { name: "Save scanner trust rules" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved scanner trust rules");
   const saved = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);
   expect(saved.trusted_labelers).toEqual(["reviewer-one", "reviewer-two"]);
   expect(saved.repo_trusted_labelers).toEqual({ "owner/repo": ["repo-reviewer"] });
+  expect(saved.org_owners).toEqual({ agents: "repo-owner" });
   expect(saved.bot_grant_skip).toEqual(original.bot_grant_skip);
   await page.evaluate(async (fleet) => {
     const current = await (await fetch("/api/settings")).json();

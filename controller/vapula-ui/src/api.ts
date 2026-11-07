@@ -251,6 +251,8 @@ export type FleetLimits = {
   repo_trusted_labelers?: Record<string, string[]>;
   /** "owner/repo" names the scan never grants the bot write on; edited in the file, kept by a UI save. */
   bot_grant_skip?: string[];
+  /** Organisation name to the login that counts as the owner of its repositories. */
+  org_owners?: Record<string, string>;
 };
 /** The settings document; its version rides inside and is also sent at the top level of a save. */
 export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits; team: Team | null };

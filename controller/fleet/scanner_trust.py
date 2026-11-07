@@ -52,8 +52,10 @@ def trusted_labelers(repo, bot, user_owner=True, *, fleet_settings):
     """Logins whose agent label starts work on *repo*, lowercased.
 
     The bot always qualifies: it labels the issues it files itself
-    (discoveries). So does the owner when the owner is a user (*user_owner*);
-    an organisation repository has no default human labeler.
+    (discoveries). So does the repository's owner: *user_owner* is that owner's
+    login (for an organisation, the one fleet.org_owners names), True for the
+    repository's own owner, or falsy when it has none, as an organisation
+    fleet.org_owners does not list.
     fleet.trusted_labelers adds users fleet-wide, and
     fleet.repo_trusted_labelers adds users for one repository; neither can
     remove the defaults. Both live in devhost's fleet-settings.json: a
@@ -62,5 +64,5 @@ def trusted_labelers(repo, bot, user_owner=True, *, fleet_settings):
     """
     fleet = fleet_settings.fleet if fleet_settings else None
     extra = (*fleet.trusted_labelers, *fleet.labelers_for(repo)) if fleet else ()
-    owner = (repo.split("/", 1)[0],) if user_owner else ()
+    owner = ((user_owner,) if isinstance(user_owner, str) else (repo.split("/", 1)[0],)) if user_owner else ()
     return {name.lower() for name in (*owner, bot, *extra)}

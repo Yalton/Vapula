@@ -704,10 +704,10 @@ class TrustedLabelerTests(unittest.TestCase):
         return events[(page - 1) * 50:page * 50]
 
     @staticmethod
-    def fleet(trusted=(), per_repo=()):
+    def fleet(trusted=(), per_repo=(), org_owners=()):
         """Fleet settings with these trusted labelers, as validate() would build them."""
         return MagicMock(fleet=scan.fleet_settings.Fleet(2, 90, "http://x:1/v1", tuple(trusted),
-                                                         tuple(per_repo)))
+                                                         tuple(per_repo), org_owners=tuple(org_owners)))
 
     def gate(self, numbers, existing=None, fleet=None, repo=REPO, updated_at=LABELLED_AT):
         issues = [{"number": number, "updated_at": updated_at} for number in numbers]
@@ -746,6 +746,18 @@ class TrustedLabelerTests(unittest.TestCase):
         self.timelines = {1: [label_event(10, "dev")]}
         self.assertEqual(self.gate([1], repo="acme/r",
                                    fleet=self.fleet(per_repo=[("acme/r", ("dev",))])), [1])
+
+    def test_an_org_owner_the_settings_name_is_trusted_like_a_user_owner(self):
+        self.orgs = {"acme"}
+        self.timelines = {1: [label_event(10, "Yalt")], 2: [label_event(11, "acme")],
+                          3: [label_event(12, "mallory")]}
+        fleet = self.fleet(org_owners=[("ACME", "yalt")])
+        self.assertEqual(self.gate([1, 2, 3], repo="acme/r", fleet=fleet), [1])
+        self.assertFalse(any("/users/search" in path for path in self.reads))
+        body = self.posted[-1][1]["body"]
+        self.assertIn("a trusted user (yalt, openhands-bot,", body)
+        self.posted.clear()
+        self.assertEqual(self.gate([1], repo="other/r", fleet=fleet), [])  # only that org
 
     def test_an_unknown_owner_type_trusts_only_listed_labelers(self):
         self.timelines = {1: [label_event(10, "yalt")]}

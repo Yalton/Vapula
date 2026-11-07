@@ -922,7 +922,9 @@ Trusted, as logins compared without case:
   scanner's token cannot read `/orgs` (403), so it asks Gitea's user search,
   which lists users and never organisations. If that lookup fails, the owner
   counts as an organisation. **An organisation repository has no default
-  human labeler**: only users listed below can start work there;
+  human labeler** unless `fleet.org_owners` names one login as its owner
+  (then that login counts as the owner, with no lookup, for labels and owner
+  decisions alike); otherwise only users listed below can start work there;
 - `fleet.trusted_labelers` in `fleet-settings.json`, for every repository;
 - `fleet.repo_trusted_labelers` in `fleet-settings.json`, an object keyed
   `"owner/repo"` (matched without case) whose value is a list of logins

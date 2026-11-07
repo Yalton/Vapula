@@ -15,6 +15,8 @@ export function ScannerTrustSettings({ fleet, busy, onSave }: {
     .map(([repo, logins]) => `${repo} = ${logins.join(", ")}`).join("\n"));
   const [skip, setSkip] = useState((fleet.bot_grant_skip ?? []).join("\n"));
   const [overrideSkip, setOverrideSkip] = useState(fleet.bot_grant_skip !== undefined);
+  const [orgs, setOrgs] = useState(Object.entries(fleet.org_owners ?? {})
+    .map(([org, login]) => `${org} = ${login}`).join("\n"));
   const [error, setError] = useState("");
 
   const save = () => {
@@ -34,8 +36,25 @@ export function ScannerTrustSettings({ fleet, busy, onSave }: {
       seen.add(repo.toLowerCase());
       entries[repo] = names(line.slice(equal + 1));
     }
+    const owners: Record<string, string> = {};
+    for (const line of orgs.split("\n").map((value) => value.trim()).filter(Boolean)) {
+      const equal = line.indexOf("=");
+      const org = line.slice(0, equal).trim();
+      const login = line.slice(equal + 1).trim();
+      if (equal < 0 || !org || !login || names(login).length !== 1) {
+        setError("Use one organisation = login entry per line.");
+        return;
+      }
+      if (Object.keys(owners).some((name) => name.toLowerCase() === org.toLowerCase())) {
+        setError(`${org} appears more than once.`);
+        return;
+      }
+      owners[org] = login;
+    }
     setError("");
-    const updated = { ...fleet, trusted_labelers: names(global), repo_trusted_labelers: entries };
+    const updated: FleetLimits = { ...fleet, trusted_labelers: names(global), repo_trusted_labelers: entries };
+    if (Object.keys(owners).length) updated.org_owners = owners;
+    else delete updated.org_owners;
     if (overrideSkip) updated.bot_grant_skip = names(skip);
     else delete updated.bot_grant_skip;
     onSave(updated);
@@ -49,6 +68,11 @@ export function ScannerTrustSettings({ fleet, busy, onSave }: {
     <label className="block text-xs font-medium text-slate-300" htmlFor="repo-trusted-labelers">Repository labelers</label>
     <textarea id="repo-trusted-labelers" className={field} rows={3} value={byRepo} onChange={(e) => setByRepo(e.target.value)}
       placeholder="owner/repo = login1, login2" />
+    <label className="block text-xs font-medium text-slate-300" htmlFor="org-owners">Organisation owners</label>
+    <textarea id="org-owners" className={field} rows={2} value={orgs} onChange={(e) => setOrgs(e.target.value)}
+      placeholder="organisation = login" />
+    <p className="text-xs text-slate-400">The login named here counts as the owner of every repository in that organisation:
+      their agent label is trusted, they can make owner decisions, and forks for those decisions go in the organisation.</p>
     <label className="flex items-center gap-2 text-sm" htmlFor="override-bot-grant-skip">
       <input id="override-bot-grant-skip" type="checkbox" checked={overrideSkip}
         onChange={(e) => setOverrideSkip(e.target.checked)} />Override built-in bot grant exclusions

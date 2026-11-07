@@ -751,6 +751,19 @@ def owner_is_user(repo, token):
                for user in found.get("data") or [])
 
 
+def repo_owner(repo, token):
+    """The login that counts as *repo*'s owner, or None (vap-ygpv).
+
+    An organisation fleet.org_owners lists has the login it names, without asking Gitea; a
+    user-owned repository has its owner; any other organisation has none, the safe side.
+    """
+    org = repo.split("/", 1)[0]
+    named = FLEET_SETTINGS.fleet.org_owner(org) if FLEET_SETTINGS else None
+    if named:
+        return named
+    return org if owner_is_user(repo, token) else None
+
+
 from fleet import scanner_trust
 from fleet.scanner_trust import agent_labeler, agent_label_event
 
@@ -789,7 +802,8 @@ def post_untrusted_notice(repo, number, login, event, events, bot, token, user_o
     if recent_notice(repo, number, bot, token):
         return False
     if user_owner:
-        who = f"a trusted user (the repository owner, {bot}, or someone in `fleet.trusted_labelers`)"
+        owner = user_owner if isinstance(user_owner, str) else "the repository owner"
+        who = f"a trusted user ({owner}, {bot}, or someone in `fleet.trusted_labelers`)"
         adder = "the owner"
     else:
         who = (f"a trusted labeler (someone in `fleet.trusted_labelers` or in this repository's "
@@ -837,17 +851,17 @@ def trusted_new_issues(repo, issues, existing, bot, token):
                     bead.get("status") != "closed"
                     or not (bead.get("metadata") or {}).get("completion_pr")):
                 if trusted is None:
-                    user_owner = owner_is_user(repo, token)
+                    user_owner = repo_owner(repo, token)
                     trusted = trusted_labelers(repo, bot, user_owner)
                 release_edited_hold(repo, issue, bead, trusted, token)
             if (bead.get("metadata") or {}).get("bug_outcome_closed"):
                 if trusted is None:
-                    user_owner = owner_is_user(repo, token)
+                    user_owner = repo_owner(repo, token)
                     trusted = trusted_labelers(repo, bot, user_owner)
                 requeue_reopened_bug(repo, issue, bead, trusted, token)
             continue
         if trusted is None:
-            user_owner = owner_is_user(repo, token)
+            user_owner = repo_owner(repo, token)
             trusted = trusted_labelers(repo, bot, user_owner)
         try:
             events = issue_timeline(repo, number, token)
@@ -6008,7 +6022,7 @@ def legacy_trusted_label(repo, number, live, bot, token):
     a launch failure, retried next scan."""
     found = agent_label_event(issue_timeline(repo, number, token))
     login = ((found or {}).get("user") or {}).get("login") or ""
-    trusted = trusted_labelers(repo, bot or "", owner_is_user(repo, token))
+    trusted = trusted_labelers(repo, bot or "", repo_owner(repo, token))
     if not found or login.lower() not in trusted:
         raise IssueEdited(f"it was projected before snapshots, and its {LABEL} label "
                           f"was not last added by a trusted labeler")
@@ -8838,12 +8852,13 @@ def act_on_owner_choice(repo, issue, bot, token):
             gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {"body": text})
             print(f"  {repo}#{number}: more than one choice label; asked for one")
         return "ambiguous"
-    if not owner_is_user(repo, token):
+    owner = repo_owner(repo, token)
+    if not owner:
         print(f"  {repo}#{number}: choice labels on an organisation repository are not acted "
-              "on: it has no single owner login")
+              "on: fleet.org_owners names no owner for it")
         return "organisation"
     status, choice = maintenance_choice.owner_choice(
-        issue, issue_timeline(repo, number, token), repo.split("/", 1)[0], bot)
+        issue, issue_timeline(repo, number, token), owner, bot)
     if status != "chosen":
         print(f"  {repo}#{number}: {maintenance_choice.CHOICE_PREFIX}{found[0]} was not added "
               "by the repository owner; ignored")
