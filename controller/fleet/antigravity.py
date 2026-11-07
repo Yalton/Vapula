@@ -21,10 +21,11 @@ own agy binary does all of it:
 The agent inside an Antigravity worker can read that token, unlike a Claude or
 Codex worker, whose broker grant is all it holds (docs/design.md).
 
-UNVERIFIED until a real sign-in: the /usage JSON shape (parse_usage reads any
-nesting of the documented retrieveUserQuota fields), where agy's file storage
-keeps the token (the whole .gemini is copied), and whether useG1Credits=false
-in settings.json and --settings keeps agy off paid AI credits.
+Checked on real agy 1.4.12 runs (vap-oq1a, 2026-11-03 and 2026-11-07): the
+/usage and /credits JSON shapes (the tests keep both replies), and that a worker
+running on a copy of .gemini is signed in. Still unverified: whether
+useG1Credits=false overrides the account's own overage setting. The account
+holds no credits, so the poll's /credits check gates Antigravity if any appear.
 """
 
 from __future__ import annotations

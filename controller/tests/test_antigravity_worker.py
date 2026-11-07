@@ -1,8 +1,12 @@
 """Antigravity workers: launch, status and activity from agy's stream-json (vap-ysdr).
 
-No test starts Docker or agy: the docker calls are patched and the stream-json
-lines are written from agy 1.4.x's documented event types (init, step_update,
-result), not from a real run.
+No test starts Docker or agy: the docker calls are patched. The stream-json logs
+in fixtures/antigravity are real agy 1.4.12 worker runs from 2026-11-07
+(vap-oq1a), launched with launch_args on gemini-3.8-flash-low:
+- write.log: a writing worker creates hello.txt and runs cat;
+- ro.log: a read-only worker reads README.md, and its write_file is auto-denied;
+- cmd.log: a read-only worker's run_command is refused by the deny rule;
+- fail.log: an unknown --model, so agy exits 1 with an ERROR result.
 """
 from __future__ import annotations
 
@@ -24,8 +28,24 @@ ENGINE = ResolvedEngine("antigravity", "antigravity", "gemini-4-argon-high")
 WORKER = isolation.Worker(NAME, antigravity_worker.ENDPOINT, antigravity_worker.KEY, "sess", isolation.ANTIGRAVITY)
 
 
+FIXTURES = Path(__file__).parent / "fixtures" / "antigravity"
+
+
 def lines(*messages):
-    return [(f"2026-11-03T12:00:0{i}Z", m if isinstance(m, str) else json.dumps(m)) for i, m in enumerate(messages)]
+    return [(f"2026-11-03T12:00:{i:02d}Z", m if isinstance(m, str) else json.dumps(m)) for i, m in enumerate(messages)]
+
+
+def fixture(name):
+    return lines(*FIXTURES.joinpath(name).read_text().splitlines())
+
+
+def step(index, state, **fields):
+    return {"event": "step_update", "step_update": {"conversation_id": "c", "step_index": index, "state": state,
+                                                   **fields}}
+
+
+def result(**fields):
+    return {"event": "result", "result": {"conversation_id": "c", "num_turns": 1, **fields}}
 
 
 class LaunchArgsTests(unittest.TestCase):
@@ -99,10 +119,15 @@ class StatusTests(unittest.TestCase):
             return isolation.terminal_status(WORKER)
 
     def test_exit_zero_with_a_clean_result_is_finished(self):
-        self.assertEqual(self.status("exited", 0, lines({"type": "result", "result": "done"})), "FINISHED")
+        self.assertEqual(self.status("exited", 0, fixture("write.log")), "FINISHED")
+        # A read-only worker whose write was refused still finished its turn.
+        self.assertEqual(self.status("exited", 0, fixture("ro.log")), "FINISHED")
 
     def test_an_error_result_or_cut_short_turn_is_an_error(self):
-        self.assertEqual(self.status("exited", 0, lines({"type": "result", "finished_reason": "print_timeout"})),
+        self.assertEqual(self.status("exited", 1, fixture("fail.log")), "ERROR")
+        # The ERROR result decides even if agy had exited 0.
+        self.assertEqual(self.status("exited", 0, fixture("fail.log")), "ERROR")
+        self.assertEqual(self.status("exited", 0, lines(result(status="SUCCESS", finished_reason="print_timeout"))),
                          "ERROR")
         self.assertEqual(self.status("exited", 3, lines('AGY_ERROR: {"code": "RESOURCE_EXHAUSTED"}')), "ERROR")
 
@@ -112,35 +137,44 @@ class StatusTests(unittest.TestCase):
 
 
 class EventTests(unittest.TestCase):
-    def events(self, *messages):
-        with patch("fleet.claude_worker._log_lines", return_value=lines(*messages)):
+    def events(self, *messages, log=None):
+        with patch("fleet.claude_worker._log_lines", return_value=log or lines(*messages)):
             return worker_events.fetch_events(WORKER, None)
 
-    def test_stream_json_becomes_activity(self):
-        got = self.events({"type": "init", "session_id": "x"},
-                          {"type": "step_update", "step_type": "planner_response", "step_id": "1", "text": "Looking"},
-                          {"type": "step_update", "step_type": "tool", "step_id": "2", "tool_name": "run_command",
-                           "status": "done", "tool_info": {"command": "ls"}},
-                          {"type": "result", "result": "All done", "usage": {"input_tokens": 3}})
-        kinds = [event["type"] for event in got]
-        self.assertEqual(kinds, ["token", "tool_call", "token", "step_finish"])
-        self.assertEqual(got[1]["tool"], "run_command")
-
-        self.assertEqual(got[1]["status"], "completed")
-        self.assertEqual(got[3]["cost"], 0)
+    def test_a_real_run_becomes_activity(self):
+        got = self.events(log=fixture("write.log"))
+        self.assertEqual([event["type"] for event in got],
+                         ["tool_call", "tool_call", "tool_call", "tool_call", "token", "step_finish"])
+        write, done, cat = got[0], got[1], got[3]
+        self.assertEqual((write["tool"], write["args"], write["status"], write["callId"]),
+                         ("write_file", {"Path": "/workspace/hello.txt"}, "running", "2"))
+        self.assertEqual((done["status"], done["callId"]), ("completed", "2"))
+        self.assertEqual((cat["tool"], cat["args"], cat["status"]), ("run_command", {"CommandLine": "cat hello.txt"},
+                                                                     "completed"))
+        self.assertIn("hi", cat["output"])
+        self.assertEqual((got[4]["content"], got[4]["partId"]), ("done.", "5"))
+        self.assertEqual(got[5]["tokens"]["total_tokens"], 20746)
+        self.assertEqual(got[5]["cost"], 0)
         self.assertEqual(len({event["id"] for event in got}), len(got))
-        self.assertEqual(got, self.events({"type": "init", "session_id": "x"},
-                          {"type": "step_update", "step_type": "planner_response", "step_id": "1", "text": "Looking"},
-                          {"type": "step_update", "step_type": "tool", "step_id": "2", "tool_name": "run_command",
-                           "status": "done", "tool_info": {"command": "ls"}},
-                          {"type": "result", "result": "All done", "usage": {"input_tokens": 3}}))
+        self.assertEqual(got, self.events(log=fixture("write.log")))  # stable ids
+
+    def test_refusals_and_failures_show_as_errors(self):
+        refused = [event for event in self.events(log=fixture("cmd.log")) if event["type"] == "tool_call"]
+        self.assertEqual(refused[-1]["status"], "error")
+        self.assertIn("Permission denied", refused[-1]["output"])
+        denied = [event for event in self.events(log=fixture("ro.log")) if event["type"] == "error"]
+        self.assertEqual(len(denied), 1)
+        self.assertIn("auto-denied", denied[0]["error"])
+        failed = [event for event in self.events(log=fixture("fail.log")) if event["type"] == "error"]
+        self.assertTrue(failed)
+        self.assertIn("invalid model selection", failed[-1]["error"])
 
     def test_a_token_in_the_stream_is_redacted_everywhere(self):
         secret = "ya29." + "B" * 40
-        got = self.events({"type": "step_update", "step_type": "planner_response", "step_id": "1",
-                           "text": f"found {secret}"},
-                          {"type": "step_update", "step_type": "tool", "step_id": "2", "tool_name": "run_command",
-                           "status": "done", "tool_info": {"command": f"cat x # {secret}"}},
+        got = self.events(step(1, "ACTIVE", step_type="agent_response", text_delta=f"found {secret}"),
+                          step(2, "DONE", step_type="tool", tool_name="run_command",
+                               tool_info={"name": "run_command", "parameters": {"CommandLine": f"cat x # {secret}"},
+                                          "output": secret}),
                           f"AGY_ERROR: bad token {secret}")
         self.assertTrue(got)
         self.assertNotIn(secret, json.dumps(got))
