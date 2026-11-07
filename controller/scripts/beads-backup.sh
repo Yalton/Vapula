@@ -11,6 +11,11 @@ git_url="${BEADS_BACKUP_GIT_URL-}"
 host="${BEADS_SERVER_HOST:-127.0.0.1}"
 port="${BEADS_SERVER_PORT:-3307}"
 credentials="${BEADS_CREDENTIALS_FILE:-$HOME/.config/beads/credentials}"
+# The Forgejo host's sshd drops some of the ~17 back-to-back connections a run
+# opens ("kex_exchange_identification: Connection closed by remote host"), so a
+# failed push is tried again after a pause before the run counts it (vap-0e4w).
+push_tries="${BEADS_BACKUP_PUSH_TRIES:-3}"
+push_pause="${BEADS_BACKUP_PUSH_PAUSE:-25}"
 DOLT_CLI_PASSWORD="$(awk -v section="[$host:$port]" '
   /^[[:space:]]*\[/ { active = ($0 == section); next }
   active && /^[[:space:]]*password[[:space:]]*=/ {
@@ -40,7 +45,17 @@ for dir in "$HOME"/beads-server/*/; do
     fi
   fi
   if [ "$have" = 1 ]; then
-    q "CALL dolt_push('gitea', 'main')" || status=1
+    try=1
+    until q "CALL dolt_push('gitea', 'main')"; do
+      if [ "$try" -ge "$push_tries" ]; then
+        echo "beads-backup: $db: push failed $try times" >&2
+        status=1
+        break
+      fi
+      echo "beads-backup: $db: push failed (try $try of $push_tries); retrying in ${push_pause}s" >&2
+      try=$((try + 1))
+      sleep "$push_pause"
+    done
   fi
 done
 exit "$status"
