@@ -178,11 +178,12 @@ def embedded_beads_warning(directory):
     bridge.client_setting) belong on the shared server; anyone else's
     repository is left alone, and with no owner set no repository is the owner's.
     """
-    owner = bridge.client_setting("BEADS_OWNER")
-    if not owner:
+    # Several owners (the user and the orgs they run) are separated by commas or spaces.
+    owners = (bridge.client_setting("BEADS_OWNER") or "").replace(",", " ").casefold().split()
+    if not owners:
         return None
     repo = repository(directory)
-    if not repo or repo.split("/", 1)[0] != owner:
+    if not repo or repo.split("/", 1)[0].casefold() not in owners:  # Gitea owners ignore case
         return None
     metadata = beads_metadata(directory)
     if metadata is None or metadata.get("dolt_mode") == "server":

@@ -568,6 +568,21 @@ ssh $HOST 'umask 077; mkdir -p ~/.config/agent-fleet; \
 The next scan uses it. Delete the file to turn the grants off; the scan then
 alerts once and carries on.
 
+### Moving a repository to another owner
+
+A Gitea transfer (for example `yalt/watchtower` to `homelab/watchtower`) keeps the bot as a collaborator, so the scanner keeps seeing the repository under its new name. Vapula follows the API's redirect from the old name to the new one, so a stored or typed old name still resolves. What still carries the old name is state the fleet and Vapula keep themselves: Vapula's database rows, the fleet queue's finished beads, the Beads memory workspace, scanner state files and `fleet-settings.json` entries. Move it after the transfer, on the controller host, with Vapula stopped:
+
+```
+cd ~/agent-fleet/controller
+set -a; . ~/.config/agent-fleet/install.env; set +a   # GITEA_URL, to check the new name's spelling
+python3 -m fleet.repo_moved yalt/watchtower homelab/watchtower            # lists what would change
+systemctl --user stop vapula
+python3 -m fleet.repo_moved yalt/watchtower homelab/watchtower --apply
+systemctl --user start vapula
+```
+
+Spell both names exactly as Gitea does; the scanner keys its state files by that spelling, and the command refuses a spelling Gitea or the fleet's own records disagree with. It holds the scanner's lock while it runs. It refuses, changing nothing, while a scan is running, while the fleet or Vapula still has live work under the old name, or when state already kept under the new name would clash (a dry run lists each clash). SSH remotes are not redirected: repoint clones with `git remote set-url origin git@HOST:NEWOWNER/NAME.git`. If the new owner is an org, add it to `BEADS_OWNER` (comma-separated) on each client.
+
 ### Owner decisions and the fork token
 
 An abandoned dependency gets an owner-decision issue labelled

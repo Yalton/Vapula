@@ -264,12 +264,13 @@ class GiteaTests(unittest.TestCase):
 
     def test_full_repo_name_resolves_directly_and_missing_is_empty(self):
         repo = {"full_name": "yalt/team-lab-docs", "permissions": {"push": True}}
-        with patch.object(self.client, "request", return_value=repo) as req:
+        landed = f"{self.client.base}/api/v1/repos/yalt/team-lab-docs"
+        with patch.object(self.client, "_request", return_value=(repo, landed)) as req:
             self.assertEqual(self.client.find_writable_repos("yalt/team-lab-docs"), [repo["full_name"]])
         self.assertEqual(req.call_args.args[0], "/repos/yalt/team-lab-docs")
-        with patch.object(self.client, "request", side_effect=gitea.GiteaError(404, "missing")):
+        with patch.object(self.client, "_request", side_effect=gitea.GiteaError(404, "missing")):
             self.assertEqual(self.client.find_writable_repos("yalt/missing"), [])
-        with patch.object(self.client, "request", side_effect=gitea.GiteaError(502, "down")):
+        with patch.object(self.client, "_request", side_effect=gitea.GiteaError(502, "down")):
             with self.assertRaises(gitea.GiteaError):
                 self.client.find_writable_repos("yalt/missing")
 
@@ -290,3 +291,87 @@ class GiteaTests(unittest.TestCase):
         self.assertEqual(req.call_args_list[0].args, ("/repos/fleet/calc-ab12", "PATCH", {"name": "py-calculator"}))
         self.assertEqual(req.call_args_list[1].args,
                          ("/repos/fleet/py-calculator", "PATCH", {"description": "A calculator"}))
+
+
+class MovedRepositoryTests(unittest.TestCase):
+    """vap-bhwi: after a transfer, the old name's API path redirects to the new one."""
+
+    def setUp(self):
+        import json as _json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        seen = self.seen = []
+        test = self
+
+        class Fixture(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                if self.path == "/api/v1/repos/yalt/away":  # a redirect off this Gitea
+                    self.send_response(301)
+                    self.send_header("Location", test.target)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/api/v1/repos/yalt/watchtower":  # moved: Gitea redirects
+                    self.send_response(301)
+                    self.send_header("Location", "/api/v1/repos/homelab/watchtower")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = {"/api/v1/repos/homelab/watchtower": {"full_name": "homelab/watchtower",
+                                                             "permissions": {"push": True}},
+                        "/api/v1/repos/yalt/liar": {"full_name": "other/private",
+                                                    "permissions": {"push": True}}}.get(self.path)
+                raw = _json.dumps(body or {"message": "not found"}).encode()
+                self.send_response(200 if body else 404)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.client = gitea.Client(f"http://127.0.0.1:{server.server_port}", "tok")
+
+    def test_a_moved_repository_resolves_to_its_new_name(self):
+        self.assertEqual(self.client.canonical_repo("yalt/watchtower"), "homelab/watchtower")
+        self.assertEqual(self.client.find_writable_repos("yalt/watchtower"), ["homelab/watchtower"])
+        # urllib follows the redirect without the token; the client then asks again with it.
+        self.assertEqual(self.seen[:3], [("/api/v1/repos/yalt/watchtower", "token tok"),
+                                         ("/api/v1/repos/homelab/watchtower", None),
+                                         ("/api/v1/repos/homelab/watchtower", "token tok")])
+
+    def test_a_redirect_to_another_host_never_gets_the_token(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        elsewhere = []
+
+        class Other(BaseHTTPRequestHandler):
+            def do_GET(self):
+                elsewhere.append(self.headers.get("Authorization"))
+                raw = b'{"full_name": "homelab/watchtower", "permissions": {"push": true}}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_):
+                pass
+
+        other = ThreadingHTTPServer(("127.0.0.1", 0), Other)
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        self.target = f"http://127.0.0.1:{other.server_port}/api/v1/repos/homelab/watchtower"
+        with self.assertRaisesRegex(gitea.GiteaError, "another host"):
+            self.client.canonical_repo("yalt/away")
+        self.assertEqual(elsewhere, [None])
+
+    def test_another_identity_without_a_redirect_is_still_refused(self):
+        with self.assertRaises(gitea.GiteaError):
+            self.client.canonical_repo("yalt/liar")
+        self.assertEqual(self.client.find_writable_repos("yalt/liar"), [])

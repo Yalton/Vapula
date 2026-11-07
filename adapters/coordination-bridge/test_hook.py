@@ -331,6 +331,18 @@ class HookTests(unittest.TestCase):
             self.assertIsNone(hook.embedded_beads_warning(str(repo)))
         self.assertIsNone(hook.embedded_beads_warning(None))
 
+    def test_any_of_several_owners_counts_as_the_owners(self):
+        repo = self.root / "moved"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / ".beads").mkdir()
+        (repo / ".beads" / "metadata.json").write_text(json.dumps({"dolt_mode": "embedded", "dolt_database": "lads"}))
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "git@gitea.example.net:agents/Lads.git"],
+                       check=True)
+        with patch.dict(os.environ, {"VAPULA_COORD_REPO": "", "BEADS_OWNER": "example-owner,Agents"}):
+            self.assertIn("beads-enroll lads", hook.embedded_beads_warning(str(repo)))
+        with patch.dict(os.environ, {"VAPULA_COORD_REPO": "", "BEADS_OWNER": "example-owner"}):
+            self.assertIsNone(hook.embedded_beads_warning(str(repo)))
+
     def test_start_prints_the_embedded_warning_in_each_harness_format(self):
         # Claude Code and Codex show a top-level systemMessage to the user.
         # Antigravity only takes injected steps, which reach the agent.
