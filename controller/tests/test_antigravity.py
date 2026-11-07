@@ -240,6 +240,17 @@ class WorkerHomeTests(unittest.TestCase):
         self.assertIn("command(*)", settings["permissions"]["deny"])
         self.assertEqual(settings["permissions"]["ask"], [])
 
+    def test_a_read_only_team_copy_allows_the_team_tools_by_name(self):
+        copy = antigravity.copy_home(self.home, self.copies, "fleet-direct-0123456789abcdef",
+                                     read_only=True, team=True)
+        permissions = json.loads((copy / ".gemini" / "antigravity-cli" / "settings.json").read_text())["permissions"]
+        self.assertEqual(permissions["allow"], ["read_file(/workspace)", "mcp(team/send_to_agent)",
+                                                "mcp(team/read_inbox)", "mcp(team/list_team)"])
+        # No blanket mcp(*) deny, which would refuse the team tools too; headless agy denies the rest.
+        self.assertEqual(permissions["deny"], ["command(*)", "read_url(*)", "execute_url(*)"])
+        solo = antigravity.worker_settings({}, read_only=True)
+        self.assertIn("mcp(*)", solo["permissions"]["deny"])
+
     def test_no_sign_in_refuses_a_copy(self):
         with self.assertRaises(antigravity.NotConfigured):
             antigravity.copy_home(self.root / "nobody", self.copies, "fleet-direct-0123456789abcdef")

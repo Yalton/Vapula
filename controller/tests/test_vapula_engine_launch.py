@@ -857,54 +857,27 @@ class AntigravityDirectTests(unittest.TestCase):
             aid = self.store.new_attempt(tid, "b", "/w", "antigravity")
             self.assertEqual(self.eng.abort_spawn(aid, self.NAME, busy), capacity.LOCAL_SLOT_WAIT)
 
-    def test_no_read_only_role_runs_on_antigravity(self):
+
+    def test_a_read_only_role_runs_on_antigravity(self):
         from fleet.settings import ResolvedEngine
         resolved = ResolvedEngine("antigravity", "antigravity", "gemini-4-argon", "")
-        with patch("fleet.launch.start") as start, self.assertRaisesRegex(RuntimeError, "read-only"):
+        worker = Worker(self.NAME, "docker:logs", "none", "sess", "antigravity")
+        with patch("fleet.launch.start", return_value=(worker, "")) as start:
             self.eng.spawn(1, self.root, self.NAME, "p", "antigravity", resolved, {}, use_opencode=False,
                            read_only=True, writable=("PLAN.md",))
-        start.assert_not_called()
+        self.assertEqual((start.call_args.kwargs["read_only"], start.call_args.kwargs["writable"]),
+                         (True, ("PLAN.md",)))
 
-    def test_a_read_only_role_falls_back_to_the_auto_planner(self):
-        tid = self.store.create_direct("argon", "o/r", "x")
-        self.cap.decide.return_value = ("claude", "")
-        self.assertEqual(self.eng._reader(self.store.thread(tid), "antigravity"), ("claude", ""))
-        self.assertEqual(self.cap.decide.call_args.args[0].provider, None)  # Auto, never the pin
-        self.assertEqual(self.eng._reader(self.store.thread(tid), "codex"), ("codex", ""))
-        self.cap.decide.return_value = (None, "frontier usage is high")
-        self.assertEqual(self.eng._reader(self.store.thread(tid), "antigravity"), (None, "frontier usage is high"))
-
-    def test_a_publication_review_of_antigravity_work_runs_on_auto_frontier(self):
+    def test_a_publication_review_of_antigravity_work_runs_on_antigravity(self):
         from fleet.settings import ResolvedEngine
         tid = self.store.create_direct("argon", "o/r", "x")
-        self.cap.decide.return_value = ("claude", "")
-        claude = ResolvedEngine("claude-code", "claude", "opus", "")
+        self.cap.decide.return_value = ("antigravity", "")
         builder = {"provider": "antigravity", "model": "gemini-4-argon", "agent": "argon"}
-        with patch.object(self.eng.cfg, "planner_engine", return_value=claude, create=True) as planner, \
-                patch.object(self.eng, "running_count", return_value=0):
-            got = self.eng._publication_reader(self.store.thread(tid), builder)
-            self.assertEqual(got, claude)
-            planner.assert_called_once_with("claude", None)
-            # The repair writes; it stays on the builder's own provider.
-            self.cap.decide.return_value = ("antigravity", "")
-            with patch.object(self.eng.cfg, "engine_for", return_value=ResolvedEngine(
-                    "antigravity", "antigravity", "gemini-4-argon", ""), create=True), \
-                    patch("fleet.antigravity.running", return_value=0):
-                self.assertEqual(self.eng._publication_engine(self.store.thread(tid), builder).provider,
-                                 "antigravity")
-
-    def test_a_publication_review_of_antigravity_work_falls_back_to_local(self):
-        from fleet.settings import ResolvedEngine
-        tid = self.store.create_direct("argon", "o/r", "x")
-        self.cap.decide.return_value = (None, "no frontier provider under the usage gate")
-        local = ResolvedEngine("opencode", "local", "ornith-1.5-q4", "http://local/v1")
-        builder = {"provider": "antigravity", "model": "gemini-3.8-flash-medium", "agent": "argon"}
-        with patch.object(self.eng.cfg, "planner_engine", return_value=local, create=True) as planner, \
+        with patch.object(self.eng.cfg, "engine_for", return_value=ResolvedEngine(
+                "antigravity", "antigravity", "gemini-4-argon", ""), create=True), \
                 patch.object(self.eng, "running_count", return_value=0), \
-                patch.object(self.eng, "local_slot_wait", return_value=""):
-            self.assertEqual(self.eng._publication_reader(self.store.thread(tid), builder), local)
-            planner.assert_called_once_with("local", None)
-
+                patch("fleet.antigravity.running", return_value=0):
+            self.assertEqual(self.eng._publication_engine(self.store.thread(tid), builder).provider, "antigravity")
     def running(self):
         tid = self.store.create_direct("argon", "o/r", "x")
         workspace = self.root / "ws"

@@ -67,11 +67,12 @@ MCP_WRITE = (f'mkdir -p "$HOME/.gemini/config" && (umask 077; printf \'%s\' "$FL
              "unset FLEET_MCP_CONFIG; ")
 
 
-def mcp_servers(team_token: str | None, agent_id: str | None) -> dict:
-    """agy mcpServers entries: the team endpoint for a team worker, and the agent's remote servers."""
+def mcp_servers(team_token: str | None, agent_id: str | None, *, remote: bool = True) -> dict:
+    """agy mcpServers entries: the team endpoint for a team worker, and unless not *remote*
+    the agent's remote servers."""
     url = team_mcp_url(team_token)
     team = {TEAM_MCP_NAME: remote_mcp.antigravity_entry(url, team_token)} if url else {}
-    return {**team, **remote_mcp.servers(agent_id, harness="antigravity")}
+    return {**team, **(remote_mcp.servers(agent_id, harness="antigravity") if remote else {})}
 
 
 def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path, *,
@@ -80,7 +81,9 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
     """The docker argv and the environment values it forwards (`isolation.env_args`).
 
     A writing worker gets the team endpoint (with *team_token*) and *agent_id*'s remote
-    MCP servers through FLEET_MCP_CONFIG (MCP_WRITE). A read-only worker gets none.
+    MCP servers through FLEET_MCP_CONFIG (MCP_WRITE). A read-only worker gets the team
+    endpoint only, as a read-only Claude Code worker does; its settings allow just the
+    team tools (antigravity.worker_settings).
     """
     env = {
         **isolation.WORKER_PYTHON_ENV,
@@ -91,7 +94,7 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
         **isolation.catalog_env(),
     }
     command = READ_ONLY_COMMAND if read_only else COMMAND
-    servers = {} if read_only else mcp_servers(team_token, agent_id)
+    servers = mcp_servers(team_token, agent_id, remote=not read_only)
     if servers:
         env["FLEET_MCP_CONFIG"] = json.dumps({"mcpServers": servers})
         command = command.replace("umask 0007; ", "umask 0007; " + MCP_WRITE, 1)
@@ -114,7 +117,8 @@ def start(workspace: str | Path, prompt: str, *, name: str, read_only: bool = Fa
     checkout = Path(workspace).resolve()
     if not checkout.is_dir():
         raise RuntimeError(f"candidate workspace does not exist: {checkout}")
-    home = antigravity.claim_home(None, None, name, read_only=read_only, writable=writable)
+    home = antigravity.claim_home(None, None, name, read_only=read_only, writable=writable,
+                                  team=bool(read_only and team_mcp_url(team_token)))
     session = str(uuid.uuid4())
     values = None
     try:
