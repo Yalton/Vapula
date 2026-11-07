@@ -12,6 +12,7 @@ import { TeamJobs } from "./TeamJobs";
 import { MaintainedRepos } from "./MaintainedRepos";
 import { ConnectedAgents } from "./ConnectedAgents";
 import { Projects } from "./Projects";
+import { Inbox } from "./Inbox";
 
 const firstActive = (list: Contact[]) => list.find((c) => !c.archived) ?? list[0] ?? null;
 
@@ -24,7 +25,8 @@ export function App() {
   const [connectedAgents, setConnectedAgents] = useState<ConnectedAgent[] | null>(null);
   const [connectedError, setConnectedError] = useState("");
   // The middle column: one agent's chats, or the team jobs.
-  const [pane, setPane] = useState<"agents" | "team" | "maintained" | "connected" | "projects">("agents");
+  const [pane, setPane] = useState<"agents" | "team" | "maintained" | "connected" | "projects" | "inbox">("agents");
+  const [inboxCount, setInboxCount] = useState(0);
   const [page, setPage] = useState<"main" | "settings">(window.location.pathname === "/settings" ? "settings" : "main");
 
   useEffect(() => {
@@ -52,6 +54,16 @@ export function App() {
     });
     refresh();
     const timer = window.setInterval(refresh, 5000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [authed]);
+
+  // The Inbox count beside the nav entry: threads waiting on the owner (vap-7al4).
+  useEffect(() => {
+    if (authed !== true) return;
+    let active = true;
+    const refresh = () => api.inbox().then((r) => { if (active) setInboxCount(r.items.length); }).catch(() => {});
+    refresh();
+    const timer = window.setInterval(refresh, 30000);
     return () => { active = false; window.clearInterval(timer); };
   }, [authed]);
 
@@ -105,6 +117,7 @@ export function App() {
       onTeamJobs={() => { setThread(null); setPane("team"); go("main"); }} teamActive={page === "main" && pane === "team"}
       onMaintained={() => { setThread(null); setPane("maintained"); go("main"); }} maintainedActive={page === "main" && pane === "maintained"}
       onProjects={() => { setThread(null); setPane("projects"); go("main"); }} projectsActive={page === "main" && pane === "projects"}
+      onInbox={() => { setThread(null); setPane("inbox"); go("main"); }} inboxActive={page === "main" && pane === "inbox"} inboxCount={inboxCount}
       onConnected={connectedAgents === null ? undefined : () => { setThread(null); setPane("connected"); go("main"); }}
       connectedActive={page === "main" && pane === "connected"} connectedCount={connectedAgents?.length ?? 0}
       alerts={<Alerts onOpenThread={(contactId, threadId) => { go("main"); openThread(contactId, threadId); }} onAuthLost={() => setAuthed(false)} />} />}
@@ -113,14 +126,17 @@ export function App() {
     </div> : pane === "projects" ? <Projects contacts={contacts} onAuthLost={() => setAuthed(false)}
       onOpenThread={openThread} /> : pane === "maintained" ? <MaintainedRepos onAuthLost={() => setAuthed(false)} /> : pane === "connected" ?
       <ConnectedAgents agents={connectedAgents ?? []} error={connectedError} /> : <>
-    {!focusedTeam && (pane === "team" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
+    {!focusedTeam && (pane === "inbox" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
+      <Inbox selected={thread} onSelect={setThread} onCount={setInboxCount} onAuthLost={() => setAuthed(false)} />
+    </div> : pane === "team" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
       <TeamJobs contacts={contacts} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
     </div> : contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
       <Threads key={contact.id} contact={contact} selected={thread} onSelect={setThread}
         refreshKey={listVersion} onAuthLost={() => setAuthed(false)} />
     </div>)}
     {thread ? <div className={focusedTeam ? "min-w-0" : "min-w-0 max-sm:col-start-2"}>
-      <ThreadView key={thread.id} threadId={thread.id} contact={pane === "team" ? null : contact} contacts={contacts}
+      <ThreadView key={thread.id} threadId={thread.id} contacts={contacts}
+        contact={pane === "team" ? null : pane === "inbox" ? contacts.find((c) => c.id === thread.contact) ?? null : contact}
         onBack={() => { setThread(null); if (thread.kind === "team") setPane("team"); }}
         onDeleted={() => { setThread(null); if (thread.kind === "team") setPane("team"); setListVersion((version) => version + 1); }}
         onAuthLost={() => setAuthed(false)} />

@@ -1,0 +1,38 @@
+import { expect, test } from "./fixtures";
+
+async function signIn(page: import("@playwright/test").Page) {
+  await page.goto("/");
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("img", { name: "Forge avatar" }).first()).toBeVisible();
+}
+
+test("the inbox lists the threads waiting on the owner and opens one", async ({ page }) => {
+  await signIn(page);
+  // The seeded backend has team jobs that need the owner; the nav shows how many.
+  await expect(page.getByTestId("inbox-count")).toBeVisible();
+  await page.getByRole("button", { name: "Inbox" }).click();
+  const inbox = page.getByRole("region", { name: "Inbox" });
+  const coop = inbox.getByTestId("inbox-item").filter({ hasText: "the lead used all 25 runs" });
+  await expect(coop).toBeVisible();
+  await expect(coop.getByText(/Team job · yalt\/agent-integration-lab · needs-you/)).toBeVisible();
+  await coop.click();
+  await expect(page.getByText(/Add co-op mode/).first()).toBeVisible();
+});
+
+test("a bead whose agent asked the owner shows its question in the inbox", async ({ page }) => {
+  await page.route("**/api/inbox", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const thread = { id: "t-seeded", kind: "ticket", repo: "yalt/agent-integration-lab", title: "w-1.1 Store",
+      state: "finished", readonly: true, contact: null, instruction: null };
+    await route.fulfill({ response, json: { items: [{ thread, why: "1. Postgres or SQLite?", bead: "w-1.1",
+      updated_at: "2099-01-01T00:00:00Z" }, ...body.items] } });
+  });
+  await signIn(page);
+  await page.getByRole("button", { name: "Inbox" }).click();
+  const first = page.getByTestId("inbox-item").first();
+  await expect(first).toContainText("w-1.1 Store");
+  await expect(first).toContainText("Bead · yalt/agent-integration-lab");
+  await expect(first).toContainText("1. Postgres or SQLite?");
+});
