@@ -1864,6 +1864,35 @@ class DeployGuardTests(unittest.TestCase):
         self.assertNotIn("refusing", result.stderr)
         self.assertTrue(any("is-active --quiet fleet-broker" in line for line in log), log)
 
+    def partial(self, invocation, *, staged=None, pending=("fleet-broker.service",), stamped="a" * 32):
+        stamp = {"commit": self.deployed, "branch": "master", "dirty": False, "status": "partial",
+                 "staged": {"commit": staged or self.rev("HEAD")}, "pending_restarts": list(pending),
+                 "broker_invocation": stamped, "broker_pending_fingerprint": "b"}
+        return self.deploy(script=self.script, ok=False, stamp=json.dumps(stamp), args=(),
+                           broker_invocation=invocation)
+
+    def test_a_partial_deploy_whose_broker_restarted_passes_the_guard(self):
+        # The operator quiesced and restarted the broker by hand (vap-0i9g): a plain
+        # rerun reaches the broker step, which certifies the restart, with no --force.
+        result, log = self.partial("b" * 32)
+        self.assertNotIn("refusing", result.stderr)
+        self.assertNotIn("WARNING: --force", result.stderr)
+        self.assertTrue(any("is-active --quiet fleet-broker" in line for line in log), log)
+
+    def test_a_partial_deploy_is_refused_until_the_broker_restarts(self):
+        for case in (dict(invocation="a" * 32),                       # same broker process
+                     dict(invocation=""),                             # InvocationID unreadable
+                     dict(invocation="b" * 32, stamped=None),         # no invocation was stamped
+                     dict(invocation="b" * 32, pending=("fleet-broker.service",
+                                                                           "vapula.service"))):
+            with self.subTest(**{k: v for k, v in case.items() if k != "invocation"}, invocation=case["invocation"][:4]):
+                result, log = self.partial(**case)
+                self.assert_refused(result, log, "partial deploy pending restart")
+
+    def test_a_partial_deploy_staged_from_another_branch_is_refused_after_a_restart(self):
+        result, log = self.partial("b" * 32, staged=self.side)
+        self.assert_refused(result, log, "partial deploy pending restart")
+
     def test_force_skips_the_guard_with_a_warning(self):
         result, log = self.guarded({"commit": self.side, "branch": "side", "dirty": False}, args=("--force",))
         self.assertNotIn("refusing", result.stderr)
