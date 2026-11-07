@@ -338,6 +338,18 @@ class ServerTests(unittest.TestCase):
         answer.assert_called_once_with("watch", "w-1.1", "SQLite.", actor="vapula")
         self.engine.post_message.assert_not_called()
 
+    def test_an_answer_asks_for_a_scan_and_a_refused_one_does_not(self):
+        # vap-4l0m: the answered bead is ready to run again; the fleet looks now.
+        rows = self.waiting_ticket()
+        self.app.scan_trigger = MagicMock()
+        for error, scans in ((ValueError("an answer must be 1-4000 characters"), 0), (None, 1)):
+            with self.subTest(error=error), \
+                    patch("vapula.server.server_beads.run_existing_json", return_value=rows), \
+                    patch("vapula.server.server_beads.add_owner_answer", side_effect=error):
+                self.app.project_beads.forget("watch")
+                self.json("POST", "/api/threads/t-w/messages", {"text": "SQLite."})
+                self.assertEqual(self.app.scan_trigger.request.call_count, scans)
+
     def test_an_answered_or_unknown_bead_leaves_the_ticket_thread_read_only(self):
         for rows in (self.waiting_ticket(labels=("fleet:ask",)), [], None):
             with self.subTest(rows=rows):
@@ -1771,6 +1783,45 @@ class ProjectStartApiTests(unittest.TestCase):
         self.assertEqual(self.labels["w-1"], [])  # the hand-off's pin is Vapula's too
         self.assertEqual(self.json("POST", f"/api/projects/{project_id}/handoff", {"agent": "claude"})[0], 409)
         self.assertEqual(self.json("POST", "/api/projects/p-000000000000/handoff", {"agent": "claude"})[0], 404)
+
+    def scans(self):
+        trigger = MagicMock()
+        trigger.status.return_value = "starting"
+        self.app.scan_trigger = trigger
+        return trigger.request
+
+    def test_a_hand_off_asks_for_one_scan_once_its_labels_are_written(self):
+        # vap-4l0m: work starts within moments of the owner's change, not at the next timer pass.
+        request = self.scans()
+        _, body = self.start(drain=False)
+        project_id = body["project"]["id"]
+        request.assert_not_called()  # the scan must see the new labels
+        self.drain()
+        self.assertEqual(request.call_count, 1)
+        self.json("POST", f"/api/projects/{project_id}/handoff", {"agent": "local"})
+        self.json("PUT", f"/api/projects/{project_id}/usage-gate", {"past_usage_gate": "on"})
+        self.assertEqual(request.call_count, 1)
+        self.drain()  # both changes are one coalesced write, so one scan
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(self.project(project_id)["scan"], "starting")
+
+    def test_a_failed_label_write_asks_for_no_scan(self):
+        request = self.scans()
+        with patch.object(self.app, "_write_project_labels", side_effect=RuntimeError("bd down")), \
+                patch("builtins.print"):
+            self.start()
+        request.assert_not_called()
+
+    def test_a_bead_pin_asks_for_a_scan(self):
+        project_id = self.with_open_bead()
+        request = self.scans()
+        with patch("builtins.print"):
+            self.assertEqual(self.pin(project_id, "w-1.2", "local")[0], 200)
+        request.assert_called_once()
+
+    def test_without_a_trigger_the_page_says_no_scan(self):
+        project_id = self.start()[1]["project"]["id"]
+        self.assertEqual(self.project(project_id)["scan"], "")
 
     def with_open_bead(self):
         self.ROWS = [*self.ROWS, {"id": "w-1.2", "title": "Parse", "status": "open", "issue_type": "task",

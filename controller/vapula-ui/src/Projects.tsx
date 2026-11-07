@@ -28,7 +28,11 @@ export const RUN_STATE_LABEL: Record<ProjectRunState, string> = {
   "not-started": "Not started: no agent pinned", "needs-owner": "Waiting on you", held: "Handed back to you", finished: "Finished", empty: "No open epics",
 };
 
-function runState(state: ProjectRunState, wait: string | null) {
+// The fleet's scan Vapula started after the owner's change, in place of "waiting for the next pass".
+const SCAN_LABEL = { starting: "Starting now: the fleet is scanning for work", queued: "Starting soon: queued behind the scan already running" };
+
+function runState(state: ProjectRunState, wait: string | null, scan?: string) {
+  if ((state === "between-runs" || state === "queued") && (scan === "starting" || scan === "queued")) return SCAN_LABEL[scan];
   return state === "usage-wait" && wait ? `${RUN_STATE_LABEL[state]} until ${clockTime(when(wait))}` : RUN_STATE_LABEL[state];
 }
 
@@ -73,7 +77,7 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
     return () => window.clearInterval(timer);
   }, [selected]);
   // While labels are written or a planning turn is queued or running, the project list is read more often.
-  const writing = list.some((p) => p.writing || (p.planning != null && PLANNING_BUSY.includes(p.planning.state)));
+  const writing = list.some((p) => p.writing || !!p.scan || (p.planning != null && PLANNING_BUSY.includes(p.planning.state)));
   useEffect(() => {
     if (!selected || !writing) return;
     const repo = selected;
@@ -254,7 +258,7 @@ function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGa
         <span className="font-mono text-xs text-violet-300">{planning ? `planned from a ${p.source}` : p.epics.join(", ")}</span>
         <span className="text-xs text-slate-400" data-testid="project-run">{planning ? planningState(p) : cancelled ? (p.state === "releasing" ? (unapprovedPlan(p)
             ? "Releasing: closing the plan's beads" : "Releasing: holding its beads, then taking its labels off") : "Released")
-          : p.run ? runState(p.run.state, p.run.usage_wait_until) : "Beads not readable now"}
+          : p.run ? runState(p.run.state, p.run.usage_wait_until, p.scan) : "Beads not readable now"}
           {!cancelled && !planning && p.run && p.run.needs_owner > 0 && ` · ${p.run.needs_owner} waiting on you`}</span>
         <span className="flex-1" />
         <button type="button" onClick={() => onShow(shown === p.id ? null : p.id)} className="text-xs text-violet-200 hover:underline">

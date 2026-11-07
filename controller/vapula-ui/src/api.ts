@@ -79,6 +79,9 @@ export type Project = {
   /** state: "active", "releasing" (cancelled; its labels are coming off and it still holds its epics) or "released".
    * writing: a label write is queued or running. */
   writing: boolean;
+  /** scan: the fleet's scan Vapula started after the owner's change (vap-4l0m):
+   * "starting" until it ends, "queued" behind a scan already running, "" otherwise. */
+  scan?: "" | "starting" | "queued";
   created_at: string; updated_at: string;
   /** A project planned from a spec or concept (source "spec" or "concept", state "planning"): the owner's text,
    * the spec a concept's planner wrote, the last valid breakdown, and its planning chat. */
