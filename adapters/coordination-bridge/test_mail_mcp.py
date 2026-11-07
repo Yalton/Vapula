@@ -183,6 +183,39 @@ class MailTests(unittest.TestCase):
                           {"ownerPid": self.pid, "ownerBirth": self.birth, "sessionId": FAR, "sessionToken": "x"})
         self.assertEqual(self.mail.identity()["sessionId"], ME)
 
+    def test_on_a_claude_code_session_the_newest_state_still_wins_whatever_its_cwd(self):
+        old = self.write_state(token="tok-peer", session=PEER, digest="1" * 24, cwd=os.getcwd())
+        os.utime(old, (time.time() - 60, time.time() - 60))
+        self.write_state(digest="2" * 24, cwd="/somewhere/else")
+        with patch.object(hook, "codex_daemon", return_value=False):
+            self.assertEqual(self.mail.identity()["sessionId"], ME)
+
+    def test_on_the_codex_daemon_the_thread_in_this_directory_is_used_not_the_newest(self):
+        """vap-dz7w: every daemon thread writes state under the daemon's pid."""
+        with tempfile.TemporaryDirectory() as mine, tempfile.TemporaryDirectory() as theirs:
+            old = self.write_state(digest="1" * 24, cwd=mine)
+            os.utime(old, (time.time() - 60, time.time() - 60))
+            self.write_state(token="tok-peer", session=PEER, digest="2" * 24, cwd=theirs)
+            with patch.object(hook, "codex_daemon", return_value=True), \
+                    patch.object(os, "getcwd", return_value=mine):
+                self.assertEqual(self.mail.identity()["sessionId"], ME)
+
+    def test_on_the_codex_daemon_an_unmatched_directory_is_refused_not_guessed(self):
+        with tempfile.TemporaryDirectory() as here, tempfile.TemporaryDirectory() as shared:
+            self.write_state(digest="1" * 24, cwd=shared)
+            self.write_state(token="tok-peer", session=PEER, digest="2" * 24, cwd=shared)
+            for cwd in (here, shared):  # no thread there; two threads there
+                with patch.object(hook, "codex_daemon", return_value=True), \
+                        patch.object(os, "getcwd", return_value=cwd):
+                    error, text, _ = self.call("inbox")
+                self.assertTrue(error)
+                self.assertIn("cannot tell which thread", text)
+
+    def test_on_the_codex_daemon_a_single_thread_needs_no_directory_match(self):
+        self.write_state(cwd="/somewhere/else")
+        with patch.object(hook, "codex_daemon", return_value=True):
+            self.assertEqual(self.mail.identity()["sessionId"], ME)
+
     def test_missing_state_file_is_a_clear_tool_error(self):
         started = time.monotonic()
         error, text, _ = self.call("list_agents")

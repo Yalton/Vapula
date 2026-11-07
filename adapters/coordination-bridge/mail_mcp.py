@@ -118,6 +118,12 @@ def load_identity(harness):
     Claude Code's /clear) or whose recorded birth tick differs (a reused pid)
     is skipped; of the rest, the most recently written one with a session
     credential is current.
+
+    Codex's shared app-server daemon is the exception: every thread on it
+    writes state under the daemon's pid, so the newest file can belong to
+    another thread (vap-dz7w). There the state whose recorded cwd is this MCP
+    server's working directory is used, and when that does not pick exactly
+    one, the call is refused rather than sent as another session.
     """
     runtime, pid, birth = harness
     candidates = []
@@ -134,10 +140,35 @@ def load_identity(harness):
         return None, (f"no Vapula presence state for this {runtime} session (pid {pid}) in {state_dir()}; "
                       "is hook.py installed as its SessionStart hook? A session started before the hook "
                       "was installed needs a restart or resume.")
-    for _, state in sorted(candidates, key=lambda item: item[0], reverse=True):
-        if state.get("sessionId") and state.get("sessionToken"):
-            return state, None
+    live = [state for _, state in sorted(candidates, key=lambda item: item[0], reverse=True)
+            if state.get("sessionId") and state.get("sessionToken")]
+    if len(live) > 1 and hook.codex_daemon(pid):
+        return daemon_thread_state(live, pid)
+    if live:
+        return live[0], None
     return None, "this session is not connected to Vapula yet (the presence watcher has no lease; is the coordinator reachable?)"
+
+
+def daemon_thread_state(live, pid):
+    """The one live state on Codex daemon *pid* whose thread runs in this process's cwd, or (None, reason)."""
+    here = same_directory_key(os.getcwd())
+    matches = [state for state in live if same_directory_key(state.get("cwd")) == here]
+    if len(matches) == 1:
+        return matches[0], None
+    which = "none of them runs" if not matches else f"{len(matches)} of them run"
+    return None, (f"{len(live)} Codex threads share the app-server daemon (pid {pid}) and {which} in this "
+                  f"MCP server's directory ({os.getcwd()}), so vapula-mail cannot tell which thread it "
+                  "belongs to and will not act as another session. Use one Codex thread per directory "
+                  "on the daemon, or a TUI with its own app server.")
+
+
+def same_directory_key(path):
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
 
 
 short_name = hook.short_name
