@@ -129,6 +129,12 @@ default applies:
 }
 ```
 
+A verify that runs out of time is not counted as a failed attempt: a loaded
+host slows a correct candidate as often as the candidate hangs. The claim is
+kept and the next scan verifies again, like a Docker or registry failure. After
+three timeouts in a row the bead is marked stuck for the owner, with a note to
+raise `verify_timeout_seconds`, instead of moving to another tier.
+
 The scanner runs this verify inline, inside a scan that is otherwise stopped
 after `FLEET_SCAN_DEADLINE` seconds (default 600). Before each verify it checks
 whether the time left in the scan covers both command limits (the project's, or

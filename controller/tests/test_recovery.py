@@ -977,5 +977,26 @@ class CredentialScanTests(unittest.TestCase):
         self.assertEqual(self._head(), head)
 
 
+
+class VerifyTimeoutTests(unittest.TestCase):
+    """vap-jxf7: a verify that ran out of time is marked, so the scanner retries it."""
+
+    candidate = recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+
+    def verify(self, *results, **options):
+        with patch.object(recovery.isolation, "verify", side_effect=list(results)), \
+                patch.object(recovery.evidence, "new_run", return_value=Path("/projects/c/.fleet-evidence/1")):
+            return recovery.verify(self.candidate, "go test ./...", **options)
+
+    def test_only_a_timeout_is_marked(self):
+        self.assertTrue(self.verify((False, "ok a 29s\nverification timed out after 900s")).timed_out)
+        self.assertFalse(self.verify((False, "FAIL internal/learn")).timed_out)
+        self.assertFalse(self.verify((True, "ok\nverification timed out after 900s")).timed_out)
+
+    def test_an_e2e_timeout_is_marked_and_a_unit_timeout_skips_e2e(self):
+        result = self.verify((True, "ok"), (False, "verification timed out after 600s"), e2e_command="./e2e")
+        self.assertEqual((result.passed, result.timed_out), (False, True))
+
+
 if __name__ == "__main__":
     unittest.main()

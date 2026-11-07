@@ -2179,13 +2179,18 @@ def maintenance_verify_options(metadata):
 VERIFY_INFRA_ATTEMPTS = 3
 
 
-def verify_candidate(bead, candidate, settings, token):
+def verify_candidate(bead, candidate, settings, token, *, retry_timeout=False):
     """recovery.verify in the bead's maintenance ecosystem, or None once the bead is stuck.
 
     A Python maintenance verify raises isolation.InfrastructureError when
     Docker, PyPI or endoflife.date failed rather than the candidate. The claim
     is retained and the next scan retries, at most VERIFY_INFRA_ATTEMPTS times
-    per bead; then the bead is marked stuck and None is returned.
+    per bead; then the bead is marked stuck and None is returned. With
+    *retry_timeout*, a verify that runs out of time is handled the same way
+    (vap-jxf7): a loaded host slows a correct candidate's suite, so a timeout
+    is retried rather than counted as the candidate's failure, and repeated
+    timeouts go to the owner instead of down the tier ladder. Only a caller
+    that re-enters the verify from its own phase on the next scan passes it.
 
     Its pull, prefetch and probe come on top of the verify timeout the scan's
     deadline extension allows, so a Python verify is counted as failed before
@@ -2214,6 +2219,12 @@ def verify_candidate(bead, candidate, settings, token):
         return count_infra_failure(bead, token, exc,
                                    "Python verify could not reach PyPI/registry",
                                    recorded=counted)
+    if retry_timeout and verification.timed_out:
+        last = verification.detail.rsplit("\n", 1)[-1]
+        return count_infra_failure(
+            bead, token, isolation.InfrastructureError(
+                f"{last}; a slower suite sets verify_timeout_seconds (up to 3600) in .fleet.json"),
+            "verification kept timing out", recorded=counted)
     if counted or failures:
         beads.set_metadata(bead["id"], verify_infra_failures=0)
     if verification.passed and (settings.get("e2e_command") or metadata.get("e2e_evidence")):
@@ -7041,7 +7052,7 @@ def _finalize_terminal_candidate(bead, token):
         settings = project_settings(metadata["repo"], token)
         extend_deadline_for_verify(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
                                    settings.get("e2e_timeout_seconds"))
-        verification = verify_candidate(bead, candidate, settings, token)
+        verification = verify_candidate(bead, candidate, settings, token, retry_timeout=True)
         if verification is None:
             return True
         if not verification.passed:
