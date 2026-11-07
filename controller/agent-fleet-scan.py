@@ -375,7 +375,14 @@ from fleet import scanner_discovery
 
 
 def ingest_discoveries(workspace, repo, token, source=None, refuse=None):
-    return scanner_discovery.ingest_discoveries(workspace, repo, token, source, refuse, gitea=gitea)
+    return scanner_discovery.ingest_discoveries(workspace, repo, token, source, refuse, gitea=gitea,
+                                                agent_tier=pinned_agent_tier)
+
+
+def pinned_agent_tier(agent_id):
+    """The tier an agent:<id> pin runs on, or None for an unknown or archived agent."""
+    agent = FLEET_SETTINGS.agent(agent_id) if FLEET_SETTINGS else None
+    return pin_tier(agent) if agent is not None and not agent.archived else None
 
 
 def repository_memories(repo, database=None):
@@ -6631,7 +6638,8 @@ def advance_retained_tier(bead, token):
     if attempts < MAX_ATTEMPTS_PER_TIER:
         return False
     settings = project_settings(metadata["repo"], token)
-    promoted = next_tier(tier, settings["ladder"])
+    # A pinned bead is its agent's to finish, as in escalate: stuck, never another tier.
+    promoted = None if pinned_agent_id(bead) else next_tier(tier, settings["ladder"])
     if promoted:
         promote(bead, promoted)
         print(f"  {work_name(metadata)}: retained repair escalated {tier} -> {promoted}")
