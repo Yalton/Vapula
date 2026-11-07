@@ -63,9 +63,6 @@ DEFAULT_CONTACTS = (
 TOP_KEYS = {"version", "agents", "fleet", "team"}
 TEAM_KEYS = {"lead", "builders", "piece_reviewer", "final_reviewer", "max_parallel"}
 TEAM_ROLES = ("lead", "piece_reviewer", "final_reviewer")
-# Providers no read-only role (lead, reviewers, planners) may run on: headless agy
-# is not yet proven to keep a read-only role's rules (vap-oq1a).
-NO_READ_ONLY_PROVIDERS = ("antigravity",)
 TEAM_BUILDERS = 8
 TEAM_PARALLEL = 8
 TIER_COST = {"local": 1, "codex": 2, "claude": 2, "antigravity": 2, "frontier": 3}
@@ -434,12 +431,7 @@ def _team(raw, agents, field="team"):
             raise SettingsError("must name an agent", where)
         return value
 
-    def reads(value, where):
-        known(value, where)
-        if isinstance(agents, dict) and agents[value].engine.provider in NO_READ_ONLY_PROVIDERS:
-            raise SettingsError(f"{agents[value].name} runs on {RUNTIME_LABELS.get(agents[value].engine.runtime)}, "
-                                "which cannot lead or review yet; pick another agent", where)
-        return value
+    reads = known
     builders = team["builders"]
     if (not isinstance(builders, list) or not 1 <= len(builders) <= TEAM_BUILDERS
             or len(set(map(str, builders))) != len(builders)):
@@ -636,9 +628,7 @@ def default_team(agents, max_direct_workers):
         raise SettingsError("at least one agent is required", "agents")
     usable = [a for a in agents if not a.get("archived") and "direct" in a.get("modes", ())]
     usable = usable or [a for a in agents if not a.get("archived")] or list(agents)
-    # Leads and reviewers never run where a read-only role is not yet safe; builders may.
-    readers = ([a for a in usable if _provider(a) not in NO_READ_ONLY_PROVIDERS]
-               or [a for a in agents if _provider(a) not in NO_READ_ONLY_PROVIDERS] or usable)
+    readers = usable
     first = readers[0]["id"]
     lead = next((a["id"] for a in readers if _provider(a) == "frontier"),
                 next((a["id"] for a in readers if _provider(a) in AUTO_PROVIDERS), first))

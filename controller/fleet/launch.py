@@ -126,11 +126,6 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
     if team_token:
         models["team_token"] = team_token
     if tier == "antigravity":
-        if read_only:
-            # Headless agy keeps a read-only worker's deny rules (vap-oq1a), but an allowed
-            # named file (a planner's PLAN.md) is not proven yet: vap-cfs7 lifts this.
-            # Callers pick another provider for planners and reviewers before this.
-            raise RuntimeError("antigravity cannot run a read-only role yet")
         return _start_antigravity(workdir, prompt, name=name, models={**models, "state": claude_state},
                                   limits=limits,
                                   on_worker=on_worker, on_launch=on_launch)

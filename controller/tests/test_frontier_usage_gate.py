@@ -117,7 +117,9 @@ class AntigravityScannerTests(unittest.TestCase):
                          "antigravity")
         self.assertEqual(scan.run_provider({"metadata": {"worker_tier": "frontier"}}, worker), "antigravity")
 
-    def test_a_review_of_antigravity_work_runs_on_auto_frontier_without_the_pin(self):
+
+    def test_a_review_of_antigravity_work_runs_on_antigravity_with_the_pin(self):
+        # vap-cfs7: Antigravity reviews its own work, under the builder's agent pin.
         import tempfile
         metadata = {"repo": "o/r", "review_tier": "antigravity", "review_workspace": "/t", "review_commit": "c",
                     "review_branch": "b", "review_round": 0}
@@ -128,23 +130,13 @@ class AntigravityScannerTests(unittest.TestCase):
                 patch.object(scan, "Path", side_effect=lambda value: Path(tmp) / Path(value).name), \
                 patch.object(scan, "project_settings", return_value={}), \
                 patch.object(scan, "set_phase"), \
-                patch.object(scan.beads, "set_metadata") as saved, \
-                patch.object(scan, "wait_for_ticket_agent", return_value=False) as waits, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "wait_for_ticket_agent", return_value=False), \
                 patch.object(scan, "start_isolated") as start:
-            used = {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": {"seven_day": 99.0},
-                    "antigravity": {"quota": 0.0}}
+            used = {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "antigravity": {"quota": 0.0}}
             self.assertEqual(scan._start_publication_worker(bead, "t", "review", "p", 1, used), 1)
-            tier, reviewer = start.call_args.args[2], start.call_args.kwargs["bead"]
-            self.assertEqual(tier, "claude")
-            self.assertNotIn("agent:argon", reviewer["labels"])
-            self.assertEqual(waits.call_args.args[0]["labels"], ["tier:frontier"])
-            # With no frontier usage, the review waits; it never falls back to Antigravity.
-            start.reset_mock()
-            self.assertEqual(scan._start_publication_worker(
-                bead, "t", "review", "p", 1, {**used, "claude": {"five_hour": 99.0, "seven_day": 99.0}}), 0)
-            start.assert_not_called()
-            saved.assert_called_with("b", review_wait="waiting for frontier review usage")
-
+        self.assertEqual(start.call_args.args[2], "antigravity")
+        self.assertIn("agent:argon", start.call_args.kwargs["bead"]["labels"])
     def test_a_quota_limit_drops_the_brokers_usage_and_capacity_retries(self):
         worker = scan.isolation.Worker("fleet-worker-0123456789abcdef", "docker:logs", "none", "s",
                                        scan.isolation.ANTIGRAVITY)
