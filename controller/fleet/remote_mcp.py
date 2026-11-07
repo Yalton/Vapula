@@ -7,7 +7,7 @@ import os
 
 def servers(agent_id: str | None, *, harness: str) -> dict:
     """Return configured remote servers; never fall back to another agent's token."""
-    if harness not in {"opencode", "claude"}:
+    if harness not in {"opencode", "claude", "antigravity"}:
         raise ValueError(f"unsupported MCP harness: {harness}")
     result = {}
     mlbox_url = os.environ.get("FLEET_MLBOX_MCP_URL", "")
@@ -23,8 +23,19 @@ def servers(agent_id: str | None, *, harness: str) -> dict:
 
 
 def _entry(harness: str, url: str, token: str) -> dict:
+    if harness == "antigravity":
+        return antigravity_entry(url, token)
     entry = {"type": "remote" if harness == "opencode" else "http", "url": url,
              "headers": {"Authorization": f"Bearer {token}"}}
     if harness == "opencode":
         entry.update(oauth=False, enabled=True)
     return entry
+
+
+def antigravity_entry(url: str, token: str) -> dict:
+    """An http server in agy's mcp_config.json, as `agy mcp add --header` writes it (agy 1.4.12).
+
+    agy sends the header text as written: a ${VAR} in it is not expanded (checked
+    2026-11-07 against a fake MCP server), so the token must be in the file itself.
+    """
+    return {"serverUrl": url, "headers": {"Authorization": f"Bearer {token}"}, "disabled": False}

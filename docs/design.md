@@ -762,9 +762,19 @@ never printing the match. The worker's events are redacted
 Like local workers, it is charged 0 and bounded only by the iteration and time
 caps.
 
-**Not yet:** team and remote MCP servers are not given to `agy`, and owner
-messages become a follow-up task rather than resuming the conversation
-(`--conversation`).
+**MCP servers.** A writing `agy` worker gets the team endpoint (for a team
+member) and its agent's remote servers (mlbox, Beelze), in the
+`mcp_config.json` shape `agy mcp add` writes: `serverUrl`, `headers`,
+`disabled`. agy 1.4.12 sends a header exactly as written, with no `${VAR}`
+expansion (checked against a fake MCP server), so the bearer tokens have to be
+in the file. The file arrives in `FLEET_MCP_CONFIG`, and the container's shell
+writes it into the private tmpfs home after copying the sign-in, with mode 600.
+The variable is unset before agy starts. The tokens are never on the docker or
+agy argv and never in the host copy of the home. The local stdio servers
+(Serena, Playwright, Eyesol8) are not given to agy yet.
+
+**Not yet:** owner messages become a follow-up task rather than resuming the
+conversation (`--conversation`).
 
 **Pin.** The worker image installs the official 1.4.12 tarball named by
 Google's update manifest, checked by SHA-512, with
