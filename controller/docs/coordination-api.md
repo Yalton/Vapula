@@ -150,6 +150,22 @@ identical content returns the same ID. Bodies are limited to 16 KiB, senders
 to 60 messages per hour and recipient queues to 500 messages. Optional
 `threadId` groups a conversation and is limited to 200 messages per sender.
 
+Mail to a session that has gone offline is held for its agent (vap-z4yi). When
+an exact-session address names a session that ended or lapsed within the last
+7 days, and the sender could have mailed it while it was live, the message
+goes to that session's principal address in its repository instead. It then
+reaches whichever session of that principal next runs in that repository, a
+resumed or restarted one included. The reply adds `"held": true`. A retried
+`clientRef` keeps the recipient its first send had. Older sessions, and
+sessions the sender could not have mailed, still get 404 `recipient
+unavailable`. `GET /api/v1/coordination/agents?recent=1` (callers with
+`message` scope) adds those offline sessions after the live ones, newest
+first, each with `"online": false` and `offlineSince`. The `vapula-mail` send
+tool uses it to find an agent by the name it had, and says when mail is held
+rather than delivered. Every session of that principal in that repository
+can read held mail. For the owner's local runtimes that means any of their
+sessions there.
+
 `GET /api/v1/coordination/inbox` returns up to 50 queued messages. Poll it at a
 bounded interval, or only when the heartbeat's `mail` summary changes, and `POST /api/v1/coordination/messages/{messageId}/ack`
 with `{"state":"surfaced"}` only after the harness has durably admitted the
