@@ -229,6 +229,15 @@ class RepoViewTests(unittest.TestCase):
                          ("publication-review:review-running", "2026-11-06T19:00:00Z", "between-runs"))
         self.assertEqual((items["p-1.2"]["phase"], items["p-1.3"]["phase"]), (None, None))
 
+    def test_a_due_review_carries_the_scanners_wait_reason_while_claimed(self):
+        wait = {"fleet_phase": "publication-review:pending", "fleet_wait": "waiting for codex review usage"}
+        rows = [bead("p-1", kind="epic"), bead("p-1.1", parent="p-1", status="in_progress", metadata=wait),
+                bead("p-1.2", parent="p-1", status="open", metadata=wait),
+                bead("p-1.3", parent="p-1", status="in_progress", metadata={"fleet_wait": ""})]
+        items = by_id(projects.repo_view(rows)["beads"])
+        self.assertEqual([items[b]["wait"] for b in ("p-1.1", "p-1.2", "p-1.3")],
+                         ["waiting for codex review usage", None, None])
+
     def test_ticket_threads_link_their_beads(self):
         rows = [bead("p-1", kind="epic"), bead("p-1.1", parent="p-1", status="in_progress")]
         links = {"p-1.1": {"thread_id": "t-fleet-1", "contact": "frontier", "state": "running"}}

@@ -5708,6 +5708,24 @@ class SourcePhaseMirrorTests(unittest.TestCase):
                         phase_mirrored="publication-review:review-running")
         self.assertEqual(self.run_pass([copied])[0], 0)
 
+    def test_a_due_review_shows_why_it_has_not_started_and_the_reason_clears(self):
+        """vap-u4bf: avs.8.1 read publication-review:pending for an hour with no reason shown."""
+        waiting = mirror(phase="publication-review", review_state="pending", phase_started_at="t",
+                         review_wait="waiting for codex review usage", phase_mirrored="publication-review:pending")
+        written, source_set, queue_set = self.run_pass([waiting])
+        self.assertEqual(written, 1)
+        source_set.assert_called_once_with("vap", "vap-1", fleet_phase="publication-review:pending",
+                                           fleet_phase_at="t", fleet_wait="waiting for codex review usage")
+        mark = "publication-review:pending\nwaiting for codex review usage"
+        queue_set.assert_called_once_with("fleet-9", phase_mirrored=mark)
+        self.assertEqual(self.run_pass([{**waiting, "metadata": {**waiting["metadata"], "phase_mirrored": mark}}])[0], 0)
+        # Started: the old reason stays on the queue bead but is no longer shown, and is cleared once.
+        running = mirror(phase="publication-review", review_state="review-running", phase_started_at="t",
+                         review_wait="waiting for codex review usage", phase_mirrored=mark)
+        _, source_set, _ = self.run_pass([running])
+        source_set.assert_called_once_with("vap", "vap-1", fleet_phase="publication-review:review-running",
+                                           fleet_phase_at="t", fleet_wait="")
+
     def test_issues_closed_beads_and_empty_phases_are_skipped(self):
         issue = {"id": "fleet-1", "status": "open", "metadata": {"repo": "o/r", "issue": 3, "phase": "running"}}
         closed = mirror(status="closed", phase="running")
@@ -10372,11 +10390,38 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                      "metadata": {"repo": "o/r", "maintenance_issue": "yes",
                                   "phase": scan.PHASE_RUNNING}}
         with patch.object(scan.beads, "list_all", return_value=[bead, competing]), \
-                patch.object(scan, "start_isolated") as launch:
+                patch.object(scan.beads, "set_metadata") as update, \
+                patch.object(scan, "start_isolated") as launch, patch("builtins.print"):
             self.assertEqual(scan._start_publication_worker(
                 bead, "token", "review", "prompt", 1,
                 {"codex": {"five_hour": 5, "seven_day": 30}}), 0)
         launch.assert_not_called()
+        update.assert_called_once_with("parked-review", review_wait="waiting for the repository's maintenance turn")
+
+    def test_a_review_that_cannot_start_records_and_logs_why(self):
+        """vap-u4bf: every return that leaves a due review unstarted says why, once per reason."""
+        def bead():
+            return {"id": "due-review", "status": "in_progress", "labels": ["agent:codex"],
+                    "metadata": {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW, "review_state": "pending",
+                                 "review_tier": "local", "review_workspace": "/w", "review_commit": "c"}}
+        cases = {"no launch slot left": (0, False, "waiting for a launch slot; this scan's are taken"),
+                 "no agent for the tier": (1, True, "Waiting: pinned agent codex is archived")}
+        for name, (slots, no_agent, reason) in cases.items():
+            with self.subTest(name):
+                due = bead()
+                def agent_wait(b, tier):
+                    b["metadata"]["agent_wait_reason"] = "Waiting: pinned agent codex is archived"
+                    return True
+                with patch.object(scan.beads, "set_metadata") as update, \
+                        patch.object(scan, "parked_turn_taken", return_value=False), \
+                        patch.object(scan, "wait_for_ticket_agent", side_effect=agent_wait if no_agent else None,
+                                     return_value=False), \
+                        patch.object(scan, "start_isolated") as launch, patch("builtins.print") as said:
+                    self.assertEqual(scan._start_publication_worker(due, "token", "review", "p", slots, {}), 0)
+                    self.assertEqual(scan._start_publication_worker(due, "token", "review", "p", slots, {}), 0)
+                launch.assert_not_called()
+                update.assert_called_once_with("due-review", review_wait=reason)  # written once
+                self.assertEqual(sum(f"review not started: {reason}" in str(call) for call in said.call_args_list), 2)
 
     def test_fallback_review_uses_its_provider_for_quota_wait(self):
         metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW,

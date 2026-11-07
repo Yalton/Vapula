@@ -54,6 +54,19 @@ test("a repository's epics show as a bead graph with what waits on the owner", a
   await expect(page.getByRole("button", { name: "yalt/watchtower" })).toHaveAttribute("aria-current", "page");
 });
 
+test("a review that is due but not started says why (vap-u4bf)", async ({ page }) => {
+  const waiting = bead("w-1.2", "between-runs", { depends_on: ["w-1.1"], status: "in_progress", live: false,
+    phase: "publication-review:pending", wait: "waiting for codex review usage" });
+  const view = { ...VIEW, state: "between-runs",
+    epics: [{ ...VIEW.epics[0], state: "between-runs" }], beads: [VIEW.beads[0], assumed, waiting, asked] };
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await expect(page.getByTestId("project-focus")).toContainText("w-1.2 waiting for review: waiting for codex review usage");
+});
+
 test("a claimed bead with no live worker is between runs, never Running", async ({ page }) => {
   const waiting = bead("w-1.2", "between-runs", { depends_on: ["w-1.1"], status: "in_progress", live: false,
     phase: "publication-review:approved", ticket: { thread_id: "t-fleet-1", contact: "local", state: "finished" } });

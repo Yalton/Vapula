@@ -40,6 +40,8 @@ export type ProjectBead = {
   /** While claimed: the fleet scanner's phase ("verifying", "awaiting-ci", "publication-review:review-running", ...)
    * and when it began, as the scanner last copied them onto the bead. */
   phase?: string | null; phase_at?: string | null;
+  /** While claimed: why the fleet has not started the step its phase is due for ("waiting for codex review usage"). */
+  wait?: string | null;
   usage_wait_until: string | null; usage_wait_provider: string | null;
   /** held (fleet:held, from a project release): the branch the fleet pushed its work to, once pushed. */
   released_branch: string | null;

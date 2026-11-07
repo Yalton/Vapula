@@ -41,7 +41,8 @@ export function phaseLabel(phase: string | null | undefined): string | null {
  * fleet's phase while it is claimed. Only a live worker reads as working. */
 export function beadStatus(b: ProjectBead): string {
   if (b.state === "usage-wait" && b.usage_wait_until) return `usage reset ${clockTime(when(b.usage_wait_until))}`;
-  const phase = phaseLabel(b.phase);
+  const label = phaseLabel(b.phase);
+  const phase = label && b.wait ? `${label}: ${b.wait}` : label;
   if (b.state === "between-runs") return phase && phase !== "agent working" ? phase : "waiting for the fleet's next pass";
   if (b.state === "in-progress" && phase && phase !== "queued") return phase;
   return BEAD_STATE_LABEL[b.state];

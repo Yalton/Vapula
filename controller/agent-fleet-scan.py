@@ -1594,6 +1594,8 @@ def mirror_usage_wait(bead, stamp):
 # say "in review" or "waiting for checks" instead of "Running" while no worker is live. The queue
 # bead's phase_mirrored records the value last copied; only a change is written.
 SOURCE_PHASE_KEY, SOURCE_PHASE_AT_KEY = "fleet_phase", "fleet_phase_at"
+# Why a claimed bead with no live worker is not moving (vap-u4bf), shown beside the phase.
+SOURCE_WAIT_KEY = "fleet_wait"
 
 
 def source_phase(metadata):
@@ -1604,6 +1606,14 @@ def source_phase(metadata):
     return phase
 
 
+def source_wait(metadata):
+    """Why a publication review that is due has not started, or ""."""
+    if (metadata.get("phase") == PHASE_PUBLICATION_REVIEW
+            and (metadata.get("review_state") or "pending") in REVIEW_LAUNCH_STATES):
+        return str(metadata.get("review_wait") or "")
+    return ""
+
+
 def mirror_source_phases(rows):
     """Copy each open repo bead's queue phase onto its source bead when it changed. A failure
     is said and retried next scan; it never holds work up. Returns how many were written."""
@@ -1611,13 +1621,18 @@ def mirror_source_phases(rows):
     for bead in rows:
         metadata = bead.get("metadata") or {}
         source = bead_source(metadata)
-        value = source_phase(metadata)
-        if bead.get("status") == "closed" or not source or not value or metadata.get("phase_mirrored") == value:
+        value, wait = source_phase(metadata), source_wait(metadata)
+        # A bead mirrored before the wait was shown has no wait part, so it is not rewritten.
+        mark = f"{value}\n{wait}" if wait else value
+        if bead.get("status") == "closed" or not source or not value or metadata.get("phase_mirrored") == mark:
             continue
         try:
+            # The wait key is written while there is a wait, and once more to clear it.
+            shown = wait or "\n" in str(metadata.get("phase_mirrored") or "")
             server_beads.set_metadata(*source, **{SOURCE_PHASE_KEY: value,
-                                                  SOURCE_PHASE_AT_KEY: metadata.get("phase_started_at") or ""})
-            beads.set_metadata(bead["id"], phase_mirrored=value)
+                                                  SOURCE_PHASE_AT_KEY: metadata.get("phase_started_at") or "",
+                                                  **({SOURCE_WAIT_KEY: wait} if shown else {})})
+            beads.set_metadata(bead["id"], phase_mirrored=mark)
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - only the Projects page reads it
@@ -7488,12 +7503,26 @@ def reviewer_provider(metadata, worker):
     return tier
 
 
+REVIEW_LAUNCH_STATES = ("pending", "repair-pending")
+
+
+def wait_for_review(bead, kind, reason):
+    """Leave a due review or review repair unstarted, with its reason on the bead and in the
+    scan journal (vap-u4bf): a publication review that waits must never wait silently."""
+    metadata = bead.setdefault("metadata", {})
+    print(f"  {work_name(metadata)}: {'review' if kind == 'review' else 'review repair'} not started: {reason}")
+    if metadata.get("review_wait") != reason:
+        beads.set_metadata(bead["id"], review_wait=reason)
+        metadata["review_wait"] = reason
+    return 0
+
+
 def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
     metadata = bead.get("metadata") or {}
     if max_spawn <= 0:
-        return 0
+        return wait_for_review(bead, kind, "waiting for a launch slot; this scan's are taken")
     if parked_turn_taken(bead):
-        return 0
+        return wait_for_review(bead, kind, "waiting for the repository's maintenance turn")
     tier = metadata.get("review_tier") or "local"
     if tier == "frontier":
         mark_repair_stuck(bead, token, "review lost its selected provider")
@@ -7504,18 +7533,17 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
         # that tier's ticket agent, not the builder's agent:<id> pin.
         tier = usage.choose_provider(used or {})
         if tier is None:
-            beads.set_metadata(bead["id"], review_wait="waiting for frontier review usage")
-            return 0
+            return wait_for_review(bead, kind, "waiting for frontier review usage")
         reviewer_bead = dict(bead, labels=[label for label in bead.get("labels") or ()
                                            if not server_beads.agent_label([label])])
     pin = pinned_agent_id(reviewer_bead)
     agent = FLEET_SETTINGS.agent(pin) if pin and FLEET_SETTINGS is not None else None
     threshold = agent_gate(agent, reviewer_bead) if agent is not None else None
     if tier in usage.PROVIDERS and not usage.available(tier, (used or {}).get(tier), threshold):
-        beads.set_metadata(bead["id"], review_wait=f"waiting for {tier} review usage")
-        return 0
+        return wait_for_review(bead, kind, f"waiting for {tier} review usage")
     if wait_for_ticket_agent(reviewer_bead, tier):
-        return 0
+        return wait_for_review(bead, kind, (reviewer_bead.get("metadata") or {}).get("agent_wait_reason")
+                               or f"waiting for an agent that takes {tier} tickets")
     trusted = Path(metadata["review_workspace"])
     commit = metadata["review_commit"]
     if _head(trusted) != commit:
@@ -7564,6 +7592,7 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
                                       "source_bead": source_bead_id(metadata), "attempt": kind})
     except Exception as exc:
         print(f"  {work_name(metadata)}: {kind} launch deferred ({one_line(exc, token)})", file=sys.stderr)
+        beads.set_metadata(bead["id"], review_wait=f"launch failed; retried next scan ({one_line(exc, token)[:200]})")
         return 0  # a recorded preparing phase is reconciled before another launch
     set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state=f"{kind}-running",
               review_worker_workspace=str(workspace), worker_container=worker.container,
