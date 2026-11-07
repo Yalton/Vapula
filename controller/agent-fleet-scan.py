@@ -7576,6 +7576,60 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
     return 1
 
 
+REVIEW_FOLLOWUP_PREFIX = "fleet-review-followup-"
+REVIEW_FOLLOWUP_NOTES = 20  # as many findings as the PR's review section lists
+
+
+def file_review_followup(bead, commit, verdict, token):
+    """File a repo bead's last review findings as a follow-up bead (vap-sz2u).
+
+    A candidate whose review still says changes after its one repair is
+    published with the findings in its pull request body, and the pull
+    request merges on green checks. Without a bead the findings are
+    forgotten once it merges. The follow-up is a sibling under the same epic
+    (a child of the bead when it has none) that waits for the bead to close,
+    so it starts from the merged work, and it is filed once per reviewed
+    commit. A follow-up's own leftover findings stay in its pull request:
+    another follow-up from it could chain without end, as discoveries did
+    (vap-unyb). True once nothing is left to file; False to retry next scan.
+    """
+    metadata = bead.get("metadata") or {}
+    source = bead_source(metadata)
+    notes = [str(note).strip() for note in verdict.get("notes") or [] if str(note).strip()]
+    if not source or not notes or metadata.get("review_followup_commit") == commit:
+        return True
+    database, bead_id = source
+    try:
+        row = server_beads.show(database, bead_id)
+        if row is None:
+            raise RuntimeError(f"{bead_id} could not be read")
+        if str(row.get("external_ref") or "").startswith(REVIEW_FOLLOWUP_PREFIX):
+            print(f"  {work_name(metadata)}: review findings of a follow-up stay in its pull request")
+        else:
+            parent = row.get("parent") if isinstance(row.get("parent"), str) and row["parent"] else bead_id
+            title = f"Resolve review findings: {metadata.get('issue_title') or bead_id}"
+            title = title if len(title) <= 120 else title[:119] + "\u2026"
+            body = (f"The publication review of {bead_id} at commit {commit} still asked for changes "
+                    f"after its one repair, at {verdict.get('risk', 'high')} risk. Its pull request "
+                    "was published with these findings and merges without them:\n\n"
+                    + "\n".join(f"{n}. {note[:1000]}" for n, note in enumerate(notes[:REVIEW_FOLLOWUP_NOTES], 1))
+                    + "\n\nAddress each finding on top of the merged work, with a regression check "
+                      "for each code finding. A finding that asks for a person's check, such as a "
+                      "walkthrough, is recorded in your outcome rather than faked.")
+            child = server_beads.file_dependent_child(
+                database, parent, bead_id, title, body, labels=[f"tier:{current_tier(bead)}"],
+                ref=f"{REVIEW_FOLLOWUP_PREFIX}{bead_id}-{commit[:8]}")
+            print(f"  {work_name(metadata)}: review findings filed as {child}")
+    except ScanTimeout:
+        raise
+    except Exception as exc:  # noqa: BLE001 - publication waits; the next scan retries
+        print(f"  {work_name(metadata)}: filing the review follow-up failed ({one_line(exc, token)}); "
+              "publication waits", file=sys.stderr)
+        return False
+    beads.set_metadata(bead["id"], review_followup_commit=commit)
+    return True
+
+
 def advance_publication_review(bead, token, *, max_spawn=0, used=None):
     """Advance a retained exact-head review or its one repair, without replaying a launch."""
     metadata = bead.get("metadata") or {}
@@ -7653,6 +7707,8 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
         if verdict["verdict"] == "changes" and int(metadata.get("review_round") or 0) == 1:
             set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="repair-pending")
             return 0
+        if verdict["verdict"] == "changes" and not file_review_followup(bead, commit, verdict, token):
+            return 0  # the findings must be on record before the pull request can merge
         tier = metadata.get("review_tier") or "local"
         agent = ticket_agent_for_tier(tier, bead)
         model = ticket_engine(tier, bead).model if agent else tier

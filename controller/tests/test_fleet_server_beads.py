@@ -59,7 +59,7 @@ class FakeBd:
     """
 
     VERBS = ("init", "config", "sql", "count", "ready", "show", "note", "close", "unclaim", "label",
-             "remember", "memories", "update", "heartbeat", "list", "create")
+             "remember", "memories", "update", "heartbeat", "list", "create", "dep")
 
     def __init__(self, answers=None, fail=(), existing=True, bare=False, prefix="vap", issues=0,
                  project_id=None):
@@ -469,6 +469,26 @@ class CommandTests(ServerBeadsTestCase):
         fake = self.bd(answers={"list": json.dumps([{"id": "vap-1.1"}])})
         self.assertIsNone(server_beads.file_child("vap", "vap-1", "t", "b", labels=[], ref="r"))
         self.assertEqual(fake.commands("create"), [])
+
+    def test_file_dependent_child_files_the_child_then_its_dependency(self):
+        fake = self.bd(answers={"list": "[]", "create": "vap-2\n", "show": json.dumps([{"id": "vap-2"}])})
+        self.assertEqual(server_beads.file_dependent_child("vap", "vap-e", "vap-1", "t", "b",
+                                                           labels=["tier:local"], ref="r"), "vap-2")
+        self.assertEqual(fake.commands("create")[0][fake.commands("create")[0].index("--parent") + 1], "vap-e")
+        dep = fake.commands("dep")[-1]
+        self.assertEqual(dep[dep.index("dep"):dep.index("dep") + 4], ["dep", "add", "vap-2", "vap-1"])
+
+    def test_file_dependent_child_retried_adds_only_what_is_missing(self):
+        filed = json.dumps([{"id": "vap-2"}])
+        fake = self.bd(answers={"list": filed, "show": filed})
+        self.assertEqual(server_beads.file_dependent_child("vap", "vap-e", "vap-1", "t", "b",
+                                                           labels=[], ref="r"), "vap-2")
+        self.assertEqual(fake.commands("create"), [])
+        self.assertEqual(len(fake.commands("dep")), 1)  # the dependency the first try never wrote
+        fake = self.bd(answers={"list": filed, "show": json.dumps([{"id": "vap-2", "dependencies": [
+            {"depends_on_id": "vap-1", "type": "blocks"}]}])})
+        server_beads.file_dependent_child("vap", "vap-e", "vap-1", "t", "b", labels=[], ref="r")
+        self.assertEqual(fake.commands("create") + fake.commands("dep"), [])
 
     def test_release_hands_back_only_a_fleet_claim(self):
         fake = self.bd()

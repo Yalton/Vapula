@@ -179,7 +179,14 @@ candidate for attention; it never counts as approval.
 An approval publishes that commit. A changes verdict gets one repair attempt
 on the same tier, followed by controller verification and a second review of
 the new commit. The final valid verdict, including remaining findings, is
-recorded in the PR body. Maintenance repairs repeat their maintenance checks
+recorded in the PR body. For a repo bead whose final verdict is still
+changes, the scanner also files those findings as a follow-up bead before it
+publishes (external ref `fleet-review-followup-<bead>-<commit>`). The
+follow-up sits under the bead's epic, or under the bead when it has none,
+and depends on the bead, so it starts once the pull request merges. A
+follow-up's own leftover findings stay in its pull request and file no
+further follow-up. Publication waits while the beads server cannot take the
+follow-up. Maintenance repairs repeat their maintenance checks
 and any required live proof before publication. Reviewer and repair launches
 are retained across scanner restarts, so recovery does not silently skip the
 review gate.
