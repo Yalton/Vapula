@@ -12538,6 +12538,25 @@ class PinUsageWaitTests(unittest.TestCase):
                 self.assertFalse(held)
                 set_labels.assert_not_called()
 
+    def test_a_hand_off_to_an_agent_with_usage_ends_the_wait(self):
+        # The owner hands Allstotle from Codex (7d 100%) to Claude, which has usage.
+        bead = self.bead(["tier:frontier", "agent:codex"])
+        out = {"codex": {"five_hour": 1, "seven_day": 100, "resets_at": {"seven_day": self.NOW + 5 * 86400}},
+               "claude": {"five_hour": 5, "seven_day": 10}}
+        self.assertTrue(self.hold(bead, out)[0])
+        self.assertEqual(bead["metadata"]["usage_wait_provider"], "codex")
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.server_beads, "handoff", return_value=(("agent", "claude"), None)), \
+                patch.object(scan.server_beads, "unset_metadata") as unset, \
+                patch.object(scan.server_beads, "set_metadata"), patch("builtins.print"):
+            scan.wake_usage_waits(out, "token", now=self.NOW + 60)
+        final = set_labels.call_args.args[1]
+        self.assertIn("agent:claude", final)
+        self.assertNotIn(scan.USAGE_WAIT_LABEL, final)
+        unset.assert_called_once()
+
     def test_the_wait_ends_when_the_agent_has_usage_again(self):
         bead = self.bead(["tier:frontier", "agent:claude"])
         self.hold(bead, self.OUT)

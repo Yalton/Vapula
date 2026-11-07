@@ -1999,6 +1999,10 @@ def _wake_usage_wait(bead, used, token, now):
     run_free = run in free and (run_block is None or run_block <= now)
     others_free = [name for name in free if name != run]
     until = _usage_epoch(metadata.get("usage_wait_until"))
+    if run and run not in providers:
+        # Handed off to an agent on another provider (the Projects page's "Hand off to"):
+        # the old provider's reset no longer matters, so decide afresh for the new one.
+        until = None
     if until is None:
         if run_free:
             pauses = int(metadata.get("usage_pauses") or 0) + 1
