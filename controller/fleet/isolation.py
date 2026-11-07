@@ -334,6 +334,11 @@ def new_direct_name() -> str:
     return _name("direct")
 
 
+def new_eval_name() -> str:
+    """Name a prompt-bench worker (controller/evals); neither reaper lists this prefix."""
+    return _name("eval")
+
+
 def container_states(containers) -> dict[str, str]:
     """container_state for many containers in one Docker call: name -> state, "" if gone.
 

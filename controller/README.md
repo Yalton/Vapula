@@ -699,6 +699,38 @@ persisted attempt and thread state. It reports a skip when the image or model
 endpoint is unset. The regular CI job runs in a container without Docker access,
 so it cannot count a skipped run as live-worker proof.
 
+### Prompt bench
+
+Before a change to a worker prompt lands (`vapula/prompts.py`,
+`vapula/team_prompts.py`, the scanner's worker prompts), run the prompt bench
+in `evals/` on the old and the new code and compare. It runs on the fleet host,
+where the worker image, Docker and the local model are:
+
+```bash
+python3 -m evals.bench run --out /tmp/before.json --repeat 2   # on master
+python3 -m evals.bench run --out /tmp/after.json --repeat 2    # on the branch
+python3 -m evals.bench compare /tmp/before.json /tmp/after.json
+```
+
+The bench has three fixed tasks on a small Python repository
+(`evals/fixtures/ledger`): a bug fix, a small feature and a refactor
+(`evals/tasks.py`). Each run starts a real worker on the local tier through
+`fleet.launch`, with the prompt `vapula.prompts.bead_prompt` renders for that
+task. It then scores three things: the task's own tests, a hidden check the
+worker never sees (`evals/checks/<task>.py`), both run in the network-isolated
+verifier, and a short checklist the local model grades the diff against.
+`compare` prints each task's hidden-check pass rate and checklist score, and
+exits 1 when a task passes its hidden check less often or loses more than a
+quarter of its checklist score. The local model varies from run to run, so use
+`--repeat` and read one changed item as noise.
+
+It never spends money: `run` refuses unless `FLEET_OPENCODE_BASE_URL` reaches
+only loopback or private addresses and is not the subscription broker, and
+workers run on the local tier only. A run takes one worker at a time, about as
+long as three small fleet tasks. `tests/test_evals.py` covers the bench with a
+fake worker and judge, and proves each hidden check fails on the untouched
+fixture and passes with a reference solution.
+
 ### Clean-install smoke test
 
 `tests/smoke/clean_install.sh` checks the installation sequence above end to
