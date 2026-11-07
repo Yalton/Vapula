@@ -74,7 +74,11 @@ AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
 AGENT_OPTIONAL_KEYS = {"past_usage_gate"}
 FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint"}
 # Optional fleet keys: a settings file written before them stays valid.
-FLEET_OPTIONAL_KEYS = {"trusted_labelers", "repo_trusted_labelers", "bot_grant_skip"}
+FLEET_OPTIONAL_KEYS = {"trusted_labelers", "repo_trusted_labelers", "bot_grant_skip", "org_owners"}
+# fleet.org_owners is {"org": login}: the person who counts as the owner of every repository
+# of an organisation they run (vap-ygpv). The scanner cannot read an organisation's members,
+# and a user-owned repository's owner is its owner login; this gives an organisation one.
+MAX_ORG_OWNERS = 50
 # Gitea logins, beyond each repo's owner and the bot, whose `agent` label the
 # scanner accepts on any tracked repository (agent-fleet-scan.py).
 LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
@@ -177,6 +181,13 @@ class Fleet:
     repo_trusted_labelers: tuple[tuple[str, tuple[str, ...]], ...] = ()
     # None when the file does not set it: the default applies and is not written back.
     bot_grant_skip: tuple[str, ...] | None = None
+    # (organisation, owner login) pairs in file order.
+    org_owners: tuple[tuple[str, str], ...] = ()
+
+    def org_owner(self, org):
+        """The login fleet.org_owners names as *org*'s owner, matched in any case, or None."""
+        wanted = org.lower()
+        return next((login for name, login in self.org_owners if name.lower() == wanted), None)
 
     def grant_skip(self):
         """The owner/repo names the scan never grants the bot access on, lower-cased."""
@@ -201,6 +212,8 @@ class Fleet:
             data["repo_trusted_labelers"] = {repo: list(names) for repo, names in self.repo_trusted_labelers}
         if self.bot_grant_skip is not None:
             data["bot_grant_skip"] = list(self.bot_grant_skip)
+        if self.org_owners:
+            data["org_owners"] = dict(self.org_owners)
         return data
 
 
@@ -343,6 +356,22 @@ def _repo_labelers(value, field):
     return tuple(pairs)
 
 
+def _org_owners(value, field):
+    if not isinstance(value, dict) or len(value) > MAX_ORG_OWNERS:
+        raise SettingsError(f"must be an object of at most {MAX_ORG_OWNERS} organisation names", field)
+    seen, pairs = set(), []
+    for org, login in value.items():
+        if not isinstance(org, str) or not LOGIN.fullmatch(org):
+            raise SettingsError("must be keyed by an organisation name", f"{field}.{org}")
+        if org.lower() in seen:
+            raise SettingsError(f"{org} is listed twice", f"{field}.{org}")
+        if not isinstance(login, str) or not LOGIN.fullmatch(login):
+            raise SettingsError("must be a Gitea login", f"{field}.{org}")
+        seen.add(org.lower())
+        pairs.append((org, login))
+    return tuple(pairs)
+
+
 def _repo_list(value, field):
     if not isinstance(value, list) or len(value) > MAX_GRANT_SKIP:
         raise SettingsError(f"must be a list of at most {MAX_GRANT_SKIP} owner/repo names", field)
@@ -460,7 +489,8 @@ def validate(raw) -> Settings:
                   _labelers(fleet_raw.get("trusted_labelers", []), "fleet.trusted_labelers"),
                   _repo_labelers(fleet_raw.get("repo_trusted_labelers", {}), "fleet.repo_trusted_labelers"),
                   (_repo_list(fleet_raw["bot_grant_skip"], "fleet.bot_grant_skip")
-                   if "bot_grant_skip" in fleet_raw else None))
+                   if "bot_grant_skip" in fleet_raw else None),
+                  _org_owners(fleet_raw.get("org_owners", {}), "fleet.org_owners"))
     # Archived agents stay valid team names so archiving never makes a save fail; use-time checks are elsewhere.
     team = _team(raw["team"], {agent.id: agent for agent in agents})
     return Settings(version, tuple(agents), fleet, team)

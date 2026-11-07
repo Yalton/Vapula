@@ -271,6 +271,21 @@ class ValidationTests(unittest.TestCase):
                          {"yalt/Vapula": ["purple-bot", "ancilla"], "acme/tools": []})
         self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
 
+    def test_org_owners_are_optional_and_round_trip(self):
+        raw = sample()
+        self.assertEqual(fleet_settings.validate(raw).fleet.org_owners, ())
+        self.assertNotIn("org_owners", fleet_settings.validate(raw).to_json()["fleet"])
+        raw["fleet"]["org_owners"] = {"agents": "yalt", "Acme": "dev-login"}
+        settings = fleet_settings.validate(raw)
+        self.assertEqual(settings.fleet.org_owners, (("agents", "yalt"), ("Acme", "dev-login")))
+        self.assertEqual(settings.fleet.org_owner("acme"), "dev-login")
+        self.assertIsNone(settings.fleet.org_owner("other"))
+        self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
+        for bad in ({"agents": ["yalt"]}, {"agents": "no spaces"}, {"agents": "a", "AGENTS": "b"}, ["agents"]):
+            raw["fleet"]["org_owners"] = bad
+            with self.subTest(bad=bad), self.assertRaises(fleet_settings.SettingsError):
+                fleet_settings.validate(raw)
+
     def test_bot_grant_skip_defaults_until_the_file_sets_it(self):
         raw = sample()
         fleet = fleet_settings.validate(raw).fleet

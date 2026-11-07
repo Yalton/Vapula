@@ -2826,6 +2826,22 @@ class OwnerChoiceControllerTests(unittest.TestCase):
         self.assertEqual(self.writes(calls), [])
         self.assertIn("organisation", " ".join(str(call) for call in said.call_args_list))
 
+    def test_choices_on_an_organisation_repository_count_from_its_named_owner(self):
+        self.owner_is_user.return_value = False
+        issue = self.issue("swap")
+        from settings_fixture import sample
+        raw = sample()
+        raw["fleet"]["org_owners"] = {self.REPO.split("/")[0]: "mine"}
+        settings = scanner.fleet_settings.validate(raw)
+        for chooser, status in (("mine", "chosen"), ("someone", "not-owner")):
+            gitea, _ = self.forge([issue], [self.added("maintenance-choice:swap", chooser)])
+            with self.subTest(chooser=chooser), patch.object(scanner, "FLEET_SETTINGS", settings), \
+                    patch.object(scanner, "gitea", side_effect=gitea), \
+                    patch.object(scanner.maintenance, "_agent_label", return_value=11), \
+                    patch("builtins.print"):
+                self.assertEqual(scanner.act_on_owner_choice(self.REPO, issue, "bot", "t"), status)
+        self.owner_is_user.assert_not_called()
+
     def test_intake_records_the_owners_choice_in_bead_metadata(self):
         issue = {**self.issue("fork", agent=True), "trusted_label_event": 9}
         owner = [self.added("maintenance-choice:fork", "mine"), self.added("agent", "bot", 8)]

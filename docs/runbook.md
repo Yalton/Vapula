@@ -414,21 +414,30 @@ scan; see [Bot access on the owner's new repositories](#bot-access-on-the-owners
 **Issue text is untrusted input to the worker**, which has a shell, so the
 label only counts when a trusted user added it. The scanner reads the issue
 timeline and takes the user who most recently added `agent`. Trusted users are
-the repository owner when it is a user (an organisation repository has no
-default human labeler), `vapula-bot` (which labels its own discoveries), anyone
+the repository owner when it is a user, the login `fleet.org_owners` names for
+an organisation repository (an organisation it does not list has no default
+human labeler), `vapula-bot` (which labels its own discoveries), anyone
 in `fleet.trusted_labelers` in `~/.config/agent-fleet/fleet-settings.json`, and
 for one repository, anyone listed under that repository in
 `fleet.repo_trusted_labelers` in the same file (the `owner/repo` key matches
-without case). Neither list can remove the defaults. The settings page does
-not edit these lists yet; edit the file, and a later save from the page keeps
-them:
+without case). Neither list can remove the defaults. Edit them under Scanner
+trust rules on the settings page's Other configuration tab, or in the file:
 
 ```json
 "fleet": {"max_direct_workers": 2, "usage_threshold": 70,
           "local_endpoint": "http://model-host.example.net:8080/v1",
           "trusted_labelers": ["review-bot"],
-          "repo_trusted_labelers": {"acme/tools": ["dev-login"]}}
+          "repo_trusted_labelers": {"acme/tools": ["dev-login"]},
+          "org_owners": {"agents": "yalt"}}
 ```
+
+`fleet.org_owners` maps an organisation to the one login that counts as the
+owner of all its repositories (the organisation name matches without case).
+The scanner cannot read an organisation's members, so it does not guess. That
+login's `agent` label is trusted there, its `maintenance-choice:` labels are
+acted on as owner decisions, and a fork that a decision needs is created in the
+organisation with the owner's fork token, so that login must be able to create
+repositories in the organisation.
 
 A bad entry (not a list of Gitea logins, a key that is not `owner/repo`, the
 same repository twice) makes the file invalid: Vapula refuses the save and
@@ -594,8 +603,9 @@ not a trusted labeler). It then adds `agent` itself, and the next sync creates
 the bead with the choice after checking the timeline again. Two or more choice
 labels get one comment asking for a single choice and nothing else. If someone
 other than the bot adds `agent` before the owner has chosen, the scanner
-removes it and says why, once. **Choices on organisation-owned repositories are
-not acted on**: there is no single owner login, and the scan log says so.
+removes it and says why, once. On an organisation-owned repository the owner is
+the login `fleet.org_owners` names for that organisation; **when it names none,
+choices there are not acted on**, and the scan log says so.
 
 For "remove", the worker records what users lose as `users_lose` in its
 outcome file (status `removed`). The change is refused until it does. The list
