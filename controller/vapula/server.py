@@ -317,6 +317,7 @@ class App(job_api.JobApiRoutes):
             ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
             ("POST", r"/api/contacts/([a-z0-9-]+)/threads", self._create),
             ("GET", r"/api/threads", self._list_threads),
+            ("GET", r"/api/inbox", self._inbox),
             ("GET", r"/api/standing-teams", self._standing_teams),
             ("POST", r"/api/threads", self._create_thread),
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)", self._thread),
@@ -1874,6 +1875,27 @@ class App(job_api.JobApiRoutes):
             total, merged = counts.get(row["id"], (0, 0))
             listed.append({**public_thread(row), "pieces_total": total, "pieces_merged": merged})
         return self._json(200, {"threads": listed})
+
+    def _inbox(self, payload=None, query=None):
+        """Every thread waiting on the owner, newest change first (vap-7al4): chats and team
+        jobs that need the owner or stalled, and the newest ticket thread of each repo bead
+        whose agent asked the owner a question (vap-kwlc), answered from that thread."""
+        items, seen = [], set()
+        for row in self.store.waiting_on_owner():
+            items.append({"thread": public_thread(row), "why": row.get("reason") or "", "bead": None,
+                          "updated_at": row.get("updated_at") or ""})
+        for row in self.store.bead_ticket_threads():
+            match = projects.TICKET_BEAD.match(row.get("title") or "")
+            key = (row.get("repo"), match.group(1) if match else None)
+            if not match or key in seen:
+                continue
+            seen.add(key)  # one bead's older runs show the same question
+            waiting = self._waiting_ticket(row)
+            if waiting:
+                items.append({"thread": public_thread(row), "why": waiting[2], "bead": waiting[1],
+                              "updated_at": row.get("updated_at") or ""})
+        items.sort(key=lambda item: item["updated_at"], reverse=True)
+        return self._json(200, {"items": items})
 
     def _standing_teams(self, payload=None, query=None):
         return self._json(200, [{"id": row["id"], "team": json.loads(row["team_json"]),

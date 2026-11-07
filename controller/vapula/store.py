@@ -1338,6 +1338,16 @@ class Store:
         return self._rows("SELECT id, title, issue, contact, tier, state FROM threads WHERE kind = 'ticket' AND repo = ?"
                           " ORDER BY created_at DESC, version DESC", (repo,))
 
+    def waiting_on_owner(self):
+        """Chats that need the owner or stalled, and team jobs that need the owner, newest change first (vap-7al4)."""
+        return self._rows("SELECT * FROM threads WHERE (kind = 'direct' AND state IN ('needs-you', 'stalled'))"
+                          " OR (kind = 'team' AND state = 'needs-you') ORDER BY updated_at DESC, version DESC")
+
+    def bead_ticket_threads(self, limit=500):
+        """The newest scanner runs of repo beads (ticket threads with no issue), newest change first."""
+        return self._rows("SELECT * FROM threads WHERE kind = 'ticket' AND issue IS NULL AND repo IS NOT NULL"
+                          " ORDER BY updated_at DESC, version DESC LIMIT ?", (limit,))
+
     def ticket_for(self, repo, issue):
         """The newest ticket thread for *repo*#*issue*, or None."""
         rows = self._rows("SELECT * FROM threads WHERE kind = 'ticket' AND repo = ? AND issue = ?"

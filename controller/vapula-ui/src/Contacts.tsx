@@ -1,15 +1,16 @@
 import { ReactNode, useEffect, useState } from "react";
-import { Archive, ChevronRight, FolderKanban, Network, Settings as SettingsIcon, ShieldCheck, Users } from "lucide-react";
+import { Archive, ChevronRight, FolderKanban, Inbox as InboxIcon, Network, Settings as SettingsIcon, ShieldCheck, Users } from "lucide-react";
 import { Contact } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 
 export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onTeamJobs, teamActive = false, onMaintained, maintainedActive = false,
-  onProjects, projectsActive = false,
+  onProjects, projectsActive = false, onInbox, inboxActive = false, inboxCount = 0,
   onConnected, connectedActive = false, connectedCount = 0 }:
   { contacts: Contact[]; selected: Contact | null; onSelect: (c: Contact) => void; alerts?: ReactNode;
     onSettings?: () => void; onTeamJobs?: () => void; teamActive?: boolean;
     onMaintained?: () => void; maintainedActive?: boolean;
     onProjects?: () => void; projectsActive?: boolean;
+    onInbox?: () => void; inboxActive?: boolean; inboxCount?: number;
     onConnected?: () => void; connectedActive?: boolean; connectedCount?: number }) {
   const archived = contacts.filter((c) => c.archived);
   const [archiveOpen, setArchiveOpen] = useState(false);
@@ -33,6 +34,13 @@ export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onT
       <div className="min-w-0 max-lg:hidden"><div className="truncate text-sm font-semibold tracking-tight text-white">Vapula</div><div className="text-[11px] text-slate-500">AGENT WORKSPACE</div></div>
     </div>
     {alerts}
+    {onInbox && <button onClick={onInbox} aria-current={inboxActive ? "page" : undefined} aria-label="Inbox" title="Inbox"
+      className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${inboxActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
+      <span className="relative flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-violet-200 ring-1 ring-violet-300/20"><InboxIcon size={20} aria-hidden="true" />
+        {inboxCount > 0 && <span data-testid="inbox-count" className="absolute -right-1 -top-1 min-w-5 rounded-full bg-amber-300 px-1 text-center text-[11px] font-semibold text-slate-950">{inboxCount}</span>}</span>
+      <span className="min-w-0 max-lg:hidden"><span className="block truncate text-sm font-semibold text-slate-100">Inbox{inboxCount > 0 ? ` (${inboxCount})` : ""}</span>
+        <span className="block truncate text-xs text-slate-400">Agents waiting on you</span></span>
+    </button>}
     {onTeamJobs && <button onClick={onTeamJobs} aria-current={teamActive ? "page" : undefined} aria-label="Team jobs" title="Team jobs"
       className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${teamActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
       <span className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-violet-200 ring-1 ring-violet-300/20"><Users size={20} aria-hidden="true" /></span>

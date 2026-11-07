@@ -130,6 +130,8 @@ export type GoalIteration = {
   seq: number; outcome: "running" | "committed" | "failed" | "baseline" | "discarded"; commit_sha: string; check_result: string;
   metric: number | null; detail: string; created_at: string; finished_at: string;
 };
+/** A thread waiting on the owner (vap-7al4): why, and the repo bead whose agent asked, if any. */
+export type InboxItem = { thread: Thread; why: string; bead: string | null; updated_at: string };
 export type Thread = {
   id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
@@ -365,6 +367,7 @@ export const api = {
   dismissAllAlerts: () => call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ all: true }) }),
   threads: (contact: string) => call<Thread[]>(`/api/contacts/${contact}/threads`),
   thread: (id: string) => call<Thread>(`/api/threads/${id}`),
+  inbox: () => call<{ items: InboxItem[] }>("/api/inbox"),
   events: (id: string, after = 0) => call<{ items: CachedEvent[]; next: number }>(`/api/threads/${id}/events?after=${after}`),
   create: (contact: string, repo: string, instruction: string, pastGate: PastGate = "inherit", goal?: GoalInput) =>
     call<Thread>(`/api/contacts/${contact}/threads`, { method: "POST",

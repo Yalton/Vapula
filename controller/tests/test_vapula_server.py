@@ -361,6 +361,27 @@ class ServerTests(unittest.TestCase):
                 self.app.project_beads.forget("watch")
                 self.assertEqual(self.json("POST", "/api/threads/t-w/messages", {"text": "x"})[0], code)
 
+    def test_the_inbox_lists_every_thread_waiting_on_the_owner(self):
+        """vap-7al4: chats and team jobs that need the owner, and beads whose agent asked."""
+        rows = self.waiting_ticket()  # t-w: bead w-1.1 waits on the owner
+        self.store.upsert_ticket("t-old", contact_tier="local", repo="o/r", title="w-1.1 Store", issue=None,
+                                 container="fleet-worker-old", started_at="r", stopped_at="r")
+        self.store.upsert_ticket("t-issue", contact_tier="local", repo="o/r", title="w-1.1 Store", issue=4,
+                                 container="fleet-worker-i", started_at="s", stopped_at="e")
+        asking = self.store.create_direct("local", "o/r", "build it")
+        self.store.set_state(asking, "needs-you", "Which database?")
+        self.store.set_state(self.store.create_direct("local", "o/r", "busy"), "running")
+        with patch("vapula.server.server_beads.run_existing_json", return_value=rows):
+            status, body = self.json("GET", "/api/inbox")
+        self.assertEqual(status, 200)
+        listed = {item["thread"]["id"]: item for item in body["items"]}
+        # One row per bead: its newest run's thread (t-old was written last), never the issue run.
+        self.assertEqual(set(listed), {asking, "t-old"})
+        self.assertEqual((listed[asking]["why"], listed[asking]["bead"]), ("Which database?", None))
+        self.assertEqual(listed["t-old"]["bead"], "w-1.1")
+        self.assertIn("Postgres or SQLite?", listed["t-old"]["why"])
+        self.assertEqual(self.call("GET", "/api/inbox", auth=False)[0], 401)
+
     def test_ticket_threads_are_readonly(self):
         self.store.upsert_ticket("t-w", contact_tier="local", repo="o/r", title="T", issue=1,
                                  container="fleet-worker-w", started_at="s", stopped_at=None)
