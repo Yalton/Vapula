@@ -1736,6 +1736,68 @@ def refresh_usage_labels(bead, walks, now=None):
         bead["labels"] = labels
 
 
+REVIEW_WAIT_KINDS = ("review", "review-repair")
+
+
+def parked_for_handoff(bead):
+    """Whether a claimed repo bead has no worker running and may move to another agent:
+    a retained run paused at a usage limit, a retained repair parked for usage, or a
+    publication review or its repair that is due but not started (vap-vqc5)."""
+    metadata = bead.get("metadata") or {}
+    if bead.get("status") != "in_progress" or not bead_source(metadata) or metadata.get("worker_container"):
+        return False
+    if retained_usage_wait(bead):
+        return True
+    if metadata.get("phase") == PHASE_PUBLICATION_REVIEW:
+        return (metadata.get("review_state") or "pending") in ("pending", "repair-pending")
+    return metadata.get("phase") in CAPACITY_PARKED_PHASES and bool(metadata.get("capacity_wait_reason"))
+
+
+def hand_off_parked(bead, walks, now=None):
+    """Move a parked in-progress mirror to the agent its source bead was handed off to.
+
+    refresh_usage_labels does this for a queued mirror only, so a retained
+    repair or a review waiting out one agent's usage limit never saw the
+    owner move it (vap-vqc5: avs.9 and avs.8.1 stayed on codex at 100%). The
+    mirror's pin, tier and usage labels move; a review takes the new agent's
+    provider; a usage wait is due at once, so the wake pass rechecks it on
+    the new pin. The retained checkout and attempt record are kept, so the
+    new agent carries on the same work. True when the bead moved.
+    """
+    now = time.time() if now is None else now
+    metadata = bead.setdefault("metadata", {})
+    mark, override = server_beads.handoff(*bead_source(metadata), rows=walks)
+    if not (mark and mark[0] == "agent" and mark[1] != pinned_agent_id(bead)):
+        return False
+    labels = handed_off_labels(bead, mark[1])
+    if labels is None:
+        print(f"  {work_name(metadata)}: handed off to agent {mark[1]}, which is unknown or archived; "
+              "pin kept", file=sys.stderr)
+        return False
+    agent = FLEET_SETTINGS.agent(mark[1])
+    if pin_tier(agent) == "frontier":
+        labels = with_usage_labels({**bead, "labels": labels}, labels, override or "", now=now)
+    kind = retained_usage_wait(bead)
+    review = kind in REVIEW_WAIT_KINDS or (not kind and metadata.get("phase") == PHASE_PUBLICATION_REVIEW)
+    provider = agent.engine.provider
+    fields = {"capacity_wait_reason": "", "review_wait": ""}
+    if review and provider == "frontier":
+        print(f"  {work_name(metadata)}: handed off to Auto agent {mark[1]}; the review keeps "
+              f"{metadata.get('review_tier') or 'local'}")
+    elif review:
+        fields["review_tier"] = provider
+    if kind:
+        fields["usage_wait_until"] = _usage_iso(now)  # due now: wake rechecks it on the new pin
+        if kind in REVIEW_WAIT_KINDS and provider != "frontier":
+            fields["usage_wait_provider"] = provider
+    beads.set_labels(bead["id"], labels)
+    beads.set_metadata(bead["id"], **fields)
+    bead["labels"] = labels
+    metadata.update(fields)
+    print(f"  {work_name(metadata)}: handed off to agent {mark[1]}; its retained work moves with it")
+    return True
+
+
 def handed_off_labels(bead, agent_id):
     """*bead*'s labels pinned to *agent_id* instead, its tier set to match and the
     old pin's agent-qualified usage labels dropped (with_usage_labels writes the
@@ -1783,6 +1845,14 @@ def wake_usage_waits(used, token, now=None):
                 raise
             except Exception as exc:  # noqa: BLE001 - the labels stay as they were
                 print(f"  {work_name(bead.get('metadata') or {})}: usage override check deferred "
+                      f"({one_line(exc, token)})", file=sys.stderr)
+        elif parked_for_handoff(bead):
+            try:
+                hand_off_parked(bead, walks, now)
+            except ScanTimeout:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the pin stays; the next scan retries
+                print(f"  {work_name(bead.get('metadata') or {})}: hand-off check deferred "
                       f"({one_line(exc, token)})", file=sys.stderr)
         queued = bead.get("status") == "open" and USAGE_WAIT_LABEL in (bead.get("labels") or [])
         if not (queued or retained_usage_wait(bead)):

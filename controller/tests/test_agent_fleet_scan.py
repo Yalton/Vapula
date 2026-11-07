@@ -12031,6 +12031,86 @@ class HandOffPinTests(unittest.TestCase):
         set_labels.assert_called_once_with("fleet-9", ["tier:frontier", "agent:codex", "usage:past-gate:codex"])
         self.assertEqual(walk.call_args.args, ("vap", "vap-1"))
 
+    def hand_off(self, row, mark=("agent", "claude"), override="past-gate"):
+        """Run the wake pass over one in-progress mirror; returns its labels and metadata after."""
+        def save(_id, **fields):
+            row["metadata"].update(fields)
+        def relabel(_id, labels):
+            row["labels"] = list(labels)
+        with patch.object(scan.beads, "list_all", return_value=[row]), \
+                patch.object(scan.beads, "set_labels", side_effect=relabel), \
+                patch.object(scan.beads, "set_metadata", side_effect=save), \
+                patch.object(scan.server_beads, "handoff", return_value=(mark, override)), \
+                patch.object(scan.server_beads, "note"), patch.object(scan.server_beads, "set_metadata"), \
+                patch.object(scan.server_beads, "unset_metadata"), \
+                patch.object(scan.view_registry, "record_alert"), patch("builtins.print"):
+            scan.wake_usage_waits(self.USED, "token", now=NOW)
+        return row["labels"], row["metadata"]
+
+    CODEX = ["tier:frontier", "agent:codex", "usage:past-gate:codex"]
+    USED = {"codex": {"five_hour": 10, "seven_day": 100}, "claude": {"five_hour": 10, "seven_day": 20}}
+
+    def test_a_parked_retained_repair_moves_to_the_new_agent_and_keeps_its_checkout(self):
+        """vap-vqc5: avs.9 logged "retained repair blocked; frontier usage unavailable" after its hand-off."""
+        row = self.queued(list(self.CODEX), status="in_progress", phase="verification-failed",
+                          capacity_wait_reason="retained repair blocked; frontier usage unavailable",
+                          candidate_workspace="/retained/avs-9", attempts_frontier=1)
+        labels, metadata = self.hand_off(row)
+        self.assertEqual(labels, ["tier:frontier", "agent:claude", "usage:past-gate:claude"])
+        self.assertEqual(metadata["capacity_wait_reason"], "")
+        self.assertEqual((metadata["candidate_workspace"], metadata["attempts_frontier"]), ("/retained/avs-9", 1))
+        # The next launch resolves on the new pin while codex is spent.
+        self.assertEqual(scan.launch_tier(row, "frontier", self.USED), "claude")
+
+    def test_a_review_waiting_on_usage_moves_to_the_new_agents_provider(self):
+        """vap-vqc5: avs.8.1's review kept waiting for codex after it was handed to claude."""
+        row = self.queued(list(self.CODEX), status="in_progress", phase=scan.PHASE_PUBLICATION_REVIEW,
+                          review_state="pending", review_tier="codex", review_workspace="/retained/avs-8-1",
+                          review_commit="c", review_branch="bead/avs-8-1", review_round=1,
+                          review_wait="waiting for codex review usage")
+        labels, metadata = self.hand_off(row)
+        self.assertIn("agent:claude", labels)
+        self.assertEqual((metadata["review_tier"], metadata["review_wait"]), ("claude", ""))
+        worker = scan.isolation.Worker("reviewer", "http://e", "k", "c", scan.isolation.OPENCODE)
+        with patch.object(scan, "parked_turn_taken", return_value=False), \
+                patch.object(scan, "wait_for_ticket_agent", return_value=False), \
+                patch.object(scan.usage, "choose_provider", return_value="claude"), \
+                patch.object(scan, "_head", return_value="c"), patch.object(scan.recovery, "prepare") as prepare, \
+                patch.object(scan, "project_settings", return_value={}), patch.object(scan, "set_phase"), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "start_isolated", return_value=worker) as launch:
+            self.assertEqual(scan._start_publication_worker(row, "token", "review", "p", 1,
+                                                            self.USED), 1)
+        self.assertEqual(launch.call_args.args[2], "claude")
+        self.assertEqual(prepare.call_args.args[1], "/retained/avs-8-1")  # the same retained candidate
+
+    def test_a_review_paused_at_a_limit_is_due_at_once_on_the_new_provider(self):
+        row = self.queued(list(self.CODEX), status="in_progress", phase=scan.PHASE_USAGE_WAIT,
+                          usage_wait_kind="review", usage_wait_provider="codex",
+                          usage_wait_until=scan._usage_iso(NOW + 5 * 86400), review_tier="codex")
+        _, metadata = self.hand_off(row)
+        self.assertEqual((metadata["review_tier"], metadata["usage_wait_provider"]), ("claude", "claude"))
+        # Due now, so the same wake pass resumed it rather than wait out codex's reset.
+        self.assertEqual(metadata["phase"], scan.PHASE_PUBLICATION_REVIEW)
+        self.assertEqual(metadata["review_state"], "pending")
+
+    def test_a_running_worker_or_an_unhanded_bead_is_not_moved(self):
+        running = self.queued(list(self.CODEX), status="in_progress", phase="verification-failed",
+                              capacity_wait_reason="x", worker_container="fleet-worker-1")
+        reviewing = self.queued(list(self.CODEX), status="in_progress", phase=scan.PHASE_PUBLICATION_REVIEW,
+                                review_state="review-running", review_tier="codex")
+        for row in (running, reviewing):
+            with self.subTest(row["metadata"]["phase"]):
+                labels, metadata = self.hand_off(row)
+                self.assertEqual(labels, self.CODEX)
+                self.assertEqual(metadata.get("review_tier", "codex"), "codex")
+        parked = self.queued(list(self.CODEX), status="in_progress", phase="verification-failed",
+                             capacity_wait_reason="x")
+        for mark in (("agent", "codex"), ("agent", "nobody"), ("team", "docs"), None):
+            with self.subTest(mark=mark):
+                labels, _ = self.hand_off(parked, mark)
+                self.assertEqual(labels, self.CODEX)
+
     def test_a_hand_off_to_a_local_agent_drops_the_frontier_labels(self):
         row = self.queued(["tier:frontier", "agent:frontier", "usage:gated:frontier", "usage-avoid:claude:frontier"],
                           usage_avoid_provider="claude", usage_avoid_until=scan._usage_iso(NOW + 600))
