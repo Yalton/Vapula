@@ -254,6 +254,9 @@ sessions) through the coordinator's mailbox. It has four tools:
 - `send`: to a name or session id in any repository `list_agents` shows, or
   to `all` (every other session in your repository, one message each). It sets a fresh `clientRef` itself; passing
   back the `client_ref` a failed send reported retries without duplicates.
+  A name whose session went offline in the last week still works. The mail is
+  held for the next session of that agent in that repository, and the reply
+  says "Held for ..." instead of "Sent to ...".
 - `inbox`: queued messages with sender name and local time. They stay queued
   until acknowledged.
 - `ack`: marks message ids read.

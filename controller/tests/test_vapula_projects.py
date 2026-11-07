@@ -153,6 +153,35 @@ class RepoViewTests(unittest.TestCase):
         self.assertEqual(by_id(view["beads"])["p-1.1"]["usage_wait_until"], "5")
         self.assertEqual(view["state"], "usage-wait")
 
+    def test_epic_lanes_follow_blocking_then_priority_then_age(self):
+        # vap-aab2: Allstotle's ids sort M5 (042), M3 (avs), M4 (pch); the lanes must read M3, M4, M5.
+        rows = [bead("a-042", kind="epic", blocks=["a-pch"]), bead("a-042.1", parent="a-042"),
+                bead("a-avs", kind="epic"), bead("a-avs.1", parent="a-avs"),
+                bead("a-pch", kind="epic", blocks=["a-avs"]), bead("a-pch.1", parent="a-pch"),
+                {**bead("a-zz", kind="epic", priority=1), "created_at": "2026-11-02"}, bead("a-zz.1", parent="a-zz"),
+                {**bead("a-yy", kind="epic", priority=1), "created_at": "2026-11-01"}, bead("a-yy.1", parent="a-yy")]
+        view = projects.repo_view(rows)
+        self.assertEqual([epic["id"] for epic in view["epics"]], ["a-yy", "a-zz", "a-avs", "a-pch", "a-042"])
+        loop = [bead("b-2", kind="epic", blocks=["b-1"]), bead("b-1", kind="epic", blocks=["b-2"])]
+        self.assertEqual([epic["id"] for epic in projects.repo_view(loop)["epics"]], ["b-1", "b-2"])
+
+    def test_work_under_a_blocked_epic_is_blocked_as_bd_ready_sees_it(self):
+        rows = [bead("a-avs", kind="epic"), bead("a-avs.1", parent="a-avs"),
+                bead("a-pch", kind="epic", blocks=["a-avs"]), bead("a-pch.1", parent="a-pch"),
+                bead("a-pch.2", parent="a-pch", blocks=["a-pch.1"]),
+                bead("a-pch.3", kind="epic", parent="a-pch"), bead("a-pch.3.1", parent="a-pch.3")]
+        items = by_id(projects.repo_view(rows)["beads"])
+        self.assertEqual((items["a-avs.1"]["state"], items["a-avs.1"]["blocked_by"]), ("ready", []))
+        for nested in ("a-pch.1", "a-pch.3.1"):
+            self.assertEqual((items[nested]["state"], items[nested]["blocked_by"], items[nested]["blocked_via"]),
+                             ("blocked", ["a-avs"], "a-pch"))
+        # Its own open blocker is named first, with no epic in between.
+        self.assertEqual((items["a-pch.2"]["blocked_by"], items["a-pch.2"]["blocked_via"]), (["a-pch.1"], None))
+        rows[0]["status"] = rows[1]["status"] = "closed"
+        items = by_id(projects.repo_view(rows)["beads"])
+        self.assertEqual((items["a-pch.1"]["state"], items["a-pch.1"]["blocked_via"]), ("ready", None))
+        self.assertEqual(items["a-pch.3.1"]["state"], "ready")
+
     def test_an_open_epic_under_a_closed_epic_gets_its_own_lane(self):
         rows = [bead("p-1", kind="epic", status="closed"),
                 bead("p-1.1", parent="p-1", status="closed"),

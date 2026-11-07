@@ -57,7 +57,8 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "send", "title": "Send mail",
      "description": "Send a message to another agent session by name, in any repository, or to every "
-                    "other agent in your repository.",
+                    "other agent in your repository. Mail to an agent that went offline in the last week "
+                    "is held for its next session in that repository.",
      "inputSchema": {"type": "object", "properties": {
          "to": {"type": "string", "description": "A name or session id from list_agents, or \"all\" for "
                                                  "every other agent in your repository"},
@@ -238,8 +239,10 @@ class Mail:
 
     # Tools ------------------------------------------------------------------
 
-    def agents(self):
-        state, agents = self.request("/agents")
+    def agents(self, recent=False):
+        """(state, agents) this session can mail; with *recent*, also sessions gone offline lately
+        (``online`` False), which the coordinator holds mail for until that agent comes back."""
+        state, agents = self.request("/agents?recent=1" if recent else "/agents")
         if not isinstance(agents, list):
             raise ToolError("unexpected agents reply from the coordinator")
         # The coordinator marks whom this session can mail; a reply without the flag lists everyone.
@@ -249,6 +252,7 @@ class Mail:
         return state, [{"name": names[a["sessionId"]], "sessionId": a["sessionId"], "runtime": a.get("runtime"),
                         "repository": a.get("repository"), "status": a.get("status"),
                         "beadId": a.get("beadId"), "model": (a.get("model") or {}).get("id"),
+                        "online": a.get("online", True) is not False, "agentId": a.get("agentId"),
                         "you": a["sessionId"] == state["sessionId"]} for a in agents]
 
     def list_agents(self, arguments):
@@ -288,7 +292,12 @@ class Mail:
             if not targets:
                 raise ToolError(f"no other agent is connected in {repo}")
         else:
-            targets = [self.resolve(to, agents)]
+            try:
+                targets = [self.resolve(to, agents)]
+            except ToolError as missing:
+                if "matches several" in str(missing):
+                    raise
+                targets = [self.resolve_offline(to, missing)]
         sent, failed = [], []
         for target in targets:
             # One clientRef per recipient: the coordinator ties a clientRef to one message and recipient.
@@ -298,7 +307,8 @@ class Mail:
                     "to": {"sessionId": target["sessionId"]}, "body": body, "priority": priority,
                     "clientRef": ref})
                 sent.append({"to": target["name"], "sessionId": target["sessionId"],
-                             "messageId": reply.get("messageId"), "created": reply.get("created")})
+                             "messageId": reply.get("messageId"), "created": reply.get("created"),
+                             "held": reply.get("held") is True, "repository": target["repository"]})
             except ToolError as exc:
                 error = str(exc)
                 if error.startswith("HTTP 404") and target["repository"] != repo:
@@ -309,15 +319,32 @@ class Mail:
         if not sent:
             raise ToolError("; ".join(f"{f['to']}: {f['error']}" for f in failed)
                             + f" (retry with client_ref {client_ref} to avoid duplicates)")
-        lines = [f"Sent to {s['to']} ({s['messageId']})" + ("" if s["created"] is not False else ", already sent")
+        lines = [(f"Held for {s['to']} ({s['messageId']}): it is offline, so the next session of that agent in "
+                  f"{s['repository'] or 'no repository'} will read it" if s["held"]
+                  else f"Sent to {s['to']} ({s['messageId']})") + ("" if s["created"] is not False else ", already sent")
                  for s in sent]
         lines += [f"Not sent to {f['to']}: {f['error']}" for f in failed]
         if failed:
             lines.append(f"Retry with client_ref {client_ref} to send only the missing ones.")
         return "\n".join(lines), {"sent": sent, "failed": failed, "clientRef": client_ref}
 
+    def resolve_offline(self, to, missing):
+        """The newest offline session named *to* that mail can be held for, or *missing* (vap-z4yi)."""
+        try:
+            _, agents = self.agents(recent=True)
+        except ToolError:
+            raise missing from None
+        matches = self.matches(to, [a for a in agents if not a["online"]])
+        if not matches:
+            raise ToolError(f"no agent named {to} is connected or went offline in the last week; "
+                            "call list_agents for current names")
+        # Old sessions of one agent in one repository share its mailbox; the coordinator lists the newest first.
+        if len({(a["agentId"], a["repository"]) for a in matches}) == 1:
+            return matches[0]
+        raise ToolError(f"{to} matches several agents that went offline: " + ", ".join(a["name"] for a in matches))
+
     @staticmethod
-    def resolve(to, agents):
+    def matches(to, agents):
         key = to.lower()
         if key.startswith("cs-") and SESSION_ID.fullmatch(key):
             matches = [a for a in agents if a["sessionId"] == key]
@@ -326,6 +353,11 @@ class Mail:
             if not matches and re.fullmatch(r"[0-9a-f]{4,24}", key.split("-")[-1]):
                 prefix = "cs-" + key.split("-")[-1]
                 matches = [a for a in agents if a["sessionId"].startswith(prefix)]
+        return matches
+
+    @classmethod
+    def resolve(cls, to, agents):
+        matches = cls.matches(to, agents)
         if len(matches) == 1:
             return matches[0]
         if matches:

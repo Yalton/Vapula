@@ -10461,6 +10461,8 @@ class ScannerLifecycleProofTests(unittest.TestCase):
                 if path == "/repos/o/r/pulls/7/merge" and method == "POST":
                     merged.append(payload)
                     return {}
+                if path == "/repos/o/r/branches/fix%2Fissue-1" and merged:
+                    raise scan.GiteaHTTPError("GET -> 404", 404)  # deleted with the merge
                 raise AssertionError((path, method))
 
             def spawn(_repo, _issue, _bot, _token, _dry_run, **options):
@@ -10519,7 +10521,52 @@ class ScannerLifecycleProofTests(unittest.TestCase):
                 self.assertEqual(closed["id"], bead_id)
                 self.assertEqual(closed["status"], "closed")
                 self.assertEqual(issue["state"], "closed")
-                self.assertEqual(merged, [{"Do": "merge"}])
+                # vap-lh3p: only the checked head is merged, and the fleet branch goes with it.
+                self.assertEqual(merged, [{"Do": "merge", "head_commit_id": "candidate123",
+                                           "delete_branch_after_merge": True}])
+
+
+class MergePayloadTests(unittest.TestCase):
+    """vap-lh3p: fleet merges pin the checked head and delete the fleet branch."""
+
+    @staticmethod
+    def pull(ref, repo="o/r"):
+        return {"number": 7, "head": {"ref": ref, "sha": "abc", "repo": {"full_name": repo}}}
+
+    def test_a_fleet_branch_is_deleted_and_the_checked_head_pinned(self):
+        self.assertEqual(scan.merge_payload(self.pull("bead/vap-1"), "abc"),
+                         {"Do": "merge", "head_commit_id": "abc", "delete_branch_after_merge": True})
+
+    def test_vapulas_own_direct_branch_is_pinned_but_kept(self):
+        self.assertEqual(scan.merge_payload(self.pull("direct/t-1"), "abc"), {"Do": "merge", "head_commit_id": "abc"})
+
+    def check(self, pull, answer):
+        calls = []
+
+        def gitea(path, token, method="GET", payload=None):
+            calls.append(path)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with patch.object(scan, "gitea", side_effect=gitea), patch("builtins.print") as printed:
+            scan.report_branch_left("o/r", pull, "token")
+        return calls, " ".join(str(c) for c in printed.call_args_list)
+
+    def test_a_branch_left_after_the_merge_is_reported(self):
+        calls, said = self.check(self.pull("bead/vap-1"), {"name": "bead/vap-1"})
+        self.assertEqual(calls, ["/repos/o/r/branches/bead%2Fvap-1"])
+        self.assertIn("branch bead/vap-1 was not deleted", said)
+
+    def test_a_deleted_branch_is_quiet_and_errors_never_raise(self):
+        self.assertEqual(self.check(self.pull("bead/vap-1"), scan.GiteaHTTPError("404", 404))[1], "")
+        self.assertIn("could not check", self.check(self.pull("bead/vap-1"), scan.GiteaHTTPError("500", 500))[1])
+        self.assertIn("could not check", self.check(self.pull("bead/vap-1"), OSError("down"))[1])
+
+    def test_direct_and_fork_branches_are_not_checked(self):
+        for pull in (self.pull("direct/t-1"), self.pull("bead/vap-1", repo="fork/r"), {"number": 7, "head": {}}):
+            with self.subTest(pull=pull):
+                self.assertEqual(self.check(pull, {"name": "x"}), ([], ""))
 
 
 class ScannerPublicationReviewTests(unittest.TestCase):

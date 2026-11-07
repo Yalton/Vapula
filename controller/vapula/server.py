@@ -49,6 +49,9 @@ WORKER_REFUSALS = 16  # 503 refusals draining at once; more are closed outright
 SERVE_BACKLOG = 64  # pending connections serve() queues; Python's default 5 makes bursts wait ~1 s on SYN retransmit
 COORD_READY_DEFAULT = 5  # ready Beads per repository on the Connected agents page; ?repo=&all=1 lists the rest
 COORD_READY_MAX = 100
+# Mail to a session that has gone offline is held for its agent's next session in the same repository
+# when it went offline at most this long ago (vap-z4yi); the mail itself keeps for 30 days.
+COORD_OFFLINE_SECONDS = 7 * 86400
 LIVE_STATES = job_api.LIVE_STATES
 # States in which some worker is busy on the thread, team states included.
 ACTIVE_STATES = LIVE_STATES | {"leading", "final-review"}
@@ -458,6 +461,24 @@ class App(job_api.JobApiRoutes):
         if row["repo"] and not principal.may_use_repo(row["repo"]):
             return None, None
         return row, principal
+
+    def _coord_offline_key(self, sender, row, sender_any_repo):
+        """The agent mailbox ("p:<principal>:<repo>") that holds mail for *row*, a session gone offline,
+        or None when *sender* may not leave it mail there (vap-z4yi).
+
+        The same rules as mail to a live session: the same repository, unless both are the owner's own
+        sessions; a principal that still has `message` and that repository, on the credential the
+        session held. Whichever session of that agent next runs in that repository reads it.
+        """
+        other = self.cfg.coordination.principal(row["principal_id"])
+        if (other is None or not other.allows("message")
+                or not hmac.compare_digest(other.token_sha256, row["credential_hash"])):
+            return None
+        if row["repo"] and sender["repo"] == row["repo"] and other.may_use_repo(row["repo"]):
+            return f"p:{other.id}:{row['repo']}"
+        if sender_any_repo and other.allows("message:any-repo") and (not row["repo"] or other.may_use_repo(row["repo"])):
+            return f"p:{other.id}:{row['repo']}"
+        return None
 
     def _coord_any_repo(self, rows):
         """Ids of the sessions among *rows* that are the owner's own: mail between two of them is not
@@ -980,17 +1001,29 @@ class App(job_api.JobApiRoutes):
                     return self._json(400, {"error": "invalid message"})
                 visible = next((row for row in self.store.coordination_live(at=self.coord_clock())
                                 if row["id"] == recipient_session), None)
-                if visible is not None and sender_any_repo and self._coord_any_repo([visible]):
-                    recipient_repo = None  # between the owner's own sessions: any repository, or none
-                elif visible is not None and (not session["repo"] or visible["repo"] != session["repo"]):
-                    visible = None
-                other = coordination.principal(visible["principal_id"]) if visible else None
-                if (other is None or not other.allows("message")
-                        or not (recipient_repo is None or other.may_use_repo(session["repo"]))
-                        or not hmac.compare_digest(other.token_sha256, visible["credential_hash"])):
-                    if self.store.coordination_mail_existing(principal.id, client_ref) is None:
-                        return self._json(404, {"error": "recipient unavailable"})
-                recipient_key = f"s:{recipient_session}"
+                held_key = None
+                if (visible is None and (gone := self.store.coordination_session_by_id(recipient_session)) is not None
+                        and (gone["ended_at"] or gone["expires_at"]) > self.coord_clock() - COORD_OFFLINE_SECONDS):
+                    held_key = self._coord_offline_key(session, gone, sender_any_repo)
+                    # A retried clientRef keeps the recipient its first send had, live or not.
+                    first = self.store.coordination_mail_existing(principal.id, client_ref)
+                    if first is not None and self.store.coordination_mail_recipient(first) != held_key:
+                        held_key = None
+                if held_key is not None:
+                    # Offline: held for whichever session of that agent next runs in that repository.
+                    recipient_session, recipient_repo, recipient_key = None, None, held_key
+                else:
+                    if visible is not None and sender_any_repo and self._coord_any_repo([visible]):
+                        recipient_repo = None  # between the owner's own sessions: any repository, or none
+                    elif visible is not None and (not session["repo"] or visible["repo"] != session["repo"]):
+                        visible = None
+                    other = coordination.principal(visible["principal_id"]) if visible else None
+                    if (other is None or not other.allows("message")
+                            or not (recipient_repo is None or other.may_use_repo(session["repo"]))
+                            or not hmac.compare_digest(other.token_sha256, visible["credential_hash"])):
+                        if self.store.coordination_mail_existing(principal.id, client_ref) is None:
+                            return self._json(404, {"error": "recipient unavailable"})
+                    recipient_key = f"s:{recipient_session}"
             outcome, message_id = self.store.coordination_mail_send(
                 session, recipient_key, message, priority, client_ref, thread_id, clock=self.coord_clock,
                 recipient_session=recipient_session, recipient_repo=recipient_repo)
@@ -1001,8 +1034,10 @@ class App(job_api.JobApiRoutes):
                 return self._json(429, {"error": "mailbox quota exceeded"})
             if outcome == "conflict":
                 return self._json(409, {"error": "clientRef already used"})
-            return self._json(201 if outcome == "created" else 200,
-                              {"messageId": message_id, "created": outcome == "created"})
+            reply = {"messageId": message_id, "created": outcome == "created"}
+            if recipient_key.startswith("p:") and "sessionId" in target:
+                reply["held"] = True  # the session is offline; its agent's next session reads it
+            return self._json(201 if outcome == "created" else 200, reply)
         if path == "/api/v1/coordination/inbox" and method == "GET":
             if not principal.allows("message"):
                 return self._json(403, {"error": "messaging not allowed"})
@@ -1059,7 +1094,17 @@ class App(job_api.JobApiRoutes):
                 other = coordination.principal(row["principal_id"])
                 return principal.allows("message") and (row["id"] in any_repo or bool(
                     session["repo"] and row["repo"] == session["repo"] and other.allows("message")))
-            return self._json(200, [{**self._coord_public(row), "mailable": mailable(row)} for row in visible])
+            listed = [{**self._coord_public(row), "mailable": mailable(row)} for row in visible]
+            if query and query.get("recent", [""])[0] == "1" and principal.allows("message"):
+                # vap-z4yi: sessions gone offline lately that mail can still be held for, newest first.
+                at = self.coord_clock()
+                sender_any_repo = bool(self._coord_any_repo([session]))
+                live_ids = {row["id"] for row in rows}
+                offline = [row for row in self.store.coordination_offline(at=at, since=at - COORD_OFFLINE_SECONDS)
+                           if row["id"] not in live_ids and self._coord_offline_key(session, row, sender_any_repo)]
+                listed += [{**self._coord_public(row), "mailable": True, "online": False,
+                            "offlineSince": row["ended_at"] or row["expires_at"]} for row in offline[:200]]
+            return self._json(200, listed)
         match = re.fullmatch(r"/api/v1/coordination/sessions/(cs-[0-9a-f]+)/heartbeat", path)
         if method == "POST" and match:
             if match.group(1) != session["id"]:

@@ -510,13 +510,59 @@ class PresenceTests(unittest.TestCase):
                                    target["sessionToken"])[0], 200)
         self.assertEqual(self.call("POST", path, sender["sessionToken"], payload),
                          (200, {"messageId": first["messageId"], "created": False}))
-        self.assertEqual(self.call("POST", path, sender["sessionToken"],
-                                   {**payload, "clientRef": "new-after-disconnect"})[0], 404)
+        # vap-z4yi: new mail to the disconnected session waits for its agent's next session here.
+        status, held = self.call("POST", path, sender["sessionToken"], {**payload, "clientRef": "new-after-disconnect"})
+        self.assertEqual((status, held["held"]), (201, True))
         self.now[0] += 30 * 86400 + 1
         self.store.coordination_mail_prune(clock=self.app.coord_clock)
         with sqlite3.connect(self.store.path) as db:
             self.assertIsNone(db.execute("SELECT body FROM coordination_mail WHERE id = ?",
                                          (first["messageId"],)).fetchone()[0])
+
+    def test_mail_to_an_offline_session_waits_for_that_agent_in_that_repository(self):
+        """vap-z4yi: an offline session's mail goes to its agent's mailbox in that repository."""
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+        )))
+        self.app.cfg = self.cfg
+        _, sender = self.register("writer")
+        _, target = self.register("reader", token=PEER_TOKEN)
+        _, elsewhere = self.register("reader-2", token=PEER_TOKEN, repo="yalt/other")
+        path = "/api/v1/coordination/messages"
+        self.assertEqual(self.call("DELETE", f'/api/v1/coordination/sessions/{target["sessionId"]}',
+                                   target["sessionToken"])[0], 200)
+        self.assertEqual(self.call("DELETE", f'/api/v1/coordination/sessions/{elsewhere["sessionId"]}',
+                                   elsewhere["sessionToken"])[0], 200)
+        roster = self.call("GET", "/api/v1/coordination/agents?recent=1", sender["sessionToken"])[1]
+        self.assertEqual([(a["sessionId"], a.get("online", True)) for a in roster],
+                         [(sender["sessionId"], True), (target["sessionId"], False)])
+        self.assertEqual(len(self.call("GET", "/api/v1/coordination/agents", sender["sessionToken"])[1]), 1)
+        payload = {"to": {"sessionId": target["sessionId"]}, "body": "for when you are back", "clientRef": "r1"}
+        status, held = self.call("POST", path, sender["sessionToken"], payload)
+        self.assertEqual((status, held["held"]), (201, True))
+        self.assertEqual(self.call("POST", path, sender["sessionToken"], payload)[1],
+                         {"messageId": held["messageId"], "created": False, "held": True})
+        # Another repository's session is not held for, and an old one has aged out.
+        self.assertEqual(self.call("POST", path, sender["sessionToken"],
+                                   {**payload, "to": {"sessionId": elsewhere["sessionId"]}, "clientRef": "r2"})[0], 404)
+        _, back = self.register("reader-3", token=PEER_TOKEN)
+        inbox = self.call("GET", "/api/v1/coordination/inbox", back["sessionToken"])[1]["messages"]
+        self.assertEqual([m["body"] for m in inbox], ["for when you are back"])
+        self.assertEqual(self.call("DELETE", f'/api/v1/coordination/sessions/{back["sessionId"]}',
+                                   back["sessionToken"])[0], 200)
+        self.now[0] += server.COORD_OFFLINE_SECONDS + 1
+        self.call("POST", f'/api/v1/coordination/sessions/{sender["sessionId"]}/heartbeat',
+                  sender["sessionToken"], {"status": "idle"})
+        old_sender = sender["sessionId"]
+        _, sender = self.register("writer")
+        self.assertEqual(self.call("POST", path, sender["sessionToken"],
+                                   {**payload, "to": {"sessionId": back["sessionId"]}, "clientRef": "r3"})[0], 404)
+        roster = self.call("GET", "/api/v1/coordination/agents?recent=1", sender["sessionToken"])[1]
+        # Only the writer's own previous session, which its reconnect just ended, is recent enough.
+        self.assertEqual([a["sessionId"] for a in roster], [sender["sessionId"], old_sender])
 
     def test_mailbox_repository_switch_revocation_and_cursor_bound(self):
         self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (

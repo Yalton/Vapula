@@ -673,3 +673,19 @@ test("no list is drawn when nothing waits for approval", async ({ page }) => {
   await expect(page.getByTestId("project-state")).toContainText("Running");
   await expect(page.getByTestId("pending-approval")).toHaveCount(0);
 });
+
+test("a bead under a blocked epic says what holds it", async ({ page }) => {
+  // vap-aab2: bd ready keeps work under a blocked epic blocked; the box names the epic and its blocker.
+  const held = bead("w-1.4", "blocked", { blocked_by: ["w-0"], blocked_via: "w-1" });
+  const own = bead("w-1.5", "blocked", { blocked_by: ["w-1.4"], blocked_via: null });
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok", view: { ...VIEW, beads: [...VIEW.beads, held, own] },
+    enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [] } }));
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const lane = page.getByTestId("epic-lane");
+  await expect(lane.locator('[data-bead-id="w-1.4"]')).toContainText("blocked: w-1 waits on w-0");
+  await expect(lane.locator('[data-bead-id="w-1.5"]')).toContainText("blocked by w-1.4");
+});
