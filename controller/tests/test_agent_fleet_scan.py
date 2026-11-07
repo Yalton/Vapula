@@ -234,6 +234,7 @@ class DiscoveryIntakeTests(unittest.TestCase):
             path = Path(tmp) / scan.DISCOVERIES_FILE
             path.write_text(json.dumps([row, row]))
             with patch.object(scan, "gitea") as gitea, \
+                    patch.object(scan.server_beads, "handoff_mark", return_value=None), \
                     patch.object(scan.server_beads, "file_child", side_effect=["vap-1.1", None]) as child:
                 self.assertEqual(scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1")),
                                  ["vap-1.1"])
@@ -246,10 +247,30 @@ class DiscoveryIntakeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / scan.DISCOVERIES_FILE
             path.write_text(json.dumps([{"title": "Fix it"}]))
-            with patch.object(scan.server_beads, "file_child", side_effect=scan.server_beads.Unreachable("down")), \
+            with patch.object(scan.server_beads, "handoff_mark", return_value=None), \
+                    patch.object(scan.server_beads, "file_child", side_effect=scan.server_beads.Unreachable("down")), \
                     self.assertRaises(scan.server_beads.Unreachable):
                 scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1"))
             self.assertTrue(path.exists())
+            # The pin lookup fails the same way: the file stays for the next scan.
+            with patch.object(scan.server_beads, "handoff_mark", side_effect=scan.server_beads.Unreachable("down")), \
+                    patch.object(scan.server_beads, "file_child") as child, \
+                    self.assertRaises(scan.server_beads.Unreachable):
+                scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1"))
+            child.assert_not_called()
+            self.assertTrue(path.exists())
+
+    def test_a_discovery_under_a_pinned_epic_takes_the_pinned_agents_tier(self):
+        """vap-3egc: a worker under an epic pinned to codex filed a "local" discovery."""
+        row = {"title": "Fix it", "body": "", "tier": "local"}
+        for mark, tier in ((("agent", "codex"), "frontier"), (("agent", "local"), "local"),
+                           (("agent", "gone"), "local"), (("team", "crew"), "local")):
+            with self.subTest(mark=mark), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / scan.DISCOVERIES_FILE).write_text(json.dumps([row]))
+                with patch.object(scan.server_beads, "handoff_mark", return_value=mark), \
+                        patch.object(scan.server_beads, "file_child", return_value="vap-1.1") as child:
+                    scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1"))
+                self.assertEqual(child.call_args.kwargs["labels"], [f"tier:{tier}"])
 
     def test_bead_worker_prompt_says_discoveries_become_beads(self):
         self.assertIn("child bead", scan.BEAD_WORKER_PROMPT)
@@ -1403,6 +1424,16 @@ class CrossRepoBlockerDispatchTests(unittest.TestCase):
             self.assertTrue(scan.advance_retained_tier(bead, "token"))
         set_labels.assert_called_once_with("fleet-1", [scan.sync.WAITING_LABEL, "x", "tier:frontier"])
 
+
+    def test_a_pinned_retained_repair_goes_stuck_instead_of_changing_tier(self):
+        bead = {"id": "fleet-1", "labels": ["tier:local", "agent:local"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_local": scan.MAX_ATTEMPTS_PER_TIER}}
+        with patch.object(scan, "project_settings", return_value={"ladder": ["local", "frontier"]}), \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            self.assertTrue(scan.advance_retained_tier(bead, "token"))
+        set_labels.assert_not_called()
+        self.assertTrue(stuck.call_args.args[2].startswith("local exhausted after 2 attempts"))
 
     def test_an_exhausted_repair_keeps_the_install_error_past_a_pip_version_list(self):
         versions = ", ".join(f"4.{minor}.0" for minor in range(300))

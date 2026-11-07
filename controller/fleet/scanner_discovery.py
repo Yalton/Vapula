@@ -37,10 +37,16 @@ def discovery_refusal(bead):
     return None
 
 
-def ingest_discoveries(workspace, repo, token, source=None, refuse=None, *, gitea):
+def ingest_discoveries(workspace, repo, token, source=None, refuse=None, *, gitea, agent_tier=None):
     """File a worker's credential-free JSON file as labeled Gitea issues, or,
     for a run of a repo bead (*source* is (database, bead id)), as child beads
     of that bead on the beads server.
+
+    A child inherits its parent's agent pin through the parent chain, so its
+    tier label is the pinned agent's (*agent_tier*(agent id)), not the one the
+    worker asked for (vap-3egc): a worker under an epic pinned to a frontier
+    agent that files a "local" discovery must not leave a tier:local label that
+    any later reader takes for where the work runs.
 
     With *refuse* (a reason), the file is discarded unread: it must neither
     reach Gitea nor be left in the candidate where it could be committed.
@@ -82,11 +88,13 @@ def ingest_discoveries(workspace, repo, token, source=None, refuse=None, *, gite
             raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
         normalized.append({"title": title, "body": body.strip(), "tier": tier})
     if source:
+        mark = server_beads.handoff_mark(*source) if normalized else None
+        pinned = agent_tier(mark[1]) if mark and mark[0] == "agent" and agent_tier else None
         created = []
         for row in normalized:
             ref = "fleet-discovery:" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
             child = server_beads.file_child(*source, row["title"], row["body"],
-                                            labels=[f"tier:{row['tier']}"], ref=ref)
+                                            labels=[f"tier:{pinned or row['tier']}"], ref=ref)
             if child:
                 created.append(child)
         path.unlink()

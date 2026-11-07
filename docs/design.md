@@ -756,7 +756,11 @@ window is spent. Failure is a better signal than a prediction, and it is free
 to collect.
 
 A bead pinned to one agent (`agent:<id>`, or a direct task) never moves to
-another tier's agent; it goes stuck on that agent instead.
+another tier's agent; it goes stuck on that agent instead. That holds for a
+retained candidate's repairs too. A child bead a worker files as a discovery
+inherits its epic's pin through the parent chain. Its `tier:` label is the
+pinned agent's tier, not the tier the worker asked for, so the label never
+suggests another tier.
 
 ## Failure handling
 
