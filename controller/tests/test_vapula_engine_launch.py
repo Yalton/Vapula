@@ -924,12 +924,74 @@ class AntigravityDirectTests(unittest.TestCase):
              patch("fleet.isolation.reclaim_candidate"):
             self.eng.step(self.store.thread(tid))
 
-    def test_messages_wait_for_a_follow_up(self):
+    def test_messages_wait_for_the_turn(self):
         tid, _ = self.running()
         self.store.add_message(tid, "also add docs")
         self.tick(tid, None)
         self.assertEqual(self.store.thread(tid)["reason"], engine.ANTIGRAVITY_QUEUED)
         self.assertEqual(len(self.store.pending_messages(tid)), 1)
+
+    def resume_tick(self, tid, conversation="c0nv-1", start=None):
+        from fleet import antigravity_worker
+        with patch.object(antigravity_worker, "conversation_id", return_value=conversation), \
+                patch.object(antigravity_worker, "start", side_effect=start) as started, \
+                patch("fleet.launch.stop_and_revoke") as revoke:
+            self.tick(tid, "FINISHED")
+        return started, revoke
+
+    def test_a_finished_turn_resumes_the_same_conversation_with_the_messages(self):
+        from fleet import antigravity_worker
+        tid, aid = self.running()
+        state = antigravity_worker.state_dir(self.root / "ws")
+        state.mkdir()
+        self.store.update_attempt(aid, model="gemini-4-argon", agent="gemini")
+        self.store.add_message(tid, "also add docs")
+        started, revoke = self.resume_tick(tid)
+        # The agent id again, so the resumed turn keeps its remote MCP servers.
+        self.assertEqual(started.call_args.kwargs, {"name": self.NAME, "state": state, "resume": "c0nv-1",
+                                                    "model": "gemini-4-argon", "agent_id": "gemini"})
+        self.assertIn("also add docs", started.call_args.args[1])
+        revoke.assert_not_called()
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("running", ""))
+        self.assertEqual(self.store.messages(tid)[0]["attempt_id"], aid)
+        self.assertTrue(state.is_dir())  # the conversation stays for the turn after
+
+    def test_without_a_conversation_the_turn_publishes_and_messages_wait(self):
+        from fleet import antigravity_worker
+        for case, conversation, start in (("no id in the log", "", None),
+                                          ("start failed", "c0nv-1", RuntimeError("docker run failed"))):
+            with self.subTest(case):
+                tid, aid = self.running() if case == "no id in the log" else self.running_again()
+                state = antigravity_worker.state_dir(self.root / "ws")
+                state.mkdir(exist_ok=True)
+                self.store.add_message(tid, "also add docs")
+                self.resume_tick(tid, conversation, start)
+                self.assertEqual(self.store.thread(tid)["state"], "publishing")
+                self.assertEqual(len(self.store.pending_messages(tid)), 1)
+                self.assertFalse(state.exists())  # the stop drops the conversation
+
+    def running_again(self):
+        import shutil
+        shutil.rmtree(self.root / "ws", ignore_errors=True)
+        return self.running()
+
+    def test_no_message_publishes_and_drops_the_conversation(self):
+        from fleet import antigravity_worker
+        tid, _ = self.running()
+        state = antigravity_worker.state_dir(self.root / "ws")
+        state.mkdir()
+        started, _ = self.resume_tick(tid)
+        started.assert_not_called()
+        self.assertEqual(self.store.thread(tid)["state"], "publishing")
+        self.assertFalse(state.exists())
+
+    def test_a_writing_launch_keeps_a_conversation_directory(self):
+        from fleet import antigravity_worker
+        tid, start, _ = self.launch()
+        state = start.call_args.kwargs.get("state")
+        self.assertEqual(state, antigravity_worker.state_dir(start.call_args.args[0]))
+        self.assertTrue(state.is_dir())
 
     def test_an_expired_sign_in_stalls_for_the_owner(self):
         tid, aid = self.running()
