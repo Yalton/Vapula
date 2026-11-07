@@ -330,6 +330,14 @@ Vapula rejects gets `rejected: <reason>` in its slot and a controller alert,
 and the others are kept, so one bad report cannot hold back the rest scan
 after scan. The scanner trims its text fields to what Vapula accepts first.
 
+**A fleet merge is pinned to the checked commit and deletes the fleet branch
+(vap-lh3p).** The scanner reads a pull request's checks on its head sha, then
+merges with `head_commit_id` set to that sha, so Forgejo refuses the merge if
+anything was pushed after the checks were read. For every branch except
+Vapula's own `direct/` branches it also sends `delete_branch_after_merge`,
+because this host's repositories keep merged branches by default. It then
+looks the branch up, and the scan journal says so when it is still there.
+
 **How "merged after owner commits" is detected: the pull request's commits
 against every commit the fleet pushed.** The fleet auto-merges green pull
 requests itself, so who pressed merge says nothing. Author identity is not
