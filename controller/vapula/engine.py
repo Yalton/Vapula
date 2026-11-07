@@ -82,7 +82,7 @@ Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pendi
 VERIFYING = "verifying the candidate"
 MEASURING_BASELINE = "measuring the goal's baseline before iteration 1"
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
-ANTIGRAVITY_QUEUED = "message queued: Antigravity takes it as a follow-up when its turn ends"
+ANTIGRAVITY_QUEUED = "message queued: Antigravity takes it when its current turn ends"
 # An Antigravity attempt that ended on agy's expired sign-in: waiting will not help.
 ANTIGRAVITY_SIGN_IN = ("antigravity sign-in expired; the owner must sign in again "
                        "(controller/scripts/antigravity-login.sh login)")
@@ -1328,7 +1328,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         else:
             self._record_spend(attempt, launch.stop_and_revoke(attempt["container"]))
         self._grants.pop(attempt["container"], None)
-        if attempt["runtime"] == "claude-code":
+        if attempt["runtime"] in ("claude-code", "antigravity"):
             self._drop_claude_state(attempt)
 
     def _quiesce_attempt(self, attempt, states=None):
@@ -1354,14 +1354,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 stop = isolation.stop_worker if state else lambda _name: None
                 self._record_spend(attempt, launch.stop_and_revoke(name, stop=stop, require_revoke=True))
                 self._grants.pop(name, None)
-                if attempt["runtime"] == "claude-code":
+                if attempt["runtime"] in ("claude-code", "antigravity"):
                     self._drop_claude_state(attempt)
         self.store.update_attempt(attempt["id"], cleanup_done=1)
 
     def _drop_claude_state(self, attempt):
-        """Remove a stopped Claude Code attempt's session directory; never blocks the thread."""
-        from fleet import claude_worker
-        state = claude_worker.state_dir(attempt["workspace"])
+        """Remove a stopped Claude Code or agy attempt's session directory; never blocks the thread."""
+        from fleet import antigravity_worker, claude_worker
+        worker = antigravity_worker if attempt["runtime"] == "antigravity" else claude_worker
+        state = worker.state_dir(attempt["workspace"])
         try:
             if os.path.lexists(state):
                 if state.is_dir() and not state.is_symlink():
@@ -1873,11 +1874,14 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return worker
         options = {"read_only": True, "writable": tuple(writable)} if read_only else {}
         if resumable:
-            # Only a resumable Claude Code worker keeps a session directory for its next turn.
+            # Only a resumable Claude Code or agy worker keeps a session directory for its next turn.
             claude_state = None
             if provider == "claude":
                 from fleet import claude_worker
                 claude_state = claude_worker.ensure_state_dir(claude_worker.state_dir(workdir))
+            elif provider == "antigravity" and not read_only:
+                from fleet import antigravity_worker, claude_worker
+                claude_state = claude_worker.ensure_state_dir(antigravity_worker.state_dir(workdir))
             options["claude_state"] = claude_state
         options["engine"] = resolved
         if agent_id:
@@ -2062,7 +2066,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 self._wait(thread, CLAUDE_QUEUED)
             return True
         if attempt["runtime"] == "antigravity":
-            # Headless agy takes no input mid-turn either; its messages become a follow-up task.
+            # Headless agy takes no input mid-turn either: resume its conversation later.
             if self.store.pending_messages(thread["id"]):
                 self._wait(thread, ANTIGRAVITY_QUEUED)
             return True
@@ -2137,6 +2141,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if (status == "FINISHED" and attempt["runtime"] == "claude-code" and attempt["status"] != "FINISHED"
                 and self._resume_claude(thread, attempt)):
             return
+        if (status == "FINISHED" and attempt["runtime"] == "antigravity" and attempt["status"] != "FINISHED"
+                and self._resume_antigravity(thread, attempt)):
+            return
         # StopFailed propagates to step(): an unquiesced checkout is never imported.
         switched = self.finish_worker(
             thread, attempt, status,
@@ -2185,6 +2192,46 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                 state=state, resume=attempt["conversation"], **extra)
         except Exception as exc:  # noqa: BLE001 - publish the finished turn instead
             print(f"vapula: {thread['id']} could not resume Claude Code: {self._clean(exc)}",
+                  file=sys.stderr)
+            return False
+        for message in pending:
+            self.store.mark_delivered(message["id"], attempt["id"])
+        self.store.set_state(thread["id"], "running", "")
+        return True
+
+    def _resume_antigravity(self, thread, attempt):
+        """Run the owner's queued messages as the next turn of a finished agy conversation.
+
+        As for Claude Code (_resume_claude), but agy needs no grant: a fresh container
+        under the same name continues the conversation its log names, from the attempt's
+        state directory (antigravity_worker.state_dir). When the conversation id is not
+        in the log, or on any failure, the finished turn is published and the messages
+        stay pending, becoming a follow-up task as before.
+        """
+        from fleet import antigravity_worker
+        if self.store.coordination_help_reservation(thread["id"]):
+            return False
+        pending = self.store.pending_messages(thread["id"])
+        state = antigravity_worker.state_dir(attempt["workspace"])
+        if not pending or state.is_symlink() or not state.is_dir():
+            return False
+        try:
+            conversation = antigravity_worker.conversation_id(attempt["container"])
+        except Exception as exc:  # noqa: BLE001 - publish the finished turn instead
+            print(f"vapula: {thread['id']} could not read the agy conversation: {self._clean(exc)}",
+                  file=sys.stderr)
+            return False
+        if not conversation:
+            return False
+        self._cache_final_events(thread, attempt)
+        text = CLAUDE_FOLLOW_UP + "\n".join(f"- {m['text']}" for m in pending)
+        try:
+            isolation.stop_worker(attempt["container"])
+            extra = {"model": attempt["model"]} if attempt["model"] else {}
+            antigravity_worker.start(attempt["workspace"], text, name=attempt["container"], state=state,
+                                     resume=conversation, **extra)
+        except Exception as exc:  # noqa: BLE001 - publish the finished turn instead
+            print(f"vapula: {thread['id']} could not resume Antigravity: {self._clean(exc)}",
                   file=sys.stderr)
             return False
         for message in pending:

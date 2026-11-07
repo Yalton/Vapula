@@ -762,9 +762,18 @@ never printing the match. The worker's events are redacted
 Like local workers, it is charged 0 and bounded only by the iteration and time
 caps.
 
-**Not yet:** team and remote MCP servers are not given to `agy`, and owner
-messages become a follow-up task rather than resuming the conversation
-(`--conversation`).
+**Owner messages.** Headless `agy` takes no input mid-turn, so a message waits
+for the turn to end. The finished turn then continues the same conversation
+with `agy --conversation <id>`, as a Claude Code session resumes. A writing
+worker keeps its conversation in `<checkout>.agy-state` beside the checkout,
+mounted read-write: `conversations/` and `brain/` in the private home are
+links into it, while the sign-in stays in the tmpfs home and dies with the
+container. The id comes from the finished container's log, where every
+stream-json event carries it. When no id is there, or the new container cannot
+start, the turn publishes and the messages become a follow-up task, as before.
+The state directory is removed when the attempt stops.
+
+**Not yet:** team and remote MCP servers are not given to `agy`.
 
 **Pin.** The worker image installs the official 1.4.12 tarball named by
 Google's update manifest, checked by SHA-512, with
