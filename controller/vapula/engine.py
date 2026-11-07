@@ -2228,6 +2228,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         try:
             isolation.stop_worker(attempt["container"])
             extra = {"model": attempt["model"]} if attempt["model"] else {}
+            if attempt["agent"]:  # the agent's remote MCP servers, as its first turn had
+                extra["agent_id"] = attempt["agent"]
             antigravity_worker.start(attempt["workspace"], text, name=attempt["container"], state=state,
                                      resume=conversation, **extra)
         except Exception as exc:  # noqa: BLE001 - publish the finished turn instead

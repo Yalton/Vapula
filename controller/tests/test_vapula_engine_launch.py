@@ -944,11 +944,12 @@ class AntigravityDirectTests(unittest.TestCase):
         tid, aid = self.running()
         state = antigravity_worker.state_dir(self.root / "ws")
         state.mkdir()
-        self.store.update_attempt(aid, model="gemini-4-argon")
+        self.store.update_attempt(aid, model="gemini-4-argon", agent="gemini")
         self.store.add_message(tid, "also add docs")
         started, revoke = self.resume_tick(tid)
+        # The agent id again, so the resumed turn keeps its remote MCP servers.
         self.assertEqual(started.call_args.kwargs, {"name": self.NAME, "state": state, "resume": "c0nv-1",
-                                                    "model": "gemini-4-argon"})
+                                                    "model": "gemini-4-argon", "agent_id": "gemini"})
         self.assertIn("also add docs", started.call_args.args[1])
         revoke.assert_not_called()
         thread = self.store.thread(tid)
