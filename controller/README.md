@@ -612,7 +612,10 @@ preserves paused scanner/watchdog timers and can defer a broker or Vapula
 restart while workers still hold sessions; a `deploy PARTIAL` result is not a
 fully active upgrade. Follow the printed pending-restart instruction only
 after the live workers settle, then confirm `DEPLOYED.json` reports the new
-active commit and the user units are healthy. Do not use `--force` to skip a
+active commit and the user units are healthy. When only `fleet-broker.service`
+was pending and you restarted it by hand, rerun `bash controller/deploy.sh` from
+the same or a newer commit, without `--force`: it sees the broker's new
+InvocationID and records the deploy active. Do not use `--force` to skip a
 stamp mismatch without comparing the running host's files with the checkout.
 
 Back up before upgrade and regularly thereafter. Stop the scanner/watchdog

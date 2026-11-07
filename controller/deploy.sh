@@ -118,8 +118,18 @@ installed=no
 if [ "$first_install" = yes ] && [ -z "$stamp" ]; then
   installed="$(ssh "$HOST" "if [ -e ${DEST} ]; then echo yes; else echo no; fi")"
 fi
+# A partial deploy waiting only on a broker restart may be finished by a plain
+# rerun once the broker has restarted (its InvocationID changed): the broker
+# step below then records the deploy active, or marks the restart pending again
+# when the broker it would install differs from the one that restarted.
+preflight_broker_invocation=""
+if [ -n "$stamp" ]; then
+  preflight_broker_invocation="$(ssh "$HOST" "systemctl --user show -p InvocationID --value fleet-broker.service" \
+    2>/dev/null)" || preflight_broker_invocation=""
+fi
 refusal="$(STAMP="$stamp" HEAD_SHA="$head" LOCAL_DIRTY="$local_dirty" SRC="$SRC" TARGET_HOST="$HOST" \
-  FIRST_INSTALL="$first_install" INSTALLED="$installed" python3 - <<'PY'
+  FIRST_INSTALL="$first_install" INSTALLED="$installed" BROKER_INVOCATION="$preflight_broker_invocation" \
+  python3 - <<'PY'
 import json, os, subprocess
 stamp, head, src = os.environ["STAMP"].strip(), os.environ["HEAD_SHA"], os.environ["SRC"]
 first = os.environ["FIRST_INSTALL"] == "yes"
@@ -145,10 +155,19 @@ else:
         status = deployed.get("status")
         staged_commit = deployed.get("staged", {}).get("commit")
         pending = deployed.get("pending_restarts", [])
-    except (ValueError, KeyError, TypeError):
+        stamped_invocation = deployed.get("broker_invocation")
+    except (ValueError, KeyError, TypeError, AttributeError):
         print(f"{host}'s deploy stamp is unreadable; check what it runs, then rerun with --force")
     else:
-        if status == "partial" and pending:
+        invocation = os.environ.get("BROKER_INVOCATION", "").strip()
+        broker_restarted = (
+            status == "partial" and pending == ["fleet-broker.service"]
+            and isinstance(stamped_invocation, str) and stamped_invocation
+            and invocation and invocation != stamped_invocation
+            and isinstance(staged_commit, str) and staged_commit
+            and subprocess.run(["git", "-C", src, "merge-base", "--is-ancestor", staged_commit, head],
+                               capture_output=True).returncode == 0)
+        if status == "partial" and pending and not broker_restarted:
             print(f"{host} has a partial deploy pending restart for {', '.join(pending)} "
                   f"(running {commit[:12]}, staged {str(staged_commit)[:12]}); finish the restart or rerun with --force")
         elif dirty:
