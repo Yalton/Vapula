@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fleet import repo_moved
@@ -113,15 +116,33 @@ class RepoMovedTests(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT repo FROM threads WHERE id = 't-1'").fetchone(), (OLD,))
 
-    def test_a_file_conflict_lists_in_a_dry_run_and_refuses_apply_whole(self):
+    def test_a_file_conflict_lists_in_a_dry_run_and_refuses_both_modes_whole(self):
         (self.beads_root / "agents-WatchTower").mkdir()
-        _, lines = self.run_it(apply=False)
+        lines = []
+        with self.assertRaisesRegex(repo_moved.Refused, "1 conflict.*nothing was changed"):
+            repo_moved.run(OLD, NEW, apply=False, paths=self.paths, out=lines.append)
         self.assertTrue(any(line.startswith("conflict: Beads memory workspace") for line in lines), lines)
+        self.assertTrue(any(line.startswith("would update Vapula's database") for line in lines), lines)
+        self.assertTrue((self.beads_root / "yalt-watchtower").is_dir())
         with self.assertRaisesRegex(repo_moved.Refused, "nothing was changed"):
             self.run_it(apply=True)
         self.assertTrue((self.state / "maintenance" / f"{sha(OLD)}.json").is_file())  # nothing else moved
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT repo FROM threads WHERE id = 't-1'").fetchone(), (OLD,))
+
+    def test_a_dry_run_exits_2_on_a_review_mining_clash(self):
+        """vap-l2f3: a script gating --apply on a clean dry run must see a state-file clash."""
+        (self.state / "review-mining.json").write_text(json.dumps({"repos": {OLD: {"next": 5}, NEW: {"next": 9}}}))
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(repo_moved, "default_paths", return_value=self.paths), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(repo_moved.main([OLD, NEW]), 2)
+        self.assertIn(f"conflict: the review-mining schedule in {self.state / 'review-mining.json'}: "
+                      f"both {OLD} and {NEW} are there", out.getvalue())
+        self.assertIn("would move maintenance state", out.getvalue())
+        self.assertIn("refused: 1 conflict(s)", err.getvalue())
+        self.assertEqual(json.loads((self.state / "review-mining.json").read_text())["repos"],
+                         {OLD: {"next": 5}, NEW: {"next": 9}})
 
     def test_live_work_under_the_old_name_is_refused(self):
         self.queue = [{"id": "fleet-1", "status": "open", "external_ref": f"gitea-{OLD}#4", "metadata": {}}]

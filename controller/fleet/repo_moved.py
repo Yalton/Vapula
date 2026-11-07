@@ -7,8 +7,9 @@ Without --apply it only lists what it would change (the database part is tried a
 back, so a clash shows up here too). It holds the scanner's lock for the whole run, so no scan
 starts meanwhile. It refuses while the fleet's queue or Vapula still has live work under the
 old name, since queued work dispatches by the name it was queued under, and it refuses
---apply when anything would clash with state already kept under the new name: then nothing
-is changed.
+when anything would clash with state already kept under the new name: then nothing is
+changed. A dry run still lists every planned change before it refuses, so its exit status
+(2 on a refusal) tells a script whether --apply would go through.
 
 What it moves (vap-bhwi), each only when it is there:
 - every `repo` column and every name in a `*_json` list or object key in Vapula's database;
@@ -278,6 +279,11 @@ def build_plan(old, new, paths):
     return plan, conflicts
 
 
+def _conflict_refusal(conflicts):
+    return (f"{len(conflicts)} conflict(s) with state already under the new name, listed above; "
+            "remove the stale entries (usually the old name's) and run again; nothing was changed")
+
+
 def run(old, new, apply=False, paths=None, out=print):
     """Move *old*'s state to *new*; returns the number of changes made (or planned).
     Raises Refused, having changed nothing, when it cannot be done whole."""
@@ -312,7 +318,7 @@ def run(old, new, apply=False, paths=None, out=print):
         for conflict in conflicts:
             out(f"conflict: {conflict}")
         if conflicts and apply:
-            raise Refused("resolve the conflicts above first; nothing was changed")
+            raise Refused(_conflict_refusal(conflicts))
         steps = []
         if changed:
             steps.append(("update Vapula's database: " + ", ".join(f"{t}.{c} ({n})" for t, c, n in changed),
@@ -321,13 +327,15 @@ def run(old, new, apply=False, paths=None, out=print):
             steps.append((f"point {len(queue_rewrites)} finished fleet queue beads at {new}",
                           lambda: [paths["queue_write"](*rewrite) for rewrite in queue_rewrites]))
         steps += plan
-        if not steps:
+        if not steps and not conflicts:
             out(f"nothing stored under {old}")
             return 0
         for description, action in steps:  # the database first: if it clashes, nothing else moved
             out(("" if apply else "would ") + description)
             if apply:
                 action()
+        if conflicts:  # only a dry run gets here: it listed the plan, and now fails like --apply would
+            raise Refused(_conflict_refusal(conflicts))
         out("done; start Vapula again" if apply else "dry run: nothing changed; run again with --apply")
         return len(steps)
 
