@@ -499,6 +499,8 @@ def pin_bead(database, bead_id, agent_id):
     team, or held. Its other agent: labels are replaced; the rest of its epic is untouched.
     A bead the fleet gave up on (fleet:failed) is tried again: its fleet:failed and human
     labels come off with the same write, and the fleet's next scan claims it afresh.
+    A bead that only waits on the owner (human, no fleet:failed) given to an agent trades
+    human for fleet:ask: its run first asks the owner what it needs (vap-kwlc).
     Returns (the agent id its own pin named before or None, whether it is retried)."""
     run, read = server_beads.attached(database)
     record = _first(read(["show", bead_id]))
@@ -521,6 +523,10 @@ def pin_bead(database, bead_id, agent_id):
     retried = server_beads.FAILED_LABEL in labels
     if retried:
         others += [label for label in (server_beads.FAILED_LABEL, server_beads.HUMAN_LABEL) if label in labels]
+    elif pin and server_beads.HUMAN_LABEL in labels:
+        others.append(server_beads.HUMAN_LABEL)
+        if server_beads.ASK_LABEL not in labels:
+            add.append(server_beads.ASK_LABEL)
     _update(run, bead_id, add, others)
     # A failed bead could not be claimed before this write; any claim after it is the retry.
     if (add or others) and not retried:
