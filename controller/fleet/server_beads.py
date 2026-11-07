@@ -608,6 +608,19 @@ def file_child(database, parent, title, body, *, labels, ref):
                           "--stdin", "--allow-empty-description", "--silent"],
                actor=ACTOR, stdin=body).strip()
 
+def file_dependent_child(database, parent, after, title, body, *, labels, ref):
+    """File a child of *parent* that waits for *after* to close, once per *ref*; its id.
+
+    A retry after a partial write finds the child by *ref* and adds the
+    dependency if it is still missing, so neither half is lost or doubled.
+    """
+    found = run_json(database, ["list", "--all", "--external-ref", ref, "--limit", "1"])
+    child = found[0]["id"] if found else file_child(database, parent, title, body, labels=labels, ref=ref)
+    if after != parent and after not in blockers_of(show(database, child) or {}):
+        run(database, ["dep", "add", child, after], actor=ACTOR)
+    return child
+
+
 def add_labels(database, bead_id, labels):
     run(database, ["label", "add", bead_id, ",".join(labels)], actor=ACTOR)
 

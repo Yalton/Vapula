@@ -10667,6 +10667,72 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                 self.assertEqual(api.call_count, 2)
                 self.assertEqual(metadata["phase"], scan.PHASE_AWAITING_CI)
 
+    def _final_verdict(self, verdict, row, *, filed=None, **metadata):
+        """Advance a repo bead whose second review is in; returns (metadata, file_dependent_child mock)."""
+        metadata = {"repo": "o/r", "issue_title": "Edit course units", "phase": scan.PHASE_PUBLICATION_REVIEW,
+                    "review_state": "verdict", "review_round": 2, "review_repair_used": "yes",
+                    "review_workspace": "/w", "review_commit": "0fdb6222de8f983ad373fd28818307ac8837fb13",
+                    "review_tier": "local", "review_verdict": json.dumps(verdict),
+                    "source_bead": "Allstotle-avs.5", "source_database": "Allstotle", **metadata}
+        bead = {"id": "fleet-5", "status": "in_progress", "labels": ["tier:frontier", "agent:codex"],
+                "metadata": metadata}
+        with patch.object(scan.beads, "set_metadata", side_effect=lambda _id, **f: metadata.update(f)), \
+                patch.object(scan.server_beads, "show", return_value=row), \
+                patch.object(scan.server_beads, "file_dependent_child",
+                             side_effect=filed or (lambda *a, **k: "Allstotle-avs.9")) as child, \
+                patch.object(scan, "ticket_agent_for_tier", return_value=None), \
+                patch("builtins.print"):
+            scan.advance_publication_review(bead, "token")
+        return metadata, child
+
+    def test_final_changes_findings_are_filed_as_a_follow_up_before_publication(self):
+        """vap-sz2u: avs.5 published with findings in its PR body and merged with no bead for them."""
+        verdict = {"verdict": "changes", "risk": "medium",
+                   "notes": ["Walk through the editor by hand", "internal/course/course.go:731: no sources"]}
+        metadata, child = self._final_verdict(verdict, {"id": "Allstotle-avs.5", "parent": "Allstotle-avs"})
+        self.assertEqual(metadata["review_state"], "approved")
+        self.assertEqual(metadata["review_followup_commit"], metadata["review_commit"])
+        args, kwargs = child.call_args
+        self.assertEqual(args[:3], ("Allstotle", "Allstotle-avs", "Allstotle-avs.5"))
+        self.assertEqual(args[3], "Resolve review findings: Edit course units")
+        self.assertIn("1. Walk through the editor by hand", args[4])
+        self.assertIn("2. internal/course/course.go:731: no sources", args[4])
+        self.assertEqual(kwargs, {"labels": ["tier:frontier"],
+                                  "ref": "fleet-review-followup-Allstotle-avs.5-0fdb6222"})
+
+        # Filed once per reviewed commit: a repeated verdict pass files nothing more.
+        again, child = self._final_verdict(verdict, {"id": "Allstotle-avs.5"},
+                                           review_followup_commit=metadata["review_commit"])
+        child.assert_not_called()
+        self.assertEqual(again["review_state"], "approved")
+
+    def test_a_bead_with_no_epic_gets_its_follow_up_as_a_child(self):
+        verdict = {"verdict": "changes", "risk": "low", "notes": ["a.py:1: fix"]}
+        _, child = self._final_verdict(verdict, {"id": "Allstotle-avs.5", "parent": ""})
+        self.assertEqual(child.call_args.args[1:3], ("Allstotle-avs.5", "Allstotle-avs.5"))
+
+    def test_publication_waits_while_the_follow_up_cannot_be_filed(self):
+        verdict = {"verdict": "changes", "notes": ["a.py:1: fix"]}
+        metadata, _ = self._final_verdict(verdict, {"id": "Allstotle-avs.5", "parent": "Allstotle-avs"},
+                                          filed=scan.server_beads.Unreachable("down"))
+        self.assertEqual(metadata["review_state"], "verdict")
+        self.assertNotIn("review_followup_commit", metadata)
+        metadata, child = self._final_verdict(verdict, None)
+        child.assert_not_called()
+        self.assertEqual(metadata["review_state"], "verdict")
+
+    def test_no_follow_up_for_an_approval_a_follow_up_or_a_gitea_issue(self):
+        changes = {"verdict": "changes", "risk": "low", "notes": ["a.py:1: fix"]}
+        cases = {"approved": ({"verdict": "approve", "risk": "low", "notes": ["nit"]}, {"id": "Allstotle-avs.5"}, {}),
+                 "a follow-up's findings": (changes, {"id": "Allstotle-avs.9", "external_ref":
+                                                      "fleet-review-followup-Allstotle-avs.5-0fdb6222"}, {}),
+                 "a Gitea issue run": (changes, None, {"source_bead": "", "source_database": "", "issue": 7})}
+        for name, (verdict, row, extra) in cases.items():
+            with self.subTest(name):
+                metadata, child = self._final_verdict(verdict, row, **extra)
+                child.assert_not_called()
+                self.assertEqual(metadata["review_state"], "approved")
+
     def test_changes_verdict_repairs_and_reviews_new_commit_before_publish(self):
         with tempfile.TemporaryDirectory() as directory:
             trusted = Path(directory) / "candidate"
