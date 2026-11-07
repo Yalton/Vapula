@@ -46,6 +46,7 @@ from pathlib import Path
 from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 from fleet import bug_outcome
+from fleet import ci_logs
 from vapula import capacity, publication_review, review, worker_events
 from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
 
@@ -367,6 +368,17 @@ def beads_workspace(repo):
 
 def gitea(path, token, method="GET", payload=None):
     return _request(f"{_gitea_base()}/api/v1{path}", token, method, payload)
+
+
+def gitea_text(path, token, limit=4 * 1024 * 1024):
+    """A plain-text Forgejo API response (a job log), at most *limit* bytes from its end."""
+    req = urllib.request.Request(f"{_gitea_base()}/api/v1{path}")
+    req.add_header("Authorization", f"token {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read()[-limit:].decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        raise GiteaHTTPError(f"GET {path} -> {exc.code}: {exc.read().decode()[:300]}", exc.code) from exc
 
 
 from fleet.scanner_discovery import (DISCOVERY_MARKER, MAINTENANCE_DISCOVERY_RULE,
@@ -5084,7 +5096,7 @@ def dispatch_safely(token, bot, max_spawn, dry_run, used=None):
 # What a bead worked before must forget to be worked again from the start.
 FRESH_ATTEMPT_FIELDS = {
     "learned": "", "completion_pr": "", "conflict_attempts": 0, "merge_conflict_sha": "",
-    "recovery_result": "", "stuck_reason": "", "conflict_finalize_failures": 0,
+    "recovery_result": "", "stuck_reason": "", "ci_failure_log": "", "ci_log_unavailable": "", "conflict_finalize_failures": 0,
     "verify_infra_failures": 0, "candidate_commit": "", "publication_state": "",
     "merge_commit_sha": "", "bead_needs_owner": "", "needs_owner_question": "", "needs_owner_kept": "",
     "issue_assumptions": "", "bead_wip_cleaned": "", "bead_branches_cleaned": "", **HELD_FIELDS,
@@ -6808,6 +6820,15 @@ def queue_retained_repair(bead, token, reason, **fields):
     advance_retained_tier(updated, token)
 
 
+def retained_ci_log(metadata):
+    """The CI failure lines a retained CI repair started from, for its next repair prompt."""
+    if metadata.get("ci_failure_log"):
+        return f"The pull request's CI failed with (controller-read log lines):\n{metadata['ci_failure_log']}\n"
+    if metadata.get("ci_log_unavailable"):
+        return f"The CI job logs could not be read ({metadata['ci_log_unavailable']}); reproduce the failure locally.\n"
+    return ""
+
+
 def advance_retained_tier(bead, token):
     """Replay an interrupted promotion before launching another repair."""
     metadata = bead.get("metadata") or {}
@@ -6823,6 +6844,8 @@ def advance_retained_tier(bead, token):
         print(f"  {work_name(metadata)}: retained repair escalated {tier} -> {promoted}")
     else:
         reason = metadata.get("recovery_result") or "verification failed"
+        if metadata.get("ci_log_unavailable"):
+            reason += f" (the CI failure log could not be read: {metadata['ci_log_unavailable']})"
         mark_repair_stuck(bead, token, f"{tier} exhausted after {attempts} attempts: {failure_excerpt(reason, 1000)}")
     return True
 
@@ -8264,7 +8287,7 @@ Original issue: {issue.get('title', metadata.get('issue_title', ''))}
 Work only in /workspace; do not clone, commit, push, alter remotes, or open a PR.
 Controller verification failed with:
 {metadata.get('recovery_result', '')[-2000:]}
-Fix the verification defect AND satisfy the original issue requirements, then run: {settings['verify_command']}
+{retained_ci_log(metadata)}Fix the verification defect AND satisfy the original issue requirements, then run: {settings['verify_command']}
 Report the result. The controller will verify and publish the existing candidate."""
     # Resolve frontier exactly as spawn does: a worker launches as one provider.
     logical_tier = current_tier(bead)
@@ -8366,6 +8389,8 @@ Branch: {branch}
 Failing checks: {checks}
 Job logs: {urls}
 
+{failure_log}
+
 Hard rules:
 - Never push, commit, open a PR, or change the git remote.
 - Preserve test assertions and coverage. You may repair a test fixture or
@@ -8378,7 +8403,7 @@ Hard rules:
 Steps:
 
 1. cd {workdir}; it is already checked out at {branch}. Do not delete it.
-2. Find out why CI failed from the supplied checks/logs, or reproduce it locally.
+2. Find out why CI failed from the log excerpt above, or reproduce it locally.
 5. Fix the cause. If the failure is not caused by this branch — for example the same failure exists on {base} — do not invent a fix. Say so in a comment on the pull request and finish.
 6. Re-run the verifier and report the exact result. The controller will independently verify, commit, and push a passing candidate.
 7. Write `.fleet-evidence/evidence.md` with the commands you ran and what you observed.
@@ -8461,6 +8486,7 @@ def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt
     if dry_run:
         print(f"    would spawn CI fix for {repo}#{number} on {branch} ({checks})")
         return None
+    failure_log, log_fields = ci_failure_log(repo, failed, token)
 
     # Resolve frontier once so the runtime and its broker grant agree.
     resolved_tier = launch_tier(bead, tier, used)
@@ -8473,12 +8499,38 @@ def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt
     prompt = CI_FIX_PROMPT.format(
         gitea=GITEA, host=GITEA.split("//", 1)[-1], repo=repo, number=number,
         work=work or f"pull request #{number}", branch=branch, base=base, checks=checks, urls=urls, workdir=ISOLATED_WORKDIR,
-        bot=bot, marker=CI_MARKER,
+        bot=bot, marker=CI_MARKER, failure_log=failure_log,
     )
     settings = project_settings(repo, token)
-    return (start_isolated(workdir, prompt, resolved_tier, settings,
-                           on_launch=on_launch, on_worker=on_worker, view=view, gitea_token=token, bead=bead),
-            workdir, starting_sha)
+    worker = start_isolated(workdir, prompt, resolved_tier, settings,
+                            on_launch=on_launch, on_worker=on_worker, view=view, gitea_token=token, bead=bead)
+    if bead is not None:
+        # After the launch: the worker's name is the first write a CI repair makes.
+        beads.set_metadata(bead["id"], **log_fields)
+        bead.setdefault("metadata", {}).update(log_fields)
+    return worker, workdir, starting_sha
+
+
+CI_LOG_NOTE = ("The job log links above need a Forgejo login you do not have; the controller read the "
+               "failing lines for you:")
+
+
+def ci_failure_log(repo, failed, token):
+    """(prompt section, mirror fields) for *failed* checks' failing log lines (vap-wk1z).
+
+    The fields keep the excerpt, or why there is none (ci_failure_log,
+    ci_log_unavailable), for the retained repair that follows and for the
+    hand-back note if the repair gives up.
+    """
+    excerpt, unavailable = ci_logs.failing_logs(
+        repo, failed, lambda path: gitea(path, token), lambda path: gitea_text(path, token))
+    excerpt = excerpt.replace(token, "[redacted]") if token and excerpt else excerpt
+    fields = {"ci_failure_log": excerpt[-ci_logs.EXCERPT_LIMIT:], "ci_log_unavailable": unavailable}
+    if excerpt:
+        return f"{CI_LOG_NOTE}\n```\n{excerpt}\n```", fields
+    print(f"  {repo}: CI failure log unavailable ({unavailable})", file=sys.stderr)
+    return (f"The controller could not read the CI job logs ({unavailable}). Reproduce the failure "
+            "locally: run the repository's own test command and the failing checks' steps."), fields
 
 
 def enrolled_repos():

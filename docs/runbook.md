@@ -664,6 +664,19 @@ from the bot still merges while its bead is stuck. An enrollment hold clears
 by itself once `.fleet.json` is fixed. The stall notice on the issue says
 which of these applies.
 
+#### What a CI repair is told about the failure
+
+A CI repair worker cannot open the job log links on its pull request: the
+repository is private and the worker has no Forgejo login. Before it starts,
+the scanner reads each failed job's log through the Actions API
+(`/actions/runs` maps the status link's run number to the run id, then
+`/actions/runs/<id>/jobs` and `/actions/jobs/<id>/logs`). It puts the failing
+lines and the end of each log into the prompt (`fleet/ci_logs.py`), and keeps
+them on the mirror as `ci_failure_log` for the retained repair that may
+follow. When a log cannot be read, the prompt says why and asks the worker to
+reproduce the failure locally; the reason is kept as `ci_log_unavailable` and
+added to the hand-back note if the repair gives up.
+
 #### A repo bead given up after a failed conflict resolution
 
 When a conflict worker's resolution fails verification on a repo bead, the
