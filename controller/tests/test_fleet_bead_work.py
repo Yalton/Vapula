@@ -77,6 +77,18 @@ class TaskTextTests(unittest.TestCase):
                                       "design": "Use Y."})
         self.assertEqual(text, "Do X.\n\n## Acceptance criteria\n\nX works.\n\n## Design notes\n\nUse Y.")
 
+    def test_owner_answers_follow_the_description(self):
+        """vap-kwlc: the next run of a bead sees what the owner answered."""
+        answers = '[{"at": "2026-11-07T10:00:00+00:00", "text": "Use Postgres."}, {"text": " Keep v1. "}]'
+        text = bead_work.render_task({"description": "Do X.", "design": "Use Y.",
+                                      "metadata": {"fleet_owner_answers": answers}})
+        self.assertEqual(text, "Do X.\n\n## Owner answers\n\n2026-11-07T10:00:00+00:00:\nUse Postgres.\n\n"
+                               "Earlier:\nKeep v1.\n\n## Design notes\n\nUse Y.")
+        for broken in ("not json", "{}", '[1, {"at": "x"}]', ""):
+            with self.subTest(broken=broken):
+                self.assertEqual(bead_work.render_task({"description": "Do X.",
+                                                        "metadata": {"fleet_owner_answers": broken}}), "Do X.")
+
     def test_empty_fields_add_no_heading(self):
         self.assertEqual(bead_work.render_task({"description": "Do X.", "design": "  "}), "Do X.")
         self.assertEqual(bead_work.render_task({}), "")

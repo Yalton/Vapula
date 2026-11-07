@@ -647,6 +647,42 @@ class WaitingTests(ServerBeadsTestCase):
         self.assertEqual(fake.calls[-1][0][-4:], ["update", "vap-5", "--remove-label", "fleet:waiting"])
 
 
+class OwnerAnswerTests(unittest.TestCase):
+    """vap-kwlc: the owner's answer is kept on the bead, then the bead goes back to its agent."""
+
+    NOW = __import__("datetime").datetime(2026, 11, 7, 10, 0, tzinfo=__import__("datetime").timezone.utc)
+
+    def answer(self, row, text="Use Postgres."):
+        calls = []
+        with patch.object(server_beads, "show", return_value=row), \
+                patch.object(server_beads, "run", side_effect=lambda db, args, **kw: calls.append((args, kw))):
+            result = server_beads.add_owner_answer("vap", "vap-1", text, now=self.NOW)
+        return result, calls
+
+    def test_the_answer_is_kept_before_human_comes_off(self):
+        result, calls = self.answer({"id": "vap-1", "labels": ["human", "fleet:ask", "agent:local"], "metadata": {}})
+        self.assertEqual(result, [{"at": "2026-11-07T10:00:00+00:00", "text": "Use Postgres."}])
+        self.assertEqual([args for args, _ in calls], [
+            ["update", "vap-1", "--set-metadata", "fleet_owner_answers=" + json.dumps(result)],
+            ["note", "vap-1", "--stdin"],
+            ["update", "vap-1", "--remove-label", "human"]])
+        self.assertEqual(calls[1][1]["stdin"], "Owner answered:\nUse Postgres.")
+
+    def test_answers_accumulate_and_only_the_newest_are_kept(self):
+        old = [{"at": f"t{i}", "text": f"a{i}"} for i in range(server_beads.OWNER_ANSWERS_KEPT)]
+        result, calls = self.answer({"id": "vap-1", "labels": [], "metadata": {"fleet_owner_answers": json.dumps(old)}})
+        self.assertEqual(len(result), server_beads.OWNER_ANSWERS_KEPT)
+        self.assertEqual((result[0]["text"], result[-1]["text"]), ("a1", "Use Postgres."))
+        self.assertEqual(len(calls), 2)  # no human label: nothing to remove
+
+    def test_empty_long_and_missing_are_refused_without_a_write(self):
+        for text in ("", "   ", "x" * (server_beads.OWNER_ANSWER_LIMIT + 1)):
+            with self.subTest(length=len(text)), self.assertRaises(ValueError):
+                self.answer({"id": "vap-1", "labels": []}, text)
+        with self.assertRaises(LookupError):
+            self.answer(None)
+
+
 class ReachableTests(unittest.TestCase):
     def test_a_refused_connection_is_unreachable(self):
         with patch.object(server_beads.socket, "create_connection", side_effect=OSError("refused")):
