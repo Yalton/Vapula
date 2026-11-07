@@ -2536,7 +2536,8 @@ def handle_unmergeable_pull(repo, pull, bead, token):
             print(f"  {repo}!{number}: conflicts and #{issue} is closed; closed orphan pull request")
             return
     metadata = (bead or {}).get("metadata") or {}
-    if not bead or bead.get("status") != "in_progress" or metadata.get("phase") != PHASE_AWAITING_CI:
+    if not bead or bead.get("status") != "in_progress" or metadata.get("phase") not in (PHASE_AWAITING_CI,
+                                                                                         "ci-failed"):
         print(f"  {repo}!{number}: conflicts with its base; not merging")
         return
     if metadata.get("merge_conflict_sha") != sha:
@@ -2577,6 +2578,14 @@ Check git diff --check and confirm git ls-files -u prints nothing. If a behavior
 cannot be preserved, stop and explain instead of fabricating a clean result.
 """
 
+# A conflicted pull request whose CI is also red gets one repair for both (vap-4xib): a CI
+# fix alone would still leave a pull request that cannot merge.
+CONFLICT_CI_SECTION = """
+The pull request's CI also failed on head {head} ({checks}). After resolving the
+conflict, fix that failure too, without weakening any test.
+{failure_log}
+"""
+
 
 def unmerged_paths(workspace):
     return subprocess.run(
@@ -2586,7 +2595,12 @@ def unmerged_paths(workspace):
 
 
 def recover_merge_conflicts(repos, bot, token, max_spawn, used):
-    """Launch one bounded repair for a green, repeatedly conflicting bot PR."""
+    """Launch one bounded repair for a repeatedly conflicting bot PR.
+
+    Its checks may be green or red: a red one's repair is also told the CI
+    failure (vap-4xib), since remediate_ci_failures leaves a conflicted pull
+    request to this pass.
+    """
     spawned = 0
     index = beads.index_by_external_ref()
     for repo in repos:
@@ -2620,10 +2634,12 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                 continue  # already handed back; project_bead_status settles it
             status = gitea(f"/repos/{repo}/commits/{head}/status", token) or {}
             state = merge.check_state(status.get("statuses") or [])
-            if state != "green":
-                # A stuck candidate gets no CI repair, so red never turns green
-                # by itself. An issue stays parked for a human on Gitea; a bead
-                # would hold its server claim forever, so it is handed back.
+            failed = [s for s in status.get("statuses") or [] if (s.get("state") or s.get("status")) == "failure"]
+            if state != "green" and not failed:
+                # Checks still pending (or none ran): a stuck candidate gets no CI
+                # repair, so this never resolves by itself. An issue stays parked
+                # for a human on Gitea; a bead would hold its server claim forever,
+                # so it is handed back once CI is overdue.
                 if bead_source(metadata) and (state != "pending"
                                               or bead_age_seconds(bead) > CI_RESULT_DEADLINE_SECONDS):
                     give_up_conflicted_mirror(bead, f"pull request #{pr['number']} conflicts with its "
@@ -2651,6 +2667,11 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                 continue
             settings = project_settings(repo, token)
             conflict_paths = unmerged_paths(workspace)
+            ci_section, log_fields = "", {}
+            if failed:
+                failure_log, log_fields = ci_failure_log(repo, failed, token)
+                ci_section = CONFLICT_CI_SECTION.format(
+                    head=head, checks=", ".join(s.get("context", "?") for s in failed), failure_log=failure_log)
             names = []
             def preparing():
                 set_phase(bead, PHASE_CONFLICT_PREPARING, conflict_attempts=attempts + 1,
@@ -2659,12 +2680,12 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                           attempt_kind="conflict", conflict_repair_tier=resolved,
                           worker_container=names[-1],
                           conflict_wait_reason="",
-                          publication_state="conflict-preparing")
+                          publication_state="conflict-preparing", **log_fields)
             try:
                 worker = start_isolated(
                     workspace, CONFLICT_PROMPT.format(repo=repo, work=work_label(metadata), pr=pr["number"],
                 head=head, base=base, conflict_paths=conflict_paths,
-                verify_command=settings["verify_command"]),
+                verify_command=settings["verify_command"]) + ci_section,
                     resolved, settings, on_worker=names.append, on_launch=preparing, gitea_token=token, bead=bead,
                     view={"repo": repo, "issue": issue, "title": metadata.get("issue_title", ""),
                           "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "merge-conflict"})
@@ -2678,7 +2699,8 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                 beads.set_labels(bead["id"], [label for label in bead["labels"]
                                                if label != STUCK_LABEL])
             spawned += 1
-            print(f"  {work_name(metadata)}: launched bounded conflict repair for PR #{pr['number']}")
+            print(f"  {work_name(metadata)}: launched bounded conflict repair for PR #{pr['number']}"
+                  + (" (its CI is red too; the repair fixes both)" if failed else ""))
     return spawned
 
 
@@ -8938,6 +8960,14 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                 continue
             if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_CI_PREPARING}:
                 print(f"  {work_name(bead.get('metadata') or {})}: CI repair already {phase_name}")
+                continue
+            if pr.get("mergeable") is False and phase_name in (PHASE_AWAITING_CI, "ci-failed"):
+                # A CI fix would leave a pull request that still cannot merge (vap-4xib):
+                # the conflict repair goes first and is told the CI failure too.
+                print(f"  {work_name(metadata)}: CI red and the pull request conflicts with its base; "
+                      "conflict repair first")
+                if not dry_run:
+                    handle_unmergeable_pull(repo, pr, bead, token)
                 continue
             if phase_name == PHASE_AWAITING_CI:
                 if not ci_phase_allows_retry(bead, pr):

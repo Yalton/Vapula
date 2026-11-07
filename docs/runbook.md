@@ -677,6 +677,13 @@ follow. When a log cannot be read, the prompt says why and asks the worker to
 reproduce the failure locally; the reason is kept as `ci_log_unavailable` and
 added to the hand-back note if the repair gives up.
 
+A pull request that conflicts with its base and is also red gets no CI
+repair: a CI fix would still leave it unable to merge. Once it has conflicted
+on the same head for two scans it is marked `merge-conflict`. Its one bounded
+conflict repair is then told the CI failure too, with the same log excerpt, and
+fixes both. Only a conflicted pull request whose checks are still pending (or
+never ran) past the CI deadline is handed back.
+
 #### A repo bead given up after a failed conflict resolution
 
 When a conflict worker's resolution fails verification on a repo bead, the

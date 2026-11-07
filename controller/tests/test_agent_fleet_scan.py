@@ -4454,6 +4454,27 @@ class OrphanWorkerTests(unittest.TestCase):
         self.assertEqual(writes[0]["worker_container"], self.NAME)
         self.assertEqual(writes[1], "start")
 
+    def test_a_red_conflicted_pull_request_goes_to_conflict_repair_not_ci_repair(self):
+        """vap-4xib: Allstotle PR #50 was mergeable=false and red; the scanner sent it to CI repair."""
+        for phase in (scan.PHASE_AWAITING_CI, "ci-failed"):
+            with self.subTest(phase=phase):
+                bead = {"id": "fleet-1", "status": "in_progress", "labels": ["tier:local"],
+                        "metadata": {"repo": "o/r", "issue": 1, "phase": phase, "merge_conflict_sha": "c1"}}
+                pr = pull(11, head_sha="c1")
+                pr.update(body="Closes #1", mergeable=False)
+                with patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#1": bead}), \
+                        patch.object(scan, "failing_bot_prs",
+                                     return_value=[(pr, {"statuses": [{"state": "failure"}]})]), \
+                        patch.object(scan, "spawn_ci_fix") as spawn_ci_fix, \
+                        patch.object(scan, "ci_fix_attempts", return_value=0), \
+                        patch.object(scan, "set_phase") as set_phase, patch.object(scan, "report_work"), \
+                        patch.object(scan.beads, "set_labels"), patch.object(scan.beads, "set_metadata"), \
+                        patch("builtins.print"):
+                    self.assertEqual(scan.remediate_ci_failures(["o/r"], "bot", "token", False, 5, {}), 0)
+                spawn_ci_fix.assert_not_called()
+                # Seen conflicting on this head before: marked for the conflict repair.
+                self.assertEqual(set_phase.call_args.kwargs["publication_state"], "merge-conflict")
+
     def test_ci_fix_persists_the_worker_name_before_launch(self):
         bead = {"id": "fleet-1", "status": "in_progress", "labels": ["tier:claude"],
                 "metadata": {"phase": "ci-failed"}}
@@ -8145,11 +8166,55 @@ class ConflictDeadEndTests(unittest.TestCase):
         self.assertTrue(any(line.startswith("  o/r vap-1: ") for line in lines))
         self.project(give_up[0])
 
-    def test_a_red_conflicting_head_gives_a_mirror_up(self):
-        give_up, _, _ = self.recover(mirror(**self.STUCK), [{"status": "failure"}])
-        self.assertEqual(len(give_up), 1)
-        self.assertIn("red", give_up[0])
-        self.project(give_up[0])
+    def test_a_red_conflicting_head_gets_one_repair_for_the_conflict_and_the_ci_failure(self):
+        """vap-4xib: Allstotle PR #50 conflicted and was red; it got a CI fix, never a conflict repair."""
+        row = mirror(**self.STUCK)
+        red = {"status": "failure", "context": "ci / test (push)", "target_url": "/o/r/actions/runs/45/jobs/0"}
+        pull = self.pull()
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [pull]
+            return {"statuses": [red]}
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"bead-o/r#vap-1": row}), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan, "ci_failure_log",
+                             return_value=("--- FAIL: TestJourney", {"ci_failure_log": "--- FAIL: TestJourney",
+                                                                     "ci_log_unavailable": ""})) as read_log, \
+                patch.object(scan.recovery, "prepare_conflict"), \
+                patch.object(scan, "unmerged_paths", return_value="web/editor.js"), \
+                patch.object(scan, "project_settings", return_value={"verify_command": "go test ./..."}), \
+                patch.object(scan, "launch_tier", return_value="local"), \
+                patch.object(scan, "wait_for_ticket_agent", return_value=False), \
+                patch.object(scan, "start_isolated", return_value=worker("conflict-1")) as start, \
+                patch.object(scan, "set_phase"), patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "set_labels"), patch("builtins.print"):
+            self.assertEqual(scan.recover_merge_conflicts(["o/r"], "bot", "token", 1, {}), 1)
+        prompt = start.call_args.args[1]
+        self.assertIn("Resolve the already-prepared merge conflict", prompt)
+        self.assertIn("CI also failed on head c1 (ci / test (push))", prompt)
+        self.assertIn("--- FAIL: TestJourney", prompt)
+        self.assertEqual(read_log.call_args.args[1], [red])
+        self.assertFalse([c for c in set_metadata.call_args_list if "bead_give_up" in c.kwargs])
+
+    def test_a_green_conflicting_head_is_not_told_about_ci(self):
+        row = mirror(**self.STUCK)
+        pull = self.pull()
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"bead-o/r#vap-1": row}), \
+                patch.object(scan, "gitea", side_effect=lambda path, *a, **k: [pull] if "pulls?" in path
+                             else {"statuses": [{"status": "success"}]}), \
+                patch.object(scan, "ci_failure_log") as read_log, \
+                patch.object(scan.recovery, "prepare_conflict"), \
+                patch.object(scan, "unmerged_paths", return_value="a.py"), \
+                patch.object(scan, "project_settings", return_value={"verify_command": "make test"}), \
+                patch.object(scan, "launch_tier", return_value="local"), \
+                patch.object(scan, "wait_for_ticket_agent", return_value=False), \
+                patch.object(scan, "start_isolated", return_value=worker("conflict-1")) as start, \
+                patch.object(scan, "set_phase"), patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.beads, "set_labels"), patch("builtins.print"):
+            scan.recover_merge_conflicts(["o/r"], "bot", "token", 1, {})
+        read_log.assert_not_called()
+        self.assertNotIn("CI also failed", start.call_args.args[1])
 
     def test_a_pending_conflicting_head_waits_until_the_ci_deadline(self):
         give_up, set_metadata, _ = self.recover(mirror(**self.STUCK), [{"status": "pending"}], age=60)
@@ -8166,8 +8231,8 @@ class ConflictDeadEndTests(unittest.TestCase):
         self.assertEqual(lines, [])
 
     def test_an_issue_at_the_same_dead_ends_stays_parked(self):
+        # A red head is no dead end since vap-4xib: its conflict repair is told the CI failure.
         for row, statuses in ((self.issue(conflict_attempts=scan.MAX_CONFLICT_REPAIRS), [{"status": "success"}]),
-                              (self.issue(), [{"status": "failure"}]),
                               (self.issue(), [{"status": "pending"}])):
             with self.subTest(statuses=statuses):
                 _, set_metadata, lines = self.recover(row, statuses, age=scan.CI_RESULT_DEADLINE_SECONDS + 1)
