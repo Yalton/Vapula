@@ -171,7 +171,24 @@ def _labels(row):
     return [label for label in row.get("labels") or [] if isinstance(label, str)]
 
 
-def _bead_state(row, labels, metadata, rows):
+def _open_blockers(row, rows):
+    """*row*'s blockers that are not closed; one outside this database's list counts as open."""
+    return [other for other in server_beads.blockers_of(row) if (rows.get(other) or {}).get("status") != "closed"]
+
+
+def _inherited_blockers(chain, rows):
+    """(ancestor, its open blockers) for the nearest open ancestor in *chain* that is blocked, or None.
+
+    bd ready keeps every bead under a blocked epic blocked (vap-aab2), so the page does too.
+    """
+    for other in chain:
+        row = rows.get(other) or {}
+        if row.get("status") != "closed" and (found := _open_blockers(row, rows)):
+            return other, found
+    return None
+
+
+def _bead_state(row, labels, metadata, rows, chain=()):
     status = row.get("status")
     if row.get("issue_type") == "epic":
         return "done" if status == "closed" else "epic"
@@ -189,8 +206,8 @@ def _bead_state(row, labels, metadata, rows):
         return "deferred"
     if status == "blocked" or server_beads.WAITING_LABEL in labels:
         return "blocked"
-    if any((rows.get(other) or {}).get("status") != "closed" for other in server_beads.blockers_of(row)):
-        return "blocked"  # a blocker outside this database's list counts as open
+    if _open_blockers(row, rows) or _inherited_blockers(chain, rows):
+        return "blocked"
     return "ready"
 
 
@@ -211,6 +228,28 @@ def _epic_state(items):
     if any(item["agent"] or item["team"] for item in items):
         return "queued", None
     return "not-started", None
+
+
+def _lane_order(tops, by_id):
+    """Lane tops with each epic after every epic that blocks it, then by priority, created_at and id."""
+    tops = set(tops)
+    def key(bead_id):
+        row = by_id[bead_id]
+        priority = row.get("priority")
+        return (not isinstance(priority, int), priority if isinstance(priority, int) else 0,
+                str(row.get("created_at") or ""), bead_id)
+    after = {top: {other for other in server_beads.blockers_of(by_id[top]) if other in tops and other != top}
+             for top in tops}
+    order = []
+    while after:
+        free = [top for top, blockers in after.items() if not blockers]
+        # A blocking loop has no free top: take the first by the tie-break so every lane is shown.
+        nxt = min(free or after, key=key)
+        order.append(nxt)
+        del after[nxt]
+        for blockers in after.values():
+            blockers.discard(nxt)
+    return order
 
 
 def _ancestors(by_id):
@@ -263,7 +302,7 @@ def repo_view(rows, tickets=None):
     for top in set(lane_of.values()):
         lane_of[top] = top  # a closed lane top is its own lane's header
     beads, epics = [], []
-    for top in sorted(set(lane_of.values())):
+    for top in _lane_order(set(lane_of.values()), by_id):
         members = [bead_id for bead_id, lane in lane_of.items() if lane == top]
         depth = lambda bead_id: 0 if bead_id == top else (chains[bead_id].index(top) + 1
                                                          if top in chains[bead_id] else len(chains[bead_id]))
@@ -281,7 +320,12 @@ def repo_view(rows, tickets=None):
                     break
             wait = metadata.get(USAGE_WAIT_UNTIL)
             ticket = tickets.get(bead_id)
-            state = _bead_state(row, labels, metadata, by_id)
+            state = _bead_state(row, labels, metadata, by_id, chains[bead_id])
+            blocked_by, blocked_via = [], None
+            if state == "blocked":
+                blocked_by = _open_blockers(row, by_id)
+                if not blocked_by and (inherited := _inherited_blockers(chains[bead_id], by_id)):
+                    blocked_via, blocked_by = inherited
             live = bool(ticket and ticket.get("live"))
             if state == "in-progress" and not live:
                 state = "between-runs"  # claimed, but no worker of it is live: never shown as running
@@ -292,6 +336,10 @@ def repo_view(rows, tickets=None):
                 "parent": _parent(row) if bead_id != top else None, "epic": top,
                 "depends_on": [], "agent": agent, "team": team,
                 "state": state, "live": live,
+                # What holds a blocked bead: its own open blockers, else those of the nearest blocked
+                # epic above it, with that epic in blocked_via (vap-aab2).
+                "blocked_by": blocked_by,
+                "blocked_via": blocked_via,
                 "assumed": ASSUMED_LABEL in labels,
                 "usage_wait_until": str(wait) if wait else None,
                 "usage_wait_provider": str(metadata.get(USAGE_WAIT_PROVIDER) or "") or None,

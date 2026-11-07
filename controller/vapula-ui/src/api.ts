@@ -33,6 +33,8 @@ export type ProjectBeadState = "epic" | "done" | "in-progress" | "between-runs" 
 export type ProjectBead = {
   id: string; title: string; status: string; issue_type: string; priority: number | null; assignee: string | null;
   labels: string[]; parent: string | null; epic: string; depends_on: string[];
+  /** A blocked bead's open blockers: its own, else those of blocked_via, the nearest blocked epic above it. */
+  blocked_by?: string[]; blocked_via?: string | null;
   /** The agent its nearest agent:<id> pin names; a team:<name> pin sets team instead. */
   agent: string | null; team: string | null; state: ProjectBeadState; assumed: boolean;
   /** Its newest worker session is live now. */

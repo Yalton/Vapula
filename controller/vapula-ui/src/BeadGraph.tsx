@@ -45,6 +45,10 @@ export function beadStatus(b: ProjectBead): string {
   const phase = label && b.wait ? `${label}: ${b.wait}` : label;
   if (b.state === "between-runs") return phase && phase !== "agent working" ? phase : "waiting for the fleet's next pass";
   if (b.state === "in-progress" && phase && phase !== "queued") return phase;
+  if (b.state === "blocked" && b.blocked_by?.length) {
+    const on = b.blocked_by.join(", ");
+    return b.blocked_via ? `blocked: ${b.blocked_via} waits on ${on}` : `blocked by ${on}`;
+  }
   return BEAD_STATE_LABEL[b.state];
 }
 
