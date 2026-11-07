@@ -522,6 +522,12 @@ def _bot_has_access(repo, bot, token):
 def grant_bot_access(bot, dry_run=False, settings=None):
     """Add *bot* as a write collaborator on each of the owner's repositories it cannot see.
 
+    The owner's repositories are those the owner token's account owns, plus
+    those of each organisation fleet.org_owners names that account as owner of
+    (vap-94dp): a repository created inside such an organisation gets the bot
+    too. The fleet's own organisation (VAPULA_ORG) never does. Repositories of
+    other organisations the owner can see are skipped, and the scan log counts
+    them per organisation.
     Runs before tracked_repos so a repository granted here is worked this scan.
     Never changes a permission already set: a repository where the bot is any
     kind of collaborator (a repository the owner gave it read on stays read)
@@ -537,19 +543,27 @@ def grant_bot_access(bot, dry_run=False, settings=None):
     try:
         token = _owner_token()
         owner = owner_gitea("/user", token)["login"]
-        candidates, page = [], 1
+        orgs = {name.lower() for name, login in (fleet.fleet.org_owners if fleet else ())
+                if login.lower() == owner.lower() and name.lower() != VAPULA_ORG.lower()}
+        candidates, page, unowned = [], 1, {}
         while page <= MAX_GRANT_PAGES and time.monotonic() <= deadline:
             batch = owner_gitea(f"/user/repos?limit=50&page={page}", token) or []
             for item in batch:
                 full = item.get("full_name") or ""
-                if ((item.get("owner") or {}).get("login") or "").lower() != owner.lower():
-                    continue  # another owner's or an organisation's repository
+                holder = ((item.get("owner") or {}).get("login") or "")
+                if holder.lower() != owner.lower() and holder.lower() not in orgs:
+                    unowned[holder] = unowned.get(holder, 0) + 1
+                    continue  # another person's, or an organisation fleet.org_owners does not give the owner
                 if item.get("archived") or item.get("empty") or full.lower() in skip:
                     continue
                 candidates.append(full)
             if len(batch) < 50:
                 break
             page += 1
+        if unowned:
+            print("  bot access: not granting on repositories of "
+                  + ", ".join(f"{name} ({count})" for name, count in sorted(unowned.items()))
+                  + f"; fleet.org_owners does not name {owner} as their owner")
         for repo in candidates:
             if len(granted) >= MAX_GRANTS_PER_SCAN or time.monotonic() > deadline:
                 print("  bot access: stopped at the per-scan limit; the next scan continues")
