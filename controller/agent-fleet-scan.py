@@ -5759,6 +5759,30 @@ def attached(repo, database, token):
     return True
 
 
+def close_finished_epics(enrolled, token):
+    """Close each fleet epic whose children have all closed (vap-0kjv).
+
+    Nothing else closes an epic, and an open epic that blocks the next one
+    holds all of its work: bd ready keeps the children of a blocked epic
+    blocked. Runs before the claim loop, so the work it frees is claimed in
+    the same scan. A failure is reported and retried next scan.
+    """
+    for repo, database, _ in enrolled:
+        try:
+            finished = server_beads.finished_epics(database)
+        except Exception as exc:  # noqa: BLE001 - one repo must not stop intake
+            print(f"  {repo}: finished-epic check failed ({one_line(exc, token)})", file=sys.stderr)
+            continue
+        for epic, children in finished:
+            try:
+                server_beads.close_finished_epic(database, epic, children)
+            except Exception as exc:  # noqa: BLE001 - next epic, next scan
+                print(f"  {repo} {epic['id']}: closing the finished epic failed ({one_line(exc, token)})",
+                      file=sys.stderr)
+                continue
+            print(f"  {repo} {epic['id']}: closed the epic, all {len(children)} children are closed")
+
+
 def intake_repo_beads(repos, token, budget, used):
     """Claim ready repo beads from the shared server into the fleet queue.
 
@@ -5793,6 +5817,7 @@ def intake_repo_beads(repos, token, budget, used):
     enrolled = [entry for entry in enrolled if attached(*entry[:2], token)]
     databases = {database for _, database, _ in enrolled}
     wake_waiting_beads(databases)
+    close_finished_epics(enrolled, token)
     missing = set(tiers_without_agent())
     blocked = set(usage.unavailable_tiers(used)) | missing
     index = beads.index_by_external_ref()
