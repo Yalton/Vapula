@@ -2593,6 +2593,22 @@ class BotAccessGrantTests(unittest.TestCase):
         self.assertEqual(granted, ["yalt/ok"])
         self.assertEqual([path for path, _ in fake.puts()], ["/repos/yalt/ok/collaborators/vapula-bot"])
 
+    def test_grants_on_repos_of_orgs_the_settings_give_the_owner(self):
+        raw = settings_fixture.sample()
+        raw["fleet"]["org_owners"] = {"Agents": "YALT", "homelab": "yalt", "theirs": "someone",
+                                      scan.VAPULA_ORG: "yalt"}
+        raw["fleet"]["bot_grant_skip"] = ["agents/Vapula"]
+        fake = FakeOwnerGitea([owner_repo("new-tool", owner="agents"), owner_repo("Vapula", owner="agents"),
+                               owner_repo("stack", owner="homelab"), owner_repo("x", owner="theirs"),
+                               owner_repo("y", owner="theirs"), owner_repo("z", owner="other"),
+                               owner_repo("msg", owner=scan.VAPULA_ORG), owner_repo("mine")],
+                              collaborators={"homelab/stack": "write"})
+        granted, log = self.grant(fake, settings=scan.fleet_settings.validate(raw))
+        self.assertEqual(granted, ["agents/new-tool", "yalt/mine"])
+        self.assertIn("granted vapula-bot write on agents/new-tool", log)
+        self.assertIn(f"not granting on repositories of {scan.VAPULA_ORG} (1), other (1), theirs (2); "
+                      "fleet.org_owners does not name yalt as their owner", log)
+
     def test_without_a_skip_list_no_repository_is_skipped(self):
         fake = FakeOwnerGitea([owner_repo("Vapula"), owner_repo("ok")])
         granted, _ = self.grant(fake)
