@@ -409,6 +409,12 @@ its mail from the watcher instead, which starts a turn:
   an orphaned thread stays present until its `SessionEnd` or the daemon
   exits. A push target recorded before this check (no `daemonPid`) is queued
   as before.
+  Every thread on the daemon writes its presence state under the daemon's
+  pid, so the `vapula-mail` MCP server cannot take the newest state as its
+  own. With several threads on the daemon it uses the one whose recorded
+  `cwd` is the MCP server's working directory; when no thread or more than
+  one thread matches, its tools return an error instead of acting as another
+  session. One thread per directory on a shared daemon avoids that.
 
 A push that fails (socket gone, wrong owner, `codex queue` refused or timed
 out, or a message too long for one argument) leaves the mail unread for the
