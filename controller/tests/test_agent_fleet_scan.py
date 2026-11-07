@@ -383,6 +383,56 @@ class CiFixPromptTests(unittest.TestCase):
         self.assertIn("https://ci/log", prompt)
         self.assertNotIn("provider", start.call_args.kwargs)  # local-coder runs the local model
 
+    ACTIONS = {"status": "failure", "context": "ci / test (push)", "target_url": "/o/r/actions/runs/45/jobs/0"}
+
+    def forgejo(self, log=None):
+        """Patches for the Actions API: run 45 is id 2809, its job 3422; *log* None: the log 404s."""
+        def get(path, _token):
+            return ({"workflow_runs": [{"id": 2809, "index_in_repo": 45}]} if "/actions/runs?" in path
+                    else [{"id": 3422}])
+        def text(path, _token):
+            if log is None:
+                raise scan.GiteaHTTPError(f"GET {path} -> 404: resource does not exist", 404)
+            return log
+        return patch.object(scan, "gitea", side_effect=get), patch.object(scan, "gitea_text", side_effect=text)
+
+    def test_ci_fix_prompt_carries_the_failing_log_lines_and_keeps_them_on_the_bead(self):
+        """vap-wk1z: Allstotle PR #50's repair saw only the check name and changed nothing."""
+        log = ("2026-11-07T04:47:45Z --- FAIL: TestComputerEngineeringJourneyHTTP (32.33s)\n"
+               "2026-11-07T04:47:45Z     journey_integration_test.go:242: cards.apkg: context deadline exceeded\n")
+        bead = {"id": "fleet-1", "metadata": {}}
+        gitea, text = self.forgejo(log)
+        with gitea, text, patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")), \
+                patch.object(scan, "project_settings", return_value={}), \
+                patch.object(scan.beads, "set_metadata") as save, \
+                worker_start(return_value=worker("conversation-1")) as start:
+            scan.spawn_ci_fix("o/r", pull(7), {"statuses": [self.ACTIONS]}, "bot", "token", False, bead=bead)
+        prompt = start.call_args.args[1]
+        self.assertIn(scan.CI_LOG_NOTE, prompt)
+        self.assertIn("journey_integration_test.go:242: cards.apkg: context deadline exceeded", prompt)
+        fields = save.call_args.kwargs
+        self.assertIn("TestComputerEngineeringJourneyHTTP", fields["ci_failure_log"])
+        self.assertEqual(fields["ci_log_unavailable"], "")
+
+    def test_an_unreadable_ci_log_is_said_in_the_prompt_and_kept_for_the_hand_back(self):
+        bead = {"id": "fleet-1", "metadata": {}}
+        gitea, text = self.forgejo(None)
+        with gitea, text, patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")), \
+                patch.object(scan, "project_settings", return_value={}), \
+                patch.object(scan.beads, "set_metadata") as save, patch("builtins.print"), \
+                worker_start(return_value=worker("conversation-1")) as start:
+            scan.spawn_ci_fix("o/r", pull(7), {"statuses": [self.ACTIONS]}, "bot", "token", False, bead=bead)
+        self.assertIn("could not read the CI job logs", start.call_args.args[1])
+        self.assertIn("Reproduce the failure locally", start.call_args.args[1])
+        self.assertIn("resource does not exist", save.call_args.kwargs["ci_log_unavailable"])
+        self.assertEqual(save.call_args.kwargs["ci_failure_log"], "")
+
+    def test_the_next_repair_prompt_repeats_the_ci_log(self):
+        metadata = {"ci_failure_log": "--- FAIL: TestJourney"}
+        self.assertIn("--- FAIL: TestJourney", scan.retained_ci_log(metadata))
+        self.assertIn("could not be read (404)", scan.retained_ci_log({"ci_log_unavailable": "404"}))
+        self.assertEqual(scan.retained_ci_log({}), "")
+
     def test_ci_fix_prompt_names_the_work(self):
         with patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")), \
                 worker_start(return_value=worker("conversation-1")) as start:
@@ -1434,6 +1484,18 @@ class CrossRepoBlockerDispatchTests(unittest.TestCase):
             self.assertTrue(scan.advance_retained_tier(bead, "token"))
         set_labels.assert_not_called()
         self.assertTrue(stuck.call_args.args[2].startswith("local exhausted after 2 attempts"))
+
+    def test_an_exhausted_ci_repair_says_its_log_could_not_be_read(self):
+        """vap-wk1z: the hand-back said only "no candidate"."""
+        bead = {"id": "fleet-1", "labels": ["tier:frontier", "agent:claude"],
+                "metadata": {"repo": "o/r", "issue": 1, "recovery_result": "no candidate",
+                             "ci_log_unavailable": "ci / test: GET -> 404: resource does not exist",
+                             "attempts_frontier": scan.MAX_ATTEMPTS_PER_TIER}}
+        with patch.object(scan, "project_settings", return_value={"ladder": ["local", "frontier"]}), \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            self.assertTrue(scan.advance_retained_tier(bead, "token"))
+        self.assertEqual(stuck.call_args.args[2], "frontier exhausted after 2 attempts: no candidate (the CI "
+                         "failure log could not be read: ci / test: GET -> 404: resource does not exist)")
 
     def test_an_exhausted_repair_keeps_the_install_error_past_a_pip_version_list(self):
         versions = ", ".join(f"4.{minor}.0" for minor in range(300))
