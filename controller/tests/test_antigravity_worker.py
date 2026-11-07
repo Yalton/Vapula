@@ -77,6 +77,46 @@ class LaunchArgsTests(unittest.TestCase):
         self.assertEqual(env["FLEET_AGY_MODEL"], "gemini-4-argon-low")
 
 
+class ResumeTests(unittest.TestCase):
+    def test_a_resumable_worker_links_its_conversation_into_the_state_mount(self):
+        args, env = antigravity_worker.launch_args(NAME, Path("/w"), "p", "s", Path("/c"), state=Path("/w.agy-state"))
+        self.assertIn(f"type=bind,src=/w.agy-state,dst={antigravity_worker.STATE_MOUNT}", args)
+        command = args[-1]
+        self.assertLess(command.index("cp -R"), command.index("ln -s"))
+        self.assertLess(command.index("ln -s"), command.index("exec agy"))
+        self.assertNotIn("--conversation", command)
+        self.assertNotIn("FLEET_AGY_CONVERSATION", env)
+
+    def test_a_resumed_turn_names_the_conversation_from_the_environment(self):
+        args, env = antigravity_worker.launch_args(NAME, Path("/w"), "p", "s", Path("/c"), state=Path("/st"),
+                                                   resume="c0nv-1")
+        self.assertIn('--conversation "$FLEET_AGY_CONVERSATION" 2>&1', args[-1])
+        self.assertEqual(env["FLEET_AGY_CONVERSATION"], "c0nv-1")
+        with self.assertRaises(ValueError):
+            antigravity_worker.launch_args(NAME, Path("/w"), "p", "s", Path("/c"), resume="c0nv-1")
+
+    def test_the_links_survive_the_container_in_a_real_shell(self):
+        # The link step against a fake home and state mount: agy's writes land in the state.
+        with tempfile.TemporaryDirectory() as root:
+            home, state = Path(root) / "home", Path(root) / "state"
+            (home / ".gemini/antigravity-cli/conversations").mkdir(parents=True)
+            (home / ".gemini/antigravity-cli/conversations/master.db").write_text("owner's")
+            step = antigravity_worker.STATE_LINKS.replace(antigravity_worker.STATE_MOUNT, str(state))
+            subprocess.run(["sh", "-c", step + 'echo x > "$HOME/.gemini/antigravity-cli/conversations/c.db"'],
+                           env={"HOME": str(home), "PATH": os.environ["PATH"]}, check=True)
+            self.assertEqual(sorted(p.name for p in (state / "conversations").iterdir()), ["c.db"])
+            self.assertTrue((state / "brain").is_dir())
+
+    def test_the_conversation_id_comes_from_the_log(self):
+        with patch("fleet.claude_worker._log_lines", return_value=list(fixture("write.log"))):
+            conversation = antigravity_worker.conversation_id(NAME)
+        self.assertEqual(conversation, "af507920-0454-4d9c-94a9-29e610575a58")  # the fixture's init event
+        with patch("fleet.claude_worker._log_lines", return_value=lines(step(0, "DONE"))):
+            self.assertEqual(antigravity_worker.conversation_id(NAME), "c")
+        with patch("fleet.claude_worker._log_lines", return_value=lines("jetski: no output produced")):
+            self.assertEqual(antigravity_worker.conversation_id(NAME), "")
+
+
 class McpTests(unittest.TestCase):
     ENV = {"FLEET_TEAM_MCP_URL": "http://172.20.0.1:8790/team-mcp",
            "FLEET_BEELZE_MCP_URL": "http://172.20.0.1:8793/mcp", "FLEET_BEELZE_GEMINI_TOKEN": "beelze-secret-1",

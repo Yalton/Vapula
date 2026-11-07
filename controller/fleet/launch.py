@@ -74,7 +74,8 @@ def _start_antigravity(workdir, prompt, *, name, models, limits, on_worker, on_l
         on_worker(name)
     if on_launch:
         on_launch()
-    extra = {key: models[key] for key in ("agent_id", "team_token") if key in models}
+    extra = {key: models[key] for key in ("agent_id", "team_token", "state")
+             if models.get(key) is not None}
     team_token = extra.get("team_token")
     try:
         return antigravity_worker.start(workdir, prompt, name=name, model=models["model"], **extra, **limits), ""
@@ -95,8 +96,9 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
     with no broker grant, at most antigravity.MAX_WORKERS at once (else
     ProviderBusy). ``frontier`` must be resolved to a provider before launch.
 
-    *claude_state*: a controller-owned directory a Claude Code worker keeps its
-    session in, so the caller can resume it later (claude_worker.state_dir).
+    *claude_state*: a controller-owned directory a Claude Code or agy worker keeps its
+    session in, so the caller can resume it later (claude_worker.state_dir,
+    antigravity_worker.state_dir).
 
     *read_only*: the worker may read the checkout but not change it, run
     commands or fetch from the web, except that it may write the plain files
@@ -124,7 +126,8 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
     if team_token:
         models["team_token"] = team_token
     if tier == "antigravity":
-        return _start_antigravity(workdir, prompt, name=name, models=models, limits=limits,
+        return _start_antigravity(workdir, prompt, name=name, models={**models, "state": claude_state},
+                                  limits=limits,
                                   on_worker=on_worker, on_launch=on_launch)
     # Imported per call: opencode_worker imports this module.
     from fleet import claude_worker, opencode_worker

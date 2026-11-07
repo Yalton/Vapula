@@ -390,6 +390,14 @@ reasoning are in [design.md](design.md).
 
 It runs from the user timer `agent-fleet-scan.timer` (every 15 minutes) as
 `~/agent-fleet/controller/agent-fleet-scan.py --max-spawn 1 --token-stdin`.
+Vapula also starts a scan right away (`systemctl --user start --no-block
+agent-fleet-scan.service`) once the owner's change on the Projects page has
+landed: a project start, hand-off or usage-gate change after its label write,
+a bead pinned to an agent, or an answer to a bead's question. Repeated changes
+coalesce into one scan. A change while a scan runs waits for that scan to end,
+then one more scan follows. Nothing starts while `agent-fleet-scan.timer` is
+stopped (paused, or a deploy in progress); the timer scans once it is back.
+The page shows "Starting now" until that scan ends (`vapula/scan_trigger.py`).
 Workers are detached containers, so they outlive the scan; later scans read
 each worker's outcome, verify the candidate in a networkless verifier and open
 the pull request. Each scan also reaps orphan workers and stale verifier

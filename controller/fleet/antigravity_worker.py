@@ -57,6 +57,41 @@ COMMAND = (
 # refuses every tool action its settings.json does not allow (antigravity.worker_settings).
 READ_ONLY_COMMAND = COMMAND.replace(" --dangerously-skip-permissions", "")
 
+# A resumable worker keeps its conversation beside the checkout (state_dir), mounted here
+# read-write: agy's conversations/ and brain/ in the private home are links into it, so the
+# next turn's container finds the conversation that `--conversation` names. The sign-in
+# stays in the tmpfs home; only the conversation outlives the container.
+STATE_MOUNT = "/fleet-agy-state"
+CLI_DIR = '"$HOME/.gemini/antigravity-cli"'
+STATE_LINKS = (f"mkdir -p {STATE_MOUNT}/conversations {STATE_MOUNT}/brain {CLI_DIR} && "
+               f"rm -rf {CLI_DIR}/conversations {CLI_DIR}/brain && "
+               f"ln -s {STATE_MOUNT}/conversations {CLI_DIR}/conversations && "
+               f"ln -s {STATE_MOUNT}/brain {CLI_DIR}/brain; ")
+RESUME_FLAG = ' --conversation "$FLEET_AGY_CONVERSATION"'
+
+
+def state_dir(workspace: str | Path) -> Path:
+    """The controller-owned directory one checkout's agy conversation is kept in, beside it."""
+    workspace = Path(workspace)
+    return workspace.parent / f"{workspace.name}.agy-state"
+
+
+def conversation_id(container: str, timeout: float = 10) -> str:
+    """The conversation a finished worker's agy ran, from its log; "" when none is shown.
+
+    The init event has it beside "init" (agy 1.4.12), each step_update and the result
+    inside their body."""
+    from fleet import claude_worker
+    for _stamp, _line, message in _messages(claude_worker._log_lines(container, None, timeout)):
+        if message is None:
+            continue
+        _kind, body = _event(message)
+        for value in (message.get("conversation_id"), body.get("conversation_id") if isinstance(body, dict) else None):
+            if isinstance(value, str) and value:
+                return value
+    return ""
+
+
 # A worker with MCP servers gets agy's mcp_config.json in the environment, and the shell
 # writes it into the private home after the copy, replacing any the master had. The file
 # holds bearer tokens (agy does not expand ${VAR} in headers), so it is written by printf,
@@ -77,14 +112,19 @@ def mcp_servers(team_token: str | None, agent_id: str | None, *, remote: bool = 
 
 def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path, *,
                 read_only: bool = False, model: str | None = None, team_token: str | None = None,
-                agent_id: str | None = None) -> tuple[list[str], dict[str, str]]:
+                agent_id: str | None = None, state: Path | None = None,
+                resume: str | None = None) -> tuple[list[str], dict[str, str]]:
     """The docker argv and the environment values it forwards (`isolation.env_args`).
 
     A writing worker gets the team endpoint (with *team_token*) and *agent_id*'s remote
     MCP servers through FLEET_MCP_CONFIG (MCP_WRITE). A read-only worker gets the team
     endpoint only, as a read-only Claude Code worker does; its settings allow just the
     team tools (antigravity.worker_settings).
+    *state* keeps the conversation for a later turn (STATE_LINKS); *resume* is the
+    conversation that turn continues, which needs the same *state*.
     """
+    if resume and state is None:
+        raise ValueError("resuming an agy conversation needs its state directory")
     env = {
         **isolation.WORKER_PYTHON_ENV,
         "FLEET_PROMPT": prompt, "FLEET_AGY_MODEL": model or MODEL, "FLEET_SESSION": session,
@@ -98,16 +138,24 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
     if servers:
         env["FLEET_MCP_CONFIG"] = json.dumps({"mcpServers": servers})
         command = command.replace("umask 0007; ", "umask 0007; " + MCP_WRITE, 1)
+    mount = []
+    if state is not None:
+        command = command.replace("git config --global", STATE_LINKS + "git config --global", 1)
+        mount = ["--mount", f"type=bind,src={state},dst={STATE_MOUNT}"]
+    if resume:
+        env["FLEET_AGY_CONVERSATION"] = resume
+        command = command.replace(" 2>&1", RESUME_FLAG + " 2>&1", 1)
     return isolation._hardening_args(name, checkout, network=isolation.WORKER_NETWORK, detached=True) + [
         "--label", LABEL,
-        "--mount", f"type=bind,src={home},dst={HOME_MOUNT},readonly",
+        "--mount", f"type=bind,src={home},dst={HOME_MOUNT},readonly", *mount,
         *isolation.env_args(env), "--entrypoint", "/bin/sh", isolation.IMAGE, "-c", command,
     ], env
 
 
 def start(workspace: str | Path, prompt: str, *, name: str, read_only: bool = False,
           writable: tuple[str, ...] = (), model: str | None = None, team_token: str | None = None,
-          agent_id: str | None = None, **_unused) -> isolation.Worker:
+          agent_id: str | None = None, state: Path | None = None, resume: str | None = None,
+          **_unused) -> isolation.Worker:
     """Start agy on *prompt*; return once its container is running.
 
     Refused (antigravity.NotConfigured) before anything starts when the owner
@@ -123,7 +171,7 @@ def start(workspace: str | Path, prompt: str, *, name: str, read_only: bool = Fa
     values = None
     try:
         args, values = launch_args(name, checkout, prompt, session, home, read_only=read_only, model=model,
-                                   team_token=team_token, agent_id=agent_id)
+                                   team_token=team_token, agent_id=agent_id, state=state, resume=resume)
         isolation._run(args, env=values, timeout=60)
     except subprocess.CalledProcessError as exc:
         isolation.stop_worker(name)

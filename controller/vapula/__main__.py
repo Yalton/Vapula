@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 from fleet import settings as fleet_settings
-from vapula import agents, callbacks, capacity, config, engine, gitea, mcp, models, server, tickets, worker_events
+from vapula import (agents, callbacks, capacity, config, engine, gitea, mcp, models, scan_trigger, server, tickets,
+                    worker_events)
 from vapula.bd_mirror import BeadsMirror
 from vapula.opencode_runtime import OpenCodeRuntime
 from vapula.handoff_runner import HandoffRunner
@@ -168,6 +169,7 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
             plugin_dir=handoff_settings["pluginDir"], model_config=handoff_settings["modelConfig"],
             network=handoff_settings.get("network", "bridge"))
     app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("VAPULA_UI"),
+                     scan_trigger=scan_trigger.ScanTrigger(),
                      can_write=can_write_override(client), gitea_url=gitea_url,
                      model_list=models.ModelList(), resolve_coord_repo=client.canonical_repo,
                      handoff=handoff, exposure=os.environ.get("VAPULA_EXPOSURE", "local"),
