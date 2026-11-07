@@ -41,11 +41,15 @@ login() {
   install -d -m 0700 "$HOME_DIR"
   echo "Starting agy in the worker image. Sign in with the owner's Google account,"
   echo "then leave agy (/quit or Ctrl-D) once it shows its prompt."
+  # agy's exit status after /quit or Ctrl-D is not always 0, and set -e would then skip the
+  # credit setting below. What decides is whether agy wrote a sign-in.
+  local status=0
   docker run -it --rm --network bridge \
     --user "$(id -u):$(id -g)" \
     -e HOME=/agy -e AGY_CLI_DISABLE_AUTO_UPDATE=1 \
     -v "$HOME_DIR:/agy" -w /agy \
-    --entrypoint agy "$(image)"
+    --entrypoint agy "$(image)" || status=$?
+  [ "$status" -eq 0 ] || echo "agy exited with status $status; checking for a sign-in anyway" >&2
   if [ ! -d "$HOME_DIR/.gemini" ]; then
     echo "agy wrote no sign-in to $HOME_DIR/.gemini; Antigravity stays off" >&2
     exit 1
