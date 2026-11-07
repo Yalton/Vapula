@@ -1739,12 +1739,22 @@ def refresh_usage_labels(bead, walks, now=None):
 REVIEW_WAIT_KINDS = ("review", "review-repair")
 
 
-def parked_for_handoff(bead):
+def parked_for_handoff(bead, running=None):
     """Whether a claimed repo bead has no worker running and may move to another agent:
     a retained run paused at a usage limit, a retained repair parked for usage, or a
-    publication review or its repair that is due but not started (vap-vqc5)."""
+    publication review or its repair that is due but not started (vap-vqc5).
+
+    worker_container keeps naming a finished attempt's container (avs.9 kept
+    its first worker's name after verification failed, vap-qwd2), so a
+    recorded name blocks the move only while *running* (the scan's running
+    worker containers) lists it; with *running* unknown (None) any recorded
+    name blocks it.
+    """
     metadata = bead.get("metadata") or {}
-    if bead.get("status") != "in_progress" or not bead_source(metadata) or metadata.get("worker_container"):
+    if bead.get("status") != "in_progress" or not bead_source(metadata):
+        return False
+    container = metadata.get("worker_container")
+    if container and (running is None or container in running):
         return False
     if retained_usage_wait(bead):
         return True
@@ -1834,7 +1844,7 @@ def wake_usage_waits(used, token, now=None):
     the label goes and dispatch claims the bead this same scan.
     """
     now = time.time() if now is None else now
-    walks = {}
+    walks, workers = {}, {}
     for bead in beads.list_all():
         if (bead.get("metadata") or {}).get("phase") == PHASE_HELD or hold_unknown(bead.get("metadata")):
             continue  # held, or maybe held: hold_released_beads decides; it never wakes
@@ -1846,7 +1856,8 @@ def wake_usage_waits(used, token, now=None):
             except Exception as exc:  # noqa: BLE001 - the labels stay as they were
                 print(f"  {work_name(bead.get('metadata') or {})}: usage override check deferred "
                       f"({one_line(exc, token)})", file=sys.stderr)
-        elif parked_for_handoff(bead):
+        elif parked_for_handoff(bead, running_workers_once(workers)
+                                if (bead.get("metadata") or {}).get("worker_container") else None):
             try:
                 hand_off_parked(bead, walks, now)
             except ScanTimeout:
@@ -1866,6 +1877,20 @@ def wake_usage_waits(used, token, now=None):
         except Exception as exc:  # noqa: BLE001 - one bead must not stop the others
             print(f"  {work_name(bead.get('metadata') or {})}: usage wait check deferred "
                   f"({one_line(exc, token)})", file=sys.stderr)
+
+
+def running_workers_once(cache):
+    """The running worker containers, listed once per scan into *cache*; None when Docker cannot say."""
+    if "running" not in cache:
+        try:
+            cache["running"] = isolation.running_workers()
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - unknown: a recorded worker still counts as running
+            print(f"  running workers unavailable ({type(exc).__name__}); hand-offs of beads that "
+                  "record a worker wait", file=sys.stderr)
+            cache["running"] = None
+    return cache["running"]
 
 
 def _wake_usage_wait(bead, used, token, now):
