@@ -49,6 +49,7 @@ class Coordinator:
                              "repository": "example-owner/watchtower", "status": "idle", "beadId": None},
         }
         self.mail, self.refs, self.calls = [], {}, []
+        self.gone = []  # sessions gone offline lately, newest first; mail to them is held (vap-z4yi)
 
     def session(self, token):
         return self.sessions.get(token)
@@ -58,9 +59,13 @@ class Coordinator:
         me = self.session(token)
         if me is None:
             return 401, {"error": "a valid bearer token is required"}
-        if path == "/api/v1/coordination/agents":
-            return 200, [dict(s, model={"id": "m"}, mailable=self.mailable(me, s)) for s in self.sessions.values()
-                         if s["repository"] or (me["agentId"] in OWNER and s["agentId"] in OWNER)]
+        if path.split("?")[0] == "/api/v1/coordination/agents":
+            live = [dict(s, model={"id": "m"}, mailable=self.mailable(me, s)) for s in self.sessions.values()
+                    if s["repository"] or (me["agentId"] in OWNER and s["agentId"] in OWNER)]
+            if path.endswith("?recent=1"):
+                live += [dict(s, model={"id": "m"}, mailable=True, online=False) for s in self.gone
+                         if self.mailable(me, s)]
+            return 200, live
         if path == "/api/v1/coordination/messages" and method == "POST":
             if not me["repository"] and me["agentId"] not in OWNER:
                 return 403, {"error": "messaging not allowed"}
@@ -68,25 +73,29 @@ class Coordinator:
                 return 403, {"error": "a session with no repository cannot send repository-wide mail"}
             target = next((s for s in self.sessions.values() if s["sessionId"] == body["to"].get("sessionId")
                            and self.mailable(me, s)), None)
-            if target is None:
+            held = next((s for s in self.gone if s["sessionId"] == body["to"].get("sessionId")
+                         and self.mailable(me, s)), None) if target is None else None
+            if target is None and held is None:
                 return 404, {"error": "recipient unavailable"}
             key = (me["agentId"], body["clientRef"])
             if key in self.refs:
                 return 200, {"messageId": self.refs[key], "created": False}
             message_id = f"cm-{len(self.mail) + 1:024x}"
             self.refs[key] = message_id
-            self.mail.append({"messageId": message_id, "to": target["sessionId"], "state": "queued",
+            to = target["sessionId"] if target else f"p:{held['agentId']}:{held['repository']}"
+            self.mail.append({"messageId": message_id, "to": to, "state": "queued",
                               "from": {"agentId": me["agentId"], "sessionId": me["sessionId"]},
                               "repository": me["repository"], "body": body["body"],
                               "priority": body["priority"], "createdAt": 1793000000.0})
-            return 201, {"messageId": message_id, "created": True}
+            return 201, {"messageId": message_id, "created": True, **({"held": True} if held else {})}
         if path == "/api/v1/coordination/inbox":
-            return 200, {"messages": [m for m in self.mail if m["to"] == me["sessionId"] and m["state"] == "queued"
+            mine = (me["sessionId"], f"p:{me['agentId']}:{me['repository']}")
+            return 200, {"messages": [m for m in self.mail if m["to"] in mine and m["state"] == "queued"
                                       and (me["agentId"] in OWNER or m["repository"] == me["repository"])]}
         if path.endswith("/ack") and method == "POST":
             message_id = path.split("/")[-2]
             for m in self.mail:
-                if m["messageId"] == message_id and m["to"] == me["sessionId"]:
+                if m["messageId"] == message_id and m["to"] in (me["sessionId"], f"p:{me['agentId']}:{me['repository']}"):
                     m["state"] = body["state"]
                     return 200, {"messageId": message_id, "state": body["state"]}
             return 404, {"error": "message unavailable"}
@@ -348,6 +357,32 @@ class MailTests(unittest.TestCase):
         error, text, _ = self.call("send", to="opencode-ffff", body="hi")
         self.assertTrue(error)
         self.assertIn("message:any-repo", text)
+
+    def test_mail_to_an_offline_agent_waits_for_its_next_session_in_that_repository(self):
+        # vap-z4yi: codex-bbbb went offline; its next session (a new id) in the same repository reads it.
+        gone = self.coordinator.sessions.pop("tok-peer")
+        self.coordinator.gone.append(gone)
+        self.write_state()
+        error, text, data = self.call("send", to="codex-bbbb", body="read me when you are back")
+        self.assertFalse(error, text)
+        self.assertIn("Held for codex-bbbb", text)
+        self.assertIn("next session of that agent in example-owner/Vapula", text)
+        self.assertTrue(data["sent"][0]["held"])
+        self.coordinator.sessions["tok-back"] = dict(gone, sessionId="cs-9999aaaa9999aaaa9999aaaa")
+        for path in self.state_dir.glob("*.json"):
+            path.unlink()
+        self.write_state(token="tok-back", session="cs-9999aaaa9999aaaa9999aaaa", digest="8" * 24)
+        error, text, data = self.call("inbox")
+        self.assertFalse(error, text)
+        self.assertEqual([m["body"] for m in data["messages"]], ["read me when you are back"])
+
+    def test_an_offline_agent_in_another_repository_is_not_held_for(self):
+        self.coordinator.gone.append(dict(self.coordinator.sessions.pop("tok-stranger")))
+        self.write_state()
+        error, text, _ = self.call("send", to="opencode-ffff", body="hi")
+        self.assertTrue(error)
+        self.assertIn("went offline in the last week", text)
+        self.assertEqual(self.coordinator.mail, [])
 
     def test_send_to_an_unknown_name_is_refused(self):
         self.write_state()

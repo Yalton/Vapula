@@ -344,6 +344,17 @@ class Store:
                                  "AND ended_at IS NULL AND expires_at > ?", (at, session_id, token_hash, at))
             return changed.rowcount == 1
 
+    def coordination_offline(self, *, at, since):
+        """Sessions that ended or lapsed after *since* and before *at*, newest first (vap-z4yi)."""
+        return self._rows("SELECT * FROM coordination_sessions WHERE (ended_at IS NOT NULL OR expires_at <= ?) "
+                          "AND COALESCE(ended_at, expires_at) > ? ORDER BY COALESCE(ended_at, expires_at) DESC, id",
+                          (at, since))
+
+    def coordination_session_by_id(self, session_id):
+        """One coordination session row in any state, or None."""
+        rows = self._rows("SELECT * FROM coordination_sessions WHERE id = ?", (session_id,))
+        return rows[0] if rows else None
+
     def coordination_live(self, *, at):
         return self._rows("SELECT * FROM coordination_sessions WHERE ended_at IS NULL AND expires_at > ? "
                           "ORDER BY repo, started_at, id", (at,))
@@ -739,6 +750,12 @@ class Store:
         rows = self._rows("SELECT id FROM coordination_mail WHERE sender_principal = ? AND client_ref = ?",
                           (principal_id, client_ref))
         return rows[0]["id"] if rows else None
+
+    def coordination_mail_recipient(self, message_id):
+        """The recipient key one message was sent to, or None."""
+        rows = self._rows("SELECT recipient_key FROM coordination_mail_recipients WHERE message_id = ? "
+                          "ORDER BY event_seq LIMIT 1", (message_id,))
+        return rows[0]["recipient_key"] if rows else None
 
     def coordination_mail_inbox(self, session, recipient_keys, *, clock, limit=50, after=None,
                                 any_repo=False):
