@@ -741,15 +741,21 @@ scan. `Authentication expired. Please log back in.` stalls the job until the
 owner signs in again. An `AGY_ERROR` line or exit code 3 ends the attempt as an
 error.
 
-**Builders only.** No read-only role runs on Antigravity yet. Real headless
-runs did keep a read-only worker's rules (vap-oq1a): agy denied `write_file`
-and refused `run_command` through the deny rule, while `read_file` worked.
-Lifting the refusal is vap-cfs7, which first proves that an allowed named file
-(a planner's `PLAN.md`) can still be written. Settings refuse an
-Antigravity agent as team lead or reviewer, and a project planner or
-publication reviewer for Antigravity work runs on the Auto frontier pick
-instead (and waits when that has no usage). `launch.start` refuses a read-only
-Antigravity launch as the last guard.
+**Every role.** Antigravity plans, reviews, leads teams and builds like any
+other provider, and it may review its own builds (vap-cfs7). A read-only role
+runs under deny rules for `command(*)`, `read_url(*)` and `execute_url(*)`, with
+`read_file(/workspace)` allowed. Real headless runs kept those rules (vap-oq1a,
+vap-cfs7): agy refused `run_command` and `write_file`, and a planner's allowed
+`write_file(/workspace/PLAN.md)` both created and edited the plan. A denial
+headless agy cannot ask about ends the turn with status `SUCCESS`, an empty
+response and a `denied_actions` list.
+
+A read-only team member gets the team endpoint and no other MCP server. Its
+rules allow `mcp(team/send_to_agent)`, `mcp(team/read_inbox)` and
+`mcp(team/list_team)` by name; any other MCP tool, even one on the team server,
+is denied. A real run against a fake team server called `list_team` and
+`send_to_agent` and was refused an unlisted `delete_everything` (vap-cfs7). A
+read-only role without a team has `mcp(*)` denied outright.
 
 **No token in a commit.** Every candidate is scanned before it commits
 (`recovery.credential_leaks`): a Google access or refresh token in a changed
@@ -774,7 +780,8 @@ start, the turn publishes and the messages become a follow-up task, as before.
 The state directory is removed when the attempt stops.
 
 **MCP servers.** A writing `agy` worker gets the team endpoint (for a team
-member) and its agent's remote servers (mlbox, Beelze), in the
+member) and its agent's remote servers (mlbox, Beelze); a read-only one gets
+the team endpoint only, in the
 `mcp_config.json` shape `agy mcp add` writes: `serverUrl`, `headers`,
 `disabled`. agy 1.4.12 sends a header exactly as written, with no `${VAR}`
 expansion (checked against a fake MCP server), so the bearer tokens have to be

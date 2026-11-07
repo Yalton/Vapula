@@ -310,23 +310,30 @@ def _copy_tree(source: Path, target: Path, budget: list[int]):
             (target / entry.name).chmod(0o640)
 
 
-def worker_settings(current, *, read_only=False, writable=()):
+def worker_settings(current, *, read_only=False, writable=(), team=False):
     """A worker's agy settings.json: credits off, the checkout trusted, and for a read-only
-    worker only reads and the named files allowed (headless agy denies anything not allowed)."""
+    worker only reads and the named files allowed (headless agy denies anything not allowed).
+
+    *team*: a read-only team worker (a lead, a reviewer) may also call the team endpoint's
+    tools, each allowed by name as mcp(<server>/<tool>); every other MCP tool stays denied."""
     settings = dict(current) if isinstance(current, dict) else {}
     settings.update(NO_CREDITS)
     settings["trustedWorkspaces"] = [WORKSPACE]
     if read_only:
         from fleet import launch
         names = launch.writable_names(writable)
+        from fleet.opencode_config import TEAM_MCP_NAME, TEAM_TOOLS
+        tools = [f"mcp({TEAM_MCP_NAME}/{tool})" for tool in TEAM_TOOLS] if team else []
         settings["permissions"] = {
-            "allow": [f"read_file({WORKSPACE})", *(f"write_file({WORKSPACE}/{name})" for name in names)],
-            "deny": ["command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"],
+            "allow": [f"read_file({WORKSPACE})", *(f"write_file({WORKSPACE}/{name})" for name in names), *tools],
+            # A blanket mcp(*) deny would also refuse the team tools allowed above.
+            "deny": ["command(*)", "read_url(*)", "execute_url(*)", *([] if team else ["mcp(*)"])],
             "ask": []}
     return settings
 
 
-def copy_home(home: Path | None, copies: Path | None, name: str, *, read_only=False, writable=()) -> Path:
+def copy_home(home: Path | None, copies: Path | None, name: str, *, read_only=False, writable=(),
+              team=False) -> Path:
     """A throwaway copy of the master's .gemini for worker *name*, readable by its group.
 
     Files are 0640 and directories 0750, not 0600/0700: the worker runs as UID 10001, never
@@ -351,7 +358,7 @@ def copy_home(home: Path | None, copies: Path | None, name: str, *, read_only=Fa
             current = json.loads(path.read_text())
         except (OSError, ValueError):
             current = {}
-        chosen = json.dumps(worker_settings(current, read_only=read_only, writable=writable), indent=2)
+        chosen = json.dumps(worker_settings(current, read_only=read_only, writable=writable, team=team), indent=2)
         path.write_text(chosen)
         path.chmod(0o640)
         session = target / SESSION_SETTINGS
@@ -404,7 +411,7 @@ def sweep_homes(copies: Path | None, states, now=None) -> dict[str, str]:
 
 
 def claim_home(home: Path | None, copies: Path | None, name: str, *, limit: int | None = None,
-               states=None, read_only=False, writable=()) -> Path:
+               states=None, read_only=False, writable=(), team=False) -> Path:
     """copy_home for worker *name*, or Busy when *limit* (MAX_WORKERS) other workers hold a copy.
 
     The count and the copy happen under one exclusive lock; the new copy counts as soon as
@@ -418,7 +425,7 @@ def claim_home(home: Path | None, copies: Path | None, name: str, *, limit: int 
         live = running(copies, states)
         if live >= limit:
             raise Busy(f"{limit} Antigravity worker(s) already running")
-        return copy_home(home, copies, name, read_only=read_only, writable=writable)
+        return copy_home(home, copies, name, read_only=read_only, writable=writable, team=team)
     finally:
         os.close(fd)
 

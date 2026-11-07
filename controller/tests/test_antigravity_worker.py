@@ -165,10 +165,12 @@ class McpTests(unittest.TestCase):
         self.assertNotIn("FLEET_MCP_CONFIG", env)
         self.assertEqual(args[-1], antigravity_worker.COMMAND)
 
-    def test_a_read_only_worker_gets_no_servers(self):
+    def test_a_read_only_worker_gets_the_team_endpoint_only(self):
+        # A read-only lead or reviewer talks to its team, as on Claude Code; no remote servers.
         args, env = self.launch(read_only=True, team_token="team-secret-1", agent_id="gemini")
+        self.assertEqual(set(json.loads(env["FLEET_MCP_CONFIG"])["mcpServers"]), {TEAM_MCP_NAME})
+        _, env = self.launch(read_only=True, agent_id="gemini")
         self.assertNotIn("FLEET_MCP_CONFIG", env)
-        self.assertNotIn("mcp_config", args[-1])
 
     def test_a_missing_agent_token_never_borrows_another(self):
         _, env = self.launch(agent_id="claude")
@@ -316,15 +318,16 @@ class LaunchStartTests(unittest.TestCase):
         self.assertEqual(got, (WORKER, ""))
         start.assert_called_once_with("/w", "p", name=NAME, model="gemini-4-argon-high")
 
-    def test_no_read_only_role_starts_on_antigravity(self):
-        # Until vap-oq1a proves headless agy keeps a read-only role's rules.
-        with patch("fleet.antigravity.running", return_value=0), \
-                patch("fleet.antigravity_worker.start") as start, \
-                self.assertRaisesRegex(RuntimeError, "read-only"):
-            launch.start("/w", "p", "antigravity", settings={}, name=NAME, engine=ENGINE,
-                         read_only=True, writable=("PLAN.md",))
-        start.assert_not_called()
 
+    def test_a_read_only_role_starts_on_antigravity(self):
+        # vap-cfs7: any provider plans, reviews and leads; agy's settings keep the rules.
+        with patch("fleet.antigravity.running", return_value=0), \
+                patch("fleet.antigravity_worker.start", return_value=WORKER) as start:
+            launch.start("/w", "p", "antigravity", settings={}, name=NAME, engine=ENGINE,
+                         read_only=True, writable=("PLAN.md",), team_token="team-secret-1")
+        kwargs = start.call_args.kwargs
+        self.assertEqual((kwargs["read_only"], kwargs["writable"], kwargs["team_token"]),
+                         (True, ("PLAN.md",), "team-secret-1"))
     def test_the_provider_cap_refuses_a_second_worker(self):
         with patch("fleet.antigravity.running", return_value=antigravity.MAX_WORKERS), \
                 patch("fleet.antigravity_worker.start") as start, \
