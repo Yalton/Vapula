@@ -87,8 +87,18 @@ if [ -z "$host" ] || [ -z "$owner" ]; then
        "making a local workspace with bd init"
   exec "$bd" init --prefix "$prefix" "$@"
 fi
-for start in "git@$host:$owner/" "ssh://git@$host/$owner/" "https://$host/$owner/" "http://$host/$owner/"; do
-  case "$origin" in "$start"?*) owned=1 ;; esac
+# BEADS_OWNER may name several owners (your user and the orgs you run), separated by
+# commas or spaces: a repository moved into one of them stays yours.
+# Gitea owner names ignore case, so the match does too.
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+IFS=', ' read -r -a owners <<< "$(lower "$owner")"
+origin_lower="$(lower "$origin")"
+host_lower="$(lower "$host")"
+for one in "${owners[@]}"; do
+  [ -n "$one" ] || continue
+  for start in "git@$host_lower:$one/" "ssh://git@$host_lower/$one/" "https://$host_lower/$one/" "http://$host_lower/$one/"; do
+    case "$origin_lower" in "$start"?*) owned=1 ;; esac
+  done
 done
 
 if [ -z "$owned" ]; then

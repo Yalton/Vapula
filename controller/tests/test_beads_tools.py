@@ -663,6 +663,20 @@ class InitTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.calls(), [f"enroll foo in {self.clone.resolve()}"])
 
+    def test_several_owners_each_count_as_the_owners(self):
+        for url, owned in (("git@gitea.example.net:agents/Foo.git", True),
+                           ("git@gitea.example.net:example-owner/Foo.git", True),
+                           ("git@gitea.example.net:someone/Foo.git", False)):
+            with self.subTest(url=url):
+                subprocess.run(["git", "-C", str(self.clone), "remote", "remove", "origin"],
+                               capture_output=True)
+                self.origin(url)
+                self.log.unlink(missing_ok=True)
+                result = self.init("foo", BEADS_OWNER="Example-Owner, AGENTS")  # any case
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls(), [f"enroll foo in {self.clone.resolve()}"] if owned
+                                 else ["bd init --prefix foo"])
+
     def test_other_repos_get_a_plain_bd_init_and_never_the_server(self):
         for url in ("git@github.com:example-owner/Foo.git", "git@gitea.example.net:someone/Foo.git",
                     "https://gitea.example.net/example-ownerx/Foo.git", None):

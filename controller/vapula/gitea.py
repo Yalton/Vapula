@@ -10,7 +10,7 @@ import uuid
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from fleet import evidence, merge, project
 
@@ -39,25 +39,60 @@ class Client:
         self.token = token
 
     def request(self, path, method="GET", payload=None):
+        return self._request(path, method, payload)[0]
+
+    def _request(self, path, method="GET", payload=None):
+        """(decoded body, the URL that answered): after a redirect, the URL it landed on."""
+        return self._send(f"{self.base}/api/v1{path}", path, method, payload, hops=1)
+
+    def _same_origin(self, url):
+        """True when *url* is on this client's Gitea: same scheme, host and port."""
+        def origin(value):
+            parts = urlsplit(value)
+            port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+            return parts.scheme, (parts.hostname or "").casefold(), port
+        return origin(url) == origin(self.base)
+
+    def _send(self, url, path, method, payload, hops):
         data = json.dumps(payload).encode() if payload is not None else None
-        req = urllib.request.Request(f"{self.base}/api/v1{path}", data=data, method=method)
+        req = urllib.request.Request(url, data=data, method=method)
         req.add_header("Content-Type", "application/json")
-        req.add_header("Authorization", f"token {self.token}")
+        # Never copied onto a redirect, so the token cannot follow one to another host. A
+        # redirect within this Gitea (a transferred repository's old name) is repeated
+        # below with the token, at the address it pointed to.
+        req.add_unredirected_header("Authorization", f"token {self.token}")
+
+        def redirected(landed):
+            if not landed or not landed.startswith(("http://", "https://")) or landed == url:
+                return None
+            if not self._same_origin(landed):
+                raise GiteaError(0, f"{method} {path}: redirected to another host; not followed")
+            if hops <= 0:
+                raise GiteaError(0, f"{method} {path}: redirected more than once; not followed")
+            return self._send(landed, path, method, payload, hops - 1)
+
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 body = resp.read().decode()
-                return json.loads(body) if body else None
+                landed = resp.geturl() if hasattr(resp, "geturl") else None  # unknown: no redirect trusted
         except urllib.error.HTTPError as exc:
             try:
                 detail = exc.read().decode(errors="replace")
             finally:
                 exc.close()
+            again = redirected(exc.geturl() if hasattr(exc, "geturl") else None)
+            if again is not None:
+                return again
             if self.token:
                 detail = detail.replace(self.token, "[redacted]")  # before truncation can split it
             detail = detail[:300]
             raise GiteaError(exc.code, f"{method} {path}: {detail}") from None
         except urllib.error.URLError as exc:
             raise GiteaError(0, f"{method} {path}: {exc.reason}") from None
+        again = redirected(landed)
+        if again is not None:
+            return again  # answered without the token; asked again with it
+        return (json.loads(body) if body else None), landed
 
     def upload_issue_attachment(self, repo, number, name, data):
         """Upload one bounded controller-copy as a PR issue attachment."""
@@ -175,12 +210,27 @@ class Client:
             return False
         return bool((found.get("permissions") or {}).get("push"))
 
-    def canonical_repo(self, repo):
-        """Resolve an owner/name against Gitea; never use a caller-supplied path as identity."""
+    def _lookup_repo(self, repo):
+        """The repository record for owner/name *repo*, and its full name when Gitea's answer is
+        that repository: the name asked for, or, after a transfer or rename, the name Gitea
+        redirected to (the old name's API path redirects to the new one). A record naming some
+        other repository without that redirect is not trusted: full name None."""
         owner, name = repo.split("/", 1)
-        found = self.request(f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}")
+        found, landed = self._request(f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}")
         full_name = found.get("full_name") if isinstance(found, dict) else None
-        if not isinstance(full_name, str) or full_name.casefold() != repo.casefold():
+        if not isinstance(full_name, str) or "/" not in full_name:
+            return found, None
+        if full_name.casefold() == repo.casefold():
+            return found, full_name
+        new_owner, new_name = full_name.split("/", 1)
+        moved = f"{self.base}/api/v1/repos/{quote(new_owner, safe='')}/{quote(new_name, safe='')}"
+        return found, (full_name if (landed or "").split("?", 1)[0].casefold() == moved.casefold() else None)
+
+    def canonical_repo(self, repo):
+        """Resolve an owner/name against Gitea; never use a caller-supplied path as identity.
+        A moved repository resolves to its new name (vap-bhwi)."""
+        _, full_name = self._lookup_repo(repo)
+        if full_name is None:
             raise GiteaError(0, "repository lookup returned an unexpected identity")
         return full_name
 
@@ -198,16 +248,14 @@ class Client:
         """Exact writable matches among repositories visible to this token."""
         wanted = name.casefold()
         if "/" in name:
-            owner, repo_name = name.split("/", 1)
             try:
-                found = self.request(f"/repos/{quote(owner, safe='')}/{quote(repo_name, safe='')}")
+                found, full_name = self._lookup_repo(name)  # a moved repository answers with its new name
             except GiteaError as exc:
                 if exc.status == 404:
                     return []
                 raise
-            return [found["full_name"]] if (found.get("full_name", "").casefold() == wanted
-                                            and (found.get("permissions") or {}).get("push")
-                                            and not found.get("archived")) else []
+            return [full_name] if (full_name and (found.get("permissions") or {}).get("push")
+                                   and not found.get("archived")) else []
         matches = set()
         page_size = 50
         for page in range(1, 11):
