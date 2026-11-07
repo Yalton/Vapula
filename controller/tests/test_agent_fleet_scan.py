@@ -10426,6 +10426,8 @@ class ScannerLifecycleProofTests(unittest.TestCase):
                 if path == "/repos/o/r/pulls/7/merge" and method == "POST":
                     merged.append(payload)
                     return {}
+                if path == "/repos/o/r/branches/fix%2Fissue-1" and merged:
+                    raise scan.GiteaHTTPError("GET -> 404", 404)  # deleted with the merge
                 raise AssertionError((path, method))
 
             def spawn(_repo, _issue, _bot, _token, _dry_run, **options):
@@ -10484,7 +10486,52 @@ class ScannerLifecycleProofTests(unittest.TestCase):
                 self.assertEqual(closed["id"], bead_id)
                 self.assertEqual(closed["status"], "closed")
                 self.assertEqual(issue["state"], "closed")
-                self.assertEqual(merged, [{"Do": "merge"}])
+                # vap-lh3p: only the checked head is merged, and the fleet branch goes with it.
+                self.assertEqual(merged, [{"Do": "merge", "head_commit_id": "candidate123",
+                                           "delete_branch_after_merge": True}])
+
+
+class MergePayloadTests(unittest.TestCase):
+    """vap-lh3p: fleet merges pin the checked head and delete the fleet branch."""
+
+    @staticmethod
+    def pull(ref, repo="o/r"):
+        return {"number": 7, "head": {"ref": ref, "sha": "abc", "repo": {"full_name": repo}}}
+
+    def test_a_fleet_branch_is_deleted_and_the_checked_head_pinned(self):
+        self.assertEqual(scan.merge_payload(self.pull("bead/vap-1"), "abc"),
+                         {"Do": "merge", "head_commit_id": "abc", "delete_branch_after_merge": True})
+
+    def test_vapulas_own_direct_branch_is_pinned_but_kept(self):
+        self.assertEqual(scan.merge_payload(self.pull("direct/t-1"), "abc"), {"Do": "merge", "head_commit_id": "abc"})
+
+    def check(self, pull, answer):
+        calls = []
+
+        def gitea(path, token, method="GET", payload=None):
+            calls.append(path)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with patch.object(scan, "gitea", side_effect=gitea), patch("builtins.print") as printed:
+            scan.report_branch_left("o/r", pull, "token")
+        return calls, " ".join(str(c) for c in printed.call_args_list)
+
+    def test_a_branch_left_after_the_merge_is_reported(self):
+        calls, said = self.check(self.pull("bead/vap-1"), {"name": "bead/vap-1"})
+        self.assertEqual(calls, ["/repos/o/r/branches/bead%2Fvap-1"])
+        self.assertIn("branch bead/vap-1 was not deleted", said)
+
+    def test_a_deleted_branch_is_quiet_and_errors_never_raise(self):
+        self.assertEqual(self.check(self.pull("bead/vap-1"), scan.GiteaHTTPError("404", 404))[1], "")
+        self.assertIn("could not check", self.check(self.pull("bead/vap-1"), scan.GiteaHTTPError("500", 500))[1])
+        self.assertIn("could not check", self.check(self.pull("bead/vap-1"), OSError("down"))[1])
+
+    def test_direct_and_fork_branches_are_not_checked(self):
+        for pull in (self.pull("direct/t-1"), self.pull("bead/vap-1", repo="fork/r"), {"number": 7, "head": {}}):
+            with self.subTest(pull=pull):
+                self.assertEqual(self.check(pull, {"name": "x"}), ([], ""))
 
 
 class ScannerPublicationReviewTests(unittest.TestCase):
@@ -11509,6 +11556,9 @@ class ProjectRunFlagTests(unittest.TestCase):
         self.assertIn("Postgres or SQLite?", written["bead_needs_owner"])
         self.assertIn("needs-owner/vap-1-conv-7", written["bead_needs_owner"])
         self.assertEqual(written["needs_owner_branches"], "needs-owner/vap-1-conv-7")
+        resume = json.loads(written["needs_owner_resume"])  # vap-7al4.2: where an answer resumes it
+        self.assertEqual((resume["ref"], resume["sha"], resume["base"]),
+                         ("refs/heads/needs-owner/vap-1-conv-7", "ownersha0123456", base))
         self.assertTrue(written["bead_give_up"])
         self.assertEqual(written["phase"], scan.PHASE_STUCK)
         self.assertIn(scan.STUCK_LABEL, m.set_labels.call_args.args[1])
@@ -11659,6 +11709,58 @@ class ProjectRunFlagTests(unittest.TestCase):
     def test_a_requeued_needs_owner_bead_starts_fresh(self):
         for key in ("bead_needs_owner", "needs_owner_question", "needs_owner_kept"):
             self.assertEqual(scan.FRESH_ATTEMPT_FIELDS[key], "")
+
+    SAVED = json.dumps({"ref": "refs/heads/needs-owner/vap-1-conv-7", "sha": "ownersha", "base": "base",
+                        "at": "2026-11-07T10:00:00+00:00"})
+
+    @staticmethod
+    def answered(at):
+        return {"id": "vap-1", "title": "Add X", "metadata": {
+            "fleet_owner_answers": json.dumps([{"at": at, "text": "SQLite."}])}}
+
+    def test_an_answered_needs_owner_bead_resumes_from_its_branch(self):
+        """vap-7al4.2: the owner's answer continues the run's work, not a fresh start."""
+        self.assertEqual(scan.owner_answer_resume(self.answered("2026-11-07T10:05:00+00:00"),
+                                                  {"needs_owner_resume": self.SAVED}),
+                         {"usage_wip_ref": "refs/heads/needs-owner/vap-1-conv-7", "usage_wip_sha": "ownersha",
+                          "usage_wip_base": "base", "resume_reason": scan.RESUME_REASON_OWNER})
+
+    def test_a_bead_requeued_without_a_new_answer_starts_fresh(self):
+        for claimed, metadata in ((self.answered("2026-11-07T09:00:00+00:00"), {"needs_owner_resume": self.SAVED}),
+                                  ({"id": "vap-1"}, {"needs_owner_resume": self.SAVED}),
+                                  (self.answered("2026-11-07T10:05:00+00:00"), {}),
+                                  (self.answered("2026-11-07T10:05:00+00:00"), {"needs_owner_resume": "{bad"}),
+                                  (self.answered("2026-11-07T10:05:00+00:00"),
+                                   {"needs_owner_resume": json.dumps({"ref": "r", "sha": "", "base": "b", "at": "t"})})):
+            with self.subTest(claimed=claimed, metadata=metadata):
+                self.assertEqual(scan.owner_answer_resume(claimed, metadata), {})
+
+    def test_the_requeue_sets_the_resume_and_forgets_the_saved_branch(self):
+        done = {**mirror(needs_owner_resume=self.SAVED), "status": "closed", "external_ref": "bead-o/r#vap-1"}
+        with patch.object(scan.beads, "reopen_closed"), patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "set_description"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print") as printed:
+            scan.queue_repo_bead("o/r", "vap", self.answered("2026-11-07T10:05:00+00:00"), "local",
+                                 {"bead-o/r#vap-1": done})
+        fields = set_metadata.call_args.kwargs
+        self.assertEqual((fields["usage_wip_ref"], fields["usage_wip_sha"], fields["resume_reason"]),
+                         ("refs/heads/needs-owner/vap-1-conv-7", "ownersha", scan.RESUME_REASON_OWNER))
+        self.assertEqual(fields["needs_owner_resume"], "")
+        self.assertIn("with the owner's answer", str(printed.call_args_list))
+
+    def test_spawn_continues_an_answered_bead_with_the_owner_line(self):
+        with patch.object(scan, "project_settings", return_value=BeadWorkerTests.SETTINGS), \
+                patch.object(scan.server_beads, "memories", return_value=""), \
+                patch.object(scan.recovery, "prepare_resume", return_value=(None, "base")), \
+                patch.object(scan, "start_isolated", return_value=worker()) as start:
+            scan.spawn("o/r", {"number": None, "bead": "vap-1", "title": "Add X", "body": "Do X."},
+                       "bot", "token", False, base="integration", tier="local", used={},
+                       bead={"id": "fleet-1", "metadata": {"resume_reason": scan.RESUME_REASON_OWNER}},
+                       resume={"ref": "refs/heads/needs-owner/vap-1-conv-7", "sha": "ownersha", "base": "base"})
+        prompt = start.call_args.args[1]
+        self.assertIn("stopped to ask the owner", prompt)
+        self.assertNotIn("usage limit ran out", prompt)
+        self.assertIn("resume_reason", scan.USAGE_WAIT_CLEARED)  # cleared at launch with the other resume fields
 
     def test_bead_prompt_explains_assumptions_and_needs_owner(self):
         prompt = scan.BEAD_WORKER_PROMPT
