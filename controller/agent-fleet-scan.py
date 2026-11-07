@@ -1594,6 +1594,54 @@ def _usage_clears(providers, used, now, gate=None):
     return until if until is not None and until > now else now + capacity.USAGE_RECHECK_SECONDS
 
 
+def pin_usage_wait(bead, used, now):
+    """(providers, until) when *bead* is pinned to a frontier agent none of whose providers
+    has usage left under its gate, else None (vap-uven). The same test _wake_usage_wait ends
+    a wait on, so a bead put into a wait here is not woken again in the same scan.
+
+    Only a measured shortage counts: when a provider's usage is unknown this scan (a
+    failed poll), the bead stays queued as before rather than every pin moving into a
+    wait and out again on one bad read."""
+    pinned = pinned_agent_id(bead)
+    agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
+    if agent is None or agent.archived or agent.engine.provider not in (*usage.PROVIDERS, "frontier"):
+        return None
+    gate = agent_gate(agent, bead)
+    providers = usage_wait_providers(bead)
+    if not all(isinstance((used or {}).get(name), dict) for name in providers):
+        return None
+    if any(usage.available(name, (used or {}).get(name), gate) for name in providers):
+        return None
+    return providers, _usage_clears(providers, used or {}, now, gate)
+
+
+def hold_pin_for_usage(bead, used, now):
+    """Put a queued mirror whose pinned agent has no usage into a usage wait (vap-uven).
+
+    Dispatch would leave it queued anyway, but the source bead then reads as in
+    progress on the Projects page with nothing saying why. In the wait it shows
+    when the agent's usage resets, and wake_usage_waits hands it back to
+    dispatch then, as for a run paused at its limit. Returns True when it waits.
+    """
+    if bead.get("status") != "open" or USAGE_WAIT_LABEL in (bead.get("labels") or []):
+        return False
+    wait = pin_usage_wait(bead, used, now)
+    if wait is None:
+        return False
+    providers, until = wait
+    stamp = _usage_iso(until)
+    provider = providers[0] if len(providers) == 1 else ""
+    labels = [*(bead.get("labels") or []), USAGE_WAIT_LABEL]
+    beads.set_labels(bead["id"], labels)
+    beads.set_metadata(bead["id"], usage_wait_until=stamp, usage_wait_provider=provider)
+    bead["labels"] = labels
+    bead.setdefault("metadata", {}).update(usage_wait_until=stamp, usage_wait_provider=provider)
+    print(f"  {work_name(bead['metadata'])}: agent {pinned_agent_id(bead)} has no usage left; "
+          f"waiting until {stamp}")
+    mirror_usage_wait(bead, stamp)
+    return True
+
+
 # The usage wait, copied onto the source bead for Vapula's Projects page
 # (vap-a2dx.6). The mirror's usage_wait_mirrored records the stamp last copied.
 SOURCE_USAGE_WAIT_KEYS = ("fleet_usage_wait_until", "fleet_usage_wait_provider")
@@ -1876,6 +1924,13 @@ def wake_usage_waits(used, token, now=None):
             except Exception as exc:  # noqa: BLE001 - the labels stay as they were
                 print(f"  {work_name(bead.get('metadata') or {})}: usage override check deferred "
                       f"({one_line(exc, token)})", file=sys.stderr)
+            try:
+                hold_pin_for_usage(bead, used, now)
+            except ScanTimeout:
+                raise
+            except Exception as exc:  # noqa: BLE001 - it stays queued; the next scan retries
+                print(f"  {work_name(bead.get('metadata') or {})}: usage wait for its agent deferred "
+                      f"({one_line(exc, token)})", file=sys.stderr)
         elif parked_for_handoff(bead, running_workers_once(workers)
                                 if (bead.get("metadata") or {}).get("worker_container") else None):
             try:
@@ -1944,6 +1999,10 @@ def _wake_usage_wait(bead, used, token, now):
     run_free = run in free and (run_block is None or run_block <= now)
     others_free = [name for name in free if name != run]
     until = _usage_epoch(metadata.get("usage_wait_until"))
+    if run and run not in providers:
+        # Handed off to an agent on another provider (the Projects page's "Hand off to"):
+        # the old provider's reset no longer matters, so decide afresh for the new one.
+        until = None
     if until is None:
         if run_free:
             pauses = int(metadata.get("usage_pauses") or 0) + 1
@@ -5822,6 +5881,7 @@ def intake_repo_beads(repos, token, budget, used):
     blocked = set(usage.unavailable_tiers(used)) | missing
     index = beads.index_by_external_ref()
     taken = 0
+    waiting_pins = set()  # agents without usage that took a claim this scan (vap-uven)
     for repo, database, settings in enrolled:
         ladder = [tier for tier in settings["ladder"] if f"tier:{tier}" not in missing]
         # With no default ticket agent for any of its tiers, the repo still
@@ -5886,7 +5946,7 @@ def intake_repo_beads(repos, token, budget, used):
                     if not queue_team_epic(repo, database, epic, mark[1], index, token):
                         break
                 continue
-            pinned, override = (mark[1] if mark else None), None
+            pinned, override, no_usage = (mark[1] if mark else None), None, False
             if pinned:
                 agent = FLEET_SETTINGS.agent(pinned) if FLEET_SETTINGS is not None else None
                 if agent is None or agent.archived:
@@ -5900,10 +5960,28 @@ def intake_repo_beads(repos, token, budget, used):
                                   "it stays claimed by fleet", file=sys.stderr)
                         break
                     continue
-                # Queued even without usage: the claim is held while dispatch
-                # leaves the mirror for its own agent's provider to free up.
+                # Queued even without usage: the claim is held, in a usage wait,
+                # until its own agent's provider frees up. One such claim per agent
+                # is enough (vap-uven): with one already queued, the claim goes back.
                 tier, no_capacity = pin_tier(agent), False
                 override = found_override if tier == "frontier" else None
+                probe = {"labels": [f"{server_beads.AGENT_LABEL}{pinned}",
+                                    *([override_label(override, pinned)] if override else [])]}
+                no_usage = pin_usage_wait(probe, used, time.time()) is not None
+                if no_usage:
+                    holding = ("a bead claimed this scan" if pinned in waiting_pins else None) or next(
+                        (bead["id"] for bead in index.values()
+                         if bead.get("status") != "closed" and pinned_agent_id(bead) == pinned
+                         and bead.get("external_ref") != bead_work.external_ref(repo, claimed["id"])),
+                        None)
+                    if holding:
+                        if server_beads.release(database, claimed["id"], f"agent {pinned} has no usage left"):
+                            print(f"  {repo} {claimed['id']}: agent {pinned} has no usage left and "
+                                  f"{holding} already waits for it; claim handed back")
+                        else:
+                            print(f"  {repo} {claimed['id']}: agent {pinned} has no usage left; handing "
+                                  "the claim back failed, it stays claimed by fleet", file=sys.stderr)
+                        break
             else:
                 tier = bead_work.choose_tier(claimed.get("labels"), ladder, start=settings.get("tier"))
                 if f"tier:{project.RETIRED_TIER}" in (claimed.get("labels") or []):
@@ -5920,6 +5998,8 @@ def intake_repo_beads(repos, token, budget, used):
                 if queue_repo_bead(repo, database, claimed, tier, index, agent=pinned, override=override,
                                    token=token) is None:
                     continue  # handed back to the owner
+                if pinned and no_usage:
+                    waiting_pins.add(pinned)  # wake_usage_waits puts it in the wait
             except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
                 print(f"  {repo} {claimed['id']}: fleet queue write failed "
                       f"({one_line(exc, token)})", file=sys.stderr)
