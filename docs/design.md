@@ -773,7 +773,16 @@ stream-json event carries it. When no id is there, or the new container cannot
 start, the turn publishes and the messages become a follow-up task, as before.
 The state directory is removed when the attempt stops.
 
-**Not yet:** team and remote MCP servers are not given to `agy`.
+**MCP servers.** A writing `agy` worker gets the team endpoint (for a team
+member) and its agent's remote servers (mlbox, Beelze), in the
+`mcp_config.json` shape `agy mcp add` writes: `serverUrl`, `headers`,
+`disabled`. agy 1.4.12 sends a header exactly as written, with no `${VAR}`
+expansion (checked against a fake MCP server), so the bearer tokens have to be
+in the file. The file arrives in `FLEET_MCP_CONFIG`, and the container's shell
+writes it into the private tmpfs home after copying the sign-in, with mode 600.
+The variable is unset before agy starts. The tokens are never on the docker or
+agy argv and never in the host copy of the home. The local stdio servers
+(Serena, Playwright, Eyesol8) are not given to agy yet.
 
 **Pin.** The worker image installs the official 1.4.12 tarball named by
 Google's update manifest, checked by SHA-512, with

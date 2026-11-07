@@ -62,7 +62,9 @@ ProviderBusy = antigravity.Busy
 
 
 def _start_antigravity(workdir, prompt, *, name, models, limits, on_worker, on_launch):
-    """An agy worker: no broker grant, since the worker holds its own Antigravity sign-in."""
+    """An agy worker: no broker grant, since the worker holds its own Antigravity sign-in.
+
+    *models* carries the model and, when set, agent_id and team_token (its MCP servers)."""
     from fleet import antigravity_worker
     # A quick look first, so a full cap records no container; antigravity_worker.start
     # claims the slot for certain, under the cap lock.
@@ -72,8 +74,15 @@ def _start_antigravity(workdir, prompt, *, name, models, limits, on_worker, on_l
         on_worker(name)
     if on_launch:
         on_launch()
-    extra = {"state": models["state"]} if models.get("state") is not None else {}
-    return antigravity_worker.start(workdir, prompt, name=name, model=models["model"], **extra, **limits), ""
+    extra = {key: models[key] for key in ("agent_id", "team_token", "state")
+             if models.get(key) is not None}
+    team_token = extra.get("team_token")
+    try:
+        return antigravity_worker.start(workdir, prompt, name=name, model=models["model"], **extra, **limits), ""
+    except BaseException as exc:
+        if team_token and team_token in str(exc):
+            raise RuntimeError(str(exc).replace(team_token, "[redacted]")) from None
+        raise
 
 
 def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=None,
@@ -122,9 +131,8 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
             # named file (a planner's PLAN.md) is not proven yet: vap-cfs7 lifts this.
             # Callers pick another provider for planners and reviewers before this.
             raise RuntimeError("antigravity cannot run a read-only role yet")
-        # Team MCP is not given to agy yet; its token stays out of the worker.
-        return _start_antigravity(workdir, prompt, name=name,
-                                  models={"model": models["model"], "state": claude_state}, limits=limits,
+        return _start_antigravity(workdir, prompt, name=name, models={**models, "state": claude_state},
+                                  limits=limits,
                                   on_worker=on_worker, on_launch=on_launch)
     # Imported per call: opencode_worker imports this module.
     from fleet import claude_worker, opencode_worker
