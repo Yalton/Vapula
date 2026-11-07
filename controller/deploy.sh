@@ -476,7 +476,7 @@ icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.net
 # pinned commit and shipped inside the image's build context. A failed fetch
 # stops the deploy: the image smoke would fail without it anyway.
 EYESOL8_REPO="$FLEET_EYESOL8_REPO"
-EYESOL8_REV="${FLEET_EYESOL8_REV:-754bcd009d31246b67d80f99b6e6d7119b4feb15}"
+EYESOL8_REV="${FLEET_EYESOL8_REV:-9db5748cb9d56835d672479ccec81d8f3a227f64}"
 stage="$(mktemp -d)"
 cp -R "$SRC/worker-image" "$stage/"
 if ! git clone --quiet --bare "$EYESOL8_REPO" "$stage/eyesol8.git" \
