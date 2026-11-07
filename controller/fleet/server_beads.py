@@ -501,6 +501,44 @@ def blockers_of(row):
     return found
 
 
+# Labels the fleet puts on a bead while it works; an epic it closes keeps none of them
+# (vap-0kjv). The agent:/team: pins stay, as on any closed bead.
+PHASE_PREFIXES = (USAGE_LABEL, "fleet:")
+PHASE_LABELS = (PLAN_PENDING_LABEL,)
+EPIC_REASON_LIMIT = 900
+
+
+def finished_epics(database):
+    """[(epic, children)] for each open fleet epic whose children are all closed (vap-0kjv).
+
+    A fleet epic is one labelled `fleet`, `agent:<id>` or `team:<name>`. It needs
+    at least one child; a deferred, blocked or open child keeps it open, and so
+    does a `human` or `fleet:held` label, which the owner set to stop the fleet.
+    """
+    found = []
+    for epic in run_json(database, ["list", "--type", "epic", "--status", "open", "--label-regex", MARK_REGEX,
+                                    "--limit", "0"]):
+        if set(epic.get("labels") or []) & {HUMAN_LABEL, HELD_LABEL}:
+            continue
+        children = run_json(database, ["list", "--all", "--parent", epic["id"], "--limit", "0"])
+        if children and all(child.get("status") == "closed" for child in children):
+            found.append((epic, children))
+    return found
+
+
+def close_finished_epic(database, epic, children):
+    """Strip the fleet's phase labels from *epic*, then close it naming its children."""
+    phase = [label for label in epic.get("labels") or []
+             if label.startswith(PHASE_PREFIXES) or label in PHASE_LABELS]
+    if phase:
+        remove_labels(database, epic["id"], phase)
+    ids = sorted(child["id"] for child in children)
+    reason = f"All {len(ids)} children closed: {', '.join(ids)}"
+    if len(reason) > EPIC_REASON_LIMIT:
+        reason = reason[:EPIC_REASON_LIMIT - 4].rsplit(", ", 1)[0] + ", ..."
+    close(database, epic["id"], reason)
+
+
 def claim_team_children(database, epic, team):
     """Claim *epic*'s open children handed to team *team*, blocked ones too,
     so one team job can plan the whole epic (vap-nwzg.6.4); return their

@@ -2582,6 +2582,62 @@ class ProjectRunLabelTests(ServerBeadsTestCase):
         self.assertIn("fleet_usage_wait_provider", args)
 
 
+class FinishedEpicTests(unittest.TestCase):
+    """vap-0kjv: a fleet epic whose children are all closed is closed, without the fleet's phase labels."""
+
+    EPICS = [{"id": "m3", "issue_type": "epic", "status": "open", "labels": ["agent:codex", "usage:past-gate"]},
+             {"id": "m4", "issue_type": "epic", "status": "open", "labels": ["agent:codex"]},
+             {"id": "empty", "issue_type": "epic", "status": "open", "labels": ["fleet"]},
+             {"id": "held", "issue_type": "epic", "status": "open", "labels": ["agent:codex", "human"]}]
+    CHILDREN = {"m3": [{"id": "m3.1", "status": "closed"}, {"id": "m3.2", "status": "closed"}],
+                "m4": [{"id": "m4.1", "status": "closed"}, {"id": "m4.2", "status": "open"}],
+                "empty": [],
+                "held": [{"id": "held.1", "status": "closed"}]}
+
+    def listed(self, database, args, actor=None):
+        if args[:3] == ["list", "--type", "epic"]:
+            self.assertEqual(args, ["list", "--type", "epic", "--status", "open", "--label-regex",
+                                    server_beads.MARK_REGEX, "--limit", "0"])
+            return self.EPICS
+        self.assertEqual(args[:3], ["list", "--all", "--parent"])
+        return self.CHILDREN[args[3]]
+
+    def test_only_an_epic_with_every_child_closed_is_finished(self):
+        with patch.object(server_beads, "run_json", side_effect=self.listed):
+            found = server_beads.finished_epics("vap")
+        self.assertEqual([(epic["id"], [c["id"] for c in children]) for epic, children in found],
+                         [("m3", ["m3.1", "m3.2"])])
+
+    def test_a_deferred_or_blocked_child_keeps_the_epic_open(self):
+        for state in ("deferred", "blocked", "in_progress"):
+            with self.subTest(state=state):
+                self.CHILDREN = {**FinishedEpicTests.CHILDREN, "m3": [{"id": "m3.1", "status": "closed"},
+                                                                     {"id": "m3.2", "status": state}]}
+                with patch.object(server_beads, "run_json", side_effect=self.listed):
+                    self.assertEqual(server_beads.finished_epics("vap"), [])
+
+    def test_closing_strips_phase_labels_keeps_the_pin_and_names_the_children(self):
+        calls = []
+        epic = {"id": "m3", "labels": ["agent:codex", "usage:past-gate", "usage:past-gate:codex", "fleet:ask",
+                                       "plan:pending", "assumed"]}
+        with patch.object(server_beads, "run", side_effect=lambda database, args, actor=None: calls.append(args)):
+            server_beads.close_finished_epic("vap", epic, self.CHILDREN["m3"])
+        self.assertEqual(calls[0], ["update", "m3", "--remove-label", "usage:past-gate",
+                                    "--remove-label", "usage:past-gate:codex", "--remove-label", "fleet:ask",
+                                    "--remove-label", "plan:pending"])
+        self.assertEqual(calls[1][:2], ["close", "m3"])
+        self.assertIn("All 2 children closed: m3.1, m3.2", calls[1])
+
+    def test_a_long_reason_is_cut_at_a_child(self):
+        calls = []
+        children = [{"id": f"vap-{n:04d}", "status": "closed"} for n in range(300)]
+        with patch.object(server_beads, "run", side_effect=lambda database, args, actor=None: calls.append(args)):
+            server_beads.close_finished_epic("vap", {"id": "m3", "labels": []}, children)
+        reason = calls[0][calls[0].index("--reason") + 1]
+        self.assertLessEqual(len(reason), server_beads.EPIC_REASON_LIMIT)
+        self.assertTrue(reason.startswith("All 300 children closed: vap-0000, ") and reason.endswith(", ..."))
+
+
 class TeamChildrenTests(unittest.TestCase):
     """claim_team_children (vap-nwzg.6.4): a team epic's children, blocked ones too, claimed up front."""
 

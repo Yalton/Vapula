@@ -5502,7 +5502,7 @@ class BeadIntakeTests(unittest.TestCase):
 
     def intake(self, claims, *, settings=None, reachable=True, index=None, blocked=(),
                budget=2, missing=(), released=True, created=("fleet-9",), pinned=None, used=None, mark=None,
-               mark_by=None, stub=None, override=None):
+               mark_by=None, stub=None, override=None, finished=(), close_epic=None):
         mark = mark or (("agent", pinned) if pinned else None)
         marks = ({"side_effect": lambda database, bead_id: (mark_by(bead_id), override)} if mark_by
                  else {"return_value": (mark, override)})
@@ -5514,12 +5514,15 @@ class BeadIntakeTests(unittest.TestCase):
                 patch.object(scan.server_beads, "claim", side_effect=claims) as claim, \
                 patch.object(scan.server_beads, "release", return_value=released) as release, \
                 patch.object(scan.server_beads, "waiting", return_value=[]), \
+                patch.object(scan.server_beads, "finished_epics", return_value=list(finished)), \
+                patch.object(scan.server_beads, "close_finished_epic", side_effect=close_epic) as closer, \
                 patch.object(scan.beads, "index_by_external_ref", return_value=index or {}), \
                 patch.object(scan.beads, "create", side_effect=list(created) * 10) as create, \
                 patch.object(scan.usage, "unavailable_tiers", return_value=list(blocked)), \
                 patch.object(scan, "tiers_without_agent", return_value=list(missing)), \
                 patch("builtins.print") as printed:
             count = scan.intake_repo_beads(["o/r"], "token", budget, used or {})
+        self.closed_epics = closer.call_args_list
         return count, claim, release, create, printed
 
     def test_a_ready_bead_becomes_a_mirror_in_the_fleet_queue(self):
@@ -5537,6 +5540,36 @@ class BeadIntakeTests(unittest.TestCase):
         self.assertEqual(metadata["issue_title"], "Add X")
         self.assertIn("bead_intake_at", metadata)
         self.assertNotIn("issue", metadata)
+
+    def test_a_finished_epic_is_closed_before_claims_so_the_epic_it_blocked_runs_this_scan(self):
+        # vap-0kjv: M3's children are all closed; closing M3 makes M4's first child ready.
+        m3 = {"id": "vap-m3", "labels": ["agent:codex", "usage:past-gate"]}
+        children = [{"id": "vap-m3.1", "status": "closed"}]
+        order = []
+        m4_child = {**self.CLAIMED, "id": "vap-m4.1"}
+
+        def claims(database, **kwargs):
+            order.append("claim")
+            return m4_child if order.count("claim") == 1 and "close" in order else None
+
+        count, _, _, create, printed = self.intake(
+            claims, finished=[(m3, children)], close_epic=lambda database, epic, kids: order.append("close"))
+        self.assertEqual(order[:2], ["close", "claim"])
+        self.assertEqual(count, 1)
+        self.assertEqual([c.args for c in self.closed_epics], [("vap", m3, children)])
+        self.assertEqual(create.call_args.kwargs["metadata"]["source_bead"], "vap-m4.1")
+        self.assertIn("vap-m3: closed the epic, all 1 children are closed",
+                      " ".join(str(c) for c in printed.call_args_list))
+
+    def test_a_failed_epic_close_is_reported_and_intake_goes_on(self):
+        epic = {"id": "vap-m3", "labels": []}
+
+        def fail(database, epic, kids):
+            raise RuntimeError("bd down")
+        count, _, _, _, printed = self.intake([self.CLAIMED, None], finished=[(epic, [{"id": "c"}])], close_epic=fail)
+        self.assertEqual(count, 1)
+        self.assertIn("vap-m3: closing the finished epic failed (bd down)",
+                      " ".join(str(c) for c in printed.call_args_list))
 
     def test_claims_stop_at_the_budget(self):
         count, claim, _, _, _ = self.intake([self.CLAIMED, {**self.CLAIMED, "id": "vap-2"}, None], budget=1)
@@ -9588,6 +9621,7 @@ class PinnedIntakeTests(unittest.TestCase):
                 patch.object(scan.server_beads, "release", return_value=True) as release, \
                 patch.object(scan.server_beads, "reachable", return_value=True), \
                 patch.object(scan.server_beads, "waiting", return_value=[]), \
+                patch.object(scan.server_beads, "finished_epics", return_value=[]), \
                 patch.object(scan, "project_settings", return_value=self.SETTINGS), \
                 patch.object(scan.beads, "index_by_external_ref", return_value={}), \
                 patch.object(scan.beads, "create") as create, \
@@ -9681,6 +9715,7 @@ class TeamIntakeTests(unittest.TestCase):
                 patch.object(scan.server_beads, "release", return_value=True) as release, \
                 patch.object(scan.server_beads, "reachable", return_value=True), \
                 patch.object(scan.server_beads, "waiting", return_value=[]), \
+                patch.object(scan.server_beads, "finished_epics", return_value=[]), \
                 patch.object(scan, "project_settings", return_value=BeadIntakeTests.SETTINGS), \
                 patch.object(scan.beads, "index_by_external_ref", return_value={}), \
                 patch.object(scan.beads, "create") as create, \
