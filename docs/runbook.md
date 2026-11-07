@@ -590,7 +590,7 @@ python3 -m fleet.repo_moved yalt/watchtower homelab/watchtower --apply
 systemctl --user start vapula
 ```
 
-Spell both names exactly as Gitea does; the scanner keys its state files by that spelling, and the command refuses a spelling Gitea or the fleet's own records disagree with. It holds the scanner's lock while it runs. It refuses, changing nothing, while a scan is running, while the fleet or Vapula still has live work under the old name, or when state already kept under the new name would clash (a dry run lists each clash). SSH remotes are not redirected: repoint clones with `git remote set-url origin git@HOST:NEWOWNER/NAME.git`. If the new owner is an org, add it to `BEADS_OWNER` (comma-separated) on each client.
+Spell both names exactly as Gitea does; the scanner keys its state files by that spelling, and the command refuses a spelling Gitea or the fleet's own records disagree with. It holds the scanner's lock while it runs. It refuses, changing nothing, while a scan is running, while the fleet or Vapula still has live work under the old name, or when state already kept under the new name would clash. A dry run lists every planned change and each clash, then exits 2 if anything clashes, as `--apply` would, so a script can gate `--apply` on the dry run's exit status. A clash is usually a stale entry under the new name; remove it and run again. SSH remotes are not redirected: repoint clones with `git remote set-url origin git@HOST:NEWOWNER/NAME.git`. If the new owner is an org, add it to `BEADS_OWNER` (comma-separated) on each client.
 
 ### Owner decisions and the fork token
 
