@@ -3779,6 +3779,90 @@ class RepairStuckResumeTests(unittest.TestCase):
         start.assert_not_called()
 
 
+class AdoptFixedConflictHeadTests(unittest.TestCase):
+    """vap-1jce: a conflict resolution that failed verification gives the bead
+    up with its reviewed pull request still open. The owner pushes a fixed
+    merge commit and labels the server bead fleet:adopt-head; intake returns
+    the publication to CI on that head instead of starting again."""
+
+    CLAIMED = {"id": "vap-1", "title": "Add X", "description": "Do X.", "labels": [scan.ADOPT_HEAD_LABEL]}
+    PULL = {"number": 57, "head": {"sha": "fixed-head", "ref": "bead/vap-1"}}
+
+    def _mirror(self, **metadata):
+        return {"id": "fleet-1", "status": "closed", "labels": ["tier:frontier", scan.STUCK_LABEL],
+                "metadata": {"repo": "o/r", "source_bead": "vap-1", "source_database": "vap",
+                             "phase": scan.PHASE_STUCK, "publication_state": "repair-stuck",
+                             "attempt_kind": "conflict", "conflict_pr": "57", "conflict_head_sha": "old-head",
+                             "candidate_commit": "old-head", "fleet_shas": "old-head",
+                             "conflict_attempts": 1, "merge_conflict_sha": "old-head",
+                             "repair_stuck_reason": "conflict resolution failed verification",
+                             "bead_give_up": "Conflict repair stopped", "bead_released": 1, **metadata}}
+
+    def _queue(self, existing, pull):
+        fields = {}
+        with patch.object(scan, "open_bead_pull", return_value=pull), \
+                patch.object(scan.beads, "reopen_closed") as reopen, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_description") as set_description, \
+                patch.object(scan.beads, "set_metadata", side_effect=lambda _id, **f: fields.update(f)), \
+                patch.object(scan.beads, "run") as run, \
+                patch.object(scan.server_beads, "note") as note, \
+                patch.object(scan.server_beads, "add_labels") as add_labels, \
+                patch.object(scan.server_beads, "remove_labels") as remove_labels, \
+                patch.object(scan.server_beads, "release", return_value=True) as release, \
+                patch("builtins.print"):
+            result = scan.queue_repo_bead("o/r", "vap", self.CLAIMED, "frontier",
+                                          {"bead-o/r#vap-1": existing}, token="token")
+        return result, fields, locals()
+
+    def test_the_owners_head_goes_back_to_ci_without_a_fresh_start(self):
+        result, fields, calls = self._queue(self._mirror(), self.PULL)
+        self.assertEqual(result, "fleet-1")
+        calls["reopen"].assert_called_once_with("fleet-1")
+        calls["set_labels"].assert_called_once_with("fleet-1", ["tier:frontier"])
+        calls["run"].assert_called_once_with(["update", "fleet-1", "--claim"], actor=scan.FLEET_ACTOR)
+        self.assertEqual(fields["phase"], scan.PHASE_AWAITING_CI)
+        self.assertEqual(fields["candidate_commit"], "fixed-head")
+        self.assertEqual(fields["publication_state"], "pr-created")
+        self.assertEqual((fields["bead_give_up"], fields["bead_released"]), ("", ""))
+        self.assertEqual((fields["conflict_attempts"], fields["merge_conflict_sha"]), (0, ""))
+        self.assertEqual((fields["adopted_head"], fields["outside_head"]), ("fixed-head", "yes"))
+        self.assertNotIn("learned", fields)  # no FRESH_ATTEMPT_FIELDS reset
+        calls["set_description"].assert_not_called()
+        calls["remove_labels"].assert_called_once_with("vap", "vap-1", [scan.ADOPT_HEAD_LABEL])
+        calls["release"].assert_not_called()
+        calls["note"].assert_not_called()
+
+    def test_anything_else_is_handed_back_to_the_owner_not_started_afresh(self):
+        cases = {"the pull request was closed": (self._mirror(), None),
+                 "another pull request is open": (self._mirror(), {**self.PULL, "number": 58}),
+                 "the give-up was not a conflict": (self._mirror(attempt_kind="normal"), self.PULL),
+                 "the bead was never given up": (self._mirror(bead_give_up=""), self.PULL)}
+        for name, (existing, pull) in cases.items():
+            with self.subTest(name):
+                result, fields, calls = self._queue(existing, pull)
+                self.assertIsNone(result)
+                calls["reopen"].assert_not_called()
+                self.assertEqual(fields, {})
+                self.assertIn("fleet:adopt-head refused", calls["note"].call_args.args[2])
+                calls["remove_labels"].assert_called_once_with("vap", "vap-1", [scan.ADOPT_HEAD_LABEL])
+                calls["add_labels"].assert_called_once_with("vap", "vap-1", [scan.server_beads.HUMAN_LABEL])
+                calls["release"].assert_called_once()
+
+    def test_without_the_label_a_requeued_give_up_still_starts_afresh(self):
+        claimed = {**self.CLAIMED, "labels": []}
+        fields = {}
+        with patch.object(scan, "open_bead_pull") as pull, patch.object(scan.beads, "reopen_closed"), \
+                patch.object(scan.beads, "set_labels"), patch.object(scan.beads, "set_description"), \
+                patch.object(scan.beads, "set_metadata", side_effect=lambda _id, **f: fields.update(f)), \
+                patch("builtins.print"):
+            scan.queue_repo_bead("o/r", "vap", claimed, "frontier", {"bead-o/r#vap-1": self._mirror()},
+                                 token="token")
+        pull.assert_not_called()
+        self.assertEqual(fields["phase"], "queued")
+        self.assertEqual(fields["candidate_commit"], "")
+
+
 class StuckResumeTests(unittest.TestCase):
     """Every stuck kind whose notice says removing agent-stuck resumes it does
     resume (vap-540u); the others are not touched by a removed label."""

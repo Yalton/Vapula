@@ -4964,6 +4964,69 @@ FRESH_ATTEMPT_FIELDS = {
     **{attempts_key(t): 0 for t in project.TIERS}}
 
 
+# On a server bead the fleet gave up on: take the pull request's current head,
+# which the owner fixed, instead of starting the work again (vap-1jce).
+ADOPT_HEAD_LABEL = "fleet:adopt-head"
+
+
+def adoptable_give_up(metadata):
+    """Whether a closed mirror ended as a conflict resolution stopped before publication,
+    its pull request (conflict_pr) left open at conflict_head_sha."""
+    origin = (metadata.get("repair_origin_kind") if metadata.get("attempt_kind") == "repair"
+              else metadata.get("attempt_kind"))
+    return bool(metadata.get("bead_give_up") and metadata.get("publication_state") == "repair-stuck"
+                and origin == "conflict" and metadata.get("conflict_pr") and metadata.get("conflict_head_sha"))
+
+
+def adopt_fixed_conflict_head(repo, database, claimed, existing, labels, token):
+    """Return a given-up conflict publication to CI on the head its owner pushed.
+
+    A conflict worker's resolution that fails verification leaves the
+    reviewed pull request open and the bead given up. Starting again would
+    discard that work; the owner pushes a fixed merge commit to the bead's
+    branch instead and labels the server bead fleet:adopt-head. The mirror is
+    reopened and claimed at awaiting-ci on that head, with no builder or
+    reviewer run: the head's CI is its gate, as for any commit someone pushes
+    to a fleet pull request, and a head that still conflicts gets a new
+    bounded conflict repair. Anything else is handed back to the owner with a
+    note rather than started afresh; the label comes off either way.
+    """
+    metadata = existing.get("metadata") or {}
+    bead_id = claimed["id"]
+    pull = open_bead_pull(repo, bead_id, token) if adoptable_give_up(metadata) else None
+    head = ((pull or {}).get("head") or {}).get("sha")
+    if not adoptable_give_up(metadata):
+        reason = "the fleet's last run of it was not a conflict resolution it gave up on"
+    elif not pull or str(pull.get("number")) != str(metadata["conflict_pr"]) or not head:
+        reason = f"pull request #{metadata['conflict_pr']} is no longer open on {bead_work.branch_name(bead_id)}"
+    else:
+        reason = None
+    if reason:
+        server_beads.note(database, bead_id, f"{ADOPT_HEAD_LABEL} refused: {reason}. Remove {ADOPT_HEAD_LABEL} "
+                                             f"and {server_beads.HUMAN_LABEL} to start the work again.")
+        server_beads.remove_labels(database, bead_id, [ADOPT_HEAD_LABEL])
+        server_beads.add_labels(database, bead_id, [server_beads.HUMAN_LABEL])
+        if not server_beads.release(database, bead_id, f"{ADOPT_HEAD_LABEL} refused"):
+            print(f"  {repo} {bead_id}: handing the claim back failed, it stays claimed by fleet", file=sys.stderr)
+        print(f"  {repo} {bead_id}: {ADOPT_HEAD_LABEL} refused: {reason}")
+        return None
+    mirror = existing["id"]
+    beads.reopen_closed(mirror)
+    beads.set_labels(mirror, labels)
+    beads.set_metadata(mirror, phase=PHASE_AWAITING_CI, candidate_commit=head, publication_state="pr-created",
+                       bead_intake_at=datetime.now(timezone.utc).isoformat(), bead_give_up="", bead_released="",
+                       bead_closed="", conflict_attempts=0, merge_conflict_sha="", conflict_trusted_workspace="",
+                       repair_stuck_reason="", stuck_reason="", **LIVE_PROOF_CLEARED,
+                       **adopted_head(metadata, head))
+    beads.run(["update", mirror, "--claim"], actor=FLEET_ACTOR)
+    try:
+        server_beads.remove_labels(database, bead_id, [ADOPT_HEAD_LABEL])
+    except Exception as exc:  # noqa: BLE001 - the adoption stands; a later give-up is the owner's again
+        print(f"  {repo} {bead_id}: removing {ADOPT_HEAD_LABEL} failed ({one_line(exc, token)})", file=sys.stderr)
+    print(f"  {repo} {bead_id}: {ADOPT_HEAD_LABEL}: {mirror} back to CI on #{pull['number']} at {head[:12]}")
+    return mirror
+
+
 def bug_mark(claimed):
     """"yes" for a claimed repo bead labelled bug (or of bd type bug), else ""."""
     return "yes" if bug_outcome.is_bug(claimed.get("labels"), claimed.get("issue_type")) else ""
@@ -4978,8 +5041,9 @@ def bug_work(issue, bead):
     return bug_outcome.is_bug(issue.get("labels"))
 
 
-def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=None):
-    """Put a claimed repo bead in the fleet queue as a mirror bead; return its id.
+def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=None, token=None):
+    """Put a claimed repo bead in the fleet queue as a mirror bead; return its id,
+    or None when an owner's fleet:adopt-head was refused and the bead handed back.
 
     The mirror rides the queue's existing dispatch, escalation and merge
     machinery. A mirror still open or running is kept: its attempts must not
@@ -5009,6 +5073,8 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=N
             beads.set_labels(existing["id"], refreshed)
         print(f"  {repo} {claimed['id']}: already queued as {existing['id']}; claim kept")
         return existing["id"]
+    if ADOPT_HEAD_LABEL in (claimed.get("labels") or []):
+        return adopt_fixed_conflict_head(repo, database, claimed, existing, labels, token)
     # Worked before (merged or given up) and made ready again by a human.
     beads.reopen_closed(existing["id"])
     beads.set_labels(existing["id"], labels)
@@ -5590,7 +5656,9 @@ def intake_repo_beads(repos, token, budget, used):
                           "back failed, it stays claimed by fleet", file=sys.stderr)
                 break
             try:
-                queue_repo_bead(repo, database, claimed, tier, index, agent=pinned, override=override)
+                if queue_repo_bead(repo, database, claimed, tier, index, agent=pinned, override=override,
+                                   token=token) is None:
+                    continue  # handed back to the owner
             except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
                 print(f"  {repo} {claimed['id']}: fleet queue write failed "
                       f"({one_line(exc, token)})", file=sys.stderr)

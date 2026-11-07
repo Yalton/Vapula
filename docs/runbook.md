@@ -664,6 +664,26 @@ from the bot still merges while its bead is stuck. An enrollment hold clears
 by itself once `.fleet.json` is fixed. The stall notice on the issue says
 which of these applies.
 
+#### A repo bead given up after a failed conflict resolution
+
+When a conflict worker's resolution fails verification on a repo bead, the
+fleet gives the bead up (`fleet:failed`, `human`) but leaves its reviewed pull
+request open. Removing those two labels starts the work again from nothing.
+To keep the pull request instead:
+
+1. Push a fixed merge commit to the bead's branch (`bead/<id>`).
+2. On the server bead, add `fleet:adopt-head` and remove `human` and
+   `fleet:failed`.
+
+The next scan claims the bead, reopens its mirror and returns the
+publication to waiting for CI on the head you pushed, with no builder or
+reviewer run. That head's CI is its gate, as for any commit pushed to a
+fleet pull request, and the pull request merges when it is green. A head
+that still conflicts gets a new bounded conflict repair. The scan removes
+`fleet:adopt-head` when it acts on it. If the pull request is no longer open,
+or the bead's last run was not a conflict resolution it gave up on, the scan
+hands the bead back with `human` and a note saying why.
+
 ### Red default-branch CI
 
 Fleet merges are checked on the integration branch. The default branch's own
