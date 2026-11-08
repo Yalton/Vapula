@@ -182,6 +182,38 @@ class RepoViewTests(unittest.TestCase):
         self.assertEqual((items["a-pch.1"]["state"], items["a-pch.1"]["blocked_via"]), ("ready", None))
         self.assertEqual(items["a-pch.3.1"]["state"], "ready")
 
+    def test_a_finished_project_keeps_its_epics_under_finished(self):
+        # vap-kik1: Allstotle ended and the page said only "No open epics".
+        rows = [bead("a-1", kind="epic", status="closed"), bead("a-1.1", parent="a-1", status="closed"),
+                bead("a-1.2", kind="epic", parent="a-1", status="closed"),
+                bead("a-1.2.1", parent="a-1.2", status="closed"), bead("a-1.3", parent="a-1", status="deferred"),
+                bead("a-2", kind="epic", status="closed"), bead("loose", status="closed")]
+        rows[0]["closed_at"], rows[0]["close_reason"] = "2026-11-08T07:00:00Z", "Merged in PR #50"
+        view = projects.repo_view(rows)
+        self.assertEqual((view["epics"], view["beads"]), ([], []))
+        finished = by_id(view["finished"])
+        self.assertEqual(set(finished), {"a-1", "a-2"})
+        self.assertEqual((finished["a-1"]["closed_at"], finished["a-1"]["close_reason"]),
+                         ("2026-11-08T07:00:00Z", "Merged in PR #50"))
+        self.assertEqual(finished["a-1"]["counts"]["total"], 3)
+        self.assertEqual({item["id"]: item["epic"] for item in view["finished_beads"]},
+                         {"a-1": "a-1", "a-1.1": "a-1", "a-1.2": "a-1", "a-1.2.1": "a-1", "a-1.3": "a-1", "a-2": "a-2"})
+        self.assertEqual(view["totals"], {"closed": 2, "deferred": 1, "open": 0})
+        self.assertTrue(view["complete"])
+        self.assertEqual(view["state"], "finished")
+
+    def test_open_and_finished_epics_side_by_side(self):
+        rows = [bead("m-1", kind="epic"), bead("m-1.1", parent="m-1"),
+                bead("m-1.2", parent="m-1", status="closed"),
+                bead("m-2", kind="epic", status="closed"), bead("m-2.1", parent="m-2", status="closed")]
+        view = projects.repo_view(rows)
+        self.assertEqual([epic["id"] for epic in view["epics"]], ["m-1"])
+        self.assertEqual([epic["id"] for epic in view["finished"]], ["m-2"])
+        self.assertNotIn("m-2.1", by_id(view["beads"]))  # an open lane keeps its own closed beads only
+        self.assertEqual(view["totals"], {"closed": 2, "deferred": 0, "open": 1})
+        self.assertFalse(view["complete"])
+        self.assertFalse(projects.repo_view([bead("x")])["complete"])  # no epics: nothing to complete
+
     def test_an_open_epic_under_a_closed_epic_gets_its_own_lane(self):
         rows = [bead("p-1", kind="epic", status="closed"),
                 bead("p-1.1", parent="p-1", status="closed"),
@@ -537,7 +569,6 @@ class StartProjectTests(unittest.TestCase):
         self.assertEqual([w[1][1] for w in writes], [])
         self.assertEqual(result["failed"], [{"epic": "w-1", "error": "bd failed: Error: boom"},
                                             {"epic": "w-2", "error": "w-2 was not found"},
-                                            {"epic": "w-3", "error": "w-3 is closed"},
                                             {"epic": "w-4", "error": "w-4 is handed to team x"}])
 
     def test_a_project_view_holds_its_own_epics_only(self):
@@ -546,6 +577,8 @@ class StartProjectTests(unittest.TestCase):
         self.assertEqual([epic["id"] for epic in mine["epics"]], ["w-2"])
         self.assertEqual({item["epic"] for item in mine["beads"]}, {"w-2"})
         self.assertEqual(mine["state"], "queued")
+        ended = projects.repo_view([bead("e-1", kind="epic", status="closed"), bead("e-1.1", parent="e-1", status="closed")])
+        self.assertEqual(projects.project_view(ended, ["e-1"])["state"], "finished")  # vap-kik1
         gone = projects.project_view(view, ["w-9"])
         self.assertEqual((gone["epics"], gone["state"], gone["missing"]), ([], "empty", ["w-9"]))
 

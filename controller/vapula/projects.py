@@ -281,8 +281,12 @@ def repo_view(rows, tickets=None):
     Each bead belongs to the lane of its highest open epic, closed epics in between
     skipped, however deep it is nested; an open epic with none above it is a lane. An
     open bead with no open epic above it, but a closed one, belongs to the lane of its
-    highest closed epic (marked closed), so it is never hidden. Beads under no epic belong
-    to no project and are left out, as is closed work under no open epic.
+    highest closed epic (marked closed), so it is never hidden; a deferred one shows
+    under finished. Beads under no epic belong
+    to no project and are left out. Closed work under no open epic is drawn apart, in
+    `finished`: a lane per highest closed epic, so a project that ended still shows what
+    it did (vap-kik1). `totals` counts every bead under an epic by status, and
+    `complete` says the repository has epics and none is open.
     ValueError when *rows* is not a list of beads.
     """
     check_rows(rows)
@@ -297,85 +301,118 @@ def repo_view(rows, tickets=None):
         open_epics = [other for other in line if is_epic(other) and is_open(other)]
         if open_epics:
             lane_of[bead_id] = open_epics[-1]
-        elif is_open(bead_id) and not is_epic(bead_id) and any(is_epic(other) for other in chain):
+        elif (by_id[bead_id].get("status") not in ("closed", "deferred") and not is_epic(bead_id)
+              and any(is_epic(other) for other in chain)):  # deferred work shows under finished
             lane_of[bead_id] = [other for other in chain if is_epic(other)][-1]
     for top in set(lane_of.values()):
         lane_of[top] = top  # a closed lane top is its own lane's header
+    finished_of = {}
+    for bead_id, chain in chains.items():
+        line = [bead_id, *chain]
+        if bead_id not in lane_of and any(is_epic(other) for other in line):
+            finished_of[bead_id] = [other for other in line if is_epic(other)][-1]
     beads, epics = [], []
     for top in _lane_order(set(lane_of.values()), by_id):
-        members = [bead_id for bead_id, lane in lane_of.items() if lane == top]
-        depth = lambda bead_id: 0 if bead_id == top else (chains[bead_id].index(top) + 1
-                                                         if top in chains[bead_id] else len(chains[bead_id]))
-        members.sort(key=lambda bead_id: (depth(bead_id), bead_id))
-        lane = []
-        for bead_id in members:
-            row = by_id[bead_id]
-            labels = _labels(row)
-            metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-            agent = team = None
-            for other in [bead_id, *chains[bead_id]]:  # the nearest mark, as server_beads.handoff_mark
-                found = _labels(by_id[other])
-                agent, team = server_beads.agent_label(found), server_beads.team_label(found)
-                if agent or team:
-                    break
-            wait = metadata.get(USAGE_WAIT_UNTIL)
-            ticket = tickets.get(bead_id)
-            state = _bead_state(row, labels, metadata, by_id, chains[bead_id])
-            blocked_by, blocked_via = [], None
-            if state == "blocked":
-                blocked_by = _open_blockers(row, by_id)
-                if not blocked_by and (inherited := _inherited_blockers(chains[bead_id], by_id)):
-                    blocked_via, blocked_by = inherited
-            live = bool(ticket and ticket.get("live"))
-            if state == "in-progress" and not live:
-                state = "between-runs"  # claimed, but no worker of it is live: never shown as running
-            lane.append({
-                "id": bead_id, "title": row.get("title") or "", "status": row.get("status"),
-                "issue_type": row.get("issue_type"), "priority": row.get("priority"),
-                "assignee": row.get("assignee"), "labels": labels,
-                "parent": _parent(row) if bead_id != top else None, "epic": top,
-                "depends_on": [], "agent": agent, "team": team,
-                "state": state, "live": live,
-                # What holds a blocked bead: its own open blockers, else those of the nearest blocked
-                # epic above it, with that epic in blocked_via (vap-aab2).
-                "blocked_by": blocked_by,
-                "blocked_via": blocked_via,
-                "assumed": ASSUMED_LABEL in labels,
-                "usage_wait_until": str(wait) if wait else None,
-                "usage_wait_provider": str(metadata.get(USAGE_WAIT_PROVIDER) or "") or None,
-                "released_branch": str(metadata.get(RELEASED_BRANCH) or "") or None,
-                # The scanner's last phase while claimed; stale once the bead is closed, held or back to open.
-                "phase": str(metadata.get(PHASE) or "") or None if row.get("status") == "in_progress" else None,
-                "phase_at": str(metadata.get(PHASE_AT) or "") or None if row.get("status") == "in_progress" else None,
-                "wait": str(metadata.get(WAIT) or "") or None if row.get("status") == "in_progress" else None,
-                "ticket": ticket,
-            })
-        known = set(members)
-        for item in lane:
-            item["depends_on"] = [other for other in server_beads.blockers_of(by_id[item["id"]]) if other in known]
-        state, wait = _epic_state(lane)
-        work = [item for item in lane if item["issue_type"] != "epic"]
-        head = by_id[top]
-        epics.append({"id": top, "title": head.get("title") or "", "priority": head.get("priority"),
-                      "closed": not is_open(top), "agent": lane[0]["agent"], "team": lane[0]["team"],
-                      "state": state, "usage_wait_until": wait,
-                      "agents": sorted({item["agent"] for item in lane if item["agent"]}),
-                      "counts": {"total": len(work),
-                                 "done": sum(item["state"] == "done" for item in work),
-                                 "in_progress": sum(item["state"] in ("in-progress", "between-runs", "usage-wait") for item in work),
-                                 "needs_owner": sum(item["state"] in ("needs-owner", "failed") for item in work)}})
+        lane, epic = _lane(top, [bead_id for bead_id, lane in lane_of.items() if lane == top],
+                           by_id, chains, tickets)
+        epics.append(epic)
         beads += lane
+    finished_beads, finished = [], []
+    for top in _lane_order(set(finished_of.values()) - set(lane_of), by_id):
+        lane, epic = _lane(top, [bead_id for bead_id, lane in finished_of.items() if lane == top],
+                           by_id, chains, tickets)
+        finished.append(epic)
+        finished_beads += lane
+    under_epic = {*lane_of, *finished_of}
+    totals = {"closed": 0, "deferred": 0, "open": 0}
+    for bead_id in under_epic:
+        if by_id[bead_id].get("issue_type") == "epic":
+            continue
+        status = by_id[bead_id].get("status")
+        totals["closed" if status == "closed" else "deferred" if status == "deferred" else "open"] += 1
     rank = lambda item: (not isinstance(item.get("priority"), int), item.get("priority") or 0, item["id"])
     waits = sorted(epic["usage_wait_until"] for epic in epics if epic["state"] == "usage-wait")
     states = {epic["state"] for epic in epics}
+    complete = bool(epics or finished) and all(epic["closed"] for epic in epics)
+    if complete and not epics:
+        states = {"finished"}  # every epic finished: never "No open epics" (vap-kik1)
     return {
         "state": next((state for state in RUN_STATES if state in states), "empty"),
         "usage_wait_until": waits[0] if "running" not in states and waits else None,
         "epics": epics, "beads": beads,
+        "finished": finished, "finished_beads": finished_beads, "totals": totals,
+        "complete": complete,
         "agents": sorted({agent for epic in epics for agent in epic["agents"]}),
         "needs_owner": sorted((item for item in beads if item["state"] in ("needs-owner", "failed")), key=rank),
         "assumptions": sorted((item for item in beads if item["assumed"]), key=rank),
     }
+
+
+def _lane(top, members, by_id, chains, tickets):
+    """One lane: its beads, nearest the top first, and its epic's summary."""
+    is_open = lambda bead_id: by_id[bead_id].get("status") != "closed"
+    depth = lambda bead_id: 0 if bead_id == top else (chains[bead_id].index(top) + 1
+                                                     if top in chains[bead_id] else len(chains[bead_id]))
+    members.sort(key=lambda bead_id: (depth(bead_id), bead_id))
+    lane = []
+    for bead_id in members:
+        row = by_id[bead_id]
+        labels = _labels(row)
+        metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        agent = team = None
+        for other in [bead_id, *chains[bead_id]]:  # the nearest mark, as server_beads.handoff_mark
+            found = _labels(by_id[other])
+            agent, team = server_beads.agent_label(found), server_beads.team_label(found)
+            if agent or team:
+                break
+        wait = metadata.get(USAGE_WAIT_UNTIL)
+        ticket = tickets.get(bead_id)
+        state = _bead_state(row, labels, metadata, by_id, chains[bead_id])
+        blocked_by, blocked_via = [], None
+        if state == "blocked":
+            blocked_by = _open_blockers(row, by_id)
+            if not blocked_by and (inherited := _inherited_blockers(chains[bead_id], by_id)):
+                blocked_via, blocked_by = inherited
+        live = bool(ticket and ticket.get("live"))
+        if state == "in-progress" and not live:
+            state = "between-runs"  # claimed, but no worker of it is live: never shown as running
+        lane.append({
+            "id": bead_id, "title": row.get("title") or "", "status": row.get("status"),
+            "issue_type": row.get("issue_type"), "priority": row.get("priority"),
+            "assignee": row.get("assignee"), "labels": labels,
+            "parent": _parent(row) if bead_id != top else None, "epic": top,
+            "depends_on": [], "agent": agent, "team": team,
+            "state": state, "live": live,
+            # What holds a blocked bead: its own open blockers, else those of the nearest blocked
+            # epic above it, with that epic in blocked_via (vap-aab2).
+            "blocked_by": blocked_by,
+            "blocked_via": blocked_via,
+            "assumed": ASSUMED_LABEL in labels,
+            "usage_wait_until": str(wait) if wait else None,
+            "usage_wait_provider": str(metadata.get(USAGE_WAIT_PROVIDER) or "") or None,
+            "released_branch": str(metadata.get(RELEASED_BRANCH) or "") or None,
+            # The scanner's last phase while claimed; stale once the bead is closed, held or back to open.
+            "phase": str(metadata.get(PHASE) or "") or None if row.get("status") == "in_progress" else None,
+            "phase_at": str(metadata.get(PHASE_AT) or "") or None if row.get("status") == "in_progress" else None,
+            "wait": str(metadata.get(WAIT) or "") or None if row.get("status") == "in_progress" else None,
+            "ticket": ticket,
+        })
+    known = set(members)
+    for item in lane:
+        item["depends_on"] = [other for other in server_beads.blockers_of(by_id[item["id"]]) if other in known]
+    state, wait = _epic_state(lane)
+    work = [item for item in lane if item["issue_type"] != "epic"]
+    head = by_id[top]
+    return lane, {"id": top, "title": head.get("title") or "", "priority": head.get("priority"),
+                  "closed": not is_open(top), "closed_at": head.get("closed_at") if not is_open(top) else None,
+                  "close_reason": (head.get("close_reason") or None) if not is_open(top) else None,
+                  "agent": lane[0]["agent"], "team": lane[0]["team"],
+                  "state": state, "usage_wait_until": wait,
+                  "agents": sorted({item["agent"] for item in lane if item["agent"]}),
+                  "counts": {"total": len(work),
+                             "done": sum(item["state"] == "done" for item in work),
+                             "in_progress": sum(item["state"] in ("in-progress", "between-runs", "usage-wait") for item in work),
+                             "needs_owner": sum(item["state"] in ("needs-owner", "failed") for item in work)}}
 
 
 # -- starting a project from existing epics (slice C) -------------------------------------
@@ -515,7 +552,7 @@ def apply_labels(database, epics, agent_id, past_gate, marks):
         if record is None:
             raise StartRefused("epics", f"{epic} was not found")
         if record.get("status") == "closed":
-            raise StartRefused("epics", f"{epic} is closed")
+            return  # finished: the fleet takes nothing under it, so it needs no labels (vap-kik1)
         labels = _labels(record)
         team = server_beads.team_label(labels)
         if team:
@@ -675,11 +712,15 @@ def hold_beads(database, bead_ids):
 
 def project_view(view, epics):
     """*view* (repo_view) narrowed to a project's *epics*, its run state summed again.
-    missing: project epics that are no lane now (closed with nothing open under them, or gone)."""
+    missing: project epics that are no lane now (closed with nothing open under them, or gone).
+    A project whose every epic finished reads "finished", not "empty" (vap-kik1)."""
     lanes = [epic for epic in view["epics"] if epic["id"] in epics]
     ids = {epic["id"] for epic in lanes}
     beads = [item for item in view["beads"] if item["epic"] in ids]
     states = {epic["state"] for epic in lanes}
+    done = {epic["id"] for epic in view.get("finished", ())}
+    if not lanes and epics and all(epic in done for epic in epics):
+        states = {"finished"}
     waits = sorted(epic["usage_wait_until"] for epic in lanes if epic["state"] == "usage-wait")
     return {"state": next((state for state in RUN_STATES if state in states), "empty"),
             "usage_wait_until": waits[0] if "running" not in states and waits else None,

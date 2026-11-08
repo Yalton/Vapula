@@ -706,3 +706,29 @@ test("a bead under a blocked epic says what holds it", async ({ page }) => {
   await expect(lane.locator('[data-bead-id="w-1.4"]')).toContainText("blocked: w-1 waits on w-0");
   await expect(lane.locator('[data-bead-id="w-1.5"]')).toContainText("blocked by w-1.4");
 });
+
+test("a finished project shows its epics under Finished, not an empty page (vap-kik1)", async ({ page }) => {
+  const done = (id: string) => bead(id, "done", { parent: "a-1", epic: "a-1", agent: "codex" });
+  const view = {
+    state: "finished", usage_wait_until: null, agents: [], epics: [], beads: [], needs_owner: [], assumptions: [],
+    finished: [{ id: "a-1", title: "Milestone 3", priority: 1, agent: "codex", team: null, state: "finished",
+      usage_wait_until: null, agents: ["codex"], closed: true, closed_at: "2026-11-08T07:00:00Z",
+      close_reason: "Merged in PR #50", counts: { total: 2, done: 2, in_progress: 0, needs_owner: 0 } }],
+    finished_beads: [{ ...done("a-1"), issue_type: "epic", parent: null }, done("a-1.1"), done("a-1.2")],
+    totals: { closed: 2, deferred: 1, open: 0 }, complete: true,
+  };
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/allstotle", database: "all", state: "ok", view, enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [project({
+    repo: "yalt/allstotle", epics: ["a-1"], labels: "partial", labels_failed: [{ epic: "a-1", error: "a-1 is closed" }],
+    run: { state: "finished", usage_wait_until: null, needs_owner: 0 } })] } }));
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/allstotle");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await expect(page.getByTestId("project-complete")).toContainText("Project complete. 2 beads closed, 1 deferred.");
+  await expect(page.getByText("No open epics")).toHaveCount(0);
+  await expect(page.getByTestId("project-labels")).toHaveCount(0);  // a closed epic needs no labels
+  const lane = page.getByTestId("finished-epics").getByTestId("epic-lane");
+  await expect(lane.getByTestId("epic-finished")).toContainText("finished 2026-11-08 · Merged in PR #50");
+  await expect(lane.getByTestId("bead-node")).toHaveCount(2);
+});
