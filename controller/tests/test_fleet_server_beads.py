@@ -536,10 +536,12 @@ class CommandTests(ServerBeadsTestCase):
         self.bd(fail=("close",), answers={"show": json.dumps([{"status": "closed"}])})
         server_beads.close("vap", "vap-1", "url")
 
-    def test_a_refused_close_of_an_open_bead_raises(self):
-        self.bd(fail=("close",), answers={"show": json.dumps([{"status": "open"}])})
-        with self.assertRaises(subprocess.CalledProcessError):
+    def test_a_refused_close_of_an_open_bead_raises_with_bds_reason(self):
+        self.bd(fail=("close",), answers={"show": json.dumps([{"status": "open"}]), "list": "[]"})
+        # The scan's "bead status deferred" line shows bd's own words, not only an exit status.
+        with self.assertRaisesRegex(RuntimeError, "bd close vap-1 failed: refused"):
             server_beads.close("vap", "vap-1", "url")
+
 
     def test_labels_are_added_in_one_call(self):
         fake = self.bd()
@@ -551,6 +553,45 @@ class CommandTests(ServerBeadsTestCase):
         server_beads.remove_labels("vap", "vap-1", ["fleet:failed", "human"])
         self.assertEqual(fake.calls[-1][0][-6:], ["update", "vap-1", "--remove-label", "fleet:failed",
                                                   "--remove-label", "human"])
+
+class CloseWithDiscoveredChildrenTests(unittest.TestCase):
+    """vap-j3gt: a finished bead whose worker filed discovered beads under it still closes."""
+
+    REFUSAL = "cannot close vap-1: 1 open child issue(s); close children first or use --force to override"
+
+    def close(self, children, force_fails=False):
+        calls = []
+
+        def run(database, args, actor=None, stdin=None):
+            calls.append(args)
+            if args[0] == "close" and ("--force" not in args or force_fails):
+                raise subprocess.CalledProcessError(1, ["bd", *args], stderr=self.REFUSAL)
+            return ""
+
+        def run_json(database, args, actor=None):
+            if args[0] == "show":
+                return [{"id": "vap-1", "status": "in_progress"}]
+            self.assertEqual(args, ["list", "--parent", "vap-1", "--limit", "0"])
+            return children
+        with patch.object(server_beads, "run", side_effect=run), \
+                patch.object(server_beads, "run_json", side_effect=run_json), patch("builtins.print"):
+            server_beads.close("vap", "vap-1", "https://g/o/r/pulls/54")
+        return calls
+
+    def test_open_discovered_children_are_left_queued_and_the_bead_closes(self):
+        calls = self.close([{"id": "vap-1.1", "status": "open"}, {"id": "vap-1.2", "status": "closed"}])
+        self.assertEqual(calls[-1], ["close", "vap-1", "--force", "--reason", "https://g/o/r/pulls/54"])
+        # Only the close: the children are never touched.
+        self.assertEqual([c[0] for c in calls], ["close", "close"])
+
+    def test_a_refusal_with_no_open_child_is_never_forced(self):
+        with self.assertRaisesRegex(RuntimeError, "open child"):
+            self.close([{"id": "vap-1.1", "status": "closed"}])
+
+    def test_a_failed_forced_close_raises_with_bds_reason(self):
+        with self.assertRaisesRegex(RuntimeError, "bd close --force vap-1 failed: cannot close"):
+            self.close([{"id": "vap-1.1", "status": "open"}], force_fails=True)
+
 
 
 class WaitingTests(ServerBeadsTestCase):
@@ -2600,7 +2641,7 @@ class FinishedEpicTests(unittest.TestCase):
                                     server_beads.MARK_REGEX, "--limit", "0"])
             return self.EPICS
         self.assertEqual(args[:3], ["list", "--all", "--parent"])
-        return self.CHILDREN[args[3]]
+        return self.CHILDREN.get(args[3], [])
 
     def test_only_an_epic_with_every_child_closed_is_finished(self):
         with patch.object(server_beads, "run_json", side_effect=self.listed):
@@ -2615,6 +2656,21 @@ class FinishedEpicTests(unittest.TestCase):
                                                                      {"id": "m3.2", "status": state}]}
                 with patch.object(server_beads, "run_json", side_effect=self.listed):
                     self.assertEqual(server_beads.finished_epics("vap"), [])
+
+    def test_an_open_grandchild_keeps_the_epic_open(self):
+        # vap-j3gt: m3.1 merged and closed, but its worker filed m3.1.1 under it. bd itself
+        # would close m3 with the grandchild open.
+        for state, finished in (("open", []), ("in_progress", []), ("closed", ["m3"])):
+            with self.subTest(state=state):
+                self.CHILDREN = {**FinishedEpicTests.CHILDREN, "m3.1": [{"id": "m3.1.1", "status": state}]}
+                with patch.object(server_beads, "run_json", side_effect=self.listed):
+                    self.assertEqual([epic["id"] for epic, _ in server_beads.finished_epics("vap")], finished)
+
+    def test_open_descendants_walks_every_level(self):
+        tree = {"e": [{"id": "e.1", "status": "closed"}, {"id": "e.2", "status": "open"}],
+                "e.1": [{"id": "e.1.1", "status": "closed"}], "e.1.1": [{"id": "e.1.1.1", "status": "blocked"}]}
+        with patch.object(server_beads, "run_json", side_effect=lambda database, args: tree.get(args[3], [])):
+            self.assertEqual(sorted(server_beads.open_descendants("vap", "e")), ["e.1.1.1", "e.2"])
 
     def test_closing_strips_phase_labels_keeps_the_pin_and_names_the_children(self):
         calls = []
