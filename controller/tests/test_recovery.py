@@ -456,6 +456,49 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("discovered zero tests", result.detail)
         verify.assert_called_once()
 
+    GO_FAIL = ("--- FAIL: TestJourney (10.02s)\nFAIL\nFAIL\tgit.example/a/web\t151.2s\nFAIL")
+
+    def test_a_failure_that_passes_when_rerun_alone_is_flaky_not_failed(self):
+        # vap-p82y: Allstotle-042.3.1 lost its bead to one load-induced timeout.
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+        with patch.object(recovery.isolation, "verify",
+                          side_effect=[(False, self.GO_FAIL), (True, "ok  \tgit.example/a/web\t1.1s")]) as verify:
+            result = recovery.verify(candidate, "go vet ./... && go test ./...", timeout_seconds=900)
+        self.assertTrue(result.passed)
+        self.assertEqual(result.flaky, ("TestJourney",))
+        self.assertTrue(result.detail.startswith("flaky: TestJourney failed, then passed when rerun"))
+        self.assertIn("--- first run ---", result.detail)
+        self.assertEqual(verify.call_args_list[1].args[1],
+                         "go test -count=1 -run '^(TestJourney)$' git.example/a/web")
+        self.assertEqual(verify.call_args_list[1].kwargs["timeout_seconds"], recovery.FLAKY_RERUN_TIMEOUT)
+
+    def test_no_rerun_without_time_for_one(self):
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+        with patch.object(recovery.isolation, "verify", return_value=(False, self.GO_FAIL)) as verify:
+            self.assertFalse(recovery.verify(candidate, "go test ./...", rerun_seconds=lambda: 30).passed)
+        verify.assert_called_once()
+        with patch.object(recovery.isolation, "verify", side_effect=[(False, self.GO_FAIL), (True, "ok")]) as verify:
+            self.assertTrue(recovery.verify(candidate, "go test ./...", rerun_seconds=lambda: 200).passed)
+        self.assertEqual(verify.call_args.kwargs["timeout_seconds"], 200)
+
+    def test_a_failure_that_fails_again_keeps_the_first_failure(self):
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+        with patch.object(recovery.isolation, "verify",
+                          side_effect=[(False, self.GO_FAIL), (False, "--- FAIL: TestJourney (0.1s)")]) as verify:
+            result = recovery.verify(candidate, "go test ./...")
+        self.assertFalse(result.passed)
+        self.assertEqual(result.detail, self.GO_FAIL)
+        self.assertEqual(result.flaky, ())
+        self.assertEqual(verify.call_count, 2)
+
+    def test_a_timed_out_or_unreadable_failure_is_not_rerun(self):
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+        for output in (f"{self.GO_FAIL}\n{isolation.TIMED_OUT} 900s", "make: *** [test] Error 1"):
+            with self.subTest(output=output[-20:]), \
+                    patch.object(recovery.isolation, "verify", return_value=(False, output)) as verify:
+                self.assertFalse(recovery.verify(candidate, "go test ./...").passed)
+                verify.assert_called_once()
+
     @patch.object(recovery.isolation, "verify", return_value=(True, "ok"))
     def test_verification_runs_within_the_project_or_fleet_timeout(self, verify):
         candidate = recovery.Candidate(self.repo, "head", True, "candidate")
