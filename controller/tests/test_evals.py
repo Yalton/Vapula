@@ -250,5 +250,15 @@ class ResultsTests(unittest.TestCase):
             self.assertEqual(bench.main(["compare", str(out / "old.json"), str(out / "new.json")]), 1)
 
 
+class WorkerNameTests(unittest.TestCase):
+    def test_every_name_the_fleet_gives_an_opencode_worker_is_accepted(self):
+        # vap-rpy9: the bench's first live run failed every task on "invalid OpenCode worker name".
+        from fleet import isolation, opencode_docker
+        for name in (isolation.new_eval_name(), isolation.new_worker_name()):
+            with self.subTest(name=name):
+                self.assertRegex(name, "^fleet-")
+                self.assertTrue(re.fullmatch(opencode_docker.NAME_PATTERN, name))
+
+
 if __name__ == "__main__":
     unittest.main()
