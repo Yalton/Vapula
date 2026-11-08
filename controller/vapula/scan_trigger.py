@@ -21,10 +21,12 @@ scan it started ends, "queued" while it waits behind a running scan, "" otherwis
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 SERVICE = "agent-fleet-scan.service"
 TIMER = "agent-fleet-scan.timer"
@@ -34,12 +36,20 @@ POLL = 5
 # How long a started oneshot may take to read as activating before it counts as done.
 START_GRACE = 15
 RUNNING = ("activating", "deactivating", "reloading")
+# agent-fleet-scan.py FULL_SWEEP_REQUEST in its STATE_DIR (vap-emhw.3): the next scan sweeps every
+# repository, not only those with fleet work under way, so an owner's change is seen at once.
+FULL_SWEEP_REQUEST = "full-sweep-requested"
+
+
+def full_sweep_request_path() -> Path:
+    return Path(os.environ.get("FLEET_STATE_DIR") or Path.home() / ".local/state/agent-fleet") / FULL_SWEEP_REQUEST
 
 
 class ScanTrigger:
     def __init__(self, *, run=subprocess.run, sleep=time.sleep, clock=time.monotonic,
-                 start_thread=None):
+                 start_thread=None, full_request=None):
         self._run, self._sleep, self._clock = run, sleep, clock
+        self._full_request = full_request or full_sweep_request_path
         self._start_thread = start_thread or (
             lambda work: threading.Thread(target=work, name="vapula-scan-trigger", daemon=True).start())
         self._lock = threading.Lock()
@@ -51,8 +61,17 @@ class ScanTrigger:
         with self._lock:
             return self._status
 
-    def request(self, why: str) -> str:
-        """Ask for a scan now; returns the status the page should show."""
+    def request(self, why: str, *, full: bool = True) -> str:
+        """Ask for a scan now; returns the status the page should show. *full*: the owner
+        changed something, so that scan sweeps every repository; a worker exit needs only
+        the light pass over active ones."""
+        if full:
+            try:
+                path = self._full_request()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            except OSError as exc:  # the scan within 14 minutes is a full sweep anyway
+                print(f"vapula: could not ask for a full sweep ({exc})", file=sys.stderr)
         with self._lock:
             if self._busy:
                 self._again = True

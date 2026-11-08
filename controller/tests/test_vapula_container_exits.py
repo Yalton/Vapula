@@ -42,13 +42,16 @@ class ContainerExitTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in trigger.request.call_args_list],
                          ["worker fleet-worker-0123456789abcdef exited",
                           "worker fleet-worker-fedcba9876543210 exited"])
+        # A light pass is enough to move the finished bead on (vap-emhw.3).
+        self.assertTrue(all(c.kwargs == {"full": False} for c in trigger.request.call_args_list))
         self.assertEqual(events.args[1:], container_exits.COMMAND)
         self.assertIn("event=die", events.args)
 
     def test_a_burst_of_exits_during_a_scan_runs_exactly_one_more_scan(self):
         # The watcher asks once per exit; ScanTrigger coalesces them.
         started = []
-        trigger = scan_trigger.ScanTrigger(start_thread=started.append)
+        trigger = scan_trigger.ScanTrigger(start_thread=started.append,
+                                           full_request=lambda: self.fail("a worker exit asked for a full sweep"))
         events = FakeEvents([f"fleet-worker-{n:016x}" for n in range(5)])
         with patch("sys.stderr", io.StringIO()):
             container_exits.watch_once(trigger, popen=events)

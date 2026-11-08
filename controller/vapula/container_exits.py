@@ -41,7 +41,7 @@ def watch_once(trigger, *, popen=subprocess.Popen):
     with popen([isolation.DOCKER, *COMMAND], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                text=True) as events:
         for name in exited_workers(events.stdout):
-            trigger.request(f"worker {name} exited")
+            trigger.request(f"worker {name} exited", full=False)
         return events.wait()
 
 

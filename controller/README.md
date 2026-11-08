@@ -435,8 +435,10 @@ saves it in the host's `~/.config/agent-fleet/fleet-settings.json`:
 `repo_trusted_labelers` to the one named; neither can remove the defaults, and
 a repository's own `.fleet.json` cannot add labelers. The next scan timer
 pass should claim the issue, launch a worker, and report its result in the
-scan journal and issue/PR. The timer runs every 15 minutes; on the host, an
-operator can start `agent-fleet-scan.service` once to test immediately. Check
+scan journal and issue/PR. The timer starts a scan every 3 minutes, but only a full sweep, at most
+15 minutes apart, picks up a new issue. To test at once on the host, run
+`touch ~/.local/state/agent-fleet/full-sweep-requested`, then
+`systemctl --user start agent-fleet-scan.service`. Check
 `journalctl --user -u agent-fleet-scan.service -n 100 --no-pager` and the
 issue timeline. Do not use a production issue for this smoke.
 
