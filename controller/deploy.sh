@@ -18,15 +18,18 @@ fi
 
 force=no
 first_install=no
+finish_broker=no
+usage="usage: deploy.sh [--force | --first-install | --finish-broker-restart]"
 for arg in "$@"; do
   case "$arg" in
     --force) force=yes ;;
     --first-install) first_install=yes ;;
-    *) echo "usage: deploy.sh [--force | --first-install]" >&2; exit 2 ;;
+    --finish-broker-restart) finish_broker=yes ;;
+    *) echo "$usage" >&2; exit 2 ;;
   esac
 done
-if [ "$force" = yes ] && [ "$first_install" = yes ]; then
-  echo "usage: deploy.sh [--force | --first-install]" >&2
+if [ "$#" -gt 1 ]; then
+  echo "$usage" >&2
   exit 2
 fi
 
@@ -118,6 +121,44 @@ installed=no
 if [ "$first_install" = yes ] && [ -z "$stamp" ]; then
   installed="$(ssh "$HOST" "if [ -e ${DEST} ]; then echo yes; else echo no; fi")"
 fi
+# --finish-broker-restart (vap-c37e): a partial deploy waiting only on the
+# broker gets it restarted here, with the fleet quiesced
+# (scripts/broker-restart.sh), and the deploy below then finishes as a plain
+# rerun does. Refused, with nothing changed, unless the stamp is exactly that.
+if [ "$finish_broker" = yes ]; then
+  not_ready="$(STAMP="$stamp" HEAD_SHA="$head" SRC="$SRC" TARGET_HOST="$HOST" python3 - <<'PY'
+import json, os, subprocess
+host = os.environ["TARGET_HOST"]
+try:
+    deployed = json.loads(os.environ["STAMP"])
+    status, pending = deployed.get("status"), deployed.get("pending_restarts")
+    staged = deployed.get("staged", {}).get("commit")
+    invocation = deployed.get("broker_invocation")
+except (ValueError, TypeError, AttributeError):
+    print(f"{host} has no readable deploy stamp")
+else:
+    if status != "partial" or pending != ["fleet-broker.service"]:
+        print(f"{host} has no partial deploy waiting only on fleet-broker.service "
+              f"(status {status}, pending {pending})")
+    elif not (isinstance(invocation, str) and invocation):
+        print(f"{host}'s stamp does not record the broker it was waiting on; rerun deploy.sh first")
+    elif not (isinstance(staged, str) and staged) or subprocess.run(
+            ["git", "-C", os.environ["SRC"], "merge-base", "--is-ancestor", staged, os.environ["HEAD_SHA"]],
+            capture_output=True).returncode != 0:
+        print(f"{host} staged {str(staged)[:12]}, which is not contained in {os.environ['HEAD_SHA'][:12]}")
+PY
+)"
+  if [ -n "$not_ready" ]; then
+    echo "refusing --finish-broker-restart: ${not_ready}" >&2
+    exit 1
+  fi
+  scp "$SRC/scripts/broker-restart.sh" "$HOST:/tmp/fleet-broker-restart.sh"
+  if ! ssh "$HOST" "bash /tmp/fleet-broker-restart.sh; code=\$?; rm -f /tmp/fleet-broker-restart.sh; exit \$code"; then
+    echo "--finish-broker-restart: the broker was not restarted; nothing else changed" >&2
+    exit 1
+  fi
+fi
+
 # A partial deploy waiting only on a broker restart may be finished by a plain
 # rerun once the broker has restarted (its InvocationID changed): the broker
 # step below then records the deploy active, or marks the restart pending again
