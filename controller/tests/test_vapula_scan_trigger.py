@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,9 +44,27 @@ class ScanTriggerTests(unittest.TestCase):
     def trigger(self, systemd, *, run_now=True):
         self.pending = []
         clock = iter(range(0, 10**6, 1))
+        # Never the host's real state directory.
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.request_file = Path(state.name) / "agent-fleet" / scan_trigger.FULL_SWEEP_REQUEST
         return scan_trigger.ScanTrigger(
             run=systemd, sleep=lambda _s: None, clock=lambda: next(clock),
-            start_thread=(lambda work: work()) if run_now else self.pending.append)
+            start_thread=(lambda work: work()) if run_now else self.pending.append,
+            full_request=lambda: self.request_file)
+
+    def test_an_owner_change_asks_for_a_full_sweep_and_a_worker_exit_does_not(self):
+        # vap-emhw.3: the scan it starts sweeps every repository only when asked to.
+        trigger = self.trigger(FakeSystemd())
+        with patch("builtins.print"):
+            trigger.request("worker fleet-worker-1 exited", full=False)
+            self.assertFalse(self.request_file.exists())
+            trigger.request("hand-off")
+        self.assertTrue(self.request_file.exists())
+
+    def test_the_request_file_is_the_scanners(self):
+        with patch.dict("os.environ", {"FLEET_STATE_DIR": "/s"}):
+            self.assertEqual(scan_trigger.full_sweep_request_path(), Path("/s/full-sweep-requested"))
 
     def test_a_request_starts_one_scan_and_waits_for_it(self):
         systemd = FakeSystemd()

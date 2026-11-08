@@ -165,6 +165,17 @@ STATE_DIR = Path(os.environ.get("FLEET_STATE_DIR") or Path.home() / ".local/stat
 
 SCAN_LOCK = "scanner.lock"
 SCAN_HEARTBEAT = "last-successful-scan"
+# Full sweep or light pass (vap-emhw.3). The timer starts a scan every few minutes; a run is a
+# full sweep of every tracked repository when FULL_SWEEP_INTERVAL has passed since the last
+# one began, or when Vapula asked for one (the owner changed a project: FULL_SWEEP_REQUEST,
+# written by vapula/scan_trigger.py). Otherwise it is a light pass over the repositories with
+# fleet work under way, so a finished worker or green CI moves on within minutes.
+FULL_SWEEP_STAMP = "full-sweep-started"
+FULL_SWEEP_REQUEST = "full-sweep-requested"
+FULL_SWEEP_INTERVAL = 14 * 60
+# A repository whose last queue bead closed this recently is still active: the next bead of
+# its project chain becomes ready on the beads server once the last one merged.
+ACTIVE_REPO_WINDOW = 6 * 3600
 
 # A hung scan is worse than a failed one: the automation reports it running, it
 # does no work, and nothing says so. Two scans blocked on a single socket for
@@ -4094,6 +4105,54 @@ def wait_for_ticket_agent(bead, tier, *, dry_run=False):
         pass
     print(f"  {work_name(bead.get('metadata') or {})}: {reason} claim retained")
     return True
+
+
+def full_sweep_due(now=None):
+    """Whether this run sweeps every repository: one was asked for, or the last began
+    FULL_SWEEP_INTERVAL or more ago (or never)."""
+    if (STATE_DIR / FULL_SWEEP_REQUEST).exists():
+        return True
+    try:
+        started = (STATE_DIR / FULL_SWEEP_STAMP).stat().st_mtime
+    except OSError:
+        return True
+    return (time.time() if now is None else now) - started >= FULL_SWEEP_INTERVAL
+
+
+def begin_full_sweep():
+    """Record that a full sweep starts now. A request made from here on asks for the next one."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    (STATE_DIR / FULL_SWEEP_REQUEST).unlink(missing_ok=True)
+    (STATE_DIR / FULL_SWEEP_STAMP).touch()
+
+
+def _closed_age(row, now):
+    stamp = row.get("closed_at") or row.get("updated_at")
+    try:
+        when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return now - when.timestamp()
+
+
+def active_repos(rows, now=None):
+    """Repositories with fleet work under way: an open or claimed queue bead, or one that
+    closed within ACTIVE_REPO_WINDOW. A closed bead with no readable time counts as old."""
+    now = time.time() if now is None else now
+    found = set()
+    for row in rows:
+        repo = (row.get("metadata") or {}).get("repo")
+        if not repo:
+            continue
+        if row.get("status") != "closed":
+            found.add(repo)
+            continue
+        age = _closed_age(row, now)
+        if age is not None and age < ACTIVE_REPO_WINDOW:
+            found.add(repo)
+    return found
 
 
 def launch_budget(override=None):
@@ -10077,6 +10136,10 @@ def _main():
                         help="report what would happen, claim nothing, spawn nothing")
     parser.add_argument("--max-spawn", type=int, default=None,
                         help="start at most this many agents; default: fill fleet.max_running_agents")
+    sweep = parser.add_mutually_exclusive_group()
+    sweep.add_argument("--full", action="store_true", help="sweep every tracked repository this run")
+    sweep.add_argument("--light", action="store_true",
+                       help="only the repositories with fleet work under way, whatever is due")
     parser.add_argument(
         "--token-stdin",
         action="store_true",
@@ -10096,6 +10159,9 @@ def _main():
         print(f"fleet settings unusable, refusing to run: {exc}", file=sys.stderr)
         return 1
 
+    full = args.full or (not args.light and full_sweep_due())
+    if full and not args.dry_run:
+        begin_full_sweep()
     args.max_spawn = launch_budget(args.max_spawn)
 
     phase("usage-gate")
@@ -10109,33 +10175,45 @@ def _main():
     phase("bot-login")
     bot = bot_login(token)
     # Before tracked-repos, so a repository granted now is tracked this scan.
-    phase("bot-access")
-    grant_bot_access(bot, args.dry_run)
+    if full:
+        phase("bot-access")
+        grant_bot_access(bot, args.dry_run)
     phase("tracked-repos")
     repos = tracked_repos(token)
     print(f"bot {bot} tracks {len(repos)} repo(s): {', '.join(repos)}")
+    if not full:
+        # A light pass (vap-emhw.3): only where fleet work is under way. New issues, owner
+        # choices and maintenance discovery wait for the next full sweep.
+        busy = active_repos(beads.list_all())
+        repos = [repo for repo in repos if repo in busy]
+        print(f"light pass over {len(repos)} active repo(s): {', '.join(repos)}")
 
-    phase("maintenance-discovery")
     live_detections = []
-    maintenance_failed = run_maintenance_discovery(repos, token, args.dry_run,
-                                                   live_detections)
+    maintenance_failed = False
+    if full:
+        phase("maintenance-discovery")
+        maintenance_failed = run_maintenance_discovery(repos, token, args.dry_run,
+                                                       live_detections)
 
     # Gitea is projected into Beads first, so the queue this scan dispatches from
     # reflects issues and dependencies as they are right now. Reconcile then hands
     # back anything whose worker died, before new work is claimed.
     review_spawns = 0
     if not args.dry_run:
-        # Before sync, so an answered owner decision is picked up this scan.
-        phase("owner-choices")
-        act_on_owner_choices(repos, token, bot)
-        phase("sync")
-        sync_all_safely(repos, token, bot)
-        # Include tickets enrolled by this scan before projecting health.
-        for repo in sorted(enrolled_repos() & set(repos)):
-            try:
-                ensure_tier_labels(repo, token)
-            except Exception as exc:  # labels are useful but must not halt a scan
-                print(f"  {repo}: could not ensure tier labels ({exc})", file=sys.stderr)
+        if full:
+            # Before sync, so an answered owner decision is picked up this scan.
+            phase("owner-choices")
+            act_on_owner_choices(repos, token, bot)
+            # Never on a light pass: sync of a subset could read a link to another
+            # repository's bead as a link to one that no longer exists.
+            phase("sync")
+            sync_all_safely(repos, token, bot)
+            # Include tickets enrolled by this scan before projecting health.
+            for repo in sorted(enrolled_repos() & set(repos)):
+                try:
+                    ensure_tier_labels(repo, token)
+                except Exception as exc:  # labels are useful but must not halt a scan
+                    print(f"  {repo}: could not ensure tier labels ({exc})", file=sys.stderr)
         phase("enrollment-preflight")
         preflight_enrolled_repos(set(repos), token)
         phase("bead-claim-check")
@@ -10258,7 +10336,7 @@ def _main():
 
     # A project with nothing left in the queue has finished its chain. One
     # review pull request for the whole thing, opened and left for a human.
-    if not args.dry_run and not queue_failed:
+    if full and not args.dry_run and not queue_failed:
         phase("review-pull")
         outstanding = set()
         for bead in beads.list_all():
@@ -10277,8 +10355,9 @@ def _main():
     phase("done")
     print(f"spawned {spawned} agent(s)")
     # Non-zero so a broken queue is visible to anything that checks, rather than
-    # reading as a quiet scan that found nothing to do.
-    if not args.dry_run and not queue_failed:
+    # reading as a quiet scan that found nothing to do. Only a full sweep counts:
+    # light passes must not hide from the watchdog a sweep that keeps failing.
+    if full and not args.dry_run and not queue_failed:
         (STATE_DIR / SCAN_HEARTBEAT).touch()
     # Last: sync and dispatch have finished and the heartbeat is recorded, so
     # a slow or hung live job cannot hold either up.
@@ -10295,12 +10374,12 @@ def _main():
     except Exception as exc:  # noqa: BLE001 - this scan's work is already done
         ran = None
         print(f"live phase failed ({one_line(exc, token)})", file=sys.stderr)
-    if ran and not args.dry_run and not queue_failed:
+    if full and ran and not args.dry_run and not queue_failed:
         # The watchdog stopped excusing the old heartbeat when the marker went.
         (STATE_DIR / SCAN_HEARTBEAT).touch()
     # After everything else: this pass's own work is settled in the queue, so
     # only checkouts of work long finished are candidates.
-    if not args.dry_run and not queue_failed:
+    if full and not args.dry_run and not queue_failed:
         phase("workspace-prune")
         try:
             prune_finished_workspaces()
@@ -10308,7 +10387,7 @@ def _main():
             print(f"workspace prune skipped ({one_line(exc, token)})", file=sys.stderr)
     # Recurring owner review comments become lint/CI beads (vap-ec0r.7): one
     # repository a scan, each at most daily, after everything else is settled.
-    if (not args.dry_run and (_deadline["fires"] is None
+    if (full and not args.dry_run and (_deadline["fires"] is None
                               or _deadline["fires"] - time.monotonic() >= REVIEW_THEMES_MARGIN_SECONDS)):
         phase("review-themes")
         try:
