@@ -18,6 +18,15 @@ export const BEAD_STATE_LABEL: Record<ProjectBeadState, string> = {
   held: "handed back to you", planned: "planned",
 };
 
+const PULL_STATE: Record<string, string> = { open: "open", ci: "CI running", merged: "merged", closed: "closed" };
+
+/** "#7 merged 3:05 PM", "#7 CI running", or "#7" when the state is not known. */
+export function pullLabel(pull: NonNullable<ProjectBead["pull"]>): string {
+  const state = pull.state ? PULL_STATE[pull.state] : "";
+  const at = pull.state === "merged" && pull.merged_at ? ` ${clockTime(when(pull.merged_at))}` : "";
+  return `#${pull.number}${state ? ` ${state}` : ""}${at}`;
+}
+
 /** The fleet scanner's phase of a claimed bead, in the owner's words (agent-fleet-scan.py PHASE_*). */
 const PHASE_LABEL: Record<string, string> = {
   preparing: "starting an agent", running: "agent working", "interrupted-launch": "launch interrupted, retrying",
@@ -96,6 +105,10 @@ export function BeadGraph({ beads, onOpen, onPick, canPick, picked, pinnedTo }: 
             <span className="flex shrink-0 gap-2">
               {pick && <button type="button" onClick={(e) => { e.stopPropagation(); pick(); }} aria-label={`Choose the agent for ${b.id}`}
                 className="underline-offset-2 hover:underline">Agent</button>}
+              {b.pull && <a href={b.pull.url} target="_blank" rel="noreferrer" data-testid="bead-pull"
+                data-pull-state={b.pull.state ?? undefined} onClick={(e) => e.stopPropagation()}
+                title={b.pull.merged_at ? `Merged ${fullTime(when(b.pull.merged_at))}` : `Pull request #${b.pull.number}`}
+                className="underline underline-offset-2 hover:text-white">{pullLabel(b.pull)}</a>}
               {open && <button type="button" onClick={(e) => { e.stopPropagation(); open(); }} className="underline-offset-2 hover:underline">Open run</button>}
             </span>
           </div>

@@ -732,3 +732,26 @@ test("a finished project shows its epics under Finished, not an empty page (vap-
   await expect(lane.getByTestId("epic-finished")).toContainText("finished 2026-11-08 · Merged in PR #50");
   await expect(lane.getByTestId("bead-node")).toHaveCount(2);
 });
+
+test("bead boxes link their pull requests and say merged, and the epic links the review pull request (vap-iriw)", async ({ page }) => {
+  const url = (n: number) => `https://repo.example/yalt/watchtower/pulls/${n}`;
+  const merged = bead("w-1.4", "done", { pull: { number: 4, url: url(4), state: "merged", merged_at: "2026-11-08T15:00:00Z" } });
+  const ci = bead("w-1.5", "between-runs", { pull: { number: 5, url: url(5), state: "ci", merged_at: null } });
+  await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
+    repo: "yalt/watchtower", database: "watch", state: "ok",
+    view: { ...VIEW, beads: [...VIEW.beads, merged, ci], integration_pull: { number: 9, url: url(9) } },
+    enroll: ENROLLED } }));
+  await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [] } }));
+  await openProjects(page);
+  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const lane = page.getByTestId("epic-lane");
+  const done = lane.locator('[data-bead-id="w-1.4"]').getByTestId("bead-pull");
+  await expect(done).toHaveAttribute("href", url(4));
+  await expect(done).toHaveAttribute("data-pull-state", "merged");
+  await expect(done).toContainText("#4 merged");
+  await expect(lane.locator('[data-bead-id="w-1.5"]').getByTestId("bead-pull")).toHaveText("#5 CI running");
+  await expect(lane.locator('[data-bead-id="w-1.1"]').getByTestId("bead-pull")).toHaveCount(0);
+  await expect(lane.getByTestId("integration-pull")).toHaveAttribute("href", url(9));
+  await expect(lane.getByTestId("integration-pull")).toHaveText("Review pull request #9");
+});

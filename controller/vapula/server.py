@@ -1379,7 +1379,18 @@ class App(job_api.JobApiRoutes):
         except Exception as exc:  # noqa: BLE001 - an outage is shown as one, never as no beads
             print(f"vapula: project view of {repo} failed ({exc})", file=sys.stderr)
             return self._json(200, {**reply, "state": "unavailable"})
+        view["integration_pull"] = self._integration_pull(repo, settings)
         return self._json(200, {**reply, "state": "ok", "view": view})
+
+    def _integration_pull(self, repo, settings):
+        """The open integration -> default-branch pull request the epic headers link (vap-iriw),
+        or None. A Gitea failure only leaves the link out."""
+        try:
+            found = self.engine.git.open_review_pull(repo, settings.get("integration_branch"))
+        except Exception as exc:  # noqa: BLE001 - the page still shows the beads
+            print(f"vapula: integration pull request of {repo} not read ({exc})", file=sys.stderr)
+            return None
+        return found if isinstance(found, dict) else None
 
     def _plan_owners(self, repo):
         """(bead ids, project ids) of *repo*'s projects not released: the beads their planning
