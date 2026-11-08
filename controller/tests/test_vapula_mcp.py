@@ -713,7 +713,7 @@ class ProjectMcpTests(unittest.TestCase):
         lexer = next(b for b in data["beads"] if b["id"] == "w-1.1")
         self.assertEqual(lexer["pull"]["state"], "merged")
         self.assertEqual([p["epics"] for p in data["projects"]], [["w-1"]])
-        self.assertEqual(data["run"], "not-started")
+        self.assertEqual(data["run"], "finished")  # the only work bead has merged
 
 
 class McpOverHttpTests(unittest.TestCase):
