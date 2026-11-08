@@ -59,12 +59,18 @@ export type ProjectEpic = {
   id: string; title: string; priority: number | null; agent: string | null; team: string | null;
   /** A closed epic kept as a lane only because open beads under it have no open epic above them. */
   closed: boolean;
+  /** For a closed epic: when, and bd's close reason (often "Merged in PR #N"). */
+  closed_at?: string | null; close_reason?: string | null;
   state: ProjectRunState; usage_wait_until: string | null; agents: string[];
   counts: { total: number; done: number; in_progress: number; needs_owner: number };
 };
 export type ProjectView = {
   state: ProjectRunState; usage_wait_until: string | null; epics: ProjectEpic[]; beads: ProjectBead[];
   agents: string[]; needs_owner: ProjectBead[]; assumptions: ProjectBead[];
+  /** Closed work under no open epic, a lane per highest closed epic (vap-kik1). */
+  finished?: ProjectEpic[]; finished_beads?: ProjectBead[];
+  /** Every bead under an epic, by status; complete: there are epics and none is open. */
+  totals?: { closed: number; deferred: number; open: number }; complete?: boolean;
   /** Open plan:pending beads no planning chat owns (review themes): the owner approves or dismisses each. */
   pending_approval?: PendingBead[];
 };
