@@ -7990,6 +7990,10 @@ def wait_for_review(bead, kind, reason):
     return 0
 
 
+# Relaunches of a reviewer whose verdict could not be read, per review round.
+REVIEW_FORMAT_RETRIES = 1
+
+
 def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
     metadata = bead.get("metadata") or {}
     if max_spawn <= 0:
@@ -8162,6 +8166,10 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
             assumptions=metadata.get("review_assumptions") or "",
             verification=metadata.get("verification_result") or "passed",
             changed=changed, patch=patch, sha=commit, contracts=contracts["prompt"])
+        if metadata.get("review_format_error"):
+            prompt += ("\n\nA previous review of this change wrote a verdict the fleet could not "
+                       f"read: {metadata['review_format_error']}. Review the change again and write "
+                       f"a {review.PIECE_FILE} that follows the format above.")
         return _start_publication_worker(bead, token, "review", prompt, max_spawn,
                                          provider_usage() if used is None else used)
     if state == "review-running":
@@ -8189,9 +8197,20 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
         verdict, problem = review.read_verdict(metadata["review_worker_workspace"], "piece",
                                                final_message=raw or metadata.get("review_raw"))
         if verdict is None:
-            mark_repair_stuck(bead, token, f"review verdict invalid: {problem}")
+            retries = int(metadata.get("review_format_retries") or 0)
+            if retries >= REVIEW_FORMAT_RETRIES:
+                mark_repair_stuck(bead, token, f"review verdict invalid: {problem}")
+                return 0
+            # An unreadable verdict is the reviewer's slip, not the candidate's (vap-6bsj):
+            # the reviewer runs again, told what was wrong, before the bead goes stuck.
+            print(f"  {work_name(metadata)}: review verdict invalid ({problem}); relaunching the reviewer")
+            set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="pending",
+                      review_format_retries=retries + 1, review_format_error=problem,
+                      review_observed_status="", review_raw="",
+                      worker_container="", review_container="")
             return 0
         set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="verdict",
+                  review_format_retries=0, review_format_error="",
                   review_round=int(metadata.get("review_round") or 0) + 1,
                   review_verdict=json.dumps(verdict), worker_container="", review_container="")
         return 0

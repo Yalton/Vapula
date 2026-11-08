@@ -190,8 +190,10 @@ local candidate to a paid frontier tier. It runs in a separate clean checkout
 with read-only source access and can write only its verdict file. The prompt
 contains the approved task, the builder's final summary and assumptions, the
 controller's verification result, and the controller's diff. It does not
-contain the builder conversation. An absent or invalid verdict holds the
-candidate for attention; it never counts as approval.
+contain the builder conversation. An absent or invalid verdict never counts
+as approval. The reviewer is first relaunched once, in a fresh checkout,
+with the problem added to its prompt (vap-6bsj). A second one holds the
+candidate for attention.
 
 An approval publishes that commit. A changes verdict gets one repair attempt
 on the same tier, followed by controller verification and a second review of
