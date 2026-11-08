@@ -6621,6 +6621,22 @@ def _bead_status_pending(mirror):
     return bool(metadata.get("bead_give_up") and not metadata.get("bead_released"))
 
 
+# The source bead's phase once its pull request merged but bd would not close it (vap-j3gt).
+SOURCE_PHASE_MERGED = "merged"
+
+
+def show_merged_close_blocked(database, bead_id, metadata, reason):
+    """Tell the Projects page a merged bead is only waiting on its close. Best effort."""
+    try:
+        server_beads.set_metadata(database, bead_id, **{
+            SOURCE_PHASE_KEY: SOURCE_PHASE_MERGED, SOURCE_PHASE_AT_KEY: metadata.get("phase_started_at") or "",
+            SOURCE_WAIT_KEY: f"closing blocked: {reason}"[:300]})
+    except ScanTimeout:
+        raise
+    except Exception:  # noqa: BLE001 - only the Projects page reads it
+        pass
+
+
 def project_one_bead_status(mirror, token):
     """Bring one repo bead on the server in line with its mirror.
 
@@ -6670,8 +6686,14 @@ def project_one_bead_status(mirror, token):
             server_beads.add_labels(database, bead_id, [ASSUMED_LABEL])
         beads.set_metadata(mirror["id"], bead_assumptions="")
     if mirror.get("status") == "closed" and metadata.get("completion_pr") and not metadata.get("bead_closed"):
-        server_beads.close(database, bead_id, metadata.get("bead_pr_url")
-                           or f"{GITEA}/{repo}/pulls/{metadata['completion_pr']}")
+        try:
+            server_beads.close(database, bead_id, metadata.get("bead_pr_url")
+                               or f"{GITEA}/{repo}/pulls/{metadata['completion_pr']}")
+        except Exception as exc:  # noqa: BLE001 - said on the page, raised for the scan log
+            # The mirror is closed, so its phase is no longer copied and the Projects page
+            # would keep "pull request open" (vap-j3gt): say it merged and why it is still open.
+            show_merged_close_blocked(database, bead_id, metadata, one_line(exc, token))
+            raise
         if metadata.get("bead_released"):
             # Merged after it was handed back: the give-up labels are now wrong.
             server_beads.remove_labels(database, bead_id, list(BEAD_GIVE_UP_LABELS))

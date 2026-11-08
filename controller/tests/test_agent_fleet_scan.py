@@ -7752,6 +7752,27 @@ class BeadStatusTests(unittest.TestCase):
         server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/7")
         set_metadata.assert_called_once_with("fleet-9", bead_closed=1)
 
+    def test_a_merged_bead_bd_will_not_close_reads_merged_on_the_page(self):
+        # vap-j3gt: the closed mirror no longer copies its phase, so the source bead must
+        # say it merged, and why it is still open, before the scan logs bd's reason.
+        row = mirror(status="closed", completion_pr=7, bead_pr_url="https://g/o/r/pulls/7")
+        server = MagicMock()
+        server.reachable.return_value = True
+        server.close.side_effect = RuntimeError("bd close vap-1 failed: database is locked")
+        with patch.object(scan, "server_beads", server), \
+                patch.object(scan.beads, "list_all", return_value=[row]), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch("builtins.print") as printed:
+            scan.project_bead_status("token")
+        server.set_metadata.assert_called_once()
+        args, fields = server.set_metadata.call_args
+        self.assertEqual(args, ("vap", "vap-1"))
+        self.assertEqual(fields[scan.SOURCE_PHASE_KEY], "merged")
+        self.assertEqual(fields[scan.SOURCE_WAIT_KEY], "closing blocked: bd close vap-1 failed: database is locked")
+        set_metadata.assert_not_called()  # not settled: the close is tried again next scan
+        logged = " ".join(str(c.args[0]) for c in printed.call_args_list)
+        self.assertIn("bead status deferred (bd close vap-1 failed: database is locked)", logged)
+
     def test_a_settled_merge_is_not_written_twice(self):
         server, _, _, _ = self.project([mirror(status="closed", completion_pr=7, bead_closed=1)])
         server.close.assert_not_called()
