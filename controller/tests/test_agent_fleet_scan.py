@@ -10855,6 +10855,53 @@ class ScannerPublicationReviewTests(unittest.TestCase):
         pause.assert_not_called()
         stuck.assert_called_once_with(bead, "token", "review repair ended with ERROR")
 
+    def unreadable_review(self, workspace, **extra):
+        (workspace / scan.review.PIECE_FILE).write_text('{"verdict": "maybe"}')
+        metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW,
+                    "review_state": "review-running", "review_tier": "codex",
+                    "review_workspace": "/retained/candidate", "review_commit": "verified-head",
+                    "review_worker_workspace": str(workspace), "review_round": 0,
+                    "review_container": "reviewer", "review_endpoint": "http://e",
+                    "review_key": "k", "review_conversation": "c",
+                    "review_runtime": scan.isolation.OPENCODE, **extra}
+        bead = {"id": "unreadable-review", "status": "in_progress", "metadata": metadata}
+        with patch.object(scan.beads, "set_metadata"), patch("builtins.print"), \
+                patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan, "set_phase") as phase, \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            scan.advance_publication_review(bead, "token")
+        return bead, phase, stuck
+
+    def test_an_unreadable_review_verdict_relaunches_the_reviewer_once(self):
+        # vap-6bsj: a reviewer's format slip costs one more review, not the bead.
+        workspace = Path(tempfile.mkdtemp(prefix="fleet-review-"))
+        self.addCleanup(shutil.rmtree, workspace, True)
+        _, phase, stuck = self.unreadable_review(workspace)
+        stuck.assert_not_called()
+        fields = phase.call_args.kwargs
+        self.assertEqual(fields["review_state"], "pending")
+        self.assertEqual(fields["review_format_retries"], 1)
+        self.assertIn("needs a verdict of approve or changes", fields["review_format_error"])
+        self.assertEqual((fields["review_observed_status"], fields["review_raw"]), ("", ""))
+        bead, phase, stuck = self.unreadable_review(workspace, review_format_retries="1")
+        phase.assert_not_called()
+        stuck.assert_called_once()
+        self.assertIn("review verdict invalid", stuck.call_args.args[2])
+
+    def test_the_relaunched_reviewer_is_told_what_was_wrong(self):
+        metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW, "review_state": "pending",
+                    "review_workspace": "/retained/candidate", "review_commit": "verified-head",
+                    "review_contracts_sha": "verified-head", "review_format_error": "bad verdict"}
+        bead = {"id": "relaunched-review", "status": "in_progress", "metadata": metadata}
+        with patch.object(scan, "_head", return_value="verified-head"), \
+                patch.object(scan.recovery, "changed_files", return_value=[]), \
+                patch.object(scan.publication_review, "diff", return_value=""), \
+                patch.object(scan, "provider_usage", return_value={}), \
+                patch.object(scan, "_start_publication_worker", return_value=1) as start:
+            self.assertEqual(scan.advance_publication_review(bead, "token", max_spawn=1), 1)
+        self.assertIn("could not read: bad verdict", start.call_args.args[3])
+
     def test_fallback_review_repair_waits_for_builder_provider(self):
         metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW,
                     "review_state": "repair-running", "review_tier": "antigravity",
