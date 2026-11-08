@@ -8721,6 +8721,44 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
                 active.stop()
         return offered
 
+    def test_a_light_pass_skips_the_sweep_but_still_moves_active_work(self):
+        # vap-emhw.3: no sync, owner choices, discovery or heartbeat; dispatch still runs.
+        queue = FakeQueue(self.bead_mirror())
+        discovery, choices, sync = MagicMock(return_value=False), MagicMock(), MagicMock()
+        remediate = MagicMock(return_value=0)
+        tracked = ["idle/repo", "o/r"]
+        self.scan_once(queue, FakeGitea(self.bead_pull()), extra_patches=[
+            patch.object(scan, "full_sweep_due", return_value=False),
+            patch.object(scan, "tracked_repos", return_value=tracked),
+            patch.object(scan, "run_maintenance_discovery", discovery),
+            patch.object(scan, "act_on_owner_choices", choices),
+            patch.object(scan, "grant_bot_access"), patch.object(scan, "sync_all_safely", sync),
+            patch.object(scan, "remediate_ci_failures", remediate)])
+        sync.assert_not_called()
+        discovery.assert_not_called()
+        choices.assert_not_called()
+        self.assertFalse((self.last_state / scan.SCAN_HEARTBEAT).exists())
+        self.assertFalse((self.last_state / scan.FULL_SWEEP_STAMP).exists())
+        [remediated] = remediate.call_args_list
+        self.assertEqual(remediated.args[0], ["o/r"])  # the idle repository is not swept
+
+    def test_a_full_sweep_records_its_start_and_clears_the_request(self):
+        queue = FakeQueue(self.bead_mirror())
+        state = tempfile.mkdtemp(prefix="fleet-state-test-")
+        self.addCleanup(shutil.rmtree, state, True)
+        (Path(state) / scan.FULL_SWEEP_REQUEST).touch()
+        with patch.object(scan, "STATE_DIR", Path(state)):
+            self.assertTrue(scan.full_sweep_due())
+            scan.begin_full_sweep()
+            self.assertFalse((Path(state) / scan.FULL_SWEEP_REQUEST).exists())
+            self.assertFalse(scan.full_sweep_due())
+            started = (Path(state) / scan.FULL_SWEEP_STAMP).stat().st_mtime
+            self.assertTrue(scan.full_sweep_due(now=started + scan.FULL_SWEEP_INTERVAL))
+        sync = MagicMock()
+        self.scan_once(queue, FakeGitea(self.bead_pull()), extra_patches=[patch.object(scan, "sync_all_safely", sync)])
+        sync.assert_called_once()
+        self.assertTrue((self.last_state / scan.FULL_SWEEP_STAMP).exists())
+
     def test_the_free_slots_go_to_reviews_then_repairs_then_new_work(self):
         # vap-emhw.1: three free slots; two reviews take theirs first, conflict repair the
         # third, and nothing is left for CI fixes or new claims.
@@ -9277,6 +9315,26 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
         with self.assertRaises(scan.ScanTimeout) as raised:
             scan._on_deadline(14, None)
         return str(raised.exception)
+
+
+class ActiveRepoTests(unittest.TestCase):
+    """vap-emhw.3: which repositories a light pass looks at."""
+
+    NOW = datetime(2026, 11, 7, 20, 0, tzinfo=timezone.utc).timestamp()
+
+    def test_open_claimed_and_recently_closed_work_is_active(self):
+        rows = [{"status": "open", "metadata": {"repo": "a/open"}},
+                {"status": "in_progress", "metadata": {"repo": "a/claimed"}},
+                {"status": "closed", "closed_at": "2026-11-07T18:00:00Z", "metadata": {"repo": "a/recent"}},
+                {"status": "closed", "closed_at": "2026-11-06T18:00:00+00:00", "metadata": {"repo": "a/old"}},
+                {"status": "closed", "metadata": {"repo": "a/unknown-time"}},
+                {"status": "open", "metadata": {}}]
+        self.assertEqual(scan.active_repos(rows, now=self.NOW), {"a/open", "a/claimed", "a/recent"})
+
+    def test_vapula_asks_for_a_full_sweep_where_the_scanner_looks(self):
+        sys.path.insert(0, str(Path(scan.__file__).parent))
+        from vapula import scan_trigger
+        self.assertEqual(scan_trigger.FULL_SWEEP_REQUEST, scan.FULL_SWEEP_REQUEST)
 
 
 class LaunchBudgetTests(unittest.TestCase):

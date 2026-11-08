@@ -633,9 +633,22 @@ refresh never races between copies of a login.
 ## Trigger: polling, not webhooks
 
 The scanner runs from the user timer `agent-fleet-scan.timer`, 5 minutes after
-boot and then every 15 minutes. Polling costs a few minutes of latency, which
+boot and then every 3 minutes. Polling costs a few minutes of latency, which
 for issue triage is nothing, and needs no inbound route from Gitea to the host
-and no webhook state to keep in step. Its log is the `agent-fleet-scan` unit's
+and no webhook state to keep in step.
+
+Most runs are light passes (vap-emhw.3). A full sweep of every tracked
+repository runs when 14 minutes have passed since the last one began, or when
+Vapula asked for one because the owner changed a project. Only a full sweep
+grants bot access, syncs Gitea issues, acts on owner choices, runs maintenance
+discovery, opens project review pulls, prunes workspaces, mines review themes
+and refreshes the watchdog's heartbeat. A light pass covers only the
+repositories with an open or claimed queue bead, or one closed in the last six
+hours. In those it runs every step that moves work along: merges, reconcile,
+reviews, CI checks and fixes, conflict repairs, publication, bead status,
+dispatch, bead intake and team jobs. So a finished worker or a green CI run is
+acted on within minutes, not after a sweep of every repository. Vapula also
+starts a light pass when a worker container exits (vap-emhw.2). Its log is the `agent-fleet-scan` unit's
 journal; Vapula shows the workers and their activity.
 
 Agents on other machines skip the issue and the timer altogether. Vapula's

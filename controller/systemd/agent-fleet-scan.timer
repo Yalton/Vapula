@@ -2,10 +2,13 @@
 Description=Periodic scan for unclaimed agent issues
 
 [Timer]
-# Longer than a scan-plus-spawn takes, so cycles do not overlap. The claim in
-# Gitea is what actually prevents double work; this just keeps it rare.
+# Each run is a light pass over the repositories with fleet work under way, or a
+# full sweep of every tracked repository once 14 minutes have passed since the
+# last one began (agent-fleet-scan.py FULL_SWEEP_INTERVAL, vap-emhw.3). A run
+# still going when this elapses is not started twice; the controller lock and
+# the claims keep overlapping work out either way.
 OnBootSec=5min
-OnUnitActiveSec=15min
+OnUnitActiveSec=3min
 AccuracySec=30s
 Persistent=true
 
