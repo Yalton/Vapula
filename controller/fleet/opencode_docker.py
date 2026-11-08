@@ -22,7 +22,7 @@ import httpx
 from fleet import isolation
 from fleet.opencode_client import OpenCodeClient
 
-NAME_PATTERN = r"fleet-(?:opencode|direct|worker)-[a-zA-Z0-9_-]+"
+NAME_PATTERN = r"fleet-(?:opencode|direct|worker|eval)-[a-zA-Z0-9_-]+"
 # umask 0007, as for Claude Code workers (claude_worker.COMMAND): what the
 # agent and its tools create stays writable by the controller's group, which
 # the checkout is mounted with. Without it a Godot import left 0755 directories
