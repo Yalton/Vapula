@@ -299,6 +299,37 @@ class RepoViewTests(unittest.TestCase):
         self.assertEqual([items[b]["wait"] for b in ("p-1.1", "p-1.2", "p-1.3")],
                          ["waiting for codex review usage", None, None])
 
+    def test_a_bead_with_a_pull_request_carries_its_link_and_state(self):
+        # vap-iriw: every bead row links its pull request and says open, CI running, merged or closed.
+        def pr(state, **extra):
+            return {"fleet_pr": "7", "fleet_pr_url": "https://g/o/r/pulls/7", "fleet_pr_state": state, **extra}
+        rows = [bead("p-1", kind="epic"),
+                bead("p-1.1", parent="p-1", status="in_progress", metadata=pr("open")),
+                bead("p-1.2", parent="p-1", status="in_progress",
+                     metadata=pr("open", fleet_phase="awaiting-ci")),
+                bead("p-1.3", parent="p-1", status="closed",
+                     metadata=pr("merged", fleet_pr_merged_at="2026-11-08T15:00:00Z")),
+                bead("p-1.4", parent="p-1", status="open", metadata=pr("closed")),
+                bead("p-1.5", parent="p-1", status="open", metadata=pr("open")),
+                bead("p-1.6", parent="p-1"),
+                bead("p-1.7", parent="p-1", metadata={**pr("open"), "fleet_pr_url": "javascript:alert(1)"})]
+        items = by_id(projects.repo_view(rows)["beads"])
+        link = {"number": 7, "url": "https://g/o/r/pulls/7"}
+        self.assertEqual(items["p-1.1"]["pull"], {**link, "state": "open", "merged_at": None})
+        self.assertEqual(items["p-1.2"]["pull"]["state"], "ci")
+        self.assertEqual(items["p-1.3"]["pull"], {**link, "state": "merged", "merged_at": "2026-11-08T15:00:00Z"})
+        self.assertEqual(items["p-1.4"]["pull"]["state"], "closed")
+        self.assertEqual(items["p-1.5"]["pull"], {**link, "state": None, "merged_at": None})  # no longer claimed
+        self.assertIsNone(items["p-1.6"]["pull"])
+        self.assertIsNone(items["p-1.7"]["pull"])  # only a web link is ever linked
+
+    def test_a_finished_epics_beads_keep_their_merged_pull_requests(self):
+        merged = {"fleet_pr": "7", "fleet_pr_url": "https://g/o/r/pulls/7", "fleet_pr_state": "merged"}
+        rows = [bead("p-1", kind="epic", status="closed"),
+                bead("p-1.1", parent="p-1", status="closed", metadata=merged)]
+        view = projects.repo_view(rows)
+        self.assertEqual(by_id(view["finished_beads"])["p-1.1"]["pull"]["state"], "merged")
+
     def test_ticket_threads_link_their_beads(self):
         rows = [bead("p-1", kind="epic"), bead("p-1.1", parent="p-1", status="in_progress")]
         links = {"p-1.1": {"thread_id": "t-fleet-1", "contact": "frontier", "state": "running"}}

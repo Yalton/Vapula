@@ -25,6 +25,28 @@ RELEASED_BRANCH = "fleet_released_branch"  # where the scanner pushed a held bea
 PHASE = "fleet_phase"  # agent-fleet-scan.SOURCE_PHASE_KEY: the queue phase, review step after a colon
 PHASE_AT = "fleet_phase_at"
 WAIT = "fleet_wait"  # agent-fleet-scan.SOURCE_WAIT_KEY: why a due publication review has not started
+# agent-fleet-scan.SOURCE_PR_KEYS: the bead's pull request, its state and merge time (vap-iriw).
+PULL, PULL_URL, PULL_STATE, PULL_MERGED_AT = "fleet_pr", "fleet_pr_url", "fleet_pr_state", "fleet_pr_merged_at"
+PULL_STATES = ("open", "merged", "closed")
+
+
+def _pull(row, metadata):
+    """The bead's pull request as the page shows it, or None. An open one whose bead waits on
+    checks is "ci"; a recorded "open" on a bead no longer claimed is only a link, since the
+    scanner may not have seen what became of it."""
+    number, url = str(metadata.get(PULL) or ""), str(metadata.get(PULL_URL) or "")
+    if not number.isdigit() or not url.startswith(("https://", "http://")):
+        return None
+    state = str(metadata.get(PULL_STATE) or "")
+    state = state if state in PULL_STATES else None
+    if state == "open":
+        if row.get("status") != "in_progress":
+            state = None
+        elif str(metadata.get(PHASE) or "") == "awaiting-ci":
+            state = "ci"
+    merged_at = str(metadata.get(PULL_MERGED_AT) or "") or None
+    return {"number": int(number), "url": url, "state": state,
+            "merged_at": merged_at if state == "merged" else None}
 # How an epic's run state ranks when the page sums several epics into one. needs-owner:
 # nothing left the agent can do, but beads wait on the owner; never shown as finished.
 # between-runs (vap-86bm): a bead is claimed (in_progress) but no worker of it is live now, such as
@@ -395,6 +417,7 @@ def _lane(top, members, by_id, chains, tickets):
             "phase": str(metadata.get(PHASE) or "") or None if row.get("status") == "in_progress" else None,
             "phase_at": str(metadata.get(PHASE_AT) or "") or None if row.get("status") == "in_progress" else None,
             "wait": str(metadata.get(WAIT) or "") or None if row.get("status") == "in_progress" else None,
+            "pull": _pull(row, metadata),
             "ticket": ticket,
         })
     known = set(members)

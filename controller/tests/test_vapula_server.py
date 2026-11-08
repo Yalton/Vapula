@@ -1410,6 +1410,26 @@ class ProjectsApiTests(unittest.TestCase):
         self.assertIsNone(beads["w-1.2"]["ticket"])  # another repository's run
         self.assertEqual([item["id"] for item in view["needs_owner"]], ["w-1.2"])
 
+    def test_view_links_the_open_integration_pull_request(self):
+        # vap-iriw: the epic headers link the integration -> default-branch pull request.
+        from vapula.gitea import GiteaError
+        self.engine.git.settings.return_value = {"beads": {"database": "watch"}, "integration_branch": "agent"}
+        pull = {"number": 7, "url": "https://git.example/o/r/pulls/7"}
+        for found, expected in ((pull, pull), (None, None), (GiteaError(500, "down"), None)):
+            with self.subTest(found=found):
+                self.app.project_beads = server.projects.BeadsCache(self.app.project_beads.load)
+                self.engine.git.open_review_pull.reset_mock()
+                if isinstance(found, Exception):
+                    self.engine.git.open_review_pull.side_effect = found
+                else:
+                    self.engine.git.open_review_pull.side_effect = None
+                    self.engine.git.open_review_pull.return_value = found
+                with patch("vapula.server.server_beads.run_existing_json", return_value=self.ROWS):
+                    status, body = self.json("GET", "/api/projects/repo?repo=o/r")
+                self.assertEqual((status, body["state"]), (200, "ok"))
+                self.assertEqual(body["view"]["integration_pull"], expected)
+                self.engine.git.open_review_pull.assert_called_once_with("o/r", "agent")
+
     def test_codex_registry_tickets_route_to_vector_in_lists_projects_and_alerts(self):
         self.cfg = replace(self.cfg, contacts=(*self.cfg.contacts,
                            Contact("codex", "Vector", "frontier", "codex", ("direct", "tickets"))))

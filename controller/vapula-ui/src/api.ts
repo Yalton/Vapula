@@ -47,6 +47,9 @@ export type ProjectBead = {
   usage_wait_until: string | null; usage_wait_provider: string | null;
   /** held (fleet:held, from a project release): the branch the fleet pushed its work to, once pushed. */
   released_branch: string | null;
+  /** Its pull request as the scanner last recorded it (vap-iriw). state ci: open, waiting on checks;
+   * null: recorded open on a bead no longer claimed, so only the link is known. */
+  pull?: { number: number; url: string; state: "open" | "ci" | "merged" | "closed" | null; merged_at: string | null } | null;
   /** The newest scanner run of this bead, and the agent whose list shows it. */
   ticket: { thread_id: string; contact: string | null; state: string;
     /** Its newest run whose worker is live now, a reviewer's included. */
@@ -73,6 +76,8 @@ export type ProjectView = {
   totals?: { closed: number; deferred: number; open: number }; complete?: boolean;
   /** Open plan:pending beads no planning chat owns (review themes): the owner approves or dismisses each. */
   pending_approval?: PendingBead[];
+  /** The open integration -> default-branch pull request the owner reviews, if any (vap-iriw). */
+  integration_pull?: { number: number; url: string } | null;
 };
 export type PendingBead = { id: string; title: string; priority: number | null; status: string; issue_type: string; labels: string[] };
 /** inherit: the agent's own past_usage_gate setting; on/off: this project's override (usage labels on its epics). */
