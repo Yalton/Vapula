@@ -14,13 +14,26 @@ RISK_RUBRIC = (
     "Rate the change's risk after checking what it touches. High: authentication, credentials, "
     "deployment, data migrations, concurrency, or public interfaces. Low: documentation or tests "
     "only, or a change confined to one module with direct evidence. Medium: everything else. "
-    "High takes precedence over low. Give up to five short risk_reasons."
+    f"High takes precedence over low. Give up to {RISK_REASONS} short risk_reasons, each at most "
+    f"{RISK_REASON_LIMIT} characters."
 )
 SHAPES = {"piece": (PIECE_FILE, ("approve", "changes"), "notes"),
           "final": (FINAL_FILE, ("approve", "gaps"), "gaps")}
 
 
+def _trim(text, limit):
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
 def _validate(data, kind, source):
+    """The verdict, normalised, or None and the problem.
+
+    Only a structural error fails it: no verdict, keys or values the schema does not
+    know, or a changes/gaps verdict that says nothing. A slip in length or count is
+    corrected here instead (vap-vu7x): a reason or item that is too long is cut to its
+    limit with an ellipsis, and empty or extra risk reasons are dropped. The reviewer's
+    full file stays in the bead's review_raw.
+    """
     name, verdicts, list_key = SHAPES[kind]
     if not isinstance(data, dict) or data.get("verdict") not in verdicts:
         return None, f"{source} needs a verdict of {' or '.join(verdicts)}"
@@ -30,19 +43,18 @@ def _validate(data, kind, source):
     if not isinstance(risk, str) or risk not in RISKS:
         return None, f"{source}: risk must be low, medium or high"
     reasons = data.get("risk_reasons", ["Reviewer did not rate risk"] if "risk" not in data else [])
-    if not isinstance(reasons, list) or len(reasons) > RISK_REASONS:
-        return None, f"{source}: risk_reasons must hold at most {RISK_REASONS} items"
-    risk_reasons = [plan._clean(item) if isinstance(item, str) else "" for item in reasons]
-    if any(not 1 <= len(item) <= RISK_REASON_LIMIT for item in risk_reasons):
-        return None, f"{source}: each risk reason needs 1-{RISK_REASON_LIMIT} characters"
+    if not isinstance(reasons, list) or not all(isinstance(item, str) for item in reasons):
+        return None, f"{source}: risk_reasons must be a list of text"
+    risk_reasons = [_trim(item, RISK_REASON_LIMIT) for item in map(plan._clean, reasons) if item]
+    risk_reasons = risk_reasons[:RISK_REASONS]
     items = data.get(list_key, [])
     if not isinstance(items, list) or len(items) > ITEMS:
         return None, f"{source}: {list_key} must be a list of at most {ITEMS} items"
     if data["verdict"] != "approve" and not items:
         return None, f"{source}: a {data['verdict']} verdict needs at least one of {list_key}"
-    cleaned = [plan._clean(i) if isinstance(i, str) else "" for i in items]
-    if any(not 1 <= len(i) <= ITEM_LIMIT for i in cleaned):
-        return None, f"{source}: each of {list_key} needs 1-{ITEM_LIMIT} characters"
+    cleaned = [_trim(plan._clean(i), ITEM_LIMIT) if isinstance(i, str) else "" for i in items]
+    if not all(cleaned):
+        return None, f"{source}: each of {list_key} needs some text"
     return {"verdict": data["verdict"], list_key: cleaned,
             "risk": risk, "risk_reasons": risk_reasons}, ""
 

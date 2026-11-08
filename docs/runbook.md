@@ -21,7 +21,7 @@ start at boot without a login), plus Docker containers.
 |---|---|
 | UI and job API | Vapula, user unit `vapula`, `127.0.0.1:8800` (or behind a same-host HTTPS proxy; see [Browser access](../controller/README.md#browser-access)); password set with `python3 -m vapula.passwd` |
 | Worker listener | Vapula's team MCP endpoint for workers, `172.17.0.1:8801/team-mcp`, reachable only from the `fleet-workers` bridge |
-| Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (5 minutes after boot, then every 15 minutes) |
+| Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (5 minutes after boot, then every 3 minutes: a light pass, or a full sweep every 15 minutes) |
 | Watchdog | `agent-fleet-watchdog.timer` (every 5 minutes); files incidents in `FLEET_OPS_REPO` |
 | Broker | `fleet-broker` user unit, `172.17.0.1:8790`; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
@@ -388,7 +388,9 @@ the bot can push to, projects them into its Beads queue, claims ready work and
 starts one worker per bead through `fleet/launch.py`. The architecture and its
 reasoning are in [design.md](design.md).
 
-It runs from the user timer `agent-fleet-scan.timer` (every 15 minutes) as
+It runs from the user timer `agent-fleet-scan.timer` (every 3 minutes; a full
+sweep of every repository at most every 15, light passes over the active ones
+between, see [design.md](design.md#trigger-polling-not-webhooks)) as
 `~/agent-fleet/controller/agent-fleet-scan.py --token-stdin`.
 Vapula also starts a scan right away (`systemctl --user start --no-block
 agent-fleet-scan.service`) once the owner's change on the Projects page has
@@ -857,6 +859,12 @@ named `<job>-lead<n>`, `<job>-<piece>-build<n>`, `<job>-<piece>-review<n>` and
   (`approve` or `changes`, with notes).
 - A final reviewer's workspace holds `.fleet-final-review.json`, its verdict
   (`approve` or `gaps`), and the job's other repositories under `.fleet-repos/`.
+- A verdict file fails only for structural errors: no verdict, unknown keys
+  or values, or a `changes`/`gaps` verdict with nothing listed. A risk reason
+  over 200 characters or a note over 1000 is cut to the limit with an
+  ellipsis, and empty or extra (beyond five) risk reasons are dropped
+  (vap-vu7x). For fleet publication reviews, the bead's `review_raw` keeps
+  the reviewer's file as written.
 - A builder gets only the piece's repository.
 
 Once an hour Vapula removes the workspaces, trusted `-controller` copies and
