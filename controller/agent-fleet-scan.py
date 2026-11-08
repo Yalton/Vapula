@@ -281,6 +281,14 @@ def verify_deferred(bead, token):
     return not fits
 
 
+def flaky_rerun_seconds():
+    """How long a failed verify's rerun of its failing tests may take (vap-p82y): what the
+    scan's alarm leaves after its margin, or None when no alarm is armed."""
+    if _deadline["fires"] is None:
+        return None
+    return _deadline["fires"] - time.monotonic() - VERIFY_DEADLINE_MARGIN_SECONDS
+
+
 def extend_deadline_for_verify(timeout_seconds, e2e_command=None, e2e_timeout_seconds=None):
     """Make room for a verify and its publish, at most once per scan.
 
@@ -2447,6 +2455,7 @@ def verify_candidate(bead, candidate, settings, token, *, retry_timeout=False):
                                        **({"e2e_command": settings["e2e_command"],
                                            "e2e_timeout_seconds": settings.get("e2e_timeout_seconds")}
                                           if settings.get("e2e_command") else {}),
+                                       rerun_seconds=flaky_rerun_seconds,
                                        **maintenance_verify_options(metadata))
     except isolation.InfrastructureError as exc:
         # The attempt recorded above is this failure, not a second one.
@@ -2461,6 +2470,12 @@ def verify_candidate(bead, candidate, settings, token, *, retry_timeout=False):
             "verification kept timing out", recorded=counted)
     if counted or failures:
         beads.set_metadata(bead["id"], verify_infra_failures=0)
+    if verification.flaky:
+        # A failure that passed when rerun alone is the host's, not the candidate's (vap-p82y).
+        flaky = ", ".join(verification.flaky)
+        print(f"  {work_name(metadata)}: flaky: {flaky} failed verification, then passed on rerun")
+        metadata["flaky_tests"] = flaky
+        beads.set_metadata(bead["id"], flaky_tests=flaky)
     if verification.passed and (settings.get("e2e_command") or metadata.get("e2e_evidence")):
         summary = evidence.render(candidate.workspace)
         metadata["e2e_evidence"] = summary

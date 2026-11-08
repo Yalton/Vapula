@@ -19,7 +19,7 @@ import tempfile
 from urllib.parse import urlsplit
 from pathlib import Path
 
-from fleet import core_dumps, evidence, isolation
+from fleet import core_dumps, evidence, flaky, isolation
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,20 @@ class Verification:
     detail: str
     # The verifier ran out of time: a slow or loaded host as often as the candidate (vap-jxf7).
     timed_out: bool = False
+    # Tests that failed once and passed when rerun alone (vap-p82y); empty when none did.
+    flaky: tuple[str, ...] = ()
+
+
+# The most a rerun of a failed verification's failing tests may take (vap-p82y): a few
+# tests, not the suite. Less than FLAKY_RERUN_MINIMUM left is not worth a rerun.
+FLAKY_RERUN_TIMEOUT = 600
+FLAKY_RERUN_MINIMUM = 60
+
+
+def flaky_rerun_timeout(timeout, left=None):
+    """The rerun's timeout, or None when *left* (seconds the caller can spare) is too short."""
+    seconds = min(timeout, FLAKY_RERUN_TIMEOUT, *(() if left is None else (left,)))
+    return seconds if seconds >= FLAKY_RERUN_MINIMUM else None
 
 
 def _timed_out(passed, detail):
@@ -205,22 +219,38 @@ def publication_rejected(candidate: Candidate) -> bool:
 
 def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None = None,
            ecosystem: str | None = None, e2e_command: str | None = None,
-           e2e_timeout_seconds: float | None = None) -> Verification:
+           e2e_timeout_seconds: float | None = None, rerun_seconds=None) -> Verification:
     """Verify a frozen candidate copy in a fresh no-network container.
 
     *timeout_seconds* is the project's .fleet.json verify_timeout_seconds;
     None means the fleet-wide limit. *ecosystem* is a maintenance candidate's
     enrolled ecosystem (isolation.verify); None for every other candidate.
+    *rerun_seconds*, when given, returns how long a rerun of failing tests may take
+    (the scanner's deadline); see fleet/flaky.py.
     """
     timeout = VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     passed, detail = isolation.verify(candidate.workspace, command, timeout_seconds=timeout,
                                       **({"ecosystem": ecosystem} if ecosystem else {}))
+    flaky_tests = ()
+    rerun = None if passed or _timed_out(passed, detail) else flaky.rerun_command(command, detail)
+    rerun_timeout = rerun and flaky_rerun_timeout(timeout, rerun_seconds() if rerun_seconds else None)
+    if rerun and rerun_timeout:
+        # One second opinion for the tests that failed (vap-p82y): a pass means the host,
+        # not the candidate, failed them. Any other result keeps the first failure.
+        again, again_detail = isolation.verify(candidate.workspace, rerun[0],
+                                               timeout_seconds=rerun_timeout,
+                                               **({"ecosystem": ecosystem} if ecosystem else {}))
+        if again:
+            flaky_tests = tuple(rerun[1])
+            header = (f"flaky: {', '.join(flaky_tests)} failed, then passed when rerun "
+                      f"with `{rerun[0]}`")
+            passed, detail = True, f"{header}\n" + f"{again_detail}\n--- first run ---\n{detail}"[-12000:]
     # ``unittest discover`` exits successfully when it finds no tests. That
     # cannot be accepted as evidence that a candidate is fit to publish.
     if passed and "unittest" in command and _ZERO_UNITTESTS.search(detail):
         return Verification(False, f"verification rejected: unittest discovered zero tests\n{detail}".strip())
     if not passed or not e2e_command:
-        return Verification(passed, detail, _timed_out(passed, detail))
+        return Verification(passed, detail, _timed_out(passed, detail), flaky_tests)
     try:
         destination = evidence.new_run(candidate.workspace)
     except ValueError as exc:
@@ -230,7 +260,7 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
                                               evidence_dir=destination,
                                               **({"ecosystem": ecosystem} if ecosystem else {}))
     return Verification(e2e_passed, f"E2E {'passed' if e2e_passed else 'failed'}:\n{e2e_detail}".strip(),
-                        _timed_out(e2e_passed, e2e_detail))
+                        _timed_out(e2e_passed, e2e_detail), flaky_tests)
 
 
 def _destination(trusted: Path, relative: Path) -> Path:
