@@ -6391,10 +6391,37 @@ class BeadWorkerTests(unittest.TestCase):
         flaky = scan.recovery.Verification(True, "flaky: TestJourney failed, then passed", False, ("TestJourney",))
         bead = mirror()
         with patch.object(scan.recovery, "verify", return_value=flaky), \
-                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print") as printed:
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print") as printed, \
+                patch.object(scan, "file_flaky_test_beads"):
             self.assertIs(scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token"), flaky)
         set_metadata.assert_called_once_with(bead["id"], flaky_tests="TestJourney")
         self.assertIn("flaky: TestJourney failed verification, then passed on rerun", printed.call_args.args[0])
+
+    def test_each_flaky_test_is_filed_in_the_project_once(self):
+        # vap-mpk9: a bead per test in the project's database, with the first run's failure.
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        flaky = scan.recovery.Verification(
+            True, "flaky: TestA, TestB failed, then passed\nok\n--- first run ---\n--- FAIL: TestA (10s)",
+            False, ("TestA", "TestB"))
+        settings = {**self.SETTINGS, "beads": {"database": "proj"}}
+        with patch.object(scan.recovery, "verify", return_value=flaky), \
+                patch.object(scan.beads, "set_metadata"), patch("builtins.print"), \
+                patch.object(scan.server_beads, "configured", return_value=True), \
+                patch.object(scan.server_beads, "file_once",
+                             side_effect=["proj-1", scan.server_beads.Unreachable("down")]) as file_once:
+            self.assertIs(scan.verify_candidate(mirror(), candidate, settings, "token"), flaky)
+        first, second = file_once.call_args_list
+        self.assertEqual(first.args[:2], ("proj", "Flaky test TestA"))
+        self.assertIn("```\n--- FAIL: TestA (10s)\n```", first.args[2])
+        self.assertEqual(first.kwargs, {"labels": ["flaky-test"], "ref": "fleet-flaky:o/r:TestA"})
+        self.assertEqual(second.kwargs["ref"], "fleet-flaky:o/r:TestB")
+        # No beads database: nothing is filed.
+        with patch.object(scan.recovery, "verify", return_value=flaky), \
+                patch.object(scan.beads, "set_metadata"), patch("builtins.print"), \
+                patch.object(scan.server_beads, "configured", return_value=True), \
+                patch.object(scan.server_beads, "file_once") as file_once:
+            scan.verify_candidate(mirror(), candidate, {**self.SETTINGS, "beads": None}, "token")
+        file_once.assert_not_called()
 
     def test_a_verify_timeout_is_retried_not_failed_then_goes_to_the_owner(self):
         """vap-jxf7: a correct candidate on a loaded host must not lose an attempt or its tier."""
