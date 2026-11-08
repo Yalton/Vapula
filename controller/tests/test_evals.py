@@ -260,5 +260,22 @@ class WorkerNameTests(unittest.TestCase):
                 self.assertTrue(re.fullmatch(opencode_docker.NAME_PATTERN, name))
 
 
+class ControllerCommitTests(unittest.TestCase):
+    def test_a_deployed_controller_names_its_commit(self):
+        # vap-c9sx: on devhost the bench runs from a copy, so git has no HEAD to give.
+        import fleet
+        with tempfile.TemporaryDirectory() as root:
+            package = Path(root) / "fleet"
+            package.mkdir()
+            (package / "__init__.py").write_text("")
+            (Path(root) / "DEPLOYED.json").write_text(json.dumps({"commit": "abc123", "status": "active"}))
+            failed = subprocess.CalledProcessError(128, "git")
+            with patch.object(bench.subprocess, "run", side_effect=failed), \
+                    patch.object(fleet, "__file__", str(package / "__init__.py")):
+                self.assertEqual(bench.controller_commit(), "abc123")
+                (Path(root) / "DEPLOYED.json").unlink()
+                self.assertEqual(bench.controller_commit(), "")
+
+
 if __name__ == "__main__":
     unittest.main()
