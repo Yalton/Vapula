@@ -8707,6 +8707,26 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
                 active.stop()
         return offered
 
+    def test_the_free_slots_go_to_reviews_then_repairs_then_new_work(self):
+        # vap-emhw.1: three free slots; two reviews take theirs first, conflict repair the
+        # third, and nothing is left for CI fixes or new claims.
+        conflicts = MagicMock(return_value=1)
+        ci = MagicMock(return_value=0)
+        offered = []
+
+        def dispatch(token, bot, max_spawn, dry_run, used=None):
+            offered.append(max_spawn)
+            return 0, False
+        self.scan_once(FakeQueue(), FakeGitea(), extra_patches=[
+            patch.object(scan, "launch_budget", return_value=3),
+            patch.object(scan, "recover_ci_candidates", return_value=2),
+            patch.object(scan, "recover_merge_conflicts", conflicts),
+            patch.object(scan, "remediate_ci_failures", ci),
+            patch.object(scan, "dispatch_safely", side_effect=dispatch)])
+        self.assertEqual(conflicts.call_args.args[3], 1)
+        self.assertEqual(ci.call_args.args[4], 0)
+        self.assertEqual(offered, [0])
+
     def test_a_slow_live_job_cannot_hold_up_sync_or_dispatch(self):
         """The live phase runs last, after the heartbeat; a job that outlives
         its alarm is deferred and the scan still ends normally."""
@@ -9245,6 +9265,34 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
         return str(raised.exception)
 
 
+class LaunchBudgetTests(unittest.TestCase):
+    """vap-emhw.1: a scan fills every free agent slot, not a fixed two (or one) per scan."""
+
+    def budget(self, names, limit=None, override=None, fails=False):
+        fleet = SimpleNamespace(running_agent_limit=lambda: limit or 4)
+        listed = subprocess.CompletedProcess([], 0, "".join(f"{n}\n" for n in names), "")
+        run = MagicMock(side_effect=subprocess.CalledProcessError(1, "docker") if fails else None,
+                        return_value=listed)
+        with patch.object(scan, "FLEET_SETTINGS", SimpleNamespace(fleet=fleet)), \
+                patch.object(scan.isolation, "_run", run), patch("builtins.print"):
+            return scan.launch_budget(override), run
+
+    def test_running_agents_take_slots_and_helpers_do_not(self):
+        budget, run = self.budget(["fleet-worker-1", "fleet-direct-2", "fleet-search-mcp", "portainer"], limit=5)
+        self.assertEqual(budget, 3)
+        self.assertEqual(run.call_args.args[0], ["ps", "--format", "{{.Names}}"])
+
+    def test_a_full_host_starts_nothing(self):
+        self.assertEqual(self.budget([f"fleet-worker-{n}" for n in range(6)] + ["fleet-eval-x"])[0], 0)
+
+    def test_docker_that_cannot_be_asked_starts_at_most_one(self):
+        self.assertEqual(self.budget([], fails=True)[0], 1)
+
+    def test_max_spawn_overrides_the_setting_and_skips_docker(self):
+        budget, run = self.budget(["fleet-worker-1"], override=3)
+        self.assertEqual(budget, 3)
+        run.assert_not_called()
+
 class ScanPassListingTests(unittest.TestCase):
     """vap-nbzp: each `bd list --all` opens the whole embedded Dolt store on
     devhost's slow disk, and nearly every phase of a pass starts by listing the
@@ -9297,6 +9345,8 @@ class ScanPassListingTests(unittest.TestCase):
             patch.object(scan, "gitea", return_value=[]),
             patch.object(scan, "server_beads", server),
             patch.object(scan.isolation, "running_workers", return_value=set()),
+            # The fake bd answers every subprocess, so Docker's agent count is not asked here.
+            patch.object(scan, "launch_budget", return_value=2),
             patch.object(scan.isolation, "reap_stale_verifiers", return_value=[]),
             patch.object(scan, "provider_usage", return_value={}),
             patch.object(scan, "open_review_pull"),

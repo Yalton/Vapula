@@ -15,7 +15,9 @@ const isLocal = (provider: string): provider is LocalProvider => LOCAL_PROVIDERS
 const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
   "engine.fallback_model", "modes", "archived", "past_usage_gate"];
-const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.usage_threshold", "fleet.local_endpoint"];
+const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.max_running_agents", "fleet.usage_threshold", "fleet.local_endpoint"];
+/** fleet/settings.py DEFAULT_MAX_RUNNING_AGENTS: shown while the file does not set the limit. */
+const DEFAULT_RUNNING_AGENTS = 4;
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", record: "Track record", other: "Other configuration" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
@@ -490,6 +492,14 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
         <input id="fleet-workers" type="number" min={1} max={16} className={input} value={fleet.max_direct_workers}
           onChange={(e) => setFleet({ ...fleet, max_direct_workers: Number(e.target.value) })} />
         <FieldMessage error={error} field="fleet.max_direct_workers" name="max_direct_workers" />
+      </div>
+      <div>
+        <label htmlFor="fleet-running" className={label}>Running agent limit</label>
+        <input id="fleet-running" type="number" min={1} max={16} className={input}
+          value={fleet.max_running_agents ?? DEFAULT_RUNNING_AGENTS}
+          onChange={(e) => setFleet({ ...fleet, max_running_agents: Number(e.target.value) })} />
+        <p className="mt-1 text-xs text-slate-400">All agents on the host at once: ticket workers, reviews, repairs and direct tasks. Each scan starts agents until this many run, reviews first.</p>
+        <FieldMessage error={error} field="fleet.max_running_agents" name="max_running_agents" />
       </div>
       <div>
         <label htmlFor="fleet-threshold" className={label}>Usage threshold (%)</label>
