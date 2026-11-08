@@ -685,6 +685,17 @@ def file_child(database, parent, title, body, *, labels, ref):
                           "--stdin", "--allow-empty-description", "--silent"],
                actor=ACTOR, stdin=body).strip()
 
+def file_once(database, title, body, *, labels, ref, priority=3):
+    """File a top-level bead once per external *ref*, whatever became of an earlier one;
+    its id, or None when *ref* was filed before."""
+    if run_json(database, ["list", "--all", "--external-ref", ref, "--limit", "1"]):
+        return None
+    return run(database, ["create", "--title", title, "--priority", str(priority),
+                          "--labels", ",".join(labels), "--external-ref", ref,
+                          "--stdin", "--allow-empty-description", "--silent"],
+               actor=ACTOR, stdin=body).strip()
+
+
 def file_dependent_child(database, parent, after, title, body, *, labels, ref):
     """File a child of *parent* that waits for *after* to close, once per *ref*; its id.
 
