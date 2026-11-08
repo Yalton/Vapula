@@ -393,7 +393,10 @@ It runs from the user timer `agent-fleet-scan.timer` (every 15 minutes) as
 Vapula also starts a scan right away (`systemctl --user start --no-block
 agent-fleet-scan.service`) once the owner's change on the Projects page has
 landed: a project start, hand-off or usage-gate change after its label write,
-a bead pinned to an agent, or an answer to a bead's question. Repeated changes
+a bead pinned to an agent, or an answer to a bead's question. It does the same
+when a scan's worker, review or repair container (`fleet-worker-*`) exits, so
+the bead's next step does not wait for the timer; Vapula watches `docker
+events` for that (`vapula/container_exits.py`, vap-emhw.2). Repeated changes
 coalesce into one scan. A change while a scan runs waits for that scan to end,
 then one more scan follows. Nothing starts while `agent-fleet-scan.timer` is
 stopped (paused, or a deploy in progress); the timer scans once it is back.
