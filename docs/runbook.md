@@ -21,7 +21,7 @@ start at boot without a login), plus Docker containers.
 |---|---|
 | UI and job API | Vapula, user unit `vapula`, `127.0.0.1:8800` (or behind a same-host HTTPS proxy; see [Browser access](../controller/README.md#browser-access)); password set with `python3 -m vapula.passwd` |
 | Worker listener | Vapula's team MCP endpoint for workers, `172.17.0.1:8801/team-mcp`, reachable only from the `fleet-workers` bridge |
-| Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (5 minutes after boot, then every 15 minutes, `--max-spawn 1`) |
+| Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (5 minutes after boot, then every 3 minutes: a light pass, or a full sweep every 15 minutes; `--max-spawn 1`) |
 | Watchdog | `agent-fleet-watchdog.timer` (every 5 minutes); files incidents in `FLEET_OPS_REPO` |
 | Broker | `fleet-broker` user unit, `172.17.0.1:8790`; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
@@ -388,7 +388,9 @@ the bot can push to, projects them into its Beads queue, claims ready work and
 starts one worker per bead through `fleet/launch.py`. The architecture and its
 reasoning are in [design.md](design.md).
 
-It runs from the user timer `agent-fleet-scan.timer` (every 15 minutes) as
+It runs from the user timer `agent-fleet-scan.timer` (every 3 minutes; a full
+sweep of every repository at most every 15, light passes over the active ones
+between, see [design.md](design.md#trigger-polling-not-webhooks)) as
 `~/agent-fleet/controller/agent-fleet-scan.py --max-spawn 1 --token-stdin`.
 Vapula also starts a scan right away (`systemctl --user start --no-block
 agent-fleet-scan.service`) once the owner's change on the Projects page has
