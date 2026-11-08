@@ -30,6 +30,7 @@ const PHASE_LABEL: Record<string, string> = {
   "ci-preparing": "fixing failed checks", "ci-running": "fixing failed checks", "ci-resume": "fixing failed checks",
   "ci-failed": "checks failed", "owner-review": "pull request waiting for your review",
   "awaiting-live-proof": "waiting for a live check", queued: "queued", held: "handed back to you",
+  merged: "merged",
 };
 
 export function phaseLabel(phase: string | null | undefined): string | null {
