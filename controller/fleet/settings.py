@@ -71,7 +71,12 @@ AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
 AGENT_OPTIONAL_KEYS = {"past_usage_gate"}
 FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint"}
 # Optional fleet keys: a settings file written before them stays valid.
-FLEET_OPTIONAL_KEYS = {"trusted_labelers", "repo_trusted_labelers", "bot_grant_skip", "org_owners"}
+FLEET_OPTIONAL_KEYS = {"trusted_labelers", "repo_trusted_labelers", "bot_grant_skip", "org_owners",
+                       "max_running_agents"}
+# fleet.max_running_agents: how many agent containers (scan workers, reviews, repairs, direct
+# tasks, evals) may run on the host at once. Each scan launches until that many run (vap-emhw.1).
+DEFAULT_MAX_RUNNING_AGENTS = 4
+MAX_RUNNING_AGENTS = 16
 # fleet.org_owners is {"org": login}: the person who counts as the owner of every repository
 # of an organisation they run (vap-ygpv). The scanner cannot read an organisation's members,
 # and a user-owned repository's owner is its owner login; this gives an organisation one.
@@ -180,6 +185,12 @@ class Fleet:
     bot_grant_skip: tuple[str, ...] | None = None
     # (organisation, owner login) pairs in file order.
     org_owners: tuple[tuple[str, str], ...] = ()
+    # None when the file does not set it: DEFAULT_MAX_RUNNING_AGENTS applies and is not written back.
+    max_running_agents: int | None = None
+
+    def running_agent_limit(self):
+        """How many agent containers may run on the host at once."""
+        return DEFAULT_MAX_RUNNING_AGENTS if self.max_running_agents is None else self.max_running_agents
 
     def org_owner(self, org):
         """The login fleet.org_owners names as *org*'s owner, matched in any case, or None."""
@@ -211,6 +222,8 @@ class Fleet:
             data["bot_grant_skip"] = list(self.bot_grant_skip)
         if self.org_owners:
             data["org_owners"] = dict(self.org_owners)
+        if self.max_running_agents is not None:
+            data["max_running_agents"] = self.max_running_agents
         return data
 
 
@@ -482,7 +495,9 @@ def validate(raw) -> Settings:
                   _repo_labelers(fleet_raw.get("repo_trusted_labelers", {}), "fleet.repo_trusted_labelers"),
                   (_repo_list(fleet_raw["bot_grant_skip"], "fleet.bot_grant_skip")
                    if "bot_grant_skip" in fleet_raw else None),
-                  _org_owners(fleet_raw.get("org_owners", {}), "fleet.org_owners"))
+                  _org_owners(fleet_raw.get("org_owners", {}), "fleet.org_owners"),
+                  (_int(fleet_raw["max_running_agents"], 1, MAX_RUNNING_AGENTS, "fleet.max_running_agents")
+                   if "max_running_agents" in fleet_raw else None))
     # Archived agents stay valid team names so archiving never makes a save fail; use-time checks are elsewhere.
     team = _team(raw["team"], {agent.id: agent for agent in agents})
     return Settings(version, tuple(agents), fleet, team)

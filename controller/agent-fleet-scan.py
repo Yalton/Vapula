@@ -80,7 +80,8 @@ DISCOVERIES_FILE = ".fleet-discoveries.json"
 
 # One RTX 4090 runs one 30B model at a time; ollama serialises the rest. Spawning
 # more than this produces a queue, not throughput. API-backed fleets can raise it.
-MAX_SPAWN_PER_CYCLE = 2
+# Agent containers counted against fleet.max_running_agents (vap-emhw.1); fleet/isolation.py names them.
+AGENT_CONTAINER_PREFIXES = ("fleet-worker-", "fleet-direct-", "fleet-eval-")
 
 # Two failed attempts is enough. A cron retrying an impossible task forever is a
 # treadmill that burns a GPU.
@@ -4048,6 +4049,28 @@ def wait_for_ticket_agent(bead, tier, *, dry_run=False):
         pass
     print(f"  {work_name(bead.get('metadata') or {})}: {reason} claim retained")
     return True
+
+
+def launch_budget(override=None):
+    """How many agents this scan may start (vap-emhw.1): fleet.max_running_agents less the agent
+    containers already running, so one scan fills every free slot. *override* is --max-spawn.
+
+    When Docker cannot be asked, the scan starts at most one, as the shipped timer used to.
+    """
+    if override is not None:
+        return max(0, override)
+    limit = (FLEET_SETTINGS.fleet.running_agent_limit() if FLEET_SETTINGS is not None
+             else fleet_settings.DEFAULT_MAX_RUNNING_AGENTS)
+    try:
+        listed = isolation._run(["ps", "--format", "{{.Names}}"], timeout=30).stdout.split()
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"  launch slots: could not ask Docker which agents run ({one_line(exc, None)}); "
+              "starting at most one", file=sys.stderr)
+        return min(1, limit)
+    running = sum(1 for name in listed if name.startswith(AGENT_CONTAINER_PREFIXES))
+    budget = max(0, limit - running)
+    print(f"  launch slots: {running} of {limit} agents running, {budget} free")
+    return budget
 
 
 def load_fleet_settings():
@@ -9985,7 +10008,8 @@ def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
                         help="report what would happen, claim nothing, spawn nothing")
-    parser.add_argument("--max-spawn", type=int, default=MAX_SPAWN_PER_CYCLE)
+    parser.add_argument("--max-spawn", type=int, default=None,
+                        help="start at most this many agents; default: fill fleet.max_running_agents")
     parser.add_argument(
         "--token-stdin",
         action="store_true",
@@ -10004,6 +10028,8 @@ def _main():
     except fleet_settings.SettingsError as exc:
         print(f"fleet settings unusable, refusing to run: {exc}", file=sys.stderr)
         return 1
+
+    args.max_spawn = launch_budget(args.max_spawn)
 
     phase("usage-gate")
     # Direct usage filtering is per tier at dispatch and CI remediation time.
@@ -10112,7 +10138,7 @@ def _main():
     if not args.dry_run:
         phase("conflict-recovery")
         spawned += recover_merge_conflicts(healthy_enrolled, bot,
-                                           token, args.max_spawn, used)
+                                           token, args.max_spawn - spawned, used)
         phase("issue-health")
         project_issue_health(healthy_enrolled, token)
     phase("ci-remediation")
