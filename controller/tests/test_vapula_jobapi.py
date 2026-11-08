@@ -36,7 +36,7 @@ def client(name="ancilla", token=TOKEN, **scope):
                      tuple(scope.get("callback_hosts", ())), scope.get("callback_secret", "s" * 40),
                      scope.get("max_open_jobs", config.MAX_OPEN_JOBS), scope.get("may_merge_review", False),
                      scope.get("may_pass_usage_gate", False), scope.get("may_report_outcomes", False),
-                     scope.get("may_submit_goal_jobs", False))
+                     scope.get("may_submit_goal_jobs", False), scope.get("may_hand_off_projects", False))
 
 
 class ConfigTests(unittest.TestCase):
@@ -194,6 +194,18 @@ class ApiTokenCliTests(unittest.TestCase):
         self.assertFalse(json.loads(self.path.read_text())["api_clients"][0]["may_submit_goal_jobs"])
         token = self.run_cli("ancilla", "--may-submit-goal-jobs").strip().splitlines()[-1]
         self.assertTrue(config.load(self.path).api_client(token).may_submit_goal_jobs)
+
+    def test_project_handoff_defaults_off_and_is_granted_without_rotating_the_token(self):
+        # vap-uxa7: the owner grants an existing MCP client project handoff; its token keeps working.
+        token = self.run_cli("ancilla", "--contact", "local", "--repo", "yalt/*").strip().splitlines()[-1]
+        self.assertFalse(config.load(self.path).api_client(token).may_hand_off_projects)
+        self.assertIn("granted may_hand_off_projects", self.run_cli("--grant-project-handoff", "ancilla"))
+        self.assertTrue(config.load(self.path).api_client(token).may_hand_off_projects)
+        self.assertIn("already has", self.run_cli("--grant-project-handoff", "ancilla"))
+        with self.assertRaises(SystemExit):
+            self.run_cli("--grant-project-handoff", "nobody")
+        token = self.run_cli("ancilla", "--no-may-hand-off-projects").strip().splitlines()[-1]
+        self.assertFalse(config.load(self.path).api_client(token).may_hand_off_projects)
 
     def test_new_client_needs_scopes_and_bad_scopes_change_nothing(self):
         before = self.path.read_text()

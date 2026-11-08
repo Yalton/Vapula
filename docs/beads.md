@@ -175,11 +175,7 @@ fleet-handoff --team reporting --lead nova --builder forge --builder vector \
 fleet-handoff --all --verify "go test ./..."                     # every ready bead
 ```
 
-Add `--dry-run` to see what would change. A coding agent can do the same through `bin/fleet-handoff-mcp`, a local stdio MCP server with the tools `list_agents` and `handoff_project`. `handoff_project` always runs the dry run and returns the plan; it changes things only when called again with `confirm: true`. It runs without a terminal, so `beads-migrate` cannot ask about local beads: enroll a new clone by hand first. Register it on the machine that holds the clone:
-
-```bash
-claude mcp add fleet-handoff -- /path/to/Vapula/bin/fleet-handoff-mcp
-```
+Add `--dry-run` to see what would change. A coding agent hands epics off through the vapula-jobs MCP it already has: `handoff_project` returns the plan, and starts the project only when called again with `confirm: true`; `project_status` reports the epics, beads and pull requests (`controller/docs/job-api.md`). Its token needs `may_hand_off_projects`. The repository must be enrolled first, with `beads-enroll` in the clone. The separate `bin/fleet-handoff-mcp` server is gone (vap-uxa7), so Vapula has one MCP for jobs and projects. vapula-mail stays separate: it runs locally and carries messages between sessions, not fleet work.
 
 `fleet-handoff` keeps the issue prefix and the server database apart, as `beads-enroll` does. In an enrolled clone it writes the database `.beads/metadata.json` names (`My_Service` for a clone with prefix `My-Service`), and refuses a `--prefix` that differs from `.beads/config.yaml`'s `issue-prefix` or a `--database` that differs from the enrolled one. In a clone not yet enrolled it takes the prefix from `--prefix` or `issue-prefix`, runs `beads-enroll PREFIX` (adding `--database NAME` when given), then `beads-migrate --compare PREFIX --database <the database the clone was enrolled in>`. `--prefix` follows `beads-enroll`'s prefix rule and `--database` its database rule.
 

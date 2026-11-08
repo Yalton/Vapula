@@ -48,7 +48,8 @@ INSTRUCTIONS = (
     "submit_job queues one (pass a client_ref so a retry cannot queue it twice); wait_for_job blocks until it "
     "is done or needs input; job_status shows where the code went (branch, pr_url, pr_state). A stalled job "
     "takes a send_message to continue. list_agents shows the agents you may name as contact. You see only the "
-    "jobs this token submitted.")
+    "jobs this token submitted. With may_hand_off_projects, handoff_project starts a project from a repository's "
+    "epics on the shared beads server (a plan first, then confirm: true), and project_status reports its progress.")
 
 _JOB_ID = {"type": "string", "description": "The job id submit_job returned, e.g. d-3f2a9c1b7e04"}
 TOOLS = [
@@ -151,6 +152,38 @@ TOOLS = [
          "additionalProperties": False},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
 ]
+
+_REPO = {"type": "string", "description": "The repository, owner/name"}
+PROJECT_TOOLS = [
+    {"name": "handoff_project", "title": "Hand a repository's epics to an agent",
+     "description": "Start a project: pin open epics of the repository (top-level epics on the shared beads "
+                    "server) to one agent, which then works their beads. Without confirm: true nothing is "
+                    "written: the reply is the plan (epics, pins it would take over, needs_replace). Run it "
+                    "again with confirm: true to start. epics is a list of epic ids or \"all\" (every open "
+                    "epic no team holds). Needs may_hand_off_projects; the repository must be enrolled on the "
+                    "beads server (its .fleet.json naming the database) first.",
+     "inputSchema": {"type": "object", "properties": {
+         "repo": _REPO,
+         "epics": {"oneOf": [{"type": "array", "items": {"type": "string"}, "minItems": 1},
+                             {"type": "string", "enum": ["all"]}]},
+         "agent": {"type": "string", "description": "The agent id (list_agents) to work the epics"},
+         "replace": {"type": "boolean", "default": False,
+                     "description": "Take over epics pinned to another agent"},
+         "past_usage_gate": {"type": "string", "enum": ["inherit", "on", "off"], "default": "inherit"},
+         "confirm": {"type": "boolean", "default": False}},
+         "required": ["repo", "epics", "agent"], "additionalProperties": False},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,
+                     "openWorldHint": True}},
+    {"name": "project_status", "title": "A repository's project progress",
+     "description": "The repository's epics and beads as the Projects page shows them: each epic's state and "
+                    "counts, each bead's state and pull request (number, url, state open, ci, merged or "
+                    "closed), what waits on the owner, the open review pull request, whether every epic is "
+                    "done, and the projects started on it. Needs may_hand_off_projects.",
+     "inputSchema": {"type": "object", "properties": {"repo": _REPO}, "required": ["repo"],
+                     "additionalProperties": False},
+     "annotations": {"readOnlyHint": True, "openWorldHint": True}},
+]
+TOOLS += PROJECT_TOOLS
 
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32700, -32600, -32601, -32602, -32603
 
@@ -437,6 +470,78 @@ class Server(Transport):
         if not isinstance(archived, bool):
             raise ToolError("include_archived must be true or false")
         return self._route(self.app._job_agents(client, query={"archived": ["true" if archived else "false"]}))[1]
+
+    # -- projects (vap-uxa7): the Projects page's start and view, for a granted token
+    def _project_repo(self, client, arguments):
+        if not client.may_hand_off_projects:
+            raise ToolError("project handoff needs may_hand_off_projects; the owner grants it with "
+                            "python3 -m vapula.apitoken --grant-project-handoff " + client.name)
+        repo = self._text(arguments, "repo", required=True).strip()
+        if not config.REPO.fullmatch(repo):
+            raise ToolError("repo must be owner/name")
+        if not client.may_use_repo(repo):
+            raise ToolError(f"this token may not use {repo}")
+        return repo
+
+    @staticmethod
+    def _enroll_first(repo):
+        name = repo.split("/", 1)[1]
+        return (f"{repo} is not on the shared beads server yet: enroll it first. In its clone run "
+                f"bin/beads-enroll {name} (and bin/beads-migrate for local beads), push the .fleet.json it "
+                "writes, then hand it off again.")
+
+    def _handoff_project(self, client, arguments):
+        from vapula.server import BadInput  # server imports this module
+        repo = self._project_repo(client, arguments)
+        agent = self._text(arguments, "agent", required=True)
+        if agent not in client.contacts:
+            raise ToolError(f"this token may not use agent {agent}; list_agents shows the ones it may")
+        gate = arguments.get("past_usage_gate", "inherit")
+        if gate == "on" and not client.may_pass_usage_gate:
+            raise ToolError("past_usage_gate on needs may_pass_usage_gate")
+        confirm = arguments.get("confirm", False)
+        if not isinstance(confirm, bool):
+            raise ToolError("confirm must be true or false")
+        payload = {key: arguments[key] for key in ("epics", "replace", "past_usage_gate") if key in arguments}
+        payload.update(repo=repo, agent=agent)
+        try:
+            response = self.app._start_project(payload, plan_only=not confirm)
+        except BadInput as exc:
+            if exc.field == "repo" and ("enroll" in exc.message or "not on the shared" in exc.message):
+                raise ToolError(self._enroll_first(repo)) from None
+            raise ToolError(f"{exc.message} ({exc.field}; HTTP 400)") from None
+        _, body = self._route(response, ok=(200, 201))
+        if not confirm:
+            return {"done": False, "plan": body["plan"],
+                    "next": "Run handoff_project again with the same arguments and confirm: true to start it."
+                            + (" Add replace: true to take over the pinned epics." if body["plan"]["needs_replace"]
+                               else "")}
+        return {"done": True, "project": body["project"], "replaced": body["replaced"]}
+
+    def _project_status(self, client, arguments):
+        repo = self._project_repo(client, arguments)
+        _, body = self._route(self.app._project_repo(query={"repo": [repo]}))
+        if body["state"] in ("no-config", "not-enrolled"):
+            raise ToolError(self._enroll_first(repo))
+        if body["state"] != "ok":
+            raise ToolError("the shared beads server could not be read; try again shortly")
+        view = body["view"]
+
+        def bead(item):
+            return {key: item.get(key) for key in ("id", "title", "status", "state", "phase", "wait", "agent",
+                                                   "blocked_by", "pull")}
+        # "run", not "state": call() reads a top-level state as a job's.
+        return {"repo": repo, "run": view["state"], "complete": bool(view.get("complete")),
+                "totals": view.get("totals"), "integration_pull": view.get("integration_pull"),
+                "epics": [{key: epic.get(key) for key in ("id", "title", "state", "agent", "team", "counts")}
+                          for epic in view["epics"]],
+                "finished": [{key: epic.get(key) for key in ("id", "title", "closed_at", "close_reason")}
+                             for epic in view.get("finished") or []],
+                "beads": [bead(item) for item in view["beads"] + (view.get("finished_beads") or [])
+                          if item.get("issue_type") != "epic"],
+                "needs_owner": [item["id"] for item in view["needs_owner"]],
+                "projects": [{"id": row["id"], "state": row["state"], "agent": row["agent"], "epics": row["epics"]}
+                             for row in self.app.store.projects(repo)]}
 
     def _list_my_jobs(self, client, arguments):
         query = {}

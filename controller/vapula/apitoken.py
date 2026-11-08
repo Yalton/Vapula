@@ -9,6 +9,9 @@ Restart vapula.service to apply.
 
 --grant-scanner-outcomes TOKEN_FILE sets may_report_outcomes on the client holding that
 token (deploy runs it for ~/agent-fleet/vapula-token) without rotating anything.
+
+--grant-project-handoff NAME sets may_hand_off_projects on that existing client, also
+without rotating anything: its job MCP may then start projects (handoff_project).
 """
 
 from __future__ import annotations
@@ -61,6 +64,20 @@ def grant_scanner_outcomes(token_file, path):
     return f"granted may_report_outcomes to api client {entry.get('name')}; restart vapula.service to apply"
 
 
+def grant_project_handoff(name, path):
+    """Set may_hand_off_projects on api client *name*; return a log line. Rotates nothing."""
+    path = Path(path)
+    data = json.loads(path.read_text())
+    entry = next((c for c in data.get("api_clients", []) if isinstance(c, dict) and c.get("name") == name), None)
+    if entry is None:
+        raise SystemExit(f"no api client {name}; nothing changed")
+    if entry.get("may_hand_off_projects") is True:
+        return f"api client {name} already has may_hand_off_projects"
+    entry["may_hand_off_projects"] = True
+    _save(path, data)
+    return f"granted may_hand_off_projects to api client {name}; restart vapula.service to apply"
+
+
 def _agent_ids():
     """The settings' agent ids once the settings file exists; None (config.json contacts) before."""
     if not fleet_settings.default_path().exists():
@@ -74,6 +91,8 @@ def main(argv=None, path=None) -> None:
     parser.add_argument("--grant-scanner-outcomes", metavar="TOKEN_FILE", default=None,
                         help="set may_report_outcomes on the client holding the token in TOKEN_FILE "
                              "(no rotation; deploy runs this)")
+    parser.add_argument("--grant-project-handoff", metavar="NAME", default=None,
+                        help="set may_hand_off_projects on the existing client NAME (no rotation)")
     parser.add_argument("--contact", action="append", default=None, help="contact id it may use (repeatable)")
     parser.add_argument("--repo", action="append", default=None, help="owner/name glob it may use (repeatable)")
     parser.add_argument("--may-create-repo", action=argparse.BooleanOptionalAction, default=None)
@@ -86,6 +105,8 @@ def main(argv=None, path=None) -> None:
     parser.add_argument("--may-submit-goal-jobs", action=argparse.BooleanOptionalAction, default=None,
                         help="may submit goal jobs, loops that run iterations until a stop condition or a "
                              "cap (default off)")
+    parser.add_argument("--may-hand-off-projects", action=argparse.BooleanOptionalAction, default=None,
+                        help="its job MCP may start projects from a repository's epics (default off)")
     parser.add_argument("--callback-host", action="append", default=None,
                         help="host or host:port callbacks may go to (repeatable; none: no callbacks)")
     parser.add_argument("--max-open-jobs", type=int, default=None,
@@ -95,6 +116,9 @@ def main(argv=None, path=None) -> None:
     args = parser.parse_args(argv)
     if args.grant_scanner_outcomes:
         print(grant_scanner_outcomes(args.grant_scanner_outcomes, path or config.default_path()))
+        return
+    if args.grant_project_handoff:
+        print(grant_project_handoff(args.grant_project_handoff, path or config.default_path()))
         return
     if not args.name:
         parser.error("a client name is required")
@@ -121,6 +145,7 @@ def main(argv=None, path=None) -> None:
                        ("may_pass_usage_gate", args.may_pass_usage_gate),
                        ("may_report_outcomes", args.may_report_outcomes),
                        ("may_submit_goal_jobs", args.may_submit_goal_jobs),
+                       ("may_hand_off_projects", args.may_hand_off_projects),
                        ("callback_hosts", args.callback_host),
                        ("max_open_jobs", args.max_open_jobs)):
         if value is not None:
@@ -132,6 +157,7 @@ def main(argv=None, path=None) -> None:
     entry.setdefault("may_pass_usage_gate", False)
     entry.setdefault("may_report_outcomes", False)
     entry.setdefault("may_submit_goal_jobs", False)
+    entry.setdefault("may_hand_off_projects", False)
     token, entry["token_sha256"] = config.new_token()
     secret = None
     if args.rotate_secret or not entry.get("callback_secret"):

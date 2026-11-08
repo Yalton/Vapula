@@ -113,7 +113,8 @@ class McpTests(unittest.TestCase):
     def test_tools_list_describes_every_tool_with_an_object_schema(self):
         tools = self.rpc("tools/list")["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], ["submit_job", "job_status", "wait_for_job", "send_message",
-                                                      "stop_job", "list_agents", "list_my_jobs"])
+                                                      "stop_job", "list_agents", "list_my_jobs",
+                                                      "handoff_project", "project_status"])
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertTrue(tool["description"])
@@ -593,6 +594,126 @@ class McpTests(unittest.TestCase):
         status, _, raw = self.app.handle("GET", "/api/v1/agents?archived=maybe",
                                          {"Authorization": f"Bearer {TOKEN}"}, b"")
         self.assertEqual((status, json.loads(raw)), (400, {"error": "archived must be true or false"}))
+
+
+class ProjectMcpTests(unittest.TestCase):
+    """handoff_project and project_status (vap-uxa7): the Projects page's start and view, on the
+    job MCP, for a token granted may_hand_off_projects."""
+    post, rpc, tool = McpTests.post, McpTests.rpc, McpTests.tool
+
+    ROWS = [{"id": "w-1", "title": "Parser", "status": "open", "issue_type": "epic"},
+            {"id": "w-1.1", "title": "Lexer", "status": "closed", "issue_type": "task", "parent": "w-1",
+             "metadata": {"fleet_pr": "7", "fleet_pr_url": "https://repo.example/o/r/pulls/7",
+                          "fleet_pr_state": "merged"}},
+            {"id": "w-2", "title": "Docs", "status": "open", "issue_type": "epic", "labels": ["agent:local"]},
+            {"id": "w-3", "title": "Team", "status": "open", "issue_type": "epic", "labels": ["team:docs"]}]
+
+    def setUp(self):
+        McpTests.setUp(self)
+        from fleet import settings as fleet_settings
+        path = Path(self.dir.name) / "fleet-settings.json"
+        path.write_text(json.dumps(fleet_settings.validate(sample()).to_json()))
+        granted = dataclasses.replace(self.cfg.api_clients[0], may_hand_off_projects=True, repos=("o/*",))
+        self.cfg = dataclasses.replace(self.cfg, api_clients=(granted, self.cfg.api_clients[1]))
+        self.app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=None,
+                              gitea_url="https://repo.example/", settings_path=path)
+        self.engine.git.settings.return_value = {"beads": {"database": "watch"}, "integration_branch": "agent"}
+        self.engine.git.open_review_pull.return_value = None
+        self.labels = {row["id"]: list(row.get("labels") or []) for row in self.ROWS}
+        self.writes = []
+
+        def read(database, args, actor=None):
+            if args[0] == "list":
+                return [{**row, "labels": self.labels[row["id"]]} for row in self.ROWS]
+            row = next(row for row in self.ROWS if row["id"] == args[1])
+            return [{**row, "labels": self.labels[row["id"]]}]
+
+        def run(database, args, actor=None):
+            self.writes.append((database, args))
+            for flag, label in zip(args[2::2], args[3::2]):
+                (self.labels[args[1]].append if flag == "--add-label" else self.labels[args[1]].remove)(label)
+            return ""
+
+        def attached(database):
+            return (lambda args, actor=None: run(database, args, actor)), (lambda args, actor=None: read(database, args))
+
+        for name, fake in (("run_existing_json", read), ("attached", attached)):
+            patcher = patch(f"vapula.server.server_beads.{name}", side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.queued = []
+        self.app.run_project_write = self.queued.append
+
+    def test_the_tools_are_listed(self):
+        names = {tool["name"] for tool in self.rpc("tools/list")["result"]["tools"]}
+        self.assertLessEqual({"handoff_project", "project_status"}, names)
+
+    def test_handoff_plans_first_and_writes_nothing(self):
+        result = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude")
+        self.assertFalse(result["isError"], result)
+        data = result["structuredContent"]
+        self.assertFalse(data["done"])
+        self.assertEqual(data["plan"]["epics"], [{"id": "w-1", "title": "Parser"}])
+        self.assertEqual((data["plan"]["agent"], data["plan"]["needs_replace"]), ("claude", False))
+        self.assertIn("confirm: true", data["next"])
+        self.assertEqual(self.store.projects("o/r"), [])
+        self.assertEqual((self.queued, self.writes), ([], []))
+
+    def test_confirm_starts_the_project_and_writes_its_labels(self):
+        result = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude", confirm=True)
+        self.assertFalse(result["isError"], result)
+        self.assertTrue(result["structuredContent"]["done"])
+        [row] = self.store.projects("o/r")
+        self.assertEqual((row["agent"], row["epics"]), ("claude", ["w-1"]))
+        while self.queued:
+            self.queued.pop(0)()
+        self.assertIn("agent:claude", self.labels["w-1"])
+
+    def test_all_takes_every_open_epic_no_team_holds_and_reports_pins(self):
+        data = self.tool("handoff_project", repo="o/r", epics="all", agent="claude")["structuredContent"]
+        self.assertEqual([epic["id"] for epic in data["plan"]["epics"]], ["w-1", "w-2"])
+        self.assertTrue(data["plan"]["needs_replace"])  # w-2 is pinned to local
+        self.assertIn("replace: true", data["next"])
+        refused = self.tool("handoff_project", repo="o/r", epics="all", agent="claude", confirm=True)
+        self.assertTrue(refused["isError"])
+        self.assertIn("Already pinned to another agent", refused["content"][0]["text"])
+
+    def test_a_token_without_the_grant_is_refused(self):
+        for name, args in (("handoff_project", {"repo": "o/r", "epics": ["w-1"], "agent": "local"}),
+                           ("project_status", {"repo": "o/r"})):
+            with self.subTest(name=name):
+                result = self.tool(name, token=OTHER_TOKEN, **args)
+                self.assertTrue(result["isError"])
+                self.assertIn("may_hand_off_projects", result["content"][0]["text"])
+        self.assertEqual(self.store.projects("o/r"), [])
+
+    def test_repository_agent_and_gate_must_be_the_tokens(self):
+        for args, text in (({"repo": "x/y"}, "may not use x/y"), ({"agent": "codex"}, "may not use agent codex"),
+                           ({"past_usage_gate": "on"}, "may_pass_usage_gate")):
+            with self.subTest(args=args):
+                result = self.tool("handoff_project", **{"repo": "o/r", "epics": ["w-1"], "agent": "claude", **args})
+                self.assertTrue(result["isError"])
+                self.assertIn(text, result["content"][0]["text"])
+
+    def test_an_unenrolled_repository_is_told_to_enroll_first(self):
+        self.engine.git.settings.return_value = {}
+        for name, args in (("handoff_project", {"repo": "o/my-tool", "epics": ["w-1"], "agent": "claude"}),
+                           ("project_status", {"repo": "o/my-tool"})):
+            with self.subTest(name=name):
+                result = self.tool(name, **args)
+                self.assertTrue(result["isError"])
+                self.assertIn("bin/beads-enroll my-tool", result["content"][0]["text"])
+
+    def test_status_reports_epics_beads_and_pull_requests(self):
+        self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude", confirm=True)
+        result = self.tool("project_status", repo="o/r")
+        self.assertFalse(result["isError"], result)
+        data = result["structuredContent"]
+        self.assertEqual([epic["id"] for epic in data["epics"]], ["w-1", "w-2", "w-3"])
+        lexer = next(b for b in data["beads"] if b["id"] == "w-1.1")
+        self.assertEqual(lexer["pull"]["state"], "merged")
+        self.assertEqual([p["epics"] for p in data["projects"]], [["w-1"]])
+        self.assertEqual(data["run"], "not-started")
 
 
 class McpOverHttpTests(unittest.TestCase):
