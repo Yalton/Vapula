@@ -21,7 +21,7 @@ start at boot without a login), plus Docker containers.
 |---|---|
 | UI and job API | Vapula, user unit `vapula`, `127.0.0.1:8800` (or behind a same-host HTTPS proxy; see [Browser access](../controller/README.md#browser-access)); password set with `python3 -m vapula.passwd` |
 | Worker listener | Vapula's team MCP endpoint for workers, `172.17.0.1:8801/team-mcp`, reachable only from the `fleet-workers` bridge |
-| Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (5 minutes after boot, then every 3 minutes: a light pass, or a full sweep every 15 minutes; `--max-spawn 1`) |
+| Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (5 minutes after boot, then every 3 minutes: a light pass, or a full sweep every 15 minutes) |
 | Watchdog | `agent-fleet-watchdog.timer` (every 5 minutes); files incidents in `FLEET_OPS_REPO` |
 | Broker | `fleet-broker` user unit, `172.17.0.1:8790`; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
@@ -391,7 +391,7 @@ reasoning are in [design.md](design.md).
 It runs from the user timer `agent-fleet-scan.timer` (every 3 minutes; a full
 sweep of every repository at most every 15, light passes over the active ones
 between, see [design.md](design.md#trigger-polling-not-webhooks)) as
-`~/agent-fleet/controller/agent-fleet-scan.py --max-spawn 1 --token-stdin`.
+`~/agent-fleet/controller/agent-fleet-scan.py --token-stdin`.
 Vapula also starts a scan right away (`systemctl --user start --no-block
 agent-fleet-scan.service`) once the owner's change on the Projects page has
 landed: a project start, hand-off or usage-gate change after its label write,
@@ -519,10 +519,12 @@ so a second scan while workers run skips everything already in progress. A
 worker that dies or ends without a usable candidate hands its bead back as a
 failed attempt; see [design.md](design.md#failure-handling).
 
-The scanner starts at most one worker per scan (`--max-spawn 1` in the
-shipped unit). Workers outlive the scan, so several can run at once; raise the
-cap only as far as your local model server's slots allow (frontier tiers are
-bounded by the usage gate instead).
+Each scan starts agents until `fleet.max_running_agents` (Settings, default
+4) are running on the host. That count includes reviews, repairs and Vapula's
+own direct workers. Reviews and repairs go before new claims. Workers outlive
+the scan. Raise the limit only as far as the host and your local model
+server's slots allow; frontier tiers are bounded by the usage gate instead.
+For a one-off run, `--max-spawn N` replaces the count.
 
 ### Bot access on the owner's new repositories
 

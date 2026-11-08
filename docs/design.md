@@ -553,9 +553,13 @@ expensive runs.
 
 The caps that exist:
 
-- The scanner starts at most `--max-spawn` workers per scan (the shipped timer
-  passes 1). Workers are detached and outlive the scan, so several can be
-  running at once.
+- `fleet.max_running_agents` in `fleet-settings.json` (default 4, at most 16)
+  caps the agent containers running on the host: scan workers, reviews,
+  repairs, Vapula's direct and team workers, and evals (vap-emhw.1). Each scan
+  counts what is already running and starts agents until that many run.
+  Reviews and repairs of work already built go first, then merge-conflict
+  repairs and CI fixes, and only then new claims. Workers are detached and
+  outlive the scan. `--max-spawn N` overrides the count for one run.
 - `fleet.max_direct_workers` in `fleet-settings.json` caps Vapula's direct and
   team workers together.
 - The usage gate (below) stops new frontier work as a subscription window

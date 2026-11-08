@@ -39,6 +39,8 @@ FAKE_SSH = textwrap.dedent("""\
         # docker/systemctl, so its fail-closed branches are exercised.
         import subprocess
         sys.exit(subprocess.run(["bash", "-c", command]).returncode)
+    if "bash /tmp/fleet-broker-restart.sh" in command:
+        sys.exit(int(os.environ.get("FAKE_BROKER_RESTART_RC", "0")))
     if "DEPLOYED.json" in command and command.lstrip().startswith("cat "):
         print(os.environ.get("FAKE_STAMP", ""))
         sys.exit(0)
@@ -313,7 +315,8 @@ class DeployTests(unittest.TestCase):
                installed="no", install_config=None, host_tools="tools:\nuv:/usr/bin/uv", ui_install=None,
                tools_home=None, tools_path=None, ownership=None,
                race_grant=False, broker_invocation="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-               installed_before=None, operator_config=DEVBOX_INSTALL, workspace_home=None):
+               installed_before=None, operator_config=DEVBOX_INSTALL, workspace_home=None,
+               broker_restart_rc=0):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             # The snapshot never holds the developer's own controller/install.env
@@ -385,6 +388,7 @@ class DeployTests(unittest.TestCase):
                    **({} if stamp is None else {"FAKE_STAMP": stamp}),
                    **({} if sysbox_state is None else {"FAKE_SYSBOX_STATE": sysbox_state}),
                    "FAKE_SYSBOX_RC": str(sysbox_rc), "FAKE_INSTALLED": installed,
+                   "FAKE_BROKER_RESTART_RC": str(broker_restart_rc),
                    **({} if ui_install is None else {"FAKE_UI_INSTALL": ui_install.replace(
                        "https://gitea.example.net/acme/Eyesol8.git", eyesol8_url)}),
                    **({} if install_config is None else {"FLEET_INSTALL_CONFIG": str(config_path)}),
@@ -1893,6 +1897,49 @@ class DeployGuardTests(unittest.TestCase):
         result, log = self.partial("b" * 32, staged=self.side)
         self.assert_refused(result, log, "partial deploy pending restart")
 
+    def finish(self, invocation="b" * 32, **kwargs):
+        stamp = {"commit": self.deployed, "branch": "master", "dirty": False, "status": "partial",
+                 "staged": {"commit": self.rev("HEAD")}, "pending_restarts": ["fleet-broker.service"],
+                 "broker_invocation": "a" * 32, "broker_pending_fingerprint": "b"}
+        stamp.update(kwargs.pop("stamp", {}))
+        return self.deploy(script=self.script, ok=False, stamp=json.dumps(stamp),
+                           args=("--finish-broker-restart",), broker_invocation=invocation, **kwargs)
+
+    def test_finish_broker_restart_restarts_then_deploys_without_force(self):
+        result, log = self.finish()
+        self.assertNotIn("refusing", result.stderr)
+        restart = self.index_of(log, "bash /tmp/fleet-broker-restart.sh")
+        self.assertLess(self.index_of(log, "broker-restart.sh " ), restart)
+        # The usual deploy follows, past the guard, from the restarted broker.
+        self.assertTrue(any("is-active --quiet fleet-broker" in line for line in log[restart:]), log)
+
+    def test_a_refused_quiesce_stops_the_deploy_before_anything_changes(self):
+        result, log = self.finish(broker_restart_rc=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the broker was not restarted; nothing else changed", result.stderr)
+        self.assertFalse(any("mktemp -d /tmp/fleet-deploy" in line for line in log), log)
+
+    def test_finish_broker_restart_needs_a_partial_deploy_waiting_only_on_the_broker(self):
+        for name, stamp in (("active", {"status": "active", "pending_restarts": []}),
+                            ("vapula too", {"pending_restarts": ["fleet-broker.service", "vapula.service"]}),
+                            ("no invocation", {"broker_invocation": None}),
+                            ("other branch", {"staged": {"commit": self.side}})):
+            with self.subTest(name):
+                result, log = self.finish(stamp=stamp)
+                self.assert_refused(result, log, "refusing --finish-broker-restart")
+                self.assertFalse(any("fleet-broker-restart.sh" in line for line in log), log)
+
+    def test_finish_broker_restart_takes_no_other_flag(self):
+        for args in (("--finish-broker-restart", "--force"), ("--first-install", "--finish-broker-restart")):
+            with self.subTest(args=args):
+                result, log = self.deploy(script=self.script, ok=False, args=args, stamp="")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--finish-broker-restart", result.stderr)
+
+    @staticmethod
+    def index_of(log, needle):
+        return next(i for i, line in enumerate(log) if needle in line)
+
     def test_force_skips_the_guard_with_a_warning(self):
         result, log = self.guarded({"commit": self.side, "branch": "side", "dirty": False}, args=("--force",))
         self.assertNotIn("refusing", result.stderr)
@@ -2005,6 +2052,109 @@ class DeployStampTests(unittest.TestCase):
         self.assertIn("has a partial deploy pending restart for fleet-broker.service", result.stderr)
         self.assertIn("running old12345678", result.stderr)
         self.assertIn("staged staged1234", result.stderr)
+
+
+BROKER_RESTART_SYSTEMCTL = textwrap.dedent("""\
+    #!/bin/sh
+    echo "systemctl $*" >> "$FAKE_STATE/log"
+    case "$*" in
+      "--user is-active --quiet agent-fleet-scan.timer") [ "$FAKE_TIMER_ACTIVE" = yes ] ;;
+      "--user is-active --quiet vapula.service") [ "$FAKE_VAPULA_ACTIVE" = yes ] ;;
+      "--user is-active agent-fleet-scan.service")
+        n=$(cat "$FAKE_STATE/scan" 2>/dev/null || echo "$FAKE_SCAN_POLLS")
+        if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$FAKE_STATE/scan"; echo activating; else echo inactive; fi ;;
+      *restart*) exit "${FAKE_RESTART_RC:-0}" ;;
+    esac
+""")
+BROKER_RESTART_DOCKER = textwrap.dedent("""\
+    #!/bin/sh
+    echo "docker $*" >> "$FAKE_STATE/log"
+    [ -n "$FAKE_DOCKER_FAIL" ] && exit 1
+    n=$(cat "$FAKE_STATE/ps" 2>/dev/null || echo 0); echo $((n + 1)) > "$FAKE_STATE/ps"
+    [ "$n" = 0 ] && printf '%s' "$FAKE_PS_FIRST" || printf '%s' "$FAKE_PS_LATER"
+""")
+
+
+class BrokerRestartScriptTests(unittest.TestCase):
+    """scripts/broker-restart.sh: restart the broker only with the fleet quiesced (vap-c37e)."""
+
+    def run_script(self, *, timer="yes", vapula="yes", scan_polls=0, ps_first="fleet-search-mcp-1\nportainer_agent\n",
+                   ps_later=None, docker_fails=False, restart_rc=0, wait=60):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            for name, body in (("systemctl", BROKER_RESTART_SYSTEMCTL), ("docker", BROKER_RESTART_DOCKER),
+                               ("sleep", "#!/bin/sh\n")):
+                (bin_dir / name).write_text(body)
+                (bin_dir / name).chmod(0o755)
+            env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "FAKE_STATE": tmp, "FAKE_TIMER_ACTIVE": timer,
+                   "FAKE_VAPULA_ACTIVE": vapula, "FAKE_SCAN_POLLS": str(scan_polls),
+                   "FAKE_PS_FIRST": ps_first, "FAKE_PS_LATER": ps_first if ps_later is None else ps_later,
+                   "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_RESTART_RC": str(restart_rc),
+                   "BROKER_RESTART_SCAN_WAIT": str(wait), "BROKER_RESTART_POLL": "10"}
+            result = subprocess.run(["bash", str(SCRIPTS / "broker-restart.sh")], env=env,
+                                    capture_output=True, text=True, timeout=30)
+            log = (Path(tmp) / "log").read_text().splitlines()
+        return result, log
+
+    RESTART = "systemctl --user restart fleet-broker.service"
+
+    def test_quiesces_restarts_and_starts_what_was_running(self):
+        result, log = self.run_script(scan_polls=2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        order = [log.index(line) for line in (
+            "systemctl --user stop agent-fleet-scan.timer", "systemctl --user stop vapula.service",
+            self.RESTART, "systemctl --user start vapula.service", "systemctl --user start agent-fleet-scan.timer")]
+        self.assertEqual(order, sorted(order))
+        # The running scan was waited for before Vapula stopped.
+        polls = [i for i, line in enumerate(log) if line == "systemctl --user is-active agent-fleet-scan.service"]
+        self.assertEqual(len(polls), 3)
+        self.assertLess(polls[-1], log.index("systemctl --user stop vapula.service"))
+        # Helper containers never block, and the watchdog is left alone.
+        self.assertFalse(any("watchdog" in line for line in log))
+
+    def test_leaves_stopped_units_stopped(self):
+        result, log = self.run_script(timer="no", vapula="no")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(self.RESTART, log)
+        self.assertFalse(any(line.startswith("systemctl --user start") for line in log), log)
+        self.assertNotIn("systemctl --user stop vapula.service", log)
+
+    def test_running_agents_block_the_restart(self):
+        for name, first, later in (("before", "fleet-worker-0123456789abcdef\n", ""),
+                                   ("after the quiesce", "", "fleet-direct-0123456789abcdef\n"),
+                                   ("eval", "fleet-eval-0123456789abcdef\n", "")):
+            with self.subTest(name):
+                result, log = self.run_script(ps_first=first, ps_later=later)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("agents are still running", result.stderr)
+                self.assertNotIn(self.RESTART, log)
+                if name != "after the quiesce":
+                    self.assertNotIn("systemctl --user stop agent-fleet-scan.timer", log)
+                else:
+                    self.assertIn("systemctl --user start vapula.service", log)
+                    self.assertIn("systemctl --user start agent-fleet-scan.timer", log)
+
+    def test_docker_that_cannot_be_asked_counts_as_agents_running(self):
+        result, log = self.run_script(docker_fails=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("could not ask Docker", result.stderr)
+        self.assertNotIn(self.RESTART, log)
+
+    def test_a_scan_that_outlasts_the_wait_restarts_nothing(self):
+        result, log = self.run_script(scan_polls=100, wait=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("a scan is still running after", result.stderr)
+        self.assertNotIn(self.RESTART, log)
+        self.assertNotIn("systemctl --user stop vapula.service", log)
+        self.assertIn("systemctl --user start agent-fleet-scan.timer", log)
+
+    def test_a_failed_restart_is_reported_and_the_fleet_restored(self):
+        result, log = self.run_script(restart_rc=1)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("fleet-broker.service did not restart", result.stderr)
+        self.assertIn("systemctl --user start vapula.service", log)
+        self.assertIn("systemctl --user start agent-fleet-scan.timer", log)
 
 
 SYSBOX_FAKE_DOCKER = textwrap.dedent("""\

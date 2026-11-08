@@ -80,7 +80,8 @@ DISCOVERIES_FILE = ".fleet-discoveries.json"
 
 # One RTX 4090 runs one 30B model at a time; ollama serialises the rest. Spawning
 # more than this produces a queue, not throughput. API-backed fleets can raise it.
-MAX_SPAWN_PER_CYCLE = 2
+# Agent containers counted against fleet.max_running_agents (vap-emhw.1); fleet/isolation.py names them.
+AGENT_CONTAINER_PREFIXES = ("fleet-worker-", "fleet-direct-", "fleet-eval-")
 
 # Two failed attempts is enough. A cron retrying an impossible task forever is a
 # treadmill that burns a GPU.
@@ -4109,6 +4110,28 @@ def active_repos(rows, now=None):
     return found
 
 
+def launch_budget(override=None):
+    """How many agents this scan may start (vap-emhw.1): fleet.max_running_agents less the agent
+    containers already running, so one scan fills every free slot. *override* is --max-spawn.
+
+    When Docker cannot be asked, the scan starts at most one, as the shipped timer used to.
+    """
+    if override is not None:
+        return max(0, override)
+    limit = (FLEET_SETTINGS.fleet.running_agent_limit() if FLEET_SETTINGS is not None
+             else fleet_settings.DEFAULT_MAX_RUNNING_AGENTS)
+    try:
+        listed = isolation._run(["ps", "--format", "{{.Names}}"], timeout=30).stdout.split()
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"  launch slots: could not ask Docker which agents run ({one_line(exc, None)}); "
+              "starting at most one", file=sys.stderr)
+        return min(1, limit)
+    running = sum(1 for name in listed if name.startswith(AGENT_CONTAINER_PREFIXES))
+    budget = max(0, limit - running)
+    print(f"  launch slots: {running} of {limit} agents running, {budget} free")
+    return budget
+
+
 def load_fleet_settings():
     """Read the fleet settings once for this run; never writes them.
 
@@ -6680,6 +6703,22 @@ def _bead_status_pending(mirror):
     return bool(metadata.get("bead_give_up") and not metadata.get("bead_released"))
 
 
+# The source bead's phase once its pull request merged but bd would not close it (vap-j3gt).
+SOURCE_PHASE_MERGED = "merged"
+
+
+def show_merged_close_blocked(database, bead_id, metadata, reason):
+    """Tell the Projects page a merged bead is only waiting on its close. Best effort."""
+    try:
+        server_beads.set_metadata(database, bead_id, **{
+            SOURCE_PHASE_KEY: SOURCE_PHASE_MERGED, SOURCE_PHASE_AT_KEY: metadata.get("phase_started_at") or "",
+            SOURCE_WAIT_KEY: f"closing blocked: {reason}"[:300]})
+    except ScanTimeout:
+        raise
+    except Exception:  # noqa: BLE001 - only the Projects page reads it
+        pass
+
+
 def project_one_bead_status(mirror, token):
     """Bring one repo bead on the server in line with its mirror.
 
@@ -6729,8 +6768,14 @@ def project_one_bead_status(mirror, token):
             server_beads.add_labels(database, bead_id, [ASSUMED_LABEL])
         beads.set_metadata(mirror["id"], bead_assumptions="")
     if mirror.get("status") == "closed" and metadata.get("completion_pr") and not metadata.get("bead_closed"):
-        server_beads.close(database, bead_id, metadata.get("bead_pr_url")
-                           or f"{GITEA}/{repo}/pulls/{metadata['completion_pr']}")
+        try:
+            server_beads.close(database, bead_id, metadata.get("bead_pr_url")
+                               or f"{GITEA}/{repo}/pulls/{metadata['completion_pr']}")
+        except Exception as exc:  # noqa: BLE001 - said on the page, raised for the scan log
+            # The mirror is closed, so its phase is no longer copied and the Projects page
+            # would keep "pull request open" (vap-j3gt): say it merged and why it is still open.
+            show_merged_close_blocked(database, bead_id, metadata, one_line(exc, token))
+            raise
         if metadata.get("bead_released"):
             # Merged after it was handed back: the give-up labels are now wrong.
             server_beads.remove_labels(database, bead_id, list(BEAD_GIVE_UP_LABELS))
@@ -10044,7 +10089,8 @@ def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
                         help="report what would happen, claim nothing, spawn nothing")
-    parser.add_argument("--max-spawn", type=int, default=MAX_SPAWN_PER_CYCLE)
+    parser.add_argument("--max-spawn", type=int, default=None,
+                        help="start at most this many agents; default: fill fleet.max_running_agents")
     sweep = parser.add_mutually_exclusive_group()
     sweep.add_argument("--full", action="store_true", help="sweep every tracked repository this run")
     sweep.add_argument("--light", action="store_true",
@@ -10071,6 +10117,7 @@ def _main():
     full = args.full or (not args.light and full_sweep_due())
     if full and not args.dry_run:
         begin_full_sweep()
+    args.max_spawn = launch_budget(args.max_spawn)
 
     phase("usage-gate")
     # Direct usage filtering is per tier at dispatch and CI remediation time.
@@ -10191,7 +10238,7 @@ def _main():
     if not args.dry_run:
         phase("conflict-recovery")
         spawned += recover_merge_conflicts(healthy_enrolled, bot,
-                                           token, args.max_spawn, used)
+                                           token, args.max_spawn - spawned, used)
         phase("issue-health")
         project_issue_health(healthy_enrolled, token)
     phase("ci-remediation")

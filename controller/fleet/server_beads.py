@@ -512,7 +512,7 @@ def finished_epics(database):
     """[(epic, children)] for each open fleet epic whose children are all closed (vap-0kjv).
 
     A fleet epic is one labelled `fleet`, `agent:<id>` or `team:<name>`. It needs
-    at least one child; a deferred, blocked or open child keeps it open, and so
+    at least one child; a deferred, blocked or open child or deeper descendant keeps it open, and so
     does a `human` or `fleet:held` label, which the owner set to stop the fleet.
     """
     found = []
@@ -521,7 +521,10 @@ def finished_epics(database):
         if set(epic.get("labels") or []) & {HUMAN_LABEL, HELD_LABEL}:
             continue
         children = run_json(database, ["list", "--all", "--parent", epic["id"], "--limit", "0"])
-        if children and all(child.get("status") == "closed" for child in children):
+        # A closed child can still have open children of its own: work a worker discovered
+        # and filed under it (vap-j3gt). bd would close the epic anyway, so check them here.
+        if (children and all(child.get("status") == "closed" for child in children)
+                and not open_descendants(database, epic["id"])):
             found.append((epic, children))
     return found
 
@@ -605,13 +608,45 @@ def note(database, bead_id, text):
     run(database, ["note", bead_id, "--stdin"], actor=ACTOR, stdin=text)
 
 
+def open_descendants(database, bead_id):
+    """Ids of *bead_id*'s descendants that are not closed, at any depth."""
+    found, frontier, seen = [], [bead_id], {bead_id}
+    while frontier:
+        parent = frontier.pop()
+        for child in run_json(database, ["list", "--all", "--parent", parent, "--limit", "0"]):
+            if child["id"] in seen:
+                continue
+            seen.add(child["id"])
+            frontier.append(child["id"])
+            if child.get("status") != "closed":
+                found.append(child["id"])
+    return found
+
+
 def close(database, bead_id, reason):
-    """Close *bead_id*; a bead someone already closed counts as closed."""
+    """Close *bead_id*; a bead someone already closed counts as closed.
+
+    bd refuses to close a bead with open children. A finished bead's open children are
+    work its worker discovered and filed under it (vap-j3gt): they are closed with
+    --force, so they stay open and claimable under the epic, which open_descendants
+    keeps open until they are done (finished_epics).
+    """
     try:
         run(database, ["close", bead_id, "--reason", reason], actor=ACTOR)
-    except subprocess.CalledProcessError:
-        if status(database, bead_id) != "closed":
-            raise
+        return
+    except subprocess.CalledProcessError as exc:
+        if status(database, bead_id) == "closed":
+            return
+        refusal = (exc.stderr or "").strip()
+    children = [child["id"] for child in run_json(database, ["list", "--parent", bead_id, "--limit", "0"])
+                if child.get("status") != "closed"]
+    if not children:
+        raise RuntimeError(f"bd close {bead_id} failed: {refusal or 'no reason given'}")
+    try:
+        run(database, ["close", bead_id, "--force", "--reason", reason], actor=ACTOR)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"bd close --force {bead_id} failed: {(exc.stderr or '').strip() or refusal}") from None
+    print(f"  {bead_id}: closed with open discovered beads left queued: {', '.join(children)}")
 
 
 def release(database, bead_id, reason):
