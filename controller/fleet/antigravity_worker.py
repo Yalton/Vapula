@@ -102,12 +102,34 @@ MCP_WRITE = (f'mkdir -p "$HOME/.gemini/config" && (umask 077; printf \'%s\' "$FL
              "unset FLEET_MCP_CONFIG; ")
 
 
+def local_servers(names: tuple[str, ...] | None = None) -> dict:
+    """agy entries for the image's stdio MCP servers, the ones a Claude Code worker gets
+    (claude_worker.MCP_SERVERS, chosen by FLEET_CLAUDE_MCP), in the shape `agy mcp add`
+    writes for a command: command, args, disabled. Serena runs in its own antigravity
+    context, which leaves out the file and shell tools agy has itself."""
+    from fleet import claude_worker
+    names = claude_worker.MCP if names is None else names
+    unknown = [name for name in names if name not in claude_worker.MCP_SERVERS]
+    if unknown:
+        raise ValueError(f"unknown MCP servers in FLEET_CLAUDE_MCP: {', '.join(unknown)}")
+    entries = {}
+    for name in names:
+        server = claude_worker.MCP_SERVERS[name]
+        args = list(server["args"])
+        if name == "serena":
+            args[args.index("--context") + 1] = "antigravity"
+        entries[name] = {"command": server["command"], "args": args, "disabled": False}
+    return entries
+
+
 def mcp_servers(team_token: str | None, agent_id: str | None, *, remote: bool = True) -> dict:
-    """agy mcpServers entries: the team endpoint for a team worker, and unless not *remote*
-    the agent's remote servers."""
+    """agy mcpServers entries: the team endpoint for a team worker and, unless not *remote*
+    (a read-only worker), the image's stdio servers and the agent's remote servers."""
     url = team_mcp_url(team_token)
     team = {TEAM_MCP_NAME: remote_mcp.antigravity_entry(url, team_token)} if url else {}
-    return {**team, **(remote_mcp.servers(agent_id, harness="antigravity") if remote else {})}
+    if not remote:
+        return team
+    return {**local_servers(), **team, **remote_mcp.servers(agent_id, harness="antigravity")}
 
 
 def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path, *,
@@ -116,8 +138,9 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
                 resume: str | None = None) -> tuple[list[str], dict[str, str]]:
     """The docker argv and the environment values it forwards (`isolation.env_args`).
 
-    A writing worker gets the team endpoint (with *team_token*) and *agent_id*'s remote
-    MCP servers through FLEET_MCP_CONFIG (MCP_WRITE). A read-only worker gets the team
+    A writing worker gets the image's stdio MCP servers (local_servers), the team endpoint
+    (with *team_token*) and *agent_id*'s remote MCP servers through FLEET_MCP_CONFIG
+    (MCP_WRITE). A read-only worker gets the team
     endpoint only, as a read-only Claude Code worker does; its settings allow just the
     team tools (antigravity.worker_settings).
     *state* keeps the conversation for a later turn (STATE_LINKS); *resume* is the
