@@ -6333,7 +6333,8 @@ class BeadWorkerTests(unittest.TestCase):
                     patch.object(scan, "queue_retained_repair"), \
                     patch.object(scan.beads, "set_metadata"):
                 self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
-            verify.assert_called_once_with(candidate, "python -m pytest -q", timeout_seconds=declared)
+            verify.assert_called_once_with(candidate, "python -m pytest -q", timeout_seconds=declared,
+                                           rerun_seconds=scan.flaky_rerun_seconds)
 
     def test_a_python_maintenance_candidate_verifies_in_its_ecosystem(self):
         # Only a maintenance bead carries maintenance_ecosystem; ordinary beads stay as they were.
@@ -6357,6 +6358,7 @@ class BeadWorkerTests(unittest.TestCase):
                     patch.object(scan.beads, "set_metadata"):
                 self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
             verify.assert_called_once_with(candidate, "python -m pytest -q", timeout_seconds=None,
+                                           rerun_seconds=scan.flaky_rerun_seconds,
                                            **expected)
 
     def test_python_verify_infrastructure_failures_retry_then_stop_after_three(self):
@@ -6382,6 +6384,17 @@ class BeadWorkerTests(unittest.TestCase):
         self.assertEqual(stuck.call_args.args[2],
                          "Python verify could not reach PyPI/registry after 3 attempts: "
                          "PyPI did not answer the Python prefetch")
+
+    def test_a_flaky_pass_is_recorded_and_proceeds(self):
+        # vap-p82y: the bead goes on to publish; the flaky tests are named on it and in the log.
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        flaky = scan.recovery.Verification(True, "flaky: TestJourney failed, then passed", False, ("TestJourney",))
+        bead = mirror()
+        with patch.object(scan.recovery, "verify", return_value=flaky), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print") as printed:
+            self.assertIs(scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token"), flaky)
+        set_metadata.assert_called_once_with(bead["id"], flaky_tests="TestJourney")
+        self.assertIn("flaky: TestJourney failed verification, then passed on rerun", printed.call_args.args[0])
 
     def test_a_verify_timeout_is_retried_not_failed_then_goes_to_the_owner(self):
         """vap-jxf7: a correct candidate on a loaded host must not lose an attempt or its tier."""
@@ -8167,7 +8180,8 @@ class MirrorPullPathTests(unittest.TestCase):
                               return_value=scan.recovery.Verification(False, "red")) as verify, \
                  patch.object(scan, "mark_repair_stuck"):
                 self.assertTrue(scan.finalize_conflict_candidate(row, "token"))
-            verify.assert_called_once_with(candidate, "true", timeout_seconds=1800)
+            verify.assert_called_once_with(candidate, "true", timeout_seconds=1800,
+                                           rerun_seconds=scan.flaky_rerun_seconds)
 
     def test_dry_run_dispatch_names_the_work(self):
         issue = {"id": "bead-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 4}}

@@ -214,6 +214,10 @@ def env_args(values: dict[str, str]) -> list[str]:
     return [arg for name in sorted(values) for arg in ("--env", name)]
 
 
+# Docker's default is 1024; shares only matter while CPUs are contended.
+VERIFIER_CPU_SHARES = 2048
+
+
 def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool,
                     create: bool = False, workspace_read_only: bool = False) -> list[str]:
     """The complete container boundary. Keep this list intentionally explicit.
@@ -825,6 +829,9 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
                 return False, "Go vendoring changed the submitted module manifests"
         name = _name("verifier")
         args = _hardening_args(name, snapshot, network="none", detached=False, create=True) + [
+            # Ahead of agent workers when the host is busy (vap-p82y): a verdict waits on the
+            # verifier, and a starved suite fails timing-sensitive tests. Workers can wait.
+            "--cpu-shares", str(VERIFIER_CPU_SHARES),
             *((*PYTHON_ENV, *python_mounts) if ecosystem == "python" else ()),
             "--entrypoint", "/bin/sh", image, "-c", script,
         ]

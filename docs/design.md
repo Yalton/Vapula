@@ -135,6 +135,17 @@ kept and the next scan verifies again, like a Docker or registry failure. After
 three timeouts in a row the bead is marked stuck for the owner, with a note to
 raise `verify_timeout_seconds`, instead of moving to another tier.
 
+A verify that fails is read for the tests that failed (vap-p82y,
+`fleet/flaky.py`). The test run must be the command's last step: Go's `go
+test`, or pytest. If the failing tests can be named, they are rerun once, alone,
+in a fresh verifier. The rerun takes at most 10 minutes, and only as long as the
+scan's deadline still allows. A pass there means the host failed them, not the
+candidate: the verify counts as passed and the bead records `flaky_tests`. A
+build, vet, collection or setup failure is never rerun, nor is any other kind
+of command. Verifier containers get twice the default CPU shares, so when
+agents and verifiers contend for the host, the verifiers that decide a bead's
+fate run first.
+
 The scanner runs this verify inline, inside a scan that is otherwise stopped
 after `FLEET_SCAN_DEADLINE` seconds (default 600). Before each verify it checks
 whether the time left in the scan covers both command limits (the project's, or
