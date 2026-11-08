@@ -6768,10 +6768,11 @@ def _merged_pull_backfill(mirror):
     return bool(mirror.get("status") == "closed" and metadata.get("completion_pr") and metadata.get("bead_closed"))
 
 
-def backfill_merged_pull(database, bead_id, metadata, token):
-    """Show the merged pull request of a bead closed before the Projects page showed them.
-    The merge time comes from the mirror, else from Gitea; a Gitea failure is raised, so the
-    next scan tries again."""
+def show_merged_pull(database, bead_id, metadata, token):
+    """Show the bead's merged pull request on the source bead, with its merge time, and set its
+    phase to merged: the mirror is closed, so the last phase copied (often awaiting-ci) would
+    otherwise stay. The merge time comes from the mirror, else from Gitea, since not every merge
+    path records it (vap-g24d); a Gitea failure is raised, so the next scan tries again."""
     repo, number = metadata["repo"], metadata["completion_pr"]
     merged_at = metadata.get("completion_merged_at") or ""
     url = metadata.get("bead_pr_url") or ""
@@ -6779,7 +6780,8 @@ def backfill_merged_pull(database, bead_id, metadata, token):
         pull = gitea(f"/repos/{repo}/pulls/{number}", token) or {}
         merged_at = merged_at or pull.get("merged_at") or ""
         url = url or pull.get("html_url") or ""
-    show_source_pull(database, bead_id, number, url or f"{GITEA}/{repo}/pulls/{number}", "merged", merged_at)
+    show_source_pull(database, bead_id, number, url or f"{GITEA}/{repo}/pulls/{number}", "merged", merged_at,
+                     **{SOURCE_PHASE_KEY: SOURCE_PHASE_MERGED, SOURCE_WAIT_KEY: ""})
 
 
 # The source bead's phase once its pull request merged but bd would not close it (vap-j3gt).
@@ -6814,10 +6816,10 @@ def show_merged_close_blocked(database, bead_id, metadata, reason):
         pass
 
 
-def show_source_pull(database, bead_id, number, url, state, merged_at=""):
+def show_source_pull(database, bead_id, number, url, state, merged_at="", **extra):
     """Record the bead's pull request on the source bead for the Projects page (vap-iriw)."""
     server_beads.set_metadata(database, bead_id, **dict(zip(SOURCE_PR_KEYS, (
-        number, url, state, merged_at or ""))))
+        number, url, state, merged_at or ""))), **extra)
 
 
 def pull_state(pull):
@@ -6841,7 +6843,7 @@ def project_one_bead_status(mirror, token):
     if _merged_pull_backfill(mirror):
         # Settled before vap-iriw, so the source bead is closed and no longer held: only the
         # merged pull request is left to show.
-        backfill_merged_pull(database, bead_id, metadata, token)
+        show_merged_pull(database, bead_id, metadata, token)
         beads.set_metadata(mirror["id"], **{MERGED_PULL_SHOWN: 1})
         print(f"  {repo} {bead_id}: showed merged pull request #{metadata['completion_pr']}")
         return
@@ -6884,8 +6886,7 @@ def project_one_bead_status(mirror, token):
         url = metadata.get("bead_pr_url") or f"{GITEA}/{repo}/pulls/{metadata['completion_pr']}"
         try:
             # Before the close, so a merged bead never shows its pull request as still open.
-            show_source_pull(database, bead_id, metadata["completion_pr"], url, "merged",
-                             metadata.get("completion_merged_at"))
+            show_merged_pull(database, bead_id, {**metadata, "bead_pr_url": url}, token)
             server_beads.close(database, bead_id, url)
         except Exception as exc:  # noqa: BLE001 - said on the page, raised for the scan log
             # The mirror is closed, so its phase is no longer copied and the Projects page
