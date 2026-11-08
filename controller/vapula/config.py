@@ -109,6 +109,9 @@ class ApiClient:
     # May submit goal jobs (vap-ec0r.9): a loop of iterations that can spend budget overnight.
     # Off unless the owner grants it; the owner's own UI needs no grant.
     may_submit_goal_jobs: bool = False
+    # May start projects from a repository's epics and read their progress through the job MCP
+    # (vap-uxa7): it writes agent: labels on the shared beads server. Off unless the owner grants it.
+    may_hand_off_projects: bool = False
 
     def may_use_repo(self, repo):
         return any(fnmatchcase(repo, pattern) for pattern in self.repos)
@@ -268,6 +271,9 @@ def _api_client(raw, contact_ids) -> ApiClient:
     may_goal = raw.get("may_submit_goal_jobs", False)
     if not isinstance(may_goal, bool):
         raise ConfigError(f"api client {name}: may_submit_goal_jobs must be true or false")
+    may_hand_off = raw.get("may_hand_off_projects", False)
+    if not isinstance(may_hand_off, bool):
+        raise ConfigError(f"api client {name}: may_hand_off_projects must be true or false")
     hosts = raw.get("callback_hosts", [])
     if not isinstance(hosts, list) or any(not isinstance(h, str) or not HOST.match(h) for h in hosts):
         raise ConfigError(f"api client {name}: callback_hosts must be a list of lowercase host or host:port")
@@ -278,7 +284,7 @@ def _api_client(raw, contact_ids) -> ApiClient:
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
         raise ConfigError(f"api client {name}: max_open_jobs must be a positive integer")
     return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap, may_merge,
-                     may_pass_gate, may_report, may_goal)
+                     may_pass_gate, may_report, may_goal, may_hand_off)
 
 
 def _coordination(raw) -> CoordinationConfig:

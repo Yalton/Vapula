@@ -1677,8 +1677,12 @@ class App(job_api.JobApiRoutes):
             self.wake.set()
         return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
 
-    def _start_project(self, payload=None, query=None):
+    def _start_project(self, payload=None, query=None, *, plan_only=False):
         """Start a project from a repository's existing epics: pin them to one agent.
+
+        With *plan_only* (the job MCP's handoff_project before confirm, vap-uxa7) every check
+        runs and nothing is stored or written: 200 with the plan, its pins taken over listed.
+        epics "all" is every open epic no team holds.
 
         The project is stored first and its labels are written in the background, so a
         write that fails part way is recorded on it (labels "partial", with each failed
@@ -1709,12 +1713,21 @@ class App(job_api.JobApiRoutes):
         except Exception as exc:  # noqa: BLE001 - nothing is stored or written
             print(f"vapula: project start for {repo} could not read beads ({exc})", file=sys.stderr)
             return self._json(503, {"error": "The shared beads server could not be read; nothing was started."})
+        wanted = body.get("epics")
+        if wanted == "all":
+            wanted = [epic["id"] for epic in view["epics"] if not epic["closed"] and not epic["team"]]
         try:
-            epics = projects.check_epics(view, body.get("epics"))
+            epics = projects.check_epics(view, wanted)
         except projects.StartRefused as exc:
             raise BadInput(exc.field, exc.message)
         pins = projects.epic_pins(view, epics, agent.id)
         others = projects.other_pins(view, epics, agent.id)
+        if plan_only:
+            titles = {epic["id"]: epic["title"] for epic in view["epics"]}
+            return self._json(200, {"plan": {
+                "repo": repo, "database": database, "agent": agent.id, "past_usage_gate": past_gate,
+                "epics": [{"id": epic, "title": titles.get(epic, "")} for epic in epics],
+                "takes_over": pins, "needs_replace": bool(pins and not replace), "other_pins": others}})
         if pins and not replace:
             names = ", ".join(f"{pin['epic']} ({pin['agent']})" for pin in pins)
             return self._json(409, {"error": f"Already pinned to another agent: {names}. Start again to take them over.",
