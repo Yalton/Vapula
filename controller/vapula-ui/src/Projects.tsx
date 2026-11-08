@@ -116,6 +116,10 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
   const taken = new Set(list.filter((row) => row.state !== "released").flatMap((row) => row.epics));
   const available = data?.view?.epics.filter((epic) => !epic.closed && !epic.team && !taken.has(epic.id)) ?? [];
   const openEpics = data?.view?.epics.filter((epic) => !epic.closed) ?? [];
+  const finished = data?.view?.finished?.filter((epic) => !project || project.epics.includes(epic.id)) ?? [];
+  // A closed epic needs no labels: a failure to label it is no warning (vap-kik1).
+  const closedEpics = new Set([...(data?.view?.finished ?? []), ...(data?.view?.epics ?? [])]
+    .filter((epic) => epic.closed).map((epic) => epic.id));
   const assign = (ids: string[]) => { setShown(null); setStarting({ ids, nonce: ++startSeq.current }); };
 
   return <div className="col-span-2 flex min-h-0 min-w-0 bg-(--surface-main) max-sm:col-span-1 max-sm:flex-col">
@@ -172,7 +176,7 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
           onDone={() => load(selected)} onAuthLost={onAuthLost} />}
         {data.view.assumptions.length > 0 && <BeadList title={`Assumptions to review (${data.view.assumptions.length})`}
           testId="assumptions" beads={data.view.assumptions} onOpen={openRun} />}
-        <ProjectList projects={list} shown={shown} onShow={setShown} agentName={agentName}
+        <ProjectList projects={list} shown={shown} onShow={setShown} agentName={agentName} closedEpics={closedEpics}
           onRetry={(row) => api.retryProjectLabels(row.id).then((reply) => replace(reply.project)).catch(fail)}
           onGate={(row, value) => {
             if (value === "on" && !window.confirm(`Let ${agentName(row.agent)} keep working this project past the usage gate? `
@@ -228,13 +232,25 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
           onPlanned={(planned) => { setStarting(null); setList((rows) => [planned, ...rows]); setShown(planned.id); }} /></div>}
         {project && PLAN_STATES.includes(project.state) && <PlanningView project={project} agentName={agentName}
           onAuthLost={onAuthLost} onSent={replace} />}
-        {data.view.epics.length === 0 && <p className="text-sm text-slate-400">No open epics in this repository.</p>}
+        {data.view.complete ? <p data-testid="project-complete" className="mb-4 text-sm text-emerald-200">
+          <span className="font-semibold">Project complete.</span>{data.view.totals && <span className="text-slate-400">
+            {` ${data.view.totals.closed} bead${data.view.totals.closed === 1 ? "" : "s"} closed`}
+            {data.view.totals.deferred > 0 && `, ${data.view.totals.deferred} deferred`}
+            {data.view.totals.open > 0 && `, ${data.view.totals.open} still open`}.</span>}</p>
+          : data.view.epics.length === 0 && <p className="text-sm text-slate-400">No open epics in this repository.</p>}
         {epics.map((epic) => <EpicLane key={epic.id} epic={epic} agentName={agentName} onOpen={openRun}
           onAssign={!epic.closed && !epic.team && !taken.has(epic.id) ? () => assign([epic.id]) : null}
           project={list.find((row) => row.state === "active" && row.epics.includes(epic.id)) ?? null}
           agents={contacts.filter((c) => !c.archived)} onAuthLost={onAuthLost}
           onPinned={(row) => { replace(row); load(selected); }}
           beads={data.view!.beads.filter((b) => b.epic === epic.id && b.id !== epic.id)} />)}
+        {finished.length > 0 && <details data-testid="finished-epics" open={data.view.complete || undefined} className="mt-2">
+          <summary className="mb-4 cursor-pointer text-sm font-semibold text-slate-300">
+            Finished ({finished.length} epic{finished.length === 1 ? "" : "s"})</summary>
+          {finished.map((epic) => <EpicLane key={epic.id} epic={epic} finished agentName={agentName} onOpen={openRun}
+            onAssign={null} project={null} agents={[]} onAuthLost={onAuthLost} onPinned={() => {}}
+            beads={(data.view!.finished_beads ?? []).filter((b) => b.epic === epic.id && b.id !== epic.id)} />)}
+        </details>}
       </>}
     </main>
   </div>;
@@ -244,14 +260,20 @@ const GATE_LABEL: Record<ProjectUsageGate, string> = {
   inherit: "Agent's own setting", on: "Allow past the usage gate", off: "Hold at the usage gate",
 };
 
-function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGate, onRelease, onHandOff }: {
+function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGate, onRelease, onHandOff, closedEpics }: {
   projects: Project[]; shown: string | null; onShow: (id: string | null) => void; agentName: (id: string | null) => string;
+  closedEpics: Set<string>;
   agents: Contact[]; onRetry: (p: Project) => void; onGate: (p: Project, value: ProjectUsageGate) => void;
   onRelease: (p: Project) => void; onHandOff: (p: Project, agent: string) => void;
 }) {
   if (projects.length === 0) return null;
   return <section className="mb-6 space-y-2" aria-label="Projects in this repository">
-    {projects.map((p) => { const planning = PLAN_STATES.includes(p.state); const cancelled = p.state !== "active" && !planning; return <div key={p.id} data-testid="project"
+    {projects.map((p0) => {
+      // An active project's failures on epics closed since are dropped; with none left, no warning.
+      const failed = p0.state === "active" ? p0.labels_failed.filter((f) => !closedEpics.has(f.epic)) : p0.labels_failed;
+      const p = failed.length === p0.labels_failed.length ? p0
+        : { ...p0, labels_failed: failed, labels: failed.length ? p0.labels : "applied" as const };
+      const planning = PLAN_STATES.includes(p.state); const cancelled = p.state !== "active" && !planning; return <div key={p.id} data-testid="project"
       className={`rounded-2xl border px-4 py-3 text-sm ${shown === p.id ? "border-violet-300/30 bg-violet-300/8" : "border-white/8 bg-white/3"} ${cancelled ? "opacity-70" : ""}`}>
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <span className="font-semibold text-white">{agentName(p.agent)}</span>
@@ -431,8 +453,8 @@ const ownPin = (b: ProjectBead) => b.labels.find((l) => l.startsWith("agent:") &
 const pickable = (b: ProjectBead) => b.issue_type !== "epic" && b.status !== "closed" && b.status !== "in_progress"
   && !b.assignee && !b.team && b.state !== "held";
 
-function EpicLane({ epic, beads, agentName, onOpen, onAssign, project, agents, onPinned, onAuthLost }:
-  { epic: ProjectEpic; beads: ProjectBead[]; agentName: (id: string | null) => string;
+function EpicLane({ epic, beads, agentName, onOpen, onAssign, project, agents, onPinned, onAuthLost, finished = false }:
+  { epic: ProjectEpic; beads: ProjectBead[]; agentName: (id: string | null) => string; finished?: boolean;
     onOpen: (b: ProjectBead) => void; onAssign: (() => void) | null; project: Project | null; agents: Contact[];
     onPinned: (p: Project) => void; onAuthLost: () => void }) {
   const who = epic.team ? `team ${epic.team}` : agentName(epic.agent);
@@ -441,7 +463,9 @@ function EpicLane({ epic, beads, agentName, onOpen, onAssign, project, agents, o
   return <section className="mb-7" aria-label={`Epic ${epic.id}`} data-testid="epic-lane">
     <div className="flex flex-wrap items-center gap-2">
       <h3 className="text-sm font-semibold text-white"><span className="mr-2 font-mono text-xs text-violet-300">{epic.id}</span>{epic.title}
-        {epic.closed && <span data-testid="epic-closed" className="ml-2 text-xs font-normal text-amber-200">closed epic with open beads left under it</span>}</h3>
+        {finished ? <span data-testid="epic-finished" className="ml-2 text-xs font-normal text-emerald-200">
+            finished{epic.closed_at && ` ${epic.closed_at.slice(0, 10)}`}{epic.close_reason && ` · ${epic.close_reason}`}</span>
+          : epic.closed && <span data-testid="epic-closed" className="ml-2 text-xs font-normal text-amber-200">closed epic with open beads left under it</span>}</h3>
       {onAssign && <button type="button" onClick={onAssign} aria-label={`Assign ${epic.id} to an agent`}
         className="rounded-lg bg-violet-400/15 px-2 py-1 text-xs font-medium text-violet-100 hover:bg-violet-400/25">
         Assign agent</button>}
