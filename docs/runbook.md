@@ -857,6 +857,12 @@ named `<job>-lead<n>`, `<job>-<piece>-build<n>`, `<job>-<piece>-review<n>` and
   (`approve` or `changes`, with notes).
 - A final reviewer's workspace holds `.fleet-final-review.json`, its verdict
   (`approve` or `gaps`), and the job's other repositories under `.fleet-repos/`.
+- A verdict file fails only for structural errors: no verdict, unknown keys
+  or values, or a `changes`/`gaps` verdict with nothing listed. A risk reason
+  over 200 characters or a note over 1000 is cut to the limit with an
+  ellipsis, and empty or extra (beyond five) risk reasons are dropped
+  (vap-vu7x). For fleet publication reviews, the bead's `review_raw` keeps
+  the reviewer's file as written.
 - A builder gets only the piece's repository.
 
 Once an hour Vapula removes the workspaces, trusted `-controller` copies and

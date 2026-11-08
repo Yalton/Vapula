@@ -69,12 +69,25 @@ class VerdictTests(unittest.TestCase):
         verdict, problem = review.read_verdict(self.ws, "piece")
         self.assertEqual(problem, "")
         self.assertEqual((verdict["risk"], verdict["risk_reasons"]), ("low", ["Docs only"]))
-        for risk, reasons in (("unknown", []), ([], []), ("high", ["x"] * 6),
-                              ("high", ["x" * 201]), ("high", [42])):
+        for risk, reasons in (("unknown", []), ([], []), ("high", [42]), ("high", "one reason")):
             with self.subTest(risk=risk, reasons=reasons):
                 self.put(review.PIECE_FILE, {"verdict": "approve", "risk": risk,
                                              "risk_reasons": reasons})
                 self.assertIsNone(review.read_verdict(self.ws, "piece")[0])
+
+    def test_length_and_count_slips_are_corrected_not_failed(self):
+        # vap-vu7x: Allstotle-pch.3 went to a human over one 201+ character risk reason.
+        long_note = "n" * (review.ITEM_LIMIT + 50)
+        self.put(review.PIECE_FILE, {"verdict": "changes", "notes": [long_note], "risk": "medium",
+                                     "risk_reasons": ["r" * 250, "", "two", "3", "4", "5", "six"]})
+        verdict, problem = review.read_verdict(self.ws, "piece")
+        self.assertEqual(problem, "")
+        reasons = verdict["risk_reasons"]
+        self.assertEqual(reasons[0], "r" * (review.RISK_REASON_LIMIT - 1) + "…")
+        self.assertEqual(reasons[1:], ["two", "3", "4", "5"])
+        self.assertEqual(len(verdict["notes"][0]), review.ITEM_LIMIT)
+        self.assertTrue(verdict["notes"][0].endswith("…"))
+        self.assertIn("each at most 200 characters", review.RISK_RUBRIC)
 
     def test_final_message_fallback_rejects_invalid_input(self):
         for message in (
