@@ -141,6 +141,8 @@ test`, or pytest. If the failing tests can be named, they are rerun once, alone,
 in a fresh verifier. The rerun takes at most 10 minutes, and only as long as the
 scan's deadline still allows. A pass there means the host failed them, not the
 candidate: the verify counts as passed and the bead records `flaky_tests`. A
+project with a beads database also gets one `flaky-test` bead per test, ever,
+titled "Flaky test <name>" with the first run's failure (vap-mpk9). A
 build, vet, collection or setup failure is never rerun, nor is any other kind
 of command. Verifier containers get twice the default CPU shares, so when
 agents and verifiers contend for the host, the verifiers that decide a bead's

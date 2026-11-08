@@ -2476,11 +2476,41 @@ def verify_candidate(bead, candidate, settings, token, *, retry_timeout=False):
         print(f"  {work_name(metadata)}: flaky: {flaky} failed verification, then passed on rerun")
         metadata["flaky_tests"] = flaky
         beads.set_metadata(bead["id"], flaky_tests=flaky)
+        file_flaky_test_beads(metadata, settings, verification)
     if verification.passed and (settings.get("e2e_command") or metadata.get("e2e_evidence")):
         summary = evidence.render(candidate.workspace)
         metadata["e2e_evidence"] = summary
         beads.set_metadata(bead["id"], e2e_evidence=summary)
     return verification
+
+
+FLAKY_TEST_LABEL = "flaky-test"
+
+
+def file_flaky_test_beads(metadata, settings, verification):
+    """Tell the project about each flaky test (vap-mpk9): one bead per repository and test,
+    ever, in its beads database. Best effort: the verification already passed, and a
+    project without a beads database or a server that cannot be reached files nothing."""
+    database = project.beads_database(settings)
+    repo = metadata.get("repo")
+    if not database or not repo or not server_beads.configured():
+        return
+    first_run = verification.detail.partition("\n--- first run ---\n")[2] or verification.detail
+    for test in verification.flaky:
+        body = (f"The fleet's verification of {work_name(metadata)} failed {test}, and the same "
+                "test passed when rerun alone, so the failure was not counted against the "
+                "candidate. A test that fails like this on a busy host can fail any change; "
+                f"make it deterministic, or give it a longer timeout.\n\nFirst run:\n\n"
+                f"```\n{first_run[-6000:]}\n```\n")
+        try:
+            filed = server_beads.file_once(database, f"Flaky test {test}", body,
+                                           labels=[FLAKY_TEST_LABEL], ref=f"fleet-flaky:{repo}:{test}")
+        except Exception as exc:  # noqa: BLE001 - the verification passed; filing is best effort
+            print(f"  {repo}: could not file a bead for flaky {test} ({one_line(exc, None)})",
+                  file=sys.stderr)
+            continue
+        if filed:
+            print(f"  {repo}: filed {filed} for flaky test {test}")
 
 
 def count_infra_failure(bead, token, exc, reason, *, recorded=False):

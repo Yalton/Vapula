@@ -470,6 +470,21 @@ class CommandTests(ServerBeadsTestCase):
         self.assertIsNone(server_beads.file_child("vap", "vap-1", "t", "b", labels=[], ref="r"))
         self.assertEqual(fake.commands("create"), [])
 
+    def test_file_once_files_a_top_level_bead_once_per_ref(self):
+        # vap-mpk9: a flaky test gets one bead, even after an earlier one closed.
+        fake = self.bd(answers={"list": "[]", "create": "vap-7\n"})
+        self.assertEqual(server_beads.file_once("vap", "Flaky test TestX", "body", labels=["flaky-test"],
+                                                ref="fleet-flaky:o/r:TestX"), "vap-7")
+        self.assertIn("--all", fake.commands("list")[-1])
+        command, kwargs = fake.calls[-1]
+        self.assertEqual(command[command.index("create"):], [
+            "create", "--title", "Flaky test TestX", "--priority", "3", "--labels", "flaky-test",
+            "--external-ref", "fleet-flaky:o/r:TestX", "--stdin", "--allow-empty-description", "--silent"])
+        self.assertEqual(kwargs["input"], "body")
+        fake = self.bd(answers={"list": json.dumps([{"id": "vap-7", "status": "closed"}])})
+        self.assertIsNone(server_beads.file_once("vap", "t", "b", labels=[], ref="r"))
+        self.assertEqual(fake.commands("create"), [])
+
     def test_file_dependent_child_files_the_child_then_its_dependency(self):
         fake = self.bd(answers={"list": "[]", "create": "vap-2\n", "show": json.dumps([{"id": "vap-2"}])})
         self.assertEqual(server_beads.file_dependent_child("vap", "vap-e", "vap-1", "t", "b",
