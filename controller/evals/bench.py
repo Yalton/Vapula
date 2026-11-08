@@ -290,11 +290,21 @@ def compare(old, new):
 
 
 def controller_commit():
+    """The controller commit the bench ran: its own checkout's HEAD, else, when it runs from a
+    copy against a deployed controller (devhost, vap-c9sx), the commit in that controller's
+    DEPLOYED.json, beside the fleet package it imported. "" when neither says."""
     try:
         return subprocess.run(["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True,
                               capture_output=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
+        pass
+    import fleet
+    try:
+        stamp = json.loads((Path(fleet.__file__).resolve().parent.parent / "DEPLOYED.json").read_text())
+    except (OSError, ValueError):
         return ""
+    commit = stamp.get("commit") if isinstance(stamp, dict) else None
+    return commit if isinstance(commit, str) else ""
 
 
 def main(argv=None):
