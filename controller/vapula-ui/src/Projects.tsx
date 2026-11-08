@@ -236,9 +236,11 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
           <span className="font-semibold">Project complete.</span>{data.view.totals && <span className="text-slate-400">
             {` ${data.view.totals.closed} bead${data.view.totals.closed === 1 ? "" : "s"} closed`}
             {data.view.totals.deferred > 0 && `, ${data.view.totals.deferred} deferred`}
-            {data.view.totals.open > 0 && `, ${data.view.totals.open} still open`}.</span>}</p>
+            {data.view.totals.open > 0 && `, ${data.view.totals.open} still open`}.</span>}
+          {data.view.integration_pull && <IntegrationPull pull={data.view.integration_pull} />}</p>
           : data.view.epics.length === 0 && <p className="text-sm text-slate-400">No open epics in this repository.</p>}
         {epics.map((epic) => <EpicLane key={epic.id} epic={epic} agentName={agentName} onOpen={openRun}
+          integrationPull={data.view!.integration_pull ?? null}
           onAssign={!epic.closed && !epic.team && !taken.has(epic.id) ? () => assign([epic.id]) : null}
           project={list.find((row) => row.state === "active" && row.epics.includes(epic.id)) ?? null}
           agents={contacts.filter((c) => !c.archived)} onAuthLost={onAuthLost}
@@ -453,8 +455,17 @@ const ownPin = (b: ProjectBead) => b.labels.find((l) => l.startsWith("agent:") &
 const pickable = (b: ProjectBead) => b.issue_type !== "epic" && b.status !== "closed" && b.status !== "in_progress"
   && !b.assignee && !b.team && b.state !== "held";
 
-function EpicLane({ epic, beads, agentName, onOpen, onAssign, project, agents, onPinned, onAuthLost, finished = false }:
+/** The integration -> default-branch pull request: where the epics' merged beads go next. */
+function IntegrationPull({ pull }: { pull: { number: number; url: string } }) {
+  return <a href={pull.url} target="_blank" rel="noreferrer" data-testid="integration-pull"
+    className="ml-2 text-xs font-normal text-violet-200 underline underline-offset-2 hover:text-white">
+    Review pull request #{pull.number}</a>;
+}
+
+function EpicLane({ epic, beads, agentName, onOpen, onAssign, project, agents, onPinned, onAuthLost, finished = false,
+  integrationPull = null }:
   { epic: ProjectEpic; beads: ProjectBead[]; agentName: (id: string | null) => string; finished?: boolean;
+    integrationPull?: { number: number; url: string } | null;
     onOpen: (b: ProjectBead) => void; onAssign: (() => void) | null; project: Project | null; agents: Contact[];
     onPinned: (p: Project) => void; onAuthLost: () => void }) {
   const who = epic.team ? `team ${epic.team}` : agentName(epic.agent);
@@ -465,7 +476,8 @@ function EpicLane({ epic, beads, agentName, onOpen, onAssign, project, agents, o
       <h3 className="text-sm font-semibold text-white"><span className="mr-2 font-mono text-xs text-violet-300">{epic.id}</span>{epic.title}
         {finished ? <span data-testid="epic-finished" className="ml-2 text-xs font-normal text-emerald-200">
             finished{epic.closed_at && ` ${epic.closed_at.slice(0, 10)}`}{epic.close_reason && ` · ${epic.close_reason}`}</span>
-          : epic.closed && <span data-testid="epic-closed" className="ml-2 text-xs font-normal text-amber-200">closed epic with open beads left under it</span>}</h3>
+          : epic.closed && <span data-testid="epic-closed" className="ml-2 text-xs font-normal text-amber-200">closed epic with open beads left under it</span>}
+        {integrationPull && <IntegrationPull pull={integrationPull} />}</h3>
       {onAssign && <button type="button" onClick={onAssign} aria-label={`Assign ${epic.id} to an agent`}
         className="rounded-lg bg-violet-400/15 px-2 py-1 text-xs font-medium text-violet-100 hover:bg-violet-400/25">
         Assign agent</button>}

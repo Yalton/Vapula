@@ -7790,7 +7790,55 @@ class BeadStatusTests(unittest.TestCase):
         names = [c[0] for c in server.method_calls if c[0] in ("remember", "close")]
         self.assertEqual(names, ["close"])
         server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/7")
-        set_metadata.assert_called_once_with("fleet-9", bead_closed=1)
+        set_metadata.assert_called_once_with("fleet-9", bead_closed=1, bead_pr_merged_shown=1)
+
+    def test_a_merged_bead_shows_its_pull_request_merged_before_the_close(self):
+        # vap-iriw: the Projects page links the pull request and says it merged, and when.
+        row = mirror(status="closed", completion_pr=7, bead_pr_url="https://g/o/r/pulls/7",
+                     completion_merged_at="2026-11-08T15:00:00Z")
+        server, _, _, _ = self.project([row])
+        server.set_metadata.assert_called_once_with(
+            "vap", "vap-1", fleet_pr=7, fleet_pr_url="https://g/o/r/pulls/7", fleet_pr_state="merged",
+            fleet_pr_merged_at="2026-11-08T15:00:00Z")
+        names = [c[0] for c in server.method_calls if c[0] in ("set_metadata", "close")]
+        self.assertEqual(names, ["set_metadata", "close"])
+
+    def test_a_bead_settled_before_pull_requests_were_shown_gets_its_merged_pull_request(self):
+        # vap-iriw: the Allstotle beads merged before the page showed pull requests; the scan
+        # backfills each once, with the merge time from Gitea, and never touches the claim.
+        row = mirror(status="closed", completion_pr=7, bead_closed=1, bead_pr_url="https://g/o/r/pulls/7")
+        self.assertTrue(scan._bead_status_pending(row))
+        with patch.object(scan, "gitea", return_value={"number": 7, "merged_at": "2026-11-08T15:00:00Z",
+                                                       "html_url": "https://g/o/r/pulls/7"}) as gitea:
+            server, set_metadata, close, _ = self.project([row])
+        gitea.assert_called_once_with("/repos/o/r/pulls/7", "token")
+        server.set_metadata.assert_called_once_with(
+            "vap", "vap-1", fleet_pr=7, fleet_pr_url="https://g/o/r/pulls/7", fleet_pr_state="merged",
+            fleet_pr_merged_at="2026-11-08T15:00:00Z")
+        set_metadata.assert_called_once_with("fleet-9", bead_pr_merged_shown=1)
+        for name in ("held", "close", "note", "release"):
+            getattr(server, name).assert_not_called()
+        close.assert_not_called()
+        self.assertFalse(scan._bead_status_pending({**row, "metadata": {**row["metadata"], "bead_pr_merged_shown": 1}}))
+
+    def test_old_history_is_backfilled_a_few_beads_a_scan(self):
+        rows = [{**mirror(status="closed", completion_pr=n, bead_closed=1, bead_pr_url=f"https://g/o/r/pulls/{n}",
+                          completion_merged_at="2026-11-08T15:00:00Z"), "id": f"fleet-{n}"}
+                for n in range(scan.BACKFILL_PER_SCAN + 5)]
+        server, set_metadata, _, _ = self.project(rows)
+        self.assertEqual(server.set_metadata.call_count, scan.BACKFILL_PER_SCAN)
+
+    def test_a_backfill_gitea_cannot_answer_is_tried_again(self):
+        row = mirror(status="closed", completion_pr=7, bead_closed=1)
+        with patch.object(scan, "gitea", side_effect=RuntimeError("down")):
+            server, set_metadata, _, _ = self.project([row])
+        server.set_metadata.assert_not_called()
+        set_metadata.assert_not_called()
+
+    def test_a_merge_records_when_it_merged(self):
+        with patch.object(scan.beads, "set_metadata") as set_metadata:
+            scan.record_merge({"id": "fleet-9"}, {"number": 7, "merged_at": "2026-11-08T15:00:00Z"})
+        self.assertEqual(set_metadata.call_args.kwargs["completion_merged_at"], "2026-11-08T15:00:00Z")
 
     def test_a_merged_bead_bd_will_not_close_reads_merged_on_the_page(self):
         # vap-j3gt: the closed mirror no longer copies its phase, so the source bead must
@@ -7804,7 +7852,7 @@ class BeadStatusTests(unittest.TestCase):
                 patch.object(scan.beads, "set_metadata") as set_metadata, \
                 patch("builtins.print") as printed:
             scan.project_bead_status("token")
-        server.set_metadata.assert_called_once()
+        self.assertEqual(server.set_metadata.call_count, 2)  # the merged pull request, then the block
         args, fields = server.set_metadata.call_args
         self.assertEqual(args, ("vap", "vap-1"))
         self.assertEqual(fields[scan.SOURCE_PHASE_KEY], "merged")
@@ -7814,7 +7862,8 @@ class BeadStatusTests(unittest.TestCase):
         self.assertIn("bead status deferred (bd close vap-1 failed: database is locked)", logged)
 
     def test_a_settled_merge_is_not_written_twice(self):
-        server, _, _, _ = self.project([mirror(status="closed", completion_pr=7, bead_closed=1)])
+        server, _, _, _ = self.project([mirror(status="closed", completion_pr=7, bead_closed=1,
+                                               bead_pr_merged_shown=1)])
         server.close.assert_not_called()
         server.reachable.assert_not_called()  # nothing pending, no server traffic
 
@@ -7861,9 +7910,36 @@ class BeadStatusTests(unittest.TestCase):
         pull = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
         server, set_metadata, _, _ = self.project([row], open_pull=pull)
         server.note.assert_called_once_with("vap", "vap-1", "Fleet opened pull request https://g/o/r/pulls/7")
-        set_metadata.assert_called_once_with("fleet-9", bead_noted_pr=7)
-        server, _, _, _ = self.project([mirror(phase=scan.PHASE_AWAITING_CI, bead_noted_pr=7)], open_pull=pull)
+        self.assertEqual(set_metadata.call_args_list, [call("fleet-9", bead_noted_pr=7),
+                                                       call("fleet-9", bead_pr_shown=7)])
+        server.set_metadata.assert_called_once_with("vap", "vap-1", fleet_pr=7, fleet_pr_url="https://g/o/r/pulls/7",
+                                                    fleet_pr_state="open", fleet_pr_merged_at="")
+        server, _, _, _ = self.project([mirror(phase=scan.PHASE_AWAITING_CI, bead_noted_pr=7, bead_pr_shown=7)],
+                                       open_pull=pull)
         server.note.assert_not_called()
+        server.set_metadata.assert_not_called()
+
+    def test_a_pull_request_noted_before_it_was_shown_is_shown_without_a_second_note(self):
+        pull = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
+        server, set_metadata, _, _ = self.project([mirror(phase=scan.PHASE_AWAITING_CI, bead_noted_pr=7)],
+                                                  open_pull=pull)
+        server.note.assert_not_called()
+        self.assertEqual(server.set_metadata.call_args.kwargs["fleet_pr_state"], "open")
+        set_metadata.assert_called_once_with("fleet-9", bead_pr_shown=7)
+
+    def test_a_handed_back_bead_shows_what_became_of_its_pull_request(self):
+        for pull, state in (({"number": 7, "state": "closed", "merged": False}, "closed"),
+                            ({"number": 7, "state": "open"}, "open")):
+            with self.subTest(state=state):
+                row = mirror(status="open", bead_give_up="r", bead_pr_shown=7)
+                with patch.object(scan, "gitea", return_value={**pull, "html_url": "https://g/o/r/pulls/7"}) as gitea:
+                    server, _, _, _ = self.project([row])
+                gitea.assert_called_once_with("/repos/o/r/pulls/7", "token")
+                self.assertEqual(server.set_metadata.call_args.kwargs["fleet_pr_state"], state)
+        row = mirror(status="open", bead_give_up="r", bead_pr_shown=7)
+        with patch.object(scan, "gitea", side_effect=RuntimeError("down")):
+            server, set_metadata, _, _ = self.project([row])
+        set_metadata.assert_called_once_with("fleet-9", bead_released=1)  # still handed back
 
     def test_giving_up_unclaims_labels_notes_and_closes_the_mirror(self):
         row = mirror(status="open", bead_give_up="Failed 2 times at tier `frontier`")
@@ -7909,7 +7985,7 @@ class BeadStatusTests(unittest.TestCase):
                 patch.object(scan.beads, "set_metadata") as set_metadata, \
                 patch("builtins.print"), patch("sys.stderr", new_callable=io.StringIO):
             scan.project_bead_status("token")
-        set_metadata.assert_called_once_with("fleet-10", bead_closed=1)
+        set_metadata.assert_called_once_with("fleet-10", bead_closed=1, bead_pr_merged_shown=1)
 
     def test_issue_beads_are_ignored(self):
         server, _, _, _ = self.project([{"id": "fleet-1", "status": "closed",
@@ -8408,7 +8484,8 @@ class FinalReviewSeamTests(unittest.TestCase):
             self.assertTrue(scan.complete_merged_bead_pull("o/r", self.MERGED, "vap-1", index))
         set_metadata.assert_called_once_with("fleet-9", completion_pr=7,
                                              bead_pr_url="https://g/o/r/pulls/7",
-                                             publication_state=scan.PUBLICATION_MERGED)
+                                             publication_state=scan.PUBLICATION_MERGED,
+                                             completion_merged_at="2026-10-06T12:00:00Z")
         close.assert_not_called()  # already closed by the give-up
 
         merged = mirror(status="closed", bead_give_up="r", bead_released=1, completion_pr=7,
@@ -8419,7 +8496,7 @@ class FinalReviewSeamTests(unittest.TestCase):
         server.remember.assert_not_called()
         for name in ("note", "release", "add_labels"):
             getattr(server, name).assert_not_called()
-        set_metadata.assert_called_once_with("fleet-9", bead_closed=1)
+        set_metadata.assert_called_once_with("fleet-9", bead_closed=1, bead_pr_merged_shown=1)
 
     def test_an_already_completed_closed_mirror_is_not_rewritten(self):
         done = mirror(status="closed", completion_pr=5, bead_intake_at="2026-10-06T10:00:00+00:00")
@@ -8436,9 +8513,9 @@ class FinalReviewSeamTests(unittest.TestCase):
         server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/7")
         for name in ("note", "release", "add_labels", "remove_labels"):
             getattr(server, name).assert_not_called()
-        set_metadata.assert_called_once_with("fleet-9", bead_closed=1)
+        set_metadata.assert_called_once_with("fleet-9", bead_closed=1, bead_pr_merged_shown=1)
 
-        settled = mirror(status="closed", bead_give_up="r", completion_pr=7, bead_closed=1)
+        settled = mirror(status="closed", bead_give_up="r", completion_pr=7, bead_closed=1, bead_pr_merged_shown=1)
         self.assertFalse(scan._bead_status_pending(settled))
         server, set_metadata, _ = self.project([settled])
         server.reachable.assert_not_called()

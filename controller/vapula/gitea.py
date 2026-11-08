@@ -341,6 +341,19 @@ class Client:
         return self.request(f"/repos/{repo}/pulls", "POST",
                             {"title": title, "body": body, "head": head, "base": default})
 
+    def open_review_pull(self, repo, head):
+        """The open *head* -> default-branch pull request, as {number, url}, or None. Read only:
+        the Projects page links it (vap-iriw); review_pull opens it."""
+        default = self.request(f"/repos/{repo}")["default_branch"]
+        if not head or head == default:
+            return None
+        for pull in self.request(f"/repos/{repo}/pulls?state=open&limit=50") or []:
+            if ((pull.get("head") or {}).get("ref") == head
+                    and (pull.get("base") or {}).get("ref") == default):
+                return {"number": pull["number"],
+                        "url": pull.get("html_url") or f"{self.base}/{repo}/pulls/{pull['number']}"}
+        return None
+
     def on_default(self, repo, sha):
         """True when *sha* is the default branch's head or one of its ancestors.
 
