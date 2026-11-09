@@ -46,6 +46,7 @@ from pathlib import Path
 from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 from fleet import bug_outcome
+from fleet import try_it
 from fleet import ci_logs
 from vapula import capacity, publication_review, review, worker_events
 from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
@@ -8335,7 +8336,8 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
             summary=metadata.get("review_summary") or "",
             assumptions=metadata.get("review_assumptions") or "",
             verification=metadata.get("verification_result") or "passed",
-            changed=changed, patch=patch, sha=commit, contracts=contracts["prompt"])
+            changed=changed, patch=patch, sha=commit, contracts=contracts["prompt"],
+            tried_it=try_it.read(metadata.get("worker_evidence_archive") or f"{trusted}.worker-evidence"))
         if metadata.get("review_format_error"):
             prompt += ("\n\nA previous review of this change wrote a verdict the fleet could not "
                        f"read: {metadata['review_format_error']}. Review the change again and write "
@@ -8403,11 +8405,13 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
         return 0
     if state == "repair-pending":
         notes = "\n".join(f"- {note}" for note in json.loads(metadata["review_verdict"])["notes"])
+        settings = project_settings(metadata["repo"], token)
         prompt = (f"Repair this verified candidate in /workspace. Fresh-context review findings:\n{notes}\n"
                   "This is the only repair round. Do not commit, push, or open a PR. "
                   "Write .fleet-evidence/evidence.md with commands and observations, and put at most "
                   "five useful screenshots or short logs there, each under 1 MiB. "
-                  f"Run {project_settings(metadata['repo'], token)['verify_command']} and report the result.")
+                  f"Run {settings['verify_command']} and report the result.\n"
+                  + try_it.instruction(try_it.start_command(settings)))
         return _start_publication_worker(bead, token, "repair", prompt, max_spawn,
                                          provider_usage() if used is None else used)
     if state == "repair-running":
@@ -9333,6 +9337,7 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         memory_step=memory_step, module_step=module_prompt(modules),
         maintenance_step=maintenance_step(issue.get("body"), (bead or {}).get("metadata")),
     )
+    prompt += try_it.instruction(try_it.start_command(settings), ISOLATED_WORKDIR)
     if bug_work(issue, bead):
         prompt += bug_outcome.prompt_step(ISOLATED_WORKDIR, settings.get("e2e_command"))
     if bead_id and ((bead or {}).get("metadata") or {}).get("ask_first") == "yes":

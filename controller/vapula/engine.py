@@ -24,7 +24,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, broker_client, evidence, isolation, launch, project, recovery, server_beads, usage
+from fleet import bead_work, broker_client, evidence, isolation, try_it, launch, project, recovery, server_beads, usage
 from fleet import settings as fleet_settings
 from fleet.maintenance_scenario import OWNER_MERGE_MARKER
 from vapula import (agents, capacity, goals, naming, plan, publication_review, review, tidy, track_record,
@@ -911,6 +911,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                      workspace=workdir)
             if not is_help:
                 prompt += screenshot_instruction(attempt_id)
+                prompt += try_it.instruction(try_it.start_command(settings))
             if usage_resume:
                 prompt += USAGE_CONTINUE
             elif quota_source is not None:
@@ -2256,7 +2257,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             _write_private(pr_body_path(trusted), body + ("\n\n" + summary if summary else ""))
             _write_private(review_input_path(trusted), json.dumps({
                 "intent": body, "assumptions": assumptions,
-                "summary": self._builder_summary(attempt), "verification": settings["verify_command"]}))
+                "summary": self._builder_summary(attempt), "verification": settings["verify_command"],
+                "tried_it": try_it.read(worker_evidence_path(trusted))}))
             if request is not None:
                 name, description, note = request
                 _write_private(repo_request_path(trusted), json.dumps(
@@ -2511,7 +2513,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 assumptions=inputs.get("assumptions", ""),
                 verification=inputs.get("verification", settings["verify_command"]),
                 changed=changed, patch=patch, sha=builder["commit_sha"],
-                contracts=contracts["prompt"])
+                contracts=contracts["prompt"], tried_it=inputs.get("tried_it", ""))
             return self._publication_start(thread, builder, trusted, "publication-review",
                                            round_, text, settings)
         status = attempt["status"] if attempt["finished_at"] else self.worker_status(attempt)
@@ -2555,7 +2557,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     f"review findings:\n{notes}\nRun {settings['verify_command']} and report the result. "
                     "Write .fleet-evidence/evidence.md with the commands and observed result; "
                     "put up to five useful screenshots or short logs there, each under 1 MiB. "
-                    "Do not commit, push, open a PR, or change unrelated code. This is the only repair round.")
+                    "Do not commit, push, open a PR, or change unrelated code. This is the only repair round.\n"
+                    + try_it.instruction(try_it.start_command(settings)))
             return self._publication_start(thread, builder, trusted, "publication-repair", 1,
                                            text, settings)
         status = attempt["status"] if attempt["finished_at"] else self.worker_status(attempt)

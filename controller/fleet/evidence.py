@@ -11,6 +11,8 @@ import stat
 import uuid
 from pathlib import Path
 
+from fleet import try_it
+
 ROOT = ".fleet-evidence"
 MAX_FILES = 20
 MAX_ENTRIES = 100
@@ -22,6 +24,8 @@ MAX_OUTPUT_CHARS = 4_000
 MAX_RENDER_CHARS = 16_000
 WORKER_NOTE = "evidence.md"
 WORKER_NOTE_CHARS = 4_000
+# The worker's own notes: always kept, rendered as text, never attachments.
+WORKER_NOTES = (WORKER_NOTE, try_it.NOTE)
 WORKER_ATTACHMENTS = 5
 WORKER_ARTIFACT_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".log", ".txt", ".md"}
 _NAME = re.compile(r"[A-Za-z0-9_. -]{1,100}\Z")
@@ -217,20 +221,20 @@ def capture_worker(workspace: Path, archive: Path) -> bool:
         shutil.rmtree(archive)
     archive.mkdir(mode=0o700, parents=True)
     files, omitted = collect(workspace, archive)
-    files.sort(key=lambda item: (item["path"] != WORKER_NOTE,
+    files.sort(key=lambda item: (item["path"] not in WORKER_NOTES,
                                  Path(item["path"]).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"},
                                  item["path"]))
     retained = []
     artifacts = 0
     for item in files:
-        if (item["path"] != WORKER_NOTE
+        if (item["path"] not in WORKER_NOTES
                 and Path(item["path"]).suffix.lower() not in WORKER_ARTIFACT_EXTENSIONS):
             (archive / item["path"]).unlink()
             omitted += 1
             continue
-        if item["path"] == WORKER_NOTE or artifacts < WORKER_ATTACHMENTS:
+        if item["path"] in WORKER_NOTES or artifacts < WORKER_ATTACHMENTS:
             retained.append(item)
-            artifacts += item["path"] != WORKER_NOTE
+            artifacts += item["path"] not in WORKER_NOTES
         else:
             (archive / item["path"]).unlink()
             omitted += 1
@@ -255,7 +259,7 @@ def worker_files(archive: Path) -> list[dict]:
     kept = []
     for item in files[:MAX_FILES]:
         name = item.get("path") if isinstance(item, dict) else None
-        if (not isinstance(name, str) or name == WORKER_NOTE
+        if (not isinstance(name, str) or name in WORKER_NOTES
                 or Path(name).suffix.lower() not in WORKER_ARTIFACT_EXTENSIONS):
             continue
         path = Path(name)
@@ -284,9 +288,13 @@ def render_worker(archive: Path, links: dict[str, str] | None = None) -> str:
     if note.is_file() and not note.is_symlink() and note.stat().st_size <= MAX_FILE_BYTES:
         body = note.read_text(errors="replace")[:WORKER_NOTE_CHARS]
     files = worker_files(archive)
-    if not body.strip() and not files:
+    tried = try_it.read(archive)
+    if not body.strip() and not files and not tried:
         return ""
     lines = ["**Worker evidence**", ""]
+    if tried:
+        lines += ["Tried it (the worker's own run of the changed program):", "",
+                  *("    " + line for line in _inert(tried).splitlines()), ""]
     if body.strip():
         lines += ["Worker's account of commands and observations:", "",
                   *("    " + line for line in _inert(body.strip()).splitlines()), ""]

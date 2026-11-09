@@ -316,6 +316,9 @@ DEFAULTS = {
     "verify_command": "python -m unittest discover -s tests -v",
     # An optional product-level check after the normal suite passes.
     "e2e_command": None,
+    # How a worker starts the program to try its change (fleet/try_it.py, vap-i59i).
+    # "" leaves the worker to work it out from README.md or AGENTS.md.
+    "try_command": "",
     # How long that command may run in the verifier. None keeps the fleet-wide
     # FLEET_VERIFY_TIMEOUT (fleet/isolation.py); a slower suite sets 60 to 3600.
     "verify_timeout_seconds": None,
@@ -517,6 +520,9 @@ def config(repo, fetch):
         merged["e2e_command"] = None
     merged["e2e_timeout_seconds"] = _verify_timeout(repo, merged["e2e_timeout_seconds"],
                                                      "e2e_timeout_seconds")
+    if not isinstance(merged["try_command"], str):
+        print(f"{repo}: {CONFIG_PATH} try_command must be a string; ignoring it")
+        merged["try_command"] = ""
     if not isinstance(merged["publication_review"], bool):
         print(f"{repo}: {CONFIG_PATH} publication_review must be true or false; using true")
         merged["publication_review"] = True

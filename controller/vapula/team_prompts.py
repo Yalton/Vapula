@@ -4,6 +4,7 @@ import json
 import re
 import unicodedata
 
+from fleet import try_it
 from vapula.prompts import PREVIOUS_FAILURE, feature_map_instruction
 from vapula.review import RISK_RUBRIC
 
@@ -297,7 +298,7 @@ def ci_section(commands, verify_command=""):
             " make sure they pass, including tests outside your piece:\n" + "".join(f"  {c}\n" for c in shown))
 
 
-def builder_prompt(*, request, piece, merged, verify_command, notes, previous_failure, inbox=None,
+def builder_prompt(*, request, piece, merged, verify_command, notes, previous_failure, inbox=None, try_command="",
                    team_tools=False, ci_commands=(), workspace=None):
     """*inbox* is Store.inbox's result for this attempt; *team_tools* says its team MCP entry is configured;
     *ci_commands* are what the repository's CI runs (project.ci_commands of the checkout)."""
@@ -310,7 +311,8 @@ def builder_prompt(*, request, piece, merged, verify_command, notes, previous_fa
                + DISPUTE) if notes else "",
         failure=PREVIOUS_FAILURE.format(reason=previous_failure[:500]) if previous_failure else "",
         team=team_section(inbox, team_tools, builder=True), verify_command=verify_command,
-        ci=ci_section(ci_commands, verify_command).rstrip("\n")) + feature_map_instruction(workspace)
+        ci=ci_section(ci_commands, verify_command).rstrip("\n")) + feature_map_instruction(workspace) + (
+            try_it.instruction(try_command))
 
 
 # Appended to a builder's prompt when its checkout holds the files an earlier attempt left.
