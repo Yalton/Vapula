@@ -180,6 +180,34 @@ class RealGitPublishTests(RealGitTeamCase):
         files = git("--git-dir", str(self.bare["o/r"]), "ls-tree", "--name-only", p["branch"]).split()
         self.assertEqual(files, ["README", "feature.py", "test_feature.py"])
 
+    def test_the_piece_reviewer_and_the_pull_request_see_the_builders_tried_it_record(self):
+        # vap-faqc: team runs captured no worker evidence, so the reviewer never saw the record.
+        from fleet import try_it
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        record = Path(self.live("builder", "p1")["workspace"]) / try_it.NOTE_PATH
+        record.parent.mkdir(parents=True)
+        record.write_text("## Tried it\n1. ran `python feature.py`: printed 1\n")
+        self.build("feature.py", "x = 1\n")
+        review_prompt = self.launch.call_args.args[1]
+        self.assertIn("Builder's Tried it record:\n## Tried it\n1. ran `python feature.py`: printed 1", review_prompt)
+        self.assertIn("Tried-it rule", review_prompt)
+        p = self.store.piece(self.job, "p1")
+        from vapula import engine
+        body = engine.pr_body_path(Path(p["checkout"])).read_text()
+        self.assertIn("**Tried it** (the builder's own run of the changed program)", body)
+        self.assertIn("    1. ran `python feature.py`: printed 1", body)
+        self.review("p1", "approve")
+        p = self.store.piece(self.job, "p1")
+        files = git("--git-dir", str(self.bare["o/r"]), "ls-tree", "-r", "--name-only", p["branch"]).split()
+        self.assertNotIn(try_it.NOTE_PATH, files)  # the record stays out of the code commit
+
+    def test_a_piece_review_with_no_record_says_so(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.build("feature.py", "x = 1\n")
+        self.assertIn("(none: the builder left no Tried it record)", self.launch.call_args.args[1])
+
     def test_the_final_review_prompt_lists_the_files_merged_into_integration(self):
         self.tick()
         self.lead_says({"add_pieces": [piece("p1")]})

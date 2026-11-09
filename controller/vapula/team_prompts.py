@@ -337,9 +337,10 @@ def builder_unread_section(inbox):
 
 
 def piece_review_prompt(*, request, piece, starting_sha, lead_note, changed=(), inbox=None, team_tools=False,
-                        builder_unread=None, contracts=""):
+                        builder_unread=None, contracts="", tried_it=None):
     """*builder_unread* is Store.unread_messages for the piece's builder: shown, labelled, not delivered.
-    *contracts* is publication_review.contracts_review's prompt section for the piece's diff."""
+    *contracts* is publication_review.contracts_review's prompt section for the piece's diff.
+    *tried_it* is the builder's Tried it record (fleet/try_it.py), "" for none; None leaves the rule out."""
     return PIECE_REVIEW_PROMPT.format(builder_unread=builder_unread_section(builder_unread),request_line=_first_line(request), title=piece["title"],
                                       changed="".join(f"- {line}\n" for line in changed).rstrip("\n")
                                       or "- (the list is unavailable; read the files the piece's description names)",
@@ -347,7 +348,8 @@ def piece_review_prompt(*, request, piece, starting_sha, lead_note, changed=(), 
                                       lead_note=f"The lead's latest note: {lead_note}\n" if lead_note else "",
                                       starting_sha=starting_sha,
                                       risk_rubric=RISK_RUBRIC, contracts=_contracts_section(contracts),
-                                      team=team_section(inbox, team_tools, builder=False))
+                                      team=team_section(inbox, team_tools, builder=False)) + (
+        f"\n{try_it.review_section(tried_it)}\n" if tried_it is not None else "")
 
 
 def final_review_prompt(*, request, messages, pieces, bases, changed=None, epic=None, inbox=None, team_tools=False,

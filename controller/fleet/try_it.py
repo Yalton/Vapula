@@ -80,6 +80,17 @@ REVIEW_RULE = (
     "when the logic is wrong; name the test and what the fake should return instead.")
 
 
+def pr_section(record: str) -> str:
+    """The record as an inert, bounded PR body section; "" when there is none."""
+    text = record.strip()[:NOTE_CHARS]
+    if not text:
+        return ""
+    inert = "".join(char for char in text if char.isprintable() or char in "\n\t").replace(
+        "#", "#\u200b").replace("@", "@\u200b").replace("<", "&lt;")
+    return "**Tried it** (the builder's own run of the changed program)\n\n" + "\n".join(
+        "    " + line for line in inert.splitlines())
+
+
 def review_section(record: str) -> str:
     """The reviewer's view of the builder's record, with the rule it is judged by."""
     body = record.strip() or "(none: the builder left no Tried it record)"

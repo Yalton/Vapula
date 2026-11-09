@@ -17,7 +17,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from fleet import isolation, launch, project, recovery, settings as fleet_settings, try_it, usage
+from fleet import evidence, isolation, launch, project, recovery, settings as fleet_settings, try_it, usage
 from fleet.opencode_config import team_mcp_url
 from vapula import capacity as capacity_gate, engine as base, workflow_lifecycle
 from vapula import (lead, pieces, plan, publication_review, review, spec_uploads, team as team_rules,
@@ -97,12 +97,14 @@ def agent_label(settings_doc, agent_id):
     return f"{agent.name} (@{agent.handle})" if agent.handle else agent.name
 
 
-def piece_pr_body(job, p, assumptions):
+def piece_pr_body(job, p, assumptions, tried_it=""):
     body = (f"{base.neutralize(p['title'])}\n\n{base.neutralize(p['description'])}\n\n"
             f"**Done when:** {base.neutralize(p['acceptance'])}\n\n"
             f"Part of Vapula team job {job['id']}, piece {p['id']}.")
     if assumptions:
         body += f"\n\n**Assumptions**\n\n{base.neutralize(assumptions)}"
+    if tried_it:
+        body += "\n\n" + try_it.pr_section(tried_it)
     return body
 
 
@@ -1625,8 +1627,11 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             return
         if gated.reason:
             return self._piece_failed(job, p, gated.reason)
+        # The builder's proof, its Tried it record among it, kept outside the commit (vap-faqc).
+        evidence.capture_worker(Path(attempt["workspace"]), base.worker_evidence_path(trusted))
         sha = recovery.commit(gated.candidate, f"{base.neutralize(p['title'])} (fleet {job['id']} {p['id']})")
-        base._write_private(base.pr_body_path(trusted), piece_pr_body(job, p, gated.consumed or ""))
+        base._write_private(base.pr_body_path(trusted), piece_pr_body(
+            job, p, gated.consumed or "", try_it.read(base.worker_evidence_path(trusted))))
         # failures now counts this round's failed reviewers.
         self.store.update_piece(job["id"], p["id"], state="reviewing", commit_sha=sha, checkout=str(trusted),
                                 failures=0, note="")
@@ -1794,7 +1799,9 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                                                             team_tools=self.team_tools,
                                                             builder_unread=self.store.unread_messages(
                                                                 job["id"], "builder", p["id"]),
-                                                            contracts=contracts["prompt"])
+                                                            contracts=contracts["prompt"],
+                                                            tried_it=try_it.read(base.worker_evidence_path(
+                                                                p["checkout"])) if p["checkout"] else "")
                           + self._spec_hint(job, p["repo"]))
         if attempt_id is None:
             if problem == capacity_gate.LOCAL_SLOT_WAIT:

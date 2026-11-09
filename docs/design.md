@@ -120,6 +120,11 @@ change is user-reachable is the reviewer's call, made from the diff. A
 `changes` verdict buys the usual single repair, and that repair prompt carries
 the same try-it step.
 
+Team runs do the same (vap-faqc). After a builder stops, the controller copies
+its `.fleet-evidence/` beside the trusted checkout. The piece reviewer gets the
+Tried it record and the same rule, and the piece's pull request quotes the
+record under **Tried it**.
+
 When an issue title or body mentions a tag (for example, `Godot 4`), the
 controller was designed to prepare a clean credential-free checkout beside the
 task and tell the worker where to inspect it. This is currently off: isolated
