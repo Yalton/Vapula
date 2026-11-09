@@ -89,6 +89,37 @@ then links them in the body. Each file is at most 1 MB, the archive at most
 4 MB. The attachment step is idempotent across publication retries by naming
 files from their content hash; a failed upload holds publication for retry.
 
+### Try it before shipping (vap-i59i)
+
+Tests a worker writes run against fakes under `--network none`, so they can
+pass while the program is broken. A fake model that echoes back the outcome it
+was given is one example (Allstotle-4ta). Every worker prompt therefore carries
+a try-it step from `fleet/try_it.py`. This covers direct, bead and goal runs on
+every tier, scanner issue and bead runs, team builders, and both review-repair
+prompts. When the change touches anything a user can reach (a page, route,
+endpoint, screen, command or game scene), the worker starts the program and
+uses the changed path the way a user would. It uses the Playwright MCP tools
+for the web, eyesol8 or `godot --headless` for games and GUIs, and runs the
+commands of a CLI. It records the steps and what happened in
+`.fleet-evidence/tried-it.md`, which starts with `## Tried it`. A change with
+nothing reachable gets one line instead: `Not user-reachable: <why>`.
+
+A repository may set `try_command` in `.fleet.json` to say how its program
+starts, for example `"python -m tally summary examples/sample.csv"` or
+`"npm run dev"`. Without it the worker works this out from README.md, AGENTS.md
+or the code.
+
+The controller keeps `tried-it.md` as a note beside `evidence.md`, so it never
+takes one of the five attachment slots, and quotes it on the pull request under
+**Worker evidence**. The fresh-context publication reviewer gets the record, or
+"(none: the builder left no Tried it record)", together with a rule. It must
+return `changes` when the diff changes something a user can reach and the
+record is missing, falsely claims nothing is reachable, or shows the flow
+failing. It must also flag a test whose fake echoes its input back. Whether a
+change is user-reachable is the reviewer's call, made from the diff. A
+`changes` verdict buys the usual single repair, and that repair prompt carries
+the same try-it step.
+
 When an issue title or body mentions a tag (for example, `Godot 4`), the
 controller was designed to prepare a clean credential-free checkout beside the
 task and tell the worker where to inspect it. This is currently off: isolated

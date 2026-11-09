@@ -328,6 +328,22 @@ class LaunchTests(unittest.TestCase):
             self.eng.step(self.store.thread(tid))
         self.assertEqual(self.store.events(tid), [])
 
+    def test_every_tier_is_told_to_try_what_it_built(self):
+        # vap-i59i: the try-it step is in the prompt text every runtime receives verbatim.
+        from fleet import try_it
+        for provider in ("local", "claude", "codex", "antigravity"):
+            with self.subTest(provider=provider):
+                self.tearDown()
+                self.setUp()  # a fresh store: one run per thread slot
+                self.cap.decide.return_value = (provider, "")
+                tid = self.store.create_direct("local", "o/r", "add a --verbose flag")
+                _, start = self.launch(tid)
+                prompt = start.call_args.args[1]
+                self.assertEqual(start.call_args.args[2], provider)
+                self.assertIn(try_it.NOTE_PATH, prompt)
+                self.assertIn("Playwright MCP", prompt)
+                self.assertIn(try_it.NOT_REACHABLE, prompt)
+
     def test_pending_messages_go_into_the_first_prompt(self):
         tid = self.store.create_direct("local", "o/r", "x")
         self.store.add_message(tid, "also update the README")

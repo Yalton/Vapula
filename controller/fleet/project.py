@@ -318,6 +318,9 @@ DEFAULTS = {
     "e2e_command": None,
     # Walk each finished epic's user journeys before it closes (fleet/journey_walk.py, vap-c6o8).
     "journey_walk": True,
+    # How a worker starts the program to try its change (fleet/try_it.py, vap-i59i).
+    # "" leaves the worker to work it out from README.md or AGENTS.md.
+    "try_command": "",
     # How long that command may run in the verifier. None keeps the fleet-wide
     # FLEET_VERIFY_TIMEOUT (fleet/isolation.py); a slower suite sets 60 to 3600.
     "verify_timeout_seconds": None,
@@ -522,6 +525,9 @@ def config(repo, fetch):
     if not isinstance(merged["journey_walk"], bool):
         print(f"{repo}: {CONFIG_PATH} journey_walk must be true or false; using true")
         merged["journey_walk"] = True
+    if not isinstance(merged["try_command"], str):
+        print(f"{repo}: {CONFIG_PATH} try_command must be a string; ignoring it")
+        merged["try_command"] = ""
     if not isinstance(merged["publication_review"], bool):
         print(f"{repo}: {CONFIG_PATH} publication_review must be true or false; using true")
         merged["publication_review"] = True
