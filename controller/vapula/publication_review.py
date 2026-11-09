@@ -302,8 +302,11 @@ def _contracts_review(workspace, base, head, patch):
 
 
 def prompt(*, intent: str, summary: str, assumptions: str, verification: str,
-           changed: str, patch: str, sha: str, contracts: str = "") -> str:
-    """Give a separate reviewer approved intent, never a builder conversation."""
+           changed: str, patch: str, sha: str, contracts: str = "",
+           tried_it: str | None = None) -> str:
+    """Give a separate reviewer approved intent, never a builder conversation. *tried_it* is the
+    builder's Tried it record (fleet/try_it.py); "" when it left none, None to leave the rule out."""
+    from fleet import try_it
     return ("Review the verified candidate at /workspace in a fresh context. "
             "You may read files but cannot run commands, change source, browse, or see the builder session. "
             "Use the diff below and repository files to assess correctness, security, data integrity, "
@@ -318,6 +321,7 @@ def prompt(*, intent: str, summary: str, assumptions: str, verification: str,
             f"Builder assumptions:\n{assumptions[:4_000] or '(none supplied)'}\n\n"
             f"Controller verification:\n{verification[:2_000]}\n\n"
             + (f"{contracts[:CONTRACTS_LIMIT + 200]}\n\n" if contracts else "")
+            + (f"{try_it.review_section(tried_it)}\n\n" if tried_it is not None else "")
             + f"Changed files:\n{changed[:4_000]}\n\n"
             f"Controller diff excerpt:\n{patch[:DIFF_LIMIT]}")
 

@@ -355,6 +355,14 @@ class IntakeAndPromptTests(unittest.TestCase):
                        bead=bead)
         return start.call_args.args[1]
 
+    def test_issue_and_bead_workers_are_told_to_try_what_they_built(self):
+        from fleet import try_it
+        for issue, bead in (({"number": 4, "title": "t", "body": "b"}, None),
+                            ({"number": None, "bead": "vap-1", "title": "t", "body": "b"}, base.mirror())):
+            prompt = self.spawn(issue, bead)
+            self.assertIn(f"{scan.ISOLATED_WORKDIR}/{try_it.NOTE_PATH}", prompt)
+            self.assertIn("Find how to start the program", prompt)
+
     def test_a_bug_issue_is_told_to_reproduce_first(self):
         prompt = self.spawn({"number": 4, "title": "t", "body": "b", "labels": [{"name": "bug"}]})
         self.assertIn(f"{scan.ISOLATED_WORKDIR}/{bug_outcome.OUTCOME_FILE}", prompt)

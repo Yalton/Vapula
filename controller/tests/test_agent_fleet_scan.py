@@ -10999,6 +10999,24 @@ class ScannerPublicationReviewTests(unittest.TestCase):
             self.assertEqual(scan.advance_publication_review(bead, "token", max_spawn=1), 1)
         self.assertIn("could not read: bad verdict", start.call_args.args[3])
 
+    def test_the_reviewer_is_told_to_reject_a_reachable_change_nobody_tried(self):
+        # vap-i59i: no Tried it record in the worker evidence, so the reviewer sees none and the rule.
+        metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW, "review_state": "pending",
+                    "review_workspace": "/retained/candidate", "review_commit": "verified-head",
+                    "review_contracts_sha": "verified-head",
+                    "worker_evidence_archive": "/nonexistent/candidate.worker-evidence"}
+        bead = {"id": "untried", "status": "in_progress", "metadata": metadata}
+        with patch.object(scan, "_head", return_value="verified-head"), \
+                patch.object(scan.recovery, "changed_files", return_value=["app/routes.py"]), \
+                patch.object(scan.publication_review, "diff", return_value=""), \
+                patch.object(scan, "provider_usage", return_value={}), \
+                patch.object(scan, "_start_publication_worker", return_value=1) as start:
+            scan.advance_publication_review(bead, "token", max_spawn=1)
+        prompt = start.call_args.args[3]
+        self.assertIn("(none: the builder left no Tried it record)", prompt)
+        self.assertIn("Return `changes` when the diff changes something a user can reach", prompt)
+        self.assertIn("echoes its input", prompt)
+
     def test_fallback_review_repair_waits_for_builder_provider(self):
         metadata = {"repo": "o/r", "phase": scan.PHASE_PUBLICATION_REVIEW,
                     "review_state": "repair-running", "review_tier": "antigravity",

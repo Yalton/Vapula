@@ -17,7 +17,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
+from fleet import isolation, launch, project, recovery, settings as fleet_settings, try_it, usage
 from fleet.opencode_config import team_mcp_url
 from vapula import capacity as capacity_gate, engine as base, workflow_lifecycle
 from vapula import (lead, pieces, plan, publication_review, review, spec_uploads, team as team_rules,
@@ -1541,7 +1541,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             prompt=lambda: team_prompts.builder_prompt(
                 request=job["instruction"], piece=p, merged=merged, verify_command=settings["verify_command"],
                 notes=notes, previous_failure=failure, inbox=self.inbox, team_tools=self.team_tools,
-                ci_commands=project.ci_commands(workdir), workspace=workdir)
+                ci_commands=project.ci_commands(workdir), workspace=workdir,
+                try_command=try_it.start_command(settings))
                    + ("\n\nRequired verification repositories are available under .fleet-repos/: "
                       + ", ".join(repo_dir(repo) for repo, _ in verify_repos) if verify_repos else "")
                   + self._spec_hint(job, p["repo"])
