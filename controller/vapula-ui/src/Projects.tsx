@@ -485,6 +485,10 @@ function EpicLane({ epic, beads, agentName, onOpen, onAssign, project, agents, o
     <p className="mb-3 mt-1 text-xs text-slate-400" data-testid="epic-state">
       {runState(epic.state, epic.usage_wait_until)} · {who} · {epic.counts.done}/{epic.counts.total} done
       {epic.counts.needs_owner > 0 && ` · ${epic.counts.needs_owner} waiting on you`}</p>
+    {epic.walk && <p className="-mt-2 mb-3 text-xs text-slate-400" data-testid="epic-walk">
+      {[epic.walk.state === "running" ? "Walking its user journeys now"
+        : epic.walk.state === "owner" ? "Journey walks handed to you" : null, epic.walk.summary]
+        .filter(Boolean).join(" · ")}</p>}
     <BeadGraph beads={beads} onOpen={onOpen} picked={picked?.id ?? null}
       onPick={project ? (b) => setPicking(picking === b.id ? null : b.id) : undefined} canPick={pickable}
       pinnedTo={(b) => { const own = ownPin(b); return own && own !== epic.agent ? agentName(own) : null; }} />

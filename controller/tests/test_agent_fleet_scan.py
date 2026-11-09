@@ -5494,9 +5494,142 @@ class FleetSettingsTests(unittest.TestCase):
         self.assertFalse(self.avatars.exists())
 
 
+class JourneyWalkTests(unittest.TestCase):
+    """vap-c6o8: a finished epic's user journeys are walked before it closes."""
+    SETTINGS = {"integration_branch": "integration", "beads": {"database": "vap"}, "try_command": ""}
+    CHILDREN = [{"id": "vap-m3.1", "title": "Quiz page", "status": "closed"}]
+    HANDLE = {"fleet_walk_container": "fleet-worker-w", "fleet_walk_endpoint": "http://e",
+              "fleet_walk_key": "k", "fleet_walk_conversation": "c", "fleet_walk_runtime": "opencode"}
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        root = Path(self.dir.name)
+        for target, value in (("WALKS_FILE", root / "state" / "walks.json"), ("WORKSPACE_ROOT", root)):
+            patcher = patch.object(scan, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def epic(self, **metadata):
+        return {"id": "vap-m3", "title": "M3: Quizzes", "description": "Take a quiz.", "labels": ["fleet"],
+                "metadata": metadata}
+
+    def advance(self, epic, *, budget=1, status="", result=None, settings=None):
+        workspace = Path(self.dir.name) / "walk"
+        workspace.mkdir(exist_ok=True)
+        if result is not None:
+            (workspace / scan.journey_walk.RESULT_FILE).write_text(json.dumps(result))
+        epic["metadata"].setdefault(scan.journey_walk.WORKSPACE, str(workspace))
+        worker = scan.isolation.Worker("fleet-worker-w", "http://e", "k", "c", "opencode")
+        with patch.object(scan.server_beads, "close_finished_epic") as close, \
+                patch.object(scan.server_beads, "set_metadata") as metadata, \
+                patch.object(scan.server_beads, "note") as note, \
+                patch.object(scan.server_beads, "add_labels") as labels, \
+                patch.object(scan.server_beads, "file_child", side_effect=["vap-b1", "vap-b2"]) as child, \
+                patch.object(scan, "prepare_worker_workspace") as prepare, \
+                patch.object(scan, "start_isolated", return_value=worker) as start, \
+                patch.object(scan, "worker_terminal_status", return_value=status), \
+                patch.object(scan, "stop_and_revoke") as stop, \
+                patch.object(scan.view_registry, "record_alert"), patch("builtins.print"):
+            launched = scan.walk_or_close_epic("o/r", "vap", settings or self.SETTINGS, epic,
+                                               self.CHILDREN, "token", budget)
+        self.calls = {"close": close, "metadata": metadata, "note": note, "labels": labels,
+                      "child": child, "prepare": prepare, "start": start, "stop": stop}
+        return launched
+
+    def written(self):
+        fields = {}
+        for call in self.calls["metadata"].call_args_list:
+            fields.update(call.kwargs)
+        return fields
+
+    def test_a_finished_epic_is_walked_on_its_integration_branch_before_it_closes(self):
+        self.assertEqual(self.advance(self.epic()), 1)
+        self.calls["close"].assert_not_called()
+        self.assertEqual(self.calls["prepare"].call_args.args[1:3], ("o/r", "integration"))
+        prompt, tier = self.calls["start"].call_args.args[1:3]
+        self.assertEqual(tier, "local")
+        self.assertIn("M3: Quizzes", prompt)
+        self.assertIn("vap-m3.1: Quiz page", prompt)
+        self.assertIn(scan.journey_walk.RESULT_FILE, prompt)
+        on_worker = self.calls["start"].call_args.kwargs["on_worker"]
+        with patch.object(scan.server_beads, "set_metadata") as metadata:
+            on_worker("fleet-worker-w")
+        self.assertEqual(metadata.call_args.kwargs[scan.journey_walk.STATE], "running")
+        self.assertIn("fleet-worker-w", scan.walk_containers())  # the reaper leaves it alone
+        self.assertEqual(self.written()["fleet_walk_key"], "k")
+
+    def test_a_walk_waits_for_a_launch_slot_and_the_epic_stays_open(self):
+        self.assertEqual(self.advance(self.epic(), budget=0), 0)
+        self.calls["start"].assert_not_called()
+        self.calls["close"].assert_not_called()
+
+    def test_a_running_walk_keeps_the_epic_open(self):
+        self.assertEqual(self.advance(self.epic(fleet_walk_state="running", **self.HANDLE), status=""), 0)
+        self.calls["close"].assert_not_called()
+        self.calls["start"].assert_not_called()
+        self.calls["stop"].assert_not_called()
+
+    def test_a_clean_walk_closes_the_epic_and_records_the_walk(self):
+        result = {"journeys": [{"name": "take a quiz", "steps": ["open"], "result": "pass", "observed": "ok"}],
+                  "bugs": []}
+        self.advance(self.epic(fleet_walk_state="running", **self.HANDLE), status="FINISHED", result=result)
+        self.calls["close"].assert_called_once_with("vap", ANY, self.CHILDREN)
+        self.assertIn("Journey walk 1: clean, 1 of 1 journeys passed.", self.calls["note"].call_args.args[2])
+        self.assertIn("- take a quiz: pass (ok)", self.calls["note"].call_args.args[2])
+        self.assertEqual(self.written()[scan.journey_walk.SUMMARY], "Journey walk 1: clean, 1 of 1 journeys passed.")
+        self.calls["stop"].assert_called_once()
+
+    def test_a_walk_that_finds_bugs_files_them_under_the_epic_and_keeps_it_open(self):
+        result = {"journeys": [{"name": "take a quiz", "steps": ["open"], "result": "fail", "observed": "500"}],
+                  "bugs": [{"title": "Quiz fails for every probe", "body": "Open a quiz: it errors."}]}
+        self.advance(self.epic(fleet_walk_state="running", **self.HANDLE), status="FINISHED", result=result)
+        self.calls["close"].assert_not_called()
+        args, kwargs = self.calls["child"].call_args
+        self.assertEqual(args[:3], ("vap", "vap-m3", "Quiz fails for every probe"))
+        self.assertEqual((kwargs["labels"], kwargs["ref"]), (["bug", "fleet"], "fleet-walk:vap-m3:1:0"))
+        self.assertEqual(self.written()[scan.journey_walk.ROUND], "1")
+        self.assertEqual(self.written()[scan.journey_walk.STATE], "")
+        self.calls["labels"].assert_not_called()
+
+    def test_the_epic_goes_to_the_owner_when_the_last_round_still_finds_bugs(self):
+        result = {"journeys": [], "bugs": [{"title": "Still broken", "body": ""}]}
+        self.advance(self.epic(fleet_walk_state="running", fleet_walk_round="2", **self.HANDLE),
+                     status="FINISHED", result=result)
+        self.calls["close"].assert_not_called()
+        self.calls["labels"].assert_called_once_with("vap", "vap-m3", ["human"])
+        self.assertEqual(self.written()[scan.journey_walk.STATE], "owner")
+
+    def test_walks_without_a_usable_result_are_retried_then_go_to_the_owner(self):
+        self.advance(self.epic(fleet_walk_state="running", **self.HANDLE), status="FINISHED")
+        self.calls["labels"].assert_not_called()
+        self.assertEqual(self.written()[scan.journey_walk.RETRIES], "1")
+        self.advance(self.epic(fleet_walk_state="running", fleet_walk_retries="1", **self.HANDLE),
+                     status="FAILED")
+        self.calls["labels"].assert_called_once_with("vap", "vap-m3", ["human"])
+        self.calls["close"].assert_not_called()
+
+    def test_a_repository_may_turn_the_walk_off(self):
+        self.assertEqual(self.advance(self.epic(), settings={**self.SETTINGS, "journey_walk": False}), 0)
+        self.calls["close"].assert_called_once()
+        self.calls["start"].assert_not_called()
+
+    def test_the_orphan_reaper_leaves_a_walk_worker_running(self):
+        scan._record_walk("fleet-worker-w", "vap", "vap-m3")
+        with patch.object(scan.isolation, "reap_stale_verifiers", return_value=[]), \
+                patch("fleet.antigravity.sweep", return_value=[]), \
+                patch("fleet.opencode_docker.reconcile_unconfirmed", return_value=[]), \
+                patch.object(scan.isolation, "running_workers", return_value={"fleet-worker-w"}), \
+                patch.object(scan.beads, "list_all", return_value=[]), \
+                patch.object(scan, "stop_and_revoke") as stop, patch("builtins.print"):
+            scan.reap_orphan_workers()
+        stop.assert_not_called()
+
+
 class BeadIntakeTests(unittest.TestCase):
+    # These tests are about intake and the epic close; JourneyWalkTests cover the walk before it.
     SETTINGS = {"ladder": ["local", "frontier"], "integration_branch": "integration",
-                "beads": {"database": "vap"}}
+                "beads": {"database": "vap"}, "journey_walk": False}
     CLAIMED = {"id": "vap-1", "title": "Add X", "description": "Do X.", "labels": ["size:l"],
                "assignee": "fleet"}
 

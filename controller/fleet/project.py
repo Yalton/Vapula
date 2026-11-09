@@ -316,6 +316,8 @@ DEFAULTS = {
     "verify_command": "python -m unittest discover -s tests -v",
     # An optional product-level check after the normal suite passes.
     "e2e_command": None,
+    # Walk each finished epic's user journeys before it closes (fleet/journey_walk.py, vap-c6o8).
+    "journey_walk": True,
     # How long that command may run in the verifier. None keeps the fleet-wide
     # FLEET_VERIFY_TIMEOUT (fleet/isolation.py); a slower suite sets 60 to 3600.
     "verify_timeout_seconds": None,
@@ -517,6 +519,9 @@ def config(repo, fetch):
         merged["e2e_command"] = None
     merged["e2e_timeout_seconds"] = _verify_timeout(repo, merged["e2e_timeout_seconds"],
                                                      "e2e_timeout_seconds")
+    if not isinstance(merged["journey_walk"], bool):
+        print(f"{repo}: {CONFIG_PATH} journey_walk must be true or false; using true")
+        merged["journey_walk"] = True
     if not isinstance(merged["publication_review"], bool):
         print(f"{repo}: {CONFIG_PATH} publication_review must be true or false; using true")
         merged["publication_review"] = True

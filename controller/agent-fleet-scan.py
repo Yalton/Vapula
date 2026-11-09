@@ -46,6 +46,7 @@ from pathlib import Path
 from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 from fleet import bug_outcome
+from fleet import journey_walk
 from fleet import ci_logs
 from vapula import capacity, publication_review, review, worker_events
 from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
@@ -4384,7 +4385,7 @@ def reap_orphan_workers(dry_run=False):
     except Exception as exc:  # noqa: BLE001 - ownership unknown: stop nothing
         print(f"  could not list beads to find orphan workers ({exc})", file=sys.stderr)
         return
-    owned, former = set(), {}
+    owned, former = set(walk_containers()), {}
     for bead in all_beads:
         name = (bead.get("metadata") or {}).get("worker_container")
         if not name:
@@ -5950,15 +5951,162 @@ def attached(repo, database, token):
     return True
 
 
-def close_finished_epics(enrolled, token):
-    """Close each fleet epic whose children have all closed (vap-0kjv).
+# Walk workers own no queue bead, so the orphan reaper is told about them here (vap-c6o8).
+WALKS_FILE = STATE_DIR / "journey-walks.json"
+
+
+def walk_containers():
+    """{container: [database, epic id]} of journey walks this scanner started and has not ended."""
+    try:
+        data = json.loads(WALKS_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _record_walk(name, database=None, epic_id=None):
+    walks = walk_containers()
+    if database is None:
+        walks.pop(name, None)
+    else:
+        walks[name] = [database, epic_id]
+    WALKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = WALKS_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(walks))
+    temporary.replace(WALKS_FILE)
+
+
+def walk_workspace(repo, epic_id, round_):
+    return WORKSPACE_ROOT / f"{repo.replace('/', '-')}-walk-{epic_id}-{round_}"
+
+
+def _walk_owner(repo, database, epic, why):
+    """Hand *epic* to the owner: the human label keeps finished_epics from closing it."""
+    server_beads.add_labels(database, epic["id"], [server_beads.HUMAN_LABEL])
+    server_beads.set_metadata(database, epic["id"], **{journey_walk.STATE: journey_walk.OWNER})
+    server_beads.note(database, epic["id"], f"Fleet handed this epic to the owner: {why}")
+    view_registry.record_alert(f"{repo} {epic['id']}: epic handed to the owner: {why}")
+    print(f"  {repo} {epic['id']}: epic handed to the owner ({why})")
+
+
+def _walk_ended(repo, database, epic, children, metadata, worker, status):
+    """Read a finished walk and act on it: close, file bugs, retry, or hand to the owner."""
+    stop_and_revoke(None, worker, status=status)
+    _record_walk(worker.container)
+    round_ = int(metadata.get(journey_walk.ROUND) or 0) + 1
+    raw = journey_walk.read_result(metadata.get(journey_walk.WORKSPACE) or "")
+    outcome, journeys, bugs, problem = journey_walk.judge(raw)
+    if status != "FINISHED" and outcome == journey_walk.INVALID:
+        problem = f"the walker ended with {status}"
+    cleared = {f"fleet_walk_{name}": "" for name in journey_walk.WORKER_FIELDS}
+    if outcome == journey_walk.INVALID:
+        retries = int(metadata.get(journey_walk.RETRIES) or 0) + 1
+        server_beads.note(database, epic["id"], journey_walk.note(outcome, [], [], round_, problem))
+        server_beads.set_metadata(database, epic["id"], **cleared, **{
+            journey_walk.STATE: "", journey_walk.RETRIES: str(retries),
+            journey_walk.SUMMARY: f"Journey walk {round_}: no usable result ({problem[:200]})."})
+        if retries >= journey_walk.WALK_RETRIES:
+            _walk_owner(repo, database, epic, f"{retries} journey walks left no usable result ({problem})")
+        else:
+            print(f"  {repo} {epic['id']}: journey walk left no usable result ({problem}); walking again")
+        return
+    if outcome == journey_walk.CLEAN:
+        server_beads.note(database, epic["id"], journey_walk.note(outcome, journeys, bugs, round_))
+        server_beads.set_metadata(database, epic["id"], **cleared, **{
+            journey_walk.STATE: "", journey_walk.RETRIES: "",
+            journey_walk.SUMMARY: journey_walk.summary(outcome, journeys, bugs, round_)})
+        server_beads.close_finished_epic(database, epic, children)
+        print(f"  {repo} {epic['id']}: journey walk clean; closed the epic, all {len(children)} children are closed")
+        return
+    filed = []
+    for index, bug in enumerate(bugs):
+        bead_id = server_beads.file_child(
+            database, epic["id"], bug["title"],
+            f"{bug['body']}\n\nFound by the journey walk of {epic['id']}, round {round_}.".strip(),
+            labels=["bug", "fleet"], ref=journey_walk.bug_ref(epic["id"], round_, index))
+        filed.append(bead_id or "")
+    server_beads.note(database, epic["id"], journey_walk.note(outcome, journeys, bugs, round_, filed=filed))
+    server_beads.set_metadata(database, epic["id"], **cleared, **{
+        journey_walk.STATE: "", journey_walk.ROUND: str(round_), journey_walk.RETRIES: "",
+        journey_walk.SUMMARY: journey_walk.summary(outcome, journeys, bugs, round_)})
+    print(f"  {repo} {epic['id']}: journey walk {round_} filed {len(bugs)} bug(s) under the epic")
+    if round_ >= journey_walk.WALK_ROUNDS:
+        _walk_owner(repo, database, epic, f"{round_} journey walks still found bugs; the last ones are "
+                    "filed under it")
+
+
+def _start_walk(repo, database, epic, children, settings, token):
+    """Launch the walk of *epic* on the integration branch; 1 when a worker started."""
+    metadata = epic.get("metadata") or {}
+    round_ = int(metadata.get(journey_walk.ROUND) or 0) + 1
+    workspace = walk_workspace(repo, epic["id"], f"{round_}-{metadata.get(journey_walk.RETRIES) or 0}")
+    if workspace.exists():
+        shutil.rmtree(workspace)
+    prepare_worker_workspace(str(workspace), repo, settings["integration_branch"], "", token)
+    previous = [child.get("title", "") for child in children
+                if any(ref == (child.get("external_ref") or "") for ref in
+                       (journey_walk.bug_ref(epic["id"], round_ - 1, n) for n in range(journey_walk.MAX_BUGS)))]
+    text = journey_walk.prompt(repo=repo, epic=epic, children=children,
+                               try_command=(settings.get("try_command") or ""), previous=previous)
+
+    def on_worker(name):
+        _record_walk(name, database, epic["id"])
+        server_beads.set_metadata(database, epic["id"], **{
+            journey_walk.STATE: journey_walk.RUNNING, journey_walk.WORKSPACE: str(workspace),
+            "fleet_walk_container": name})
+
+    worker = start_isolated(str(workspace), text, "local", settings, on_worker=on_worker,
+                            gitea_token=token, view={"repo": repo, "issue": None,
+                                                     "title": f"Journey walk: {epic.get('title', '')}",
+                                                     "bead": epic["id"], "source_bead": epic["id"],
+                                                     "attempt": "journey-walk"})
+    server_beads.set_metadata(database, epic["id"], **{
+        f"fleet_walk_{name}": value for name, value in zip(
+            journey_walk.WORKER_FIELDS,
+            (worker.container, worker.endpoint, worker.key, worker.conversation, worker.runtime))})
+    print(f"  {repo} {epic['id']}: all children closed; started journey walk {round_}")
+    return 1
+
+
+def walk_or_close_epic(repo, database, settings, epic, children, token, budget):
+    """Advance one finished epic: close it, or walk its journeys first (vap-c6o8). 1 if a walk launched."""
+    if not settings.get("journey_walk", True):
+        server_beads.close_finished_epic(database, epic, children)
+        print(f"  {repo} {epic['id']}: closed the epic, all {len(children)} children are closed")
+        return 0
+    metadata = epic.get("metadata") or {}
+    if metadata.get(journey_walk.STATE) == journey_walk.RUNNING:
+        fields = journey_walk.worker_fields(metadata)
+        if fields is None:  # a launch that died between docker run and recording its handle
+            name = metadata.get("fleet_walk_container")
+            if name:
+                stop_and_revoke(None, launched_container(name))
+                _record_walk(name)
+            server_beads.set_metadata(database, epic["id"], **{journey_walk.STATE: "",
+                                                               "fleet_walk_container": ""})
+            return 0
+        worker = isolation.Worker(*fields)
+        status = worker_terminal_status(worker)
+        if status:
+            _walk_ended(repo, database, epic, children, metadata, worker, status)
+        return 0
+    if budget <= 0:
+        return 0
+    return _start_walk(repo, database, epic, children, settings, token)
+
+
+def close_finished_epics(enrolled, token, budget=0):
+    """Close each fleet epic whose children have all closed (vap-0kjv), once a walk
+    of its user journeys comes back clean (vap-c6o8); return the walks launched.
 
     Nothing else closes an epic, and an open epic that blocks the next one
     holds all of its work: bd ready keeps the children of a blocked epic
     blocked. Runs before the claim loop, so the work it frees is claimed in
-    the same scan. A failure is reported and retried next scan.
+    the same scan. A failure is reported and retried next scan. A repository
+    whose .fleet.json sets "journey_walk": false closes its epics unwalked.
     """
-    for repo, database, _ in enrolled:
+    launched = 0
+    for repo, database, settings in enrolled:
         try:
             finished = server_beads.finished_epics(database)
         except Exception as exc:  # noqa: BLE001 - one repo must not stop intake
@@ -5966,12 +6114,14 @@ def close_finished_epics(enrolled, token):
             continue
         for epic, children in finished:
             try:
-                server_beads.close_finished_epic(database, epic, children)
+                launched += walk_or_close_epic(repo, database, settings, epic, children, token,
+                                               budget - launched)
+            except ScanTimeout:
+                raise
             except Exception as exc:  # noqa: BLE001 - next epic, next scan
                 print(f"  {repo} {epic['id']}: closing the finished epic failed ({one_line(exc, token)})",
                       file=sys.stderr)
-                continue
-            print(f"  {repo} {epic['id']}: closed the epic, all {len(children)} children are closed")
+    return launched
 
 
 def intake_repo_beads(repos, token, budget, used):
@@ -6008,7 +6158,7 @@ def intake_repo_beads(repos, token, budget, used):
     enrolled = [entry for entry in enrolled if attached(*entry[:2], token)]
     databases = {database for _, database, _ in enrolled}
     wake_waiting_beads(databases)
-    close_finished_epics(enrolled, token)
+    budget -= close_finished_epics(enrolled, token, budget)
     missing = set(tiers_without_agent())
     blocked = set(usage.unavailable_tiers(used)) | missing
     index = beads.index_by_external_ref()
