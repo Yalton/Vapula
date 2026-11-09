@@ -2597,6 +2597,93 @@ class TrackedReposTests(unittest.TestCase):
         self.assertEqual(scan.VAPULA_ORG, os.environ.get("VAPULA_ORG", "fleet"))
 
 
+class ArchivedRepoTests(unittest.TestCase):
+    """vap-nu7j: an archived repository is read-only, so the scan never works it."""
+
+    def test_an_archived_repo_is_not_tracked_and_is_reported(self):
+        listing = [{"full_name": "Archive/old", "archived": True, "permissions": {"push": True}},
+                   {"full_name": "owner/live", "archived": False, "permissions": {"push": True}}]
+        archived = []
+        with patch.object(scan, "gitea", return_value=listing):
+            self.assertEqual(scan.tracked_repos("t", archived), ["owner/live"])
+        self.assertEqual(archived, ["Archive/old"])
+        with patch.object(scan, "gitea", return_value=listing):
+            self.assertEqual(scan.tracked_repos("t"), ["owner/live"])
+
+    ROWS = [
+        {"id": "q-1", "status": "open", "labels": ["agent"], "metadata": {"repo": "Archive/old"}},
+        {"id": "q-2", "status": "in_progress", "labels": [], "metadata": {"repo": "Archive/old"}},
+        {"id": "q-3", "status": "closed", "labels": [], "metadata": {"repo": "Archive/old"}},
+        {"id": "q-4", "status": "open", "labels": [], "metadata": {"repo": "owner/live"}},
+    ]
+
+    def hold(self, rows, tracked, archived, lookup=None, dry_run=False):
+        gitea = MagicMock(side_effect=lookup or (lambda path, token: {}))
+        with patch.object(scan.beads, "list_all", return_value=rows), \
+                patch.object(scan.beads, "add_label") as add, \
+                patch.object(scan.beads, "remove_label") as remove, \
+                patch.object(scan, "gitea", gitea), \
+                patch("builtins.print") as printed:
+            result = scan.hold_archived_repo_beads(tracked, archived, "t", dry_run)
+        lines = [" ".join(map(str, c.args)) for c in printed.call_args_list]
+        return result, add, remove, gitea, lines
+
+    def test_open_beads_of_an_archived_repo_are_held_and_the_skip_is_logged(self):
+        result, add, remove, gitea, lines = self.hold(self.ROWS, ["owner/live"], ["Archive/old"])
+        self.assertEqual(result, {"Archive/old"})
+        add.assert_called_once_with("q-1", scan.ARCHIVED_REPO_LABEL)  # claimed and closed beads left alone
+        remove.assert_not_called()
+        gitea.assert_not_called()  # the listing already said so
+        self.assertIn("skipping archived repo Archive/old: read-only on Gitea, no workers launched; "
+                      "1 open bead(s) held", lines)
+
+    def test_a_bead_naming_the_repo_before_its_transfer_is_held(self):
+        rows = [{"id": "q-1", "status": "open", "labels": [], "metadata": {"repo": "yalt/old"}}]
+        lookup = lambda path, token: {"full_name": "Archive/old", "archived": path == "/repos/yalt/old"}
+        result, add, _, gitea, _ = self.hold(rows, ["owner/live"], ["Archive/old"], lookup)
+        self.assertEqual(result, {"Archive/old", "yalt/old"})
+        gitea.assert_called_once_with("/repos/yalt/old", "t")
+        add.assert_called_once_with("q-1", scan.ARCHIVED_REPO_LABEL)
+
+    def test_a_failed_lookup_holds_nothing(self):
+        rows = [{"id": "q-1", "status": "open", "labels": [], "metadata": {"repo": "yalt/gone"}}]
+
+        def lookup(path, token):
+            raise RuntimeError("Gitea 500")
+        with patch("sys.stderr"):
+            result, add, _, _, _ = self.hold(rows, [], [], lookup)
+        self.assertEqual(result, set())
+        add.assert_not_called()
+
+    def test_an_unarchived_repo_has_its_beads_released(self):
+        rows = [{"id": "q-1", "status": "open", "labels": [scan.ARCHIVED_REPO_LABEL],
+                 "metadata": {"repo": "owner/live"}}]
+        _, add, remove, _, _ = self.hold(rows, ["owner/live"], [])
+        add.assert_not_called()
+        remove.assert_called_once_with("q-1", scan.ARCHIVED_REPO_LABEL)
+
+    def test_a_dry_run_changes_no_labels(self):
+        _, add, remove, _, lines = self.hold(self.ROWS, ["owner/live"], ["Archive/old"], dry_run=True)
+        add.assert_not_called()
+        remove.assert_not_called()
+        self.assertTrue(any("skipping archived repo Archive/old" in line for line in lines))
+
+    def test_dispatch_never_claims_a_held_bead(self):
+        claims = []
+        with patch.object(scan, "provider_usage", return_value={}), \
+                patch.object(scan, "tiers_without_agent", return_value=[]), \
+                patch.object(scan, "refuse_unmergeable_work"), \
+                patch.object(scan, "prepare_choice_forks"), \
+                patch.object(scan, "gate_maintenance_concurrency", return_value=set()), \
+                patch.object(scan.beads, "ready", return_value=[]), \
+                patch.object(scan.beads, "ready_claim", side_effect=lambda **kw: claims.append(kw)), \
+                patch("builtins.print"):
+            scan.dispatch("t", "bot", 1, False, {})
+        self.assertTrue(claims)
+        for kw in claims:
+            self.assertIn(scan.ARCHIVED_REPO_LABEL, kw["exclude_labels"])
+
+
 class FakeOwnerGitea:
     """The owner's Gitea for grant_bot_access: repos, collaborators, and the calls made."""
 
@@ -2800,7 +2887,7 @@ class BotAccessGrantTests(unittest.TestCase):
             order.append("grant")
             return real(bot, dry_run)
 
-        def tracked(token):
+        def tracked(token, archived=None):
             order.append("tracked")
             raise RuntimeError("stop here")
 
