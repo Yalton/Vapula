@@ -458,21 +458,28 @@ def prepare_worker_workspace(workdir, repo, branch, bot, token, base=None):
     return recovery.prepare(workdir, repo_url(repo), branch, token=token, source=base)
 
 
-def tracked_repos(token):
+def tracked_repos(token, archived=None):
     """Every repository the bot can push to. Write access *is* the fleet's repo
     set: give the bot write on a repo and it is tracked; remove it and it is
     not. Read-only access only puts a repo in the Gitea catalog workers search
     for reusable code (catalog/server.py); the scanner never works it. The
-    Vapula's org is the exception: it is skipped by name."""
+    Vapula's org is the exception: it is skipped by name. An archived
+    repository is read-only whatever the bot's role, so it is never tracked
+    (vap-nu7j); its name is appended to *archived* when a list is given."""
     repos, page = [], 1
     while True:
         batch = gitea(f"/user/repos?limit=50&page={page}", token)
         if not batch:
             break
-        repos.extend(r["full_name"] for r in batch
-                     if (r.get("permissions") or {}).get("push")
-                     and not r.get("empty")
-                     and r["full_name"].split("/", 1)[0].lower() != VAPULA_ORG.lower())
+        for r in batch:
+            if (not (r.get("permissions") or {}).get("push") or r.get("empty")
+                    or r["full_name"].split("/", 1)[0].lower() == VAPULA_ORG.lower()):
+                continue
+            if r.get("archived"):
+                if archived is not None:
+                    archived.append(r["full_name"])
+                continue
+            repos.append(r["full_name"])
         if len(batch) < 50:
             break
         page += 1
@@ -4964,7 +4971,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     exclude = (blocked + gated_overrides(used) + avoid_excludes(used, _frontier_agents())
                + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL,
                   sync.WAITING_LABEL, sync.EDITED_LABEL, MAINTENANCE_WAIT_LABEL, TEAM_MIRROR_LABEL,
-                  USAGE_WAIT_LABEL, HELD_MIRROR_LABEL, HOLD_UNKNOWN_LABEL])
+                  USAGE_WAIT_LABEL, HELD_MIRROR_LABEL, HOLD_UNKNOWN_LABEL, ARCHIVED_REPO_LABEL])
     # A tier no default ticket agent takes is excluded above, but a bead pinned
     # to its own agent never needs one (vap-hfi5): once the ordinary claims run
     # dry, pinned beads are claimed again without those tiers' excludes.
@@ -9146,6 +9153,47 @@ def ci_failure_log(repo, failed, token):
             "locally: run the repository's own test command and the failing checks' steps."), fields
 
 
+# On the open queue beads of an archived Gitea repository (vap-nu7j): dispatch never
+# claims them, since no worker could push. Taken off again if the repository is
+# unarchived. Claimed and closed beads are left as they are.
+ARCHIVED_REPO_LABEL = "fleet:repo-archived"
+
+
+def hold_archived_repo_beads(tracked, archived, token, dry_run=False):
+    """Hold the open queue beads of archived repositories; return those repositories.
+
+    *archived* comes from the tracked-repos listing. A bead can still name a
+    repository by the name it had before a transfer (yalt/X moved to Archive/X):
+    such a name is not in the listing, so each untracked repository with open
+    beads is looked up once, and Gitea follows the rename. A lookup that fails
+    holds nothing: the beads are left as they were and the next scan asks again.
+    """
+    rows = beads.list_all()
+    archived, tracked = set(archived), set(tracked)
+    open_repos = {(row.get("metadata") or {}).get("repo") for row in rows if row.get("status") == "open"}
+    for repo in sorted(name for name in open_repos - tracked - archived if name):
+        try:
+            if (gitea(f"/repos/{repo}", token) or {}).get("archived"):
+                archived.add(repo)
+        except Exception as exc:  # noqa: BLE001 - this repository only; its beads stay as they were
+            print(f"  {repo}: could not check whether it is archived ({one_line(exc, token)})", file=sys.stderr)
+    held = {}
+    for row in rows:
+        repo = (row.get("metadata") or {}).get("repo")
+        labels = row.get("labels") or []
+        if row.get("status") == "open" and repo in archived:
+            held[repo] = held.get(repo, 0) + 1
+            if ARCHIVED_REPO_LABEL not in labels and not dry_run:
+                beads.add_label(row["id"], ARCHIVED_REPO_LABEL)
+        elif ARCHIVED_REPO_LABEL in labels and repo not in archived and not dry_run:
+            beads.remove_label(row["id"], ARCHIVED_REPO_LABEL)
+    for repo in sorted(archived):
+        count = held.get(repo, 0)
+        print(f"skipping archived repo {repo}: read-only on Gitea, no workers launched"
+              + (f"; {count} open bead(s) held" if count else ""))
+    return archived
+
+
 def enrolled_repos():
     """Repositories with outstanding queued work.
 
@@ -10434,8 +10482,15 @@ def _main():
         phase("bot-access")
         grant_bot_access(bot, args.dry_run)
     phase("tracked-repos")
-    repos = tracked_repos(token)
+    archived = []
+    repos = tracked_repos(token, archived)
     print(f"bot {bot} tracks {len(repos)} repo(s): {', '.join(repos)}")
+    try:
+        hold_archived_repo_beads(repos, archived, token, args.dry_run)
+    except ScanTimeout:
+        raise
+    except Exception as exc:  # noqa: BLE001 - dispatch still skips beads already held
+        print(f"archived-repo check failed ({one_line(exc, token)})", file=sys.stderr)
     if not full:
         # A light pass (vap-emhw.3): only where fleet work is under way. New issues, owner
         # choices and maintenance discovery wait for the next full sweep.

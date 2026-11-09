@@ -556,6 +556,18 @@ What it does:
   45 s budget for the whole step, checked between calls. Anything left over
   is picked up by the next scan.
 
+**Archived repositories are skipped** (vap-nu7j). An archived repository is
+read-only whatever access the bot has, so no worker could push to it. Every
+scan, full or light, leaves such a repository out of its tracked set: no issues
+are synced and no repo beads are claimed there. Its open queue beads are given
+the `fleet:repo-archived` label, which dispatch never claims. A bead can name
+the repository by the name it had before a transfer, for example
+`yalt/MassTranscribeGradio` after the move to `Archive/`. So the scan looks up
+each untracked repository that still has open beads, and Gitea follows the
+rename. Each skip is logged as `skipping archived repo <repo>: …`. Beads already
+claimed, and closed beads, are left as they are. If the repository is
+unarchived, the label is taken off by the next scan.
+
 A missing, empty or unreadable token, or one Gitea refuses (401/403, which
 includes a token without `write:repository`), alerts once in Vapula's alerts
 (`Bot access grants skipped: ...`) and the scan carries on. The last problem
