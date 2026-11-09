@@ -202,6 +202,16 @@ class RepoViewTests(unittest.TestCase):
         self.assertTrue(view["complete"])
         self.assertEqual(view["state"], "finished")
 
+    def test_an_epic_shows_its_journey_walk(self):
+        # vap-c6o8: the children merged; the epic stays open while its journeys are walked.
+        rows = [bead("w-1", kind="epic", metadata={"fleet_walk_state": "running",
+                                                   "fleet_walk_summary": "Journey walk 1: 0 of 1 journeys passed; 1 bug filed."}),
+                bead("w-1.1", parent="w-1", status="closed"), bead("w-2", kind="epic"), bead("w-2.1", parent="w-2")]
+        epics = by_id(projects.repo_view(rows)["epics"])
+        self.assertEqual(epics["w-1"]["walk"], {"state": "running",
+                                                "summary": "Journey walk 1: 0 of 1 journeys passed; 1 bug filed."})
+        self.assertIsNone(epics["w-2"]["walk"])
+
     def test_open_and_finished_epics_side_by_side(self):
         rows = [bead("m-1", kind="epic"), bead("m-1.1", parent="m-1"),
                 bead("m-1.2", parent="m-1", status="closed"),

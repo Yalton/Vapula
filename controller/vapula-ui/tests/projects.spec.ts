@@ -14,7 +14,8 @@ const running = bead("w-1.2", "in-progress", { depends_on: ["w-1.1"], live: true
 const VIEW = {
   state: "running", usage_wait_until: null, agents: ["claude"],
   epics: [{ id: "w-1", title: "Parser", priority: 1, agent: "claude", team: null, state: "running", usage_wait_until: null,
-    agents: ["claude"], counts: { total: 3, done: 1, in_progress: 1, needs_owner: 1 } }],
+    agents: ["claude"], counts: { total: 3, done: 1, in_progress: 1, needs_owner: 1 },
+    walk: { state: null, summary: "Journey walk 1: 0 of 1 journeys passed; 1 bug filed." } }],
   beads: [{ ...bead("w-1", "epic"), issue_type: "epic", parent: null }, assumed, running, asked],
   needs_owner: [asked], assumptions: [assumed],
 };
@@ -43,6 +44,7 @@ test("a repository's epics show as a bead graph with what waits on the owner", a
   expect(asks[0]).toBe("yalt/watchtower");
   const lane = page.getByTestId("epic-lane");
   await expect(lane.getByTestId("epic-state")).toContainText("1/3 done · 1 waiting on you");
+  await expect(lane.getByTestId("epic-walk")).toHaveText("Journey walk 1: 0 of 1 journeys passed; 1 bug filed.");
   await expect(lane.getByTestId("bead-node")).toHaveCount(3);  // the epic is the lane, not a box
   await expect(lane.locator('[data-bead-id="w-1.3"]')).toHaveAttribute("data-state", "needs-owner");
   await expect(lane.getByTestId("bead-edge")).toHaveCount(2);

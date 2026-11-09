@@ -316,6 +316,8 @@ DEFAULTS = {
     "verify_command": "python -m unittest discover -s tests -v",
     # An optional product-level check after the normal suite passes.
     "e2e_command": None,
+    # Walk each finished epic's user journeys before it closes (fleet/journey_walk.py, vap-c6o8).
+    "journey_walk": True,
     # How a worker starts the program to try its change (fleet/try_it.py, vap-i59i).
     # "" leaves the worker to work it out from README.md or AGENTS.md.
     "try_command": "",
@@ -520,6 +522,9 @@ def config(repo, fetch):
         merged["e2e_command"] = None
     merged["e2e_timeout_seconds"] = _verify_timeout(repo, merged["e2e_timeout_seconds"],
                                                      "e2e_timeout_seconds")
+    if not isinstance(merged["journey_walk"], bool):
+        print(f"{repo}: {CONFIG_PATH} journey_walk must be true or false; using true")
+        merged["journey_walk"] = True
     if not isinstance(merged["try_command"], str):
         print(f"{repo}: {CONFIG_PATH} try_command must be a string; ignoring it")
         merged["try_command"] = ""
