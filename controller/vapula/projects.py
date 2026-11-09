@@ -426,12 +426,17 @@ def _lane(top, members, by_id, chains, tickets):
     state, wait = _epic_state(lane)
     work = [item for item in lane if item["issue_type"] != "epic"]
     head = by_id[top]
+    head_meta = head.get("metadata") if isinstance(head.get("metadata"), dict) else {}
     return lane, {"id": top, "title": head.get("title") or "", "priority": head.get("priority"),
                   "closed": not is_open(top), "closed_at": head.get("closed_at") if not is_open(top) else None,
                   "close_reason": (head.get("close_reason") or None) if not is_open(top) else None,
                   "agent": lane[0]["agent"], "team": lane[0]["team"],
                   "state": state, "usage_wait_until": wait,
                   "agents": sorted({item["agent"] for item in lane if item["agent"]}),
+                  # The journey walk before the epic closes (fleet/journey_walk.py, vap-c6o8).
+                  "walk": ({"state": str(head_meta.get("fleet_walk_state") or "") or None,
+                            "summary": str(head_meta.get("fleet_walk_summary") or "") or None}
+                           if head_meta.get("fleet_walk_state") or head_meta.get("fleet_walk_summary") else None),
                   "counts": {"total": len(work),
                              "done": sum(item["state"] == "done" for item in work),
                              "in_progress": sum(item["state"] in ("in-progress", "between-runs", "usage-wait") for item in work),

@@ -65,6 +65,8 @@ export type ProjectEpic = {
   /** For a closed epic: when, and bd's close reason (often "Merged in PR #N"). */
   closed_at?: string | null; close_reason?: string | null;
   state: ProjectRunState; usage_wait_until: string | null; agents: string[];
+  /** The journey walk run before the epic closes: "running", "owner" or none, and the last walk's outcome. */
+  walk?: { state: string | null; summary: string | null } | null;
   counts: { total: number; done: number; in_progress: number; needs_owner: number };
 };
 export type ProjectView = {
