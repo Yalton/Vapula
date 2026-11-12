@@ -1196,6 +1196,23 @@ class Store:
             db.execute("UPDATE projects SET plan_kept_json = ?, plan_pending = CASE WHEN ? THEN plan_pending ELSE 0 END "
                        "WHERE id = ?", (json.dumps(kept), int(bool(kept)), project_id))
 
+    @staticmethod
+    def _project_lifecycle_stage(row):
+        state = row["state"]
+        if state == "released":
+            return "released"
+        if row.get("accepted_at"):
+            return "accepted"
+        if state == "idea":
+            return "idea"
+        if state == "planning":
+            return "needs_clarification"
+        if state in ("creating", "awaiting-approval"):
+            return "ready_for_approval"
+        if state == "releasing":
+            return "releasing"
+        return "working"
+
     def _project_rows(self, where, args):
         rows = self._rows(f"SELECT * FROM projects {where} ORDER BY created_at DESC, rowid DESC", args)
         if not rows:
@@ -1211,6 +1228,7 @@ class Store:
         return [{"id": row["id"], "repo": row["repo"], "database": row["database_name"],
                  "epics": epics.get(row["id"], []), "agent": row["agent"], "past_gate": row["past_gate"],
                  "needs_approval": bool(row["needs_approval"]), "source": row["source"], "state": row["state"],
+                 "lifecycle_stage": self._project_lifecycle_stage(row),
                  "labels": row["labels"], "labels_failed": json.loads(row["labels_failed_json"] or "[]"),
                  "epic_labels": labels.get(row["id"], {}), "unhold_pending": bool(row["unhold_pending"]),
                  "unheld": json.loads(row["unheld_json"] or "[]"), "previous_agents": row["previous_agents"].split(),
@@ -1222,7 +1240,93 @@ class Store:
                  "plan_kept": json.loads(row["plan_kept_json"] or "[]"),
                  "plan_pending": bool(row["plan_pending"]), "approved": bool(row["approved"]),
                  "bead_pins": json.loads(row["bead_pins_json"] or "{}"),
+                 "title": row["title"], "priority": row["priority"],
+                 "why": row["why"], "increment": row["increment"],
+                 "acceptance": json.loads(row["acceptance_json"] or "[]"),
+                 "decisions": json.loads(row["decisions_json"] or "[]"),
+                 "effort": json.loads(row["effort_json"] or "{}"),
+                 "repo_target": json.loads(row["repo_target_json"] or "{}"),
+                 "evidence": json.loads(row["evidence_json"] or "{}"),
+                 "next_action": row["next_action"],
+                 "accepted_at": row["accepted_at"] or None,
+                 "acceptance_note": row["acceptance_note"],
+                 "client_ref": row["client_ref"] or None,
                  "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
+
+    def create_idea_project(self, *, title="", brief="", why="", priority=2, agent="", past_gate="inherit",
+                            repo="", database="", increment="", acceptance=(), decisions=(), effort=None,
+                            repo_target=None, evidence=None, next_action="", client_ref=""):
+        """Create a durable idea-stage project (which may precede repository creation/enrollment).
+
+        Idempotent on non-empty *client_ref* across non-released projects.
+        """
+        if past_gate not in PAST_GATE:
+            raise ValueError(f"past_gate must be one of {PAST_GATE}")
+        if not isinstance(priority, int) or isinstance(priority, bool) or not 0 <= priority <= 4:
+            raise ValueError("priority must be an integer 0..4")
+        project_id = f"p-{secrets.token_hex(6)}"
+        at = now()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if client_ref:
+                existing = db.execute("SELECT id FROM projects WHERE client_ref = ? AND state != 'released' LIMIT 1",
+                                      (client_ref,)).fetchone()
+                if existing:
+                    return self.project(existing[0])
+            db.execute(
+                "INSERT INTO projects (id, repo, database_name, agent, past_gate, needs_approval, source, state, "
+                "labels, created_at, updated_at, brief, title, priority, why, increment, acceptance_json, "
+                "decisions_json, effort_json, repo_target_json, evidence_json, next_action, client_ref) "
+                "VALUES (?, ?, ?, ?, ?, 1, 'idea', 'idea', 'applied', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (project_id, repo, database, agent, past_gate, at, at, brief, title, priority, why, increment,
+                 json.dumps(list(acceptance)), json.dumps(list(decisions)), json.dumps(effort or {}),
+                 json.dumps(repo_target or {}), json.dumps(evidence or {}), next_action, client_ref),
+            )
+        return self.project(project_id)
+
+    _META_COLUMNS = {
+        "title": "title", "brief": "brief", "why": "why", "priority": "priority", "increment": "increment",
+        "next_action": "next_action", "repo": "repo", "database": "database_name", "agent": "agent",
+        "past_gate": "past_gate",
+    }
+    _META_JSON_COLUMNS = {
+        "acceptance": "acceptance_json", "decisions": "decisions_json", "effort": "effort_json",
+        "repo_target": "repo_target_json", "evidence": "evidence_json",
+    }
+
+    def update_project_plan_meta(self, project_id, **fields):
+        """Update planning/lifecycle metadata on a non-released project."""
+        sets, args = ["updated_at = ?"], [now()]
+        for key, value in fields.items():
+            if key in self._META_COLUMNS:
+                if key == "past_gate" and value not in PAST_GATE:
+                    raise ValueError(f"past_gate must be one of {PAST_GATE}")
+                if key == "priority" and (not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 4):
+                    raise ValueError("priority must be an integer 0..4")
+                sets.append(f"{self._META_COLUMNS[key]} = ?")
+                args.append(value)
+            elif key in self._META_JSON_COLUMNS:
+                sets.append(f"{self._META_JSON_COLUMNS[key]} = ?")
+                args.append(json.dumps(value))
+            else:
+                raise ValueError(f"unknown project metadata field: {key}")
+        with closing(self._connect()) as db, db:
+            changed = db.execute(f"UPDATE projects SET {', '.join(sets)} WHERE id = ? AND state != 'released'",
+                                 (*args, project_id)).rowcount
+        return self.project(project_id) if changed else None
+
+    def accept_project(self, project_id, *, note="", evidence=None):
+        """Record explicit operator acceptance of a project (distinct from tasks merely merging)."""
+        at = now()
+        sets = ["accepted_at = ?", "acceptance_note = ?", "updated_at = ?"]
+        args = [at, note, at]
+        if evidence is not None:
+            sets.append("evidence_json = ?")
+            args.append(json.dumps(evidence))
+        with closing(self._connect()) as db, db:
+            changed = db.execute(f"UPDATE projects SET {', '.join(sets)} WHERE id = ? AND state != 'released'",
+                                 (*args, project_id)).rowcount
+        return self.project(project_id) if changed else None
 
     def project(self, project_id):
         rows = self._project_rows("WHERE id = ?", (project_id,))

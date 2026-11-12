@@ -182,6 +182,51 @@ PROJECT_TOOLS = [
      "inputSchema": {"type": "object", "properties": {"repo": _REPO}, "required": ["repo"],
                      "additionalProperties": False},
      "annotations": {"readOnlyHint": True, "openWorldHint": True}},
+    {"name": "list_projects", "title": "List durable Vapula projects and ideas",
+     "description": "List Vapula's durable project records (including pre-repo ideas, planning projects, "
+                    "active runs, and accepted projects), optionally filtered by repo or state. "
+                    "Needs may_hand_off_projects.",
+     "inputSchema": {"type": "object", "properties": {
+         "repo": {"type": "string", "description": "Optional owner/name filter"},
+         "state": {"type": "string", "description": "Optional state filter (e.g. idea, planning, active)"},
+         "include_released": {"type": "boolean", "default": False}},
+         "additionalProperties": False},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "save_project_idea", "title": "Create or update a project idea and planning metadata",
+     "description": "Log a new idea-stage project (even before a repository exists or is enrolled) or update "
+                    "planning metadata (priority, why, increment, acceptance, decisions, bounded effort "
+                    "allowance, repo_target, evidence, next_action) on an existing project. Idempotent on "
+                    "client_ref when creating. Needs may_hand_off_projects.",
+     "inputSchema": {"type": "object", "properties": {
+         "project_id": {"type": "string", "description": "Existing p-... id to update; omit to create an idea"},
+         "client_ref": {"type": "string", "maxLength": 128},
+         "title": {"type": "string"},
+         "brief": {"type": "string"},
+         "why": {"type": "string"},
+         "priority": {"type": "integer", "minimum": 0, "maximum": 4},
+         "repo": {"type": "string", "description": "owner/name or empty string before repo creation"},
+         "agent": {"type": "string"},
+         "past_usage_gate": {"type": "string", "enum": ["inherit", "on", "off"]},
+         "increment": {"type": "string"},
+         "acceptance": {"type": "array"},
+         "decisions": {"type": "array"},
+         "effort": {"type": "object", "description": "Bounded allowance with unit and positive limit"},
+         "repo_target": {"type": "object"},
+         "evidence": {"type": "object"},
+         "next_action": {"type": "string"}},
+         "additionalProperties": False},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
+                     "openWorldHint": False}},
+    {"name": "accept_project", "title": "Accept a finished project",
+     "description": "Record explicit operator acceptance of a project (distinct from tasks merely merging). "
+                    "Needs may_hand_off_projects.",
+     "inputSchema": {"type": "object", "properties": {
+         "project_id": {"type": "string"},
+         "note": {"type": "string"},
+         "evidence": {"type": "object"}},
+         "required": ["project_id"], "additionalProperties": False},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
+                     "openWorldHint": False}},
 ]
 TOOLS += PROJECT_TOOLS
 
@@ -472,10 +517,14 @@ class Server(Transport):
         return self._route(self.app._job_agents(client, query={"archived": ["true" if archived else "false"]}))[1]
 
     # -- projects (vap-uxa7): the Projects page's start and view, for a granted token
-    def _project_repo(self, client, arguments):
+    @staticmethod
+    def _require_project_grant(client):
         if not client.may_hand_off_projects:
             raise ToolError("project handoff needs may_hand_off_projects; the owner grants it with "
                             "python3 -m vapula.apitoken --grant-project-handoff " + client.name)
+
+    def _project_repo(self, client, arguments):
+        self._require_project_grant(client)
         repo = self._text(arguments, "repo", required=True).strip()
         if not config.REPO.fullmatch(repo):
             raise ToolError("repo must be owner/name")
@@ -544,6 +593,82 @@ class Server(Transport):
                 "needs_owner": [item["id"] for item in view["needs_owner"]],
                 "projects": [{"id": row["id"], "state": row["state"], "agent": row["agent"], "epics": row["epics"]}
                              for row in self.app.store.projects(repo)]}
+
+    @staticmethod
+    def _project_summary(row):
+        return {key: row.get(key) for key in (
+            "id", "title", "repo", "database", "source", "state", "lifecycle_stage", "priority",
+            "agent", "past_gate", "why", "brief", "increment", "acceptance", "decisions", "effort",
+            "repo_target", "evidence", "next_action", "accepted_at", "acceptance_note", "client_ref",
+            "epics", "created_at", "updated_at",
+        )}
+
+    def _list_projects(self, client, arguments):
+        self._require_project_grant(client)
+        repo = arguments.get("repo")
+        if repo is not None:
+            if not isinstance(repo, str):
+                raise ToolError("repo must be a string")
+            repo = repo.strip()
+            if repo and not client.may_use_repo(repo):
+                raise ToolError(f"this token may not use {repo}")
+        state_filter = arguments.get("state")
+        if state_filter is not None and not isinstance(state_filter, str):
+            raise ToolError("state must be a string")
+        include_released = arguments.get("include_released", False)
+        if not isinstance(include_released, bool):
+            raise ToolError("include_released must be true or false")
+        rows = self.app.store.projects(repo or None)
+        visible = []
+        for row in rows:
+            if row["repo"] and not client.may_use_repo(row["repo"]):
+                continue
+            if not include_released and row["state"] == "released" and state_filter != "released":
+                continue
+            if state_filter and row["state"] != state_filter:
+                continue
+            _, view = self.app._project_run(row)
+            visible.append(self._project_summary(self.app._project_reply(row, view)))
+        return {"projects": visible}
+
+    def _save_project_idea(self, client, arguments):
+        from vapula.server import BadInput
+        self._require_project_grant(client)
+        project_id = arguments.get("project_id")
+        if project_id is not None and not isinstance(project_id, str):
+            raise ToolError("project_id must be a string")
+        repo = arguments.get("repo")
+        if isinstance(repo, str) and repo.strip() and not client.may_use_repo(repo.strip()):
+            raise ToolError(f"this token may not use {repo.strip()}")
+        agent = arguments.get("agent")
+        if isinstance(agent, str) and agent and agent not in client.contacts:
+            raise ToolError(f"this token may not use agent {agent}; list_agents shows the ones it may")
+        if arguments.get("past_usage_gate") == "on" and not client.may_pass_usage_gate:
+            raise ToolError("past_usage_gate on needs may_pass_usage_gate")
+        payload = {k: v for k, v in arguments.items() if k != "project_id"}
+        try:
+            response = (self.app._update_project_meta(project_id, payload)
+                        if project_id else self.app._create_idea_project(payload))
+        except BadInput as exc:
+            raise ToolError(f"{exc.message} ({exc.field}; HTTP 400)") from None
+        status, body = self._route(response, ok=(200, 201))
+        return {"project": self._project_summary(body["project"])}
+
+    def _accept_project(self, client, arguments):
+        from vapula.server import BadInput
+        self._require_project_grant(client)
+        project_id = self._text(arguments, "project_id", required=True)
+        existing = self.app.store.project(project_id)
+        if existing is None:
+            raise ToolError("no such project (HTTP 404)")
+        if existing["repo"] and not client.may_use_repo(existing["repo"]):
+            raise ToolError(f"this token may not use {existing['repo']}")
+        payload = {k: arguments[k] for k in ("note", "evidence") if k in arguments}
+        try:
+            _, body = self._route(self.app._accept_project(project_id, payload))
+        except BadInput as exc:
+            raise ToolError(f"{exc.message} ({exc.field}; HTTP 400)") from None
+        return {"project": self._project_summary(body["project"])}
 
     def _list_my_jobs(self, client, arguments):
         query = {}

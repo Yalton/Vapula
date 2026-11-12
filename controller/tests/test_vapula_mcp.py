@@ -114,7 +114,8 @@ class McpTests(unittest.TestCase):
         tools = self.rpc("tools/list")["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], ["submit_job", "job_status", "wait_for_job", "send_message",
                                                       "stop_job", "list_agents", "list_my_jobs",
-                                                      "handoff_project", "project_status"])
+                                                      "handoff_project", "project_status",
+                                                      "list_projects", "save_project_idea", "accept_project"])
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertTrue(tool["description"])
@@ -599,7 +600,7 @@ class McpTests(unittest.TestCase):
 class ProjectMcpTests(unittest.TestCase):
     """handoff_project and project_status (vap-uxa7): the Projects page's start and view, on the
     job MCP, for a token granted may_hand_off_projects."""
-    post, rpc, tool = McpTests.post, McpTests.rpc, McpTests.tool
+    post, rpc, tool, refused = McpTests.post, McpTests.rpc, McpTests.tool, McpTests.refused
 
     ROWS = [{"id": "w-1", "title": "Parser", "status": "open", "issue_type": "epic"},
             {"id": "w-1.1", "title": "Lexer", "status": "closed", "issue_type": "task", "parent": "w-1",
@@ -776,6 +777,59 @@ class ProjectMcpTests(unittest.TestCase):
         self.assertEqual(lexer["state"], "usage-wait")
         self.assertEqual(lexer["usage_wait_until"], "2026-11-12T18:00:00+00:00")
         self.assertEqual(lexer["usage_wait_provider"], "claude")
+
+    def test_save_list_and_accept_project_idea_without_repo(self):
+        names = {tool["name"] for tool in self.rpc("tools/list")["result"]["tools"]}
+        self.assertLessEqual({"list_projects", "save_project_idea", "accept_project"}, names)
+
+        created = self.tool(
+            "save_project_idea",
+            client_ref="hermes-idea-1",
+            title="Expense CLI",
+            brief="Track CSV expenses with exact Decimals",
+            why="Avoid manual spreadsheet tallying",
+            priority=1,
+            effort={"unit": "attempts", "limit": 6},
+            acceptance=["summary prints category totals"],
+            decisions=["Use Decimal, not float"],
+            repo_target={"forge": "forgejo", "repo": "o/tally", "enrolled": False},
+            next_action="Confirm scope before creating repository",
+        )["structuredContent"]["project"]
+        self.assertEqual((created["state"], created["lifecycle_stage"], created["source"]), ("idea", "idea", "idea"))
+        self.assertEqual((created["repo"], created["priority"], created["effort"]),
+                         ("", 1, {"unit": "attempts", "limit": 6}))
+
+        # Idempotent on client_ref
+        again = self.tool("save_project_idea", client_ref="hermes-idea-1", title="Duplicate")["structuredContent"]["project"]
+        self.assertEqual(again["id"], created["id"])
+
+        # Update metadata and attach permitted repo
+        updated = self.tool(
+            "save_project_idea",
+            project_id=created["id"],
+            repo="o/tally",
+            increment="M1 library only",
+            agent="claude",
+        )["structuredContent"]["project"]
+        self.assertEqual((updated["repo"], updated["increment"], updated["agent"]), ("o/tally", "M1 library only", "claude"))
+
+        # list_projects filters by client.repos and includes pre-repo/permitted projects
+        self.store.create_idea_project(title="Hidden", repo="other/secret")
+        listed = self.tool("list_projects")["structuredContent"]["projects"]
+        self.assertEqual([p["id"] for p in listed], [created["id"]])
+
+        # Validation: effort requires unit and positive limit; repo/agent scope enforced
+        self.assertIn("effort.unit", self.refused("save_project_idea", title="Bad", effort={"limit": 5}))
+        self.assertIn("effort.limit", self.refused("save_project_idea", title="Bad", effort={"unit": "usd", "limit": 0}))
+        self.assertIn("may not use x/y", self.refused("save_project_idea", title="Bad", repo="x/y"))
+
+        # accept_project records explicit operator acceptance
+        accepted = self.tool("accept_project", project_id=created["id"], note="Verified locally",
+                             evidence={"revision": "abc123", "passed": True})["structuredContent"]["project"]
+        self.assertEqual(accepted["lifecycle_stage"], "accepted")
+        self.assertIsNotNone(accepted["accepted_at"])
+        self.assertEqual(accepted["acceptance_note"], "Verified locally")
+        self.assertEqual(accepted["evidence"], {"revision": "abc123", "passed": True})
 
 
 class McpOverHttpTests(unittest.TestCase):

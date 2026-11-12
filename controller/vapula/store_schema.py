@@ -234,7 +234,15 @@ CREATE TABLE IF NOT EXISTS projects (
   plan_pending INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0,
   -- vap-54fm: single beads under its epics the owner pinned to an agent from the page
   -- ({bead id: agent id}); Vapula wrote each agent: label, and a release takes it off.
-  bead_pins_json TEXT NOT NULL DEFAULT '{}');
+  bead_pins_json TEXT NOT NULL DEFAULT '{}',
+  -- vap-k8y8: durable project lifecycle, idea metadata, bounded effort, and acceptance.
+  title TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL DEFAULT 2,
+  why TEXT NOT NULL DEFAULT '', increment TEXT NOT NULL DEFAULT '',
+  acceptance_json TEXT NOT NULL DEFAULT '[]', decisions_json TEXT NOT NULL DEFAULT '[]',
+  effort_json TEXT NOT NULL DEFAULT '{}', repo_target_json TEXT NOT NULL DEFAULT '{}',
+  evidence_json TEXT NOT NULL DEFAULT '{}', next_action TEXT NOT NULL DEFAULT '',
+  accepted_at TEXT NOT NULL DEFAULT '', acceptance_note TEXT NOT NULL DEFAULT '',
+  client_ref TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS project_epics (
   project_id TEXT NOT NULL, database_name TEXT NOT NULL, epic_id TEXT NOT NULL, position INTEGER NOT NULL,
   replace_from TEXT, wrote_agent INTEGER NOT NULL DEFAULT 0, wrote_usage TEXT,
@@ -261,7 +269,14 @@ MIGRATIONS = {
                  "planning_thread": "TEXT NOT NULL DEFAULT ''",
                  "plan_beads_json": "TEXT NOT NULL DEFAULT '{}'", "plan_kept_json": "TEXT NOT NULL DEFAULT '[]'",
                  "plan_pending": "INTEGER NOT NULL DEFAULT 0", "approved": "INTEGER NOT NULL DEFAULT 0",
-                 "bead_pins_json": "TEXT NOT NULL DEFAULT '{}'"},
+                 "bead_pins_json": "TEXT NOT NULL DEFAULT '{}'",
+                 "title": "TEXT NOT NULL DEFAULT ''", "priority": "INTEGER NOT NULL DEFAULT 2",
+                 "why": "TEXT NOT NULL DEFAULT ''", "increment": "TEXT NOT NULL DEFAULT ''",
+                 "acceptance_json": "TEXT NOT NULL DEFAULT '[]'", "decisions_json": "TEXT NOT NULL DEFAULT '[]'",
+                 "effort_json": "TEXT NOT NULL DEFAULT '{}'", "repo_target_json": "TEXT NOT NULL DEFAULT '{}'",
+                 "evidence_json": "TEXT NOT NULL DEFAULT '{}'", "next_action": "TEXT NOT NULL DEFAULT ''",
+                 "accepted_at": "TEXT NOT NULL DEFAULT ''", "acceptance_note": "TEXT NOT NULL DEFAULT ''",
+                 "client_ref": "TEXT NOT NULL DEFAULT ''"},
     "project_epics": {"wrote_pin": "TEXT"},
     # The shared-server Beads database a session says its repository uses (vap-fywr).
     "coordination_sessions": {"beads_database": "TEXT NOT NULL DEFAULT ''"},

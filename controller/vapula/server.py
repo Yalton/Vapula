@@ -304,10 +304,14 @@ class App(job_api.JobApiRoutes):
             ("GET", r"/api/projects/repo", self._project_repo),
             ("GET", r"/api/projects", self._projects),
             ("POST", r"/api/projects", self._start_project),
+            ("POST", r"/api/projects/idea", self._create_idea_project),
             ("POST", r"/api/projects/plan", self._plan_project),
             ("POST", r"/api/projects/pending/(approve|dismiss)", self._pending_bead),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/messages", self._project_message),
             ("GET", r"/api/projects/(p-[0-9a-f]{12})", self._project),
+            ("PUT", r"/api/projects/(p-[0-9a-f]{12})/meta", self._update_project_meta),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/meta", self._update_project_meta),
+            ("POST", r"/api/projects/(p-[0-9a-f]{12})/accept", self._accept_project),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/labels", self._project_labels),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/create-beads", self._create_project_beads),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/approve", self._approve_project),
@@ -1438,6 +1442,8 @@ class App(job_api.JobApiRoutes):
 
     def _project_run(self, row):
         """(beads state, the project's narrowed view or None) from the cached database read."""
+        if not row["database"]:
+            return "unassigned", None
         try:
             rows = self.project_beads.rows(row["database"])
             links = projects.ticket_links(self.store.ticket_threads(row["repo"]), self.cfg.all_contacts)
@@ -1448,11 +1454,13 @@ class App(job_api.JobApiRoutes):
             print(f"vapula: project {row['id']} read failed ({exc})", file=sys.stderr)
             return "unavailable", None
 
-    def _project_reply(self, row):
+    def _project_reply(self, row, view=None):
         """*row* as the page shows it: writing says a label write is queued or running; a
         planned project's chat is its planning thread's state and messages, oldest first."""
         with self._project_guard:
             reply = {**row, "writing": row["id"] in self.project_writes}
+        if view is not None and view.get("complete") and not row.get("accepted_at") and row.get("state") == "active":
+            reply["lifecycle_stage"] = "checking_results"
         reply["scan"] = self.scan_trigger.status() if self.scan_trigger is not None else ""
         reply["planning"] = self._planning_chat(row) if row["planning_thread"] else None
         return reply
@@ -1479,7 +1487,7 @@ class App(job_api.JobApiRoutes):
         listed = []
         for row in self.store.projects(repo):
             _, view = self._project_run(row)
-            listed.append({**self._project_reply(row), "run": None if view is None else {
+            listed.append({**self._project_reply(row, view), "run": None if view is None else {
                 "state": view["state"], "usage_wait_until": view["usage_wait_until"],
                 "needs_owner": len(view["needs_owner"])}})
         return self._json(200, {"projects": listed})
@@ -1489,7 +1497,7 @@ class App(job_api.JobApiRoutes):
         if row is None:
             return self._json(404, {"error": "no such project"})
         state, view = self._project_run(row)
-        return self._json(200, {"project": self._project_reply(row), "state": state, "view": view})
+        return self._json(200, {"project": self._project_reply(row, view), "state": state, "view": view})
 
     def _project_lock(self, project_id):
         with self._project_guard:
@@ -1789,6 +1797,105 @@ class App(job_api.JobApiRoutes):
                                                  needs_approval=approval, kind=kind, brief=text.strip())
         self.wake.set()
         return self._json(201, {"project": self._project_reply(row)})
+
+    def _validate_project_meta(self, body, *, require_brief=False):
+        """Validate additive planning/lifecycle metadata for idea and planned projects."""
+        fields = {}
+        for key in ("title", "brief", "why", "increment", "next_action"):
+            if key in body:
+                val = body[key]
+                if not isinstance(val, str) or len(val) > self.BRIEF_LIMIT:
+                    raise BadInput(key, f"{key} must be a string up to {self.BRIEF_LIMIT} characters.")
+                fields[key] = val.strip()
+        if require_brief and not fields.get("title") and not fields.get("brief"):
+            raise BadInput("brief", "Provide a title or brief for the idea.")
+        if "priority" in body:
+            pri = body["priority"]
+            if not isinstance(pri, int) or isinstance(pri, bool) or not 0 <= pri <= 4:
+                raise BadInput("priority", "priority must be an integer 0..4.")
+            fields["priority"] = pri
+        for key in ("acceptance", "decisions"):
+            if key in body:
+                if not isinstance(body[key], list):
+                    raise BadInput(key, f"{key} must be a list.")
+                fields[key] = body[key]
+        for key in ("repo_target", "evidence"):
+            if key in body:
+                if not isinstance(body[key], dict):
+                    raise BadInput(key, f"{key} must be an object.")
+                fields[key] = body[key]
+        if "effort" in body:
+            effort = body["effort"]
+            if not isinstance(effort, dict):
+                raise BadInput("effort", "effort must be an object.")
+            if effort:
+                unit = effort.get("unit")
+                limit = effort.get("limit")
+                if not isinstance(unit, str) or not unit.strip():
+                    raise BadInput("effort", "effort.unit must be a non-empty string.")
+                if isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit <= 0:
+                    raise BadInput("effort", "effort.limit must be a positive number.")
+            fields["effort"] = effort
+        if "repo" in body:
+            repo = body["repo"].strip() if isinstance(body["repo"], str) else None
+            if repo is None or (repo and not config.REPO.fullmatch(repo)):
+                raise BadInput("repo", "Enter a repository as owner/name or leave it empty.")
+            fields["repo"] = repo
+        if "agent" in body:
+            agent_id = body["agent"]
+            if agent_id != "":
+                try:
+                    agent = projects.check_agent(fleet_settings.current(self.settings_path), agent_id)
+                except projects.StartRefused as exc:
+                    raise BadInput(exc.field, exc.message)
+                agent_id = agent.id
+            fields["agent"] = agent_id
+        if "past_usage_gate" in body:
+            fields["past_gate"] = self._past_gate_input(body)
+        return fields
+
+    def _create_idea_project(self, payload=None, query=None):
+        """Log a durable idea-stage project before repository creation or enrollment (vap-k8y8)."""
+        body = payload if isinstance(payload, dict) else {}
+        fields = self._validate_project_meta(body, require_brief=True)
+        client_ref = body.get("client_ref")
+        if client_ref is not None and (not isinstance(client_ref, str) or len(client_ref) > 128):
+            raise BadInput("client_ref", "client_ref must be a string up to 128 characters.")
+        row = self.store.create_idea_project(client_ref=(client_ref or "").strip(), **fields)
+        return self._json(201, {"project": self._project_reply(row)})
+
+    def _update_project_meta(self, project_id, payload=None, query=None):
+        """Update planning/lifecycle metadata on an existing non-released project."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        if row["state"] == "released":
+            return self._json(409, {"error": "Released projects cannot be modified."})
+        body = payload if isinstance(payload, dict) else {}
+        fields = self._validate_project_meta(body)
+        if not fields:
+            return self._json(200, {"project": self._project_reply(row)})
+        updated = self.store.update_project_plan_meta(project_id, **fields)
+        _, view = self._project_run(updated)
+        return self._json(200, {"project": self._project_reply(updated, view)})
+
+    def _accept_project(self, project_id, payload=None, query=None):
+        """Record explicit operator acceptance of a project (distinct from tasks merging)."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        if row["state"] == "released":
+            return self._json(409, {"error": "Released projects cannot be accepted."})
+        body = payload if isinstance(payload, dict) else {}
+        note = body.get("note", "")
+        if not isinstance(note, str) or len(note) > self.BRIEF_LIMIT:
+            raise BadInput("note", f"note must be a string up to {self.BRIEF_LIMIT} characters.")
+        evidence = body.get("evidence")
+        if evidence is not None and not isinstance(evidence, dict):
+            raise BadInput("evidence", "evidence must be an object.")
+        updated = self.store.accept_project(project_id, note=note.strip(), evidence=evidence)
+        _, view = self._project_run(updated)
+        return self._json(200, {"project": self._project_reply(updated, view)})
 
     def _project_message(self, project_id, payload=None, query=None):
         """The owner's reply in a planning project's chat; the next turn reads it."""
