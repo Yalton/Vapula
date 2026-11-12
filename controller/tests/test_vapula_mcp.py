@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import broker_client
-from vapula import config, mcp, server
+from vapula import capacity, config, mcp, server
 from vapula import store as store_module
 from vapula.config import Config, Contact
 from vapula.store import Store
@@ -714,6 +714,68 @@ class ProjectMcpTests(unittest.TestCase):
         self.assertEqual(lexer["pull"]["state"], "merged")
         self.assertEqual([p["epics"] for p in data["projects"]], [["w-1"]])
         self.assertEqual(data["run"], "finished")  # the only work bead has merged
+
+    def test_handoff_warns_with_resume_time_and_alternatives_when_over_usage_gate(self):
+        reset_epoch = 1794506400  # 2026-11-12T18:00:00+00:00
+        self.engine.capacity = capacity.Capacity(status=lambda: {
+            "claude": {"state": "ok", "window": {"five_hour": 12.0, "seven_day": 74.0,
+                                                "resets_at": {"seven_day": reset_epoch}}},
+            "codex": {"state": "ok", "window": {"seven_day": 100.0}},
+        })
+        dry = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude")["structuredContent"]
+        plan = dry["plan"]
+        self.assertEqual(plan["usage"]["gate"], 70.0)
+        self.assertEqual(plan["usage"]["windows"], {"five_hour": 12.0, "seven_day": 74.0})
+        self.assertTrue(plan["usage"]["over_gate"])
+        self.assertEqual(plan["usage"]["resume_at"], "2026-11-12T18:00:00+00:00")
+        self.assertEqual(plan["usage"]["alternatives"], {"agents": ["local"], "past_usage_gate": True})
+        self.assertIn("2026-11-12T18:00:00+00:00", plan["warning"])
+        self.assertIn("local", plan["warning"])
+        self.assertIn("past_usage_gate", plan["warning"])
+
+        confirmed = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude",
+                              confirm=True)["structuredContent"]
+        self.assertEqual(confirmed["plan"]["usage"]["resume_at"], "2026-11-12T18:00:00+00:00")
+        self.assertIn("warning", confirmed["plan"])
+
+    def test_handoff_allows_over_fleet_gate_when_past_usage_gate_is_on_or_local(self):
+        granted = dataclasses.replace(self.cfg.api_clients[0], may_pass_usage_gate=True)
+        self.cfg = dataclasses.replace(self.cfg, api_clients=(granted, self.cfg.api_clients[1]))
+        self.app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=None,
+                              gitea_url="https://repo.example/", settings_path=self.app.settings_path)
+        self.app.run_project_write = self.queued.append
+        self.engine.capacity = capacity.Capacity(status=lambda: {
+            "claude": {"state": "ok", "window": {"five_hour": 12.0, "seven_day": 74.0,
+                                                "resets_at": {"seven_day": 1794506400}}},
+        })
+        past = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude",
+                         past_usage_gate="on")["structuredContent"]["plan"]
+        self.assertEqual(past["usage"]["gate"], 100.0)
+        self.assertFalse(past["usage"]["over_gate"])
+        self.assertNotIn("warning", past)
+
+        local = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="local")["structuredContent"]["plan"]
+        self.assertEqual(local["usage"], {"gated": False, "provider": "local",
+                                          "past_usage_gate": False, "over_gate": False})
+        self.assertNotIn("warning", local)
+
+    def test_status_reports_usage_wait_and_resume_time(self):
+        self.ROWS = [
+            {"id": "w-1", "title": "Parser", "status": "open", "issue_type": "epic", "labels": ["agent:claude"]},
+            {"id": "w-1.1", "title": "Lexer", "status": "in_progress", "issue_type": "task", "parent": "w-1",
+             "metadata": {"fleet_usage_wait_until": "2026-11-12T18:00:00+00:00",
+                          "fleet_usage_wait_provider": "claude"}},
+        ]
+        self.labels = {row["id"]: list(row.get("labels") or []) for row in self.ROWS}
+        data = self.tool("project_status", repo="o/r")["structuredContent"]
+        self.assertEqual(data["run"], "usage-wait")
+        self.assertEqual(data["usage_wait_until"], "2026-11-12T18:00:00+00:00")
+        self.assertEqual(data["epics"][0]["state"], "usage-wait")
+        self.assertEqual(data["epics"][0]["usage_wait_until"], "2026-11-12T18:00:00+00:00")
+        lexer = data["beads"][0]
+        self.assertEqual(lexer["state"], "usage-wait")
+        self.assertEqual(lexer["usage_wait_until"], "2026-11-12T18:00:00+00:00")
+        self.assertEqual(lexer["usage_wait_provider"], "claude")
 
 
 class McpOverHttpTests(unittest.TestCase):

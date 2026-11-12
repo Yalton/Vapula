@@ -8,6 +8,7 @@ Frontier contact takes whichever provider has room. Usage polling is slow
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 import json
 import http.client
 import sys
@@ -181,6 +182,78 @@ class Capacity:
         if contact.local_fallback and all(self._measured(used.get(name), name) for name in usage.AUTO_PROVIDERS):
             return "local", "both frontier providers are above the usage gate; using local fallback"
         return None, "no frontier provider under the usage gate (usage unknown for at least one provider)"
+
+    def _contact_available(self, used, contact, fleet_gate):
+        """True when *contact* is currently admissible under *used* and *fleet_gate*."""
+        if contact.tier in usage.LOCAL_TIERS:
+            return True
+        gate = usage.VENDOR_LIMIT if contact.past_gate else fleet_gate
+        if contact.provider:
+            window = used.get(contact.provider)
+            return self._measured(window, contact.provider) and usage.available(contact.provider, window, gate)
+        return usage.choose_provider(used, threshold=gate) is not None
+
+    def plan_usage(self, contact, fleet_threshold=None, *, alternatives=()):
+        """Current usage, gate, and any over-gate warning for a project handoff plan."""
+        if contact.tier in usage.LOCAL_TIERS:
+            return {"gated": False, "provider": contact.tier,
+                    "past_usage_gate": bool(contact.past_gate), "over_gate": False}, None
+        fleet_gate = float(self._gate() if fleet_threshold is None else fleet_threshold)
+        effective_gate = usage.VENDOR_LIMIT if contact.past_gate else fleet_gate
+        used, error = self._usage()
+        if error:
+            return {"gated": True, "provider": contact.provider or "auto", "gate": effective_gate,
+                    "fleet_gate": fleet_gate, "past_usage_gate": bool(contact.past_gate),
+                    "known": False, "over_gate": False, "error": error}, None
+        if contact.provider:
+            window = used.get(contact.provider)
+            is_measured = self._measured(window, contact.provider)
+            windows = ({key: window[key] for key in usage.WINDOW_LABELS
+                        if key in window and _number(window[key])} if is_measured else {})
+            summary = usage.describe(window) if is_measured else None
+            available = is_measured and usage.available(contact.provider, window, effective_gate)
+            clears = (self._provider_clears_at(contact.provider, window, effective_gate)
+                      if is_measured and not available else None)
+        else:
+            is_measured = any(self._measured(used.get(name), name) for name in usage.AUTO_PROVIDERS)
+            windows = {name: {key: used[name][key] for key in usage.WINDOW_LABELS
+                              if key in used[name] and _number(used[name][key])}
+                       for name in usage.AUTO_PROVIDERS if self._measured(used.get(name), name)}
+            summary = ", ".join(f"{name}: {usage.describe(used[name])}"
+                                for name in usage.AUTO_PROVIDERS if self._measured(used.get(name), name)) or None
+            available = usage.choose_provider(used, threshold=effective_gate) is not None
+            if is_measured and not available:
+                times = [self._provider_clears_at(name, used.get(name), effective_gate) for name in usage.AUTO_PROVIDERS]
+                clears = None if any(t is None for t in times) else min(times)
+            else:
+                clears = None
+        over_gate = bool(is_measured and not available)
+        resume_at = datetime.fromtimestamp(clears, timezone.utc).isoformat(timespec="seconds") if clears is not None else None
+        info = {
+            "gated": True, "provider": contact.provider or "auto", "gate": effective_gate,
+            "fleet_gate": fleet_gate, "past_usage_gate": bool(contact.past_gate),
+            "known": bool(is_measured), "over_gate": over_gate,
+            "windows": windows, "summary": summary, "resume_at": resume_at,
+        }
+        if not over_gate:
+            return info, None
+        alt_agents = [alt.id for alt in alternatives
+                      if alt.id != contact.id and self._contact_available(used, alt, fleet_gate)]
+        can_pass_gate = not contact.past_gate and (
+            usage.available(contact.provider, used.get(contact.provider), usage.VENDOR_LIMIT)
+            if contact.provider else usage.choose_provider(used, threshold=usage.VENDOR_LIMIT) is not None
+        )
+        info["alternatives"] = {"agents": alt_agents, "past_usage_gate": can_pass_gate}
+        wait_part = f"new work will wait until {resume_at}." if resume_at else "new work will wait until usage resets."
+        parts = [f"{contact.id} is over the {effective_gate:.0f}% usage gate ({summary}); {wait_part}"]
+        options = []
+        if alt_agents:
+            options.append(f"use another agent ({', '.join(alt_agents)})")
+        if can_pass_gate:
+            options.append("set past_usage_gate: 'on'")
+        if options:
+            parts.append(f"Alternatives: {' or '.join(options)}.")
+        return info, " ".join(parts)
 
 
 LIVE_FIELDS = ("provider", "input_tokens", "output_tokens", "requests", "denied", "budget", "active")

@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import maintenance_view, project, server_beads, usage, view_registry
-from vapula import avatars, capacity, config, goals, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, spec_uploads, team, team_messages, tickets
+from vapula import agents, avatars, capacity, config, goals, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
 from vapula.http_errors import BadInput
 from vapula.store import TEAM_FINISHED, JobLimit, ProjectEpicTaken, Store
@@ -1677,6 +1677,15 @@ class App(job_api.JobApiRoutes):
             self.wake.set()
         return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
 
+    def _handoff_usage(self, settings, agent, past_gate):
+        """Current usage, gate and any over-gate warning for a handoff plan."""
+        cap = getattr(self.engine, "capacity", None)
+        if not isinstance(cap, capacity.Capacity):
+            return None, None
+        contact = agents.job_contact(agents.contact(agent), past_gate)
+        alternatives = [agents.contact(other) for other in settings.active() if other.id != agent.id]
+        return cap.plan_usage(contact, fleet_threshold=settings.fleet.usage_threshold, alternatives=alternatives)
+
     def _start_project(self, payload=None, query=None, *, plan_only=False):
         """Start a project from a repository's existing epics: pin them to one agent.
 
@@ -1699,8 +1708,9 @@ class App(job_api.JobApiRoutes):
         replace = body.get("replace", False)
         if not isinstance(replace, bool):
             raise BadInput("replace", "replace must be true or false.")
+        settings = fleet_settings.current(self.settings_path)
         try:
-            agent = projects.check_agent(fleet_settings.current(self.settings_path), body.get("agent"))
+            agent = projects.check_agent(settings, body.get("agent"))
         except projects.StartRefused as exc:
             raise BadInput(exc.field, exc.message)
         database, failed = self._project_database(repo)
@@ -1722,12 +1732,18 @@ class App(job_api.JobApiRoutes):
             raise BadInput(exc.field, exc.message)
         pins = projects.epic_pins(view, epics, agent.id)
         others = projects.other_pins(view, epics, agent.id)
+        titles = {epic["id"]: epic["title"] for epic in view["epics"]}
+        usage_info, warning = self._handoff_usage(settings, agent, past_gate)
+        plan = {
+            "repo": repo, "database": database, "agent": agent.id, "past_usage_gate": past_gate,
+            "epics": [{"id": epic, "title": titles.get(epic, "")} for epic in epics],
+            "takes_over": pins, "needs_replace": bool(pins and not replace), "other_pins": others,
+            "usage": usage_info,
+        }
+        if warning is not None:
+            plan["warning"] = warning
         if plan_only:
-            titles = {epic["id"]: epic["title"] for epic in view["epics"]}
-            return self._json(200, {"plan": {
-                "repo": repo, "database": database, "agent": agent.id, "past_usage_gate": past_gate,
-                "epics": [{"id": epic, "title": titles.get(epic, "")} for epic in epics],
-                "takes_over": pins, "needs_replace": bool(pins and not replace), "other_pins": others}})
+            return self._json(200, {"plan": plan})
         if pins and not replace:
             names = ", ".join(f"{pin['epic']} ({pin['agent']})" for pin in pins)
             return self._json(409, {"error": f"Already pinned to another agent: {names}. Start again to take them over.",
@@ -1740,7 +1756,7 @@ class App(job_api.JobApiRoutes):
             return self._json(409, {"error": str(exc), "field": "epics", "project": exc.project_id})
         self._queue_project_labels(row["id"])
         return self._json(201, {"project": self._project_reply(self.store.project(row["id"])), "replaced": pins,
-                                "other_pins": others})
+                                "other_pins": others, "plan": plan})
 
     BRIEF_LIMIT = 20000
 
@@ -1850,8 +1866,9 @@ class App(job_api.JobApiRoutes):
         if row is None:
             return self._json(404, {"error": "no such project"})
         body = payload if isinstance(payload, dict) else {}
+        settings = fleet_settings.current(self.settings_path)
         try:
-            agent = projects.check_agent(fleet_settings.current(self.settings_path), body.get("agent"))
+            agent = projects.check_agent(settings, body.get("agent"))
         except projects.StartRefused as exc:
             raise BadInput(exc.field, exc.message)
         if row["state"] == "planning":

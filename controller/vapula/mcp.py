@@ -516,7 +516,7 @@ class Server(Transport):
                     "next": "Run handoff_project again with the same arguments and confirm: true to start it."
                             + (" Add replace: true to take over the pinned epics." if body["plan"]["needs_replace"]
                                else "")}
-        return {"done": True, "project": body["project"], "replaced": body["replaced"]}
+        return {"done": True, "project": body["project"], "replaced": body["replaced"], "plan": body["plan"]}
 
     def _project_status(self, client, arguments):
         repo = self._project_repo(client, arguments)
@@ -529,11 +529,13 @@ class Server(Transport):
 
         def bead(item):
             return {key: item.get(key) for key in ("id", "title", "status", "state", "phase", "wait", "agent",
-                                                   "blocked_by", "pull")}
+                                                   "usage_wait_until", "usage_wait_provider", "blocked_by", "pull")}
         # "run", not "state": call() reads a top-level state as a job's.
-        return {"repo": repo, "run": view["state"], "complete": bool(view.get("complete")),
+        return {"repo": repo, "run": view["state"], "usage_wait_until": view.get("usage_wait_until"),
+                "complete": bool(view.get("complete")),
                 "totals": view.get("totals"), "integration_pull": view.get("integration_pull"),
-                "epics": [{key: epic.get(key) for key in ("id", "title", "state", "agent", "team", "counts")}
+                "epics": [{key: epic.get(key) for key in ("id", "title", "state", "usage_wait_until",
+                                                          "agent", "team", "counts")}
                           for epic in view["epics"]],
                 "finished": [{key: epic.get(key) for key in ("id", "title", "closed_at", "close_reason")}
                              for epic in view.get("finished") or []],
