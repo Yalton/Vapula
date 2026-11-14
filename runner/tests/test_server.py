@@ -270,15 +270,18 @@ def test_pack_takes_matching_files_only_and_never_reads_through_a_link(tmp_path)
     os.symlink(tmp_path / "host-dir", workspace / "out/stolen-dir")
     os.symlink("/etc", workspace / "out/etc")
     os.mkfifo(workspace / "out/pipe")
-    (workspace / "out/locked.txt").write_text("x")
-    (workspace / "out/locked.txt").chmod(0)
-    (workspace / "out/closed").mkdir()
-    (workspace / "out/closed/in.txt").write_text("x")
-    (workspace / "out/closed").chmod(0)
+    unprivileged = os.getuid() != 0  # root (CI) reads through any mode, so nothing would be skipped
+    if unprivileged:
+        (workspace / "out/locked.txt").write_text("x")
+        (workspace / "out/locked.txt").chmod(0)
+        (workspace / "out/closed").mkdir()
+        (workspace / "out/closed/in.txt").write_text("x")
+        (workspace / "out/closed").chmod(0)
     try:
         packed = srv.pack_outputs(workspace, ["out/**"], tmp_path / "o.tar.gz", max_bytes=1 << 20)
     finally:
-        (workspace / "out/closed").chmod(0o700)
+        if unprivileged:
+            (workspace / "out/closed").chmod(0o700)
     found = names(tmp_path / "o.tar.gz")
     assert found == {"out/r.txt": (tarfile.REGTYPE, b"result"), "out/sub/deep.txt": (tarfile.REGTYPE, b"deep")}
     assert (packed.files, packed.error, packed.path) == (2, "", tmp_path / "o.tar.gz")
@@ -286,8 +289,8 @@ def test_pack_takes_matching_files_only_and_never_reads_through_a_link(tmp_path)
         assert archive.getmember("out/r.txt").mtime == pytest.approx(1_650_000_000.5, abs=1e-5)
     skipped = " | ".join(packed.skipped)
     assert "out/stolen.txt: is a link" in skipped and "out/pipe: not a regular file" in skipped
-    assert "directory cannot be read" in skipped
-    if os.getuid() != 0:
+    if unprivileged:
+        assert "directory cannot be read" in skipped
         assert "out/locked.txt: Permission denied" in skipped
     assert stat.S_IMODE((tmp_path / "o.tar.gz").stat().st_mode) == 0o600
 
