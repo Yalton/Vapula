@@ -39,7 +39,7 @@ MLBOX_SECRET, MEDIABOX_SECRET = "5" * 64, "6" * 64
 IMAGE = "gitea.example/fleet/run-python:latest"
 BASE = "/api/v1/compute"
 CLIENT_ROUTES = (("POST", "/runs"), ("GET", "/runs"), ("GET", "/runs/r-1"), ("POST", "/runs/r-1/stop"),
-                 ("GET", "/pool"))
+                 ("POST", "/runs/r-1/ticket"), ("GET", "/pool"))
 RUNNER_ROUTES = (("POST", "/hosts/register"), ("POST", "/hosts/heartbeat"), ("POST", "/runs/r-1/result"))
 
 
@@ -498,6 +498,139 @@ class TicketTests(RouterCase):
         self.assertIsNone(self.store.compute_run("r-mine"))  # a key inside the request is the runner's to refuse
 
 
+class ReissueTests(RouterCase):
+    """POST /runs/ID/ticket (vap-oq6f.24): a fresh ticket for a run that outlived its first."""
+
+    def setUp(self):
+        super().setUp()
+        self.register()
+
+    def fresh(self, run_id, token=TOKEN):
+        return self.call("POST", f"/runs/{run_id}/ticket", token=token)
+
+    def test_a_ticket_issued_again_after_the_first_expired_is_accepted_by_the_runners_verify(self):
+        made = self.start(request=self.request(outputs=["out/**"]))
+        run_id = made["run"]["id"]
+        for _ in range(runner_ticket.DEFAULT_LIFETIME // 10 + 1):   # the run goes on; its runner is heard from
+            self.clock.at += 10
+            self.beat(running=[run_id])
+        with self.assertRaises(runner_ticket.TicketError) as refused:
+            runner_ticket.verify(MLBOX_SECRET, made["ticket"], run_id, now=self.clock())
+        self.assertEqual(refused.exception.reason, runner_ticket.EXPIRED)
+        status, headers, payload = self.call("POST", f"/runs/{run_id}/ticket", raw=True)
+        answer = json.loads(payload)
+        self.assertEqual((status, headers.get("Cache-Control")), (200, "no-store"))
+        self.assertEqual({key: value for key, value in answer.items() if key != "ticket"},
+                         {"id": run_id, "state": "running", "host": "mlbox", "data_url": "http://mlbox.lan:8787",
+                          "ticket_expires": int(self.clock()) + runner_ticket.DEFAULT_LIFETIME})
+        found = runner_ticket.verify(MLBOX_SECRET, answer["ticket"], run_id, now=self.clock())
+        self.assertEqual((found.run_id, found.client, found.expires, found.request),
+                         (run_id, "ancilla", answer["ticket_expires"], ""))
+        # It reads and cancels, and can never start a run: not this request, not any.
+        self.assertEqual(answer["ticket"].split(".")[3], "-")
+        with self.assertRaises(runner_ticket.TicketError) as refused:
+            runner_ticket.check_request(found, runner_ticket.canonical_request(self.request(outputs=["out/**"])))
+        self.assertEqual(refused.exception.reason, runner_ticket.NOT_FOR_START)
+        # This runner's, this run's, and for a few minutes, as the first was.
+        for secret, run, now in ((MEDIABOX_SECRET, run_id, self.clock()), (MLBOX_SECRET, "r-other", self.clock()),
+                                 (MLBOX_SECRET, run_id, self.clock() + runner_ticket.DEFAULT_LIFETIME)):
+            with self.assertRaises(runner_ticket.TicketError):
+                runner_ticket.verify(secret, answer["ticket"], run, now=now)
+        self.assertEqual(self.run_row(run_id)["state"], "running")  # asking changes nothing about the run
+
+    def test_only_the_runs_own_client_is_given_one(self):
+        mine = self.start()["run"]["id"]
+        missing = self.call("GET", "/runs/r-" + "0" * 32, raw=True)
+        self.assertEqual(missing[0], 404)
+        for run_id in (mine, "r-" + "0" * 32):
+            # Another client's run and an id nobody has answer the same bytes, as GET does.
+            status, headers, payload = self.call("POST", f"/runs/{run_id}/ticket", token=OTHER_TOKEN, raw=True)
+            self.assertEqual((status, headers, payload), missing)
+            self.assertEqual(json.loads(payload), {"error": "no such run"})
+        self.assertEqual(self.fresh(mine, PLAIN_TOKEN), (403, {"error": "compute runs need may_run_compute"}))
+        for token in (MLBOX_TOKEN, MEDIABOX_TOKEN, "vap_wrong", None):  # a runner token is no token here
+            self.assertEqual(self.fresh(mine, token)[0], 401)
+        self.assertEqual(self.call("GET", f"/runs/{mine}/ticket")[0], 404)  # POST only
+        self.assertEqual(self.call("POST", f"/runs/{mine}/ticket", {"client": "other"})[0], 400)
+        self.assertEqual(self.call("POST", f"/runs/{mine}/ticket", {})[0], 200)
+        self.assertEqual(self.router._reissued.get("other"), None)
+
+    def test_which_runs_are_given_one(self):
+        self.register(MEDIABOX_TOKEN, cores=4)
+        queued = self.store.compute_create_run("ancilla", ["x"], cores=64, queue_until=self.clock() + 900,
+                                               clock=self.clock)
+        self.assertEqual(self.fresh(queued)[1]["reason"], "run is queued")
+        self.store.compute_end_run(queued, "failed", failure_reason=compute.NO_HOST, clock=self.clock)
+        status, answer = self.fresh(queued)
+        self.assertEqual((status, answer["reason"]), (409, "run never had a host"))
+        self.assertNotIn("ticket", answer)
+
+        run_id = self.start(host="mlbox")["run"]["id"]
+        self.beat(running=[run_id])
+        self.assertEqual(self.report(run_id)[0], 200)
+        ended = self.clock()
+        # A finished run's outputs wait at the runner: a ticket for as long as an hour after the end.
+        self.clock.at = ended + compute.TICKET_AFTER_END_SECONDS
+        status, answer = self.fresh(run_id)
+        self.assertEqual((status, answer["state"]), (200, "finished"))
+        runner_ticket.verify(MLBOX_SECRET, answer["ticket"], run_id, now=self.clock())
+        self.clock.at += 1
+        status, answer = self.fresh(run_id)
+        self.assertEqual((status, answer["reason"]), (409, "run ended too long ago"))
+        self.assertNotIn("ticket", answer)
+
+        # A run the router failed as lost may still be at its runner: its client may read and cancel it there.
+        self.beat(MEDIABOX_TOKEN)
+        lost = self.start(host="mediahost")["run"]["id"]
+        self.clock.at += compute.RUNNER_LOST_SECONDS + 1
+        status, answer = self.fresh(lost)
+        self.assertEqual((status, answer["state"], self.run_row(lost)["failure_reason"]),
+                         (200, "failed", "runner lost"))
+        runner_ticket.verify(MEDIABOX_SECRET, answer["ticket"], lost, now=self.clock())
+        # A host whose runner has left the configuration has no secret to sign with.
+        self.app.cfg = dataclasses.replace(
+            self.cfg, compute=ComputeConfig(True, self.cfg.compute.runners[:1], (IMAGE,)))
+        status, answer = self.fresh(lost)
+        self.assertEqual((status, answer["reason"]), (409, "host is not a configured pool host"))
+        self.assertNotIn("ticket", answer)
+
+    def test_a_cancelled_run_that_had_a_host_is_given_one(self):
+        run_id = self.start()["run"]["id"]
+        self.beat(running=[run_id])
+        self.call("POST", f"/runs/{run_id}/stop", {})
+        self.assertEqual(self.report(run_id, state="cancelled")[0], 200)
+        status, answer = self.fresh(run_id)
+        self.assertEqual((status, answer["state"]), (200, "cancelled"))
+
+    def test_a_client_is_held_to_thirty_fresh_tickets_a_minute(self):
+        mine = self.start()["run"]["id"]
+        theirs = self.start(OTHER_TOKEN)["run"]["id"]
+        for _ in range(compute.TICKETS_PER_MINUTE):
+            self.assertEqual(self.fresh(mine)[0], 200)
+            self.clock.at += 1
+        self.beat(running=[mine, theirs])
+        status, headers, payload = self.call("POST", f"/runs/{mine}/ticket", raw=True)
+        answer = json.loads(payload)
+        self.assertEqual((status, headers["Retry-After"], answer["limit"]), (429, "30", "tickets"))
+        self.assertNotIn("ticket", answer)
+        self.assertEqual(self.fresh(theirs, OTHER_TOKEN)[0], 200)   # each client has its own count
+        self.assertEqual(self.fresh(theirs)[0], 404)                # and a refusal is not counted
+        self.clock.at += 30
+        self.beat(running=[mine, theirs])
+        self.assertEqual(self.fresh(mine)[0], 200)
+        self.assertEqual(self.fresh(mine)[0], 429)
+
+    def test_the_lifetime_can_be_set_for_tests(self):
+        self.router.ticket_lifetime = 2
+        made = self.start()
+        self.assertEqual(made["ticket_expires"], int(self.clock()) + 2)
+        self.clock.at += 2
+        self.beat(running=[made["run"]["id"]])
+        again = self.fresh(made["run"]["id"])[1]
+        self.assertEqual(again["ticket_expires"], int(self.clock()) + 2)
+        runner_ticket.verify(MLBOX_SECRET, again["ticket"], made["run"]["id"], now=self.clock() + 1.5)
+
+
 class ApprovalTests(RouterCase):
     def setUp(self):
         super().setUp()
@@ -901,7 +1034,7 @@ class ClientRunTests(RouterCase):
 
 
 class SecretTests(RouterCase):
-    def test_no_secret_and_no_ticket_leaves_except_the_one_ticket_in_the_creating_answer(self):
+    def test_no_secret_and_no_ticket_leaves_except_in_the_two_answers_that_issue_one(self):
         errors, records = io.StringIO(), []
         handler = logging.Handler()
         handler.emit = records.append
@@ -924,6 +1057,11 @@ class SecretTests(RouterCase):
             call("GET", "/runs")
             call("GET", "/pool")
             call("GET", f"/runs/{run_id}", token=OTHER_TOKEN)
+            _, again = call("POST", f"/runs/{run_id}/ticket")                            # 200: the second ticket
+            call("POST", f"/runs/{run_id}/ticket", token=OTHER_TOKEN)                    # 404
+            call("POST", f"/runs/{run_id}/ticket", {"ticket": issued})                   # 400
+            call("GET", f"/runs/{run_id}")
+            call("GET", "/runs")
             call("POST", "/runs", {"request": self.request(), "wait": 2})                # no host: 503
             call("POST", "/runs", {"request": self.request(image="evil")})               # 403
             call("POST", "/runs", {"request": {"command": ["x"], "cpus": float("nan")}})  # 400
@@ -935,22 +1073,31 @@ class SecretTests(RouterCase):
             call("POST", "/hosts/register", {"labels": [], "cores": 4, "memory_mb": 1, "version": "0.1",
                                              "data_url": f"http://{MLBOX_SECRET}@x:1"}, MLBOX_TOKEN)
             call("GET", f"/runs/{run_id}")
+            self.clock.at += 1
+            _, last = call("POST", f"/runs/{run_id}/ticket")                             # 200 for an ended run
         self.assertEqual([status for _, _, status, _ in answers],
-                         [200, 201, 200, 200, 200, 200, 404, 503, 403, 400, 400, 200, 200, 200, 400, 400, 200])
+                         [200, 201, 200, 200, 200, 200, 404, 200, 404, 400, 200, 200, 503, 403, 400, 400, 200,
+                          200, 200, 400, 400, 200, 200])
         with_ticket = [index for index, (_, _, _, text) in enumerate(answers) if '"ticket' in text]
-        self.assertEqual(with_ticket, [1])
-        signature = issued.rsplit(".", 1)[1]
-        everything = "".join(text for index, (_, _, _, text) in enumerate(answers) if index != 1)
+        self.assertEqual(with_ticket, [1, 7, 22])
+        self.assertEqual([answers[index][:2] for index in with_ticket],
+                         [("POST", "/runs"), ("POST", f"/runs/{run_id}/ticket"), ("POST", f"/runs/{run_id}/ticket")])
+        again, last = again["ticket"], last["ticket"]
+        self.assertEqual(len({issued, again, last}), 3)
+        signatures = [text.rsplit(".", 1)[1] for text in (issued, again, last)]
+        everything = "".join(text for index, (_, _, _, text) in enumerate(answers) if index not in with_ticket)
         logged = errors.getvalue() + "".join(record.getMessage() for record in records)
-        for secret in (MLBOX_SECRET, MEDIABOX_SECRET, issued, signature, MLBOX_TOKEN, TOKEN):
+        for secret in (MLBOX_SECRET, MEDIABOX_SECRET, issued, again, last, *signatures, MLBOX_TOKEN, TOKEN):
             self.assertNotIn(secret, everything)
             self.assertNotIn(secret, logged)
-        self.assertNotIn(MLBOX_SECRET, answers[1][3])
+        for index in with_ticket:
+            self.assertNotIn(MLBOX_SECRET, answers[index][3])
+            self.assertEqual(answers[index][3].count('"ticket"'), 1)
         self.assertNotIn(MLBOX_SECRET, repr(self.cfg))
         # The ticket is not kept: nothing in the database holds it or the secret.
         stored = Path(self.dir.name, "m.db").read_bytes()
-        for secret in (MLBOX_SECRET.encode(), issued.encode(), signature.encode()):
-            self.assertNotIn(secret, stored)
+        for secret in (MLBOX_SECRET, issued, again, last, *signatures):
+            self.assertNotIn(secret.encode(), stored)
 
 
 class ServedTests(RouterCase):
@@ -1023,7 +1170,8 @@ class DocsTests(unittest.TestCase):
         section = text[start:]
         self.assertNotIn("\n## ", section[1:])  # the last section, so the rest of the page does not name it
         for route in ("POST /api/v1/compute/runs", "GET /api/v1/compute/runs/{id}",
-                      "POST /api/v1/compute/runs/{id}/stop", "GET /api/v1/compute/runs",
+                      "POST /api/v1/compute/runs/{id}/stop", "POST /api/v1/compute/runs/{id}/ticket",
+                      "GET /api/v1/compute/runs",
                       "GET /api/v1/compute/pool", "POST /api/v1/compute/hosts/register",
                       "POST /api/v1/compute/hosts/heartbeat", "POST /api/v1/compute/runs/{id}/result"):
             self.assertIn(route, section)

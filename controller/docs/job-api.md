@@ -442,7 +442,7 @@ A client needs `may_run_compute` (`python3 -m vapula.apitoken NAME --may-run-com
 
 | Token | Routes | Otherwise |
 | --- | --- | --- |
-| An API client with `may_run_compute` | the five client routes | 403 without the scope; 403 on a runner route |
+| An API client with `may_run_compute` | the six client routes | 403 without the scope; 403 on a runner route |
 | A runner (`vaprun_...`) | the three runner routes, for its own host and its own runs | 401 everywhere else, as an unknown token; another host's run reads as 404 |
 
 A client sees and stops only its own runs; any other run id reads as 404. Times are seconds since the Unix epoch.
@@ -471,7 +471,7 @@ The run id is chosen by Vapula (`r-` and 32 hexadecimal digits); a client cannot
  "host": "mlbox", "data_url": "http://192.168.1.20:8787", "ticket": "v2....", "ticket_expires": 1763140000}
 ```
 
-Send the snapshot to `data_url` + `/v1/runs/<id>` with `Authorization: Vapula-Ticket <ticket>` within the ticket's five minutes. This answer is the only place the ticket appears; it is not stored and cannot be read again.
+Send the snapshot to `data_url` + `/v1/runs/<id>` with `Authorization: Vapula-Ticket <ticket>` within the ticket's five minutes. This ticket is the only one that can start the run, and this answer is the only place it appears; it is not stored and cannot be read again. It also serves the run's status, outputs and cancel on the runner while it lasts; after that, ask for a fresh one with `POST /api/v1/compute/runs/{id}/ticket`.
 
 | Status | When |
 | --- | --- |
@@ -501,6 +501,28 @@ Host choice, in order: the host is enabled and its runner is in `compute.runners
 ### POST /api/v1/compute/runs/{id}/stop
 
 A queued run is cancelled at once. A running run is flagged (`stop_requested`), its runner is told on its next heartbeat, and the run becomes `cancelled` when the runner reports. Answers the run as above; stopping an ended run changes nothing.
+
+### POST /api/v1/compute/runs/{id}/ticket
+
+A fresh ticket for the client's own run, for a run that has outlived its first one. No body (or `{}`). 200, with `Cache-Control: no-store`:
+
+```json
+{"id": "r-...", "state": "running", "host": "mlbox", "data_url": "http://192.168.1.20:8787",
+ "ticket": "v2....", "ticket_expires": 1763140300}
+```
+
+The ticket is signed for the run id and the client's name and for no run request (its request field is `-`; `runner/README.md`, "Tickets"). The runner takes it for the run's status, its declared outputs and cancel, and never for a start. It lasts five minutes. `vapula run` asks for one before it fetches the declared outputs of a run whose first ticket has expired.
+
+It is a route of its own, and a POST, so that a ticket is never in the answer to a GET (which a proxy may cache and an access log may be taken to be harmless), and so that reading a run never mints a credential. Like the first ticket it is in this one answer only: not stored, not logged, not readable again; ask again for another.
+
+| Status | When |
+| --- | --- |
+| 404 | Not this client's run, or no such run (the two read the same) |
+| 409 | Nothing to sign for or with; `reason` says which: `run is queued` (no host yet), `run never had a host` (it ended while queued), `host is not a configured pool host` (the runner left `compute.runners`, so there is no secret), `run ended too long ago` |
+| 429 | More than 30 fresh tickets for this client within 60 seconds (`"limit": "tickets"`, with `Retry-After`) |
+| 400 | A body that is not empty or `{}` |
+
+A ticket is signed while the run is `running` and for one hour after it ended, however it ended. The runner keeps a finished run's status and outputs for its `retain_seconds` (900 by default), which Vapula is not told; the hour covers a runner set to keep them longer, and a ticket for a run its runner has forgotten opens nothing there (404). A run failed as `runner lost` or `runner does not have the run` is given one too: the runner may be out of Vapula's sight and still within the client's, and the ticket is how the client reads or cancels the run there. The limit of 30 a minute is counted in memory, per client, over tickets actually signed; one run needs one every five minutes at most.
 
 ### GET /api/v1/compute/pool
 

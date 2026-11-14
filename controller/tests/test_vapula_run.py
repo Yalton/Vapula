@@ -198,15 +198,17 @@ class FakeRunner:
 class FakeRouter:
     """Vapula's compute routes, scripted. Unless `script[name]` says otherwise it answers as the
     router does: `create` (POST /runs) gives the run an id, the host `testbox`, the data port
-    of *runner_port* and a ticket signed with SECRET for the request it was sent; `stop`
-    (POST /runs/ID/stop), `view` (GET /runs/ID) and `pool` (GET /pool) answer 200."""
+    of *runner_port* and a ticket signed with SECRET for the request it was sent; `ticket`
+    (POST /runs/ID/ticket) gives a fresh one signed for no request; `stop` (POST /runs/ID/stop),
+    `view` (GET /runs/ID) and `pool` (GET /pool) answer 200."""
 
     def __init__(self, runner_port, secret=SECRET):
         self.runner_port, self.secret = runner_port, secret
         self.requests = []
         self.tickets = []
         self.script = {}
-        self.lifetime = 300
+        self.lifetime = 300         # of the ticket that comes with the run
+        self.fresh_lifetime = 300   # of one asked for later
         self.hosts = [{"name": "testbox", "labels": ["linux", "python"], "cores": 16, "free_cores": 12,
                        "memory_mb": 64000, "pressure": 1.5, "running": 1, "enabled": True, "live": True,
                        "runner_version": "0.1", "disk": None}]
@@ -219,10 +221,11 @@ class FakeRouter:
             def answer(self):
                 self.close_connection = True
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                route = re.fullmatch(r"/api/v1/compute/(runs|pool)(?:/([^/]+))?(/stop)?", self.path)
-                name = {("POST", "runs", False, False): "create", ("POST", "runs", True, True): "stop",
-                        ("GET", "runs", True, False): "view", ("GET", "pool", False, False): "pool"}.get(
-                    (self.command, route.group(1), bool(route.group(2)), bool(route.group(3)))) if route else None
+                route = re.fullmatch(r"/api/v1/compute/(runs|pool)(?:/([^/]+))?(/stop|/ticket)?", self.path)
+                name = {("POST", "runs", False, None): "create", ("POST", "runs", True, "/stop"): "stop",
+                        ("POST", "runs", True, "/ticket"): "ticket",
+                        ("GET", "runs", True, None): "view", ("GET", "pool", False, None): "pool"}.get(
+                    (self.command, route.group(1), bool(route.group(2)), route.group(3))) if route else None
                 request = {"name": name, "method": self.command, "path": self.path, "run_id": route and route.group(2),
                            "token": self.headers.get("Authorization", ""), "raw": raw,
                            "body": json.loads(raw) if raw else None}
@@ -252,6 +255,14 @@ class FakeRouter:
                                     runner_ticket.canonical_request(request["body"]["request"]))
         self.tickets.append(ticket)
         answer_json(201, {"run": {"id": run_id, "state": "running", "host": "testbox"}, "host": "testbox",
+                          "data_url": f"http://127.0.0.1:{self.runner_port}", "ticket": ticket,
+                          "ticket_expires": expires})(handler, request)
+
+    def answer_ticket(self, handler, request):
+        expires = int(time.time()) + self.fresh_lifetime
+        ticket = runner_ticket.sign(self.secret, request["run_id"], "tester", expires)   # no request: cannot start
+        self.tickets.append(ticket)
+        answer_json(200, {"id": request["run_id"], "state": "finished", "host": "testbox",
                           "data_url": f"http://127.0.0.1:{self.runner_port}", "ticket": ticket,
                           "ticket_expires": expires})(handler, request)
 
@@ -1328,27 +1339,90 @@ class OutputsTests(ClientCase):
         self.assertEqual((self.repo / "out" / "deep" / "r.txt").read_text(), "result\n")
         fetch, = runner.of("GET", "/outputs")
         self.assertEqual(fetch["run_id"], runner.of("POST")[0]["run_id"])
-        # The one ticket Vapula gave: the client cannot make another.
+        # The ticket that came with the run still has time: Vapula is not asked for another.
         self.assertEqual(fetch["ticket"], runner.of("POST")[0]["ticket"])
         runner_ticket.verify(SECRET, fetch["ticket"], fetch["run_id"])
+        self.assertEqual([request["name"] for request in runner.router.requests], ["create"])
         self.assertEqual(sorted(path.name for path in self.tmp.iterdir()), ["home", "outside", "tree"])   # no temp files
 
-    def test_outputs_of_a_run_that_outlasted_its_ticket_are_not_fetched_and_a_zero_becomes_70(self):
-        """Until Vapula can issue a second ticket (vap-oq6f.24): said plainly, and never a silent 0."""
-        for status, code in ((0, 70), (5, 5)):
-            runner = self.fake()
-            runner.router.lifetime = 1          # the ticket is at its end by the time the run is over
-            self.write(".vapula/run.toml", 'requires = ["python"]\n[outputs]\npaths = ["out/**"]\n')
-            runner.script[("POST", "")] = stream(frame(b"O", b"ran\n"), exited(status, outputs={
-                "available": True, "files": 1, "bytes": 1, "skipped": [], "error": ""}))
-            runner.script[("GET", "/outputs")] = answer_bytes(tar_of(("out/r.txt", b"result\n")))
+    def outlasting(self, status=0):
+        """A run with a declared output that is over only when its ticket is at its end."""
+        runner = self.fake()
+        runner.router.lifetime = 1
+        self.write(".vapula/run.toml", 'requires = ["python"]\n[outputs]\npaths = ["out/**"]\n')
+        runner.script[("POST", "")] = stream(frame(b"O", b"ran\n"), exited(status, outputs={
+            "available": True, "files": 1, "bytes": 1, "skipped": [], "error": ""}))
+        runner.script[("GET", "/outputs")] = answer_bytes(tar_of(("out/r.txt", b"result\n")))
+        return runner
+
+    def test_outputs_of_a_run_that_outlasted_its_ticket_are_fetched_with_a_fresh_one_from_vapula(self):
+        for status in (0, 5):
+            runner = self.outlasting(status)
             done = self.run_cli("--", "make")
-            self.assertEqual((done.returncode, done.stdout), (code, b"ran\n"), done.stderr)
-            self.assertEqual(done.stderr, b"vapula run: the declared outputs were not copied back: the run outlasted "
-                                          b"its ticket, and Vapula cannot issue another yet (vap-oq6f.24); runner "
-                                          b"testbox keeps them for a while\n")
-            self.assertEqual(runner.of("GET", "/outputs"), [])
-            self.assertFalse((self.repo / "out").exists())
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (status, b"ran\n", b""))
+            self.assertEqual((self.repo / "out" / "r.txt").read_text(), "result\n")
+            shutil.rmtree(self.repo / "out")
+            self.assertEqual([request["name"] for request in runner.router.requests], ["create", "ticket"])
+            asked = runner.router.of("ticket")[0]
+            fetch, = runner.of("GET", "/outputs")
+            self.assertEqual((asked["run_id"], asked["token"], asked["raw"]),
+                             (fetch["run_id"], f"Bearer {TOKEN}", b""))
+            # The fresh ticket, not the first: this run's, and one that cannot start anything.
+            first, fresh = runner.router.tickets
+            self.assertEqual((runner.of("POST")[0]["ticket"], fetch["ticket"]), (first, fresh))
+            found = runner_ticket.verify(SECRET, fresh, fetch["run_id"])
+            self.assertEqual((found.client, found.request), ("tester", ""))
+
+    def test_without_a_fresh_ticket_the_outputs_are_not_fetched_and_a_zero_becomes_70(self):
+        """Vapula refuses, is gone or answers nonsense: said plainly, and never a silent 0."""
+        gone = answer_json(409, {"error": "the run's host is no longer a pool host of this controller",
+                                 "reason": "host is not a configured pool host"})
+        for answer, why in (
+                (gone, b"HTTP 409: the run's host is no longer a pool host of this controller"),
+                (answer_json(404, {"error": "no such run"}), b"HTTP 404: no such run"),
+                (answer_json(429, {"error": "slow down", "limit": "tickets"}), b"HTTP 429: slow down"),
+                (answer_json(200, {"ticket": "has a space", "ticket_expires": 1}), b"its answer holds no usable ticket"),
+                (answer_json(200, {"ticket": "v2.x", "ticket_expires": "soon"}), b"its answer holds no usable ticket"),
+                (lambda handler, request: handler.connection.close(), b"cannot reach Vapula at 127.0.0.1 port ")):
+            for status, code in ((0, 70), (5, 5)):
+                runner = self.outlasting(status)
+                runner.router.script["ticket"] = answer
+                done = self.run_cli("--", "make")
+                self.assertEqual((done.returncode, done.stdout), (code, b"ran\n"), done.stderr)
+                self.assertTrue(done.stderr.startswith(
+                    b"vapula run: the declared outputs were not copied back: the run outlasted its ticket, and "
+                    b"Vapula gave no fresh one (") and done.stderr.count(b"\n") == 1, done.stderr)
+                self.assertIn(why, done.stderr)
+                self.assertNotIn(b"vap-oq6f", done.stderr)
+                self.assertEqual(runner.of("GET", "/outputs"), [])
+                self.assertFalse((self.repo / "out").exists())
+
+    def test_a_ticket_the_runner_calls_expired_is_replaced_once_and_the_fetch_tried_again(self):
+        """The runner's clock decides. A ticket this machine still trusts may be over there."""
+        runner = self.fake()
+        self.write(".vapula/run.toml", 'requires = ["python"]\n[outputs]\npaths = ["out/**"]\n')
+        runner.script[("POST", "")] = stream(exited(0, outputs={
+            "available": True, "files": 1, "bytes": 1, "skipped": [], "error": ""}))
+        data = answer_bytes(tar_of(("out/r.txt", b"result\n")))
+
+        def by_ticket(handler, request):
+            (data if request["ticket"] == runner.router.tickets[-1] and len(runner.router.tickets) > 1
+             else answer_json(401, {"error": "ticket refused: expired"}))(handler, request)
+
+        runner.script[("GET", "/outputs")] = by_ticket
+        done = self.run_cli("--", "make")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual((self.repo / "out" / "r.txt").read_text(), "result\n")
+        self.assertEqual([request["ticket"] for request in runner.of("GET", "/outputs")], runner.router.tickets)
+        # A runner that refuses the fresh one as well is asked no third time.
+        shutil.rmtree(self.repo / "out")
+        runner.script[("GET", "/outputs")] = answer_json(401, {"error": "ticket refused: bad signature"})
+        before = len(runner.requests), len(runner.router.requests)
+        done = self.run_cli("--", "make")
+        self.assertEqual(done.returncode, 70)
+        self.assertEqual(done.stderr, b"vapula run: the declared outputs were not copied back: runner testbox "
+                                      b"answered HTTP 401: ticket refused: bad signature\n")
+        self.assertEqual((len(runner.requests) - before[0], len(runner.router.requests) - before[1]), (3, 2))
 
     def test_a_run_that_declared_none_or_has_none_fetches_nothing(self):
         runner, done = self.run_with_outputs(b"", described={"available": False, "files": 0, "bytes": 0,

@@ -121,12 +121,13 @@ class EndToEnd(ClientCase):
         return self.until(lambda: (lambda run: run if run["state"] == state else None)(self.router(f"/runs/{run_id}")),
                           f"run {run_id} becoming {state} on the router")
 
-    def fake_docker(self, mode):
+    def fake_docker(self, mode, seconds=0):
         state = self.tmp / "docker-state"
         state.mkdir(exist_ok=True)
         script = self.tmp / "fake_docker.py"
         script.write_text(_fake_docker_source())
-        env = patch.dict(os.environ, {"FAKE_DOCKER_STATE": str(state), "FAKE_DOCKER_MODE": mode})
+        env = patch.dict(os.environ, {"FAKE_DOCKER_STATE": str(state), "FAKE_DOCKER_MODE": mode,
+                                      "FAKE_DOCKER_SECONDS": str(seconds)})
         env.start()
         self.addCleanup(env.stop)
         return [sys.executable, str(script)]
@@ -166,6 +167,60 @@ class EndToEnd(ClientCase):
         run = self.recorded(record.run_id, "cancelled")
         self.assertEqual(run["host"], "testbox")
         self.until(lambda: self.router("/pool")["hosts"][0]["free_cores"] == 4, "the run's cores being free again")
+
+    def short_tickets(self, seconds):
+        """Tickets that last *seconds*, not five minutes, and every fresh one the router then signs."""
+        router = self.app.compute_router
+        router.ticket_lifetime = seconds
+        signed, reissue = [], router.reissue
+
+        def noted(caller, run_id):
+            answer = reissue(caller, run_id)
+            signed.append((run_id, time.time(), answer["ticket_expires"]))
+            return answer
+
+        router.reissue = noted
+        return signed
+
+    def test_a_run_that_outlives_its_ticket_has_its_outputs_fetched_with_a_fresh_one(self):
+        signed = self.short_tickets(4)
+        port, loop = self.start_runner(self.fake_docker("exit:0", seconds=5))
+        self.write(".vapula/run.toml", 'requires = ["python"]\ncpus = 1\n[outputs]\npaths = ["sub/**"]\n')
+        process = self.start_cli("--", "make")
+        record = self.until(lambda: [record for record in port.service._records.values()
+                                     if record.executed_at is not None], "the run starting")[0]
+        began = time.time()
+        # The stand-in runs nothing, so the output is the snapshot's own file: changed here
+        # meanwhile, it reads as it was sent once the outputs have been copied back.
+        self.write("sub/run.sh", "changed while the run went on\n")
+        self.assertEqual(process.wait(40), 0)
+        self.assertEqual((process.stderr.read(), sorted(process.stdout.read().split())), (b"", [b"err", b"out"]))
+        self.assertEqual((self.repo / "sub" / "run.sh").read_text(), "echo run\n")
+        # One fresh ticket, asked for when the first was over, and the runner took it.
+        (run_id, at, expires), = signed
+        self.assertEqual(run_id, record.run_id)
+        first_expired = int(self.app.store.compute_run(run_id)["started_at"]) + 4
+        self.assertGreaterEqual(at, first_expired - 2)       # the client's margin
+        self.assertGreaterEqual(time.time(), first_expired)
+        self.assertGreater(at - began, 3)
+        self.assertEqual(expires - int(at), 4)
+        self.assertIsNone(record.outputs.path)               # fetched whole, so the runner let them go
+        run = self.recorded(run_id, "finished")
+        self.assertEqual((run["exit_status"], run["host"]), (0, "testbox"))
+
+    @unittest.skipUnless(_image_present(), f"run image {IMAGE} is not present locally")
+    def test_a_real_container_that_outlives_its_ticket_has_its_outputs_fetched(self):
+        before = _docker("ps", "--all", "--quiet", "--filter", "label=vapula.runner=1").split()
+        signed = self.short_tickets(4)
+        port, loop = self.start_runner(runner_execute.DOCKER)
+        self.write(".vapula/run.toml", f'image = "{IMAGE}"\nrequires = ["python"]\ncpus = 1\ntimeout = 60\n'
+                                       'network = "none"\n[outputs]\npaths = ["out/**"]\n')
+        done = self.run_cli("--", "sh", "-c", "sleep 6; mkdir out; echo result > out/r.txt", timeout=120)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
+        self.assertEqual((self.repo / "out" / "r.txt").read_text(), "result\n")
+        self.assertEqual(len(signed), 1)
+        self.recorded(signed[0][0], "finished")
+        self.assertEqual(_docker("ps", "--all", "--quiet", "--filter", "label=vapula.runner=1").split(), before)
 
     @unittest.skipUnless(_image_present(), f"run image {IMAGE} is not present locally")
     def test_the_same_with_a_real_container(self):

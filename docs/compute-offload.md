@@ -219,6 +219,7 @@ Under `/api/v1/compute`, added to the route table in `job_api.py`:
 | `POST /runs` | client | create a run; answers host, data URL and ticket, or queues |
 | `GET /runs/{id}` | client | state, host, exit status |
 | `POST /runs/{id}/stop` | client | cancel |
+| `POST /runs/{id}/ticket` | client | a fresh ticket for its own run: status, outputs and cancel on the runner, never a start |
 | `GET /runs` | client | this client's recent runs |
 | `GET /pool` | client | hosts, labels, free cores, pressure, queue length |
 | `POST /hosts/register` | runner | announce name, labels, cores, version, data URL |
@@ -251,7 +252,10 @@ For each run it:
 1. Accepts the snapshot on its data port, checking the controller's ticket
    (HMAC over run id, client, expiry and a SHA-256 of the run request, with
    a per-runner secret; valid for one run, that one request, and a few
-   minutes). The format is in `runner/README.md`, "Tickets".
+   minutes). The format is in `runner/README.md`, "Tickets". A run usually
+   outlasts those minutes: for its status, its outputs and cancel the
+   client asks the router for a fresh ticket, signed over the run id, the
+   client and an expiry and no request, which starts nothing.
 2. Unpacks it into a fresh directory under its work root.
 3. Starts one container with the same hardening the fleet uses today
    (`controller/fleet/isolation.py`, `_hardening_args`): unprivileged user,

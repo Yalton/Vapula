@@ -237,9 +237,10 @@ There are two kinds of ticket, told apart by the `request` field:
   by both using the canonical encoding below.
 - **A ticket without a request** (`-`) cannot start a run (403). It is
   bound to the run id and the client, as every ticket is, and is all that
-  status, outputs and cancel need. Whoever issues a ticket again for a run
-  that has outlived its first one (`vap-oq6f.24`) signs this kind, and
-  needs to know only the run id and the client's name, not the request.
+  status, outputs and cancel need. The controller signs this kind when a
+  run's own client asks for a fresh ticket
+  (`POST /api/v1/compute/runs/{id}/ticket`, `controller/docs/job-api.md`):
+  it takes only the run id and the client's name, not the request.
 
 A ticket that starts a run is also accepted for that run's status, outputs
 and cancel while it lasts; the request field is not looked at there.
@@ -277,7 +278,11 @@ What the runner enforces:
 - Status, outputs and cancel need a ticket that is valid at that moment.
   A run that outlasts its ticket (most do) needs a fresh ticket for the
   same run id and the same client; a ticket naming another client is
-  answered 403.
+  answered 403. The client gets one from the controller, which signs it
+  while the run goes on and for an hour after it ended; `vapula run` asks
+  before it fetches the outputs of a run whose first ticket is over. A
+  finished run's status and outputs are here for `retain_seconds` (900 by
+  default) and no longer, whatever ticket is shown.
 - The runner's and the signer's clocks must agree to well within a
   ticket's lifetime.
 - Neither the secret nor a ticket is written to the log.

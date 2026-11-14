@@ -28,10 +28,12 @@ client.env:
 
 The ticket is good for five minutes from Vapula's answer. That covers the
 start of the upload, whatever the run then takes. Declared outputs are
-fetched with the same ticket, so a run that ends later than that cannot have
-its outputs copied back until Vapula can issue a second ticket (vap-oq6f.24);
-the run's exit status then becomes 70 if it was 0. Neither the token nor the
-ticket is ever printed or put on a command line.
+fetched when the run has ended; if the ticket is at its end by then, Vapula
+is asked for a fresh one first (POST /api/v1/compute/runs/ID/ticket), which
+reads the run and its outputs and cannot start anything. If Vapula gives
+none, the outputs are not copied back and the run's exit status becomes 70
+if it was 0. Neither the token nor a ticket is ever printed or put on a
+command line.
 
 Exit codes of `vapula run` that are not the command's, each with one line
 starting "vapula run:" on standard error: 64 the call or the tree is refused
@@ -877,6 +879,26 @@ class _Router:
         except RunError:
             return False
 
+    def ticket(self, run_id, timeout=TIMEOUT):
+        """POST /runs/<id>/ticket: a fresh (ticket, its expiry) for a run this client owns, good
+        for status, outputs and cancel on its runner. OutputsError, with why, when Vapula gives none."""
+        def none(why):
+            return OutputsError(f"the run outlasted its ticket, and Vapula gave no fresh one ({why})")
+
+        try:
+            status, answer = self.call("POST", f"/runs/{run_id}/ticket", timeout=timeout)
+        except RunError as error:
+            raise none(str(error)) from None
+        if status != 200:
+            said = answer.get("error")
+            raise none(f"HTTP {status}" + (f": {_show(said)[:300]}" if isinstance(said, str) and said else ""))
+        ticket, expires = answer.get("ticket"), answer.get("ticket_expires")
+        # Said without the answer's text: the ticket is in it.
+        if not (isinstance(ticket, str) and _TICKET.fullmatch(ticket) and isinstance(expires, int)
+                and not isinstance(expires, bool)):
+            raise none("its answer holds no usable ticket")
+        return ticket, expires
+
     def failure(self, run_id, timeout=5):
         """Why Vapula says the run failed, if it does and can be asked: "" otherwise."""
         try:
@@ -936,8 +958,9 @@ class _Runner:
         self.settled = False        # whether the run has ended, or is detached: nothing left to stop
 
     def authorization(self):
-        # The one ticket Vapula gave for this run. It was signed for the request, starts
-        # the run, and serves status, outputs and cancel for as long as it lasts.
+        # The ticket Vapula gave with the run was signed for the request, starts the run, and
+        # serves status, outputs and cancel for as long as it lasts. One asked for later
+        # (_Router.ticket) takes its place here and serves those three only.
         return "Vapula-Ticket " + self.ticket
 
     def expired(self):
@@ -1210,13 +1233,28 @@ def unpack_outputs(source, top, patterns, limit):
         os.close(directory)
 
 
-def fetch_outputs(runner, top, patterns, limit):
-    """Download the run's outputs and unpack them into the tree; the number of files written."""
-    try:
-        connection, response = runner.ask("GET", "/outputs", SEND_TIMEOUT)
-    except (OSError, http.client.HTTPException) as error:
-        raise OutputsError(f"runner {_show(runner.name)} could not be asked for them: "
-                           f"{getattr(error, 'strerror', None) or error}") from None
+def fetch_outputs(runner, top, patterns, limit, renew=None):
+    """Download the run's outputs and unpack them into the tree; the number of files written.
+
+    *renew*() gives *runner* a fresh ticket from Vapula, or raises OutputsError. It is called
+    first when the ticket is at its end by this machine's clock, and once when the runner
+    itself refuses the ticket (401): the two clocks need not agree.
+    """
+    renewed = False
+    if renew is not None and runner.expired():
+        renew()
+        renewed = True
+    while True:
+        try:
+            connection, response = runner.ask("GET", "/outputs", SEND_TIMEOUT)
+        except (OSError, http.client.HTTPException) as error:
+            raise OutputsError(f"runner {_show(runner.name)} could not be asked for them: "
+                               f"{getattr(error, 'strerror', None) or error}") from None
+        if response.status != 401 or renew is None or renewed:
+            break
+        connection.close()
+        renew()
+        renewed = True
     try:
         if response.status != 200:
             raise OutputsError(f"runner {_show(runner.name)} answered {_refusal(response)}")
@@ -1430,13 +1468,13 @@ def _attend(args, router, runner, request, snapshot, size, top, outputs, limit, 
             _note(f"output not copied back: {_show(str(line))[:300]}")
         if packed.get("error"):
             problem = _show(str(packed["error"]))[:300]
-        elif packed.get("available") and runner.expired():
-            # Fetching needs a ticket that is valid now, and this client can no longer make one.
-            problem = (f"the run outlasted its ticket, and Vapula cannot issue another yet (vap-oq6f.24); "
-                       f"runner {_show(runner.name)} keeps them for a while")
         elif packed.get("available"):
+            def renew():
+                # Fetching needs a ticket that is valid now; Vapula signs one for a run this client owns.
+                runner.ticket, runner.expires = router.ticket(runner.run_id)
+
             try:
-                fetch_outputs(runner, top, outputs, limit)
+                fetch_outputs(runner, top, outputs, limit, renew)
             except OutputsError as error:
                 problem = str(error)
         if problem:

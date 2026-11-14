@@ -17,7 +17,9 @@ over the run request the router approved.
 Nothing here runs on a timer. Lost runners and expired queue places are found by `Router.sweep`,
 which every compute route runs first, and which a waiting `POST /runs` runs once a second.
 
-Never log or return a ticket_secret, and return a ticket only in the answer that creates its run.
+Never log or return a ticket_secret. A ticket is returned in two answers only, both to a POST by
+the run's own client: the one that creates the run, and POST /runs/ID/ticket, which signs a fresh
+ticket that cannot start a run. No ticket is stored, logged or put in any other answer.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ import math
 import re
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from urllib.parse import urlsplit
 
 # The runner's ticket code. deploy.sh ships controller/ only, so the controller cannot import the
@@ -57,6 +59,13 @@ QUEUE_GRACE_SECONDS = 10        # a queued run this far past its deadline has no
 LIMIT_RETRY_SECONDS = 60
 NO_HOST_RETRY_SECONDS = 30
 RUN_LIST_LIMIT = 100
+# A fresh ticket is signed for an ended run this long after its end. The runner keeps a finished
+# run's state and outputs for its own retain_seconds (default 900), which the router is not told;
+# an hour covers that default four times over, and a ticket for a run the runner has forgotten
+# opens nothing there (404).
+TICKET_AFTER_END_SECONDS = 3600
+TICKETS_PER_MINUTE = 30         # fresh tickets one client may be signed in any 60 seconds
+TICKET_WINDOW_SECONDS = 60
 MAX_REQUEST_BYTES = 45000       # the request travels base64url in one header line of about 64 kB
 MAX_LABELS = 32
 MAX_RUNNING_RUNS = 256
@@ -72,6 +81,11 @@ RUN_MISSING = "runner does not have the run"
 NO_HOST = "no host free"
 CLIENT_GONE = "client went away while queued"
 PROVISIONAL = (RUNNER_LOST, RUN_MISSING)
+# Why POST /runs/ID/ticket signed nothing (409, in "reason").
+TICKET_QUEUED = "run is queued"
+TICKET_NO_HOST = "run never had a host"
+TICKET_NO_RUNNER = "host is not a configured pool host"
+TICKET_TOO_OLD = "run ended too long ago"
 
 _LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
 _HOST_NAME = re.compile(r"[a-z0-9-]{1,40}")
@@ -205,6 +219,10 @@ class Router:
         # Heartbeats older than the router itself say nothing: after a restart every runner gets
         # RUNNER_LOST_SECONDS to be heard from before its runs are called lost.
         self.started = clock()
+        # Seconds a ticket signed here lasts. Tests shorten it; the runner refuses a ticket that
+        # expires more than its ticket_max_lifetime (600 s) ahead.
+        self.ticket_lifetime = ticket.DEFAULT_LIFETIME
+        self._reissued = {}     # client name -> when its recent fresh tickets were signed
         self._lock = threading.RLock()
         self._changed = threading.Condition()
         self.pause = self._pause
@@ -465,11 +483,51 @@ class Router:
                 return 409, {"error": "the run was stopped while it was queued", "run": self.view(run)}, {}
             return (503, {"error": "no host was free within the wait", "reason": NO_HOST, "run": self.view(run)},
                     {"Retry-After": str(NO_HOST_RETRY_SECONDS)})
-        expires = int(self.clock()) + ticket.DEFAULT_LIFETIME
+        expires = int(self.clock()) + self.ticket_lifetime
         signed = ticket.sign(self._signable()[host["name"]].ticket_secret, run_id, client.name, expires,
                              ticket.canonical_request(request))
         return 201, {"run": self.view(run), "host": host["name"], "data_url": host["data_url"],
                      "ticket": signed, "ticket_expires": expires}, {}
+
+    def reissue(self, client, run_id):
+        """POST /runs/ID/ticket: a fresh ticket for the client's own run, or None for a run not
+        its own. Refused (409, with a reason) when there is nothing to sign for or with.
+
+        The ticket is signed without a run request, so the runner takes it for status, outputs
+        and cancel and never for a start. It is signed for a run that has a host whose runner is
+        still in the configuration: while it runs, and for TICKET_AFTER_END_SECONDS after it
+        ended, however it ended (a run the router failed as "runner lost" may still be at its
+        runner). Each client is held to TICKETS_PER_MINUTE; the count is kept in memory only.
+        """
+        with self._lock:
+            run = self.owned(client, run_id)
+            if run is None:
+                return None
+            now = self.clock()
+            if run["state"] == "queued":
+                raise Refused(409, "the run is queued: it has no host yet", reason=TICKET_QUEUED)
+            if not run["host"]:
+                raise Refused(409, "the run ended without ever having a host", reason=TICKET_NO_HOST)
+            runner, host = self._signable().get(run["host"]), self.store.compute_host(run["host"])
+            if runner is None or host is None:
+                raise Refused(409, "the run's host is no longer a pool host of this controller",
+                              reason=TICKET_NO_RUNNER)
+            if run["finished_at"] is not None and now - run["finished_at"] > TICKET_AFTER_END_SECONDS:
+                raise Refused(409, f"the run ended more than {TICKET_AFTER_END_SECONDS} seconds ago; its "
+                                   f"runner no longer keeps it", reason=TICKET_TOO_OLD)
+            recent = self._reissued.setdefault(client.name, deque())
+            while recent and now - recent[0] >= TICKET_WINDOW_SECONDS:
+                recent.popleft()
+            if len(recent) >= TICKETS_PER_MINUTE:
+                again = max(1, math.ceil(TICKET_WINDOW_SECONDS - (now - recent[0])))
+                raise Refused(429, f"this client has been given {TICKETS_PER_MINUTE} fresh tickets within "
+                                   f"{TICKET_WINDOW_SECONDS} seconds", {"Retry-After": str(again)},
+                              limit="tickets")
+            recent.append(now)
+            expires = int(now) + self.ticket_lifetime
+            signed = ticket.sign(runner.ticket_secret, run_id, client.name, expires)
+        return {"id": run_id, "state": run["state"], "host": run["host"], "data_url": host["data_url"],
+                "ticket": signed, "ticket_expires": expires}
 
     def _queue(self, run_id, deadline, connected):
         """Wait until queued *run_id* has a host and start it there: the host's row, or None when
@@ -534,6 +592,7 @@ class ComputeRoutes:
             ("GET", PREFIX + r"/runs", self._for_client(self._compute_list)),
             ("GET", PREFIX + rf"/runs/{run}", self._for_client(self._compute_get)),
             ("POST", PREFIX + rf"/runs/{run}/stop", self._for_client(self._compute_stop)),
+            ("POST", PREFIX + rf"/runs/{run}/ticket", self._for_client(self._compute_ticket)),
             ("GET", PREFIX + r"/pool", self._for_client(self._compute_pool)),
             ("POST", PREFIX + r"/hosts/register", self._for_runner(self._compute_register)),
             ("POST", PREFIX + r"/hosts/heartbeat", self._for_runner(self._compute_heartbeat)),
@@ -582,6 +641,14 @@ class ComputeRoutes:
         if view is None:
             return self._json(404, {"error": "no such run"})
         return self._json(200, view)
+
+    def _compute_ticket(self, client, run_id, payload=None, query=None):
+        if payload is not None:
+            _object(payload, "body", ())
+        answer = self.compute_router.reissue(client, run_id)
+        if answer is None:
+            return self._json(404, {"error": "no such run"})
+        return self._json(200, answer, {"Cache-Control": "no-store"})
 
     def _compute_pool(self, client, payload=None, query=None):
         return self._json(200, self.compute_router.pool())
