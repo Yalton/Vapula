@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, sibling_order, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, sibling_order, subscription, sync, tamper, usage, view_registry, worker_transcript
 from fleet import settings as fleet_settings
 from fleet import bug_outcome
 from fleet import journey_walk
@@ -4534,12 +4534,61 @@ def stop_worker(name):
     isolation.stop_worker(name)
 
 
+def save_worker_transcript(bead, worker, status=""):
+    """Keep the worker's log before its container is removed; the saved path, or None (vap-c7nk).
+
+    A Claude Code worker's conversation exists only in its Docker log, so a
+    stop would otherwise erase why it gave up. Never fails a stop: a transcript
+    that cannot be saved is reported on one line.
+    """
+    name = worker.container
+    try:
+        entry = view_registry.load().get(name)
+        entry = entry if isinstance(entry, dict) else {}
+        metadata = (bead or {}).get("metadata") or {}
+        known = metadata if metadata.get("repo") else entry
+        handle = worker if worker.endpoint else isolation.Worker(
+            name, entry.get("endpoint") or "", entry.get("key") or "", entry.get("conversation") or "",
+            entry.get("runtime") or isolation.LEGACY)
+        events = ""
+        if handle.runtime == isolation.OPENCODE and handle.endpoint:
+            # OpenCode's Docker log is its server's; the conversation is read from the server.
+            try:
+                events = "".join(json.dumps(event, sort_keys=True) + "\n"
+                                 for event in worker_events.fetch_events(handle, None))
+            except Exception as exc:  # noqa: BLE001 - the Docker log is still worth keeping
+                events = f"unavailable: {one_line(exc, '')}\n"
+        details = {"conversation": handle.conversation, "runtime": handle.runtime,
+                   "repo": known.get("repo"), "issue": known.get("issue"),
+                   "source_bead": known.get("source_bead"), "bead": (bead or {}).get("id") or entry.get("bead"),
+                   "phase": metadata.get("phase"), "status": status}
+        source, issue = known.get("source_bead"), known.get("issue")
+        ref = f" {source}" if source else f"#{issue}" if issue else ""
+        path = worker_transcript.save(
+            STATE_DIR / worker_transcript.DIRECTORY, name,
+            work=f"{known['repo']}{ref}" if known.get("repo") else "",
+            details=details, events=events,
+            secrets=(worker.key, handle.key, entry.get("key"), entry.get("broker_token")))
+    except Exception as exc:  # noqa: BLE001 - a lost transcript must not keep a worker running
+        print(f"  {name}: transcript not saved ({one_line(exc, '')})", file=sys.stderr)
+        return None
+    if path is not None:
+        print(f"  {name}: transcript saved to {path}")
+    return path
+
+
 def stop_and_revoke(bead, worker, *, status=""):
     """Stop a worker and end its broker grant, recording what it spent."""
     try:
         view_registry.stopping(worker.container)
     except Exception as exc:  # noqa: BLE001 - visibility must not block a stop
         print(f"  fleet view: could not mark {worker.container} stopping ({exc})", file=sys.stderr)
+    transcript = save_worker_transcript(bead, worker, status)
+    if transcript is not None and bead is not None:
+        try:
+            beads.set_metadata(bead["id"], worker_transcript=str(transcript))
+        except Exception as exc:  # noqa: BLE001 - the scan log already names the file
+            print(f"  {worker.container}: transcript path not recorded ({one_line(exc, '')})", file=sys.stderr)
     stop_error = None
     try:
         spent = launch.stop_and_revoke(worker.container, stop=stop_worker)
@@ -10893,6 +10942,7 @@ def _main():
         token = TOKEN_FILE.read_text().strip()
     if not token:
         raise RuntimeError("Gitea token was empty")
+    worker_transcript.remember_secret(token)  # never kept in a saved worker transcript
     phase("bot-login")
     bot = bot_login(token)
     # Before tracked-repos, so a repository granted now is tracked this scan.
