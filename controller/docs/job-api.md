@@ -479,9 +479,14 @@ Send the snapshot to `data_url` + `/v1/runs/<id>` with `Authorization: Vapula-Ti
 | 403 | `image` not on the allowlist, or `cpus` above `max_compute_cores`. Decided before a host is looked for; no run is recorded |
 | 429 | `max_compute_runs` or `max_compute_runs_per_hour` reached (`limit` is `concurrent` or `hourly`), with `Retry-After: 60` |
 | 503 | No host was free within `wait` (`"reason": "no host free"`, `Retry-After: 30`). The run is recorded as `failed`. `vapula run` exits 75 |
+| 503 | No host could ever take the run (`"reason": "no host can take the run"`; `error` says which of labels, `host` or size; no `Retry-After`). Answered at once, whatever `wait` is. The run is recorded as `failed`. `vapula run` exits 75 |
 | 409 | The run was stopped while it queued |
 
-Host choice, in order: the host is enabled and its runner is in `compute.runners`; it heartbeated within 15 seconds; it carries every label in `requires` (and is `host`, when given); its free cores (cores less those of its running runs) cover `cpus`; then the lowest CPU pressure wins (a host that has reported none ranks last), and ties go to the most free cores. A run that fits nowhere queues. The queue is served in arrival order: an earlier queued run is offered a free host first, and a run that fits no host holds nothing back. A queued request that hangs up gives up its place within about a second.
+Host choice, in order: the host is enabled and its runner is in `compute.runners`; it heartbeated within 15 seconds; it carries every label in `requires` (and is `host`, when given); its runner takes a run of this size (`cpus` at most its `max_run_cpus`, and `memory`, when the request names one that reads as a size, at most its `max_run_memory_bytes`); its free cores (cores less those of its running runs) cover `cpus`; it has a run slot left (fewer running runs than its `max_runs`); then the lowest CPU pressure wins (a host that has reported none ranks last), and ties go to the most free cores. A limit a host's runner did not register is no limit. A run that fits nowhere now queues. The queue is served in arrival order: an earlier queued run is offered a free host first, and a run that fits no host holds nothing back. A queued request that hangs up gives up its place within about a second.
+
+Running runs are counted from Vapula's own record: every run it gave the host that has not ended, including one still on its way to the runner. The list in a heartbeat is seconds old and is not what is counted. A runner frees a run's slot before it reports the run's end, so Vapula's count is not below the runner's own, with one exception: a run Vapula failed as `runner lost` or `runner does not have the run` no longer counts here though its runner may still hold it. A run sent to a runner that is full all the same is answered 503 there, and `vapula run` tries that host again within its `--wait`.
+
+A run that no host could ever take does not queue: it is answered 503 `no host can take the run` at once. That is judged against the hosts that are registered, enabled and in `compute.runners` at that moment, busy or silent or not: no such host has the labels (or `host` is not one of them), or `cpus` is above each one's cores and limit for one run, or `memory` is above each one's limit. A host that registers or is enabled a moment later is not waited for; ask again.
 
 ### GET /api/v1/compute/runs/{id}
 
@@ -528,15 +533,16 @@ A ticket is signed while the run is `running` and for one hour after it ended, h
 
 ```json
 {"queue": 0, "hosts": [{"name": "mlbox", "labels": ["python"], "cores": 16, "free_cores": 12,
-  "memory_mb": 64000, "pressure": 2.5, "running": 1, "enabled": true, "live": true,
+  "memory_mb": 64000, "pressure": 2.5, "running": 1, "max_runs": 2, "max_run_cpus": 8.0,
+  "max_run_memory_bytes": 8589934592, "enabled": true, "live": true,
   "runner_version": "0.1", "disk": {"warm_bytes": 0, "cache_bytes": 0}}]}
 ```
 
-`live` says whether the host heartbeated within 15 seconds; `queue` counts queued runs. Other clients' run ids are not shown.
+`live` says whether the host heartbeated within 15 seconds; `queue` counts queued runs. `cores` is what the host gives the pool over all its runs, `running` the runs Vapula has given it that have not ended, and `max_runs`, `max_run_cpus` and `max_run_memory_bytes` what its runner takes (null: the runner did not say, and there is no such limit). Other clients' run ids are not shown.
 
 ### POST /api/v1/compute/hosts/register
 
-Runner only. `{"labels": ["python"], "cores": 16, "memory_mb": 64000, "version": "0.1", "data_url": "http://192.168.1.20:8787"}`. The host's name is the runner's name in `compute.runners`; a `name` in the body must equal it (403). `data_url` must be `http://host:port` and nothing more: no other scheme, no credentials, path, query or fragment, not a wildcard or multicast address (400). It is not compared with the address the request came from: Vapula may sit behind a proxy, and a runner may listen on another interface than the one it calls from. Clients upload their working tree to this address, so a runner token is trusted with that, as the runner itself is. Registering counts as a heartbeat and does not re-enable a host the owner disabled. Answers `{"name", "enabled", "data_url", "heartbeat_seconds": 5}`.
+Runner only. `{"labels": ["python"], "cores": 16, "memory_mb": 64000, "version": "0.1", "data_url": "http://192.168.1.20:8787", "max_runs": 2, "max_run_cpus": 8, "max_run_memory_bytes": 8589934592}`. `cores` is the number of cores the host gives the pool over all its runs at once (a whole number, 1 to 4096). The last three are optional and say what the runner takes: the runs it holds at once (a whole number from 1), and the most cpus (a number) and memory (bytes) one run may ask for. A runner that leaves one out (a runner from before they existed) has no such limit as far as Vapula knows and is chosen by its cores alone; registering again without one forgets it. The host's name is the runner's name in `compute.runners`; a `name` in the body must equal it (403). `data_url` must be `http://host:port` and nothing more: no other scheme, no credentials, path, query or fragment, not a wildcard or multicast address (400). It is not compared with the address the request came from: Vapula may sit behind a proxy, and a runner may listen on another interface than the one it calls from. Clients upload their working tree to this address, so a runner token is trusted with that, as the runner itself is. Registering counts as a heartbeat and does not re-enable a host the owner disabled. Answers `{"name", "enabled", "data_url", "heartbeat_seconds": 5}`.
 
 ### POST /api/v1/compute/hosts/heartbeat
 

@@ -212,7 +212,8 @@ def test_it_registers_then_heartbeats_every_interval(tmp_path):
     (path, sent, _), (beat_path, beat, _) = script.calls
     assert path == "/hosts/register" and beat_path == "/hosts/heartbeat"
     assert sent == {"labels": ["linux", "python"], "cores": 6, "memory_mb": control.memory_mb(),
-                    "version": __version__, "data_url": "http://127.0.0.1:8787"}
+                    "version": __version__, "data_url": "http://127.0.0.1:8787",
+                    "max_runs": 2, "max_run_cpus": 6, "max_run_memory_bytes": 8 << 30}
     assert beat == {"pressure": 2.5, "running_runs": []}
     clock.at += 3
     assert loop.step() == 2 and len(script.calls) == 2       # nothing is due yet
@@ -221,6 +222,31 @@ def test_it_registers_then_heartbeats_every_interval(tmp_path):
     assert loop.step() == 5
     assert script.paths()[2:] == ["/hosts/heartbeat"]
     assert script.of("/hosts/heartbeat")[-1] == {"pressure": 2.5, "running_runs": ["r1", "r2"]}
+
+
+@pytest.mark.parametrize("changes, cores, one_run", [
+    ({"max_cpus": 0}, os.cpu_count(), os.cpu_count()),      # nothing said: every core, for both
+    ({"max_cpus": 6}, 6, 6),                                # only the limit of one run: the pool gets as much
+    ({"max_cpus": 2.5, "default_cpus": 1}, 2, 2.5),
+    ({"max_cpus": 4, "pool_cpus": 12}, 12, 4),              # three runs of four cores at once
+    ({"max_cpus": 0, "pool_cpus": 3}, 3, os.cpu_count()),
+])
+def test_the_cores_of_the_pool_and_the_limit_of_one_run_are_registered_as_two_values(tmp_path, changes, cores, one_run):
+    settings = config(tmp_path, controller_url=URL, runner_token=TOKEN, max_runs=1, default_memory="1g",
+                      max_memory="2g", **changes)
+    script = Script()
+    control.Control(settings, Runs(), "http://127.0.0.1:8787", controller=script, clock=Clock(),
+                    pressure=lambda: None).step()
+    sent = script.of("/hosts/register")[0]
+    assert (sent["cores"], sent["max_run_cpus"], sent["max_runs"], sent["max_run_memory_bytes"]) == \
+        (cores, one_run, 1, 2 << 30)
+    assert isinstance(sent["cores"], int) and settings.cpu_limit == one_run
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, True, "4"])
+def test_pool_cpus_must_be_a_whole_number(tmp_path, value):
+    with pytest.raises(srv.ConfigError, match="pool_cpus must be a whole number"):
+        config(tmp_path, pool_cpus=value)
 
 
 def test_the_pressure_is_null_where_the_kernel_gives_none(tmp_path):

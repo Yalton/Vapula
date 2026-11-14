@@ -282,9 +282,14 @@ class Control:
 
     def _register(self) -> str:
         """Announce this host. "" when the controller took it, else why not."""
+        # Two different numbers of cores: what the host gives the pool over all its runs, and
+        # the most one run may ask for. With the limits of one run and the number of runs at
+        # once, the controller sends here only what this runner will take.
         status, answer, why = self._call("/hosts/register", {
-            "labels": sorted(set(self.config.labels)), "cores": max(1, int(self.config.cpu_limit)),
-            "memory_mb": memory_mb(), "version": __version__, "data_url": self.address})
+            "labels": sorted(set(self.config.labels)), "cores": self.config.pool_cores,
+            "memory_mb": memory_mb(), "version": __version__, "data_url": self.address,
+            "max_runs": self.config.max_runs, "max_run_cpus": self.config.cpu_limit,
+            "max_run_memory_bytes": self.config.memory_limit})
         if why:
             return why
         self._registered = True

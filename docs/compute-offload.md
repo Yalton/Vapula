@@ -182,25 +182,32 @@ credentials.
 A new controller module beside `job_api.py`. It owns two tables added to
 `store_schema.py`:
 
-- `compute_hosts`: name, labels, cores, memory, runner version, data URL,
-  last heartbeat, last pressure reading, running runs, enabled flag.
-- `compute_runs`: id, client, repository hint, command, requested labels and
-  cores, host, state, queued/started/finished times, exit status, failure
-  reason.
+- `compute_hosts`: name, labels, cores (what the host gives the pool),
+  memory, runner version, data URL, last heartbeat, last pressure reading,
+  running runs, enabled flag, and what its runner takes: runs at once, and
+  the most cpus and memory of one run.
+- `compute_runs`: id, client, repository hint, command, requested labels,
+  cores (and the cpus and memory as asked), host, state,
+  queued/started/finished times, exit status, failure reason.
 
 ### Choosing a host
 
 1. Keep hosts that are enabled, heartbeated within 15 seconds, carry every
    required label, and have the image available or pullable.
-2. Drop hosts whose free cores (cores minus cores promised to running runs)
-   are below the request.
+2. Drop hosts whose runner does not take a run of this size (cpus or
+   memory above its limit for one run), whose free cores (cores minus
+   cores promised to running runs) are below the request, or which already
+   hold as many runs as their runner takes at once. Runs are counted from
+   the router's own record, not from the last heartbeat.
 3. Drop hosts holding an exclusive run, and, if the request is exclusive,
    hosts with any run.
 4. Of the rest, prefer a host that holds a free warm slot for this tree
    (see "Warm build directories"), unless its CPU pressure is high; then
    take the lowest CPU pressure; break ties by most free cores.
 5. If none remain, queue the request in arrival order until `--wait`
-   expires, then answer 75.
+   expires, then answer 75. A request that no enabled host could ever take
+   (labels no host has, or a size above every host's limits) is not queued:
+   it is answered at once, also 75.
 
 A host label may be marked exclusive in configuration (for example `gpu`):
 a run that requires it takes the whole host. This replaces the hand-rolled
@@ -222,7 +229,7 @@ Under `/api/v1/compute`, added to the route table in `job_api.py`:
 | `POST /runs/{id}/ticket` | client | a fresh ticket for its own run: status, outputs and cancel on the runner, never a start |
 | `GET /runs` | client | this client's recent runs |
 | `GET /pool` | client | hosts, labels, free cores, pressure, queue length |
-| `POST /hosts/register` | runner | announce name, labels, cores, version, data URL |
+| `POST /hosts/register` | runner | announce name, labels, cores, version, data URL, and the runs and run size it takes |
 | `POST /hosts/heartbeat` | runner | pressure, running runs; answers runs to stop |
 | `POST /runs/{id}/result` | runner | exit status, timings, failure reason |
 

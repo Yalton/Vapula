@@ -998,10 +998,20 @@ class RunTests(ClientCase):
             self.assertEqual(done.returncode, 75, done.stderr)
             self.assertIn(reason, done.stderr)
             self.assertTrue(done.stderr.startswith(b"vapula run: ") and done.stderr.count(b"\n") == 1, done.stderr)
+        # No host could ever take it: Vapula says so at once, and why. Still 75: the pool cannot take it.
+        runner.router.script["create"] = answer_json(503, {
+            "error": "no enabled pool host has the labels gpu", "reason": "no host can take the run",
+            "run": {"id": "r-" + "0" * 32, "state": "failed"}})
+        began = time.monotonic()
+        done = self.run_cli("--requires", "gpu", "--wait", "600", "--", "true")
+        self.assertEqual((done.returncode, done.stderr),
+                         (75, b"vapula run: no pool host can take this run: no enabled pool host has the labels gpu\n"))
+        self.assertLess(time.monotonic() - began, 30)
         self.assertEqual((runner.connections, runner.router.of("stop")), (0, []))     # no run was made: none to stop
 
     def test_75_when_the_host_vapula_chose_is_full_until_the_wait_is_over(self):
-        """The router counts cores, the runner runs: a host at its own limit of runs answers 503."""
+        """Vapula sends a run only to a host with a run slot left, by its own count; a runner that
+        holds a run Vapula gave up as lost (or is older and said no limit) may answer 503 all the same."""
         runner = self.fake()
         runner.script[("POST", "")] = answer_json(503, {"error": "this runner is at its limit of 2 runs"},
                                                   [("Retry-After", "0.3")])
@@ -1084,14 +1094,21 @@ class RunTests(ClientCase):
         self.write(".vapula/run.toml", 'image = "run-python:local"\n')
         done = self.run_cli("--dry-run", "--", "true")
         self.assertIn(b"image: run-python:local\n", done.stdout)
-        # Vapula's own rules, on what it says of the pool: labels, free cores, the pin, then pressure.
+        # Vapula's own rules, on what it says of the pool: labels, free cores, the pin, the runner's
+        # limits (a runner that says none has none), then pressure.
         box = runner.router.hosts[0]
-        runner.router.hosts += [{**box, "name": "idle", "pressure": 0.2, "free_cores": 6},
+        runner.router.hosts += [{**box, "name": "idle", "pressure": 0.2, "free_cores": 6, "max_runs": 2,
+                                 "max_run_cpus": 6, "max_run_memory_bytes": 1},
+                                {**box, "name": "full", "pressure": 0.0, "running": 2, "max_runs": 2},
+                                {**box, "name": "small", "pressure": 0.1, "max_runs": 4, "max_run_cpus": 0.5},
                                 {**box, "name": "stale", "pressure": 0.0, "live": False},
                                 {**box, "name": "off", "pressure": 0.0, "enabled": False},
                                 {**box, "name": "gpubox", "labels": ["gpu", "python"], "pressure": None}]
         for arguments, host in ((("--requires", "python"), "host: idle (6 of 16 cores free)"),
                                 (("--requires", "python", "--cpus", "8"), "host: testbox (12 of 16 cores free)"),
+                                (("--requires", "python", "--cpus", "0.5"), "host: small (12 of 16 cores free)"),
+                                (("--requires", "python", "--host", "full"), "host: none free now (0 queued)"),
+                                (("--requires", "python", "--host", "small"), "host: none free now (0 queued)"),
                                 (("--requires", "python", "--cpus", "6.5"), "host: testbox (12 of 16 cores free)"),
                                 (("--requires", "python", "--host", "gpubox"), "host: gpubox (12 of 16 cores free)"),
                                 (("--requires", "gpu"), "host: gpubox (12 of 16 cores free)"),
