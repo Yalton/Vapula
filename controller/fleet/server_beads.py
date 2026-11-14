@@ -685,6 +685,57 @@ def file_child(database, parent, title, body, *, labels, ref):
                           "--stdin", "--allow-empty-description", "--silent"],
                actor=ACTOR, stdin=body).strip()
 
+
+DISCOVERED_FROM_KEY = "fleet_discovered_from"  # metadata: the bead whose worker filed this one
+
+
+def file_discovered(database, source, parent, title, body, *, labels, ref, waits=()):
+    """File work the worker of *source* discovered, once per external *ref*; its id, or
+    None when *ref* is already filed.
+
+    bd calls a child of an open bead ready and refuses a blocking dependency on the
+    child's own parent, so a child of *source* was dispatched before *source* had merged
+    (vap-ga1b). It is filed under *parent* (the parent of *source*) instead, blocked by
+    *source* and by each bead in *waits* that is still open; bd releases it when they
+    have all closed. A *source* with no parent is its own *parent*: the bead stays its
+    child, held only by *waits*. An id in *waits* that is unknown, closed or refused by
+    bd is left out.
+    """
+    if run_json(database, ["list", "--all", "--external-ref", ref, "--limit", "1"]):
+        return None
+    after = [source] if parent != source else []
+    for bead_id in waits:
+        if bead_id in (source, parent, *after):
+            continue
+        if ((show(database, bead_id) or {}).get("status") or "closed") != "closed":
+            after.append(bead_id)
+
+    def create(deps):
+        # --deps on the create itself: the bead is never ready before its blockers exist.
+        # --title and stdin, so a title or body that starts with "-" is never a flag.
+        return run(database, ["create", "--title", title, "--parent", parent, "--no-inherit-labels",
+                              "--labels", ",".join(labels), "--external-ref", ref,
+                              "--metadata", json.dumps({DISCOVERED_FROM_KEY: source}),
+                              *(["--deps", ",".join(deps)] if deps else []),
+                              "--stdin", "--allow-empty-description", "--silent"],
+                   actor=ACTOR, stdin=body).strip()
+
+    own = after[:1] if parent != source else []
+    try:
+        return create(after)
+    except subprocess.CalledProcessError as exc:
+        if after == own:
+            raise
+        print(f"  {source}: bd refused the beads its discovery waits for "
+              f"({(exc.stderr or '').strip()[:200]}); filed without them")
+        return create(own)
+
+
+def open_children(database, parent):
+    """The open and in-progress children of *parent*, with their text."""
+    return run_json(database, ["list", "--parent", parent, "--status", "open,in_progress", "--limit", "0"])
+
+
 def file_once(database, title, body, *, labels, ref, priority=3):
     """File a top-level bead once per external *ref*, whatever became of an earlier one;
     its id, or None when *ref* was filed before."""

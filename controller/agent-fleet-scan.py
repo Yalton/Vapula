@@ -9084,8 +9084,13 @@ the options you see, to `{workdir}/.fleet-needs-owner.md` and finish without bui
 The owner answers on the bead's thread and the next run builds it. If the bead and its
 answers settle everything you need, build it as usual instead.
 """
+# vap-ga1b: a discovery that waits for other work was dispatched at once and went to the owner.
+DISCOVERED_BEAD_RULE = (
+    "The controller files it as a bead that starts after yours has merged.\n"
+    "   If it must also wait for other open beads (\"once X and Y land, ...\"), list their ids in an\n"
+    "   optional `waits_for` list, and it starts when they have merged too.")
 BEAD_WORKER_PROMPT = WORKER_PROMPT.replace("Work issue #{number}", "Work bead {number}", 1).replace(
-    "The controller creates the remote issue.", "The controller files it as a child bead.", 1) + LEARNED_STEP
+    "The controller creates the remote issue.", DISCOVERED_BEAD_RULE, 1) + LEARNED_STEP
 assert BEAD_WORKER_PROMPT.startswith("Work bead {number}")
 assert bead_work.LEARNED_FILE in LEARNED_STEP
 assert bead_work.NEEDS_OWNER_FILE in LEARNED_STEP and publication_review.ASSUMPTIONS in LEARNED_STEP
