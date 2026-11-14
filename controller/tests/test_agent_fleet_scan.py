@@ -7784,6 +7784,20 @@ class BeadPullTests(unittest.TestCase):
             scan.reconcile_merged_pulls("o/r", "integration", "bot", "token")
         close.assert_called_once_with("fleet-9")
 
+    def test_a_hand_merge_that_deleted_the_branch_still_completes_the_bead(self):
+        # vap-011p: merged by hand with delete_branch_after_merge after the give-up.
+        given_up = mirror(status="closed", bead_give_up="r", bead_released=1,
+                          bead_intake_at="2026-10-06T10:00:00+00:00")
+        merged = self.bead_pull(number=14, state="closed", merged=True, merged_at="2026-10-06T12:00:00Z")
+        merged["head"] = {"ref": "refs/pull/14/head", "label": "bead/vap-1", "sha": "c1"}
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"bead-o/r#vap-1": given_up}), \
+                patch.object(scan, "gitea", return_value=[merged]), \
+                patch.object(scan.recovery, "is_ancestor", return_value=True), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "close"), patch("builtins.print"):
+            scan.reconcile_merged_pulls("o/r", "integration", "bot", "token")
+        self.assertEqual(set_metadata.call_args.kwargs["completion_pr"], 14)
+
     def test_a_bead_pull_closed_without_merging_gives_the_bead_up(self):
         index = {"bead-o/r#vap-1": mirror(phase=scan.PHASE_AWAITING_CI, candidate_commit="c1")}
         closed = self.bead_pull(state="closed", sha="c1")
