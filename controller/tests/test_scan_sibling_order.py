@@ -6,6 +6,7 @@ scanner's large test module stays easy to rebase.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import unittest
@@ -74,30 +75,35 @@ class SiblingOrderIntakeTests(unittest.TestCase):
                                                     "external_ref": kwargs["external_ref"]}
             return f"fleet-{title}"
 
-        with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
-                patch.object(server, "reachable", return_value=True), \
-                patch.object(server, "stub"), \
-                patch.object(server, "handoff", return_value=(None, None)), \
-                patch.object(server, "finished_epics", return_value=[]), \
-                patch.object(server, "claim", side_effect=claim), \
-                patch.object(server, "show", side_effect=lambda database, bead_id: self.copy(store.get(bead_id))), \
-                patch.object(server, "run_json", side_effect=run_json), \
+        # One ExitStack, not one `with` of 21 managers: Python 3.12 (CI) allows 20 nested blocks.
+        with contextlib.ExitStack() as stack:
+            for patcher in (
+                patch.object(scan, "project_settings", return_value=self.SETTINGS),
+                patch.object(server, "reachable", return_value=True),
+                patch.object(server, "stub"),
+                patch.object(server, "handoff", return_value=(None, None)),
+                patch.object(server, "finished_epics", return_value=[]),
+                patch.object(server, "claim", side_effect=claim),
+                patch.object(server, "show", side_effect=lambda database, bead_id: self.copy(store.get(bead_id))),
+                patch.object(server, "run_json", side_effect=run_json),
                 patch.object(server, "waiting", side_effect=lambda database: [
-                    self.copy(row) for _, row in sorted(store.items())
-                    if server.WAITING_LABEL in row["labels"] and row["status"] == "open"]), \
-                patch.object(server, "add_labels", side_effect=add_labels), \
-                patch.object(server, "remove_labels", side_effect=remove_labels), \
+                self.copy(row) for _, row in sorted(store.items())
+                if server.WAITING_LABEL in row["labels"] and row["status"] == "open"]),
+                patch.object(server, "add_labels", side_effect=add_labels),
+                patch.object(server, "remove_labels", side_effect=remove_labels),
                 patch.object(server, "set_metadata",
-                             side_effect=lambda database, bead_id, **fields: store[bead_id]["metadata"].update(fields)), \
-                patch.object(server, "unset_metadata", side_effect=unset), \
-                patch.object(server, "release", side_effect=release), \
-                patch.object(server, "note", side_effect=lambda database, bead_id, text: self.notes.append((bead_id, text))), \
-                patch.object(server, "run", side_effect=AssertionError("no live bd")), \
-                patch.object(scan.beads, "index_by_external_ref", side_effect=lambda: dict(self.mirrors)), \
-                patch.object(scan.beads, "create", side_effect=create), \
-                patch.object(scan.usage, "unavailable_tiers", return_value=[]), \
-                patch.object(scan, "tiers_without_agent", return_value=[]), \
-                patch("builtins.print") as printed:
+                side_effect=lambda database, bead_id, **fields: store[bead_id]["metadata"].update(fields)),
+                patch.object(server, "unset_metadata", side_effect=unset),
+                patch.object(server, "release", side_effect=release),
+                patch.object(server, "note", side_effect=lambda database, bead_id, text: self.notes.append((bead_id, text))),
+                patch.object(server, "run", side_effect=AssertionError("no live bd")),
+                patch.object(scan.beads, "index_by_external_ref", side_effect=lambda: dict(self.mirrors)),
+                patch.object(scan.beads, "create", side_effect=create),
+                patch.object(scan.usage, "unavailable_tiers", return_value=[]),
+                patch.object(scan, "tiers_without_agent", return_value=[]),
+            ):
+                stack.enter_context(patcher)
+            printed = stack.enter_context(patch("builtins.print"))
             count = scan.intake_repo_beads(["o/r"], "token", budget, {})
         self.lines = [" ".join(str(arg) for arg in call.args) for call in printed.call_args_list]
         return count
