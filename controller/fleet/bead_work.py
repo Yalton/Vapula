@@ -20,6 +20,15 @@ MAX_LEARNED_BYTES = 8192
 # The worker's "no safe assumption exists" note: the controller keeps the work on
 # needs_owner_branch, never merges it, and hands the bead to the owner (vap-a2dx.5).
 NEEDS_OWNER_FILE = ".fleet-needs-owner.md"
+# An optional first line of that note gives the hand-back a reason the controller can act
+# on without reading prose (vap-tkzf): "fleet-reason: <kind> <arguments>". The one kind,
+# waits_for, lists the open beads whose work this bead needs merged first; the bead then
+# waits for them instead of going to the owner. The key is the one discoveries use.
+HANDBACK_REASON = "fleet-reason:"
+HANDBACK_WAITS = "waits_for"
+MAX_HANDBACK_WAITS = 10
+# <prefix>-<id>, as bd writes them: a plain word of prose is never taken for a bead.
+_HANDBACK_ID = re.compile(r"(?=.{3,64}$)[A-Za-z0-9]+-[A-Za-z0-9][A-Za-z0-9._-]*")
 
 _ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 _BRANCH = re.compile(rf"bead/({_ID})")
@@ -41,6 +50,28 @@ def needs_owner_branch(bead_id, run):
     so nothing the controller does with bead branches touches it, and one branch
     per worker run, so a later stop never overwrites an earlier one."""
     return f"needs-owner/{bead_id}-{run_ref_part(run)}"
+
+
+def handback_waits(text):
+    """The bead ids a needs-owner note says its bead waits for, in order and without
+    repeats, or [] for an ordinary question.
+
+    Only an exact first line counts: the reason key, the kind waits_for, then 1 to
+    MAX_HANDBACK_WAITS bead ids separated by spaces or commas. An unknown kind, a word
+    that is not a bead id or too many ids make the whole note an ordinary question, so a
+    slip sends the bead to the owner as before; each id is later a bd argument.
+    """
+    if not isinstance(text, str):
+        return []
+    first = text.strip().split("\n", 1)[0].strip()
+    if not first.lower().startswith(HANDBACK_REASON):
+        return []
+    kind, _, rest = first[len(HANDBACK_REASON):].strip().partition(" ")
+    ids = list(dict.fromkeys(rest.replace(",", " ").split()))
+    if (kind != HANDBACK_WAITS or not 1 <= len(ids) <= MAX_HANDBACK_WAITS
+            or not all(_HANDBACK_ID.fullmatch(item) for item in ids)):
+        return []
+    return ids
 
 
 def run_ref_part(run):

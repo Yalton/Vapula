@@ -13006,6 +13006,108 @@ class ProjectRunFlagTests(unittest.TestCase):
         server.release.assert_called_once()
         close.assert_called_once_with("fleet-9")
 
+    # vap-tkzf: a hand-back that only waits for other open beads is deferred, not given to a human.
+
+    WAITS = "fleet-reason: waits_for vap-2, vap-3\n\nThe parser from vap-2 and vap-3 has not merged.\n"
+
+    def test_a_hand_back_that_names_the_beads_it_waits_for_records_them(self):
+        with tempfile.TemporaryDirectory() as root:
+            trusted, work, base = self.checkouts(root, {}, {scan.bead_work.NEEDS_OWNER_FILE: self.WAITS})
+            with self.finalizing(trusted) as m:
+                self.assertTrue(scan.finalize_terminal_candidate(self.running(work, base), "token"))
+        written = self.written(m.set_metadata)
+        self.assertEqual(written["bead_waits_for"], "vap-2 vap-3")
+        self.assertIn("has not merged", written["bead_needs_owner"])
+        self.assertIn("waits for other beads", written["bead_give_up"])
+        self.assertEqual(written["phase"], scan.PHASE_STUCK)
+        m.saved.assert_not_called()
+
+    def test_a_hand_back_with_a_malformed_reason_is_an_ordinary_owner_question(self):
+        for text in ("fleet-reason: budget vap-2\nNo budget.\n", "fleet-reason: waits_for the parser\n"):
+            with tempfile.TemporaryDirectory() as root:
+                trusted, work, base = self.checkouts(root, {}, {scan.bead_work.NEEDS_OWNER_FILE: text})
+                with self.finalizing(trusted) as m:
+                    self.assertTrue(scan.finalize_terminal_candidate(self.running(work, base), "token"))
+            written = self.written(m.set_metadata)
+            self.assertFalse(written.get("bead_waits_for"))
+            self.assertIn("needs the owner", written["bead_give_up"])
+
+    def test_a_requeued_bead_forgets_what_it_waited_for(self):
+        self.assertEqual(scan.FRESH_ATTEMPT_FIELDS["bead_waits_for"], "")
+
+    def deferring(self, *, blocking, source=None, **recorded):
+        row = mirror(status="in_progress", bead_give_up="the agent reported that the bead only waits for other beads",
+                     bead_needs_owner=self.WAITS + "\nThe agent made no changes.", bead_waits_for="vap-2 vap-3",
+                     **recorded)
+        server = MagicMock()
+        server.reachable.return_value = True
+        server.release.return_value = True
+        server.DEFERRALS_KEY = scan.server_beads.DEFERRALS_KEY
+        server.HUMAN_LABEL = scan.server_beads.HUMAN_LABEL
+        server.show.return_value = source or {"id": "vap-1", "status": "in_progress"}
+        server.wait_for.return_value = blocking
+        with patch.object(scan, "server_beads", server), \
+                patch.object(scan.beads, "list_all", return_value=[row]), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "close") as close, \
+                patch("builtins.print") as printed:
+            scan.project_bead_status("token")
+        close.assert_called_once_with("fleet-9")
+        server.release.assert_called_once()
+        self.assertEqual(self.written(set_metadata)["bead_released"], 1)
+        return server, " ".join(str(c.args[0]) for c in printed.call_args_list)
+
+    def test_projection_defers_a_bead_behind_the_open_beads_it_waits_for(self):
+        server, log = self.deferring(blocking=["vap-2"])
+        server.wait_for.assert_called_once_with("vap", "vap-1", ["vap-2", "vap-3"])
+        server.add_labels.assert_not_called()
+        server.set_metadata.assert_called_once_with("vap", "vap-1", **{scan.server_beads.DEFERRALS_KEY: 1})
+        text = server.note.call_args.args[2]
+        self.assertIn("vap-2", text)
+        self.assertIn("has not merged", text)
+        self.assertIn("deferral 1 of 2", text)
+        self.assertNotIn("needs the owner", text)  # the Projects page reads that phrase as a question
+        self.assertIn("o/r vap-1: deferred until vap-2 closes (deferral 1 of 2)", log)
+        self.assertNotIn("handed back for a human", log)
+
+    def test_projection_hands_the_bead_to_a_human_when_nothing_it_waits_for_is_open(self):
+        server, log = self.deferring(blocking=[])
+        server.add_labels.assert_called_once_with("vap", "vap-1", [scan.server_beads.HUMAN_LABEL])
+        server.set_metadata.assert_not_called()
+        text = server.note.call_args.args[2]
+        self.assertTrue(text.startswith("The agent found no safe assumption and needs the owner:"))
+        self.assertIn("none of them is an open bead", text)
+        self.assertIn("handed back for a human", log)
+
+    def test_projection_hands_the_bead_to_a_human_after_two_deferrals(self):
+        server, log = self.deferring(blocking=["vap-2"], source={
+            "id": "vap-1", "status": "in_progress", "metadata": {scan.server_beads.DEFERRALS_KEY: "2"}})
+        server.wait_for.assert_not_called()
+        server.add_labels.assert_called_once_with("vap", "vap-1", [scan.server_beads.HUMAN_LABEL])
+        self.assertIn("deferred 2 times already", server.note.call_args.args[2])
+        self.assertIn("handed back for a human", log)
+        self.assertIn("deferred 2 times already", log)
+
+    def test_a_replayed_deferral_is_not_counted_twice_nor_taken_for_the_limit(self):
+        # A crash after the count was written: the mirror says which deferral this was.
+        server, log = self.deferring(blocking=["vap-3"], bead_deferred="2 vap-2")
+        server.show.assert_not_called()
+        server.wait_for.assert_not_called()
+        server.set_metadata.assert_called_once_with("vap", "vap-1", **{scan.server_beads.DEFERRALS_KEY: 2})
+        server.add_labels.assert_not_called()
+        self.assertIn("deferred until vap-2 closes (deferral 2 of 2)", log)
+        self.assertEqual(scan.FRESH_ATTEMPT_FIELDS["bead_deferred"], "")
+
+    def test_a_bead_whose_deferrals_cannot_be_read_goes_to_a_human(self):
+        server, _ = self.deferring(blocking=["vap-2"], source={"id": "vap-1", "metadata": {
+            scan.server_beads.DEFERRALS_KEY: "many"}})
+        server.wait_for.assert_not_called()
+        server.add_labels.assert_called_once_with("vap", "vap-1", [scan.server_beads.HUMAN_LABEL])
+
+    def test_bead_prompt_explains_the_waiting_reason(self):
+        self.assertIn("fleet-reason: waits_for", scan.LEARNED_STEP)
+        self.assertIn(scan.bead_work.HANDBACK_WAITS, scan.LEARNED_STEP)
+
     def test_a_requeued_needs_owner_bead_keeps_its_earlier_branches_on_record(self):
         self.assertNotIn("needs_owner_branches", scan.FRESH_ATTEMPT_FIELDS)
 

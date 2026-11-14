@@ -177,6 +177,17 @@ class RepoViewTests(unittest.TestCase):
         self.assertEqual((items["p-1.3"]["state"], items["p-1.3"]["blocked_by"], items["p-1.3"]["wait"]),
                          ("ready", [], None))
 
+    def test_a_bead_deferred_behind_the_beads_it_waits_for_reads_blocked_by_them(self):
+        # vap-tkzf: a hand-back that only waits for open beads adds dependencies, no human label.
+        rows = [bead("p-1", kind="epic"), bead("p-1.1", parent="p-1", status="in_progress", assignee="fleet"),
+                bead("p-1.2", parent="p-1", status="closed"),
+                {**bead("p-1.3", parent="p-1", blocks=["p-1.1", "p-1.2"], metadata={"fleet_handback_deferrals": "1"}),
+                 "notes": "Fleet deferred this bead: its agent reported that it only waits for p-1.1."}]
+        view = projects.repo_view(rows)
+        item = by_id(view["beads"])["p-1.3"]
+        self.assertEqual((item["state"], item["blocked_by"]), ("blocked", ["p-1.1"]))
+        self.assertEqual(view["needs_owner"], [])
+
     def test_work_under_a_blocked_epic_is_blocked_as_bd_ready_sees_it(self):
         rows = [bead("a-avs", kind="epic"), bead("a-avs.1", parent="a-avs"),
                 bead("a-pch", kind="epic", blocks=["a-avs"]), bead("a-pch.1", parent="a-pch"),

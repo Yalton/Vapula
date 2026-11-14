@@ -507,6 +507,31 @@ class CommandTests(ServerBeadsTestCase):
         server_beads.file_dependent_child("vap", "vap-e", "vap-1", "t", "b", labels=[], ref="r")
         self.assertEqual(fake.commands("create") + fake.commands("dep"), [])
 
+    # vap-tkzf: a worker handed its bead back because it only waits for other beads.
+
+    def waiting_bd(self, rows, fail=()):
+        return self.bd(fail=fail, answers={"show": lambda command: json.dumps(
+            [rows[command[command.index("show") + 1]]] if command[command.index("show") + 1] in rows else [])})
+
+    def test_wait_for_blocks_the_bead_by_each_named_bead_that_is_still_open(self):
+        rows = {"vap-1": {"id": "vap-1", "status": "in_progress", "dependencies": [
+                    {"depends_on_id": "vap-4", "type": "blocks"}]},
+                "vap-2": {"id": "vap-2", "status": "open"}, "vap-3": {"id": "vap-3", "status": "closed"},
+                "vap-4": {"id": "vap-4", "status": "in_progress"}}
+        fake = self.waiting_bd(rows)
+        self.assertEqual(server_beads.wait_for("vap", "vap-1", ["vap-2", "vap-3", "vap-nope", "vap-1", "vap-4",
+                                                                "vap-2"]), ["vap-2", "vap-4"])
+        deps = [command[command.index("dep"):] for command in fake.commands("dep")]
+        self.assertEqual(deps, [["dep", "add", "vap-1", "vap-2"]])  # vap-4 already blocks it
+        self.assertEqual(fake.commands("dep")[0][fake.commands("dep")[0].index("--actor") + 1], "fleet")
+
+    def test_wait_for_leaves_out_a_bead_bd_refuses(self):
+        # The bead's own parent, or a cycle: it would never be released by that bead.
+        rows = {"vap-1": {"id": "vap-1", "status": "in_progress"}, "vap-e": {"id": "vap-e", "status": "open"}}
+        self.waiting_bd(rows, fail=("dep",))
+        with patch("builtins.print"):
+            self.assertEqual(server_beads.wait_for("vap", "vap-1", ["vap-e"]), [])
+
     # vap-ga1b: bd calls a child of an open bead ready, and refuses a blocking dependency
     # on the child's own parent. Discovered work is filed beside its source instead.
 
