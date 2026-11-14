@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """vapula: the job API from a shell, on any machine that can reach Vapula.
 
-    vapula agents [--all] [--json]    the agents this token may submit to
+    vapula agents [--all] [--json]          the agents this token may submit to
+    vapula run [options] -- COMMAND [ARGS]  run a command on a pool host (experimental)
 
 The token is a job API client's (python3 -m vapula.apitoken on the
 controller; see docs/job-api.md), read from $VAPULA_TOKEN or, failing that,
@@ -9,17 +10,61 @@ controller; see docs/job-api.md), read from $VAPULA_TOKEN or, failing that,
 ~/.config/vapula/client.env ($VAPULA_CLIENT_CONFIG overrides the path), else
 http://127.0.0.1:8800. Standard library only, Python 3.9+, so it runs on
 macOS as it is.
+
+`vapula run` (docs/compute-offload.md, "Client: vapula run"; the wire protocol
+is runner/README.md) sends the git working tree it is called in, as it is on
+disk, to a compute runner, runs COMMAND there in the same relative directory,
+writes the command's output to standard output as it arrives, copies the
+outputs the repository declares back into the tree, and exits with the
+command's exit status. It does not use the token or VAPULA_URL. Until the
+router exists it talks to one runner, named in the environment or client.env:
+
+    VAPULA_RUN_URL=http://192.168.1.20:8787   the runner's data port (required)
+    VAPULA_RUN_SECRET=...                     that runner's ticket secret (required, except for --dry-run)
+    VAPULA_RUN_HOST=mlbox                     its name, for --host and messages (default: the URL's host)
+    VAPULA_RUN_LABELS=python,dotnet8          its labels; when set, --requires is checked against them
+    VAPULA_RUN_CLIENT=name                    this client's name in tickets (default: user@machine)
+    VAPULA_RUN_MAX_SNAPSHOT=1g                largest snapshot, compressed (default 1g; b, k, m or g)
+
+A client.env that holds VAPULA_RUN_SECRET must be readable by its owner only
+(chmod 600), or `vapula run` refuses it. The secret is never printed.
+
+Exit codes of `vapula run` that are not the command's, each with one line
+starting "vapula run:" on standard error: 64 the call or the tree is refused
+before anything is sent (usage, not a git tree, snapshot over the limit),
+78 the configuration or .vapula/run.toml is unusable, 69 the runner cannot be
+reached, 70 the runner failed or refused, 75 no host is free within --wait,
+124 the run reached its time limit, 130 interrupted (143 after SIGTERM). A
+command that itself exits with one of these is passed through unchanged, and
+then no "vapula run:" line is printed.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import getpass
+import gzip
+import hashlib
+import hmac
+import http.client
 import json
 import os
+import re
+import secrets
+import select
+import signal
+import socket
+import stat
+import subprocess
 import sys
+import tarfile
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:8800"
@@ -108,20 +153,1163 @@ def agents(args):
     print(f"\n{body['free_workers']} direct worker slot(s) free")
 
 
+# --- vapula run ----------------------------------------------------------------
+#
+# docs/compute-offload.md, "Client: vapula run"; runner/README.md is the wire
+# protocol. Nothing here imports the runner: the ticket and the output-path
+# patterns are repeated, and controller/tests/test_vapula_run.py holds them to
+# the runner's own.
+
+EX_USAGE = 64           # refused here, before anything was sent
+EX_UNREACHABLE = 69     # the spec's reserved codes ...
+EX_RUNNER = 70
+EX_NO_HOST = 75
+EX_CONFIG = 78          # client.env or .vapula/run.toml is unusable
+EX_TIMEOUT = 124        # ... and timeout(1)'s
+
+RUN_FILE = ".vapula/run.toml"
+RUN_SETTINGS = ("VAPULA_RUN_URL", "VAPULA_RUN_SECRET", "VAPULA_RUN_HOST", "VAPULA_RUN_LABELS",
+                "VAPULA_RUN_CLIENT", "VAPULA_RUN_MAX_SNAPSHOT")
+DEFAULT_MAX_SNAPSHOT = 1 << 30      # compressed bytes; the spec's 1 GB and the runner's own limit
+TICKET_LIFETIME = 300               # seconds; ticket.DEFAULT_LIFETIME in the runner
+CONNECT_TIMEOUT = 10                # seconds to connect to the runner
+SEND_TIMEOUT = 60                   # seconds one write of the upload may block
+ANSWER_TIMEOUT = 900                # seconds for the runner to unpack the snapshot and answer
+STALL_TIMEOUT = 120                 # seconds of silence (the runner sends a frame every 20) before a run counts as lost
+CANCEL_TIMEOUT = 3                  # seconds, in all, an interrupted client waits for the runner to confirm
+MAX_FRAME = 16 << 20                # bytes in one frame of the output stream
+MAX_REQUEST_HEADER = 60000          # the runner takes one header line of about 64 kB
+MAX_OUTPUT_MEMBERS = 200000
+OUTPUTS_UNPACKED_FACTOR = 8         # outputs may unpack to this many times the snapshot limit
+_MAX_EXTENDED_HEADER = 1 << 20
+_SECRET = re.compile(r"[!-~]{32,256}")
+_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_SIZE = re.compile(r"([1-9][0-9]*)([bkmg]?)")
+_UNITS = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
+
+
+class RunError(CliError):
+    """`vapula run` ends with *code* and this one line on standard error; *detail* lines follow it."""
+
+    def __init__(self, code, message, detail=()):
+        super().__init__(message)
+        self.code = code
+        self.detail = list(detail)
+
+
+class _Stop(KeyboardInterrupt):
+    """Ctrl-C, SIGTERM, SIGHUP, or standard output closed: cancel the run and leave."""
+
+    def __init__(self, number):
+        super().__init__(number)
+        self.number = number
+
+
+def _positive(text):
+    value = float(text)
+    if not 0 < value < float("inf"):
+        raise ValueError(text)
+    return int(value) if value.is_integer() else value
+
+
+def _not_negative(text):
+    value = float(text)
+    if not 0 <= value < float("inf"):
+        raise ValueError(text)
+    return value
+
+
+def _run_usage(message):
+    print(f"vapula run: {message} (usage: vapula run [options] -- COMMAND [ARGS...]; see vapula run --help)",
+          file=sys.stderr)
+    sys.exit(EX_USAGE)
+
+
+def _show(text):
+    """*text* on one line: control characters and undecodable bytes escaped."""
+    return "".join(char if char.isprintable() else repr(char)[1:-1] for char in text)
+
+
+def _note(message):
+    print(f"vapula run: {message}", file=sys.stderr, flush=True)
+
+
+# --- settings and the repository file -------------------------------------------
+
+def run_settings():
+    """The VAPULA_RUN_* settings: the environment first, then the client config.
+
+    The file is read as client_setting reads it. If it holds the ticket secret
+    it must be readable by its owner only; then it is refused whatever else is
+    asked of it, so a loose file is noticed on the first use.
+    """
+    path = Path(os.environ.get("VAPULA_CLIENT_CONFIG") or "~/.config/vapula/client.env").expanduser()
+    found, loose = {}, False
+    try:
+        with open(path, "rb") as handle:
+            loose = bool(os.fstat(handle.fileno()).st_mode & 0o077)
+            lines = handle.read().decode("utf-8").splitlines()
+    except FileNotFoundError:
+        lines = []
+    except (OSError, UnicodeDecodeError) as error:
+        raise RunError(EX_CONFIG, f"cannot read {path}: {getattr(error, 'strerror', None) or 'it is not UTF-8 text'}") \
+            from None
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, rest = line.partition("=")
+        if key.strip() in RUN_SETTINGS:
+            found[key.strip()] = rest.strip()
+    if loose and found.get("VAPULA_RUN_SECRET"):
+        raise RunError(EX_CONFIG, f"{path} holds VAPULA_RUN_SECRET and must be readable by its owner only "
+                                  f"(chmod 600 {path})")
+    for name in RUN_SETTINGS:
+        if os.environ.get(name):
+            found[name] = os.environ[name].strip()
+    return {name: value for name, value in found.items() if value}
+
+
+class _Toml:
+    """The part of TOML a repository file needs, for Python 3.9 and 3.10, which have no tomllib.
+
+    Tables, `key = value`, comments, and as values: one-line strings in either
+    quote, whole and decimal numbers, true and false, and arrays of those,
+    which may span lines. Anything else (multi-line strings, inline tables,
+    dotted keys, arrays of tables, dates) is refused by line, never guessed at.
+    """
+
+    _ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+    _KEY = re.compile(r"[A-Za-z0-9_-]+")
+    _WORD = re.compile(r"[A-Za-z0-9_+.-]+")
+    _INTEGER = re.compile(r"[+-]?(?:0|[1-9](?:_?[0-9])*)")
+    _FLOAT = re.compile(r"[+-]?(?:0|[1-9](?:_?[0-9])*)(?:\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?")
+
+    def __init__(self, text):
+        self.text = text
+        self.at = 0
+
+    def fail(self, what):
+        line = self.text.count("\n", 0, self.at) + 1
+        raise ValueError(f"line {line}: {what} (read without tomllib on Python {sys.version_info[0]}."
+                         f"{sys.version_info[1]}: only tables, one-line strings, numbers, true, false and arrays)")
+
+    def peek(self):
+        return self.text[self.at:self.at + 1]
+
+    def skip(self, lines):
+        text = self.text
+        while self.at < len(text):
+            char = text[self.at]
+            if char in " \t" or (lines and char in "\r\n"):
+                self.at += 1
+            elif char == "#":
+                while self.at < len(text) and text[self.at] != "\n":
+                    self.at += 1
+            else:
+                break
+
+    def key(self):
+        if self.peek() in ('"', "'"):
+            return self.string()
+        found = self._KEY.match(self.text, self.at)
+        if not found:
+            self.fail("a key is expected")
+        self.at = found.end()
+        return found.group()
+
+    def string(self):
+        text, quote = self.text, self.text[self.at]
+        if text.startswith(quote * 3, self.at):
+            self.fail("multi-line strings are not supported")
+        self.at += 1
+        found = []
+        while True:
+            if self.at >= len(text) or text[self.at] in "\r\n":
+                self.fail("a string does not end on its line")
+            char = text[self.at]
+            self.at += 1
+            if char == quote:
+                return "".join(found)
+            if char == "\\" and quote == '"':
+                escape = self.peek()
+                self.at += 1
+                if escape in self._ESCAPES and escape:
+                    found.append(self._ESCAPES[escape])
+                elif escape in ("u", "U"):
+                    digits = text[self.at:self.at + (4 if escape == "u" else 8)]
+                    if len(digits) != (4 if escape == "u" else 8) or not re.fullmatch("[0-9A-Fa-f]+", digits) \
+                            or int(digits, 16) > 0x10FFFF or 0xD800 <= int(digits, 16) <= 0xDFFF:
+                        self.fail("a \\u escape is not a character")
+                    found.append(chr(int(digits, 16)))
+                    self.at += len(digits)
+                else:
+                    self.fail("an unknown escape in a string")
+            else:
+                found.append(char)
+
+    def value(self):
+        char = self.peek()
+        if char in ('"', "'") and char:
+            return self.string()
+        if char == "[":
+            self.at += 1
+            items = []
+            while True:
+                self.skip(True)
+                if self.peek() == "]":
+                    self.at += 1
+                    return items
+                items.append(self.value())
+                self.skip(True)
+                if self.peek() == ",":
+                    self.at += 1
+                elif self.peek() != "]":
+                    self.fail("a comma or ] is expected in an array")
+        found = self._WORD.match(self.text, self.at)
+        word = found.group() if found else ""
+        if word in ("true", "false"):
+            self.at = found.end()
+            return word == "true"
+        if word and self._INTEGER.fullmatch(word):
+            self.at = found.end()
+            return int(word.replace("_", ""))
+        if word and self._FLOAT.fullmatch(word):
+            self.at = found.end()
+            return float(word.replace("_", ""))
+        self.fail("this value is not supported")
+
+    def parse(self):
+        root = {}
+        table = root
+        while True:
+            self.skip(True)
+            if self.at >= len(self.text):
+                return root
+            if self.peek() == "[":
+                if self.text.startswith("[[", self.at):
+                    self.fail("arrays of tables are not supported")
+                self.at += 1
+                self.skip(False)
+                name = self.key()
+                self.skip(False)
+                if self.peek() != "]":
+                    self.fail("] is expected after a table's name; dotted names are not supported")
+                self.at += 1
+                if name in root:
+                    self.fail(f"{name} is defined twice")
+                table = root[name] = {}
+            else:
+                name = self.key()
+                self.skip(False)
+                if self.peek() != "=":
+                    self.fail("= is expected after a key; dotted keys are not supported")
+                self.at += 1
+                self.skip(False)
+                if name in table:
+                    self.fail(f"{name} is defined twice")
+                table[name] = self.value()
+            self.skip(False)
+            if self.at < len(self.text) and self.text[self.at] not in "\r\n":
+                self.fail("unexpected text after a value")
+
+
+def parse_toml(text):
+    """The TOML document *text* as a dict, or ValueError: tomllib where Python has it (3.11+), else _Toml."""
+    try:
+        import tomllib
+    except ImportError:
+        return _Toml(text).parse()
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(str(error)) from None
+
+
+def path_pattern(pattern, floating=False):
+    """The expression for one declared path, or ValueError.
+
+    The runner's rule for `outputs` (output_pattern in runner/vapula_runner/server.py),
+    kept identical: paths are relative to the tree's top and use `/`, `*` and
+    `?` match within one name, `**` any number of directories, and a pattern
+    that matches a directory takes everything beneath it. `[` is not special.
+
+    With *floating*, for `[snapshot] exclude`, the pattern also reads as a
+    .gitignore line does: one without a `/` (other than at its end) matches at
+    any depth, and a leading `/` ties such a name to the top.
+    """
+    if not isinstance(pattern, str) or not pattern or len(pattern) > 1024 or "\0" in pattern or "\n" in pattern:
+        raise ValueError("a path must be a short, non-empty string")
+    body = pattern.rstrip("/")
+    if floating:
+        anywhere = "/" not in body
+        body = body[1:] if body.startswith("/") else body
+    names = body.split("/")
+    if body.startswith("/") or any(name in ("", ".", "..") for name in names):
+        raise ValueError(f"path {pattern!r} must be relative and stay inside the tree")
+    if floating and anywhere and names[0] != "**":
+        names.insert(0, "**")
+    expression = ""
+    for index, name in enumerate(names):
+        last = index == len(names) - 1
+        if name == "**":
+            expression += ".*" if last else "(?:[^/]+/)*"
+            continue
+        expression += "".join("[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char)
+                              for char in name)
+        expression += "" if last else "/"
+    return re.compile(expression + "(?:/.*)?", re.DOTALL)
+
+
+def load_run_file(top):
+    """The repository file as a dict with every key present, or None when the tree has none.
+
+    Keys: image, requires, cpus, timeout, network, cache, warm, exclude,
+    outputs. Unknown keys are refused, as the runner refuses them in a
+    request: a misspelt `exclude` should not pass in silence.
+    """
+    path = os.path.join(top, *RUN_FILE.split("/"))
+
+    def bad(message):
+        return RunError(EX_CONFIG, f"{RUN_FILE}: {message}")
+
+    try:
+        with open(path, "rb") as handle:
+            raw = parse_toml(handle.read().decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise bad(f"cannot be read: {error.strerror}") from None
+    except ValueError as error:     # includes UnicodeDecodeError
+        raise bad(str(error)) from None
+
+    def take(table, where, known):
+        unknown = sorted(set(table) - set(known))
+        if unknown:
+            raise bad(f"unknown key{'s' if len(unknown) > 1 else ''} {', '.join(map(_show, unknown))}{where}")
+
+    def strings(value, name):
+        if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
+            raise bad(f"{name} must be a list of strings")
+        return list(value)
+
+    def table(name, known):
+        value = raw.get(name, {})
+        if not isinstance(value, dict):
+            raise bad(f"[{name}] must be a table")
+        take(value, f" in [{name}]", known)
+        return value
+
+    def amount(name):
+        value = raw.get(name)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0):
+            raise bad(f"{name} must be a number above 0")
+        return value
+
+    def patterns(values, name, floating):
+        for value in values:
+            try:
+                path_pattern(value, floating)
+            except ValueError as error:
+                raise bad(f"{name}: {error}") from None
+        return values
+
+    take(raw, "", ("image", "requires", "cpus", "timeout", "network", "cache", "warm", "snapshot", "outputs"))
+    image = raw.get("image", "")
+    if not isinstance(image, str):
+        raise bad("image must be a string")
+    network = raw.get("network", "")
+    if network not in ("", "default", "none"):
+        raise bad('network must be "default" or "none"')
+    cache = raw.get("cache", {})
+    if not isinstance(cache, dict) or any(not isinstance(target, str) or not target for target in cache.values()):
+        raise bad("[cache] must map names to paths")
+    return {
+        "image": image,
+        "requires": labels(strings(raw.get("requires", []), "requires"), bad),
+        "cpus": amount("cpus"),
+        "timeout": amount("timeout"),
+        "network": network,
+        "cache": dict(cache),
+        "warm": patterns(strings(table("warm", ("paths",)).get("paths", []), "[warm] paths"), "[warm] paths", False),
+        "exclude": patterns(strings(table("snapshot", ("exclude",)).get("exclude", []), "[snapshot] exclude"),
+                            "[snapshot] exclude", True),
+        "outputs": patterns(strings(table("outputs", ("paths",)).get("paths", []), "[outputs] paths"),
+                            "[outputs] paths", False),
+    }
+
+
+def labels(names, bad):
+    for name in names:
+        if not _LABEL.fullmatch(name):
+            raise bad(f"{_show(name)!r} is not a host label")
+    return sorted(set(names))
+
+
+def run_target(settings, pin, requires):
+    """(name, host, port, url) of the runner to use: the one configured host, if it will do.
+
+    The router makes this choice later. Until then a pinned name that is not
+    the configured host, or a required label it is known to lack, ends as "no
+    host" does: 75.
+    """
+    url = settings.get("VAPULA_RUN_URL", "")
+    if not url:
+        raise RunError(EX_CONFIG, "no runner is configured: set VAPULA_RUN_URL and VAPULA_RUN_SECRET in "
+                                  "~/.config/vapula/client.env")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+        usable = (parts.scheme == "http" and parts.hostname and parts.path in ("", "/") and not parts.query
+                  and not parts.fragment and parts.username is None and parts.password is None)
+    except ValueError:
+        usable = False
+    if not usable:
+        raise RunError(EX_CONFIG, "VAPULA_RUN_URL must be the runner's data port as http://HOST:PORT")
+    name = settings.get("VAPULA_RUN_HOST") or parts.hostname
+    if pin and pin != name:
+        raise RunError(EX_NO_HOST, f"no host named {_show(pin)} is configured (the configured host is {_show(name)})")
+    if settings.get("VAPULA_RUN_LABELS"):
+        have = {label.strip() for label in settings["VAPULA_RUN_LABELS"].split(",")}
+        missing = [label for label in requires if label not in have]
+        if missing:
+            raise RunError(EX_NO_HOST, f"host {_show(name)} lacks the required label"
+                                       f"{'s' if len(missing) > 1 else ''} {', '.join(missing)}")
+    return name, parts.hostname, port or 80, f"http://{parts.netloc}"
+
+
+# --- the snapshot -----------------------------------------------------------------
+
+def _git(directory, *arguments):
+    try:
+        done = subprocess.run(["git", *arguments], cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        raise RunError(EX_USAGE, "git is not installed, and the snapshot is what git says the tree holds") from None
+    if done.returncode:
+        if arguments[0] == "rev-parse":
+            raise RunError(EX_USAGE, "not inside a git working tree; the snapshot is a git working tree")
+        reason = done.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise RunError(EX_USAGE, f"git {arguments[0]} failed: {_show(reason[-1]) if reason else 'no reason given'}")
+    return done.stdout
+
+
+def working_tree():
+    """(top, directory): the tree's top level, and where the caller is in it ("" at the top)."""
+    top = os.fsdecode(_git(None, "rev-parse", "--show-toplevel"))
+    prefix = os.fsdecode(_git(None, "rev-parse", "--show-prefix"))
+    top = top[:-1] if top.endswith("\n") else top
+    prefix = prefix[:-1] if prefix.endswith("\n") else prefix
+    if not top:
+        raise RunError(EX_USAGE, "not inside a git working tree")
+    return top, prefix.rstrip("/")
+
+
+def snapshot_entries(top, exclude=()):
+    """What the snapshot holds: ([(kind, path, lstat, link target)], [what was left out and why]).
+
+    The paths are those of `git ls-files -co --exclude-standard`: tracked files
+    as they are on disk and untracked files that are not ignored, less the
+    repository file's excludes. Left out without a word: a path that is in the
+    index but no longer on disk. Left out and reported: a submodule or nested
+    repository (git lists it as one entry; its files are not this tree's), a
+    link that points outside the tree (the runner would refuse the whole
+    snapshot for it), and anything that is neither a file nor a link.
+    """
+    listed = _git(top, "ls-files", "-co", "--exclude-standard", "-z")
+    expressions = [path_pattern(pattern, True) for pattern in exclude]
+    plain = {"": True}      # directory -> whether it is a real directory all the way down
+
+    def inside(directory):
+        """Whether *directory* is reached from the top without passing through a link."""
+        if directory not in plain:
+            try:
+                real = stat.S_ISDIR(os.lstat(os.path.join(top, directory)).st_mode)
+            except OSError:
+                real = False
+            plain[directory] = real and inside(os.path.dirname(directory))
+        return plain[directory]
+
+    entries, left_out = [], []
+    for raw in sorted(set(listed.split(b"\0")) - {b""}):
+        path = os.fsdecode(raw)
+        nested = path.endswith("/")     # how -o lists an untracked repository
+        path = path.rstrip("/")
+        if any(expression.fullmatch(path) for expression in expressions):
+            continue
+        if not inside(os.path.dirname(path)):
+            continue                    # its directory is gone, or is now a link: git calls that deleted too
+        try:
+            found = os.lstat(os.path.join(top, path))
+        except OSError:
+            continue                    # in the index, not on disk
+        if nested or stat.S_ISDIR(found.st_mode):
+            left_out.append(f"{_show(path)} (a submodule or nested repository)")
+        elif stat.S_ISLNK(found.st_mode):
+            try:
+                target = os.readlink(os.path.join(top, path))
+            except OSError:
+                continue
+            aim = os.path.normpath(os.path.join(os.path.dirname(path), target))
+            if not target or os.path.isabs(target) or aim == ".." or aim.startswith("../"):
+                left_out.append(f"{_show(path)} (a link that points outside the tree)")
+            else:
+                entries.append(("link", path, found, target))
+        elif stat.S_ISREG(found.st_mode):
+            entries.append(("file", path, found, ""))
+        else:
+            left_out.append(f"{_show(path)} (not a file or a link)")
+    return entries, left_out
+
+
+class _TooLarge(OSError):
+    """The snapshot passed its limit. An OSError, so that gzip and tarfile pass it on unchanged."""
+
+
+class _Limited:
+    """Counts what is written to *sink* and refuses to pass *limit* bytes."""
+
+    def __init__(self, sink, limit):
+        self.sink, self.limit, self.size = sink, limit, 0
+
+    def write(self, data):
+        self.size += len(data)
+        if self.size > self.limit:
+            raise _TooLarge()
+        return self.sink.write(data)
+
+    def flush(self):
+        self.sink.flush()
+
+
+
+
+def write_snapshot(top, entries, directory, sink, limit):
+    """Write the snapshot to *sink*: one gzip stream holding a pax tar. Returns (members, bytes of file content).
+
+    Modification times are kept to the nanosecond the tar can hold, because
+    incremental builds compare them; owners are not sent. *directory*, where
+    the command will run, is added so that it exists even when it holds
+    nothing git knows. Raises RunError when the compressed size passes
+    *limit*, with the ten largest paths.
+    """
+    def member(path, found, kind):
+        info = tarfile.TarInfo(path)
+        info.type = kind
+        info.mtime = found.st_mtime_ns / 1e9
+        info.mode = stat.S_IMODE(found.st_mode) & 0o777
+        return info
+
+    counted = _Limited(sink, limit)
+    members = content = 0
+    try:
+        with gzip.GzipFile(fileobj=counted, mode="wb", compresslevel=1, mtime=0) as zipped, \
+                tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            parts = directory.split("/") if directory else []
+            for depth in range(1, len(parts) + 1):
+                path = "/".join(parts[:depth])
+                try:
+                    found = os.lstat(os.path.join(top, path))
+                except OSError:
+                    found = None
+                if found is None or not stat.S_ISDIR(found.st_mode):
+                    raise RunError(EX_USAGE, f"{_show(path)} is not a directory of this tree")
+                archive.addfile(member(path, found, tarfile.DIRTYPE))
+                members += 1
+            for kind, path, found, target in entries:
+                if kind == "link":
+                    info = member(path, found, tarfile.SYMTYPE)
+                    info.linkname = target
+                    archive.addfile(info)
+                    members += 1
+                    continue
+                try:
+                    descriptor = os.open(os.path.join(top, path), os.O_RDONLY | os.O_NOFOLLOW)
+                except FileNotFoundError:
+                    continue            # deleted since it was listed
+                except OSError as error:
+                    raise RunError(EX_USAGE, f"cannot read {_show(path)}: {error.strerror}") from None
+                with os.fdopen(descriptor, "rb") as handle:
+                    found = os.fstat(descriptor)
+                    if not stat.S_ISREG(found.st_mode):
+                        continue
+                    info = member(path, found, tarfile.REGTYPE)
+                    info.size = found.st_size
+                    try:
+                        archive.addfile(info, handle)
+                    except OSError as error:
+                        if isinstance(error, _TooLarge):
+                            raise
+                        raise RunError(EX_USAGE, f"{_show(path)} changed while it was being read") from None
+                    members += 1
+                    content += found.st_size
+    except _TooLarge:
+        largest = sorted(((found.st_size, path) for kind, path, found, _ in entries if kind == "file"),
+                         key=lambda item: (-item[0], item[1]))[:10]
+        raise RunError(EX_USAGE, f"the snapshot is larger than {limit} bytes compressed and was not sent; exclude "
+                                 f"paths under [snapshot] in {RUN_FILE}. The ten largest:",
+                       [f"{size:>14}  {_show(path)}" for size, path in largest]) from None
+    return members, content
+
+
+# --- talking to the runner ----------------------------------------------------------
+
+def sign_ticket(secret, run_id, client, expires):
+    """A run ticket, as sign() in runner/vapula_runner/ticket.py makes it."""
+    def encode(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    message = b"\0".join([b"vapula-run-ticket", b"v1", run_id.encode(), client.encode(), str(expires).encode()])
+    mac = hmac.new(secret.encode("ascii"), message, hashlib.sha256).digest()
+    return ".".join(["v1", str(expires), encode(client.encode()), encode(mac)])
+
+
+def client_name(settings):
+    name = settings.get("VAPULA_RUN_CLIENT")
+    if not name:
+        try:
+            user = getpass.getuser()
+        except Exception:       # no name for this uid
+            user = "unknown"
+        name = f"{user}@{socket.gethostname() or 'unknown'}"
+    return re.sub(r"[^!-~]", "-", name)[:128]
+
+
+class _Runner:
+    """One run on one runner: the upload and stream connection, and the side requests."""
+
+    def __init__(self, name, host, port, secret, client, run_id):
+        self.name, self.host, self.port = name, host, port
+        self.secret, self.client, self.run_id = secret, client, run_id
+        self.connection = None      # the upload and stream connection, while it is open,
+        self.socket = None          # its socket (http.client lets go of it once the answer has begun)
+        self.response = None        # and the answer being read from it
+        self.known = False          # whether the runner may have heard of the run
+
+    def authorization(self):
+        # A fresh ticket each time: most runs outlast their first.
+        return "Vapula-Ticket " + sign_ticket(self.secret, self.run_id, self.client,
+                                              int(time.time()) + TICKET_LIFETIME)
+
+    def close(self):
+        # The socket is only closed once the response that reads from it is.
+        held = (self.response, self.connection)
+        self.response = self.connection = self.socket = None
+        for item in held:
+            if item is not None:
+                try:
+                    item.close()
+                except OSError:
+                    pass
+
+    def start(self, request, snapshot, size):
+        """Upload the snapshot with the run request; the runner's answer, with the connection left open."""
+        self.close()
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=CONNECT_TIMEOUT)
+        try:
+            connection.connect()
+        except OSError as error:
+            raise RunError(EX_UNREACHABLE, f"cannot reach runner {_show(self.name)} at {self.host} port {self.port}: "
+                                           f"{getattr(error, 'strerror', None) or error}") from None
+        self.connection, self.socket, self.known = connection, connection.sock, True
+        self.socket.settimeout(SEND_TIMEOUT)
+        broken = False
+        try:
+            connection.putrequest("POST", f"/v1/runs/{self.run_id}", skip_accept_encoding=True)
+            connection.putheader("Authorization", self.authorization())
+            connection.putheader("Vapula-Run", request)
+            connection.putheader("Content-Type", "application/gzip")
+            connection.putheader("Content-Length", str(size))
+            connection.endheaders()
+            snapshot.seek(0)
+            while True:
+                # An early answer is a refusal: stop sending and read it.
+                if select.select([connection.sock], [], [], 0)[0]:
+                    break
+                block = snapshot.read(1 << 16)
+                if not block:
+                    break
+                connection.send(block)
+        except OSError:
+            broken = True       # the runner may have answered and closed; look for the answer
+        try:
+            self.socket.settimeout(ANSWER_TIMEOUT)
+            self.response = connection.getresponse()
+            return self.response
+        except (OSError, http.client.HTTPException):
+            raise RunError(EX_RUNNER, f"runner {_show(self.name)} closed the connection "
+                                      f"{'during the upload' if broken else 'without an answer'}") from None
+
+    def ask(self, method, path, timeout):
+        """One side request on its own connection: (connection, response). The caller closes the connection."""
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            connection.request(method, f"/v1/runs/{self.run_id}{path}", headers={
+                "Authorization": self.authorization(), "Content-Length": "0"} if method == "POST" else {
+                "Authorization": self.authorization()})
+            return connection, connection.getresponse()
+        except BaseException:
+            connection.close()
+            raise
+
+    def cancel(self):
+        """Ask the runner to cancel the run; whether it confirmed within CANCEL_TIMEOUT."""
+        try:
+            connection, response = self.ask("POST", "/cancel", CANCEL_TIMEOUT / 2)
+        except (OSError, http.client.HTTPException):
+            return False
+        try:
+            return response.status == 202
+        finally:
+            connection.close()
+
+
+def _refusal(response):
+    """The one-line reason in a refusal's JSON body."""
+    try:
+        reason = json.loads(response.read(1 << 16)).get("error")
+    except (ValueError, AttributeError, OSError, http.client.HTTPException):
+        reason = None
+    return f"HTTP {response.status}: {_show(str(reason or response.reason))[:300]}"
+
+
+def _write_output(data):
+    """Write the command's output through at once, as bytes."""
+    try:
+        try:
+            descriptor = sys.stdout.fileno()
+        except (AttributeError, OSError, ValueError):
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            return
+        view = memoryview(data)
+        while view:
+            view = view[os.write(descriptor, view):]
+    except BrokenPipeError:
+        raise _Stop(signal.SIGPIPE) from None
+
+
+def follow(runner, response):
+    """Copy the output stream to standard output until its final frame; returns that frame's JSON.
+
+    Raises RunError 70 for an E frame, a stream that ends or stalls without a
+    final frame, or one that is not the protocol.
+    """
+    def lost(why):
+        return RunError(EX_RUNNER, f"runner {_show(runner.name)} {why}; the run's result is unknown")
+
+    def exactly(count):
+        data = response.read(count) if count else b""
+        if len(data) != count:
+            raise lost("closed the stream before the run's exit status")
+        return data
+
+    runner.socket.settimeout(STALL_TIMEOUT)
+    try:
+        while True:
+            head = exactly(5)
+            kind, size = head[:1], int.from_bytes(head[1:], "big")
+            if size > MAX_FRAME or kind not in (b"O", b"K", b"X", b"E"):
+                raise lost("sent something that is not an output stream")
+            payload = exactly(size)
+            if kind == b"O":
+                _write_output(payload)
+            elif kind != b"K":
+                break
+    except socket.timeout:
+        raise lost(f"sent nothing for {STALL_TIMEOUT} seconds") from None
+    except (OSError, http.client.HTTPException):
+        raise lost("closed the stream before the run's exit status") from None
+    try:
+        final = json.loads(payload)
+        if not isinstance(final, dict):
+            raise ValueError
+    except ValueError:
+        raise lost("sent a final frame that cannot be read") from None
+    if kind == b"E":
+        raise RunError(EX_RUNNER, f"runner {_show(runner.name)} failed: "
+                                  f"{_show(str(final.get('error') or 'no reason given'))[:300]}")
+    return final
+
+
+# --- the declared outputs --------------------------------------------------------------
+#
+# The tar comes from the runner, which ran an untrusted command and may be
+# wrong or hostile. It is trusted for nothing: every member must be a regular
+# file at a relative path that the repository file declared, nothing goes
+# into a .git, and nothing is written through a link in the local tree.
+
+class OutputsError(Exception):
+    pass
+
+
+class _OutputMember(tarfile.TarInfo):
+    """Refuses, before tarfile acts on it, any header but a regular file's and its pax header."""
+
+    def _proc_member(self, archive):
+        if self.type == tarfile.XHDTYPE:
+            if self.size > _MAX_EXTENDED_HEADER:
+                raise OutputsError("an extended header in the outputs is too large")
+        elif self.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
+            raise OutputsError(f"{_show(self.name)!r} in the outputs is not a regular file")
+        return super()._proc_member(archive)
+
+
+class _Inflated:
+    """Reads a gzip stream, refusing to produce more than *limit* bytes."""
+
+    def __init__(self, source, limit):
+        self.stream, self.left = gzip.GzipFile(fileobj=source, mode="rb"), limit
+
+    def read(self, size):
+        data = self.stream.read(size)
+        self.left -= len(data)
+        if self.left < 0:
+            raise OutputsError("the outputs unpack to more than this client accepts")
+        return data
+
+
+def _output_path(name, expressions):
+    """The parts of a member's path, or OutputsError when it may not be written."""
+    parts = name.split("/")
+    if not name or "\0" in name or name.startswith("/") or any(part in ("", ".", "..") for part in parts):
+        raise OutputsError(f"{_show(name)!r} in the outputs is not a path inside the tree")
+    if any(part.lower() == ".git" for part in parts):
+        raise OutputsError(f"{_show(name)!r} in the outputs is inside .git")
+    if not any(expression.fullmatch(name) for expression in expressions):
+        raise OutputsError(f"{_show(name)!r} in the outputs is not a declared output")
+    return parts
+
+
+def _store_output(top, parts, source, info):
+    """Write one output below the directory open as *top*, never through a link."""
+    directory = os.dup(top)
+    try:
+        for part in parts[:-1]:
+            try:
+                os.mkdir(part, 0o777, dir_fd=directory)
+            except FileExistsError:
+                pass
+            # O_NOFOLLOW: a link here, even one to a directory, is an error, not a way out.
+            deeper = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = deeper
+        # Written beside its place and renamed over it: a link at the final
+        # name is replaced, not written through.
+        temporary = f".vapula-output-{secrets.token_hex(8)}.tmp"
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                             dir_fd=directory)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                left = info.size
+                while left:
+                    block = source.read(min(left, 1 << 16))
+                    if not block:
+                        raise OutputsError("the outputs end inside a file")
+                    handle.write(block)
+                    left -= len(block)
+                handle.flush()
+                os.fchmod(descriptor, (info.mode & 0o755) | 0o600)
+                os.utime(descriptor, (info.mtime, info.mtime))
+            os.replace(temporary, parts[-1], src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(directory)
+
+
+def unpack_outputs(source, top, patterns, limit):
+    """Unpack the runner's gzip tar *source* (a seekable file) into the tree at *top*. Returns the file count.
+
+    Raises OutputsError, having written nothing, unless every member is a
+    regular file at a relative path without `..` that matches one of
+    *patterns* and is not inside a `.git`, no path comes twice, and the whole
+    stays under *limit* bytes. The tar is read twice: once to judge all of it,
+    then to write. A file is written beside its place and renamed over it,
+    and its directories are opened one by one without following links, so a
+    link in the local tree is never written through.
+    """
+    expressions = [path_pattern(pattern) for pattern in patterns]
+
+    def members(store):
+        seen, total = set(), 0
+        source.seek(0)
+        try:
+            with tarfile.open(fileobj=_Inflated(source, limit + (64 << 20)), mode="r|", tarinfo=_OutputMember,
+                              errorlevel=2) as archive:
+                for info in archive:
+                    if info.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or info.sparse is not None:
+                        raise OutputsError(f"{_show(info.name)!r} in the outputs is not a regular file")
+                    parts = _output_path(info.name, expressions)
+                    total += info.size
+                    if info.name in seen or len(seen) >= MAX_OUTPUT_MEMBERS or total > limit:
+                        raise OutputsError(f"{_show(info.name)!r} comes twice in the outputs" if info.name in seen
+                                           else "the outputs are more than this client accepts")
+                    seen.add(info.name)
+                    if store is not None:
+                        try:
+                            _store_output(store, parts, archive.extractfile(info), info)
+                        except OSError as error:
+                            raise OutputsError(f"cannot write {_show(info.name)}: {error.strerror or error} "
+                                               "(a link or a directory is in the way?)") from None
+        except (tarfile.TarError, zlib.error, EOFError, OSError, ValueError, OverflowError) as error:
+            raise OutputsError(f"the outputs cannot be read: {error}") from None
+        return len(seen)
+
+    members(None)
+    directory = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return members(directory)
+    finally:
+        os.close(directory)
+
+
+def fetch_outputs(runner, top, patterns, limit):
+    """Download the run's outputs and unpack them into the tree; the number of files written."""
+    try:
+        connection, response = runner.ask("GET", "/outputs", SEND_TIMEOUT)
+    except (OSError, http.client.HTTPException) as error:
+        raise OutputsError(f"runner {_show(runner.name)} could not be asked for them: "
+                           f"{getattr(error, 'strerror', None) or error}") from None
+    try:
+        if response.status != 200:
+            raise OutputsError(f"runner {_show(runner.name)} answered {_refusal(response)}")
+        with tempfile.TemporaryFile(dir=_scratch()) as packed:
+            size = 0
+            try:
+                while True:
+                    block = response.read(1 << 16)
+                    if not block:
+                        break
+                    size += len(block)
+                    if size > limit:
+                        raise OutputsError(f"they are larger than {limit} bytes compressed")
+                    packed.write(block)
+            except (OSError, http.client.HTTPException):
+                raise OutputsError("the download broke off") from None
+            return unpack_outputs(packed, top, patterns, limit * OUTPUTS_UNPACKED_FACTOR)
+    finally:
+        connection.close()
+
+
+def _scratch():
+    """Where the packed snapshot waits: $TMPDIR if set, else /var/tmp (/tmp is often memory), else the default."""
+    if not os.environ.get("TMPDIR") and os.access("/var/tmp", os.W_OK | os.X_OK):
+        return "/var/tmp"
+    return None
+
+
+# --- the subcommand ----------------------------------------------------------------------
+
+def run(args):
+    """`vapula run`: returns the exit code."""
+    command = args.remote
+    if not command or not command[0]:
+        _run_usage("a command is needed after --")
+    settings = run_settings()
+    top, directory = working_tree()
+    repository = load_run_file(top)
+    described = repository or {"image": "", "requires": [], "cpus": None, "timeout": None, "network": "",
+                               "cache": {}, "warm": [], "exclude": [], "outputs": []}
+
+    def bad_option(message):
+        return RunError(EX_USAGE, message)
+
+    requires = described["requires"]
+    if args.requires is not None:
+        requires = labels([name.strip() for name in args.requires.split(",") if name.strip()], bad_option)
+    if repository is None and not requires:
+        raise RunError(EX_USAGE, f"this tree has no {RUN_FILE}, so --requires is needed")
+    name, host, port, url = run_target(settings, args.host, requires)
+    limit = DEFAULT_MAX_SNAPSHOT
+    if settings.get("VAPULA_RUN_MAX_SNAPSHOT"):
+        size = _SIZE.fullmatch(settings["VAPULA_RUN_MAX_SNAPSHOT"].lower())
+        if not size:
+            raise RunError(EX_CONFIG, "VAPULA_RUN_MAX_SNAPSHOT must be a size such as 1g or 500m")
+        limit = int(size.group(1)) * _UNITS[size.group(2)]
+
+    request = {"command": command}
+    if described["image"]:
+        request["image"] = described["image"]
+    if directory:
+        request["workdir"] = directory
+    for key, chosen in (("cpus", args.cpus or described["cpus"]), ("timeout", args.timeout or described["timeout"])):
+        if chosen:
+            request[key] = chosen
+    if described["network"]:
+        request["network"] = described["network"]
+    if described["cache"]:
+        request["caches"] = described["cache"]
+    if described["outputs"]:
+        request["outputs"] = described["outputs"]
+    if args.detach:
+        request["detach"] = True
+    # --clean and [warm] wait for warm slots: until the runner keeps build
+    # directories, every run starts from a fresh tree and is clean already.
+    header = base64.urlsafe_b64encode(json.dumps(request).encode()).rstrip(b"=").decode()
+    if len(header) > MAX_REQUEST_HEADER:
+        raise RunError(EX_USAGE, "the command line is too long to send; put it in a script in the tree")
+
+    secret = settings.get("VAPULA_RUN_SECRET", "")
+    if not args.dry_run and not _SECRET.fullmatch(secret):
+        raise RunError(EX_CONFIG, "VAPULA_RUN_SECRET is not set" if not secret else
+                       "VAPULA_RUN_SECRET must be 32 to 256 printable ASCII characters without spaces")
+    client = client_name(settings)
+    runner = _Runner(name, host, port, secret, client, f"r{int(time.time()):x}-{secrets.token_hex(6)}")
+
+    state = {"stopping": False}
+
+    def stop(number, frame):
+        if state["stopping"]:       # the second signal: leave at once
+            os._exit(128 + number)
+        state["stopping"] = True
+        raise _Stop(number)
+
+    restore = {}
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            restore[number] = signal.signal(number, stop)
+        except ValueError:          # not the main thread
+            pass
+    try:
+        with tempfile.TemporaryFile(dir=_scratch()) as snapshot:
+            entries, left_out = snapshot_entries(top, described["exclude"])
+            members, content = write_snapshot(top, entries, directory, snapshot, limit)
+            snapshot.flush()
+            size = snapshot.tell()
+            for line in left_out[:10]:
+                _note(f"not in the snapshot: {line}")
+            if len(left_out) > 10:
+                _note(f"not in the snapshot: {len(left_out) - 10} more like these")
+            if args.dry_run:
+                print(f"host: {_show(name)} ({url})")
+                print(f"image: {_show(described['image']) or '(the default image of the runner)'}")
+                print(f"snapshot: {size} bytes compressed, {members} members, {content} bytes of files")
+                print(f"directory: {_show(directory) or '.'}")
+                return 0
+            return _attend(args, runner, header, snapshot, size, top, described["outputs"], limit)
+    except _Stop as stopped:
+        state["stopping"] = True
+        sys.stderr.flush()
+        if runner.known and not args.detach:
+            _note(f"interrupted; cancelling run {runner.run_id} on {_show(name)}")
+            confirmed = runner.cancel()
+            runner.close()          # this alone cancels an attached run, if the runner is alive at all
+            if not confirmed:
+                _note(f"runner {_show(name)} did not confirm the cancel; the closed connection cancels the run "
+                      "when the runner notices it")
+        runner.close()
+        return 128 + stopped.number
+    finally:
+        runner.close()
+        for number, handler in restore.items():
+            signal.signal(number, handler)
+
+
+def _attend(args, runner, header, snapshot, size, top, outputs, limit):
+    """Start the run and see it through; returns the exit code."""
+    deadline = time.monotonic() + args.wait
+    while True:
+        response = runner.start(header, snapshot, size)
+        if response.status != 503:
+            break
+        reason = _refusal(response)
+        try:
+            pause = min(max(float(response.getheader("Retry-After") or 5), 0.2), 10)
+        except ValueError:
+            pause = 5
+        runner.close()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RunError(EX_NO_HOST, f"no host free within {args.wait:g} seconds: runner {_show(runner.name)} "
+                                       f"answered {reason}")
+        time.sleep(min(pause, left))
+    if args.detach and response.status == 202:
+        runner.close()
+        print(runner.run_id, flush=True)
+        return 0
+    if response.status != 200 or args.detach:
+        raise RunError(EX_RUNNER, f"runner {_show(runner.name)} refused the run: {_refusal(response)}")
+    final = follow(runner, response)
+    runner.close()
+
+    status, outcome = final.get("exit_status"), final.get("outcome")
+    if isinstance(status, bool) or not isinstance(status, int) or not 0 <= status <= 255:
+        raise RunError(EX_RUNNER, f"runner {_show(runner.name)} sent no usable exit status")
+    if final.get("clean") is False:
+        _note(f"runner {_show(runner.name)} could not remove everything run {runner.run_id} created; see its log")
+    if outcome == "timeout":
+        status = EX_TIMEOUT
+        _note(f"run {runner.run_id} reached its time limit on {_show(runner.name)} and was stopped")
+    elif outcome != "exited":
+        _note(f"run {runner.run_id} was {_show(str(outcome))} on {_show(runner.name)}, not ended by the command")
+
+    packed = final.get("outputs")
+    if outputs and isinstance(packed, dict):
+        problem = ""
+        for line in list(packed.get("skipped") or [])[:10]:
+            _note(f"output not copied back: {_show(str(line))[:300]}")
+        if packed.get("error"):
+            problem = _show(str(packed["error"]))[:300]
+        elif packed.get("available"):
+            try:
+                fetch_outputs(runner, top, outputs, limit)
+            except OutputsError as error:
+                problem = str(error)
+        if problem:
+            # A run whose outputs are lost has not done all that was asked: 0 would hide that.
+            _note(f"the declared outputs were not copied back: {problem}")
+            status = status or EX_RUNNER
+    return status
+
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    remote = None
+    if argv[:1] == ["run"] and "--" in argv:   # everything after -- is the command, untouched
+        cut = argv.index("--")
+        argv, remote = argv[:cut], argv[cut + 1:]
     parser = argparse.ArgumentParser(prog="vapula", description="The Vapula fleet's job API from a shell.")
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("agents", help="list the agents this token may submit to")
     listing.add_argument("--all", action="store_true", help="include archived agents")
     listing.add_argument("--json", action="store_true", help="print the API's JSON")
     listing.set_defaults(run=agents)
+    running = commands.add_parser(
+        "run", usage="vapula run [options] -- COMMAND [ARGS...]",
+        help="run a command on a pool host with a copy of this working tree (experimental)",
+        description="Run COMMAND on a pool host with a copy of this git working tree, as it is on disk. "
+                    "Exits with the command's exit status; 64, 69, 70, 75, 78 and 124 with a line starting "
+                    "'vapula run:' on standard error mean the pool, not the command.")
+    running.add_argument("--requires", metavar="LABEL[,LABEL]",
+                         help="host labels needed (overrides .vapula/run.toml)")
+    running.add_argument("--cpus", type=_positive, metavar="N",
+                         help="cores to request (default: .vapula/run.toml, else the runner's, 4)")
+    running.add_argument("--timeout", type=_positive, metavar="SECONDS",
+                         help="wall-clock cap (default: .vapula/run.toml, else the runner's, 3600)")
+    running.add_argument("--wait", type=_not_negative, default=120, metavar="SECONDS",
+                         help="how long to wait for a free host (default 120)")
+    running.add_argument("--host", metavar="NAME", help="pin to one host")
+    running.add_argument("--clean", action="store_true",
+                         help="ignore and replace any kept build directory for this tree")
+    running.add_argument("--detach", action="store_true", help="print the run id and return; do not stream")
+    running.add_argument("--dry-run", action="store_true",
+                         help="print the chosen host, image and snapshot size; run nothing")
+    running.error = _run_usage
+    if argv[:1] == ["run"]:
+        parser.error = _run_usage       # an option run does not have is reported by the outer parser
+    running.set_defaults(run=run, remote=remote)
     args = parser.parse_args(argv)
     try:
-        args.run(args)
+        return args.run(args) or 0
+    except RunError as exc:
+        print("\n".join([f"vapula run: {exc}", *exc.detail]), file=sys.stderr)
+        return exc.code
     except CliError as exc:
         print(f"vapula: {exc}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":
