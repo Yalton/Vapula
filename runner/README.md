@@ -9,7 +9,7 @@ the data port.
 |---|---|
 | `vapula_runner/execute.py` | one run in a hardened container, and its clean-up |
 | `vapula_runner/server.py` | the data port: snapshot in, output stream out, outputs afterwards |
-| `vapula_runner/ticket.py` | run tickets and the canonical run request; also imported by the controller to sign them |
+| `vapula_runner/ticket.py` | run tickets and the canonical run request; the controller signs with a byte-for-byte copy, `controller/vapula/run_ticket.py` (its deploy ships no `runner/`), and `controller/tests/test_compute_router.py` fails when the two differ |
 | `vapula_runner/__main__.py` | the daemon |
 | `images/` | the run images |
 
@@ -144,7 +144,8 @@ client, expires, request=None)` with `request` the bytes that will be sent,
 `verify(secret, ticket, run_id)`, `check_request(found, received)`,
 `canonical_request(object)` and `request_digest(bytes)`. It imports only
 the standard library and nothing else from the runner, and works on Python
-3.9, so the controller can load the file as it is. `bin/vapula` does not
+3.9, so the controller carries the file as it is (`controller/vapula/run_ticket.py`:
+change one, copy it over the other). `bin/vapula` does not
 import it and repeats `sign` and `canonical_request`;
 `controller/tests/test_vapula_run.py` holds the two to the same bytes.
 Signers should give a ticket `ticket.DEFAULT_LIFETIME` (300 seconds).

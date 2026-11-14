@@ -423,7 +423,16 @@ CREATE INDEX IF NOT EXISTS compute_runs_state ON compute_runs (state, queued_at)
 """
 # Columns added to the compute tables after their first release go here, as in MIGRATIONS, so a
 # database that already has the tables gains them.
-COMPUTE_MIGRATIONS = {"compute_hosts": {}, "compute_runs": {}}
+# The router's columns (vap-oq6f.7). compute_hosts.disk_json: the warm and cache disk use the last
+# heartbeat reported. compute_runs: queue_until, when a queued run stops waiting for a host (NULL:
+# no deadline); pinned_host, the one host its client asked for ('' any); stop_requested_at, when
+# its client asked for a running run to be stopped (the runner is told on its next heartbeat);
+# timings_json, the timings its runner reported with the result.
+COMPUTE_MIGRATIONS = {
+    "compute_hosts": {"disk_json": "TEXT NOT NULL DEFAULT '{}'"},
+    "compute_runs": {"queue_until": "REAL", "pinned_host": "TEXT NOT NULL DEFAULT ''",
+                     "stop_requested_at": "REAL", "timings_json": "TEXT NOT NULL DEFAULT '{}'"},
+}
 
 
 def _add_columns(db, migrations):

@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import maintenance_view, project, server_beads, sibling_order, usage, view_registry
-from vapula import agents, avatars, capacity, config, goals, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, spec_uploads, team, team_messages, tickets
+from vapula import agents, avatars, capacity, compute, config, goals, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
 from vapula.http_errors import BadInput
 from vapula.store import TEAM_FINISHED, JobLimit, ProjectEpicTaken, Store
@@ -233,6 +233,9 @@ class App(job_api.JobApiRoutes):
         self.login_lock = threading.Lock()  # one scrypt check at a time
         self.mcp = mcp.Server(self)
         self.coordination_mcp = mcp.CoordinationServer(self)
+        # The compute router (experimental; vapula/compute.py). It touches nothing until a compute
+        # route is called, and there is none while compute.enabled is false.
+        self.compute_router = compute.Router(lambda: self.cfg, store)
 
     # -- helpers
     def _json(self, status, body, headers=None):
@@ -245,7 +248,9 @@ class App(job_api.JobApiRoutes):
         return COOKIE in cookie and cookie[COOKIE].value in self.sessions
 
     # -- routing
-    def handle(self, method, path, headers, body):
+    def handle(self, method, path, headers, body, connected=None):
+        """*connected*() says whether the client still holds the connection, for the one route
+        that waits (a queued POST /api/v1/compute/runs); None when the caller cannot tell."""
         url = urlsplit(path)
         query = parse_qs(url.query)
         refused = self.browser_proxy_refusal(url.path, headers)
@@ -258,7 +263,7 @@ class App(job_api.JobApiRoutes):
         if url.path.startswith("/api/v1/coordination/"):
             return self._coord_api(method, url.path, headers, body, query=query)
         if url.path.startswith("/api/v1/"):
-            return self._job_api(method, url.path, query, headers, body)
+            return self._job_api(method, url.path, query, headers, body, connected=connected)
         if method in ("POST", "PUT", "DELETE"):
             denied = self._csrf(headers, login=url.path == "/login")
             if denied:
@@ -3002,12 +3007,23 @@ def serve(app, host, port, on_ready=None):
                 return self._send(exc.status, {"Content-Type": "application/json"},
                                   json.dumps({"error": exc.message}).encode())
             try:
-                status, headers, payload = app.handle(method, self.path, dict(self.headers), body)
+                status, headers, payload = app.handle(method, self.path, dict(self.headers), body,
+                                                      connected=self._connected)
             except Exception as exc:  # noqa: BLE001
                 print(f"vapula: request failed ({type(exc).__name__})", file=sys.stderr)
                 status, headers = 500, {"Content-Type": "application/json"}
                 payload = json.dumps({"error": "internal error"}).encode()
             self._send(status, headers, payload)
+
+        def _connected(self):
+            """False once the client has closed the connection (readable, with nothing to read)."""
+            import select
+            import socket
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return not readable or self.connection.recv(1, socket.MSG_PEEK) != b""
+            except (OSError, ValueError):
+                return False
 
         def _drain(self):
             """Read and discard the announced body (avatar-sized at most, briefly) so closing does not reset the reply."""

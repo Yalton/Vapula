@@ -1,0 +1,597 @@
+"""The compute router: pool hosts, host choice, the queue and run tickets (docs/compute-offload.md,
+"Router", "Choosing a host", "API", "Trust"). Experimental: every route here exists only while
+config.json has compute.enabled true; with it off, job_api's table has none of them and a request
+for one is answered exactly as any unknown /api/v1 path.
+
+Two kinds of caller, told apart by their token:
+
+- A pool host's runner (config.ComputeRunner, token prefix vaprun_) registers, heartbeats and
+  reports results, for its own host and its own runs only. Its token opens these three routes and
+  nothing else: anywhere else it is no token at all (401).
+- An API client with may_run_compute creates, reads and stops its own runs and reads the pool.
+
+The router is the control plane only. A client's snapshot and output go straight to the runner's
+data port, let in by a ticket signed here with that runner's ticket_secret (vapula/run_ticket.py)
+over the run request the router approved.
+
+Nothing here runs on a timer. Lost runners and expired queue places are found by `Router.sweep`,
+which every compute route runs first, and which a waiting `POST /runs` runs once a second.
+
+Never log or return a ticket_secret, and return a ticket only in the answer that creates its run.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import math
+import re
+import threading
+import time
+from collections import Counter
+from urllib.parse import urlsplit
+
+# The runner's ticket code. deploy.sh ships controller/ only, so the controller cannot import the
+# runner package where it runs; run_ticket.py is a copy of runner/vapula_runner/ticket.py, and
+# tests/test_compute_router.py fails unless the two files are the same bytes.
+from vapula import run_ticket as ticket
+from vapula.config import ApiClient, ComputeRunner
+from vapula.http_errors import BadInput
+from vapula.store import ComputeLimit
+
+PREFIX = "/api/v1/compute"
+RUN_ID = r"[a-z0-9][a-z0-9-]{0,62}"         # the runner's rule (runner/vapula_runner/server.py)
+RUNNER_ROUTES = (                           # the only requests a runner token is a token for
+    ("POST", re.compile(PREFIX + r"/hosts/register")),
+    ("POST", re.compile(PREFIX + r"/hosts/heartbeat")),
+    ("POST", re.compile(PREFIX + rf"/runs/({RUN_ID})/result")),
+)
+
+HEARTBEAT_FRESH_SECONDS = 15    # spec: a host is chosen only if it heartbeated within this
+RUNNER_LOST_SECONDS = 30        # spec: a run whose runner is silent this long has failed
+# A run given a host is expected at the runner while its ticket can still start it. After that,
+# one the runner's heartbeat does not list will never start, and stops holding the host's cores.
+START_GRACE_SECONDS = ticket.DEFAULT_LIFETIME + 30
+MAX_WAIT_SECONDS = 600          # the longest a POST /runs may queue for a host (and hold a thread)
+QUEUE_POLL_SECONDS = 1.0        # how often a queued POST /runs looks again and checks its client
+QUEUE_GRACE_SECONDS = 10        # a queued run this far past its deadline has no request waiting
+LIMIT_RETRY_SECONDS = 60
+NO_HOST_RETRY_SECONDS = 30
+RUN_LIST_LIMIT = 100
+MAX_REQUEST_BYTES = 45000       # the request travels base64url in one header line of about 64 kB
+MAX_LABELS = 32
+MAX_RUNNING_RUNS = 256
+MAX_REASON = 500
+MAX_TIMINGS = 16
+MAX_DATA_URL = 200
+EVERY_RUN = 100000              # a limit above any number of live runs
+
+# Why the router failed a run. The first two are provisional: the runner may still hold the run,
+# so its own result, when it comes, replaces them.
+RUNNER_LOST = "runner lost"
+RUN_MISSING = "runner does not have the run"
+NO_HOST = "no host free"
+CLIENT_GONE = "client went away while queued"
+PROVISIONAL = (RUNNER_LOST, RUN_MISSING)
+
+_LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
+_HOST_NAME = re.compile(r"[a-z0-9-]{1,40}")
+_RUN_ID = re.compile(RUN_ID)
+_DISK_KEYS = ("warm_bytes", "cache_bytes")
+
+
+class Refused(Exception):
+    """A request the caller may not make; the route answers *status* {"error": message}."""
+
+    def __init__(self, status, message, headers=None, **more):
+        super().__init__(message)
+        self.status, self.message, self.headers, self.more = status, message, headers or {}, more
+
+
+# -- input checks
+
+def _object(payload, field, allowed, required=()):
+    if not isinstance(payload, dict):
+        raise BadInput(field, f"{field} must be a JSON object")
+    unknown = sorted(set(payload) - set(allowed))
+    if unknown:
+        raise BadInput(field, f"{field} has unknown key {unknown[0][:40]!r}")
+    for key in required:
+        if key not in payload:
+            raise BadInput(key, f"{key} is required")
+    return payload
+
+
+def _whole(value, field, low, high):
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise BadInput(field, f"{field} must be a whole number from {low} to {high}")
+    return value
+
+
+def _number(value, field, low, high):
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            or not low <= value <= high):
+        raise BadInput(field, f"{field} must be a number from {low} to {high}")
+    return value
+
+
+def _labels(value, field):
+    if (not isinstance(value, list) or len(value) > MAX_LABELS
+            or any(not isinstance(label, str) or not _LABEL.fullmatch(label) for label in value)):
+        raise BadInput(field, f"{field} must be a list of at most {MAX_LABELS} labels "
+                              f"(a lower-case letter or digit, then up to 39 of a-z 0-9 _ . -)")
+    return sorted(set(value))
+
+
+def _line(value, field, limit):
+    if not isinstance(value, str) or len(value) > limit or not value.isprintable():
+        raise BadInput(field, f"{field} must be a printable string of at most {limit} characters")
+    return value
+
+
+def data_url(value):
+    """*value* as a runner's data URL, or BadInput: http://host:port, nothing more.
+
+    The data port is plain HTTP (runner/README.md). A client uploads its working tree to this
+    address, so it must name one host and one port outright: no credentials, no path, query or
+    fragment, and not a wildcard or multicast address.
+    """
+    def bad(why):
+        return BadInput("data_url", f"data_url must be http://host:port ({why})")
+
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_DATA_URL or not value.isascii() \
+            or not value.isprintable() or any(ch.isspace() or ch == "\\" for ch in value):
+        raise bad("a short printable address")
+    try:
+        url = urlsplit(value)
+        port = url.port
+    except ValueError:
+        raise bad("not a valid address") from None
+    if url.scheme != "http":
+        raise bad("the scheme must be http")
+    if url.username is not None or url.password is not None or "@" in url.netloc:
+        raise bad("no credentials")
+    if not url.hostname:
+        raise bad("no host")
+    if port is None or port == 0:
+        raise bad("the port must be given")
+    if url.path not in ("", "/") or url.query or url.fragment or "?" in value or "#" in value:
+        raise bad("no path, query or fragment")
+    host = url.hostname
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+        if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?", host):
+            raise bad("not a host name") from None
+    if address is not None and (address.is_unspecified or address.is_multicast):
+        raise bad("not an address a client can reach")
+    shown = f"[{host}]" if address is not None and address.version == 6 else host
+    return f"http://{shown}:{port}"
+
+
+# -- host choice
+
+def choose_host(hosts, free, *, cores, labels=(), pinned="", now):
+    """The host for a run of *cores* cores needing *labels*, or None (spec, "Choosing a host").
+
+    *hosts* are compute_hosts rows and *free* maps a host's name to its free cores (cores minus
+    those promised to running runs). In order: keep hosts that are enabled, heartbeated within
+    HEARTBEAT_FRESH_SECONDS and carry every label (and are *pinned*, when the client named one);
+    drop those with fewer free cores than asked; take the lowest CPU pressure (a host that has
+    reported none yet ranks last); break ties by most free cores, then by name.
+    """
+    wanted = set(labels)
+    fit = [host for host in hosts
+           if host["enabled"] and now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS
+           and wanted <= set(host["labels"]) and (not pinned or host["name"] == pinned)
+           and free.get(host["name"], 0) >= cores]
+    if not fit:
+        return None
+    return min(fit, key=lambda host: (math.inf if host["pressure"] is None else host["pressure"],
+                                      -free[host["name"]], host["name"]))
+
+
+class Router:
+    """Host registry, host choice, the queue and tickets, over the Store's compute tables.
+
+    *config* returns the current Config. *clock* gives seconds since the epoch and *pause* sleeps
+    a queued request (tests replace both, so no test waits). One lock serialises every decision
+    that reads the pool and then writes, so two requests cannot be promised the same cores; no
+    database transaction is held across it or across a wait.
+    """
+
+    def __init__(self, config, store, *, clock=time.time):
+        self.config, self.store, self.clock = config, store, clock
+        # Heartbeats older than the router itself say nothing: after a restart every runner gets
+        # RUNNER_LOST_SECONDS to be heard from before its runs are called lost.
+        self.started = clock()
+        self._lock = threading.RLock()
+        self._changed = threading.Condition()
+        self.pause = self._pause
+
+    def _pause(self, seconds):
+        with self._changed:
+            self._changed.wait(seconds)
+
+    def _wake(self):
+        """Capacity may have changed: let queued requests look again now."""
+        with self._changed:
+            self._changed.notify_all()
+
+    # -- what every route does first
+    def sweep(self):
+        """Fail the runs of lost runners and the queued runs nobody waits for any more.
+
+        Called at the start of every compute route and by each queued request while it waits, so
+        it needs no thread of its own: a lost runner is noticed by whoever next asks.
+        """
+        with self._lock:
+            now, ended = self.clock(), False
+            heard = {host["name"]: host["last_heartbeat_at"] for host in self.store.compute_hosts()}
+            for run in self.store.compute_runs(states=("running",), limit=EVERY_RUN):
+                if now - max(heard.get(run["host"], 0), self.started) > RUNNER_LOST_SECONDS:
+                    ended |= self.store.compute_end_run(run["id"], "failed", failure_reason=RUNNER_LOST,
+                                                        clock=self.clock)
+            for run in self.store.compute_runs(states=("queued",), limit=EVERY_RUN):
+                if run["queue_until"] is not None and now - run["queue_until"] > QUEUE_GRACE_SECONDS:
+                    ended |= self.store.compute_end_run(run["id"], "failed", failure_reason=NO_HOST,
+                                                        clock=self.clock)
+        if ended:
+            self._wake()
+
+    # -- the pool
+    def _signable(self):
+        """Host names that have a runner in the configuration, and so a secret to sign with."""
+        return {runner.name: runner for runner in self.config().compute.runners}
+
+    def _free(self, hosts):
+        promised = Counter()
+        for run in self.store.compute_runs(states=("running",), limit=EVERY_RUN):
+            promised[run["host"]] += run["cores"]
+        return {host["name"]: host["cores"] - promised[host["name"]] for host in hosts}, promised
+
+    def pool(self):
+        now, known = self.clock(), self._signable()
+        hosts = self.store.compute_hosts()
+        free, _ = self._free(hosts)
+        running = Counter(run["host"] for run in self.store.compute_runs(states=("running",), limit=EVERY_RUN))
+        return {"hosts": [{"name": host["name"], "labels": host["labels"], "cores": host["cores"],
+                           "free_cores": max(free[host["name"]], 0), "memory_mb": host["memory_mb"],
+                           "pressure": host["pressure"], "running": running[host["name"]],
+                           "enabled": host["enabled"] and host["name"] in known,
+                           "live": now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS,
+                           "runner_version": host["runner_version"], "disk": host["disk"]}
+                          for host in hosts],
+                "queue": len(self.store.compute_runs(states=("queued",), limit=EVERY_RUN))}
+
+    def _place(self, run):
+        """The host queued *run* may start on now, or None.
+
+        Arrival order: the queued runs that came before it are placed first, on paper, and what
+        they would take is not offered to this one. A run that fits nowhere holds nothing back.
+        """
+        now, known = self.clock(), self._signable()
+        hosts = [host for host in self.store.compute_hosts() if host["name"] in known]
+        free, _ = self._free(hosts)
+        for other in reversed(self.store.compute_runs(states=("queued",), limit=EVERY_RUN)):
+            if other["id"] == run["id"]:
+                break
+            if other["queue_until"] is not None and other["queue_until"] < now:
+                continue  # its wait is over; it is about to be answered "no host"
+            taken = choose_host(hosts, free, cores=other["cores"], labels=other["labels"],
+                                pinned=other["pinned_host"], now=now)
+            if taken is not None:
+                free[taken["name"]] -= other["cores"]
+        return choose_host(hosts, free, cores=run["cores"], labels=run["labels"], pinned=run["pinned_host"],
+                           now=now)
+
+    # -- runner side
+    def register(self, runner, payload):
+        body = _object(payload, "body", ("name", "labels", "cores", "memory_mb", "version", "data_url"),
+                       ("labels", "cores", "memory_mb", "version", "data_url"))
+        if body.get("name", runner.name) != runner.name:
+            raise Refused(403, "a runner registers only the host its token was minted for")
+        facts = {"labels": _labels(body["labels"], "labels"), "cores": _whole(body["cores"], "cores", 1, 4096),
+                 "memory_mb": _whole(body["memory_mb"], "memory_mb", 0, 2 ** 40),
+                 "runner_version": _line(body["version"], "version", 64), "data_url": data_url(body["data_url"])}
+        with self._lock:
+            self.store.compute_register_host(runner.name, clock=self.clock, **facts)
+            host = self.store.compute_host(runner.name)
+        self._wake()
+        return {"name": runner.name, "enabled": host["enabled"], "data_url": host["data_url"],
+                "heartbeat_seconds": HEARTBEAT_FRESH_SECONDS // 3}
+
+    def heartbeat(self, runner, payload):
+        body = _object(payload, "body", ("pressure", "running_runs", "disk"), ("pressure", "running_runs"))
+        pressure = None if body["pressure"] is None else _number(body["pressure"], "pressure", 0, 1000)
+        listed = body["running_runs"]
+        if (not isinstance(listed, list) or len(listed) > MAX_RUNNING_RUNS
+                or any(not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id) for run_id in listed)):
+            raise BadInput("running_runs", f"running_runs must be a list of at most {MAX_RUNNING_RUNS} run ids")
+        disk = None
+        if body.get("disk") is not None:
+            disk = {key: _whole(value, f"disk.{key}", 0, 2 ** 62)
+                    for key, value in _object(body["disk"], "disk", _DISK_KEYS).items()}
+        listed, stop, ended = set(listed), [], False
+        with self._lock:
+            if not self.store.compute_heartbeat(runner.name, pressure=pressure, running_runs=sorted(listed),
+                                                disk=disk, clock=self.clock):
+                raise Refused(409, "this host is not registered; register first")
+            now = self.clock()
+            mine = [run for run in self.store.compute_runs(states=("running",), limit=EVERY_RUN)
+                    if run["host"] == runner.name]
+            for run in mine:
+                if run["id"] in listed:
+                    if run["stop_requested_at"] is not None:
+                        stop.append(run["id"])
+                elif run["stop_requested_at"] is not None:  # stopped before it reached the runner
+                    ended |= self.store.compute_end_run(run["id"], "cancelled", clock=self.clock)
+                elif now - run["started_at"] > START_GRACE_SECONDS:
+                    ended |= self.store.compute_end_run(run["id"], "failed", failure_reason=RUN_MISSING,
+                                                        clock=self.clock)
+            # A run cancelled here that the runner still has (it arrived after the stop).
+            for run_id in listed - {run["id"] for run in mine}:
+                run = self.store.compute_run(run_id)
+                if run is not None and run["host"] == runner.name and run["state"] == "cancelled":
+                    stop.append(run_id)
+        self._wake()
+        return {"stop": sorted(stop)}
+
+    def result(self, runner, run_id, payload):
+        body = _object(payload, "body", ("state", "exit_status", "reason", "timings"), ("state",))
+        state = body["state"]
+        if state not in ("finished", "failed", "cancelled"):
+            raise BadInput("state", "state must be finished, failed or cancelled")
+        exit_status = None
+        if state == "finished":
+            if "exit_status" not in body:
+                raise BadInput("exit_status", "a finished run needs its exit_status")
+            exit_status = _whole(body["exit_status"], "exit_status", 0, 255)
+        elif body.get("exit_status") is not None:
+            raise BadInput("exit_status", "exit_status goes with state finished")
+        reason = _line(body.get("reason", ""), "reason", MAX_REASON)
+        if state == "failed" and not reason:
+            raise BadInput("reason", "a failed run needs its reason")
+        timings = _object(body.get("timings", {}), "timings", body.get("timings", {}))
+        if len(timings) > MAX_TIMINGS or any(len(name) > 40 or not name.isprintable() for name in timings):
+            raise BadInput("timings", f"timings must have at most {MAX_TIMINGS} short names")
+        timings = {name: _number(value, f"timings.{name}", 0, 10 ** 12) for name, value in timings.items()}
+        with self._lock:
+            run = self.store.compute_run(run_id)
+            # Another host's run, a run still queued and an unknown id all read the same.
+            if run is None or run["host"] != runner.name:
+                raise Refused(404, "no such run")
+            recorded = self.store.compute_end_run(run_id, state, exit_status=exit_status,
+                                                  failure_reason=reason if state == "failed" else "",
+                                                  timings=timings, replace_failures=PROVISIONAL, clock=self.clock)
+            run = self.store.compute_run(run_id)
+        self._wake()
+        return {"recorded": recorded, "state": run["state"]}
+
+    # -- client side
+    def view(self, run, hosts=None):
+        """A run as its own client sees it. Never a ticket."""
+        host = None
+        if run["host"]:
+            host = self.store.compute_host(run["host"]) if hosts is None else hosts.get(run["host"])
+        return {"id": run["id"], "state": run["state"], "host": run["host"],
+                "data_url": host["data_url"] if host else "", "command": run["command"],
+                "requires": run["labels"], "cores": run["cores"], "pinned_host": run["pinned_host"],
+                "repo": run["repo_hint"], "queued_at": run["queued_at"], "started_at": run["started_at"],
+                "finished_at": run["finished_at"], "exit_status": run["exit_status"],
+                "failure_reason": run["failure_reason"], "stop_requested": run["stop_requested_at"] is not None,
+                "timings": run["timings"]}
+
+    def owned(self, client, run_id):
+        """The client's own run, or None: another client's run reads as missing."""
+        run = self.store.compute_run(run_id)
+        return run if run is not None and run["client"] == client.name else None
+
+    def runs(self, client, limit):
+        hosts = {host["name"]: host for host in self.store.compute_hosts()}
+        return [self.view(run, hosts) for run in self.store.compute_runs(client=client.name, limit=limit)]
+
+    def approve(self, client, payload):
+        """Check a POST /runs body against what *client* may ask for: (request, labels, wait,
+        pinned host, repository hint, cores). Nothing is chosen or stored before this passes.
+
+        The request is approved as it stands and signed as it stands: no default is filled in,
+        since the runner refuses a request that differs by one byte from the one signed. What
+        the router does not rely on (workdir, memory, timeout, network, caches, outputs, detach)
+        is left to the runner's own checks, which hold beneath every ticket.
+        """
+        body = _object(payload, "body", ("request", "requires", "wait", "host", "repo"), ("request",))
+        request = body["request"]
+        if not isinstance(request, dict):
+            raise BadInput("request", "request must be a JSON object")
+        try:
+            encoded = ticket.canonical_request(request)
+        except ValueError as exc:
+            raise BadInput("request", str(exc)) from None
+        if len(encoded) > MAX_REQUEST_BYTES:
+            raise BadInput("request", f"request must be at most {MAX_REQUEST_BYTES} bytes")
+        command = request.get("command")
+        if (not isinstance(command, list) or not command
+                or any(not isinstance(part, str) for part in command)):
+            raise BadInput("request.command", "request.command must be a non-empty list of strings")
+        if "cpus" not in request:
+            # The runner's default is not known here, and the client's cores cap must hold.
+            raise BadInput("request.cpus", "request.cpus is required: the router counts a run's cores")
+        cores = math.ceil(_number(request["cpus"], "request.cpus", 0.01, 4096))
+        labels = _labels(body.get("requires", []), "requires")
+        wait = _number(body.get("wait", 0), "wait", 0, MAX_WAIT_SECONDS)
+        pinned = body.get("host", "")
+        if not isinstance(pinned, str) or (pinned and not _HOST_NAME.fullmatch(pinned)):
+            raise BadInput("host", "host must be a pool host's name")
+        repo = _line(body.get("repo", ""), "repo", 200)
+        if "image" in request:
+            image = request["image"]
+            if not isinstance(image, str) or image not in self.config().compute.images:
+                raise Refused(403, "request.image is not on the controller's image allowlist (compute.images)")
+        if cores > client.max_compute_cores:
+            raise Refused(403, f"request.cpus is above this client's max_compute_cores "
+                               f"({client.max_compute_cores})")
+        return request, labels, wait, pinned, repo, cores
+
+    def create(self, client, payload, connected=None):
+        """POST /runs: (status, body, headers). 201 with host, data URL and ticket; else why not.
+
+        The request's own thread waits for a host, as wait_for_job's does: it sleeps between
+        looks, holds no transaction and no lock while asleep, for at most MAX_WAIT_SECONDS. Each
+        waiting request is one of its client's live runs, so max_compute_runs bounds how many
+        threads a client can hold. *connected*() says whether the client is still there.
+        """
+        request, labels, wait, pinned, repo, cores = self.approve(client, payload)
+        deadline = self.clock() + wait
+        try:
+            run_id = self.store.compute_create_run(
+                client.name, request["command"], cores=cores, labels=labels, repo_hint=repo,
+                max_concurrent=client.max_compute_runs, max_per_hour=client.max_compute_runs_per_hour,
+                queue_until=deadline, pinned_host=pinned, clock=self.clock)
+        except ComputeLimit as exc:
+            which = {"concurrent": "max_compute_runs", "hourly": "max_compute_runs_per_hour"}[exc.limit]
+            raise Refused(429, f"this client is at its {exc.limit} run limit ({which} {exc.cap})",
+                          {"Retry-After": str(LIMIT_RETRY_SECONDS)}, limit=exc.limit) from None
+        try:
+            host = self._queue(run_id, deadline, connected)
+        except BaseException:
+            self.store.compute_end_run(run_id, "cancelled", clock=self.clock)
+            self._wake()
+            raise
+        run = self.store.compute_run(run_id)
+        if host is None:
+            self._wake()
+            if run["state"] == "cancelled":
+                return 409, {"error": "the run was stopped while it was queued", "run": self.view(run)}, {}
+            return (503, {"error": "no host was free within the wait", "reason": NO_HOST, "run": self.view(run)},
+                    {"Retry-After": str(NO_HOST_RETRY_SECONDS)})
+        expires = int(self.clock()) + ticket.DEFAULT_LIFETIME
+        signed = ticket.sign(self._signable()[host["name"]].ticket_secret, run_id, client.name, expires,
+                             ticket.canonical_request(request))
+        return 201, {"run": self.view(run), "host": host["name"], "data_url": host["data_url"],
+                     "ticket": signed, "ticket_expires": expires}, {}
+
+    def _queue(self, run_id, deadline, connected):
+        """Wait until queued *run_id* has a host and start it there: the host's row, or None when
+        the run ended first (no host within the wait, stopped by its client, or the client left)."""
+        while True:
+            with self._lock:
+                self.sweep()
+                run = self.store.compute_run(run_id)
+                if run["state"] != "queued":
+                    return None
+                host = self._place(run)
+                if host is not None and self.store.compute_start_run(run_id, host["name"], clock=self.clock):
+                    return host
+            left = deadline - self.clock()
+            if left <= 0:
+                self.store.compute_end_run(run_id, "failed", failure_reason=NO_HOST, clock=self.clock)
+                return None
+            if connected is not None and not connected():
+                self.store.compute_end_run(run_id, "cancelled", failure_reason=CLIENT_GONE, clock=self.clock)
+                return None
+            self.pause(min(left, QUEUE_POLL_SECONDS))
+
+    def stop(self, client, run_id):
+        """Stop the client's own run: a queued one ends now; a running one is flagged, and its
+        runner is told on its next heartbeat and reports the end. None for a run not its own."""
+        with self._lock:
+            run = self.owned(client, run_id)
+            if run is None:
+                return None
+            if run["state"] == "queued":
+                self.store.compute_end_run(run_id, "cancelled", clock=self.clock)
+            elif run["state"] == "running":
+                self.store.compute_request_stop(run_id, clock=self.clock)
+            run = self.store.compute_run(run_id)
+        self._wake()
+        return self.view(run)
+
+
+class ComputeRoutes:
+    """The /api/v1/compute routes, mixed into job_api.JobApiRoutes, which lists them in its table
+    while compute is on. Needs self.cfg, self.compute_router and self._json."""
+
+    def compute_runner(self, headers, method, path):
+        """The runner whose token *headers* (lowercased names) carry, if this request is one of
+        the three a runner may make; else None. Always None while compute is off."""
+        if not any(verb == method and pattern.fullmatch(path) for verb, pattern in RUNNER_ROUTES):
+            return None
+        scheme, _, token = (headers.get("authorization") or "").partition(" ")
+        return self.cfg.compute.runner(token.strip()) if scheme.lower() == "bearer" else None
+
+    def compute_routes(self, connected=None):
+        """The compute rows of the job API's route table: none while compute is off."""
+        if not self.cfg.compute.enabled:
+            return []
+        run = rf"({RUN_ID})"
+
+        def create(caller, payload=None, query=None):
+            return self._compute_create(caller, payload=payload, query=query, connected=connected)
+
+        return [
+            ("POST", PREFIX + r"/runs", self._for_client(create)),
+            ("GET", PREFIX + r"/runs", self._for_client(self._compute_list)),
+            ("GET", PREFIX + rf"/runs/{run}", self._for_client(self._compute_get)),
+            ("POST", PREFIX + rf"/runs/{run}/stop", self._for_client(self._compute_stop)),
+            ("GET", PREFIX + r"/pool", self._for_client(self._compute_pool)),
+            ("POST", PREFIX + r"/hosts/register", self._for_runner(self._compute_register)),
+            ("POST", PREFIX + r"/hosts/heartbeat", self._for_runner(self._compute_heartbeat)),
+            ("POST", PREFIX + rf"/runs/{run}/result", self._for_runner(self._compute_result)),
+        ]
+
+    def _compute_guard(self, handler, allowed, refusal):
+        def guarded(caller, *args, payload=None, query=None):
+            if not allowed(caller):
+                return self._json(403, {"error": refusal})
+            self.compute_router.sweep()
+            try:
+                return handler(caller, *args, payload=payload, query=query)
+            except Refused as exc:
+                return self._json(exc.status, {"error": exc.message, **exc.more}, exc.headers)
+        return guarded
+
+    def _for_client(self, handler):
+        return self._compute_guard(handler, lambda caller: isinstance(caller, ApiClient)
+                                   and self.cfg.may_run_compute(caller), "compute runs need may_run_compute")
+
+    def _for_runner(self, handler):
+        return self._compute_guard(handler, lambda caller: isinstance(caller, ComputeRunner),
+                                   "this route takes a pool host's runner token")
+
+    # -- client routes
+    def _compute_create(self, client, payload=None, query=None, connected=None):
+        status, body, headers = self.compute_router.create(client, payload, connected)
+        return self._json(status, body, headers)
+
+    def _compute_list(self, client, payload=None, query=None):
+        """The client's own runs, newest first; ?limit= caps (1-100, default 20)."""
+        limit = ((query or {}).get("limit") or ["20"])[0]
+        if not limit.isdigit() or not 1 <= int(limit) <= RUN_LIST_LIMIT:
+            return self._json(400, {"error": f"limit must be 1-{RUN_LIST_LIMIT}"})
+        return self._json(200, {"runs": self.compute_router.runs(client, int(limit))})
+
+    def _compute_get(self, client, run_id, payload=None, query=None):
+        run = self.compute_router.owned(client, run_id)
+        if run is None:
+            return self._json(404, {"error": "no such run"})
+        return self._json(200, self.compute_router.view(run))
+
+    def _compute_stop(self, client, run_id, payload=None, query=None):
+        view = self.compute_router.stop(client, run_id)
+        if view is None:
+            return self._json(404, {"error": "no such run"})
+        return self._json(200, view)
+
+    def _compute_pool(self, client, payload=None, query=None):
+        return self._json(200, self.compute_router.pool())
+
+    # -- runner routes
+    def _compute_register(self, runner, payload=None, query=None):
+        return self._json(200, self.compute_router.register(runner, payload))
+
+    def _compute_heartbeat(self, runner, payload=None, query=None):
+        return self._json(200, self.compute_router.heartbeat(runner, payload))
+
+    def _compute_result(self, runner, run_id, payload=None, query=None):
+        return self._json(200, self.compute_router.result(runner, run_id, payload))

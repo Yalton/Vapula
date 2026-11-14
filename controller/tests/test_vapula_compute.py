@@ -65,7 +65,7 @@ class ComputeConfigTests(unittest.TestCase):
 
     def test_compute_is_off_and_the_scope_ungranted_unless_set(self):
         cfg = self.load()
-        self.assertEqual(cfg.compute, ComputeConfig(False, ()))
+        self.assertEqual(cfg.compute, ComputeConfig(False, (), ()))
         found = cfg.api_client(TOKEN)
         self.assertFalse(found.may_run_compute)
         self.assertEqual((found.max_compute_runs, found.max_compute_cores, found.max_compute_runs_per_hour),
@@ -105,7 +105,11 @@ class ComputeConfigTests(unittest.TestCase):
         other = {"name": "mediahost", "token_sha256": sha("x"), "ticket_secret": OTHER_TICKET_SECRET}
         self.data["compute"] = {"runners": [runner, other]}
         self.load()  # the two entries the cases below break are sound
+        self.data["compute"] = {"images": ["gitea.example/fleet/run-python:latest", "run-python:local"]}
+        self.assertEqual(self.load().compute.images, ("gitea.example/fleet/run-python:latest", "run-python:local"))
         for bad in ([], {"enabled": "yes"}, {"enabled": True, "extra": 1}, {"runners": {}},
+                    {"images": "run-python"}, {"images": ["a", "a"]}, {"images": [""]}, {"images": ["a b"]},
+                    {"images": [7]}, {"images": [["a"]]},
                     {"runners": ["mlbox"]}, {"runners": [{**runner, "name": "ML Box"}]},
                     {"runners": [{**runner, "token_sha256": "abc"}]}, {"runners": [{**runner, "scopes": []}]},
                     {"runners": [runner, runner]},
@@ -232,13 +236,13 @@ class ComputeSchemaTests(unittest.TestCase):
 
     def test_a_compute_table_from_an_earlier_release_gains_later_columns(self):
         Store(self.path, compute=True).close()
-        later = {"compute_hosts": {"disk_json": "TEXT NOT NULL DEFAULT '{}'"}, "compute_runs": {}}
+        later = {"compute_hosts": {"later_json": "TEXT NOT NULL DEFAULT '{}'"}, "compute_runs": {}}
         with patch("vapula.store_schema.COMPUTE_MIGRATIONS", later):
             Store(self.path, compute=True).close()
             Store(self.path, compute=True).close()
         db = sqlite3.connect(self.path)
         self.addCleanup(db.close)
-        self.assertIn("disk_json", {row[1] for row in db.execute("PRAGMA table_info(compute_hosts)")})
+        self.assertIn("later_json", {row[1] for row in db.execute("PRAGMA table_info(compute_hosts)")})
 
 
 class ComputeStoreTests(unittest.TestCase):
@@ -262,13 +266,17 @@ class ComputeStoreTests(unittest.TestCase):
         self.assertEqual(host, {"name": "mlbox", "labels": ["dotnet8", "gpu"], "cores": 16, "memory_mb": 64000,
                                 "runner_version": "0.1", "data_url": "http://mlbox:8810",
                                 "last_heartbeat_at": 1000.0, "pressure": None, "running_runs": [],
-                                "enabled": True, "registered_at": 1000.0})
+                                "enabled": True, "registered_at": 1000.0, "disk": {}})
         self.clock.at = 1010.0
         self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=12.5, running_runs=["r-1"],
-                                                     clock=self.clock))
+                                                     disk={"warm_bytes": 7}, clock=self.clock))
         host = self.store.compute_host("mlbox")
-        self.assertEqual((host["last_heartbeat_at"], host["pressure"], host["running_runs"]),
-                         (1010.0, 12.5, ["r-1"]))
+        self.assertEqual((host["last_heartbeat_at"], host["pressure"], host["running_runs"], host["disk"]),
+                         (1010.0, 12.5, ["r-1"], {"warm_bytes": 7}))
+        # A heartbeat that reports no disk use keeps the last figure.
+        self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=12.5, running_runs=["r-1"],
+                                                     clock=self.clock))
+        self.assertEqual(self.store.compute_host("mlbox")["disk"], {"warm_bytes": 7})
         self.assertTrue(self.store.compute_set_host_enabled("mlbox", False))
         self.assertFalse(self.store.compute_set_host_enabled("nobody", False))
         self.clock.at = 1020.0
@@ -286,9 +294,16 @@ class ComputeStoreTests(unittest.TestCase):
         self.assertEqual(self.store.compute_run(run_id), {
             "id": run_id, "client": "ancilla", "repo_hint": "yalt/sundering", "command": ["dotnet", "test"],
             "labels": ["dotnet8"], "cores": 8, "host": "", "state": "queued", "queued_at": 1000.0,
-            "started_at": None, "finished_at": None, "exit_status": None, "failure_reason": ""})
+            "started_at": None, "finished_at": None, "exit_status": None, "failure_reason": "",
+            "queue_until": None, "pinned_host": "", "stop_requested_at": None, "timings": {}})
+        self.assertRegex(run_id, r"\Ar-[0-9a-f]{32}\Z")  # 128 random bits, in the runner's run-id alphabet
+        self.assertFalse(self.store.compute_request_stop(run_id, clock=self.clock))  # not running yet
         self.clock.at = 1005.0
         self.assertTrue(self.store.compute_start_run(run_id, "mlbox", clock=self.clock))
+        self.assertTrue(self.store.compute_request_stop(run_id, clock=self.clock))
+        self.clock.at = 1006.0
+        self.assertTrue(self.store.compute_request_stop(run_id, clock=self.clock))
+        self.assertEqual(self.store.compute_run(run_id)["stop_requested_at"], 1005.0)  # the first request's time
         self.assertFalse(self.store.compute_start_run(run_id, "mediahost", clock=self.clock))  # already placed
         self.clock.at = 1060.0
         self.assertTrue(self.store.compute_end_run(run_id, "finished", exit_status=3, clock=self.clock))
@@ -298,6 +313,27 @@ class ComputeStoreTests(unittest.TestCase):
         self.assertEqual((run["host"], run["state"], run["started_at"], run["finished_at"], run["exit_status"],
                           run["failure_reason"]), ("mlbox", "finished", 1005.0, 1060.0, 3, ""))
         self.assertIsNone(self.store.compute_run("r-nope"))
+
+    def test_a_result_replaces_only_the_failures_it_is_told_it_may(self):
+        run_id = self.store.compute_create_run("ancilla", ["true"], cores=1, queue_until=1100.0,
+                                               pinned_host="mlbox", clock=self.clock)
+        run = self.store.compute_run(run_id)
+        self.assertEqual((run["queue_until"], run["pinned_host"]), (1100.0, "mlbox"))
+        self.store.compute_start_run(run_id, "mlbox", clock=self.clock)
+        self.assertTrue(self.store.compute_end_run(run_id, "failed", failure_reason="runner lost",
+                                                   clock=self.clock))
+        self.assertFalse(self.store.compute_end_run(run_id, "finished", exit_status=0, clock=self.clock))
+        self.assertFalse(self.store.compute_end_run(run_id, "finished", exit_status=0,
+                                                    replace_failures=("another reason",), clock=self.clock))
+        self.clock.at = 1050.0
+        self.assertTrue(self.store.compute_end_run(run_id, "finished", exit_status=2, timings={"run": 1.5},
+                                                   replace_failures=("runner lost",), clock=self.clock))
+        run = self.store.compute_run(run_id)
+        self.assertEqual((run["state"], run["exit_status"], run["failure_reason"], run["finished_at"],
+                          run["timings"]), ("finished", 2, "", 1050.0, {"run": 1.5}))
+        # A result that came from the runner is never replaced.
+        self.assertFalse(self.store.compute_end_run(run_id, "failed", failure_reason="x",
+                                                    replace_failures=("runner lost", ""), clock=self.clock))
 
     def test_a_run_fails_with_a_reason_or_is_cancelled_while_queued(self):
         lost = self.store.compute_create_run("ancilla", ["make"], cores=1, clock=self.clock)
@@ -347,8 +383,9 @@ class ComputeStoreTests(unittest.TestCase):
 
 
 class ComputeApiInertTests(unittest.TestCase):
-    """The HTTP and MCP surface with this groundwork in: no compute route or tool, whatever the flag,
-    and a runner token opens no job route. The router bead (vap-oq6f.7) adds the routes."""
+    """The HTTP and MCP surface while compute is off: no compute route or tool. On or off, a runner
+    token opens no job route and no client route. The routes themselves (vap-oq6f.7) are tested in
+    test_compute_router.py."""
 
     def app(self, compute):
         directory = tempfile.TemporaryDirectory()

@@ -4,7 +4,7 @@ import json
 import re
 from collections import Counter
 
-from vapula import jobs, track_record
+from vapula import compute, jobs, track_record
 from vapula.store import JobLimit
 from vapula.http_errors import BadInput
 
@@ -13,7 +13,7 @@ JOB_LIST_LIMIT = 100
 LIVE_STATES = {"starting", "planning", "running"}
 
 
-class JobApiRoutes:
+class JobApiRoutes(compute.ComputeRoutes):
     # -- job API (bearer token)
     def bearer_client(self, headers):
         """The ApiClient whose token *headers* (lowercased names) carry, or None."""
@@ -24,10 +24,13 @@ class JobApiRoutes:
         return self._json(401, {"error": "a valid bearer token is required"},
                           {"WWW-Authenticate": 'Bearer realm="vapula"'})
 
-    def _job_api(self, method, path, query, headers, body):
+    def _job_api(self, method, path, query, headers, body, connected=None):
         h = {k.lower(): v for k, v in headers.items()}
         client = self.bearer_client(h)
-        if client is None:
+        # A pool host's runner token (compute offload, experimental) is a token only on the three
+        # runner routes, and only while compute is on; everywhere else it is refused like any other.
+        runner = self.compute_runner(h, method, path) if client is None else None
+        if client is None and runner is None:
             return self.unauthorized()
         if method == "POST" and not (h.get("content-type") or "").lower().startswith("application/json"):
             return self._json(415, {"error": "Content-Type must be application/json"})
@@ -46,11 +49,16 @@ class JobApiRoutes:
             ("GET", r"/api/v1/track-record/pulls", self._track_record_pulls),
             ("POST", r"/api/v1/track-record/pulls", self._track_record_report),
         ]
+        # /api/v1/compute/...: POST runs, GET runs, GET runs/{id}, POST runs/{id}/stop, GET pool
+        # (clients with may_run_compute); POST hosts/register, hosts/heartbeat, runs/{id}/result
+        # (runners). vapula/compute.py lists them, and lists none while compute.enabled is false.
+        compute_routes = self.compute_routes(connected)
+        routes = compute_routes if runner is not None else routes + compute_routes
         for verb, pattern, handler in routes:
             match = re.fullmatch(pattern, path)
             if match and verb == method:
                 try:
-                    return handler(client, *match.groups(), payload=payload, query=query)
+                    return handler(client or runner, *match.groups(), payload=payload, query=query)
                 except BadInput as exc:
                     return self._json(400, {"error": exc.message, "field": exc.field})
         return self._json(404, {"error": "not found"})

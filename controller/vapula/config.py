@@ -52,6 +52,7 @@ MAX_OPEN_JOBS = 10  # a client's default cap on jobs that are not done
 MAX_COMPUTE_RUNS = 2
 MAX_COMPUTE_CORES = 8
 MAX_COMPUTE_RUNS_PER_HOUR = 60
+COMPUTE_IMAGE = re.compile(r"[!-~]{1,255}")  # an image name on compute.images, as a run request spells it
 RUNNER_TOKEN_PREFIX = "vaprun_"  # a pool host's runner token; never an API client's
 COORD_SCOPES = {"register", "discover", "message", "message:any-repo", "beads:claim", "delegate:offer",
                 "delegate:accept", "spawn:request"}
@@ -202,6 +203,9 @@ class ComputeConfig:
     route, MCP tool or table exists, and no runner token is accepted."""
     enabled: bool = False
     runners: tuple[ComputeRunner, ...] = ()
+    # The image allowlist (docs/compute-offload.md, "Trust"): the only images a run request may
+    # name. Empty refuses every request that names one. Each runner keeps its own list beneath it.
+    images: tuple[str, ...] = ()
 
     def runner(self, token):
         """The runner holding bearer *token*, or None; always None while compute is off."""
@@ -348,8 +352,13 @@ def _api_client(raw, contact_ids) -> ApiClient:
 
 
 def _compute(raw) -> ComputeConfig:
-    if not isinstance(raw, dict) or set(raw) - {"enabled", "runners"}:
-        raise ConfigError("compute must contain only enabled and runners")
+    if not isinstance(raw, dict) or set(raw) - {"enabled", "runners", "images"}:
+        raise ConfigError("compute must contain only enabled, runners and images")
+    images = raw.get("images", [])
+    if (not isinstance(images, list) or len(set(map(str, images))) != len(images)
+            or any(not isinstance(image, str) or not COMPUTE_IMAGE.fullmatch(image) for image in images)):
+        raise ConfigError("compute.images must be a list of distinct image names "
+                          "(1-255 printable characters without spaces)")
     enabled = raw.get("enabled", False)
     if not isinstance(enabled, bool):
         raise ConfigError("compute.enabled must be true or false")
@@ -379,7 +388,7 @@ def _compute(raw) -> ComputeConfig:
     # One secret per runner: a shared one would let a ticket for one host open another.
     if len({r.ticket_secret for r in runners}) != len(runners):
         raise ConfigError("two compute runners share a ticket_secret")
-    return ComputeConfig(enabled, tuple(runners))
+    return ComputeConfig(enabled, tuple(runners), tuple(images))
 
 
 def _coordination(raw) -> CoordinationConfig:

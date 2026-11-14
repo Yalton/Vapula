@@ -2295,6 +2295,7 @@ class Store:
         row = dict(row)
         row["labels"] = json.loads(row.pop("labels_json"))
         row["running_runs"] = json.loads(row.pop("running_runs_json"))
+        row["disk"] = json.loads(row.pop("disk_json"))
         row["enabled"] = bool(row["enabled"])
         return row
 
@@ -2303,6 +2304,7 @@ class Store:
         row = dict(row)
         row["command"] = json.loads(row.pop("command_json"))
         row["labels"] = json.loads(row.pop("labels_json"))
+        row["timings"] = json.loads(row.pop("timings_json"))
         return row
 
     def compute_register_host(self, name, *, labels, cores, memory_mb, runner_version, data_url,
@@ -2322,16 +2324,17 @@ class Store:
                        (name, json.dumps(sorted(set(labels))), int(cores), int(memory_mb), runner_version,
                         data_url, at, at))
 
-    def compute_heartbeat(self, name, *, pressure, running_runs, clock=time.time):
-        """Note a host's heartbeat, CPU pressure and the runs it says it is running. False for a
-        host that never registered."""
+    def compute_heartbeat(self, name, *, pressure, running_runs, disk=None, clock=time.time):
+        """Note a host's heartbeat, CPU pressure and the runs it says it is running, and its warm
+        and cache disk use when *disk* (an object) is given. False for a host that never registered."""
         self._compute_on()
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             changed = db.execute("UPDATE compute_hosts SET last_heartbeat_at = ?, pressure = ?, "
-                                 "running_runs_json = ? WHERE name = ?",
+                                 "running_runs_json = ?, disk_json = COALESCE(?, disk_json) WHERE name = ?",
                                  (clock(), None if pressure is None else float(pressure),
-                                  json.dumps(list(running_runs)), name)).rowcount
+                                  json.dumps(list(running_runs)),
+                                  None if disk is None else json.dumps(disk), name)).rowcount
         return changed == 1
 
     def compute_set_host_enabled(self, name, enabled):
@@ -2352,8 +2355,10 @@ class Store:
         return [self._compute_host(row) for row in self._rows("SELECT * FROM compute_hosts ORDER BY name")]
 
     def compute_create_run(self, client, command, *, cores, labels=(), repo_hint="", max_concurrent=None,
-                           max_per_hour=None, clock=time.time):
+                           max_per_hour=None, queue_until=None, pinned_host="", clock=time.time):
         """Queue a run for API client *client* and return its id. *command* is the argv.
+        *queue_until*: when it stops waiting for a host (None: no deadline). *pinned_host*: the
+        one host it may run on ('' any). The id is 128 random bits, in the runner's run-id alphabet.
 
         Raises ComputeLimit when the client already has *max_concurrent* runs queued or running,
         or has created *max_per_hour* runs in the last hour. One write transaction holds the
@@ -2362,7 +2367,7 @@ class Store:
         command = list(command)
         if not command or any(not isinstance(part, str) for part in command):
             raise ValueError("command must be a non-empty list of strings")
-        run_id = f"r-{secrets.token_hex(8)}"
+        run_id = f"r-{secrets.token_hex(16)}"
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             at = clock()
@@ -2378,9 +2383,9 @@ class Store:
                 if recent >= max_per_hour:
                     raise ComputeLimit("hourly", recent, max_per_hour)
             db.execute("INSERT INTO compute_runs (id, client, repo_hint, command_json, labels_json, cores, "
-                       "queued_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       "queued_at, queue_until, pinned_host) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (run_id, client, repo_hint, json.dumps(command), json.dumps(sorted(set(labels))),
-                        int(cores), at))
+                        int(cores), at, queue_until, pinned_host))
         return run_id
 
     def compute_start_run(self, run_id, host, *, clock=time.time):
@@ -2392,9 +2397,23 @@ class Store:
                                  "WHERE id = ? AND state = 'queued'", (host, clock(), run_id)).rowcount
         return changed == 1
 
-    def compute_end_run(self, run_id, state, *, exit_status=None, failure_reason="", clock=time.time):
+    def compute_request_stop(self, run_id, *, clock=time.time):
+        """Note that a running run's client asked for it to be stopped; the first request's time is
+        kept. False when the run is not running."""
+        self._compute_on()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute("UPDATE compute_runs SET stop_requested_at = COALESCE(stop_requested_at, ?) "
+                                 "WHERE id = ? AND state = 'running'", (clock(), run_id)).rowcount
+        return changed == 1
+
+    def compute_end_run(self, run_id, state, *, exit_status=None, failure_reason="", timings=None,
+                        replace_failures=(), clock=time.time):
         """End a live run as finished (with its exit status), failed (with the reason) or cancelled.
-        False when it had already ended: the first result stands."""
+        False when it had already ended: the first result stands, except that a run which failed
+        with one of the reasons in *replace_failures* is ended again with this result (the router
+        passes its own provisional reasons when the run's runner reports). *timings*: an object
+        of the runner's timings, kept with the result."""
         self._compute_on()
         if state not in COMPUTE_ENDED:
             raise ValueError(f"state must be one of {', '.join(COMPUTE_ENDED)}")
@@ -2403,9 +2422,13 @@ class Store:
         marks = ",".join("?" for _ in COMPUTE_LIVE)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            replace = tuple(replace_failures)
+            again = (f" OR (state = 'failed' AND failure_reason IN ({','.join('?' for _ in replace)}))"
+                     if replace else "")
             changed = db.execute(f"UPDATE compute_runs SET state = ?, finished_at = ?, exit_status = ?, "
-                                 f"failure_reason = ? WHERE id = ? AND state IN ({marks})",
-                                 (state, clock(), exit_status, failure_reason, run_id, *COMPUTE_LIVE)).rowcount
+                                 f"failure_reason = ?, timings_json = ? WHERE id = ? AND (state IN ({marks}){again})",
+                                 (state, clock(), exit_status, failure_reason, json.dumps(timings or {}), run_id,
+                                  *COMPUTE_LIVE, *replace)).rowcount
         return changed == 1
 
     def compute_run(self, run_id):
