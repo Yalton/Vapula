@@ -548,19 +548,28 @@ def claim_team_children(database, epic, team):
     records, each with `blocked_by` (its blockers among the epic's children).
 
     A child is taken only when every blocker is closed, another child taken
-    here, or a child the fleet already holds. One blocked by open work outside
-    the epic is left for the next scan's ready claim. Each claim is its own
-    atomic `bd update --claim`, so a child someone else claims first is skipped.
+    here, or a child the fleet already holds for this team. One blocked by open
+    work outside the epic, or by a child pinned to an agent or to another team,
+    is left for the next scan's ready claim: the team's job does not do that
+    work, so it cannot order its own after it. That is how a discovery, a child
+    of the epic blocked by the agent-run bead whose worker filed it, waits for
+    its source (vap-jwbi). Each claim is its own atomic `bd update --claim`, so
+    a child someone else claims first is skipped.
     """
     rows = run_json(database, ["list", "--parent", epic, "--status", "open,in_progress", "--limit", "0"])
-    held = {row["id"] for row in rows if row.get("status") == "in_progress" and row.get("assignee") == ACTOR}
+
+    def for_team(row):
+        labels = row.get("labels") or []
+        return not agent_label(labels) and team_label(labels) in (None, team)
+
+    held = {row["id"] for row in rows
+            if row.get("status") == "in_progress" and row.get("assignee") == ACTOR and for_team(row)}
     children = {row["id"] for row in rows}
     wanted = {}
     for row in rows:
         labels = row.get("labels") or []
         if (row.get("status") != "open" or row.get("assignee") or row.get("issue_type") == "epic"
-                or set(labels) & set(EXCLUDED_LABELS) or agent_label(labels)
-                or team_label(labels) not in (None, team)
+                or set(labels) & set(EXCLUDED_LABELS) or not for_team(row)
                 or (row.get("metadata") or {}).get(BLOCKED_BY_KEY)):
             continue
         wanted[row["id"]] = row
@@ -718,15 +727,18 @@ def file_discovered(database, source, parent, title, body, *, labels, ref, waits
     child's own parent, so a child of *source* was dispatched before *source* had merged
     (vap-ga1b). It is filed under *parent* (the parent of *source*) instead, blocked by
     *source* and by each bead in *waits* that is still open; bd releases it when they
-    have all closed. A *source* with no parent is its own *parent*: the bead stays its
-    child, held only by *waits*. An id in *waits* that is unknown, closed or refused by
-    bd is left out.
+    have all closed. A *source* with no parent (*parent* is None) has a top-level
+    discovery, blocked the same way (vap-jwbi): nothing above it hands down a mark, so
+    *labels* must carry the source's (carried_marks). An id in *waits* that is unknown,
+    closed or refused by bd is left out.
     """
     if run_json(database, ["list", "--all", "--external-ref", ref, "--limit", "1"]):
         return None
-    after = [source] if parent != source else []
+    if parent == source:
+        parent = None
+    after = [source]
     for bead_id in waits:
-        if bead_id in (source, parent, *after):
+        if bead_id in (parent, *after):
             continue
         if ((show(database, bead_id) or {}).get("status") or "closed") != "closed":
             after.append(bead_id)
@@ -734,27 +746,41 @@ def file_discovered(database, source, parent, title, body, *, labels, ref, waits
     def create(deps):
         # --deps on the create itself: the bead is never ready before its blockers exist.
         # --title and stdin, so a title or body that starts with "-" is never a flag.
-        return run(database, ["create", "--title", title, "--parent", parent, "--no-inherit-labels",
+        return run(database, ["create", "--title", title,
+                              *(["--parent", parent, "--no-inherit-labels"] if parent else []),
                               "--labels", ",".join(labels), "--external-ref", ref,
                               "--metadata", json.dumps({DISCOVERED_FROM_KEY: source}),
-                              *(["--deps", ",".join(deps)] if deps else []),
+                              "--deps", ",".join(deps),
                               "--stdin", "--allow-empty-description", "--silent"],
                    actor=ACTOR, stdin=body).strip()
 
-    own = after[:1] if parent != source else []
     try:
         return create(after)
     except subprocess.CalledProcessError as exc:
-        if after == own:
+        if after == [source]:
             raise
         print(f"  {source}: bd refused the beads its discovery waits for "
               f"({(exc.stderr or '').strip()[:200]}); filed without them")
-        return create(own)
+        return create([source])
+
+
+def carried_marks(labels):
+    """The labels among *labels* a top-level discovery takes from its source: who works
+    it (fleet, agent:<id>, team:<name>) and the usage override. Under an epic these
+    reach a bead through its parents; a bead with no parent has only its own."""
+    return [label for label in labels or [] if isinstance(label, str)
+            and (re.match(MARK_REGEX, label) or label in (PAST_GATE_LABEL, GATED_LABEL))]
 
 
 def open_children(database, parent):
     """The open and in-progress children of *parent*, with their text."""
     return run_json(database, ["list", "--parent", parent, "--status", "open,in_progress", "--limit", "0"])
+
+
+def open_discoveries(database, source):
+    """The open and in-progress beads filed from *source*'s worker, with their text."""
+    return run_json(database, ["list", "--metadata-field", f"{DISCOVERED_FROM_KEY}={source}",
+                               "--status", "open,in_progress", "--limit", "0"])
 
 
 def file_once(database, title, body, *, labels, ref, priority=3):

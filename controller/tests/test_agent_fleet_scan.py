@@ -241,15 +241,16 @@ class DiscoveryIntakeTests(unittest.TestCase):
                                  ["vap-1.1"])
             self.assertFalse(path.exists())
         gitea.assert_not_called()
-        child.assert_called_with("vap", "vap-1", "vap-1", "Fix latent collision bug", "Found while testing",
+        child.assert_called_with("vap", "vap-1", None, "Fix latent collision bug", "Found while testing",
                                  labels=["tier:local"], ref=ref, waits=[])
 
     @contextmanager
-    def bead_server(self, source=None, peers=(), mark=None):
+    def bead_server(self, source=None, peers=(), mark=None, filed_before=()):
         """The beads server as ingest_discoveries reads it; yields the file_discovered mock."""
         with patch.object(scan.server_beads, "handoff_mark", return_value=mark), \
                 patch.object(scan.server_beads, "show", return_value=source or {"id": "vap-1"}), \
-                patch.object(scan.server_beads, "open_children", return_value=list(peers)), \
+                patch.object(scan.server_beads, "open_children", return_value=list(peers)) as self.children, \
+                patch.object(scan.server_beads, "open_discoveries", return_value=list(filed_before)), \
                 patch.object(scan.server_beads, "note") as self.noted, \
                 patch.object(scan.server_beads, "file_discovered", return_value="vap-e.9") as filed:
             yield filed
@@ -363,6 +364,103 @@ class DiscoveryIntakeTests(unittest.TestCase):
         for row in different:
             with self.subTest(row=row):
                 self.assertIsNone(duplicate_of(row, [peer, {"id": "t-2", "title": "Fix the tests", "description": ""}]))
+
+    # vap-jwbi: a source with no parent has no epic to put its discovery under.
+
+    def test_a_discovery_of_a_bead_without_a_parent_is_filed_top_level_with_its_marks(self):
+        source = {"id": "tally-baj.3", "labels": ["agent:codex", "usage:past-gate", "tier:local", "fleet:ask"]}
+        created, filed = self.ingest_bead_rows([{"title": "Fix it", "body": "b"}], source=source,
+                                               mark=("agent", "codex"))
+        self.assertEqual(created, ["vap-e.9"])
+        self.assertEqual(filed.call_args.args[:3], ("tally", "tally-baj.3", None))
+        self.assertEqual(filed.call_args.kwargs["labels"], ["tier:frontier", "agent:codex", "usage:past-gate"])
+
+    def test_a_discovery_under_an_epic_carries_no_marks_of_its_own(self):
+        source = {"id": "tally-baj.3", "parent": "tally-baj", "labels": ["agent:codex"]}
+        _, filed = self.ingest_bead_rows([{"title": "Fix it", "body": "b"}], source=source)
+        self.assertEqual(filed.call_args.args[:3], ("tally", "tally-baj.3", "tally-baj"))
+        self.assertEqual(filed.call_args.kwargs["labels"], ["tier:frontier"])
+        self.children.assert_called_once_with("tally", "tally-baj")
+
+    def test_an_earlier_discovery_of_a_bead_without_a_parent_is_checked_for_duplicates(self):
+        row = {"title": self.STALE["title"], "body": "pyproject.toml again"}
+        for where in ("filed_before", "peers"):  # top-level, or a child filed before vap-jwbi
+            with self.subTest(where=where):
+                created, filed = self.ingest_bead_rows([row], **{where: [dict(self.STALE)]})
+                self.assertEqual(created, [])
+                filed.assert_not_called()
+                self.assertEqual(self.noted.call_args.args[:2], ("tally", "tally-88k.4"))
+
+    def test_a_source_that_cannot_be_read_keeps_the_discovery_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / scan.DISCOVERIES_FILE
+            path.write_text(json.dumps([{"title": "Fix it"}]))
+            with self.bead_server() as filed, patch.object(scan.server_beads, "show", return_value=None), \
+                    self.assertRaisesRegex(RuntimeError, "cannot read vap-1"):
+                scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1"))
+            filed.assert_not_called()
+            self.assertTrue(path.exists())
+
+    # vap-j0fp: two workers under one epic each filed a follow-up for the same stand-in
+    # in tally/query.py; both were created and both were worked.
+    QUERY = {"id": "tally2-fos.5", "status": "open",
+             "title": "Switch tally/query.py to shared Expense and totals_by_category",
+             "description": "tally2-fos.3 was built before tally/ledger.py and tally/totals.py existed. Once "
+                            "they land: replace query._totals_by_category with "
+                            "tally.totals.totals_by_category, and in tests/test_query.py replace the local "
+                            "Expense dataclass with tally.ledger.Expense. Then run python -m pytest -q."}
+    QUERY_AGAIN = {"title": "Make tally/query.py use tally.totals.totals_by_category",
+                   "body": "tally/query.py has a private _totals_by_category stand-in, with a comment saying "
+                           "tally/totals.py was not on its branch yet. Now that tally2-fos.2 adds "
+                           "tally/totals.py, delete the stand-in and have top_categories call "
+                           "tally.totals.totals_by_category. Results do not change, because top_categories "
+                           "re-sorts. Run python -m pytest -q."}
+
+    def test_titles_that_name_the_same_file_and_identifier_are_one_problem(self):
+        duplicate_of = scan.scanner_discovery.duplicate_of
+        self.assertEqual(duplicate_of(self.QUERY_AGAIN, [self.QUERY])["id"], "tally2-fos.5")
+        body = self.QUERY_AGAIN["body"]
+        same = [
+            # the identifier written as a call, the file without its directory
+            "query.py: call totals_by_category()",
+            # the open bead's title names more than this one does, never the other way round
+            "tally/query.py should use totals_by_category"]
+        different = [
+            # the same file, another function
+            "Make tally/query.py use tally.ledger.parse_amount",
+            # the same identifier, another file
+            "Make tally/report.py use tally.totals.totals_by_category",
+            # the same file name in another directory
+            "Make scripts/query.py use tally.totals.totals_by_category",
+            # this title names something the open bead's does not: it may be about more
+            "Make tally/query.py use totals_by_category and parse_amount",
+            # the same file, and the identifier only in the description
+            "Tidy the imports of tally/query.py",
+            # the identifier with no file
+            "Use tally.totals.totals_by_category everywhere"]
+        for title in same:
+            with self.subTest(title=title):
+                self.assertEqual(duplicate_of({"title": title, "body": body}, [self.QUERY])["id"], "tally2-fos.5")
+        for title in different:
+            with self.subTest(title=title):
+                self.assertIsNone(duplicate_of({"title": title, "body": body}, [self.QUERY]))
+
+    def test_beads_that_share_only_a_common_file_are_different_problems(self):
+        duplicate_of = scan.scanner_discovery.duplicate_of
+        pairs = [
+            ("README.md does not mention the tally command", "Add the install steps to README.md.",
+             "README.md has a broken link to the changelog", "Fix the link in README.md."),
+            ("pyproject.toml pins an old setuptools", "Raise build_requires in pyproject.toml.",
+             "pyproject.toml has no project.scripts entry", "Add project.scripts to pyproject.toml."),
+            # one file and one function, two options
+            ("Add --csv to build_parser in tally/cli.py", "",
+             "tally/cli.py: build_parser should accept --json for reports", ""),
+            # words such as "e.g." are not identifiers
+            ("README.md, e.g. the usage part, is stale", "", "README.md lacks examples, e.g. for totals", "")]
+        for title, body, other, description in pairs:
+            with self.subTest(title=title):
+                self.assertIsNone(duplicate_of({"title": title, "body": body},
+                                               [{"id": "t-1", "title": other, "description": description}]))
 
     def test_bead_run_discovery_is_kept_when_the_server_fails(self):
         with tempfile.TemporaryDirectory() as tmp:

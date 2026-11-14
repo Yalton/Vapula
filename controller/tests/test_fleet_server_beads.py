@@ -552,14 +552,51 @@ class CommandTests(ServerBeadsTestCase):
             "--stdin", "--allow-empty-description", "--silent"])
         self.assertEqual(kwargs["input"], "body")
 
-    def test_file_discovered_under_a_bead_without_a_parent_stays_its_child(self):
-        # bd refuses a dependency on the bead's own parent, so only the named beads hold it.
-        fake = self.bd(answers={"list": "[]", "create": "vap-1.1\n"})
-        self.assertEqual(server_beads.file_discovered("vap", "vap-1", "vap-1", "t", "b", labels=["tier:local"],
-                                                      ref="r"), "vap-1.1")
+    def test_file_discovered_from_a_bead_without_a_parent_is_top_level_and_blocked_by_it(self):
+        # vap-jwbi: as a child of its source it was ready while the source was still running.
+        for parent in (None, "vap-1"):
+            with self.subTest(parent=parent):
+                fake = self.bd(answers={"list": "[]", "create": "vap-2\n",
+                                        "show": json.dumps([{"id": "vap-x", "status": "open"}])})
+                self.assertEqual(server_beads.file_discovered(
+                    "vap", "vap-1", parent, "t", "b", labels=["tier:local", "agent:codex"], ref="r",
+                    waits=["vap-1", "vap-x"]), "vap-2")
+                command = fake.commands("create")[-1]
+                self.assertEqual(command[command.index("create"):], [
+                    "create", "--title", "t", "--labels", "tier:local,agent:codex", "--external-ref", "r",
+                    "--metadata", json.dumps({"fleet_discovered_from": "vap-1"}), "--deps", "vap-1,vap-x",
+                    "--stdin", "--allow-empty-description", "--silent"])
+
+    def test_file_discovered_top_level_keeps_its_source_when_bd_refuses_the_named_beads(self):
+        def create(command):
+            if "vap-1,vap-x" in command:
+                raise subprocess.CalledProcessError(1, command, stderr="would create a deadlock")
+            return "vap-2\n"
+        fake = self.bd(answers={"list": "[]", "create": create,
+                                "show": json.dumps([{"id": "vap-x", "status": "open"}])})
+        with patch("builtins.print"):
+            self.assertEqual(server_beads.file_discovered("vap", "vap-1", None, "t", "b", labels=["tier:local"],
+                                                          ref="r", waits=["vap-x"]), "vap-2")
         command = fake.commands("create")[-1]
-        self.assertEqual(command[command.index("--parent") + 1], "vap-1")
-        self.assertNotIn("--deps", command)
+        self.assertEqual(command[command.index("--deps") + 1], "vap-1")
+        self.assertNotIn("--parent", command)
+
+    def test_open_discoveries_lists_the_open_beads_filed_from_a_source(self):
+        rows = [{"id": "vap-2", "status": "open"}]
+        fake = self.bd(answers={"list": json.dumps(rows)})
+        self.assertEqual(server_beads.open_discoveries("vap", "vap-1"), rows)
+        command = fake.commands("list")[-1]
+        self.assertEqual(command[command.index("list"):], [
+            "list", "--metadata-field", "fleet_discovered_from=vap-1", "--status", "open,in_progress",
+            "--limit", "0", "--json"])
+
+    def test_carried_marks_are_who_works_a_bead_and_its_usage_override(self):
+        self.assertEqual(server_beads.carried_marks(
+            ["tier:local", "agent:codex", "fleet", "usage:past-gate", "fleet:ask", "human", "size:l", None]),
+            ["agent:codex", "fleet", "usage:past-gate"])
+        self.assertEqual(server_beads.carried_marks(["team:reporting", "usage:gated", "fleet:failed"]),
+                         ["team:reporting", "usage:gated"])
+        self.assertEqual(server_beads.carried_marks(None), [])
 
     def test_file_discovered_skips_a_ref_already_filed(self):
         fake = self.bd(answers={"list": json.dumps([{"id": "vap-e.4"}])})
@@ -2855,6 +2892,35 @@ class TeamChildrenTests(unittest.TestCase):
         rows = [self.child("vap-e.1", status="in_progress", assignee="fleet"), self.child("vap-e.2", "vap-e.1"),
                 self.child("vap-e.3", status="in_progress", assignee="someone"), self.child("vap-e.4", "vap-e.3")]
         self.assertEqual(self.claim(rows)[0], ["vap-e.2"])
+
+    # vap-jwbi: since vap-ga1b a discovery is a direct child of the epic, blocked by its source.
+
+    def discovery(self, bead_id, source):
+        return self.child(bead_id, source, labels=["tier:local"],
+                          metadata={server_beads.DISCOVERED_FROM_KEY: source})
+
+    def test_a_discovery_waits_for_a_source_one_agent_is_still_working(self):
+        # Only a worker of the fleet's files discoveries, so under a team epic the source is a
+        # child pinned to an agent: the fleet holds it, but the team's job does not work it.
+        rows = [self.child("vap-e.1", status="in_progress", assignee="fleet", labels=["agent:forge"]),
+                self.discovery("vap-e.4", "vap-e.1"), self.child("vap-e.5", "vap-e.4"), self.child("vap-e.6")]
+        self.assertEqual(self.claim(rows)[0], ["vap-e.6"])
+
+    def test_a_sibling_another_team_holds_is_not_taken_work(self):
+        rows = [self.child("vap-e.1", status="in_progress", assignee="fleet", labels=["team:other"]),
+                self.child("vap-e.2", "vap-e.1")]
+        self.assertEqual(self.claim(rows)[0], [])
+
+    def test_a_discovery_whose_source_the_team_holds_is_claimed_with_what_it_waits_on(self):
+        rows = [self.child("vap-e.1", status="in_progress", assignee="fleet"), self.discovery("vap-e.4", "vap-e.1")]
+        claimed, taken = self.claim(rows)
+        self.assertEqual((claimed, taken[0]["blocked_by"]), (["vap-e.4"], ["vap-e.1"]))
+
+    def test_a_discovery_whose_source_failed_or_was_closed(self):
+        failed = self.child("vap-e.1", labels=["team:reporting", "fleet:failed"])
+        self.assertEqual(self.claim([failed, self.discovery("vap-e.4", "vap-e.1")])[0], [])
+        claimed, taken = self.claim([self.discovery("vap-e.4", "vap-e.1")], statuses={"vap-e.1": "closed"})
+        self.assertEqual((claimed, taken[0]["blocked_by"]), (["vap-e.4"], []))
 
     def test_children_not_for_this_team_are_left_alone(self):
         rows = [self.child("vap-e.1", labels=["agent:forge"]), self.child("vap-e.2", labels=["team:other"]),
