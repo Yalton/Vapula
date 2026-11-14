@@ -900,6 +900,37 @@ def open_blockers(blockers, databases):
             if database not in databases or (show(database, bead_id) or {}).get("status") != "closed"]
 
 
+# How often the fleet deferred a bead whose worker said it only waits for other beads
+# (vap-tkzf). Kept on the server bead: the count must outlast each requeue.
+DEFERRALS_KEY = "fleet_handback_deferrals"
+
+
+def wait_for(database, bead_id, others):
+    """Make *bead_id* wait for each of *others* that is a bead here and not closed; the
+    ids that now block it, in order.
+
+    bd keeps a bead with an open blocker out of `bd ready` and releases it when they have
+    all closed. An id that is unknown, closed, the bead itself or refused by bd (its own
+    parent, a cycle) is left out: it would never release the bead, or already has.
+    """
+    have = blockers_of(show(database, bead_id) or {})
+    blocking = []
+    for other in others:
+        if other == bead_id or other in blocking:
+            continue
+        if ((show(database, other) or {}).get("status") or "closed") == "closed":
+            continue
+        if other not in have:
+            try:
+                run(database, ["dep", "add", bead_id, other], actor=ACTOR)
+            except subprocess.CalledProcessError as exc:
+                print(f"  {bead_id}: bd refused to make it wait for {other} "
+                      f"({(exc.stderr or '').strip()[:200]})")
+                continue
+        blocking.append(other)
+    return blocking
+
+
 def park(database, bead_id, text):
     """Note why, label the bead fleet:waiting, then hand the claim back;
     release()'s result."""

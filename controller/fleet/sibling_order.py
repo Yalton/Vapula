@@ -99,13 +99,19 @@ def in_flight(row, started=()):
     return claimed or server_beads.FAILED_LABEL in labels or row.get("id") in started
 
 
-def holder(paths, siblings, started=()):
+def holder(paths, siblings, started=(), bead_id=None):
     """(sibling id, shared path) for the first sibling in flight that names one
-    of *paths*, in id order, or None. *siblings* are the other beads of the epic."""
+    of *paths*, in id order, or None. *siblings* are the other beads of the epic.
+
+    A sibling that bd already makes wait for *bead_id* (the bead being held) never
+    holds it: the two would wait on each other (vap-tkzf, a bead deferred behind
+    the beads its worker named)."""
     if not paths:
         return None
     for row in sorted(siblings, key=lambda row: str(row.get("id"))):
         shared = paths & bead_paths(row)
+        if bead_id and bead_id in server_beads.blockers_of(row):
+            continue
         if shared and in_flight(row, started):
             return row["id"], sorted(shared)[0]
     return None
