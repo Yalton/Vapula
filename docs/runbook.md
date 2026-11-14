@@ -711,6 +711,15 @@ conflict repair is then told the CI failure too, with the same log excerpt, and
 fixes both. Only a conflicted pull request whose checks are still pending (or
 never ran) past the CI deadline is handed back.
 
+A conflict worker that finishes without a usable resolution (conflict markers
+or unmerged paths left, or nothing merged from the base) is retried once on
+the same head, told what was wrong and what the first worker last said. The
+reason is kept as `conflict_retry_reason`. A second such finish is marked
+`repair-stuck`; its reason names the files that still had conflict markers and
+quotes the worker's final message. Where the two sides contradict each other
+(both created the same file with different behavior), the worker is told the
+base wins and the pull request's additions are refitted onto it.
+
 #### A repo bead given up after a failed conflict resolution
 
 When a conflict worker's resolution fails verification on a repo bead, the

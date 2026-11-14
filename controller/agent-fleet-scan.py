@@ -2744,12 +2744,72 @@ CONFLICT_PROMPT += """
 The controller found these unmerged paths: {conflict_paths}.
 Use GIT_PAGER=cat for Git commands; do not open an interactive pager.
 For each unmerged path, inspect git show :2:path and git show :3:path before editing.
-Preserve both parents' public behavior, imports, and tests. Resolve only the
-unmerged paths; never reset, replace wholesale, or discard a parent version.
+Preserve both parents' public behavior, imports, and tests wherever they can
+coexist; never reset the merge or replace a file wholesale with one parent's copy.
+Where the two parents contradict each other (both created the same file, command
+or sample data, and their tests expect different results), the integration base wins:
+it is already merged, so keep its behavior, including its tests, unchanged, and refit
+what the pull request adds onto it. That may mean editing files outside the unmerged
+paths, such as the pull request's own tests or documents that assert the superseded
+behavior; keep every feature the pull request adds that the base does not contradict.
 After the first edit, run {verify_command} promptly. Fix failures, then rerun it.
-Check git diff --check and confirm git ls-files -u prints nothing. If a behavior
-cannot be preserved, stop and explain instead of fabricating a clean result.
+Check git diff --check and confirm git ls-files -u prints nothing. Do not end with
+conflict markers or unmerged paths left: a checkout that is not fully resolved is
+discarded whatever you report. Stop and explain only if the pull request's own
+feature cannot exist on the base at all; never fabricate a clean result.
 """
+
+# The second attempt at a conflict whose first repair finished without a usable
+# resolution (vap-jocs) is told what was wrong with the first.
+CONFLICT_RETRY_SECTION = """
+An earlier repair of this same conflict was not usable: {reason}
+This is the last automatic attempt before the work goes to a human. Leave every
+unmerged path resolved, following the rules above.
+"""
+CONFLICT_SUMMARY_LIMIT = 800
+
+
+def conflict_candidate_problem(candidate):
+    """What is wrong with a finished conflict worker's checkout, for the owner and the retry."""
+    if candidate is None:
+        return ("the checkout it left is identical to the pull request head "
+                "(nothing was merged from the base)")
+    prefix = "git diff --check failed:"
+    if candidate.detail.startswith(prefix):
+        files = sorted({match.group(1) for match in re.finditer(
+            r"^(.+?):\d+: leftover conflict marker", candidate.detail[len(prefix):].lstrip(), re.MULTILINE)})
+        if files:
+            names = ", ".join(files[:10]) + (", ..." if len(files) > 10 else "")
+            return f"{len(files)} file{'s' if len(files) != 1 else ''} still had conflict markers ({names})"
+    return " ".join(candidate.detail.split())[:300]
+
+
+def unresolved_conflict_repair(bead, token, candidate, summary):
+    """Retry a finished conflict repair that left no valid resolution once, then hand it over.
+
+    conflict_attempts, counted at each launch, bounds it: the first failure puts
+    the bead back where recover_merge_conflicts launches attempt two on the same
+    head, told what was wrong; the second is stuck, with that reason.
+    """
+    metadata = bead.get("metadata") or {}
+    problem = conflict_candidate_problem(candidate)
+    said = " ".join((summary or "").split())[:CONFLICT_SUMMARY_LIMIT]
+    reason = problem + (f". Its final message: {said}" if said else "")
+    attempts = int(metadata.get("conflict_attempts") or 0)
+    if attempts >= MAX_CONFLICT_REPAIRS:
+        mark_repair_stuck(bead, token, f"conflict worker left no valid resolution after {attempts} "
+                                       f"attempt{'s' if attempts != 1 else ''}: {reason}")
+        return
+    head = metadata["conflict_head_sha"]
+    # agent-stuck goes back on, as on the first merge-conflict stop: a stuck phase
+    # without it is a human's resume (resume_merge_conflict), which resets the budget.
+    beads.set_labels(bead["id"], stuck_labels(bead))
+    set_phase(bead, PHASE_STUCK, publication_state="merge-conflict", merge_conflict_sha=head,
+              stuck_reason=f"pull request #{metadata['conflict_pr']} still conflicts: conflict repair "
+                           f"{attempts} left no valid resolution ({problem})",
+              conflict_retry_sha=head, conflict_retry_reason=reason)
+    print(f"  {work_name(metadata)}: conflict repair {attempts} left no valid resolution ({problem}); "
+          "retrying once")
 
 # A conflicted pull request whose CI is also red gets one repair for both (vap-4xib): a CI
 # fix alone would still leave a pull request that cannot merge.
@@ -2845,6 +2905,8 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                 failure_log, log_fields = ci_failure_log(repo, failed, token)
                 ci_section = CONFLICT_CI_SECTION.format(
                     head=head, checks=", ".join(s.get("context", "?") for s in failed), failure_log=failure_log)
+            if metadata.get("conflict_retry_reason") and metadata.get("conflict_retry_sha") == head:
+                ci_section += CONFLICT_RETRY_SECTION.format(reason=metadata["conflict_retry_reason"])
             names = []
             def preparing():
                 set_phase(bead, PHASE_CONFLICT_PREPARING, conflict_attempts=attempts + 1,
@@ -8200,13 +8262,15 @@ def _finalize_conflict_candidate(bead, token):
                 return True
             if verify_deferred(bead, token):
                 return True
+            # Read before the stop: it removes the container, and the transcript with it.
+            summary = worker_final_summary(worker)
             stop_and_revoke(bead, worker)
             isolation.reclaim_candidate(workspace)
             trusted = Path(workspace).with_name(Path(workspace).name + "-controller")
             candidate = recovery.import_candidate(workspace, trusted, repo_url(repo), branch,
                                                   token=token, starting_sha=head)
             if not candidate or recovery.publication_rejected(candidate):
-                mark_repair_stuck(bead, token, "conflict worker left no valid resolution")
+                unresolved_conflict_repair(bead, token, candidate, summary)
                 return True
             settings = project_settings(repo, token)
             extend_deadline_for_verify(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
