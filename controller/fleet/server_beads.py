@@ -817,3 +817,72 @@ def waiting(database):
 
 def wake(database, bead_id):
     remove_labels(database, bead_id, [WAITING_LABEL])
+
+
+# A bead held at intake behind a sibling of its epic that is in flight and names one of
+# its files (vap-l64b, fleet/sibling_order.py): the sibling's id and the shared path. It
+# is parked fleet:waiting like a cross-database wait and woken once the sibling closes.
+SIBLING_WAIT_KEY = "fleet_sibling_wait"
+SIBLING_WAIT_PATH_KEY = "fleet_sibling_wait_path"
+
+
+def parent_of(row):
+    """The id of *row*'s parent, or None. `bd list` and `bd show` spell it differently."""
+    if isinstance(row.get("parent"), str) and row["parent"]:
+        return row["parent"]
+    for dep in row.get("dependencies") or []:
+        if isinstance(dep, dict) and (dep.get("type") or dep.get("dependency_type")) == "parent-child":
+            other = dep.get("depends_on_id") or dep.get("id")
+            if other and other != row.get("id"):
+                return other
+    return None
+
+
+def epic_siblings(database, row):
+    """The other beads under *row*'s nearest epic ancestor, at any depth and in any
+    status, so work discovered and filed under a sibling counts. Epics themselves are
+    left out. [] for a bead under no epic."""
+    # A claim's own record may not carry its parent; the bead's full record does.
+    parent, epic = parent_of(row) or parent_of(show(database, row["id"]) or {}), None
+    for _ in range(PIN_DEPTH):
+        if not parent:
+            break
+        above = show(database, parent) or {}
+        if above.get("issue_type") == "epic":
+            epic = parent
+            break
+        parent = parent_of(above)
+    if not epic:
+        return []
+    found, frontier, seen = [], [epic], {epic}
+    while frontier:
+        for child in run_json(database, ["list", "--all", "--parent", frontier.pop(), "--limit", "0"]):
+            if child["id"] in seen:
+                continue
+            seen.add(child["id"])
+            frontier.append(child["id"])
+            if child["id"] != row["id"] and child.get("issue_type") != "epic":
+                found.append(child)
+    return found
+
+
+def park_behind_sibling(database, bead_id, sibling, path, text):
+    """Record which sibling holds the bead and over which path, note why, label it
+    fleet:waiting, then hand the claim back; release()'s result."""
+    set_metadata(database, bead_id, **{SIBLING_WAIT_KEY: sibling, SIBLING_WAIT_PATH_KEY: path})
+    note(database, bead_id, text)
+    add_labels(database, bead_id, [WAITING_LABEL])
+    return release(database, bead_id, "waiting on a sibling that changes the same file")
+
+
+def waits_on_sibling(database, row):
+    """Whether waiting *row* is still held behind its sibling. Once the sibling is
+    closed, or gone, the record of the wait is removed and the answer is False."""
+    sibling = (row.get("metadata") or {}).get(SIBLING_WAIT_KEY)
+    if not sibling:
+        return False
+    found = show(database, str(sibling))
+    if found and found.get("status") != "closed":
+        return True
+    unset_metadata(database, row["id"], [SIBLING_WAIT_KEY, SIBLING_WAIT_PATH_KEY])
+    return False

@@ -14,7 +14,7 @@ import re
 import threading
 import time
 
-from fleet import project, server_beads
+from fleet import project, server_beads, sibling_order
 from vapula import tickets
 
 CACHE_SECONDS = 15  # the page polls; one bd list per database per this long
@@ -395,6 +395,12 @@ def _lane(top, members, by_id, chains, tickets):
             blocked_by = _open_blockers(row, by_id)
             if not blocked_by and (inherited := _inherited_blockers(chains[bead_id], by_id)):
                 blocked_via, blocked_by = inherited
+        sibling_wait = None  # held at intake behind a sibling that changes the same file (vap-l64b)
+        if (state == "blocked" and not blocked_by and server_beads.WAITING_LABEL in labels
+                and metadata.get(server_beads.SIBLING_WAIT_KEY)):
+            blocked_by = [str(metadata[server_beads.SIBLING_WAIT_KEY])]
+            sibling_wait = sibling_order.reason(
+                blocked_by[0], metadata.get(server_beads.SIBLING_WAIT_PATH_KEY) or "a file")
         live = bool(ticket and ticket.get("live"))
         if state == "in-progress" and not live:
             state = "between-runs"  # claimed, but no worker of it is live: never shown as running
@@ -416,7 +422,7 @@ def _lane(top, members, by_id, chains, tickets):
             # The scanner's last phase while claimed; stale once the bead is closed, held or back to open.
             "phase": str(metadata.get(PHASE) or "") or None if row.get("status") == "in_progress" else None,
             "phase_at": str(metadata.get(PHASE_AT) or "") or None if row.get("status") == "in_progress" else None,
-            "wait": str(metadata.get(WAIT) or "") or None if row.get("status") == "in_progress" else None,
+            "wait": str(metadata.get(WAIT) or "") or None if row.get("status") == "in_progress" else sibling_wait,
             "pull": _pull(row, metadata),
             "ticket": ticket,
         })
