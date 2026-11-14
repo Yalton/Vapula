@@ -1,11 +1,14 @@
 """`vapula run` (bin/vapula): the compute client of docs/compute-offload.md.
 
-Most tests run the client as a shell would, against a scripted stand-in for a
-runner's data port on 127.0.0.1, so they need neither Docker nor the runner.
-RealRunnerTests start the runner of runner/ in this process: once with the
+Most tests run the client as a shell would, against two scripted stand-ins on
+127.0.0.1: one for Vapula's compute routes (it gives each run an id, a host
+and a ticket, as the router does) and one for a runner's data port. They need
+neither Docker, nor the runner, nor the controller. RealRunnerTests start the
+runner of runner/ in this process behind the stand-in router: once with the
 runner tests' stand-in `docker`, and once with real containers from
 `run-python:local` (or $RUNNER_TEST_IMAGE), skipped when that image is not
-present locally, as in runner/tests.
+present locally, as in runner/tests. The client against the real router is
+tests/test_compute_end_to_end.py.
 
 The client must run on Python 3.9, so this module does too, and it takes
 nothing from conftest.py:
@@ -36,6 +39,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -48,7 +52,8 @@ from vapula_runner import execute as runner_execute  # noqa: E402
 from vapula_runner import server as runner_server  # noqa: E402
 from vapula_runner import ticket as runner_ticket  # noqa: E402
 
-SECRET = "ticket-secret-never-printed-0123456789abcdef"
+SECRET = "ticket-secret-never-printed-0123456789abcdef"     # the runner's; the stand-in router signs with it
+TOKEN = "vap_job-api-token-never-printed-0123456789"
 IMAGE = os.environ.get("RUNNER_TEST_IMAGE", "run-python:local")
 
 SPEC_FILE = '''\
@@ -190,8 +195,99 @@ class FakeRunner:
         return [request for request in self.requests if (request["method"], request["action"]) == (method, action)]
 
 
+class FakeRouter:
+    """Vapula's compute routes, scripted. Unless `script[name]` says otherwise it answers as the
+    router does: `create` (POST /runs) gives the run an id, the host `testbox`, the data port
+    of *runner_port* and a ticket signed with SECRET for the request it was sent; `stop`
+    (POST /runs/ID/stop), `view` (GET /runs/ID) and `pool` (GET /pool) answer 200."""
+
+    def __init__(self, runner_port, secret=SECRET):
+        self.runner_port, self.secret = runner_port, secret
+        self.requests = []
+        self.tickets = []
+        self.script = {}
+        self.lifetime = 300
+        self.hosts = [{"name": "testbox", "labels": ["linux", "python"], "cores": 16, "free_cores": 12,
+                       "memory_mb": 64000, "pressure": 1.5, "running": 1, "enabled": True, "live": True,
+                       "runner_version": "0.1", "disk": None}]
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *arguments):
+                pass
+
+            def answer(self):
+                self.close_connection = True
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                route = re.fullmatch(r"/api/v1/compute/(runs|pool)(?:/([^/]+))?(/stop)?", self.path)
+                name = {("POST", "runs", False, False): "create", ("POST", "runs", True, True): "stop",
+                        ("GET", "runs", True, False): "view", ("GET", "pool", False, False): "pool"}.get(
+                    (self.command, route.group(1), bool(route.group(2)), bool(route.group(3)))) if route else None
+                request = {"name": name, "method": self.command, "path": self.path, "run_id": route and route.group(2),
+                           "token": self.headers.get("Authorization", ""), "raw": raw,
+                           "body": json.loads(raw) if raw else None}
+                outer.requests.append(request)
+                try:
+                    if self.command == "POST" and self.headers.get("Content-Type") != "application/json":
+                        return answer_json(415, {"error": "Content-Type must be application/json"})(self, request)
+                    outer.script.get(name, getattr(outer, f"answer_{name}"))(self, request)
+                except OSError:
+                    pass
+
+            do_GET = do_POST = answer
+
+        class Server(ThreadingHTTPServer):
+            daemon_threads = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+
+    def answer_create(self, handler, request):
+        run_id = "r-" + uuid.uuid4().hex
+        expires = int(time.time()) + self.lifetime
+        # As the router: signed for the canonical encoding of the object that arrived.
+        ticket = runner_ticket.sign(self.secret, run_id, "tester", expires,
+                                    runner_ticket.canonical_request(request["body"]["request"]))
+        self.tickets.append(ticket)
+        answer_json(201, {"run": {"id": run_id, "state": "running", "host": "testbox"}, "host": "testbox",
+                          "data_url": f"http://127.0.0.1:{self.runner_port}", "ticket": ticket,
+                          "ticket_expires": expires})(handler, request)
+
+    def answer_stop(self, handler, request):
+        answer_json(200, {"id": request["run_id"], "state": "running", "stop_requested": True})(handler, request)
+
+    def answer_view(self, handler, request):
+        answer_json(200, {"id": request["run_id"], "state": "running", "failure_reason": ""})(handler, request)
+
+    def answer_pool(self, handler, request):
+        answer_json(200, {"queue": 0, "hosts": self.hosts})(handler, request)
+
+    def answer_None(self, handler, request):
+        answer_json(404, {"error": "not found"})(handler, request)
+
+    def of(self, name):
+        return [request for request in self.requests if request["name"] == name]
+
+    def stop(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+
+
+def no_host(wait_for=None):
+    """The router's answer when no host was free within the wait."""
+    def answer(handler, request):
+        if wait_for is not None:
+            wait_for.wait(60)
+        answer_json(503, {"error": "no host was free within the wait", "reason": "no host free"},
+                    [("Retry-After", "30")])(handler, request)
+    return answer
+
+
 class ClientCase(unittest.TestCase):
-    """A git working tree, a client.env in a temporary home, and the client run as a shell runs it."""
+    """A git working tree, a client.env and a token in a temporary home, and the client run as a shell runs it."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -224,13 +320,17 @@ class ClientCase(unittest.TestCase):
             os.utime(path, ns=(mtime, mtime))
         return path
 
-    def configure(self, port, mode=0o600, secret=SECRET, extra=""):
-        lines = [f"VAPULA_RUN_URL=http://127.0.0.1:{port}", "VAPULA_RUN_HOST=testbox", "VAPULA_RUN_LABELS=python,linux",
-                 "VAPULA_RUN_CLIENT=tester"]
-        if secret:
-            lines.append(f"VAPULA_RUN_SECRET = {secret}")
-        self.config.write_text("# compute\n" + "\n".join(lines) + "\n" + extra)
-        self.config.chmod(mode)
+    def configure(self, port, extra="", token=TOKEN):
+        """Point the client at Vapula on *port*, as its other subcommands are: client.env and the token file."""
+        self.config.write_text(f"# client tools\nVAPULA_URL = http://127.0.0.1:{port}\n" + extra)
+        self.config.chmod(0o644)        # it holds no secret, so it may be as open as the other tools leave it
+        self.token_file = self.home / ".config" / "vapula" / "token"
+        self.token_file.parent.mkdir(parents=True, exist_ok=True)
+        if token:
+            self.token_file.write_text(token + "\n")
+            self.token_file.chmod(0o600)
+        elif self.token_file.exists():
+            self.token_file.unlink()
 
     def environment(self, **more):
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home),
@@ -241,8 +341,16 @@ class ClientCase(unittest.TestCase):
     def run_cli(self, *arguments, cwd=None, env=None, timeout=60):
         done = subprocess.run([sys.executable, str(CLI), "run", *arguments], cwd=str(cwd or self.repo),
                               env=env or self.environment(), capture_output=True, timeout=timeout)
-        self.assertNotIn(SECRET.encode(), done.stdout + done.stderr, "the secret was printed")
+        self.check_nothing_secret(done.stdout + done.stderr)
         return done
+
+    def check_nothing_secret(self, shown):
+        """Neither the token, nor a ticket, nor the runner's secret is ever among what the client prints."""
+        self.assertNotIn(TOKEN.encode(), shown, "the token was printed")
+        self.assertNotIn(SECRET.encode(), shown, "the secret was printed")
+        for router in getattr(self, "routers", ()):
+            for ticket in router.tickets:
+                self.assertNotIn(ticket.encode(), shown, "a ticket was printed")
 
     def start_cli(self, *arguments, cwd=None):
         process = subprocess.Popen([sys.executable, str(CLI), "run", *arguments], cwd=str(cwd or self.repo),
@@ -260,11 +368,19 @@ class ClientCase(unittest.TestCase):
         self.addCleanup(end)
         return process
 
-    def fake(self):
+    def fake(self, **options):
+        """A scripted runner, with the scripted router that sends runs to it as `runner.router`."""
         runner = FakeRunner()
         self.addCleanup(runner.stop)
-        self.configure(runner.port)
+        runner.router = self.route_to(runner.port, **options)
         return runner
+
+    def route_to(self, port, **options):
+        router = FakeRouter(port, **options)
+        self.addCleanup(router.stop)
+        self.routers = [*getattr(self, "routers", ()), router]
+        self.configure(router.port)
+        return router
 
     def snapshot(self, directory="", exclude=(), limit=1 << 30):
         """The snapshot the client would send: ({name: TarInfo}, {name: content}, what was left out)."""
@@ -403,7 +519,7 @@ class SnapshotTests(ClientCase):
         runner = self.fake()
         for index in range(12):
             self.write(f"data/blob-{index:02}.bin", os.urandom(2000 + 100 * index))
-        self.configure(runner.port, extra="VAPULA_RUN_MAX_SNAPSHOT=20k\n")
+        self.configure(runner.router.port, extra="VAPULA_RUN_MAX_SNAPSHOT=20k\n")
         done = self.run_cli("--requires", "python", "--", "true")
         self.assertEqual(done.returncode, 64, done.stderr)
         lines = done.stderr.decode().splitlines()
@@ -413,6 +529,7 @@ class SnapshotTests(ClientCase):
                          [[str(2000 + 100 * index), f"data/blob-{index:02}.bin"] for index in range(11, 1, -1)])
         self.assertEqual((done.stdout, runner.connections), (b"", 0))
         self.assertEqual(self.run_cli("--requires", "python", "--dry-run", "--", "true").returncode, 64)
+        self.assertEqual(runner.router.requests, [])        # refused here, before Vapula is asked for anything
 
 
 # --- the repository file ---------------------------------------------------------------
@@ -483,37 +600,22 @@ class RunFileTests(ClientCase):
 # --- the ticket and the configuration ------------------------------------------------------
 
 class TicketAndConfigTests(ClientCase):
-    def test_the_clients_ticket_is_the_runners(self):
-        expires = int(time.time()) + 300
-        mine = cli.sign_ticket(SECRET, "r1-abc", "tester@box", expires)
-        self.assertEqual(mine, runner_ticket.sign(SECRET, "r1-abc", "tester@box", expires))
-        self.assertEqual(runner_ticket.verify(SECRET, mine, "r1-abc"), ("r1-abc", "tester@box", expires, ""))
-        with self.assertRaises(runner_ticket.TicketError):
-            runner_ticket.verify(SECRET, mine, "r2")
-        # The ticket that starts a run is signed for the request, as the runner's own signer does it.
-        sent = cli.canonical_request({"command": ["pytest", "-q"], "image": "run-python:local", "cpus": 2.0})
-        starting = cli.sign_ticket(SECRET, "r1-abc", "tester@box", expires, sent)
-        self.assertEqual(starting, runner_ticket.sign(SECRET, "r1-abc", "tester@box", expires, sent))
-        self.assertTrue(starting.startswith("v2."))
-        found = runner_ticket.verify(SECRET, starting, "r1-abc")
-        runner_ticket.check_request(found, sent)
-        for other in (sent.replace(b"run-python", b"run-dotnet8"), sent + b"\n"):
-            with self.assertRaises(runner_ticket.TicketError):
-                runner_ticket.check_request(found, other)
-        with self.assertRaises(runner_ticket.TicketError):      # and the other kind starts nothing
-            runner_ticket.check_request(runner_ticket.verify(SECRET, mine, "r1-abc"), sent)
-        self.assertEqual(cli.TICKET_LIFETIME, runner_ticket.DEFAULT_LIFETIME)
-        with patch("getpass.getuser", return_value="some one"), patch("socket.gethostname", return_value="bøx"):
-            name = cli.client_name({})
-        self.assertEqual(name, "some-one@b-x")
-        runner_ticket.sign(SECRET, "r1", name, expires)     # a name the runner accepts
+    def test_the_client_signs_nothing_and_holds_no_runner_setting(self):
+        """A client machine has the job API token and Vapula's address; a runner's secret never."""
+        source = CLI.read_text()
+        for gone in ("sign_ticket", "hmac", "VAPULA_RUN_URL", "VAPULA_RUN_HOST", "VAPULA_RUN_LABELS",
+                     "VAPULA_RUN_CLIENT"):
+            self.assertNotIn(gone, source)
+        self.assertFalse(hasattr(cli, "sign_ticket") or hasattr(cli, "run_settings"))
 
-    def test_every_request_carries_a_ticket_the_runner_accepts_and_a_run_id_it_allows(self):
+    def test_every_request_carries_the_ticket_and_the_run_id_vapula_gave(self):
         runner = self.fake()
         runner.script[("POST", "")] = stream(exited(0))
         self.assertEqual(self.run_cli("--requires", "python", "--", "true").returncode, 0)
         request, = runner.requests
-        self.assertRegex(request["run_id"], r"^[a-z0-9][a-z0-9-]{0,62}$")
+        asked, = runner.router.requests
+        self.assertEqual((asked["name"], asked["token"]), ("create", f"Bearer {TOKEN}"))
+        self.assertEqual(request["ticket"], runner.router.tickets[0])
         found = runner_ticket.verify(SECRET, request["ticket"], request["run_id"])
         self.assertEqual(found.client, "tester")
         # Signed for exactly the bytes that were sent, and those are the canonical encoding.
@@ -531,20 +633,36 @@ class TicketAndConfigTests(ClientCase):
                           ("--cpus", "1.5", "--", "true")):
             done = self.run_cli(*arguments)
             self.assertEqual(done.returncode, 0, done.stderr)
-            request = runner.requests[-1]
+            request, asked = runner.requests[-1], runner.router.requests[-1]
             self.assertEqual(request["sent"], runner_ticket.canonical_request(request["run"]))
+            # What Vapula was sent to approve and sign is, byte for byte, what the runner is then sent.
+            self.assertTrue(asked["raw"].startswith(b'{"request":' + request["sent"] + b","), asked["raw"])
+            self.assertEqual(runner_ticket.canonical_request(asked["body"]["request"]), request["sent"])
             runner_ticket.check_request(runner_ticket.verify(SECRET, request["ticket"], request["run_id"]),
                                         request["sent"])
         self.assertIn(b'"cpus":3,', runner.requests[-2]["sent"])        # --cpus 3 is the number 3, not 3.0
         self.assertIn(b'"cpus":1.5,', runner.requests[-1]["sent"])
         self.assertIn('"outputs":["Résultats/**"]'.encode(), runner.requests[0]["sent"])
 
+    def test_cpus_is_always_in_the_request(self):
+        """Vapula refuses a request without it: the option, else the repository file, else 4."""
+        runner = self.fake()
+        runner.script[("POST", "")] = stream(exited(0))
+        self.assertEqual(self.run_cli("--requires", "python", "--", "true").returncode, 0)
+        self.write(".vapula/run.toml", 'requires = ["python"]\n')
+        self.assertEqual(self.run_cli("--", "true").returncode, 0)
+        self.write(".vapula/run.toml", 'requires = ["python"]\ncpus = 2\n')
+        self.assertEqual(self.run_cli("--", "true").returncode, 0)
+        self.assertEqual(self.run_cli("--cpus", "0.5", "--", "true").returncode, 0)
+        self.assertEqual([request["run"]["cpus"] for request in runner.requests], [4, 4, 2, 0.5])
+        self.assertEqual([asked["body"]["request"]["cpus"] for asked in runner.router.of("create")], [4, 4, 2, 0.5])
+
     def test_a_command_word_that_is_not_text_is_refused_before_anything_is_sent(self):
         runner = self.fake()
         done = self.run_cli("--requires", "python", "--", "printf", b"\xff\xfe")
         self.assertEqual(done.returncode, 64, done.stderr)
         self.assertIn(b"the run request cannot be sent: a run request must be valid Unicode", done.stderr)
-        self.assertEqual(runner.connections, 0)
+        self.assertEqual((runner.connections, runner.router.requests), (0, []))
 
     def test_the_canonical_request_is_the_runners_byte_for_byte(self):
         """bin/vapula repeats the runner's encoding; one difference and the runner would refuse every run."""
@@ -589,38 +707,39 @@ class TicketAndConfigTests(ClientCase):
                 with self.assertRaises(ValueError):
                     encode(bad)
 
-    def test_a_client_env_others_can_read_is_refused_when_it_holds_the_secret(self):
+    def test_a_runner_secret_left_in_the_configuration_is_named_never_shown_and_not_used(self):
         runner = self.fake()
         runner.script[("POST", "")] = stream(exited(0))
-        for mode in (0o640, 0o604, 0o644):
-            self.configure(runner.port, mode=mode)
-            for arguments in (("--", "true"), ("--dry-run", "--", "true")):
-                done = self.run_cli("--requires", "python", *arguments)
-                self.assertEqual(done.returncode, 78, done.stderr)
-                self.assertIn(b"must be readable by its owner only (chmod 600", done.stderr)
-        self.assertEqual(runner.connections, 0)
-        # Without the secret in it the file may stay as open as the other client tools leave it.
-        self.configure(runner.port, mode=0o644, secret="")
-        done = self.run_cli("--requires", "python", "--", "true", env=self.environment(VAPULA_RUN_SECRET=SECRET))
-        self.assertEqual(done.returncode, 0, done.stderr)
-
-    def test_a_missing_or_unusable_setting_is_78_and_never_quotes_the_secret(self):
-        runner = self.fake()
-        self.configure(runner.port, secret="")
+        self.configure(runner.router.port, extra=f"VAPULA_RUN_URL=http://127.0.0.1:1\nVAPULA_RUN_SECRET = {SECRET}\n")
         done = self.run_cli("--requires", "python", "--", "true")
-        self.assertEqual((done.returncode, done.stderr), (78, b"vapula run: VAPULA_RUN_SECRET is not set\n"))
-        short = self.run_cli("--requires", "python", "--", "true", env=self.environment(VAPULA_RUN_SECRET="short-one"))
-        self.assertEqual(short.returncode, 78)
-        self.assertNotIn(b"short-one", short.stderr)
-        self.config.write_text("VAPULA_RUN_URL=https://user:pw@box/x\n")
-        self.assertEqual(self.run_cli("--requires", "python", "--", "true").returncode, 78)
-        self.config.unlink()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr, b"vapula run: VAPULA_RUN_SECRET is set and no longer used: remove it, "
+                                      b"a client holds no runner's secret\n")
+        self.assertEqual(len(runner.router.of("create")), 1)        # it went through Vapula all the same
+
+    def test_a_missing_or_unusable_setting_is_78_and_never_quotes_the_token(self):
+        runner = self.fake()
+        self.configure(runner.router.port, token="")
         done = self.run_cli("--requires", "python", "--", "true")
         self.assertEqual(done.returncode, 78)
-        self.assertIn(b"no runner is configured", done.stderr)
-        self.assertEqual(runner.connections, 0)
+        self.assertRegex(done.stderr.decode(), r"^vapula run: no job API token: set VAPULA_TOKEN or write it to \S+\n$")
+        for address in ("https://user:pw@box/x", "ftp://box", "box:8800", "http://box:8800/?x=1"):
+            done = self.run_cli("--requires", "python", "--", "true", env=self.environment(VAPULA_URL=address))
+            self.assertEqual((done.returncode, done.stderr),
+                             (78, b"vapula run: VAPULA_URL must be Vapula's address as http://HOST:PORT\n"))
+        done = self.run_cli("--requires", "python", "--", "true", env=self.environment(VAPULA_TOKEN="two words"))
+        self.assertEqual(done.returncode, 78)
+        self.assertNotIn(b"two words", done.stderr)
+        self.assertEqual((runner.connections, runner.router.requests), (0, []))
+        # A token Vapula does not know is configuration too; the token is not in the line.
+        self.configure(runner.router.port)
+        runner.router.script["create"] = answer_json(401, {"error": f"unknown token {TOKEN}"})
+        done = subprocess.run([sys.executable, str(CLI), "run", "--requires", "python", "--", "true"],
+                              cwd=str(self.repo), env=self.environment(), capture_output=True, timeout=60)
+        self.assertEqual((done.returncode, done.stderr),
+                         (78, b"vapula run: Vapula does not accept this job API token (HTTP 401)\n"))
 
-    def test_the_secret_is_never_on_a_command_line(self):
+    def test_the_token_and_the_ticket_are_never_on_a_command_line(self):
         runner = self.fake()
         runner.script[("POST", "")] = stream(exited(0))
         wrappers = self.tmp / "wrappers"
@@ -633,8 +752,52 @@ class TicketAndConfigTests(ClientCase):
         self.assertEqual(self.run_cli("--requires", "python", "--", "true", env=env).returncode, 0)
         logged = log.read_text()
         self.assertIn("ls-files", logged)
-        self.assertNotIn(SECRET, logged)
+        self.assertNotIn(TOKEN, logged)
         self.assertNotIn(runner.requests[0]["ticket"], logged)
+        # The token is taken from the environment or the file; no option carries it.
+        done = subprocess.run([sys.executable, str(CLI), "run", "--token", "x", "--requires", "python", "--", "true"],
+                              cwd=str(self.repo), env=self.environment(), capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 64)
+
+    def test_vapula_is_asked_with_the_labels_the_wait_the_pin_and_a_note_of_the_repository(self):
+        runner = self.fake()
+        runner.script[("POST", "")] = stream(exited(0))
+        self.assertEqual(self.run_cli("--requires", "python,linux", "--", "true").returncode, 0)
+        asked = runner.router.requests[-1]["body"]
+        self.assertEqual({key: asked[key] for key in asked if key != "request"},
+                         {"requires": ["linux", "python"], "wait": 120, "repo": "tree"})
+        git(self.repo, "remote", "add", "origin", "https://user:secret-pw@gitea.example/example-owner/lab.git")
+        done = self.run_cli("--requires", "python", "--host", "mlbox", "--wait", "7.5", "--", "true")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        asked = runner.router.requests[-1]["body"]
+        self.assertEqual({key: asked[key] for key in asked if key != "request"},
+                         {"requires": ["python"], "wait": 7.5, "host": "mlbox", "repo": "example-owner/lab"})
+        self.assertNotIn(b"secret-pw", runner.router.requests[-1]["raw"])
+        for url, hint in (("git@gitea.example:example-owner/lab.git", "example-owner/lab"), ("/srv/git/lab", "git/lab"),
+                          ("ssh://git@gitea.example:2222/o/r", "o/r")):
+            git(self.repo, "remote", "set-url", "origin", url)
+            self.assertEqual(cli.repo_hint(str(self.repo)), hint)
+        # Vapula keeps a request waiting ten minutes at most; a longer --wait is held to that, and said.
+        done = self.run_cli("--requires", "python", "--wait", "5000", "--", "true")
+        self.assertEqual((done.returncode, runner.router.requests[-1]["body"]["wait"]), (0, 600))
+        self.assertEqual(done.stderr, b"vapula run: --wait is held to 600 seconds, the longest Vapula keeps "
+                                      b"a request waiting\n")
+
+    def test_an_answer_from_vapula_that_names_no_usable_host_is_69_and_starts_nothing(self):
+        runner = self.fake()
+        good = {"run": {"id": "r-" + "0" * 32}, "host": "testbox", "data_url": f"http://127.0.0.1:{runner.port}",
+                "ticket": "v2.ticket-text-that-must-not-be-shown", "ticket_expires": int(time.time()) + 300}
+        for change in ({"run": {"id": "../../etc"}}, {"run": None}, {"data_url": "https://127.0.0.1:1"},
+                       {"data_url": "http://user:pw@127.0.0.1:1"}, {"data_url": f"http://127.0.0.1:{runner.port}/x"},
+                       {"data_url": "http://127.0.0.1"}, {"data_url": 7}, {"ticket": ""}, {"ticket": "two words"},
+                       {"ticket": None}, {"ticket_expires": "soon"}, {"host": ""}):
+            runner.router.script["create"] = answer_json(201, {**good, **change})
+            done = self.run_cli("--requires", "python", "--", "true")
+            self.assertEqual(done.returncode, 69, (change, done.stderr))
+            self.assertRegex(done.stderr.decode(), r"^vapula run: Vapula at 127\.0\.0\.1 port \d+ gave the run no "
+                                                   r"usable host, data port and ticket\n$")
+            self.assertNotIn(b"must-not-be-shown", done.stderr + done.stdout)
+        self.assertEqual(runner.connections, 0)
 
 
 # --- running ---------------------------------------------------------------------------
@@ -651,7 +814,8 @@ class RunTests(ClientCase):
             done = self.run_cli("--requires", "python", "--", "prog", "--flag", "-x", "a b")
             # Reserved codes that the command itself returned pass through, and nothing is said about them.
             self.assertEqual((done.returncode, done.stdout, done.stderr), (status, b"".join(chunks), b""), status)
-        self.assertEqual(runner.requests[0]["run"], {"command": ["prog", "--flag", "-x", "a b"]})
+        self.assertEqual(runner.requests[0]["run"], {"command": ["prog", "--flag", "-x", "a b"], "cpus": 4})
+        self.assertEqual(runner.router.of("stop"), [])      # a run that ended is not stopped
 
     def test_output_reaches_the_caller_while_the_run_goes_on(self):
         runner = self.fake()
@@ -681,6 +845,7 @@ class RunTests(ClientCase):
         self.assertEqual(content["tracked.txt"], b"changed\n")
         done = self.run_cli("--cpus", "2", "--timeout", "1.5", "--requires", "linux,python", "--host", "testbox",
                             "--clean", "--", "true")
+        self.assertEqual(runner.router.of("create")[-1]["body"]["host"], "testbox")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual({key: runner.requests[1]["run"][key] for key in ("cpus", "timeout")},
                          {"cpus": 2, "timeout": 1.5})
@@ -702,17 +867,58 @@ class RunTests(ClientCase):
             self.assertEqual(done.returncode, 64, done.stderr)
             self.assertIn(reason, done.stderr)
             self.assertTrue(done.stderr.startswith(b"vapula run: ") and done.stderr.count(b"\n") == 1, done.stderr)
-        self.assertEqual(runner.connections, 0)
+        self.assertEqual((runner.connections, runner.router.requests), (0, []))
 
-    def test_69_when_the_runner_cannot_be_reached(self):
+    @staticmethod
+    def closed_port():
         closed = socket.socket()
         closed.bind(("127.0.0.1", 0))
         port = closed.getsockname()[1]
         closed.close()
-        self.configure(port)
+        return port
+
+    def test_69_when_the_runner_cannot_be_reached(self):
+        router = self.route_to(self.closed_port())
         done = self.run_cli("--requires", "python", "--", "true")
         self.assertEqual((done.returncode, done.stdout), (69, b""))
         self.assertRegex(done.stderr.decode(), r"^vapula run: cannot reach runner testbox at 127\.0\.0\.1 port \d+: .+\n$")
+        # The run Vapula created is given back, so its cores are not held until the ticket runs out.
+        created, stopped = router.requests
+        self.assertEqual((created["name"], stopped["name"], stopped["token"]), ("create", "stop", f"Bearer {TOKEN}"))
+        self.assertEqual(stopped["run_id"], router.tickets and runner_ticket.verify(
+            SECRET, router.tickets[0], stopped["run_id"]).run_id)
+
+    def test_69_when_vapula_cannot_be_reached_or_has_no_compute(self):
+        runner = self.fake()
+        self.configure(self.closed_port())
+        done = self.run_cli("--requires", "python", "--", "true")
+        self.assertEqual((done.returncode, done.stdout), (69, b""))
+        self.assertRegex(done.stderr.decode(), r"^vapula run: cannot reach Vapula at 127\.0\.0\.1 port \d+: .+\n$")
+        self.configure(runner.router.port)
+        for answer, reason in (
+                (answer_json(404, {"error": "not found"}), b"has no compute routes (HTTP 404): compute offload is off"),
+                (answer_json(500, {"error": "internal error"}), b"answered HTTP 500: internal error"),
+                (answer_json(302, {}, [("Location", f"http://127.0.0.1:{runner.port}/v1/runs/x")]), b"answered HTTP 302"),
+                (lambda handler, request: handler.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnope"),
+                 b"answered HTTP 200"),
+                (lambda handler, request: handler.connection.close(), b"cannot reach Vapula at")):
+            runner.router.script["create"] = answer
+            done = self.run_cli("--requires", "python", "--", "true")
+            self.assertEqual(done.returncode, 69, done.stderr)
+            self.assertIn(reason, done.stderr)
+            self.assertTrue(done.stderr.startswith(b"vapula run: ") and done.stderr.count(b"\n") == 1, done.stderr)
+        self.assertEqual(runner.connections, 0)         # a redirect is not followed, with or without the token
+
+    def test_64_when_vapula_refuses_the_request(self):
+        runner = self.fake()
+        for status, error in ((400, "request.cpus must be a number from 0.01 to 4096"),
+                              (403, "request.image is not on the controller's image allowlist (compute.images)"),
+                              (403, "compute runs need may_run_compute")):
+            runner.router.script["create"] = answer_json(status, {"error": error})
+            done = self.run_cli("--requires", "python", "--", "true")
+            self.assertEqual((done.returncode, done.stderr),
+                             (64, f"vapula run: Vapula refused the run (HTTP {status}: {error})\n".encode()))
+        self.assertEqual(runner.connections, 0)
 
     def test_70_when_the_runner_fails_refuses_or_goes_away(self):
         runner = self.fake()
@@ -735,8 +941,56 @@ class RunTests(ClientCase):
             self.assertEqual(done.returncode, 70, done.stderr)
             self.assertIn(reason, done.stderr)
             self.assertTrue(done.stderr.startswith(b"vapula run: ") and done.stderr.count(b"\n") == 1, done.stderr)
+            asked = [request["name"] for request in runner.router.requests[-3:]]
+            if b"no usable exit status" in reason:
+                self.assertEqual(asked[-1], "create")       # the run ended there: nothing to stop
+                continue
+            # Vapula is told that this client has given the run up (after being asked what it
+            # knows, when the runner went silent).
+            self.assertEqual(asked[-1], "stop")
+            if b"closed the stream" in reason:
+                self.assertEqual(asked, ["create", "view", "stop"])
+            self.assertEqual(runner.router.of("stop")[-1]["run_id"], runner.requests[-1]["run_id"])
 
-    def test_75_when_no_host_is_free_within_wait_or_none_will_do(self):
+    def test_70_names_the_lost_runner_when_vapula_has_seen_it_go(self):
+        runner = self.fake()
+        runner.script[("POST", "")] = stream(frame(b"O", b"partial\n"))
+        for reason in ("runner lost", "runner does not have the run"):
+            runner.router.script["view"] = answer_json(200, {"state": "failed", "failure_reason": reason})
+            done = self.run_cli("--requires", "python", "--", "true")
+            run_id = runner.requests[-1]["run_id"]
+            self.assertEqual((done.returncode, done.stdout, done.stderr),
+                             (70, b"partial\n", f"vapula run: run {run_id} on testbox failed: {reason}\n".encode()))
+        # Any other state or reason leaves the client's own account of it; Vapula being away does too.
+        for answer in (answer_json(200, {"state": "failed", "failure_reason": "image pull failed"}),
+                       answer_json(200, {"state": "running", "failure_reason": "runner lost"}),
+                       answer_json(500, {}), lambda handler, request: handler.connection.close()):
+            runner.router.script["view"] = answer
+            done = self.run_cli("--requires", "python", "--", "true")
+            self.assertEqual(done.returncode, 70)
+            self.assertIn(b"closed the stream before the run's exit status; the run's result is unknown", done.stderr)
+
+    def test_75_when_vapula_has_no_host_free_within_wait(self):
+        runner = self.fake()
+        runner.router.script["create"] = no_host()
+        for arguments in (("--wait", "1"), ("--wait", "1", "--host", "otherbox"), ("--wait", "1", "--requires", "gpu")):
+            done = self.run_cli("--requires", "python", *arguments, "--", "true")
+            self.assertEqual((done.returncode, done.stderr), (75, b"vapula run: no host free within 1 seconds\n"))
+        self.assertEqual(runner.router.requests[-2]["body"]["host"], "otherbox")
+        self.assertEqual(runner.router.requests[-1]["body"]["requires"], ["gpu"])
+        for status, error, reason in (
+                (429, "this client is at its concurrent run limit (max_compute_runs 2)",
+                 b"Vapula takes no run from this client for now (HTTP 429: this client is at its concurrent"),
+                (409, "the run was stopped while it was queued", b"the run was stopped while it waited for a host")):
+            runner.router.script["create"] = answer_json(status, {"error": error})
+            done = self.run_cli("--requires", "python", "--", "true")
+            self.assertEqual(done.returncode, 75, done.stderr)
+            self.assertIn(reason, done.stderr)
+            self.assertTrue(done.stderr.startswith(b"vapula run: ") and done.stderr.count(b"\n") == 1, done.stderr)
+        self.assertEqual((runner.connections, runner.router.of("stop")), (0, []))     # no run was made: none to stop
+
+    def test_75_when_the_host_vapula_chose_is_full_until_the_wait_is_over(self):
+        """The router counts cores, the runner runs: a host at its own limit of runs answers 503."""
         runner = self.fake()
         runner.script[("POST", "")] = answer_json(503, {"error": "this runner is at its limit of 2 runs"},
                                                   [("Retry-After", "0.3")])
@@ -748,6 +1002,7 @@ class RunTests(ClientCase):
         self.assertTrue(1 <= time.monotonic() - began < 8)
         self.assertGreaterEqual(len(runner.requests), 3)                     # it kept asking
         self.assertEqual(len({request["run_id"] for request in runner.requests}), 1)
+        self.assertEqual([request["name"] for request in runner.router.requests], ["create", "stop"])
         # A host that becomes free in time takes the run.
         calls = []
 
@@ -759,30 +1014,58 @@ class RunTests(ClientCase):
         runner.script[("POST", "")] = busy_once
         done = self.run_cli("--requires", "python", "--wait", "20", "--", "true")
         self.assertEqual((done.returncode, done.stdout), (0, b"ran\n"))
-        before = runner.connections
-        for arguments, reason in ((("--requires", "gpu,python"), b"host testbox lacks the required label gpu"),
-                                  (("--requires", "python", "--host", "otherbox"), b"no host named otherbox")):
-            done = self.run_cli(*arguments, "--", "true")
-            self.assertEqual(done.returncode, 75)
-            self.assertIn(reason, done.stderr)
-        self.assertEqual(runner.connections, before)
+
+    def test_a_request_that_waits_for_a_host_says_so_once_with_the_queue_length(self):
+        """The run's own place in the queue cannot be read while the request waits; the length can."""
+        runner = self.fake()
+        asked, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def pool(handler, request):
+            answer_json(200, {"queue": 3, "hosts": []})(handler, request)
+            asked.set()
+
+        runner.router.script["pool"] = pool
+        runner.router.script["create"] = no_host(wait_for=release)
+        errors = io.StringIO()
+        with patch.dict(os.environ, {"VAPULA_CLIENT_CONFIG": str(self.config), "VAPULA_TOKEN": TOKEN}), \
+                patch.object(cli, "QUEUE_NOTE_SECONDS", 0.05), patch.object(sys, "stderr", errors):
+            found = []
+
+            def ask():
+                try:
+                    cli._Router().create(b'{"command":["true"],"cpus":4}', ["python"], 30, "", "")
+                except cli.RunError as error:
+                    found.append(error)
+
+            waiting = threading.Thread(target=ask)
+            waiting.start()
+            self.assertTrue(asked.wait(20))         # the line is written while the request still waits
+            release.set()
+            waiting.join(20)
+        self.assertEqual(found[0].code, 75)
+        self.assertEqual(errors.getvalue(), "vapula run: waiting for a free host, up to 30 seconds "
+                                            "(3 runs queued, this one among them)\n")
+        # An answer that comes at once says nothing, and neither does a request that does not wait.
+        runner.router.script["create"] = no_host()
+        done = self.run_cli("--requires", "python", "--wait", "0", "--", "true")
+        self.assertEqual((done.returncode, done.stderr), (75, b"vapula run: no host free within 0 seconds\n"))
 
     def test_124_when_the_run_reaches_its_time_limit(self):
         runner = self.fake()
         runner.script[("POST", "")] = stream(frame(b"O", b"slow\n"), exited(124, "timeout"))
         done = self.run_cli("--requires", "python", "--timeout", "5", "--", "sleep", "60")
         self.assertEqual((done.returncode, done.stdout), (124, b"slow\n"))
-        self.assertRegex(done.stderr.decode(), r"^vapula run: run r[0-9a-f-]+ reached its time limit on testbox "
+        self.assertRegex(done.stderr.decode(), r"^vapula run: run r-[0-9a-f]{32} reached its time limit on testbox "
                                                r"and was stopped\n$")
 
-    def test_dry_run_prints_host_image_and_size_and_contacts_nothing(self):
+    def test_dry_run_prints_the_host_vapula_would_choose_the_image_and_size_and_runs_nothing(self):
         runner = self.fake()
-        self.configure(runner.port, secret="")          # it needs no secret either
         self.write("untracked.txt", "x" * 5000)
         done = self.run_cli("--requires", "python", "--dry-run", "--", "true", cwd=self.repo / "sub")
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.decode().splitlines()
-        self.assertEqual(lines[0], f"host: testbox (http://127.0.0.1:{runner.port})")
+        self.assertEqual(lines[0], "host: testbox (12 of 16 cores free)")
         self.assertEqual(lines[1], "image: (the default image of the runner)")
         size = re.fullmatch(r"snapshot: (\d+) bytes compressed, 5 members, (\d+) bytes of files", lines[2])
         self.assertTrue(size and 100 < int(size.group(1)) < 2000 and int(size.group(2)) > 5000, lines)
@@ -790,7 +1073,25 @@ class RunTests(ClientCase):
         self.write(".vapula/run.toml", 'image = "run-python:local"\n')
         done = self.run_cli("--dry-run", "--", "true")
         self.assertIn(b"image: run-python:local\n", done.stdout)
-        self.assertEqual((runner.connections, runner.requests), (0, []))
+        # Vapula's own rules, on what it says of the pool: labels, free cores, the pin, then pressure.
+        box = runner.router.hosts[0]
+        runner.router.hosts += [{**box, "name": "idle", "pressure": 0.2, "free_cores": 6},
+                                {**box, "name": "stale", "pressure": 0.0, "live": False},
+                                {**box, "name": "off", "pressure": 0.0, "enabled": False},
+                                {**box, "name": "gpubox", "labels": ["gpu", "python"], "pressure": None}]
+        for arguments, host in ((("--requires", "python"), "host: idle (6 of 16 cores free)"),
+                                (("--requires", "python", "--cpus", "8"), "host: testbox (12 of 16 cores free)"),
+                                (("--requires", "python", "--cpus", "6.5"), "host: testbox (12 of 16 cores free)"),
+                                (("--requires", "python", "--host", "gpubox"), "host: gpubox (12 of 16 cores free)"),
+                                (("--requires", "gpu"), "host: gpubox (12 of 16 cores free)"),
+                                (("--requires", "python", "--cpus", "13"), "host: none free now (0 queued)"),
+                                (("--requires", "dotnet8"), "host: none free now (0 queued)"),
+                                (("--requires", "python", "--host", "stale"), "host: none free now (0 queued)")):
+            done = self.run_cli(*arguments, "--dry-run", "--", "true")
+            self.assertEqual((done.returncode, done.stdout.decode().splitlines()[0]), (0, host), arguments)
+        self.assertEqual(({request["name"] for request in runner.router.requests}, runner.connections), ({"pool"}, 0))
+        runner.router.script["pool"] = answer_json(404, {"error": "not found"})
+        self.assertEqual(self.run_cli("--requires", "python", "--dry-run", "--", "true").returncode, 69)
 
     def test_detach_prints_the_run_id_and_returns(self):
         runner = self.fake()
@@ -799,64 +1100,112 @@ class RunTests(ClientCase):
         self.assertEqual((done.returncode, done.stderr), (0, b""))
         request, = runner.requests
         self.assertEqual(done.stdout.decode(), request["run_id"] + "\n")
-        self.assertEqual(request["run"], {"command": ["sleep", "60"], "detach": True})
+        self.assertEqual(request["run"], {"command": ["sleep", "60"], "cpus": 4, "detach": True})
+        self.assertEqual([asked["name"] for asked in runner.router.requests], ["create"])       # it goes on: no stop
 
 
 class InterruptTests(ClientCase):
-    def running(self, cancel):
-        """A client attached to a run that has printed and now hangs; returns (runner, process, release)."""
+    """An interrupted client closes its connection to the runner, which cancels an attached run at
+    once, and tells Vapula to stop the run, which needs no ticket and reaches a run of any age."""
+
+    def running(self, stop=None):
+        """A client attached to a run that has printed and now hangs; returns (runner, process)."""
         runner = self.fake()
         release = threading.Event()
         self.addCleanup(release.set)
-        runner.script[("POST", "")] = stream(frame(b"O", b"started\n"), lambda handler: release.wait(60))
-        runner.script[("POST", "/cancel")] = cancel(release)
+        runner.closed = threading.Event()
+
+        def hang(handler):
+            while not release.is_set():       # until the client hangs up, as the runner itself notices it
+                try:
+                    if handler.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b"":
+                        break
+                except BlockingIOError:
+                    release.wait(0.02)
+                except OSError:
+                    break
+            runner.closed.set()
+
+        runner.script[("POST", "")] = stream(frame(b"O", b"started\n"), hang)
+        if stop is not None:
+            runner.router.script["stop"] = lambda handler, request: release.wait(60)
         process = self.start_cli("--requires", "python", "--", "sleep", "600")
         self.assertEqual(process.stdout.readline(), b"started\n")
         return runner, process
 
-    def wait_for_cancel(self, runner):
+    def wait_for_stop(self, runner):
         deadline = time.monotonic() + 10
-        while not runner.of("POST", "/cancel"):
-            self.assertLess(time.monotonic(), deadline, "no cancel request arrived")
+        while not runner.router.of("stop"):
+            self.assertLess(time.monotonic(), deadline, "no stop request arrived")
             time.sleep(0.01)
-        return runner.of("POST", "/cancel")[0]
+        return runner.router.of("stop")[0]
 
-    def test_ctrl_c_and_sigterm_cancel_the_run(self):
+    def test_ctrl_c_and_sigterm_stop_the_run_through_vapula_and_hang_up_on_the_runner(self):
         for number, code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
-            runner, process = self.running(lambda release: answer_json(202, {"state": "running"}))
+            runner, process = self.running()
             began = time.monotonic()
             process.send_signal(number)
             self.assertEqual(process.wait(10), code)
             self.assertLess(time.monotonic() - began, 3)
-            request = self.wait_for_cancel(runner)
-            self.assertEqual(request["run_id"], runner.of("POST")[0]["run_id"])
-            runner_ticket.verify(SECRET, request["ticket"], request["run_id"])
+            request = self.wait_for_stop(runner)
+            self.assertEqual((request["run_id"], request["token"]),
+                             (runner.of("POST")[0]["run_id"], f"Bearer {TOKEN}"))
+            self.assertTrue(runner.closed.wait(10), "the connection to the runner was not closed")
+            self.assertEqual(runner.of("POST", "/cancel"), [])      # nothing that would need a ticket
             errors = process.stderr.read()
-            self.assertRegex(errors.decode(), r"^vapula run: interrupted; cancelling run r[0-9a-f-]+ on testbox\n$")
-            self.assertNotIn(SECRET.encode(), errors)
+            self.assertRegex(errors.decode(), r"^vapula run: interrupted; stopping run r-[0-9a-f]{32} on testbox\n$")
+            self.check_nothing_secret(errors)
 
-    def test_ctrl_c_exits_promptly_when_the_runner_does_not_answer_the_cancel(self):
-        runner, process = self.running(lambda release: lambda handler, request: release.wait(60))
+    def test_ctrl_c_exits_promptly_when_vapula_does_not_answer_the_stop(self):
+        runner, process = self.running(stop="hangs")
         began = time.monotonic()
         process.send_signal(signal.SIGINT)
         self.assertEqual(process.wait(10), 130)
         self.assertLess(time.monotonic() - began, cli.CANCEL_TIMEOUT + 2)
-        self.wait_for_cancel(runner)
-        self.assertIn(b"did not confirm the cancel", process.stderr.read())
+        self.wait_for_stop(runner)
+        self.assertTrue(runner.closed.wait(10))         # the runner is hung up on whatever Vapula does
+        self.assertIn(b"Vapula did not confirm the stop; the closed connection cancels the run", process.stderr.read())
 
     def test_a_second_ctrl_c_exits_at_once(self):
-        runner, process = self.running(lambda release: lambda handler, request: release.wait(60))
+        runner, process = self.running(stop="hangs")
         process.send_signal(signal.SIGINT)
-        self.wait_for_cancel(runner)            # the client is now waiting for the runner's answer
+        self.wait_for_stop(runner)              # the client is now waiting for Vapula's answer
         began = time.monotonic()
         process.send_signal(signal.SIGINT)
         self.assertEqual(process.wait(10), 130)
         self.assertLess(time.monotonic() - began, 1)
 
-    def test_ctrl_c_while_waiting_for_a_host_leaves_at_once(self):
+    def test_ctrl_c_while_waiting_for_a_host_hangs_up_on_vapula_and_leaves_at_once(self):
+        runner = self.fake()
+        gone, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def queued(handler, request):       # as the router: it holds the request, and notices the client leaving
+            while not release.is_set():
+                try:
+                    if handler.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b"":
+                        gone.set()
+                        return
+                except BlockingIOError:
+                    release.wait(0.02)
+
+        runner.router.script["create"] = queued
+        process = self.start_cli("--requires", "python", "--wait", "60", "--", "true")
+        deadline = time.monotonic() + 10
+        while not runner.router.requests and time.monotonic() < deadline:
+            time.sleep(0.01)
+        began = time.monotonic()
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(10), 130)
+        self.assertLess(time.monotonic() - began, 3)
+        self.assertTrue(gone.wait(10), "the request to Vapula was not hung up")
+        # No run id was ever known here, so there is nothing to stop and nothing to say.
+        self.assertEqual((runner.router.of("stop"), runner.connections), ([], 0))
+        self.assertNotIn(b"interrupted", process.stderr.read())
+
+    def test_ctrl_c_while_the_host_is_full_stops_the_run_vapula_made(self):
         runner = self.fake()
         runner.script[("POST", "")] = answer_json(503, {"error": "busy"}, [("Retry-After", "5")])
-        runner.script[("POST", "/cancel")] = answer_json(404, {"error": "no such run"})
         process = self.start_cli("--requires", "python", "--wait", "60", "--", "true")
         deadline = time.monotonic() + 10
         while not runner.requests and time.monotonic() < deadline:
@@ -864,6 +1213,7 @@ class InterruptTests(ClientCase):
         time.sleep(0.2)
         process.send_signal(signal.SIGINT)
         self.assertEqual(process.wait(10), 130)
+        self.assertEqual(self.wait_for_stop(runner)["run_id"], runner.requests[0]["run_id"])
 
 
 # --- the declared outputs ------------------------------------------------------------------
@@ -972,15 +1322,33 @@ class OutputsTests(ClientCase):
         runner.script[("GET", "/outputs")] = answer_bytes(data) if isinstance(data, bytes) else data
         return runner, self.run_cli("--", "make")
 
-    def test_outputs_are_fetched_with_a_fresh_ticket_and_copied_into_the_tree(self):
+    def test_outputs_are_fetched_with_the_runs_ticket_and_copied_into_the_tree(self):
         runner, done = self.run_with_outputs(tar_of(("out/deep/r.txt", b"result\n")), status=3)
         self.assertEqual((done.returncode, done.stdout, done.stderr), (3, b"ran\n", b""))
         self.assertEqual((self.repo / "out" / "deep" / "r.txt").read_text(), "result\n")
         fetch, = runner.of("GET", "/outputs")
         self.assertEqual(fetch["run_id"], runner.of("POST")[0]["run_id"])
-        # A ticket of the kind that cannot start a run: the request is not needed to fetch what it made.
-        self.assertEqual(runner_ticket.verify(SECRET, fetch["ticket"], fetch["run_id"]).request, "")
+        # The one ticket Vapula gave: the client cannot make another.
+        self.assertEqual(fetch["ticket"], runner.of("POST")[0]["ticket"])
+        runner_ticket.verify(SECRET, fetch["ticket"], fetch["run_id"])
         self.assertEqual(sorted(path.name for path in self.tmp.iterdir()), ["home", "outside", "tree"])   # no temp files
+
+    def test_outputs_of_a_run_that_outlasted_its_ticket_are_not_fetched_and_a_zero_becomes_70(self):
+        """Until Vapula can issue a second ticket (vap-oq6f.24): said plainly, and never a silent 0."""
+        for status, code in ((0, 70), (5, 5)):
+            runner = self.fake()
+            runner.router.lifetime = 1          # the ticket is at its end by the time the run is over
+            self.write(".vapula/run.toml", 'requires = ["python"]\n[outputs]\npaths = ["out/**"]\n')
+            runner.script[("POST", "")] = stream(frame(b"O", b"ran\n"), exited(status, outputs={
+                "available": True, "files": 1, "bytes": 1, "skipped": [], "error": ""}))
+            runner.script[("GET", "/outputs")] = answer_bytes(tar_of(("out/r.txt", b"result\n")))
+            done = self.run_cli("--", "make")
+            self.assertEqual((done.returncode, done.stdout), (code, b"ran\n"), done.stderr)
+            self.assertEqual(done.stderr, b"vapula run: the declared outputs were not copied back: the run outlasted "
+                                          b"its ticket, and Vapula cannot issue another yet (vap-oq6f.24); runner "
+                                          b"testbox keeps them for a while\n")
+            self.assertEqual(runner.of("GET", "/outputs"), [])
+            self.assertFalse((self.repo / "out").exists())
 
     def test_a_run_that_declared_none_or_has_none_fetches_nothing(self):
         runner, done = self.run_with_outputs(b"", described={"available": False, "files": 0, "bytes": 0,
@@ -1033,9 +1401,9 @@ def _docker(*arguments) -> str:
 class RealRunnerTests(ClientCase):
     """The client against the data port of runner/, on 127.0.0.1 and an ephemeral port."""
 
-    def start_runner(self, docker, **changes):
+    def start_runner(self, docker, secret=None, **changes):
         values = dict(host="127.0.0.1", port=0, work_root=str(self.tmp / "work"), ticket_secret=SECRET,
-                      images=[IMAGE], default_image=IMAGE, max_cpus=2, default_cpus=1, default_memory="512m")
+                      images=[IMAGE], default_image=IMAGE, max_cpus=4, default_cpus=1, default_memory="512m")
         values.update(changes)
         server = runner_server.DataServer(runner_server.Config(**values), docker=docker)
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
@@ -1047,7 +1415,8 @@ class RealRunnerTests(ClientCase):
             server.close()
 
         self.addCleanup(stop)
-        self.configure(server.server_address[1])
+        # The stand-in router gives out tickets signed with this runner's secret, as Vapula does.
+        self.route_to(server.server_address[1], secret=values["ticket_secret"] if secret is None else secret)
         return server
 
     def left_behind(self):
@@ -1079,9 +1448,10 @@ class RealRunnerTests(ClientCase):
             done = self.run_cli("--", "true")
             self.assertEqual(done.returncode, 70)
             self.assertIn(b"refused the run: HTTP 403: that image is not on this runner's allowlist", done.stderr)
-            env = self.environment(VAPULA_RUN_SECRET="another-secret-of-the-right-length-0123456789")
-            done = subprocess.run([sys.executable, str(CLI), "run", "--requires", "python", "--", "true"],
-                                  cwd=str(self.repo), env=env, capture_output=True, timeout=60)
+            # A ticket signed with anything but this runner's secret opens nothing.
+            self.start_runner([sys.executable, str(script)], secret="another-secret-of-the-right-length-0123456789")
+            self.write(".vapula/run.toml", 'requires = ["python"]\n')
+            done = self.run_cli("--", "true")
             self.assertEqual(done.returncode, 70)
             self.assertIn(b"HTTP 401: ticket refused: bad signature", done.stderr)
             self.assertEqual(self.left_behind(), [])

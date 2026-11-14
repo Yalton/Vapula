@@ -1,8 +1,12 @@
 """The runner daemon: `python -m vapula_runner --config /etc/vapula-runner/config.json`.
 
 It serves the data port (server.py) on the one address the configuration
-names until it is told to stop. On SIGTERM or SIGINT it stops listening,
-cancels every run and waits for each to remove its container and directory.
+names until it is told to stop. With a controller configured (controller_url
+and runner_token) it also registers there, heartbeats and reports each run's
+result (control.py); without one it stands alone and calls nobody. On SIGTERM
+or SIGINT it stops listening, cancels every run, waits for each to remove its
+container and directory, and then reports their results if the controller
+answers within a few seconds.
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ import signal
 import sys
 import threading
 
+from .control import Control, data_url
 from .server import ConfigError, DataServer, load_config
 
 log = logging.getLogger("vapula_runner")
@@ -39,10 +44,21 @@ def main(argv=None) -> int:
     host, port = server.server_address[:2]
     log.info("listening on %s port %s, work root %s, %d images allowed",
              host, port, server.service.work_root, len(config.images))
+    control = None
+    if config.controller_url:
+        # The address is logged, the token never: it is not on the command line either.
+        control = Control(config, server.service, data_url(server.server_address))
+        control.start()
+        log.info("controller %s: registering as a pool host with data port %s", config.controller_url,
+                 control.address)
+    else:
+        log.info("no controller configured: standing alone")
     try:
         server.serve_forever()
     finally:
-        server.close()
+        server.close()          # every run is cancelled and cleaned up, and its result noted
+        if control is not None:
+            control.close()     # ... and reported, if the controller answers in time
         log.info("stopped")
     return 0
 

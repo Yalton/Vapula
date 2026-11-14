@@ -38,6 +38,7 @@ from dataclasses import dataclass, field, fields, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Sequence
+from urllib.parse import urlsplit
 
 from . import execute as ex
 from . import ticket as tickets
@@ -77,6 +78,9 @@ _MAX_COMMAND_WORDS = 4096
 _MAX_OUTPUT_PATTERNS = 64
 _MAX_SKIPPED_LISTED = 50
 _TAIL_BYTES = 64 << 10
+_LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")     # the controller's rule for a host label
+_MAX_LABELS = 32
+_RUNNER_TOKEN = re.compile(r"vaprun_[!-~]{8,248}")      # as python3 -m vapula.apitoken --runner mints it
 _EXTENDED_TYPES = (tarfile.XHDTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
 
 
@@ -123,6 +127,11 @@ class Config:
     keepalive: float = 20                   # seconds of silence before a keep-alive frame
     ticket_max_lifetime: float = tickets.MAX_LIFETIME
     retain_seconds: float = 900             # how long a finished run's state and outputs are kept
+    # The controller (control.py). Both empty: the runner stands alone and talks to nobody.
+    controller_url: str = ""                # Vapula's address, such as http://192.168.1.10:8800
+    runner_token: str = field(default="", repr=False)
+    labels: Sequence[str] = ()              # what this host offers: the labels a run may require
+    controller_timeout: float = 5           # seconds one call to the controller may take, in all
 
     def __post_init__(self):
         def need(condition: bool, message: str) -> None:
@@ -172,10 +181,55 @@ class Config:
             need(isinstance(getattr(self, name), str) and bool(_SIZE.fullmatch(getattr(self, name))),
                  f"{name} must be a size such as 8g")
         need(_size(self.default_memory) <= _size(self.max_memory), "default_memory is above max_memory")
+        need(isinstance(self.controller_url, str) and isinstance(self.runner_token, str),
+             "controller_url and runner_token must be strings")
+        need(bool(self.controller_url) == bool(self.runner_token),
+             "controller_url and runner_token go together: set both, or neither to run without a controller")
+        if self.controller_url:
+            controller_address(self.controller_url)
+            # Said without the value: the message must never hold the token.
+            need(bool(_RUNNER_TOKEN.fullmatch(self.runner_token)),
+                 "runner_token must be this host's runner token (vaprun_...), from "
+                 "python3 -m vapula.apitoken --runner NAME on the controller")
+        need(isinstance(self.labels, (list, tuple)) and len(self.labels) <= _MAX_LABELS and all(
+            isinstance(label, str) and _LABEL.fullmatch(label) for label in self.labels),
+            f"labels must be a list of at most {_MAX_LABELS} labels (a lower-case letter or digit, "
+            "then up to 39 of a-z 0-9 _ . -)")
+        number("controller_timeout", 0.001)
 
     @property
     def cpu_limit(self) -> float:
         return self.max_cpus or float(os.cpu_count() or 1)
+
+
+def controller_address(url: str) -> tuple:
+    """(secure, host, port, path prefix) of the controller's address, or ConfigError.
+
+    http is what a local network uses; https is taken too. The runner sends its
+    token there, so the address names one host outright: credentials in it, a
+    query or a fragment are refused.
+    """
+    def bad(why: str) -> ConfigError:
+        return ConfigError(f"controller_url must be http://HOST:PORT or https://HOST ({why})")
+
+    if not 0 < len(url) <= 300 or not url.isascii() or not url.isprintable() \
+            or any(char.isspace() or char == "\\" for char in url):
+        raise bad("a short printable address")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise bad("not a valid address") from None
+    if parts.scheme not in ("http", "https"):
+        raise bad("the scheme must be http or https")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise bad("no credentials in the address; the token goes in runner_token")
+    if not parts.hostname:
+        raise bad("no host")
+    if parts.query or parts.fragment or "?" in url or "#" in url:
+        raise bad("no query or fragment")
+    secure = parts.scheme == "https"
+    return secure, parts.hostname, port or (443 if secure else 80), parts.path.rstrip("/")
 
 
 def _size(text: str) -> int:
@@ -184,14 +238,16 @@ def _size(text: str) -> int:
 
 
 def load_config(path) -> Config:
-    """Read the configuration file. It holds the ticket secret, so only its owner may read it."""
+    """Read the configuration file. It holds the ticket secret and the runner token, so only its
+    owner may read it."""
     try:
         with open(path, "rb") as handle:
             mode = os.fstat(handle.fileno()).st_mode
             if not stat.S_ISREG(mode):
                 raise ConfigError(f"{path} is not a regular file")
             if mode & 0o077:
-                raise ConfigError(f"{path} holds the ticket secret and must be readable by its owner only (chmod 600)")
+                raise ConfigError(f"{path} holds the runner's secrets and must be readable by its owner only "
+                                  "(chmod 600)")
             raw = json.loads(handle.read().decode("utf-8"))
     except OSError as error:
         raise ConfigError(f"cannot read {path}: {error.strerror}") from None
@@ -664,6 +720,8 @@ class Record:
         self.outputs: Optional[Packed] = None
         self.tail = bytearray()
         self.finished_at: Optional[float] = None
+        self.accepted_at = time.monotonic()         # when the runner took the request
+        self.executed_at: Optional[float] = None    # when the command was started, if it ever was
         self.done = threading.Event()
         self.cancelled = threading.Event()
 
@@ -707,6 +765,9 @@ class Service:
         # Run ids a ticket has started, until that ticket expires. Kept on disk
         # too, so a restart does not let a still-valid ticket start a run again.
         self._started: Dict[str, int] = {}
+        # Told of every run that ends, started or not (control.py reports them to the controller).
+        # Called before the run stops counting as live, and must not block.
+        self.listener: Optional[Callable[[Record], None]] = None
         self._load_journal()
         self._clear_outputs()       # no record survives a restart, so nothing can fetch these
         self._stop = threading.Event()
@@ -787,8 +848,32 @@ class Service:
                 os.fsync(handle.fileno())
         return spec
 
-    def abandon(self, record: Record) -> None:
+    def _ended(self, record: Record) -> None:
+        listener = self.listener
+        if listener is not None:
+            try:
+                listener(record)
+            except Exception:       # a run's end never depends on who listens to it
+                log.exception("run %s: its end could not be noted", record.run_id)
+
+    def live_run_ids(self) -> List[str]:
+        """The runs this runner holds that have not ended, oldest first."""
+        with self._lock:
+            return [record.run_id for record in self._records.values() if not record.done.is_set()]
+
+    def cancel_run(self, run_id: str) -> bool:
+        """Cancel a run on the controller's word. False, and nothing done, for a run this runner
+        does not know or that has ended."""
+        with self._lock:
+            record = self._records.get(run_id)
+        if record is None or record.done.is_set():
+            return False
+        record.cancel()
+        return True
+
+    def abandon(self, record: Record, reason: str = "") -> None:
         """Give up a run that never started: delete its directory and free its slot."""
+        record.error = reason or "the run was not started"
         try:
             if record.run is not None:
                 record.run.close()
@@ -798,6 +883,8 @@ class Service:
             log.exception("run %s: its directory could not be removed", record.run_id)
         finally:
             # Whatever the clean-up did, the slot is free and the record gone.
+            record.finished_at = time.monotonic()
+            self._ended(record)
             with self._lock:
                 self._records.pop(record.run_id, None)
                 self._active -= 1
@@ -811,6 +898,7 @@ class Service:
                  request.detach)
         try:
             with run:
+                record.executed_at = time.monotonic()
                 record.state = "running"
                 for chunk in run.output():
                     record.keep_tail(chunk)
@@ -839,6 +927,7 @@ class Service:
                 self.discard_outputs(record)
             record.finished_at = time.monotonic()
             record.state = "failed" if record.error else "finished"
+            self._ended(record)
             with self._lock:
                 self._active -= 1
             record.done.set()
@@ -1180,16 +1269,19 @@ class Handler(BaseHTTPRequestHandler):
                                       max_members=config.max_members)
             ex.validate(spec)
         except Exception as error:
-            service.abandon(record)     # whatever went wrong, the directory goes and the slot is freed
             if isinstance(error, Refused):
-                raise
-            if isinstance(error, UploadError):
+                refusal = error
+            elif isinstance(error, UploadError):
                 refusal = Refused(408, str(error), drain=False)     # it stalled; more waiting helps nobody
             elif isinstance(error, (SnapshotError, ex.SpecError)):
                 refusal = Refused(413 if isinstance(error, SnapshotTooLarge) else 400, str(error))
             else:
                 log.exception("run %s: could not be prepared", record.run_id)
                 refusal = Refused(500, "the runner could not prepare the run")
+            # Whatever went wrong, the directory goes and the slot is freed.
+            service.abandon(record, refusal.message)
+            if refusal is error:
+                raise
             log.warning("run %s client %s: not started: %s", record.run_id, record.client, refusal.message)
             raise refusal from None
         log.info("run %s client %s: snapshot of %d bytes unpacked, %d members",

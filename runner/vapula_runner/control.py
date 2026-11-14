@@ -1,0 +1,419 @@
+"""The runner's side of the control plane: register, heartbeat, obey stops, report results.
+
+Only outbound calls to the controller, with the runner's own token
+(docs/compute-offload.md, "Shape"; the routes are in controller/docs/job-api.md,
+"Compute offload"). Standard library only.
+
+    POST <controller_url>/api/v1/compute/hosts/register     at start, and again after a 409
+    POST <controller_url>/api/v1/compute/hosts/heartbeat    every few seconds; the answer lists runs to stop
+    POST <controller_url>/api/v1/compute/runs/<id>/result   once per run, repeated until it is answered
+
+Nothing here can hold up or end a run. The loop has its own thread; a run's
+end is noted in memory by a call that never waits, and every call to the
+controller is bounded in time. A controller that is down, slow, restarted
+or answering nonsense costs heartbeats and delays reports, nothing else.
+
+The token is sent in the Authorization header of these calls and nowhere
+else: it is never logged, never part of an error, and a redirect is not
+followed, so it goes to the configured address only.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import logging
+import os
+import socket
+import threading
+import time
+from collections import OrderedDict
+from typing import Callable, List, Optional, Tuple
+
+from . import __version__
+from . import execute as ex
+from .server import Config, Record, Service, controller_address
+
+log = logging.getLogger("vapula_runner")
+
+PREFIX = "/api/v1/compute"
+HEARTBEAT_SECONDS = 5.0         # until the controller says otherwise in its answer to register
+MAX_HEARTBEAT_SECONDS = 15.0    # the controller forgets a host that is silent for longer
+BACKOFF_CAP_SECONDS = 15.0      # the longest pause between tries while the controller does not answer
+MAX_UNREPORTED = 256            # results kept for a controller that is away; the oldest goes first
+MAX_LISTED_RUNS = 256           # the most run ids one heartbeat may carry (the controller's limit)
+MAX_ANSWER_BYTES = 64 << 10
+MAX_REASON = 500                # the controller's limit on a failure reason
+SHUTDOWN_REPORT_SECONDS = 5.0   # how long a stopping runner tries to report what is still unreported
+PRESSURE_FILE = "/proc/pressure/cpu"
+
+
+class ControllerError(Exception):
+    """The controller gave no usable answer. The message never holds the token."""
+
+
+def data_url(address) -> str:
+    """The address clients reach the data port at, from the listening socket's address."""
+    host, port = address[:2]
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+
+
+def cpu_pressure(path: str = PRESSURE_FILE) -> Optional[float]:
+    """The share of the last ten seconds in which some task waited for a CPU, in percent, or
+    None where the kernel does not say (no pressure stall information, or not Linux)."""
+    try:
+        with open(path, "r") as handle:
+            for line in handle.read(4096).splitlines():
+                words = line.split()
+                if words[:1] == ["some"]:
+                    for word in words[1:]:
+                        name, _, value = word.partition("=")
+                        if name == "avg10":
+                            found = float(value)
+                            return found if 0 <= found <= 1000 else None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def memory_mb() -> int:
+    """This host's memory in megabytes; 0 when it cannot be read."""
+    try:
+        return max(0, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1 << 20))
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
+def _line(text: object, limit: int = 200) -> str:
+    """*text* as one printable line, for a log or a reason sent to the controller."""
+    return "".join(char if char.isprintable() else "?" for char in str(text))[:limit]
+
+
+def result_of(record: Record) -> dict:
+    """What the controller is told of a run that ended: the body of POST /runs/<id>/result."""
+    end = record.finished_at if record.finished_at is not None else time.monotonic()
+    timings = {}
+    if record.executed_at is not None:
+        timings = {"upload": round(max(0.0, record.executed_at - record.accepted_at), 3),
+                   "run": round(max(0.0, end - record.executed_at), 3)}
+
+    def failed(reason: str) -> dict:
+        return {"state": "failed", "reason": _line(reason, MAX_REASON) or "the run failed", "timings": timings}
+
+    if record.executed_at is None:
+        # The upload was refused or broke off, or the run was stopped before the command began.
+        if record.cancelled.is_set():
+            return {"state": "cancelled", "timings": timings}
+        return failed(f"not started: {record.error or 'the upload was not accepted'}")
+    if record.error:
+        return failed(record.error)
+    if record.outcome == ex.CANCELLED:
+        return {"state": "cancelled", "timings": timings}
+    if record.outcome == ex.TIMED_OUT:
+        return failed(f"the run reached its time limit of {record.request.timeout:g} seconds")
+    status = record.exit_status
+    if record.outcome != ex.EXITED or isinstance(status, bool) or not isinstance(status, int) \
+            or not 0 <= status <= 255:
+        return failed("the run ended without a usable exit status")
+    return {"state": "finished", "exit_status": status, "timings": timings}
+
+
+class Controller:
+    """POSTs JSON to the controller with the runner's token: one connection per call, no
+    redirect followed, and the whole call bounded by *timeout* seconds."""
+
+    def __init__(self, url: str, token: str, timeout: float, clock: Callable[[], float] = time.monotonic):
+        self._secure, self._host, self._port, self._prefix = controller_address(url)
+        self._token = token
+        self.timeout = timeout
+        self._clock = clock
+
+    def post(self, path: str, payload: dict, timeout: Optional[float] = None) -> Tuple[int, Optional[dict]]:
+        """(status, the answer's JSON object or None). ControllerError when there is no answer
+        in time. A redirect is an answer like any other: its status, and nothing is followed."""
+        allowed = self.timeout if timeout is None else timeout
+        deadline = self._clock() + allowed
+        body = json.dumps(payload).encode()
+        kind = http.client.HTTPSConnection if self._secure else http.client.HTTPConnection
+        connection = kind(self._host, self._port, timeout=allowed)
+        response = None
+        try:
+            connection.connect()
+            link = connection.sock      # http.client lets go of it once the answer has begun
+
+            def remaining() -> float:
+                left = deadline - self._clock()
+                if left <= 0:
+                    raise ControllerError("the controller took too long to answer")
+                link.settimeout(left)
+                return left
+
+            remaining()
+            connection.request("POST", self._prefix + PREFIX + path, body=body, headers={
+                "Authorization": f"Bearer {self._token}", "Content-Type": "application/json",
+                "Accept": "application/json", "Connection": "close"})
+            remaining()
+            response = connection.getresponse()
+            data = bytearray()
+            while not response.isclosed():      # closed once the whole answer has been read
+                remaining()
+                block = response.read1(65536)
+                if not block:
+                    break
+                data += block
+                if len(data) > MAX_ANSWER_BYTES:
+                    raise ControllerError("the controller's answer is too large")
+            status = response.status
+        except ControllerError:
+            raise
+        except socket.timeout:
+            raise ControllerError("the controller took too long to answer") from None
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            # The exception's kind and the system's words; never the request, which holds the token.
+            raise ControllerError(f"the controller cannot be reached ({type(error).__name__}"
+                                  f"{': ' + _line(error.strerror) if getattr(error, 'strerror', None) else ''})") \
+                from None
+        finally:
+            for held in (response, connection):
+                if held is not None:
+                    try:
+                        held.close()
+                    except OSError:
+                        pass
+        try:
+            answer = json.loads(bytes(data).decode("utf-8"))
+        except (ValueError, RecursionError):
+            answer = None
+        return status, answer if isinstance(answer, dict) else None
+
+
+class Control:
+    """Keeps the controller told about this runner and does what it asks.
+
+    `step()` does whatever is due and returns how long to wait; `start()` runs
+    it in a thread until `close()`. *clock* is monotonic seconds; tests move it
+    and call `step()` themselves, so nothing here sleeps to let time pass.
+    *heartbeat* fixes the interval; without it the controller's answer to
+    register sets it.
+
+    Unreported results are kept in memory only: at most MAX_UNREPORTED, for the
+    life of this process. If the runner itself stops with some unreported, the
+    controller ends those runs by its own rules ("runner lost", or "runner does
+    not have the run" once a new runner's heartbeats no longer list them).
+    """
+
+    def __init__(self, config: Config, service: Service, address: str, *,
+                 controller: Optional[Controller] = None, clock: Callable[[], float] = time.monotonic,
+                 pressure: Callable[[], Optional[float]] = cpu_pressure, heartbeat: Optional[float] = None):
+        self.config = config
+        self.service = service
+        self.address = address
+        self.controller = controller or Controller(config.controller_url, config.runner_token,
+                                                   config.controller_timeout, clock)
+        self._token = config.runner_token
+        self._clock = clock
+        self._pressure = pressure
+        self._fixed_interval = heartbeat
+        self.interval = heartbeat or HEARTBEAT_SECONDS
+        self._lock = threading.Lock()
+        self._unreported: "OrderedDict[str, dict]" = OrderedDict()
+        self._registered = False
+        self._beat_failures = 0
+        self._report_failures = 0
+        self._next_beat = clock()
+        self._next_report = clock()
+        self._stopped: set = set()          # runs already cancelled on the controller's word
+        self._wake = threading.Event()
+        self._closing = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        service.listener = self.run_ended
+
+    # - called by the runs' own threads: never waits on the controller
+
+    def run_ended(self, record: Record) -> None:
+        """Note a run's result for the controller. Memory only; returns at once."""
+        result = result_of(record)
+        with self._lock:
+            self._unreported[record.run_id] = result
+            dropped = []
+            while len(self._unreported) > MAX_UNREPORTED:
+                dropped.append(self._unreported.popitem(last=False)[0])
+        for run_id in dropped:
+            log.warning("run %s: its result was never reported; more than %d are waiting for the controller",
+                        run_id, MAX_UNREPORTED)
+        self._wake.set()
+
+    # - the loop
+
+    def unreported(self) -> List[str]:
+        with self._lock:
+            return list(self._unreported)
+
+    def running_runs(self) -> List[str]:
+        """What a heartbeat lists: every run from its accepted upload until its result is reported."""
+        live = self.service.live_run_ids()
+        waiting = [run_id for run_id in self.unreported() if run_id not in live]
+        return (live + waiting)[:MAX_LISTED_RUNS]
+
+    def _backoff(self, failures: int) -> float:
+        return min(BACKOFF_CAP_SECONDS, self.interval * 2 ** min(failures - 1, 10))
+
+    def _shown(self, text: object) -> str:
+        """A controller's words for the log: one line, and never this runner's token."""
+        return _line(text).replace(self._token, "[token]") if self._token else _line(text)
+
+    def _problem(self, what: str, failures: int, why: str) -> None:
+        if failures == 1 or failures % 20 == 0:     # a controller that stays away is not a line every try
+            log.warning("%s failed (%s); trying again%s", what, why,
+                        "" if failures == 1 else f", {failures} tries so far")
+
+    def _call(self, path: str, payload: dict, timeout: Optional[float] = None) -> Tuple[int, Optional[dict], str]:
+        """(status, answer, why not): status 0 when the controller gave no answer at all."""
+        try:
+            status, answer = self.controller.post(path, payload, timeout)
+        except ControllerError as error:
+            return 0, None, self._shown(error)
+        except Exception as error:      # whatever a transport does, the loop goes on
+            return 0, None, f"the call failed ({type(error).__name__})"
+        if status == 200 and answer is not None:
+            return status, answer, ""
+        said = answer.get("error") if answer is not None else None
+        return status, answer, f"HTTP {status}" + (f": {self._shown(said)}" if isinstance(said, str) else "")
+
+    def _register(self) -> str:
+        """Announce this host. "" when the controller took it, else why not."""
+        status, answer, why = self._call("/hosts/register", {
+            "labels": sorted(set(self.config.labels)), "cores": max(1, int(self.config.cpu_limit)),
+            "memory_mb": memory_mb(), "version": __version__, "data_url": self.address})
+        if why:
+            return why
+        self._registered = True
+        if self._fixed_interval is None:
+            seconds = answer.get("heartbeat_seconds")
+            if not isinstance(seconds, bool) and isinstance(seconds, (int, float)) and seconds == seconds:
+                self.interval = min(MAX_HEARTBEAT_SECONDS, max(1.0, float(seconds)))
+        log.info("registered with the controller as %s%s; heartbeat every %g seconds",
+                 self._shown(answer.get("name", "?")),
+                 "" if answer.get("enabled", True) else " (disabled there: no runs will be sent)", self.interval)
+        return ""
+
+    def _heartbeat(self) -> str:
+        """Register if needed, heartbeat, and cancel what the answer says to stop. "" or why not."""
+        for attempt in (1, 2):
+            if not self._registered:
+                why = self._register()
+                if why:
+                    return f"register: {why}"
+            listed = self.running_runs()
+            status, answer, why = self._call("/hosts/heartbeat", {"pressure": self._pressure(),
+                                                                  "running_runs": listed})
+            if status == 409 and attempt == 1:      # the controller does not know this host: register again
+                self._registered = False
+                continue
+            if why:
+                return f"heartbeat: {why}"
+            stop = answer.get("stop")
+            for run_id in stop if isinstance(stop, list) else ():
+                if not isinstance(run_id, str) or run_id in self._stopped:
+                    continue
+                # A run this runner never had, or one that has ended, is not there to cancel.
+                if self.service.cancel_run(run_id):
+                    self._stopped.add(run_id)
+                    log.info("run %s: stopped at the controller's request", _line(run_id, 64))
+            self._stopped &= set(listed)
+            return ""
+        return "heartbeat: the controller does not keep this host registered"
+
+    def _report(self, deadline: Optional[float] = None) -> str:
+        """Report unreported results, oldest first, until one is not taken. "" or why not."""
+        with self._lock:
+            waiting = list(self._unreported.items())
+        for run_id, result in waiting:
+            timeout = None
+            if deadline is not None:
+                timeout = min(self.controller.timeout, deadline - self._clock())
+                if timeout <= 0:
+                    return "no time left"
+            status, answer, why = self._call(f"/runs/{run_id}/result", result, timeout)
+            if status in (400, 404):
+                # Never to be taken: a run the controller does not know (a ticket signed
+                # elsewhere), or a result it will not read. Repeating it changes nothing.
+                log.warning("run %s: the controller refused its result for good (%s)", run_id, why)
+            elif status != 200:     # any 200 ends it, whatever the answer says
+                return why
+            with self._lock:
+                self._unreported.pop(run_id, None)
+        return ""
+
+    def step(self) -> float:
+        """Do what is due now; the seconds until something is due again."""
+        now = self._clock()
+        if now >= self._next_beat:
+            why = self._heartbeat()
+            if why:
+                self._beat_failures += 1
+                self._problem("the heartbeat", self._beat_failures, why)
+                self._next_beat = self._clock() + self._backoff(self._beat_failures)
+            else:
+                if self._beat_failures:
+                    log.info("the controller answers again after %d failed heartbeats", self._beat_failures)
+                self._beat_failures = 0
+                self._next_beat = now + self.interval
+        due = self._next_beat
+        if self.unreported():
+            if self._clock() >= self._next_report:
+                why = self._report()
+                if why:
+                    self._report_failures += 1
+                    self._problem("reporting a result", self._report_failures, why)
+                    self._next_report = self._clock() + self._backoff(self._report_failures)
+                else:
+                    self._report_failures = 0
+            if self.unreported():
+                due = min(due, self._next_report)
+        return max(0.0, due - self._clock())
+
+    def flush(self, seconds: float = SHUTDOWN_REPORT_SECONDS) -> List[str]:
+        """Try once more, for at most *seconds* in all, to report what is unreported; what is left."""
+        if self.unreported():
+            self._report(self._clock() + seconds)
+        left = self.unreported()
+        if left:
+            log.warning("%d results were not reported to the controller before stopping: %s",
+                        len(left), " ".join(left[:20]))
+        return left
+
+    def _loop(self) -> None:
+        while not self._closing.is_set():
+            self._wake.clear()
+            try:
+                delay = self.step()
+            except Exception:       # a fault here must not end the loop: the runs go on regardless
+                log.exception("the control loop failed; it goes on")
+                delay = self.interval
+            if self._closing.is_set():
+                break
+            self._wake.wait(delay)
+        try:
+            self.flush()
+        except Exception:
+            log.exception("the last reports failed")
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, name="vapula-runner-control", daemon=True)
+        self._thread.start()
+
+    def close(self, wait: float = SHUTDOWN_REPORT_SECONDS + 5) -> None:
+        """Stop the loop; it reports what is unreported for SHUTDOWN_REPORT_SECONDS at most.
+
+        Call it after the runs have been cancelled and cleaned up, so that their
+        results are among what is reported. The thread is a daemon: a controller
+        that never answers cannot keep the runner from exiting.
+        """
+        self._closing.set()
+        self._wake.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(wait)
+            if thread.is_alive():
+                log.warning("the control loop did not stop in time")

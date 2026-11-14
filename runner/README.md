@@ -10,13 +10,16 @@ the data port.
 | `vapula_runner/execute.py` | one run in a hardened container, and its clean-up |
 | `vapula_runner/server.py` | the data port: snapshot in, output stream out, outputs afterwards |
 | `vapula_runner/ticket.py` | run tickets and the canonical run request; the controller signs with a byte-for-byte copy, `controller/vapula/run_ticket.py` (its deploy ships no `runner/`), and `controller/tests/test_compute_router.py` fails when the two differ |
+| `vapula_runner/control.py` | the control loop: registers with the controller, heartbeats, stops runs on its word, reports results |
 | `vapula_runner/__main__.py` | the daemon |
 | `images/` | the run images |
 
-Not here yet: registering with the controller, heartbeats, result reports,
-warm slots, pruning and the crash sweeper, the install script and the
-firewall rule for the run network. Until the router exists, whoever holds
-the runner's secret signs its own tickets.
+Not here yet: warm slots, pruning and the crash sweeper, the install script
+and the firewall rule for the run network.
+
+Tickets are signed by the controller, which holds each runner's secret
+(`compute.runners`). A client machine holds a job API token and no runner's
+secret: `vapula run` asks the controller for a host and is given a ticket.
 
 ## Requirements
 
@@ -39,12 +42,15 @@ python3 -m vapula_runner --config /etc/vapula-runner/config.json
 Run it from this directory, or with this directory on `PYTHONPATH`, as the
 user that owns the work root and may use Docker. It logs to standard error.
 On SIGTERM or SIGINT it stops listening, cancels every run and waits for
-each to remove its container and directory before it exits.
+each to remove its container and directory; then, if it has a controller,
+it reports those runs' results for at most 5 seconds, and exits.
 
 ## Configuration file
 
-A JSON object. The file holds the ticket secret, so the daemon refuses to
-read it unless only its owner can (`chmod 600`). Unknown keys are refused.
+A JSON object. The file holds the ticket secret and the runner token, so
+the daemon refuses to read it unless only its owner can (`chmod 600`).
+Unknown keys are refused. Neither secret is taken from the command line or
+the environment, and neither is ever logged.
 
 ```json
 {
@@ -97,6 +103,105 @@ are open to change once step 1 has been measured.
 | `keepalive` | 20 | Seconds of silence before a keep-alive frame. |
 | `ticket_max_lifetime` | 600 | A ticket that expires further ahead than this many seconds is refused. |
 | `retain_seconds` | 900 | How long a finished run's state and unfetched outputs are kept. |
+| `controller_url` | none | The controller's address, `http://HOST:PORT` (`https` works too; a path prefix is kept). With it the runner joins the pool (below). A URL with a user name, password, query or fragment is refused. Goes with `runner_token`: one without the other is refused. |
+| `runner_token` | none | This runner's token, `vaprun_...`, as printed once by `python3 -m vapula.apitoken --runner NAME` on the controller. |
+| `labels` | none | What this host offers, such as `["linux", "python", "dotnet8"]`: at most 32 names of lower-case letters, digits, `_`, `.` and `-`. A run goes only to a host that has every label it requires. |
+| `controller_timeout` | 5 | Seconds, in all, one call to the controller may take. |
+
+## In the pool, or standing alone
+
+Without `controller_url` the runner stands alone, exactly as before: it
+serves its data port to whoever holds a valid ticket and calls nobody.
+
+With `controller_url` and `runner_token` it also runs a control loop, in one
+thread of its own, against the controller's `/api/v1/compute` routes
+(`controller/docs/job-api.md`, "Compute offload"):
+
+- At start it registers: its labels, its cores (`max_cpus`, or every core),
+  its memory, its version and the address of its data port
+  (`http://<host>:<port>`). The controller knows the runner by its token.
+- Every 5 seconds (the controller's answer to registering may say 1 to 15)
+  it sends a heartbeat: the CPU pressure of the host (`some avg10` of
+  `/proc/pressure/cpu`, or null where the kernel has none) and the ids of
+  its runs. A run is listed from its accepted upload until its result has
+  been reported.
+- The heartbeat's answer lists runs to stop. Each is cancelled as
+  `POST .../cancel` cancels it. An id the runner does not know, or of a run
+  that has ended, is ignored.
+- A heartbeat answered 409 means the controller has forgotten the runner (it
+  restarted): the runner registers again and carries on.
+- When a run ends, its result is reported: `finished` with the exit status,
+  `cancelled`, or `failed` with a reason (a run that reached its time limit
+  is `failed`, "the run reached its time limit of N seconds"). The report is
+  repeated until the controller answers 200. A 400 or 404 means the
+  controller will never take it, and it is dropped with a warning.
+
+The loop cannot hold up or end a run. Runs hand their results to it in
+memory and never wait for it. Every call has a deadline
+(`controller_timeout`), no redirect is followed, and the token goes only to
+the configured address. While the controller is down, slow or answering
+nonsense, runs start, run and finish as they do alone; the loop tries again
+after 5, 10, then 15 seconds, and up to 256 unreported results wait in
+memory for as long as the process lives (past that the oldest is dropped,
+with a warning).
+
+Unreported results do not survive the runner itself: if the daemon is
+killed, or the controller does not answer within the 5 seconds a clean
+shutdown allows, they are lost. The controller then ends those runs by its
+own rules: "runner lost" when no heartbeat comes for 30 seconds, or "runner
+does not have the run" when the restarted runner's heartbeats no longer
+list them.
+
+### Adding a host to the pool
+
+Three things, and no code. `NAME` is the host's name in the pool (lower-case
+letters, digits and `-`).
+
+1. On the controller's machine, mint the runner's token and ticket secret:
+   `python3 -m vapula.apitoken --runner NAME`. It prints both once and writes
+   the host's entry into the controller's `config.json`. Run again it
+   replaces both, so the host then needs the new pair.
+2. The controller's `config.json` then holds, under `compute`, one entry per
+   host; set `enabled`, and `images`, the allowlist a request's image must be
+   on, and restart the controller:
+
+   ```json
+   "compute": {
+     "enabled": true,
+     "images": ["<REGISTRY>/run-python:latest"],
+     "runners": [
+       {"name": "mlbox",    "token_sha256": "<SHA-256 OF MLBOX'S TOKEN>",    "ticket_secret": "<MLBOX'S TICKET SECRET>"},
+       {"name": "mediahost", "token_sha256": "<SHA-256 OF mediahost'S TOKEN>", "ticket_secret": "<mediahost'S TICKET SECRET>"}
+     ]
+   }
+   ```
+
+3. On the host, the runner's configuration file (mode 600), then start the
+   daemon:
+
+   ```json
+   {
+     "host": "<THIS HOST'S LAN ADDRESS>",
+     "port": 8787,
+     "work_root": "/var/lib/vapula-runner",
+     "ticket_secret": "<THIS HOST'S TICKET SECRET, AS IN compute.runners>",
+     "images": ["<REGISTRY>/run-python:latest"],
+     "default_image": "<REGISTRY>/run-python:latest",
+     "max_cpus": 8,
+     "labels": ["linux", "python"],
+     "controller_url": "http://<CONTROLLER'S LAN ADDRESS>:8800",
+     "runner_token": "<THIS HOST'S RUNNER TOKEN, vaprun_...>"
+   }
+   ```
+
+The controller counts cores, so `max_cpus` is the number of cores the host
+gives to the pool. `vapula run` asks for 4 when nothing says otherwise, and
+a host whose `max_cpus` is below a request's `cpus` refuses it. The data
+port must be reachable from the client machines, and the controller from the
+host. A client needs a job API token with `may_run_compute`
+(`python3 -m vapula.apitoken NAME --may-run-compute`), in `VAPULA_TOKEN` or
+`~/.config/vapula/token`, and `VAPULA_URL` if the controller is not at the
+default address; that is all of its configuration.
 
 ## Tickets
 
@@ -146,7 +251,7 @@ client, expires, request=None)` with `request` the bytes that will be sent,
 the standard library and nothing else from the runner, and works on Python
 3.9, so the controller carries the file as it is (`controller/vapula/run_ticket.py`:
 change one, copy it over the other). `bin/vapula` does not
-import it and repeats `sign` and `canonical_request`;
+import it and repeats `canonical_request` only (it signs nothing);
 `controller/tests/test_vapula_run.py` holds the two to the same bytes.
 Signers should give a ticket `ticket.DEFAULT_LIFETIME` (300 seconds).
 
@@ -474,3 +579,7 @@ cd runner && python -m pytest tests -q -p no:cacheprovider
 The unit tests use a stand-in `docker` and listen on 127.0.0.1 only. The
 tests named `test_real_*` start containers from `run-python:local` (or
 `$RUNNER_TEST_IMAGE`) and skip when that image is not present.
+`tests/test_control.py` is the control loop, against a scripted controller
+with a clock the tests move. The whole path, client to router to runner and
+the result back on the router, is `controller/tests/test_compute_end_to_end.py`:
+it needs the controller, so it lives with the controller's tests.
