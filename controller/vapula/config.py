@@ -47,6 +47,12 @@ TEAM_LIMITS = {"pieces": 12, "lead_runs": 25, "invalid_batches": 2, "review_roun
 MAX_MESSAGE_CHARS = 16000
 TEAM_ALIASES = {"budget": "worker_budget"}  # the old name of a key, still accepted
 MAX_OPEN_JOBS = 10  # a client's default cap on jobs that are not done
+# Compute offload (docs/compute-offload.md; experimental, off unless compute.enabled). A client's
+# default caps: runs queued or running at once, cores one run may ask for, runs created per hour.
+MAX_COMPUTE_RUNS = 2
+MAX_COMPUTE_CORES = 8
+MAX_COMPUTE_RUNS_PER_HOUR = 60
+RUNNER_TOKEN_PREFIX = "vaprun_"  # a pool host's runner token; never an API client's
 COORD_SCOPES = {"register", "discover", "message", "message:any-repo", "beads:claim", "delegate:offer",
                 "delegate:accept", "spawn:request"}
 # message:any-repo marks a principal as one of the owner's own runtimes: its sessions may mail, and be
@@ -112,6 +118,14 @@ class ApiClient:
     # May start projects from a repository's epics and read their progress through the job MCP
     # (vap-uxa7): it writes agent: labels on the shared beads server. Off unless the owner grants it.
     may_hand_off_projects: bool = False
+    # May run commands on pool hosts (compute offload, vap-oq6f): arbitrary code on those hosts.
+    # Off unless the owner grants it, and nothing while compute.enabled is false. The caps bound
+    # what a leaked or looping token can start: runs queued or running at once, cores one run may
+    # ask for, runs created in any hour.
+    may_run_compute: bool = False
+    max_compute_runs: int = MAX_COMPUTE_RUNS
+    max_compute_cores: int = MAX_COMPUTE_CORES
+    max_compute_runs_per_hour: int = MAX_COMPUTE_RUNS_PER_HOUR
 
     def may_use_repo(self, repo):
         return any(fnmatchcase(repo, pattern) for pattern in self.repos)
@@ -171,6 +185,34 @@ class CoordinationConfig:
 
 
 @dataclass(frozen=True)
+class ComputeRunner:
+    """A pool host's runner daemon. Its token is its own type: it is looked up only here, so it
+    opens the runner routes (register, heartbeat, report a result) and nothing else. Config.api_client
+    never returns it, so it cannot submit jobs or runs. *name* is the host name it registers as."""
+    name: str
+    token_sha256: str
+
+
+@dataclass(frozen=True)
+class ComputeConfig:
+    """Compute offload (docs/compute-offload.md). Experimental: while enabled is false no compute
+    route, MCP tool or table exists, and no runner token is accepted."""
+    enabled: bool = False
+    runners: tuple[ComputeRunner, ...] = ()
+
+    def runner(self, token):
+        """The runner holding bearer *token*, or None; always None while compute is off."""
+        if not self.enabled or not isinstance(token, str) or not token:
+            return None
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        found = None
+        for runner in self.runners:
+            if hmac.compare_digest(digest, runner.token_sha256):
+                found = runner
+        return found
+
+
+@dataclass(frozen=True)
 class Config:
     contacts: tuple[Contact, ...]
     repos: tuple[str, ...]
@@ -183,6 +225,11 @@ class Config:
     # Browser origins besides public_url's that /mcp accepts (vapula.mcp); requests without one always pass.
     mcp_origins: tuple[str, ...] = ()
     coordination: CoordinationConfig = field(default_factory=CoordinationConfig)
+    compute: ComputeConfig = field(default_factory=ComputeConfig)
+
+    def may_run_compute(self, client):
+        """Whether *client* may use the compute routes: the feature is on and it holds the scope."""
+        return self.compute.enabled and client is not None and client.may_run_compute
 
     def limit(self, name):
         return dict(self.team_limits).get(name, TEAM_LIMITS[name])
@@ -283,8 +330,43 @@ def _api_client(raw, contact_ids) -> ApiClient:
     cap = raw.get("max_open_jobs", MAX_OPEN_JOBS)
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
         raise ConfigError(f"api client {name}: max_open_jobs must be a positive integer")
+    may_compute = raw.get("may_run_compute", False)
+    if not isinstance(may_compute, bool):
+        raise ConfigError(f"api client {name}: may_run_compute must be true or false")
+    compute_caps = []
+    for key, default in (("max_compute_runs", MAX_COMPUTE_RUNS), ("max_compute_cores", MAX_COMPUTE_CORES),
+                         ("max_compute_runs_per_hour", MAX_COMPUTE_RUNS_PER_HOUR)):
+        value = raw.get(key, default)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ConfigError(f"api client {name}: {key} must be a positive integer")
+        compute_caps.append(value)
     return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap, may_merge,
-                     may_pass_gate, may_report, may_goal, may_hand_off)
+                     may_pass_gate, may_report, may_goal, may_hand_off, may_compute, *compute_caps)
+
+
+def _compute(raw) -> ComputeConfig:
+    if not isinstance(raw, dict) or set(raw) - {"enabled", "runners"}:
+        raise ConfigError("compute must contain only enabled and runners")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError("compute.enabled must be true or false")
+    raw_runners = raw.get("runners", [])
+    if not isinstance(raw_runners, list):
+        raise ConfigError("compute.runners must be a list")
+    runners = []
+    for entry in raw_runners:
+        if not isinstance(entry, dict) or set(entry) - {"name", "token_sha256"}:
+            raise ConfigError("compute runner must have only name and token_sha256")
+        name, digest = entry.get("name"), entry.get("token_sha256")
+        if not isinstance(name, str) or not CLIENT_NAME.fullmatch(name):
+            raise ConfigError("compute runner name must be 1-40 lowercase letters, numbers or hyphens")
+        if not isinstance(digest, str) or not SHA256_HEX.fullmatch(digest):
+            raise ConfigError(f"compute runner {name}: token_sha256 missing; "
+                              f"run: python3 -m vapula.apitoken --runner {name}")
+        runners.append(ComputeRunner(name, digest))
+    if len({r.name for r in runners}) != len(runners) or len({r.token_sha256 for r in runners}) != len(runners):
+        raise ConfigError("duplicate compute runner or token")
+    return ComputeConfig(enabled, tuple(runners))
 
 
 def _coordination(raw) -> CoordinationConfig:
@@ -400,8 +482,13 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
     coordination = _coordination(raw.get("coordination", {}))
     if {p.token_sha256 for p in coordination.principals} & {c.token_sha256 for c in clients}:
         raise ConfigError("a coordination principal and API client share a token")
+    compute = _compute(raw.get("compute", {}))
+    # A runner token must stay a runner token only: shared with a client it could submit jobs and runs.
+    if {r.token_sha256 for r in compute.runners} & ({c.token_sha256 for c in clients}
+                                                    | {p.token_sha256 for p in coordination.principals}):
+        raise ConfigError("a compute runner shares a token with an API client or coordination principal")
     return Config(contacts, tuple(repos), stored, workers, org, clients, public_url.rstrip("/"),
-                  tuple(team.items()), tuple(origin(o) for o in origins), coordination)
+                  tuple(team.items()), tuple(origin(o) for o in origins), coordination, compute)
 
 
 def origin(url):
@@ -419,6 +506,12 @@ def origin(url):
 def new_token() -> tuple[str, str]:
     """A fresh bearer token and the SHA-256 hex that is all the config keeps of it."""
     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    return token, hashlib.sha256(token.encode()).hexdigest()
+
+
+def new_runner_token() -> tuple[str, str]:
+    """A fresh runner token and its SHA-256 hex; the prefix tells it from a client's at a glance."""
+    token = RUNNER_TOKEN_PREFIX + secrets.token_urlsafe(32)
     return token, hashlib.sha256(token.encode()).hexdigest()
 
 

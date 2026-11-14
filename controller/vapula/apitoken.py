@@ -12,6 +12,11 @@ token (deploy runs it for ~/agent-fleet/vapula-token) without rotating anything.
 
 --grant-project-handoff NAME sets may_hand_off_projects on that existing client, also
 without rotating anything: its job MCP may then start projects (handoff_project).
+
+--runner NAME mints (or, run again, replaces) the token of the compute runner on pool
+host NAME; with --revoke it removes it. A runner token is its own type: it can only
+register its host, heartbeat and report results, never submit jobs or runs. It does
+nothing until config.json has "compute": {"enabled": true} (experimental).
 """
 
 from __future__ import annotations
@@ -78,6 +83,42 @@ def grant_project_handoff(name, path):
     return f"granted may_hand_off_projects to api client {name}; restart vapula.service to apply"
 
 
+def runner_token(name, path, *, revoke=False):
+    """Mint, replace or revoke the compute runner token for pool host *name*; return what to print."""
+    if not config.CLIENT_NAME.match(name):
+        raise SystemExit("runner name must be 1-40 of a-z, 0-9 and -")
+    path = Path(path)
+    data = json.loads(path.read_text())
+    runners = data.setdefault("compute", {}).setdefault("runners", [])
+    entry = next((r for r in runners if isinstance(r, dict) and r.get("name") == name), None)
+    if revoke:
+        if entry is None:
+            raise SystemExit(f"no compute runner {name}; nothing changed")
+        runners.remove(entry)
+        _save(path, data)
+        return f"revoked compute runner {name} in {path}; restart vapula.service to apply"
+    if entry is None:
+        entry = {"name": name}
+        runners.append(entry)
+    token, entry["token_sha256"] = config.new_runner_token()
+    _checked_save(path, data)
+    return (f"updated compute runner {name} in {path}; restart vapula.service to apply\n"
+            "runner token (shown once; for the runner on that host only):\n" + token)
+
+
+def _checked_save(path, data):
+    """Write *data* only if config.load accepts it: a bad entry must not lock the service out."""
+    probe = path.with_name(f".{path.name}.check")
+    try:
+        _save(probe, data)
+        config.load(probe, agent_ids=_agent_ids())
+    except (config.ConfigError, fleet_settings.SettingsError) as exc:
+        raise SystemExit(f"refused, nothing changed: {exc}") from None
+    finally:
+        probe.unlink(missing_ok=True)
+    _save(path, data)
+
+
 def _agent_ids():
     """The settings' agent ids once the settings file exists; None (config.json contacts) before."""
     if not fleet_settings.default_path().exists():
@@ -107,6 +148,17 @@ def main(argv=None, path=None) -> None:
                              "cap (default off)")
     parser.add_argument("--may-hand-off-projects", action=argparse.BooleanOptionalAction, default=None,
                         help="its job MCP may start projects from a repository's epics (default off)")
+    parser.add_argument("--may-run-compute", action=argparse.BooleanOptionalAction, default=None,
+                        help="may run commands on pool hosts (experimental compute offload; default off)")
+    parser.add_argument("--max-compute-runs", type=int, default=None,
+                        help=f"compute runs it may have queued or running at once (default {config.MAX_COMPUTE_RUNS})")
+    parser.add_argument("--max-compute-cores", type=int, default=None,
+                        help=f"cores one compute run may ask for (default {config.MAX_COMPUTE_CORES})")
+    parser.add_argument("--max-compute-runs-per-hour", type=int, default=None,
+                        help=f"compute runs it may create per hour (default {config.MAX_COMPUTE_RUNS_PER_HOUR})")
+    parser.add_argument("--runner", metavar="NAME", default=None,
+                        help="mint the compute runner token for pool host NAME instead of a client's "
+                             "(--revoke removes it)")
     parser.add_argument("--callback-host", action="append", default=None,
                         help="host or host:port callbacks may go to (repeatable; none: no callbacks)")
     parser.add_argument("--max-open-jobs", type=int, default=None,
@@ -119,6 +171,11 @@ def main(argv=None, path=None) -> None:
         return
     if args.grant_project_handoff:
         print(grant_project_handoff(args.grant_project_handoff, path or config.default_path()))
+        return
+    if args.runner:
+        if args.name:
+            parser.error("--runner takes the host name itself; give no client name")
+        print(runner_token(args.runner, path or config.default_path(), revoke=args.revoke))
         return
     if not args.name:
         parser.error("a client name is required")
@@ -146,6 +203,10 @@ def main(argv=None, path=None) -> None:
                        ("may_report_outcomes", args.may_report_outcomes),
                        ("may_submit_goal_jobs", args.may_submit_goal_jobs),
                        ("may_hand_off_projects", args.may_hand_off_projects),
+                       ("may_run_compute", args.may_run_compute),
+                       ("max_compute_runs", args.max_compute_runs),
+                       ("max_compute_cores", args.max_compute_cores),
+                       ("max_compute_runs_per_hour", args.max_compute_runs_per_hour),
                        ("callback_hosts", args.callback_host),
                        ("max_open_jobs", args.max_open_jobs)):
         if value is not None:
@@ -158,20 +219,13 @@ def main(argv=None, path=None) -> None:
     entry.setdefault("may_report_outcomes", False)
     entry.setdefault("may_submit_goal_jobs", False)
     entry.setdefault("may_hand_off_projects", False)
+    entry.setdefault("may_run_compute", False)
     token, entry["token_sha256"] = config.new_token()
     secret = None
     if args.rotate_secret or not entry.get("callback_secret"):
         secret = entry["callback_secret"] = config.new_callback_secret()
     # Validate the result before writing: a bad scope must not lock the service out.
-    probe = path.with_name(f".{path.name}.check")
-    try:
-        _save(probe, data)
-        config.load(probe, agent_ids=_agent_ids())
-    except (config.ConfigError, fleet_settings.SettingsError) as exc:
-        raise SystemExit(f"refused, nothing changed: {exc}") from None
-    finally:
-        probe.unlink(missing_ok=True)
-    _save(path, data)
+    _checked_save(path, data)
     print(f"updated {args.name} in {path}; restart vapula.service to apply")
     if secret:
         print("callback secret (shown once; verifies X-Vapula-Signature-256):")
