@@ -738,6 +738,29 @@ quotes the worker's final message. Where the two sides contradict each other
 (both created the same file with different behavior), the worker is told the
 base wins and the pull request's additions are refitted onto it.
 
+#### A repo bead rebuilt after its conflict repairs fail
+
+When a repo bead's pull request (branch `bead/<id>`) still conflicts after its
+two conflict repairs, or the second repair leaves no usable resolution, the
+bead does not go to a human yet. The scan comments on the pull request, closes
+it unmerged, notes that on the server bead, and queues the bead again from
+nothing: a new worker starts from the integration branch as it is now and is
+told that an earlier attempt was discarded and to build on what is there. The
+new candidate replaces the old `bead/<id>` branch and gets a new pull request.
+
+This happens once per bead. The mirror records it as `conflict_rebuild`
+(`closing` until the pull request is closed, then `yes`) and
+`conflict_rebuild_pr` (the pull request the fleet closed, which is never read
+as a human's close). If the rebuilt work conflicts again and its repairs fail
+too, the bead is handed back as before, and the reason says it was already
+rebuilt once. Removing `human` and `fleet:failed` after that makes one rebuild
+available again.
+
+Not rebuilt, and handed back as before: issue-sourced and maintenance pull
+requests, a pull request that carries a commit someone else pushed
+(`outside_head`), and a conflict resolution that fails verification (see the
+next section: that pull request stays open for `fleet:adopt-head`).
+
 #### A repo bead given up after a failed conflict resolution
 
 When a conflict worker's resolution fails verification on a repo bead, the
