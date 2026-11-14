@@ -133,6 +133,7 @@ def test_create_argv_is_the_whole_boundary(fake):
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", "256", "--memory", "12g", "--cpus", "8",
         "--ulimit", "core=0",
+        "--log-driver", "none",
         "--tmpfs", f"/home/worker:{HOME_TMPFS}",
         "--mount", f"type=bind,src={fake.workspace},dst=/workspace",
         "--workdir", "/workspace/src",
@@ -173,16 +174,16 @@ def test_the_container_group_defaults_to_the_runners_own(fake):
 
 def test_helper_argvs(fake):
     spec = fake.spec()
-    assert ex.volume_init_argv(spec, "vrun-cache-pip", "vrun-r1-init0") == [
-        "run", "--rm", "--name", "vrun-r1-init0", *labels("helper"),
+    assert ex.volume_init_argv(spec, "vrun-cache-pip", "vrun-r1_init0") == [
+        "run", "--rm", "--name", "vrun-r1_init0", *labels("helper"),
         "--network", "none", "--user", "0:0",
         "--cap-drop", "ALL", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges",
         "--pids-limit", "64", "--memory", "256m", "--cpus", "1",
         "--mount", "type=volume,src=vrun-cache-pip,dst=/cache",
         "--entrypoint", "chown", "run-python:local", "10001:10001", "/cache",
     ]
-    assert ex.workspace_clean_argv(spec, "vrun-r1-clean") == [
-        "run", "--rm", "--name", "vrun-r1-clean", *labels("helper"),
+    assert ex.workspace_clean_argv(spec, "vrun-r1_clean") == [
+        "run", "--rm", "--name", "vrun-r1_clean", *labels("helper"),
         "--network", "none", "--user", "10001:1000",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", "64", "--memory", "256m", "--cpus", "1",
@@ -264,10 +265,10 @@ def test_a_run_yields_output_returns_the_status_and_removes_everything(fake, mon
     assert fake.verbs() == ["volume inspect", "volume create", "run", "create", "start", "rm", "ps", "rm", "ps"]
     assert calls[1] == ["volume", "create", "--label", "vapula.runner=1",
                         "--label", "vapula.runner.kind=cache", "vrun-cache-pip"]
-    assert calls[2] == ex.volume_init_argv(spec, "vrun-cache-pip", "vrun-r1-init0")
+    assert calls[2] == ex.volume_init_argv(spec, "vrun-cache-pip", "vrun-r1_init0")
     assert calls[3] == expected_create
     assert calls[4] == ["start", "--attach", "vrun-r1"]
-    assert ["rm", "--force", "vrun-r1"] in calls and ["rm", "--force", "vrun-r1-init0"] in calls
+    assert ["rm", "--force", "vrun-r1"] in calls and ["rm", "--force", "vrun-r1_init0"] in calls
     assert fake.left_behind() == []
     assert run.cleanup_errors == []
     run.close()     # a second close does nothing
@@ -422,6 +423,76 @@ def test_the_run_directory_is_labelled_and_the_workspace_is_made_group_writable(
 
 
 # --- real containers ---------------------------------------------------------
+
+def test_a_helper_never_has_the_name_of_another_runs_container(fake, monkeypatch):
+    """Run "r1" must not remove the container of run "r1-init0" or "r1-clean"."""
+    others = [ex.container_name("r1-init0"), ex.container_name("r1-clean")]
+    for name in others:
+        (fake.state / f"container-{name}").touch()      # two other runs, running
+    cache = ex.CacheVolume("vrun-cache-pip", "/home/worker/.cache/pip")
+    with ex.Run(fake.spec(caches=[cache]), docker=fake.docker) as run:
+        assert b"".join(run.output()) == b"out\nerr\n"
+        cleaner = run._helper("clean")
+    named = [call[-1] for call in fake.calls() if call[0] == "rm"]
+    assert cleaner in named and "vrun-r1_init0" in named
+    assert not set(named) & set(others)
+    for name in named:
+        assert name == "vrun-r1" or not ex._RUN_ID.fullmatch(name[len(ex.NAME_PREFIX):]), name
+    assert sorted(path.name for path in fake.state.glob("container-*")) == sorted(f"container-{name}" for name in others)
+    for name in others:
+        (fake.state / f"container-{name}").unlink()
+
+
+def _deep_tree(top: Path, depth: int) -> None:
+    handle = os.open(top, os.O_RDONLY)
+    for _ in range(depth):
+        os.mkdir("d", dir_fd=handle)
+        below = os.open("d", os.O_RDONLY, dir_fd=handle)
+        os.close(handle)
+        handle = below
+    os.close(handle)
+
+
+def _remove_deep_tree(top: Path, depth: int) -> None:
+    for level in range(depth, 0, -1):
+        os.rmdir(str(top) + "/d" * level)
+
+
+def test_reopening_a_very_deep_tree_does_not_recurse(tmp_path):
+    _deep_tree(tmp_path, 1500)
+    os.chmod(str(tmp_path) + "/d" * 3, 0o500)
+    try:
+        ex._own_tree(tmp_path)
+        assert os.stat(str(tmp_path) + "/d" * 3).st_mode & 0o700 == 0o700
+    finally:
+        _remove_deep_tree(tmp_path, 1500)
+
+
+def test_a_very_deep_tree_never_ends_the_cleanup_with_anything_but_a_cleanup_error(fake, monkeypatch):
+    _deep_tree(fake.workspace, 1500)
+    run = ex.Run(fake.spec(), docker=fake.docker)
+    try:
+        run.close()
+    except ex.CleanupError as error:        # where rmtree cannot go that deep; said, not hidden
+        assert "could not be removed" in str(error)
+        _remove_deep_tree(fake.workspace, 1500)
+        ex._remove_tree(fake.work_root / "vrun-r1")
+    assert not (fake.work_root / "vrun-r1").exists()
+
+
+def test_nothing_is_changed_by_path_while_a_container_could_not_be_removed(fake, monkeypatch):
+    walked = []
+    monkeypatch.setattr(ex, "_own_tree", lambda path: walked.append(path))
+    monkeypatch.setattr(ex.Run, "_remove_container", lambda run, name: f"container {name} could not be removed")
+    monkeypatch.setenv("FAKE_DOCKER_MODE", "exit:0")
+    run = ex.Run(fake.spec(), docker=fake.docker)
+    assert b"".join(run.output()) == b"out\nerr\n"
+    with pytest.raises(ex.CleanupError, match="could not be removed"):
+        run.close()
+    assert walked == []
+    monkeypatch.undo()
+    assert ex.Run(fake.spec(), docker=fake.docker).close() is None      # and with it gone, the walk happens
+
 
 IMAGE = os.environ.get("RUNNER_TEST_IMAGE", "run-python:local")
 TEST_LABEL = "vapula.runner.run"

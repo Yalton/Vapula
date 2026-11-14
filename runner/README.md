@@ -24,7 +24,11 @@ the runner's secret signs its own tickets.
 - Python with tarfile extraction filters and nothing else: **3.12 or later,
   or a patched older release (3.11.4, 3.10.12, 3.9.17 or later)**. The
   daemon refuses to start on a Python without them. Tested on 3.9.25,
-  3.12.13 and 3.14.8.
+  3.12.13 and 3.14.8. The older releases stay supported: their directory
+  walks recurse, so a run that leaves a tree more than about a thousand
+  directories deep has its outputs reported as not packed (never a crash),
+  and its directory is emptied by the clean-up helper container instead of
+  by the daemon.
 
 ## Running it
 
@@ -73,6 +77,7 @@ are open to change once step 1 has been measured.
 | `docker_network` | `bridge` | The Docker network a run with network access is attached to. `host` is refused. The firewall rule of the spec's "Network" section belongs to this network and is not installed by this step. |
 | `max_runs` | 2 | Runs at once, counted from the accepted upload until the run's directory is gone. |
 | `max_connections` | 32 | Connections at once; one more is closed at once. Must be above `max_runs`. |
+| `max_connections_per_address` | 8 (mine) | Connections at once from one source address; one more is closed at once. At most `max_connections`. Machines behind one address translation share it. |
 | `default_cpus` | 4 (spec) | Cores for a request that names none. |
 | `max_cpus` | every core | The most a request may ask for. |
 | `default_memory`, `max_memory` | `8g`, `8g` | Memory limit for a run, and the most a request may ask for (a number with `b`, `k`, `m` or `g`). |
@@ -81,13 +86,14 @@ are open to change once step 1 has been measured.
 | `pids_limit` | 256 | Process limit of a run's container. |
 | `max_snapshot_bytes` | 1073741824 (spec: the client's 1 GB) | Largest snapshot, compressed. |
 | `max_unpacked_bytes` | 8589934592 | Largest snapshot, unpacked. |
-| `max_members` | 200000 | Most files, directories and links in a snapshot. |
+| `max_members` | 200000 | Most files, directories and links in a snapshot. A directory that a member's path implies counts, whether or not the tar lists it. |
 | `max_outputs_bytes` | 1073741824 | Most bytes of declared outputs of one run. |
 | `max_caches` | 8 | Most cache volumes one request may name. |
 | `header_timeout` | 10 | Seconds for a request's first line and headers, in all. |
 | `body_idle_timeout` | 30 | Seconds an upload may send nothing. |
 | `upload_timeout` | 900 | Seconds for a whole upload. |
 | `send_timeout` | 60 | Seconds a write to a client may block before the client counts as gone. |
+| `outputs_timeout` | 900 (mine) | Seconds for a whole download of a run's outputs. A download cut off by it leaves the outputs in place for another try. |
 | `keepalive` | 20 | Seconds of silence before a keep-alive frame. |
 | `ticket_max_lifetime` | 600 | A ticket that expires further ahead than this many seconds is refused. |
 | `retain_seconds` | 900 | How long a finished run's state and unfetched outputs are kept. |
@@ -184,7 +190,10 @@ Answers before the run starts:
 
 A refusal sent while the client is still uploading may reach it as a reset
 connection instead; the runner reads up to 16 MB of the rest to make that
-unlikely for small snapshots.
+unlikely for small snapshots. For a 401 or a 404 it reads only what
+arrives within a quarter of a second, so that a sender without a ticket
+cannot hold a connection: a client that gets a reset on an upload should
+check its ticket and run id before trying again.
 
 Attached (the default): status 200, `Content-Type:
 application/vnd.vapula.run-stream`, and a body of frames until the
@@ -213,8 +222,10 @@ Its JSON:
 - `outputs`: `null` when the request declared none or the run was
   cancelled. `skipped` lists paths that matched but were not packed, with
   the reason (at most 50).
-- `clean`: false when something the run created could not be removed; the
-  runner's log says what.
+- `clean`: false when something the run created could not be removed, or
+  the clean-up itself failed; the runner's log says what.
+- `error`, on a runner failure, says which step failed. Docker's own
+  message, which can name paths on the host, is in the runner's log only.
 - An `E` frame has `"state": "failed"`, `"code": 70`, `"exit_status":
   null` and the reason in `error`.
 
@@ -277,6 +288,10 @@ Accepted: regular files, directories, symbolic links and hard links.
 The whole snapshot is refused, and what was unpacked is deleted, for:
 
 - an absolute path, or one with `..` in it;
+- a path or link target longer than 3072 bytes or more than 200
+  directories deep;
+- a pax global extended header (`tarfile` and GNU tar write none unless
+  asked to);
 - a symbolic link whose target is absolute or leads outside the tree; every
   link is resolved again when the tree is complete, so a chain of links
   cannot lead out either;
@@ -287,8 +302,10 @@ The whole snapshot is refused, and what was unpacked is deleted, for:
   over something already unpacked;
 - more than `max_members` members, more than `max_unpacked_bytes` of file
   content, a compressed stream that inflates beyond that (a decompression
-  bomb), an extended header over 1 MB, a truncated stream, a bad checksum,
-  or data after the end.
+  bomb), an extended header over 1 MB or extended headers of more than
+  4 MB together, a truncated stream, a bad checksum, or data after the end.
+
+A path in a refusal or a log line is cut to 120 characters.
 
 Setuid, setgid and sticky bits and write permission for group and others
 are cleared; directory modes are not taken from the tar. The standard
@@ -342,8 +359,14 @@ trusted.
 - `<work_root>/outputs/<run id>.tar.gz`: a finished run's packed outputs,
   until fetched, forgotten (`retain_seconds`) or the daemon stops or starts.
 - `<work_root>/started.log`: run ids whose ticket has not yet expired.
-- Containers and volumes labelled `vapula.runner=1` (see `execute.py`).
-  Only `vrun-cache-*` volumes outlive a run.
+- Containers and volumes labelled `vapula.runner=1` (see `execute.py`):
+  `vrun-<run id>` for the run and `vrun-<run id>_init<N>` and
+  `vrun-<run id>_clean` for its short-lived helpers (`_` cannot be in a
+  run id, so a helper never has another run's name). Only `vrun-cache-*`
+  volumes outlive a run.
+- No Docker log of a run's output: the container runs with
+  `--log-driver none`, and the output exists only in the stream to the
+  client.
 
 A crash can leave a run's directory or container behind; the sweeper that
 removes them at start-up is a later step.

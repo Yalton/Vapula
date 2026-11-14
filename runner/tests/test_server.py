@@ -225,6 +225,45 @@ def test_unpack_refuses_a_truncated_or_padded_or_wrong_stream(tmp_path):
     assert "cannot be unpacked" in refused(tmp_path, plain.getvalue())             # tar without gzip
 
 
+def test_unpack_refuses_a_path_that_is_too_deep_or_too_long_and_keeps_its_message_short(tmp_path):
+    deep = "/".join(["d"] * 1500) + "/f.txt"
+    reason = refused(tmp_path, snapshot(member(deep, b"x")))
+    assert "deeper than 200 directories" in reason and len(reason) < 400
+    assert list((tmp_path / "workspace").iterdir()) == []       # refused before a directory was made
+    reason = refused(tmp_path, snapshot(member("a/" + "n" * 250 + "/" + "m" * 250 + "/" * 0 + "x" * 3000, b"x")))
+    assert "longer than 3072 bytes" in reason and len(reason) < 400
+    reason = refused(tmp_path, snapshot(symlink("link", "/".join(["d"] * 300))))
+    assert "deeper than 200" in reason
+    unpack(tmp_path, snapshot(member("/".join(["d"] * 199) + "/f.txt", b"x")), max_members=300)
+    for bad in (member("../" + "e" * 2000, b"x"), member("t" * 2000, b"1"), symlink("l", "../" + "s" * 2000)):
+        assert len(refused(tmp_path, snapshot(member("t" * 2000, b"0"), bad))) < 400
+
+
+def test_unpack_counts_the_directories_a_path_implies_as_members(tmp_path):
+    # Forty members, each down a fresh chain of 150 directories: 6,040 things to create.
+    chains = snapshot(*[member(f"p{index}/" + "/".join(["d"] * 150) + "/f", b"x") for index in range(40)])
+    assert len(chains) < 20_000
+    assert "more than 1000 members" in refused(tmp_path, chains, max_members=1000)
+    made = sum(len(directories) + len(files) for _, directories, files in os.walk(tmp_path / "workspace"))
+    assert made <= 1000
+    workspace = unpack(tmp_path, snapshot(member("a/b/c/f1", b"x"), member("a/b/c/f2", b"x")), max_members=5)
+    assert (workspace / "a/b/c/f2").exists()
+    assert "more than 4 members" in refused(tmp_path, snapshot(member("a/b/c/f1", b"x"), member("a/b/c/f2", b"x")),
+                                            max_members=4)
+
+
+def test_unpack_refuses_global_headers_and_bounds_extended_headers_in_total(tmp_path):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": "x"}) as archive:
+        archive.addfile(*[(info, io.BytesIO(data)) for info, data in [member("a.txt", b"a")]][0])
+    assert "global extended header" in refused(tmp_path, raw.getvalue())
+    # Each header is under the limit for one; together they are not.
+    many = snapshot(*[member(f"f{index}", b"x", pax={"comment": "x" * 900_000}) for index in range(6)])
+    assert "extended headers in the snapshot are too large" in refused(tmp_path, many, max_unpacked_bytes=64 << 20)
+    unpack(tmp_path, snapshot(*[member(f"f{index}", b"x", pax={"comment": "x" * 900_000}) for index in range(4)]),
+           max_unpacked_bytes=64 << 20)
+
+
 # --- declared outputs --------------------------------------------------------
 
 @pytest.mark.parametrize("pattern, matches, misses", [
@@ -270,15 +309,18 @@ def test_pack_takes_matching_files_only_and_never_reads_through_a_link(tmp_path)
     os.symlink(tmp_path / "host-dir", workspace / "out/stolen-dir")
     os.symlink("/etc", workspace / "out/etc")
     os.mkfifo(workspace / "out/pipe")
-    (workspace / "out/locked.txt").write_text("x")
-    (workspace / "out/locked.txt").chmod(0)
-    (workspace / "out/closed").mkdir()
-    (workspace / "out/closed/in.txt").write_text("x")
-    (workspace / "out/closed").chmod(0)
+    unprivileged = os.getuid() != 0  # root (CI) reads through any mode, so nothing would be skipped
+    if unprivileged:
+        (workspace / "out/locked.txt").write_text("x")
+        (workspace / "out/locked.txt").chmod(0)
+        (workspace / "out/closed").mkdir()
+        (workspace / "out/closed/in.txt").write_text("x")
+        (workspace / "out/closed").chmod(0)
     try:
         packed = srv.pack_outputs(workspace, ["out/**"], tmp_path / "o.tar.gz", max_bytes=1 << 20)
     finally:
-        (workspace / "out/closed").chmod(0o700)
+        if unprivileged:
+            (workspace / "out/closed").chmod(0o700)
     found = names(tmp_path / "o.tar.gz")
     assert found == {"out/r.txt": (tarfile.REGTYPE, b"result"), "out/sub/deep.txt": (tarfile.REGTYPE, b"deep")}
     assert (packed.files, packed.error, packed.path) == (2, "", tmp_path / "o.tar.gz")
@@ -286,8 +328,8 @@ def test_pack_takes_matching_files_only_and_never_reads_through_a_link(tmp_path)
         assert archive.getmember("out/r.txt").mtime == pytest.approx(1_650_000_000.5, abs=1e-5)
     skipped = " | ".join(packed.skipped)
     assert "out/stolen.txt: is a link" in skipped and "out/pipe: not a regular file" in skipped
-    assert "directory cannot be read" in skipped
-    if os.getuid() != 0:
+    if unprivileged:
+        assert "directory cannot be read" in skipped
         assert "out/locked.txt: Permission denied" in skipped
     assert stat.S_IMODE((tmp_path / "o.tar.gz").stat().st_mode) == 0o600
 
@@ -298,6 +340,20 @@ def test_pack_refuses_outputs_over_the_limit_and_leaves_no_file(tmp_path):
     (workspace / "big.bin").write_bytes(b"x" * 5000)
     packed = srv.pack_outputs(workspace, ["*.bin"], tmp_path / "o.tar.gz", max_bytes=4000)
     assert packed.path is None and "larger than 4000 bytes" in packed.error
+    assert not (tmp_path / "o.tar.gz").exists()
+
+
+def test_pack_reports_a_tree_too_deep_to_walk_and_leaves_no_file(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "r.txt").write_text("r")
+
+    def too_deep(*args, **options):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(srv.os, "fwalk", too_deep)      # what older Pythons do on a deep tree
+    packed = srv.pack_outputs(workspace, ["**"], tmp_path / "o.tar.gz", max_bytes=1 << 20)
+    assert packed.path is None and "too deep" in packed.error and packed.files == 0
     assert not (tmp_path / "o.tar.gz").exists()
 
 
@@ -343,6 +399,9 @@ def test_the_configuration_file_is_read(tmp_path):
     (dict(max_runs=0), "max_runs"),
     (dict(max_runs=True), "max_runs"),
     (dict(max_runs=4, max_connections=4), "above max_runs"),
+    (dict(max_connections_per_address=0), "max_connections_per_address"),
+    (dict(max_connections_per_address=64), "at most max_connections"),
+    (dict(outputs_timeout=0), "outputs_timeout"),
     (dict(max_memory="lots"), "max_memory"),
     (dict(default_memory="16g"), "above max_memory"),
     (dict(docker_flags=["--privileged"]), "unknown keys: docker_flags"),
@@ -533,6 +592,7 @@ def test_the_container_gets_only_what_the_runner_allows(port, docker):
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", "256", "--memory", "2g", "--cpus", "8",
         "--ulimit", "core=0",
+        "--log-driver", "none",
         "--tmpfs", f"/home/worker:{HOME_TMPFS}",
         "--tmpfs", f"/home/worker/.nuget:{HOME_TMPFS}",
         "--mount", "type=volume,src=vrun-cache-nuget,dst=/home/worker/.nuget/packages",
@@ -819,6 +879,40 @@ def test_a_client_that_leaves_during_the_upload_leaves_nothing(port, docker):
     assert port.wait_gone("r1") and port.left_behind() == [] and docker.calls() == []
 
 
+def test_a_snapshot_that_is_too_deep_is_refused_and_frees_its_slot(make_port, docker):
+    port = make_port(max_runs=1)
+    for run_id in ("r1", "r2", "r3"):       # more of them than there are slots
+        status, data = port.run(run_id, data=snapshot(member("/".join(["d"] * 1500) + "/f.txt", b"x")))
+        assert status == 400 and "deeper than 200" in data["error"], data
+        assert port.service._active == 0 and port.service._records == {} and port.left_behind() == []
+    assert port.run("r4")[0] == 200
+
+
+def test_a_run_given_up_frees_its_slot_even_if_its_directory_cannot_be_removed(make_port, docker, monkeypatch):
+    port = make_port(max_runs=1)
+
+    def close(run):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ex.Run, "close", close)
+        for run_id in ("r1", "r2"):
+            status, data = port.run(run_id, data=snapshot(member("../evil", b"x")))
+            assert status == 400 and "leaves the tree" in data["error"]
+            assert port.service._active == 0 and port.service._records == {}
+    for run_id in ("r1", "r2"):             # what the broken clean-up left; the sweeper's in real life
+        shutil.rmtree(port.work_root / f"vrun-{run_id}")
+    assert port.run("r3")[0] == 200
+
+
+def test_a_request_nested_too_deep_to_parse_is_refused(port):
+    nested = base64.urlsafe_b64encode(b"[" * 20000 + b"]" * 20000).decode()
+    status, data = port.call("POST", "/v1/runs/r1", ticket=port.ticket("r1"), body=SMALL,
+                             headers={"Vapula-Run": nested})
+    assert status == 400 and "JSON object" in data["error"]
+    assert port.service._active == 0
+
+
 # - limits on runs and connections
 
 def test_runs_beyond_the_limit_are_refused_until_one_ends(make_port, docker):
@@ -834,7 +928,7 @@ def test_runs_beyond_the_limit_are_refused_until_one_ends(make_port, docker):
 
 
 def test_connections_beyond_the_limit_are_dropped_without_a_thread(make_port):
-    port = make_port(max_connections=2, max_runs=1, header_timeout=5)
+    port = make_port(max_connections=2, max_connections_per_address=2, max_runs=1, header_timeout=5)
     held = [socket.create_connection(("127.0.0.1", port.port), timeout=5) for _ in range(2)]
     try:
         time.sleep(0.2)
@@ -849,6 +943,35 @@ def test_connections_beyond_the_limit_are_dropped_without_a_thread(make_port):
         time.sleep(0.05)
     else:
         pytest.fail("the connection slots were not given back")
+
+
+def test_one_address_cannot_hold_every_connection(make_port):
+    port = make_port(max_connections=10, max_connections_per_address=2, header_timeout=5)
+    held = [socket.create_connection(("127.0.0.1", port.port), timeout=5) for _ in range(2)]
+    try:
+        time.sleep(0.2)
+        assert raw(port, b"GET /v1/runs/r1 HTTP/1.1\r\n\r\n") == b""          # the third from this address
+        # Another machine is still answered. 127.0.0.2 is this host too, with another source address.
+        with socket.create_connection(("127.0.0.1", port.port), timeout=5, source_address=("127.0.0.2", 0)) as other:
+            other.sendall(b"GET /v1/runs/r1 HTTP/1.1\r\n\r\n")
+            assert other.recv(65536).startswith(b"HTTP/1.1 401")
+    finally:
+        for connection in held:
+            connection.close()
+    deadline = time.monotonic() + 5
+    while port.server._per_address and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert port.server._per_address == {}
+
+
+def test_a_sender_without_a_ticket_is_answered_without_waiting_for_its_upload(port):
+    lines = ["POST /v1/runs/r1 HTTP/1.1", "Host: runner", "Authorization: Vapula-Ticket forged",
+             "Content-Length: 100000", "", ""]
+    started = time.monotonic()
+    assert raw(port, "\r\n".join(lines).encode()).startswith(b"HTTP/1.1 401")
+    lines[0] = "POST /v1/nowhere HTTP/1.1"
+    assert raw(port, "\r\n".join(lines).encode()).startswith(b"HTTP/1.1 404")
+    assert time.monotonic() - started < 1.5
 
 
 # - disconnects, detached runs, cancelling
@@ -938,13 +1061,16 @@ def test_stopping_the_daemon_cancels_its_runs_and_leaves_nothing(port, docker):
 
 # - runner failures and timeouts
 
-def test_a_runner_failure_is_an_error_frame_not_an_exit_status(port, docker):
+def test_a_runner_failure_is_an_error_frame_not_an_exit_status(port, docker, caplog):
     docker.mode("create-fails")
     status, data = port.run("r1", {"outputs": ["results/**"]})
     found = frames(data)
     assert status == 200 and [kind for kind, _ in found] == [b"E"]
     final = json.loads(found[0][1])
-    assert final["state"] == "failed" and final["code"] == 70 and "no such image" in final["error"]
+    assert final["state"] == "failed" and final["code"] == 70
+    # What failed, not Docker's own message, which can name paths on the host; that is in the log.
+    assert final["error"] == "cannot create the container (the image is not available on this host)"
+    assert "Error response from daemon: no such image" in caplog.text
     assert final["exit_status"] is None and final["clean"] is True
     assert port.left_behind() == [] and port.service._active == 0
 
@@ -956,6 +1082,19 @@ def test_a_timeout_is_reported_as_124_after_the_output(port, docker):
     final = json.loads(found[-1][1])
     assert found[-1][0] == b"X" and (final["exit_status"], final["outcome"]) == (124, "timeout")
     assert b"".join(payload for kind, payload in found if kind == b"O") == b"out\nerr\n"
+
+
+def test_a_directory_that_could_not_be_removed_is_never_reported_clean(port, docker, monkeypatch):
+    def too_deep(*args, **options):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ex.shutil, "rmtree", too_deep)      # older Pythons, on a tree a run left very deep
+        status, data = port.run("r1")
+    final = json.loads(frames(data)[-1][1])
+    assert (final["state"], final["exit_status"], final["clean"]) == ("finished", 0, False)
+    assert port.left_behind() != [] and port.service._active == 0
+    shutil.rmtree(port.work_root / "vrun-r1")
 
 
 # - outputs over the wire
@@ -976,6 +1115,28 @@ def test_declared_outputs_are_served_once_as_a_tar(port, docker):
     assert list(port.service.outputs_dir.iterdir()) == []
     assert port.call("GET", "/v1/runs/r1/outputs", ticket=port.ticket("r1"))[0] == 404
     assert port.call("GET", "/v1/runs/r1", ticket=port.ticket("r1"))[1]["outputs"]["available"] is False
+
+
+def test_an_outputs_download_has_a_total_time_limit(make_port, docker):
+    port = make_port(outputs_timeout=0.3, send_timeout=10)
+    noise = os.urandom(24 << 20)            # more than the socket buffers between the two ends hold
+    assert port.run("r1", {"outputs": ["noise.bin"]}, data=snapshot(member("noise.bin", noise)))[0] == 200
+    with socket.create_connection(("127.0.0.1", port.port), timeout=10) as slow:
+        slow.sendall(f"GET /v1/runs/r1/outputs HTTP/1.1\r\nAuthorization: Vapula-Ticket {port.ticket('r1')}"
+                     "\r\n\r\n".encode())
+        time.sleep(1)                       # a reader that takes its time
+        received = 0
+        while True:
+            data = slow.recv(1 << 20)
+            if not data:
+                break
+            received += len(data)
+    assert 0 < received < len(noise)
+    # Cut off, not served: it is still there for a client that reads at a normal pace.
+    assert [path.name for path in port.service.outputs_dir.iterdir()] == ["r1.tar.gz"]
+    port.service.config = port.config = config(port.tmp_path)
+    status, data = port.call("GET", "/v1/runs/r1/outputs", ticket=port.ticket("r1"))
+    assert status == 200 and len(data) > len(noise)
 
 
 def test_outputs_over_the_limit_are_reported_not_served(make_port, docker):
@@ -1104,7 +1265,23 @@ def test_real_disconnect_removes_the_container(real):
         assert data, found
         found += data
     assert _docker("ps", "--quiet", "--filter", f"name=^vrun-{real.run_id}$").strip()
+    # Docker keeps no log of the output: it is only ever read from the attached stream.
+    assert _docker("inspect", "--format", "{{.HostConfig.LogConfig.Type}}", f"vrun-{real.run_id}").strip() == "none"
     connection.close()
     record = real.wait(real.run_id)
     assert (record.outcome, record.clean) == ("cancelled", True)
     assert _docker("ps", "--all", "--quiet", "--filter", f"name=^vrun-{real.run_id}$").strip() == ""
+
+
+@needs_run_image
+def test_real_tree_far_deeper_than_a_path_can_name_is_removed_and_reported_clean(real):
+    script = b"import os\nfor _ in range(2500):\n    os.mkdir('d')\n    os.chdir('d')\nopen('f', 'w').close()\nprint('made')\n"
+    status, body = real.run(real.run_id, {"command": ["python3", "deep.py"], "network": "none", "timeout": 60,
+                                          "outputs": ["d/**"]}, data=snapshot(member("deep.py", script)))
+    found = frames(body)
+    final = json.loads(found[-1][1])
+    assert status == 200 and b"made" in b"".join(payload for kind, payload in found if kind == b"O")
+    assert (found[-1][0], final["exit_status"], final["clean"]) == (b"X", 0, True), final
+    assert final["outputs"] is not None     # packed or reported, never a crash
+    real.call("GET", f"/v1/runs/{real.run_id}/outputs", ticket=real.ticket(real.run_id))
+    assert real.service._active == 0

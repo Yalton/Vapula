@@ -64,6 +64,11 @@ _SIZE = re.compile(r"([1-9][0-9]*)([bkmg]?)")
 _UNITS = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
 
 _MAX_EXTENDED_HEADER = 1 << 20      # a pax or GNU long-name header; tarfile reads it into memory
+_MAX_EXTENDED_TOTAL = 4 << 20       # all such headers of one snapshot together
+_MAX_DEPTH = 200                    # directories on the way to a member of a snapshot
+_MAX_PATH_BYTES = 3072              # a member's whole path
+_MAX_NAME_SHOWN = 120               # of a path, in a message or a log line
+_QUICK_DRAIN_SECONDS = 0.25         # for a refusal that proves nothing about the sender
 _PER_MEMBER_OVERHEAD = 4096         # tar headers and padding allowed for in the unpacked stream
 _DRAIN_LIMIT = 16 << 20             # of a refused upload, read so the client sees the answer
 _DRAIN_SECONDS = 5
@@ -71,8 +76,7 @@ _MAX_COMMAND_WORDS = 4096
 _MAX_OUTPUT_PATTERNS = 64
 _MAX_SKIPPED_LISTED = 50
 _TAIL_BYTES = 64 << 10
-_EXTENDED_TYPES = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
-                   tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+_EXTENDED_TYPES = (tarfile.XHDTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
 
 
 # --- configuration -----------------------------------------------------------
@@ -97,6 +101,7 @@ class Config:
     docker_network: str = "bridge"          # what a run with network access is attached to
     max_runs: int = 2                       # runs at once, from upload to clean-up
     max_connections: int = 32
+    max_connections_per_address: int = 8    # so one machine cannot hold every connection
     default_cpus: float = 4                 # spec
     max_cpus: float = 0                     # 0: every core of this host
     default_memory: str = "8g"              # the fleet's worker limit
@@ -113,6 +118,7 @@ class Config:
     body_idle_timeout: float = 30           # seconds without a byte of the snapshot
     upload_timeout: float = 900             # seconds for the whole snapshot
     send_timeout: float = 60                # seconds a write to the client may block
+    outputs_timeout: float = 900            # seconds for a whole download of the outputs
     keepalive: float = 20                   # seconds of silence before a keep-alive frame
     ticket_max_lifetime: float = tickets.MAX_LIFETIME
     retain_seconds: float = 900             # how long a finished run's state and outputs are kept
@@ -148,15 +154,17 @@ class Config:
              "default_image must be one of images")
         need(isinstance(self.docker_network, str) and bool(ex._NETWORK.fullmatch(self.docker_network))
              and self.docker_network != "host", "docker_network must name a Docker network other than host")
-        for name in ("max_runs", "max_connections", "pids_limit", "max_snapshot_bytes", "max_unpacked_bytes",
+        for name in ("max_runs", "max_connections", "max_connections_per_address", "pids_limit", "max_snapshot_bytes", "max_unpacked_bytes",
                      "max_members", "max_outputs_bytes"):
             number(name, 1, whole=True)
         number("max_caches", 0, whole=True)
         # An attached run holds its connection; the rest are for status, outputs and cancelling.
         need(self.max_connections > self.max_runs, "max_connections must be above max_runs")
+        need(self.max_connections_per_address <= self.max_connections,
+             "max_connections_per_address must be at most max_connections")
         number("max_cpus", 0)
         for name in ("default_cpus", "default_timeout", "max_timeout", "header_timeout", "body_idle_timeout",
-                     "upload_timeout", "send_timeout", "keepalive", "ticket_max_lifetime"):
+                     "upload_timeout", "send_timeout", "outputs_timeout", "keepalive", "ticket_max_lifetime"):
             number(name, 0.001)
         number("retain_seconds", 0)
         for name in ("default_memory", "max_memory"):
@@ -218,11 +226,23 @@ class UploadError(Exception):
 
 
 class _Member(tarfile.TarInfo):
-    """Refuses an oversized extended header before tarfile reads all of it into memory."""
+    """Refuses extended headers that would cost memory, before tarfile reads them.
+
+    tarfile reads a pax or GNU long-name header into memory whole, and keeps
+    every global pax header for the rest of the archive. Neither is a member,
+    so the member limit does not bound them: a global header is refused
+    outright (a snapshot has no use for one), and the others are held to a
+    size each and a total.
+    """
 
     def _proc_member(self, archive):
-        if self.type in _EXTENDED_TYPES and self.size > _MAX_EXTENDED_HEADER:
-            raise SnapshotError("an extended header in the snapshot is too large")
+        if self.type == tarfile.XGLTYPE:
+            raise SnapshotError("the snapshot holds a global extended header, which is not accepted")
+        if self.type in _EXTENDED_TYPES:
+            total = getattr(archive, "vapula_extended_bytes", 0) + self.size
+            if self.size > _MAX_EXTENDED_HEADER or total > _MAX_EXTENDED_TOTAL:
+                raise SnapshotError("the extended headers in the snapshot are too large")
+            archive.vapula_extended_bytes = total
         return super()._proc_member(archive)
 
 
@@ -265,12 +285,20 @@ def _lstat(path: str) -> Optional[os.stat_result]:
         return None
 
 
-def _real_directory(root: str, parts: Sequence[str], known: set, create: bool) -> None:
+def _shown(name: str) -> str:
+    """A path from a snapshot, for a message: quoted, and cut short (a pax path can be a megabyte)."""
+    return repr(name if len(name) <= _MAX_NAME_SHOWN else name[:_MAX_NAME_SHOWN] + "...")
+
+
+def _real_directory(root: str, parts: Sequence[str], known: set, create: bool, allowed: int = 0) -> int:
     """Make sure every directory on the way to a member is a real one, never a link.
 
+    Returns how many it had to create, at most *allowed*; the caller counts
+    them as members.
     Nothing else writes to the workspace during the unpack, and a member is
     never unpacked over an existing one, so a directory once seen stays real.
     """
+    created = 0
     for depth in range(1, len(parts) + 1):
         relative = "/".join(parts[:depth])
         if relative in known:
@@ -278,20 +306,29 @@ def _real_directory(root: str, parts: Sequence[str], known: set, create: bool) -
         path = os.path.join(root, relative)
         found = _lstat(path)
         if found is None and create:
+            if created >= allowed:
+                raise SnapshotTooLarge("the snapshot holds more members than this runner accepts")
             os.mkdir(path)
+            created += 1
         elif found is None or not stat.S_ISDIR(found.st_mode):
-            raise SnapshotError(f"{relative!r} in the snapshot is not a directory, or is a link")
+            raise SnapshotError(f"{_shown(relative)} in the snapshot is not a directory, or is a link")
         known.add(relative)
+    return created
 
 
 def _member_parts(name: str, what: str, climbs: bool = False) -> tuple:
     """The names in a member's path or link target. Only a symbolic link's target may
     hold "..", and the caller then judges where it leads."""
     if not name or name.startswith("/") or "\0" in name:
-        raise SnapshotError(f"{what} {name!r} in the snapshot is absolute or empty")
+        raise SnapshotError(f"{what} {_shown(name)} in the snapshot is absolute or empty")
+    # Before the path is taken apart: a longer or deeper one costs time and memory at every step.
+    if len(name) > _MAX_PATH_BYTES or len(name.encode("utf-8", "surrogateescape")) > _MAX_PATH_BYTES \
+            or name.count("/") >= _MAX_DEPTH:
+        raise SnapshotError(f"{what} {_shown(name)} in the snapshot is longer than {_MAX_PATH_BYTES} bytes "
+                            f"or deeper than {_MAX_DEPTH} directories")
     parts = PurePosixPath(name).parts
     if ".." in parts and not climbs:
-        raise SnapshotError(f"{what} {name!r} in the snapshot leaves the tree")
+        raise SnapshotError(f"{what} {_shown(name)} in the snapshot leaves the tree")
     return parts
 
 
@@ -332,35 +369,41 @@ def unpack_snapshot(source, workspace: Path, *, max_unpacked_bytes: int, max_mem
                 elif member.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and member.sparse is None:
                     kind = "file"
                 else:
-                    raise SnapshotError(f"{member.name!r} in the snapshot is a device, fifo or other special member")
+                    raise SnapshotError(f"{_shown(member.name)} in the snapshot is a device, fifo or other "
+                                        "special member")
                 if not parts:               # the tree's own "." entry
                     if kind != "dir":
                         raise SnapshotError("the snapshot's root is not a directory")
                     continue
                 relative = "/".join(parts)
                 target = os.path.join(root, relative)
-                _real_directory(root, parts[:-1], real, create=True)
+                # A directory a path implies is a member like any other: without this, a few
+                # members with long fresh paths create directories without limit.
+                try:
+                    count += _real_directory(root, parts[:-1], real, create=True, allowed=max_members - count)
+                except SnapshotTooLarge:
+                    raise SnapshotTooLarge(f"the snapshot holds more than {max_members} members") from None
                 existing = _lstat(target)
                 if kind == "dir":
                     if existing is None:
                         os.mkdir(target)
                     elif not stat.S_ISDIR(existing.st_mode):
-                        raise SnapshotError(f"{relative!r} appears twice in the snapshot")
+                        raise SnapshotError(f"{_shown(relative)} appears twice in the snapshot")
                     real.add(relative)
                     directories.append((target, member.mtime))
                     continue
                 if existing is not None:
-                    raise SnapshotError(f"{relative!r} appears twice in the snapshot")
+                    raise SnapshotError(f"{_shown(relative)} appears twice in the snapshot")
                 if kind == "symlink":
                     aim = _member_parts(member.linkname, "link target", climbs=True)
                     if ".." in PurePosixPath(os.path.normpath("/".join(parts[:-1] + aim))).parts:
-                        raise SnapshotError(f"link {relative!r} in the snapshot points outside the tree")
+                        raise SnapshotError(f"link {_shown(relative)} in the snapshot points outside the tree")
                 elif kind == "hardlink":
                     aim = _member_parts(member.linkname, "link target")
                     _real_directory(root, aim[:-1], real, create=False)
                     linked = _lstat(os.path.join(root, *aim)) if aim else None
                     if linked is None or not stat.S_ISREG(linked.st_mode):
-                        raise SnapshotError(f"hard link {relative!r} in the snapshot does not point at "
+                        raise SnapshotError(f"hard link {_shown(relative)} in the snapshot does not point at "
                                             "a file unpacked before it")
                 else:
                     unpacked += member.size
@@ -376,14 +419,14 @@ def unpack_snapshot(source, workspace: Path, *, max_unpacked_bytes: int, max_mem
         for link in links:
             resolved = os.path.realpath(link)
             if resolved != root and not resolved.startswith(root + os.sep):
-                raise SnapshotError(f"link {os.path.relpath(link, root)!r} in the snapshot points outside the tree")
+                raise SnapshotError(f"link {_shown(os.path.relpath(link, root))} in the snapshot points outside the tree")
         for path, mtime in reversed(directories):
             os.utime(path, (mtime, mtime))
     except SnapshotError:
         raise
     except (tarfile.TarError, zlib.error, OSError, EOFError, ValueError, OverflowError,
             NotImplementedError) as error:
-        raise SnapshotError(f"the snapshot cannot be unpacked: {error}") from None
+        raise SnapshotError(f"the snapshot cannot be unpacked: {str(error)[:300]}") from None
     return count
 
 
@@ -479,8 +522,15 @@ def pack_outputs(workspace: Path, patterns: Sequence[str], destination: Path, *,
                         archive.addfile(member, content)
                         packed.files += 1
         packed.path, packed.size = destination, destination.stat().st_size
-    except (OSError, tarfile.TarError, SnapshotTooLarge) as error:
-        packed.error = str(error) if isinstance(error, SnapshotTooLarge) else f"outputs could not be packed: {error}"
+    except (OSError, tarfile.TarError, SnapshotTooLarge, RecursionError, ValueError) as error:
+        # RecursionError: the walk recurses on older Pythons, and a run can leave a tree of any depth.
+        if isinstance(error, SnapshotTooLarge):
+            packed.error = str(error)
+        elif isinstance(error, RecursionError):
+            packed.error = "outputs could not be packed: the run left a tree too deep to walk"
+        else:
+            packed.error = f"outputs could not be packed: {str(error)[:300]}"
+        packed.skipped = []
         packed.files = 0
         try:
             os.unlink(destination)
@@ -584,6 +634,17 @@ def check_request(config: Config, raw: object) -> Request:
         memory=memory, timeout=amount("timeout", min(config.default_timeout, config.max_timeout), config.max_timeout),
         network=config.docker_network if network == "default" else "none",
         caches=caches, outputs=outputs, detach=detach)
+
+
+def _public_error(error: Exception) -> str:
+    """What a client is told of a runner failure: what failed, not Docker's message."""
+    text = str(error)
+    summary = text.partition(": ")[0][:200] if isinstance(error, ex.RunnerError) else text[:300]
+    lowered = text.lower()
+    if isinstance(error, ex.RunnerError) and any(
+            sign in lowered for sign in ("no such image", "unable to find image", "pull access denied", "manifest unknown")):
+        summary += " (the image is not available on this host)"
+    return summary
 
 
 class Record:
@@ -727,15 +788,19 @@ class Service:
 
     def abandon(self, record: Record) -> None:
         """Give up a run that never started: delete its directory and free its slot."""
-        if record.run is not None:
-            try:
+        try:
+            if record.run is not None:
                 record.run.close()
-            except ex.CleanupError as error:
-                log.error("run %s: %s", record.run_id, error)
-        with self._lock:
-            self._records.pop(record.run_id, None)
-            self._active -= 1
-        record.done.set()
+        except ex.CleanupError as error:
+            log.error("run %s: %s", record.run_id, error)
+        except Exception:
+            log.exception("run %s: its directory could not be removed", record.run_id)
+        finally:
+            # Whatever the clean-up did, the slot is free and the record gone.
+            with self._lock:
+                self._records.pop(record.run_id, None)
+                self._active -= 1
+            record.done.set()
 
     def execute(self, record: Record, emit: Optional[Callable[[bytes], None]] = None) -> None:
         """Run the command, pack its outputs and remove everything else it created."""
@@ -759,12 +824,15 @@ class Service:
         except ex.CleanupError as error:
             log.error("run %s: %s", record.run_id, error)
         except (ex.RunnerError, ex.SpecError) as error:
-            record.error = str(error)
+            # Docker's own words name paths on this host: they go to the log, a summary to the client.
+            log.error("run %s: %s", record.run_id, error)
+            record.error = _public_error(error)
         except Exception:       # the client must still be told, and the slot freed
             log.exception("run %s: unexpected failure", record.run_id)
             record.error = "the runner failed unexpectedly"
         finally:
-            record.clean = not run.cleanup_errors
+            # Clean means it was looked at: no reported leftover, and the directory really gone.
+            record.clean = not run.cleanup_errors and not os.path.lexists(Path(run.spec.workspace).parent)
             if record.error or record.exit_status is None:
                 record.error = record.error or "the run did not finish"
                 self.discard_outputs(record)
@@ -1005,11 +1073,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def _refuse(self, status: int, message: str, extra: Sequence[tuple] = (), drain: bool = True) -> None:
         """Answer a refusal. Some of an unread upload is read first, or the client,
-        still writing, would see a reset connection instead of the reason."""
+        still writing, would see a reset connection instead of the reason.
+
+        A sender without a ticket, or asking for a path that does not exist,
+        gets a quarter of a second of that and no more: enough to take in a
+        small upload that has already arrived, too little to hold a connection.
+        """
         left = self.unread
         if left and drain:
-            self.connection.settimeout(2)
-            left, deadline = min(left, _DRAIN_LIMIT), time.monotonic() + _DRAIN_SECONDS
+            quick = status in (401, 404)
+            self.connection.settimeout(0.1 if quick else 2)
+            left = min(left, _DRAIN_LIMIT)
+            deadline = time.monotonic() + (_QUICK_DRAIN_SECONDS if quick else _DRAIN_SECONDS)
             try:
                 while left > 0 and time.monotonic() < deadline:
                     data = self.rfile.read1(min(65536, left))
@@ -1080,7 +1155,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             encoded = self.headers.get(RUN_HEADER, "")
             raw = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8"))
-        except (binascii.Error, ValueError):
+        except (binascii.Error, ValueError, RecursionError):      # RecursionError: JSON nested too deep
             raise Refused(400, f"the {RUN_HEADER} header must be base64url of a JSON object") from None
         request = check_request(config, raw)
         record = service.reserve(found, request)
@@ -1149,8 +1224,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Connection", "close")
                 self.end_headers()
+                deadline = time.monotonic() + service.config.outputs_timeout
                 block = content.read(1 << 16)
                 while block:
+                    if time.monotonic() > deadline:
+                        # send_timeout bounds one block, this the whole download: a reader
+                        # that takes a block a minute does not hold the connection for days.
+                        log.warning("run %s: outputs download took too long", record.run_id)
+                        break
                     following = content.read(1 << 16)
                     if not following:
                         # Deleted before the last block goes out, so that a client that has
@@ -1174,6 +1255,8 @@ class DataServer(ThreadingHTTPServer):
     def __init__(self, config: Config, *, docker: Sequence[str] = ex.DOCKER):
         self.address_family = socket.AF_INET6 if ":" in config.host else socket.AF_INET
         self._connections = threading.BoundedSemaphore(config.max_connections)
+        self._per_address: Dict[str, int] = {}
+        self._per_address_lock = threading.Lock()
         self.service = Service(config, docker=docker)
         try:
             super().__init__((config.host, config.port), Handler)
@@ -1186,21 +1269,41 @@ class DataServer(ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 
+    def _admit(self, address: str) -> bool:
+        """Count a new connection, unless its sender or the runner already has too many."""
+        with self._per_address_lock:
+            held = self._per_address.get(address, 0)
+            if held >= self.service.config.max_connections_per_address:
+                return False
+            if not self._connections.acquire(blocking=False):
+                return False
+            self._per_address[address] = held + 1
+            return True
+
+    def _release(self, address: str) -> None:
+        with self._per_address_lock:
+            held = self._per_address.get(address, 1) - 1
+            if held > 0:
+                self._per_address[address] = held
+            else:
+                self._per_address.pop(address, None)
+        self._connections.release()
+
     def process_request(self, request, client_address) -> None:
-        if not self._connections.acquire(blocking=False):
+        if not self._admit(client_address[0]):
             self.shutdown_request(request)      # too many connections: no thread is spent on it
             return
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._connections.release()
+            self._release(client_address[0])
             raise
 
     def process_request_thread(self, request, client_address) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._connections.release()
+            self._release(client_address[0])
 
     def handle_error(self, request, client_address) -> None:
         log.exception("request from %s failed", client_address[0])
