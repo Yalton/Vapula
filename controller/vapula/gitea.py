@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-from fleet import evidence, merge, project
+from fleet import evidence, merge, project, scanner_ci
 
 # Where Gitea Actions looks for workflow files: its own directory and GitHub's.
 WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
@@ -440,6 +440,40 @@ class Client:
                 if top_unknown:
                     break
         return None if unknown else False
+
+    def ci_workflow_problem(self, repo, ref):
+        """Why no pull from *ref* can ever report checks, or None: the scanner's pre-launch
+        check (fleet.scanner_ci.workflow_files_problem), for the handoff plan (vap-rvoz).
+
+        A branch that does not exist yet is created from the default branch when work
+        starts, so the default branch is checked in its place.
+        """
+        info = self.request(f"/repos/{repo}")
+        try:
+            self.request(f"/repos/{repo}/branches/{quote(ref, safe='')}")
+        except GiteaError as exc:
+            if exc.status != 404:
+                raise
+            ref = info.get("default_branch") or ref
+
+        def list_dir(path):
+            if not path:
+                return self.request(f"/repos/{repo}/contents?ref={quote(ref, safe='')}")
+            return self._contents(repo, path, ref)
+
+        def read_file(path):
+            try:
+                found = self._contents(repo, path, ref)
+            except GiteaError as exc:
+                if exc.status == 404:
+                    return None
+                raise
+            if not isinstance(found, dict) or found.get("encoding") != "base64":
+                raise ValueError("unexpected Gitea content response")
+            return base64.b64decode(found["content"]).decode()
+
+        return scanner_ci.workflow_files_problem(
+            repo, ref, list_dir, read_file, actions_enabled=lambda: info.get("has_actions"))
 
     def _contents(self, repo, path, ref):
         return self.request(f"/repos/{repo}/contents/{quote(path)}?ref={quote(ref, safe='')}")

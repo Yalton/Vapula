@@ -119,6 +119,36 @@ class GiteaTests(unittest.TestCase):
             self.assertNotIn(gitea.WORKER_EVIDENCE_PENDING, pull["body"])
             self.assertIn("Ran test", pull["body"])
 
+    def _ci_problem(self, *, has_actions=True, branches=("agent",), workflow=True, ref="agent"):
+        """ci_workflow_problem over a fake repository; also returns the paths read."""
+        valid = "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+        calls = []
+        def request(path, method="GET", payload=None):
+            calls.append(path)
+            if path == "/repos/o/r":
+                return {"default_branch": "main", "has_actions": has_actions}
+            if path.startswith("/repos/o/r/branches/"):
+                if path.rsplit("/", 1)[1] not in branches:
+                    raise gitea.GiteaError(404, "missing branch")
+                return {}
+            if workflow and "/contents/.gitea/workflows?" in path:
+                return [{"path": ".gitea/workflows/ci.yml"}]
+            if workflow and "/contents/.gitea/workflows/ci.yml?" in path:
+                return {"encoding": "base64", "content": base64.b64encode(valid.encode()).decode()}
+            raise gitea.GiteaError(404, "not found")
+        with patch.object(self.client, "request", side_effect=request):
+            return self.client.ci_workflow_problem("o/r", ref), calls
+
+    def test_ci_workflow_problem_names_a_missing_workflow_and_actions_turned_off(self):
+        self.assertEqual(self._ci_problem()[0], None)
+        self.assertIn("no CI workflow", self._ci_problem(workflow=False)[0])
+        self.assertIn("Actions turned off", self._ci_problem(has_actions=False)[0])
+
+    def test_ci_workflow_problem_checks_the_default_branch_for_a_branch_not_made_yet(self):
+        problem, calls = self._ci_problem(branches=())
+        self.assertIsNone(problem)
+        self.assertIn("/repos/o/r/contents/.gitea/workflows?ref=main", calls)
+
     def test_risk_label_replaces_only_prior_risk_and_is_idempotent(self):
         repository = [{"id": 1, "name": "risk:low"}]
         current = [{"id": 1, "name": "risk:low"}, {"id": 2, "name": "owner-note"}]
