@@ -158,7 +158,9 @@ PROJECT_TOOLS = [
     {"name": "handoff_project", "title": "Hand a repository's epics to an agent",
      "description": "Start a project: pin open epics of the repository (top-level epics on the shared beads "
                     "server) to one agent, which then works their beads. Without confirm: true nothing is "
-                    "written: the reply is the plan (epics, pins it would take over, needs_replace). Run it "
+                    "written: the reply is the plan (epics, pins it would take over, needs_replace, and serial: "
+                    "beads of one epic that name the same file with no dependency, which run one after "
+                    "another). Run it "
                     "again with confirm: true to start. epics is a list of epic ids or \"all\" (every open "
                     "epic no team holds). Needs may_hand_off_projects; the repository must be enrolled on the "
                     "beads server (its .fleet.json naming the database) first.",
@@ -178,7 +180,10 @@ PROJECT_TOOLS = [
      "description": "The repository's epics and beads as the Projects page shows them: each epic's state and "
                     "counts, each bead's state and pull request (number, url, state open, ci, merged or "
                     "closed), what waits on the owner, the open review pull request, whether every epic is "
-                    "done, and the projects started on it. Needs may_hand_off_projects.",
+                    "done, and the projects started on it. A project's state stays \"active\" until it is "
+                    "released; its run, complete and lifecycle_stage say whether its own epics are finished "
+                    "(run \"finished\", complete true, lifecycle_stage \"checking_results\", then "
+                    "\"accepted\"). Needs may_hand_off_projects.",
      "inputSchema": {"type": "object", "properties": {"repo": _REPO}, "required": ["repo"],
                      "additionalProperties": False},
      "annotations": {"readOnlyHint": True, "openWorldHint": True}},
@@ -591,8 +596,17 @@ class Server(Transport):
                 "beads": [bead(item) for item in view["beads"] + (view.get("finished_beads") or [])
                           if item.get("issue_type") != "epic"],
                 "needs_owner": [item["id"] for item in view["needs_owner"]],
-                "projects": [{"id": row["id"], "state": row["state"], "agent": row["agent"], "epics": row["epics"]}
-                             for row in self.app.store.projects(repo)]}
+                "projects": [self._project_progress(row) for row in self.app.store.projects(repo)]}
+
+    def _project_progress(self, row):
+        """One project of project_status. state is the stored record ("active": started and
+        not released, whatever its beads did); run, complete and lifecycle_stage say how far
+        its own epics are (vap-r1nq), from the cached read the rest of the status came from."""
+        _, view = self.app._project_run(row)
+        return {"id": row["id"], "state": row["state"], "agent": row["agent"], "epics": row["epics"],
+                "run": None if view is None else view["state"],
+                "complete": bool(view and view["complete"]),
+                "lifecycle_stage": self.app._project_reply(row, view)["lifecycle_stage"]}
 
     @staticmethod
     def _project_summary(row):
