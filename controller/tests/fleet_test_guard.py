@@ -8,6 +8,8 @@ test modules that drive those flows call ``install``:
 * ``isolation.stop_worker`` and ``opencode_docker._remove_container`` become
   no-ops that report the container gone, which is what a stop of a
   never-started fixture container amounts to;
+* ``worker_transcript.save`` reports the container gone too, so a stop saves
+  no transcript into the developer's real state directory;
 * ``isolation.DOCKER`` points at a path that cannot exist, so any other docker
   call fails loudly instead of reaching the daemon;
 * ``broker_client.SOCKET`` points at a missing socket, so a default broker call
@@ -24,7 +26,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from fleet import broker_client, isolation, opencode_docker
+from fleet import broker_client, isolation, opencode_docker, worker_transcript
 
 FORBIDDEN_DOCKER = "/nonexistent/fleet-unit-tests-must-not-run-docker"
 FORBIDDEN_BROKER_SOCKET = Path("/nonexistent/fleet-unit-tests-must-not-reach-the-broker.sock")
@@ -35,10 +37,16 @@ def _stopped(container):
     return None
 
 
+def _no_transcript(root, container, **_kwargs):
+    """Stand-in for a transcript save: the fixture container has no log."""
+    return None
+
+
 def install(add_cleanup) -> None:
     """Apply the guard; *add_cleanup* is unittest.addModuleCleanup or self.addCleanup."""
     for patcher in (patch.object(isolation, "stop_worker", _stopped),
                     patch.object(opencode_docker, "_remove_container", _stopped),
+                    patch.object(worker_transcript, "save", _no_transcript),
                     patch.object(isolation, "DOCKER", FORBIDDEN_DOCKER),
                     patch.object(broker_client, "SOCKET", FORBIDDEN_BROKER_SOCKET)):
         patcher.start()
@@ -50,4 +58,5 @@ def active() -> bool:
     return (isolation.DOCKER == FORBIDDEN_DOCKER and not os.path.exists(isolation.DOCKER)
             and broker_client.SOCKET == FORBIDDEN_BROKER_SOCKET
             and isolation.stop_worker is _stopped
-            and opencode_docker._remove_container is _stopped)
+            and opencode_docker._remove_container is _stopped
+            and worker_transcript.save is _no_transcript)

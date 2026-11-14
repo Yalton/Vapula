@@ -71,9 +71,19 @@ PROMPT_LIMIT = 100_000
 def redact_prompt(text: object, secrets=()) -> str:
     """A worker's kickoff prompt as Vapula may show it.
 
-    The prompts carry no credentials by design; this is the backstop. Each
-    known secret (a broker grant, a worker key, the Gitea token) is replaced,
-    then URL userinfo, Authorization values and common API-token shapes.
+    The prompts carry no credentials by design; this is the backstop.
+    """
+    text = redact(text, secrets)
+    if len(text) > PROMPT_LIMIT:
+        text = text[:PROMPT_LIMIT] + "\n… [prompt truncated]"
+    return text
+
+
+def redact(text: object, secrets=()) -> str:
+    """*text* without credentials, at any length.
+
+    Each known secret (a broker grant, a worker key, the Gitea token) is
+    replaced, then URL userinfo, Authorization values and common API-token shapes.
     """
     text = str(text or "")
     for secret in sorted({s for s in secrets if isinstance(s, str) and len(s) >= 8}, key=len, reverse=True):
@@ -82,8 +92,6 @@ def redact_prompt(text: object, secrets=()) -> str:
     text = re.sub(r"\b(authorization:\s*(?:bearer|basic|token)\s+)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
     text = re.sub(r"\b(?:sk-(?:ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,})",
                   "[redacted]", text)
-    if len(text) > PROMPT_LIMIT:
-        text = text[:PROMPT_LIMIT] + "\n… [prompt truncated]"
     return text
 
 
