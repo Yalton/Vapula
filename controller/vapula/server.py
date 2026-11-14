@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
-from fleet import maintenance_view, project, server_beads, usage, view_registry
+from fleet import maintenance_view, project, server_beads, sibling_order, usage, view_registry
 from vapula import agents, avatars, capacity, config, goals, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
 from vapula.http_errors import BadInput
@@ -1456,7 +1456,13 @@ class App(job_api.JobApiRoutes):
 
     def _project_reply(self, row, view=None):
         """*row* as the page shows it: writing says a label write is queued or running; a
-        planned project's chat is its planning thread's state and messages, oldest first."""
+        planned project's chat is its planning thread's state and messages, oldest first.
+
+        With the project's *view*, a project whose every epic is closed reads lifecycle_stage
+        "checking_results" until the owner accepts it (vap-r1nq). Its stored state stays
+        "active": that is the owner's record that it was started and not released, which the
+        release, hand-off and label routes and the epic hold all go by. Nothing is stored for
+        a finished project, so no scan or label write can reopen it."""
         with self._project_guard:
             reply = {**row, "writing": row["id"] in self.project_writes}
         if view is not None and view.get("complete") and not row.get("accepted_at") and row.get("state") == "active":
@@ -1716,6 +1722,8 @@ class App(job_api.JobApiRoutes):
                 f"{problem}. The scanner will mark every bead of this project failed before any "
                 f"worker runs; add or fix the workflow on {branch} first.")
 
+    SERIAL_LIMIT = 20  # shared files a plan lists; serial_more counts the rest
+
     def _start_project(self, payload=None, query=None, *, plan_only=False):
         """Start a project from a repository's existing epics: pin them to one agent.
 
@@ -1747,7 +1755,8 @@ class App(job_api.JobApiRoutes):
         if failed:
             return failed
         try:
-            view = projects.repo_view(self.project_beads.rows(database))
+            rows = self.project_beads.rows(database)
+            view = projects.repo_view(rows)
         except server_beads.NotEnrolled:
             raise BadInput("repo", f"The beads database {database} is not on the shared beads server.")
         except Exception as exc:  # noqa: BLE001 - nothing is stored or written
@@ -1774,6 +1783,13 @@ class App(job_api.JobApiRoutes):
         warnings = [text for text in (usage_warning, ci_warning) if text]
         if warnings:
             plan["warning"] = " ".join(warnings)
+        # Information, never a warning (vap-ifxc): siblings that share a file run one after another.
+        serial = projects.serial_plan(rows, view, epics)
+        plan["serial"] = serial[:self.SERIAL_LIMIT]
+        if len(serial) > self.SERIAL_LIMIT:
+            plan["serial_more"] = len(serial) - self.SERIAL_LIMIT
+        if serial:
+            plan["serial_note"] = sibling_order.serial_note(plan["serial"], len(serial))
         if plan_only:
             return self._json(200, {"plan": plan})
         if pins and not replace:
