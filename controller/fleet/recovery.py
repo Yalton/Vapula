@@ -609,16 +609,25 @@ def commit(candidate: Candidate, message: str) -> str:
 
 
 def push(workspace: Path, branch: str, *, token: str, remote_url: str | None = None,
-         sha: str | None = None) -> None:
+         sha: str | None = None, replace: str | None = None) -> None:
     """Push a previously persisted candidate SHA with ephemeral credentials.
 
     *remote_url* pushes there instead of origin: a checkout cloned from a local
     controller checkout has that directory, not Gitea, as its origin. *sha*
     pushes exactly that commit rather than whatever HEAD is, so the branch tip
-    after a successful push is the commit the caller verified.
+    after a successful push is the commit the caller verified. *replace* is the
+    head an abandoned remote branch is known to have: the push overwrites the
+    branch only while it is still at that commit (vap-011p).
     """
     source = f"{sha}:refs/heads/{branch}" if sha else f"HEAD:{branch}"
-    _git(workspace, "push", remote_url or "origin", source, token=token, remote_url=remote_url)
+    lease = [f"--force-with-lease=refs/heads/{branch}:{replace}"] if replace else []
+    _git(workspace, "push", *lease, remote_url or "origin", source, token=token, remote_url=remote_url)
+
+
+def has_ancestor(workspace: Path, ancestor: str, commit: str) -> bool:
+    """Whether *ancestor* is in *commit*'s history, as far as *workspace* knows.
+    A commit the checkout does not have is not one its candidate was built on."""
+    return _git(workspace, "merge-base", "--is-ancestor", ancestor, commit, check=False).returncode == 0
 
 
 def prepare_conflict(workdir: str | Path, clean_url: str, branch: str,

@@ -677,6 +677,38 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(commit, remote_sha)
         self.assertNotIn("not-in-worktree", (workspace / ".git/config").read_text())
 
+    def test_push_replaces_an_abandoned_branch_only_at_the_expected_head(self):
+        # vap-011p: a re-run's candidate does not descend from the closed run's branch head.
+        bare = Path(self.tempdir.name) / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        self._git("branch", "-M", "integration")
+        self._git("remote", "add", "origin", str(bare))
+        self._git("push", "-u", "origin", "integration")
+
+        def candidate(name):
+            workspace, _ = recovery.prepare(Path(self.tempdir.name) / name, str(bare), "bead/x-1",
+                                            token="t", source="origin/integration")
+            (workspace / "work.txt").write_text(name + "\n")
+            return workspace, recovery.commit(recovery.inspect_trusted(workspace), name)
+
+        def remote_head():
+            return subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "refs/heads/bead/x-1"],
+                                  check=True, text=True, capture_output=True).stdout.strip()
+        _, old = candidate("old")
+        recovery.push(Path(self.tempdir.name) / "old", "bead/x-1", token="t")
+        workspace, new = candidate("new")
+        self.assertFalse(recovery.has_ancestor(workspace, old, new))
+        self.assertTrue(recovery.has_ancestor(workspace, f"{new}^", new))
+        with self.assertRaises(subprocess.CalledProcessError) as refused:
+            recovery.push(workspace, "bead/x-1", token="t")
+        self.assertIn("rejected", refused.exception.stderr)
+        # The lease names a head the branch no longer has: nothing is overwritten.
+        with self.assertRaises(subprocess.CalledProcessError):
+            recovery.push(workspace, "bead/x-1", token="t", replace=new)
+        self.assertEqual(remote_head(), old)
+        recovery.push(workspace, "bead/x-1", token="t", replace=old)
+        self.assertEqual(remote_head(), new)
+
     def _wip_workspace(self):
         bare = Path(self.tempdir.name) / "remote.git"
         subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)

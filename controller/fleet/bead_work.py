@@ -24,6 +24,7 @@ NEEDS_OWNER_FILE = ".fleet-needs-owner.md"
 _ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 _BRANCH = re.compile(rf"bead/({_ID})")
 _BODY = re.compile(rf"Bead: ({_ID})[ \t]*(?:\n|$)")
+_PULL_REF = re.compile(r"refs/pull/\d+/head")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -64,10 +65,18 @@ def pr_body(bead_id):
 
 def pull_bead_id(pull):
     """The bead a controller-published pull request belongs to, or None."""
-    branch = _BRANCH.fullmatch((pull.get("head") or {}).get("ref") or "")
+    head = pull.get("head") or {}
+    branch = _BRANCH.fullmatch(head.get("ref") or "")
+    body = _BODY.match(pull.get("body") or "")
+    if not branch and _PULL_REF.fullmatch(head.get("ref") or ""):
+        # The head branch was deleted (a merge with delete_branch_after_merge): Gitea
+        # then reports the pull's own ref and keeps the branch name only in head.label.
+        # No branch vouches for the bead, so the body must name it too (vap-011p).
+        branch = _BRANCH.fullmatch(head.get("label") or "")
+        if not body:
+            return None
     if not branch or ".." in branch.group(1):
         return None
-    body = _BODY.match(pull.get("body") or "")
     if body and body.group(1) != branch.group(1):
         return None
     return branch.group(1)

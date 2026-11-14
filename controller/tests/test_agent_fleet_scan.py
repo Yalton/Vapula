@@ -7805,6 +7805,20 @@ class BeadPullTests(unittest.TestCase):
             scan.reconcile_merged_pulls("o/r", "integration", "bot", "token")
         close.assert_called_once_with("fleet-9")
 
+    def test_a_hand_merge_that_deleted_the_branch_still_completes_the_bead(self):
+        # vap-011p: merged by hand with delete_branch_after_merge after the give-up.
+        given_up = mirror(status="closed", bead_give_up="r", bead_released=1,
+                          bead_intake_at="2026-10-06T10:00:00+00:00")
+        merged = self.bead_pull(number=14, state="closed", merged=True, merged_at="2026-10-06T12:00:00Z")
+        merged["head"] = {"ref": "refs/pull/14/head", "label": "bead/vap-1", "sha": "c1"}
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"bead-o/r#vap-1": given_up}), \
+                patch.object(scan, "gitea", return_value=[merged]), \
+                patch.object(scan.recovery, "is_ancestor", return_value=True), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "close"), patch("builtins.print"):
+            scan.reconcile_merged_pulls("o/r", "integration", "bot", "token")
+        self.assertEqual(set_metadata.call_args.kwargs["completion_pr"], 14)
+
     def test_a_bead_pull_closed_without_merging_gives_the_bead_up(self):
         index = {"bead-o/r#vap-1": mirror(phase=scan.PHASE_AWAITING_CI, candidate_commit="c1")}
         closed = self.bead_pull(state="closed", sha="c1")
@@ -7823,6 +7837,27 @@ class BeadPullTests(unittest.TestCase):
         with patch.object(scan.beads, "set_labels") as set_labels:
             self.assertFalse(scan.give_up_on_closed_bead_pull("o/r", self.bead_pull(state="closed", sha="c1"), index))
         set_labels.assert_not_called()
+
+    def test_a_pull_closed_before_the_rerun_is_not_the_reruns_pull(self):
+        # vap-011p: Gitea reports a closed pull request's head.sha as the tip of its branch
+        # name, so the old run's closed pull appears to carry the re-run's candidate.
+        rerun = mirror(phase=scan.PHASE_AWAITING_CI, candidate_commit="c2",
+                       bead_intake_at="2026-10-06T12:00:00+00:00")
+        old = {**self.bead_pull(number=11, state="closed", sha="c2"), "closed_at": "2026-10-06T11:00:00Z"}
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print"):
+            self.assertFalse(scan.give_up_on_closed_bead_pull("o/r", old, {"bead-o/r#vap-1": rerun}))
+        set_labels.assert_not_called()
+        set_metadata.assert_not_called()
+
+    def test_a_pull_closed_during_this_run_still_gives_the_bead_up(self):
+        row = mirror(phase=scan.PHASE_AWAITING_CI, candidate_commit="c2",
+                     bead_intake_at="2026-10-06T12:00:00+00:00")
+        closed = {**self.bead_pull(number=14, state="closed", sha="c2"), "closed_at": "2026-10-06T13:00:00Z"}
+        with patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print"):
+            self.assertTrue(scan.give_up_on_closed_bead_pull("o/r", closed, {"bead-o/r#vap-1": row}))
+        self.assertIn("#14 was closed without merging", set_metadata.call_args.kwargs["bead_give_up"])
 
     def test_a_red_bead_pull_gets_a_ci_repair(self):
         index = {"bead-o/r#vap-1": mirror(phase="ci-failed")}
@@ -8842,6 +8877,40 @@ class FinalReviewSeamTests(unittest.TestCase):
         for name in ("note", "release", "add_labels"):
             getattr(server, name).assert_not_called()
         set_metadata.assert_called_once_with("fleet-9", bead_closed=1, bead_pr_merged_shown=1)
+
+    def test_a_merge_after_the_hand_back_closes_a_bead_the_fleet_no_longer_holds(self):
+        # vap-011p: the hand-back unclaimed the bead, so it is open and unassigned on the
+        # server. That is the fleet's own release, not a lost claim: the merge still closes it.
+        merged = mirror(status="closed", bead_give_up="r", bead_released=1, completion_pr=14,
+                        completion_merged_at="2026-11-13T22:00:00Z", bead_pr_url="https://g/o/r/pulls/14")
+        server = MagicMock()
+        server.reachable.return_value = True
+        server.held.return_value = False
+        server.show.return_value = {"id": "vap-1", "status": "open", "labels": ["fleet:failed", "human"]}
+        with patch.object(scan, "server_beads", server), \
+                patch.object(scan.beads, "list_all", return_value=[merged]), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "close"), patch("builtins.print"):
+            scan.project_bead_status("token")
+        server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/14")
+        server.remove_labels.assert_called_once_with("vap", "vap-1", ["fleet:failed", "human"])
+        set_metadata.assert_called_once_with("fleet-9", bead_closed=1, bead_pr_merged_shown=1)
+
+    def test_a_merge_after_the_hand_back_leaves_a_bead_someone_else_claimed(self):
+        merged = mirror(status="closed", bead_give_up="r", bead_released=1, completion_pr=14,
+                        completion_merged_at="2026-11-13T22:00:00Z", bead_pr_url="https://g/o/r/pulls/14")
+        server = MagicMock()
+        server.reachable.return_value = True
+        server.held.return_value = False
+        server.show.return_value = {"id": "vap-1", "status": "in_progress", "assignee": "someone", "labels": []}
+        with patch.object(scan, "server_beads", server), \
+                patch.object(scan.beads, "list_all", return_value=[merged]), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "close"), \
+                patch.object(scan, "open_bead_pull", return_value=None), patch("builtins.print"):
+            scan.project_bead_status("token")
+        server.close.assert_not_called()
+        self.assertIn(call("fleet-9", bead_claim_lost=1), set_metadata.call_args_list)
 
     def test_an_already_completed_closed_mirror_is_not_rewritten(self):
         done = mirror(status="closed", completion_pr=5, bead_intake_at="2026-10-06T10:00:00+00:00")
@@ -12076,6 +12145,121 @@ class ScannerWorkerEvidenceTests(unittest.TestCase):
             client.return_value.attach_worker_evidence.assert_called_once_with(
                 "o/r", 11, str(archive))
 
+
+
+class PublicationRerunTests(unittest.TestCase):
+    """A re-run bead against the branch and pull request of its closed run (vap-011p)."""
+
+    REJECTED = subprocess.CalledProcessError(
+        1, ["git", "push"], stderr=" ! [rejected] c2 -> bead/vap-1 (non-fast-forward)\n")
+
+    def publish(self, *, open_pulls=(), remote_head="c1", descends=False, metadata=None, push=None):
+        metadata = metadata or mirror(phase=scan.PHASE_VERIFYING)["metadata"]
+        pushes = []
+
+        def fake_push(workspace, branch, **kwargs):
+            pushes.append(kwargs)
+            if push:
+                return push(kwargs)
+            if "replace" not in kwargs:
+                raise self.REJECTED
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if method == "POST":
+                return {"number": 14}
+            if "/pulls?state=open" in path:
+                return list(open_pulls)
+            if path == "/repos/o/r/branches/bead/vap-1":
+                return {"name": "bead/vap-1", "commit": {"id": remote_head}}
+            return None
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan, "owner_review", return_value=False), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scan.recovery, "push", side_effect=fake_push), \
+                patch.object(scan.recovery, "has_ancestor", return_value=descends), \
+                patch.object(scan, "attach_worker_evidence_to_pull"), \
+                patch.object(scan, "set_phase") as set_phase, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print"):
+            try:
+                scan.publish_committed_candidate({"id": "fleet-9"}, metadata, Path("/w"), "c2",
+                                                 "bead/vap-1", False, "token", None)
+                error = None
+            except subprocess.CalledProcessError as exc:
+                error = exc
+        return pushes, error, set_phase, set_metadata
+
+    def test_a_branch_left_by_a_closed_pull_is_replaced_under_a_lease(self):
+        pushes, error, set_phase, _ = self.publish()
+        self.assertIsNone(error)
+        self.assertEqual([p.get("replace") for p in pushes], [None, "c1"])
+        self.assertEqual(set_phase.call_args.args[1], scan.PHASE_AWAITING_CI)
+
+    def test_a_branch_an_open_pull_uses_is_never_replaced(self):
+        pushes, error, _, _ = self.publish(open_pulls=[{"number": 11, "head": {"ref": "bead/vap-1"}}])
+        self.assertIs(error, self.REJECTED)
+        self.assertEqual(len(pushes), 1)
+
+    def test_a_push_refused_for_another_reason_is_not_forced(self):
+        # The remote head is already part of the candidate: this was no stale branch.
+        pushes, error, _, _ = self.publish(descends=True)
+        self.assertIs(error, self.REJECTED)
+        self.assertEqual(len(pushes), 1)
+
+    def test_a_new_pull_request_replaces_the_one_shown_on_the_source_bead(self):
+        metadata = mirror(phase=scan.PHASE_VERIFYING, bead_pr_shown=11)["metadata"]
+        _, error, _, set_metadata = self.publish(metadata=metadata, push=lambda kwargs: None)
+        self.assertIsNone(error)
+        set_metadata.assert_called_once_with("fleet-9", bead_pr_shown="")
+
+    def recover(self, metadata, exc):
+        bead = {"id": "fleet-9", "status": "in_progress", "labels": ["tier:local"], "metadata": metadata}
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan, "publish_committed_candidate", side_effect=exc), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch("builtins.print") as printed:
+            scan.recover_ci_candidates("token")
+        return set_metadata, set_labels, [str(c.args[0]) for c in printed.call_args_list]
+
+    PUBLISHING = {"repo": "o/r", "source_bead": "vap-1", "source_database": "vap",
+                  "phase": "verifying", "publication_state": "committed",
+                  "publication_workspace": "/w", "publication_branch": "bead/vap-1",
+                  "publication_ci": "no", "candidate_commit": "c2"}
+
+    def test_a_failed_push_logs_gits_stderr_without_the_token(self):
+        exc = subprocess.CalledProcessError(
+            1, ["git", "push"], stderr="remote: token says no\n ! [rejected] (non-fast-forward)\n")
+        set_metadata, set_labels, lines = self.recover(dict(self.PUBLISHING), exc)
+        detail = set_metadata.call_args.kwargs["recovery_result"]
+        self.assertIn("non-fast-forward", detail)
+        self.assertNotIn("token", detail)
+        self.assertIn("[redacted] says no", detail)
+        self.assertEqual(set_metadata.call_args.kwargs["publication_failures"], 1)
+        self.assertTrue(any("publication retry deferred" in line and "non-fast-forward" in line
+                            for line in lines))
+        set_labels.assert_not_called()
+
+    def test_the_same_failure_on_consecutive_scans_sets_the_bead_stuck(self):
+        exc = subprocess.CalledProcessError(1, ["git", "push"], stderr=" ! [rejected] (non-fast-forward)\n")
+        detail = scan.publication_failure(exc, "token")
+        metadata = {**self.PUBLISHING, "recovery_result": detail,
+                    "publication_failures": scan.PUBLICATION_RETRY_LIMIT - 1}
+        set_metadata, set_labels, lines = self.recover(metadata, exc)
+        set_labels.assert_called_once_with("fleet-9", ["tier:local", scan.STUCK_LABEL])
+        stuck = next(c.kwargs for c in set_metadata.call_args_list if c.kwargs.get("phase") == scan.PHASE_STUCK)
+        self.assertIn("non-fast-forward", stuck["repair_stuck_reason"])
+        give_up = next(c.kwargs["bead_give_up"] for c in set_metadata.call_args_list
+                       if "bead_give_up" in c.kwargs)
+        self.assertIn("non-fast-forward", give_up)
+        self.assertIn(f"{scan.PUBLICATION_RETRY_LIMIT} scans", give_up)
+
+    def test_a_different_failure_starts_the_count_again(self):
+        exc = RuntimeError("gitea 502")
+        metadata = {**self.PUBLISHING, "recovery_result": "something else",
+                    "publication_failures": scan.PUBLICATION_RETRY_LIMIT - 1}
+        set_metadata, set_labels, _ = self.recover(metadata, exc)
+        set_metadata.assert_called_once_with("fleet-9", recovery_result="gitea 502", publication_failures=1)
+        set_labels.assert_not_called()
 
 
 class ProjectRunFlagTests(unittest.TestCase):
