@@ -149,5 +149,55 @@ class ServerSideTests(unittest.TestCase):
             self.assertFalse(server_beads.waits_on_sibling("tal", {"id": "e.9", "metadata": {}}))
 
 
+def dep(bead_id, text, *blocks):
+    return {**row(bead_id, text), "dependencies": [{"depends_on_id": other, "type": "blocks"} for other in blocks]}
+
+
+class UnorderedTests(unittest.TestCase):
+    """Which siblings name one file with no dependency between them (vap-ifxc)."""
+
+    def test_beads_naming_one_file_with_no_dependency_are_listed_per_path(self):
+        rows = [row("e.3", "extend tally/cli.py"), row("e.1", "create tally/cli.py and README.md"),
+                row("e.2", "add to tally/cli.py"), row("e.4", "write docs/usage.md")]
+        self.assertEqual(sibling_order.unordered(rows), [{"path": "tally/cli.py", "beads": ["e.1", "e.2", "e.3"]}])
+
+    def test_beads_that_depend_on_each_other_are_not_listed(self):
+        rows = [row("e.1", "create tally/cli.py"), dep("e.2", "add to tally/cli.py", "e.1"),
+                dep("e.3", "more in tally/cli.py", "e.2")]  # e.3 follows e.1 through e.2
+        self.assertEqual(sibling_order.unordered(rows), [])
+
+    def test_a_bead_with_no_dependency_on_the_others_lists_all_it_may_collide_with(self):
+        rows = [row("e.1", "create tally/cli.py"), dep("e.2", "add to tally/cli.py", "e.1"),
+                row("e.3", "more in tally/cli.py")]
+        self.assertEqual(sibling_order.unordered(rows), [{"path": "tally/cli.py", "beads": ["e.1", "e.2", "e.3"]}])
+
+    def test_a_parent_link_or_a_dependency_loop_is_no_order(self):
+        linked = {**row("e.2", "add to a.py"), "dependencies": [{"depends_on_id": "e.1", "type": "parent-child"}]}
+        self.assertEqual(sibling_order.unordered([row("e.1", "a.py"), linked]),
+                         [{"path": "a.py", "beads": ["e.1", "e.2"]}])
+        loop = [dep("e.1", "a.py", "e.2"), dep("e.2", "a.py", "e.1")]
+        self.assertEqual(sibling_order.unordered(loop), [])  # each waits for the other: never started together
+
+    def test_paths_come_in_order_and_no_file_named_is_no_overlap(self):
+        rows = [row("e.1", "b.py and a.py"), row("e.2", "a.py, b.py"), row("e.3", "no file named")]
+        self.assertEqual([entry["path"] for entry in sibling_order.unordered(rows)], ["a.py", "b.py"])
+        self.assertEqual(sibling_order.unordered([]), [])
+
+    def test_the_note_is_one_line_and_capped(self):
+        self.assertEqual(sibling_order.serial_note([]), None)
+        one = [{"epic": "e", "path": "tally/cli.py", "beads": ["e.1", "e.2", "e.3"]}]
+        self.assertEqual(sibling_order.serial_note(one),
+                         "e.1, e.2 and e.3 all change tally/cli.py and have no dependency between them: "
+                         "they will run one after another.")
+        many = [{"epic": "e", "path": f"f{i}.py", "beads": ["e.1", "e.2"]} for i in range(7)]
+        note = sibling_order.serial_note(many)
+        self.assertNotIn("\n", note)
+        self.assertIn("e.1 and e.2 both change f0.py", note)
+        self.assertIn("f2.py", note)
+        self.assertNotIn("f3.py", note)
+        self.assertIn("4 more", note)
+        self.assertEqual(sibling_order.serial_note(many, total=30).count("27 more"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

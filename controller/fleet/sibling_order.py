@@ -7,7 +7,8 @@ the pull requests collide. So bead intake holds a bead while a sibling of the
 same epic that names one of its files is in flight, and starts it on a later
 scan, once that sibling is merged and closed.
 
-Pure functions only: which paths a bead names, and which sibling holds it.
+Pure functions only: which paths a bead names, which sibling holds it, and which
+siblings a handoff plan can say will run one after another (vap-ifxc).
 Server I/O lives in fleet/server_beads.py (epic_siblings, park_behind_sibling,
 waits_on_sibling).
 
@@ -118,3 +119,70 @@ def holder(paths, siblings, started=(), bead_id=None):
 
 def reason(sibling, path):
     return f"waiting for {sibling}, both change {path}"
+
+
+def _follows(rows):
+    """{bead id: every id in *rows* it waits for, through any chain of blocking dependencies}."""
+    direct = {row["id"]: set(server_beads.blockers_of(row)) for row in rows}
+    found = {}
+    for bead_id in direct:
+        seen, frontier = set(), [bead_id]
+        while frontier:
+            for other in direct.get(frontier.pop(), ()):
+                if other not in seen:
+                    seen.add(other)
+                    frontier.append(other)
+        found[bead_id] = seen
+    return found
+
+
+def unordered(rows):
+    """The paths several of *rows* name with no dependency to order them (vap-ifxc).
+
+    *rows* are the open beads of one epic. [{"path", "beads": ids in id order}], by
+    path: a bead is listed under a path when another bead names that path too and
+    neither waits for the other, directly or through other beads of *rows*. Those
+    are the ones bead intake holds one behind another.
+    """
+    follows = _follows(rows)
+    naming = {}
+    for row in rows:
+        for path in bead_paths(row):
+            naming.setdefault(path, []).append(row["id"])
+    found = []
+    for path in sorted(naming):
+        ids = naming[path]
+        free = sorted((bead_id for bead_id in ids
+                       if any(other != bead_id and other not in follows[bead_id] and bead_id not in follows[other]
+                              for other in ids)), key=str)
+        if free:
+            found.append({"path": path, "beads": free})
+    return found
+
+
+NOTE_ENTRIES = 3  # a plan's note names this many shared files, then counts the rest
+NOTE_BEADS = 4
+
+
+def serial_note(entries, total=None):
+    """One line for a handoff plan about *entries* ([{"path", "beads"}]), or None for none.
+    *total*: how many there are in all, when *entries* is already a capped list."""
+    if not entries:
+        return None
+    total = max(total or 0, len(entries))
+
+    def said(entry):
+        ids = [str(bead_id) for bead_id in entry["beads"]]
+        if len(ids) > NOTE_BEADS:
+            names = f"{', '.join(ids[:NOTE_BEADS])} and {len(ids) - NOTE_BEADS} more"
+        else:
+            names = f"{', '.join(ids[:-1])} and {ids[-1]}"
+        return f"{names} {'both' if len(ids) == 2 else 'all'} change {entry['path']}"
+
+    if total == 1:
+        return f"{said(entries[0])} and have no dependency between them: they will run one after another."
+    parts = [said(entry) for entry in entries[:NOTE_ENTRIES]]
+    if total > NOTE_ENTRIES:
+        parts.append(f"and {total - NOTE_ENTRIES} more shared files")
+    return (f"{'; '.join(parts)}. None of these has a dependency on the others it shares a file with: "
+            "they will run one after another.")
