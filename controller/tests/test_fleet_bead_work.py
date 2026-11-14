@@ -89,6 +89,35 @@ class TaskTextTests(unittest.TestCase):
                 self.assertEqual(bead_work.render_task({"description": "Do X.",
                                                         "metadata": {"fleet_owner_answers": broken}}), "Do X.")
 
+    # vap-vi32: a worker saw only its small bead. One followed a discovered bead's "standardise
+    # on exit status 1" against the epic's "exit 2 on bad input"; one built in M1 what M2 owned.
+
+    EPIC = {"id": "tally-88k", "title": "M2 command line", "description": "Exit 2 on bad input.\n" + "y" * 9000}
+
+    def test_a_bead_under_an_epic_gets_the_epics_text(self):
+        text = bead_work.render_context(self.EPIC)
+        self.assertTrue(text.startswith("\n\n## Epic tally-88k: M2 command line\n"))
+        self.assertIn("Exit 2 on bad input.", text)
+        self.assertLess(len(text), bead_work.EPIC_CONTEXT_CHARS + 400)
+        self.assertNotIn("the epic wins", text)
+        self.assertEqual(bead_work.render_context(None), "")
+
+    def test_a_fleet_filed_bead_is_told_the_epic_wins_and_shown_where_it_came_from(self):
+        source = {"id": "tally-88k.3", "title": "tally months", "description": "Print months.",
+                  "acceptance_criteria": "Exit 2 on a bad month."}
+        text = bead_work.render_context(self.EPIC, source=source, fleet_filed=True)
+        self.assertIn("the epic wins", text)
+        self.assertIn("## Discovered while working tally-88k.3: tally months", text)
+        self.assertIn("Print months.", text)
+        self.assertIn("Exit 2 on a bad month.", text)
+
+    def test_a_fleet_filed_bead_is_told_what_later_epics_own(self):
+        later = [{"id": "tally-88k", "title": "M2 command line", "description": "The tally command."}]
+        text = bead_work.render_context({"id": "tally-baj", "title": "M1", "description": "No CLI."},
+                                        later=later, fleet_filed=True)
+        self.assertIn("- tally-88k: M2 command line: The tally command.", text)
+        self.assertIn("Do not build", text)
+
     def test_empty_fields_add_no_heading(self):
         self.assertEqual(bead_work.render_task({"description": "Do X.", "design": "  "}), "Do X.")
         self.assertEqual(bead_work.render_task({}), "")

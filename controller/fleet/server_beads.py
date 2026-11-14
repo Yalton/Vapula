@@ -623,6 +623,27 @@ def open_descendants(database, bead_id):
     return found
 
 
+def epic_of(database, row):
+    """The nearest epic above the bead *row* (its record), or None."""
+    seen = {row.get("id")}
+    for _ in range(PIN_DEPTH):
+        parent = row.get("parent")
+        if not parent or parent in seen:
+            return None
+        seen.add(parent)
+        row = show(database, parent) or {}
+        if row.get("issue_type") == "epic":
+            return row
+    return None
+
+
+def dependent_epics(database, epic_id):
+    """The open epics that wait for *epic_id*, with their text: work a later epic owns (vap-vi32)."""
+    return [row for row in run_json(database, ["dep", "list", epic_id, "--direction", "up"])
+            if row.get("issue_type") == "epic" and row.get("status") != "closed"
+            and (row.get("dependency_type") or row.get("type")) not in LINK_TYPES]
+
+
 def close(database, bead_id, reason):
     """Close *bead_id*; a bead someone already closed counts as closed.
 

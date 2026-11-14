@@ -65,6 +65,17 @@ class PromptTests(unittest.TestCase):
                      "Quiz errors", "npm run dev", "Playwright MCP", walk.RESULT_FILE):
             self.assertIn(part, text)
 
+    def test_the_prompt_names_the_later_epics_whose_work_is_not_a_bug_here(self):
+        """vap-vi32: the walk of M1 ("No CLI in this epic") filed "README promises a command
+        line but there is none"; the command line was all of M2, the epic waiting for M1."""
+        epic = {"id": "tally-baj", "title": "M1 library", "description": "No CLI in this epic."}
+        later = [{"id": "tally-88k", "title": "M2 command line", "description": "The tally command.\n" + "x" * 900}]
+        text = walk.prompt(repo="o/tally", epic=epic, children=[], later=later)
+        self.assertIn("- tally-88k: M2 command line: The tally command. xxx", text)
+        self.assertIn("is not a bug", text)
+        self.assertLess(len(text), len(walk.prompt(repo="o/tally", epic=epic, children=[])) + 900)
+        self.assertNotIn("is not a bug", walk.prompt(repo="o/tally", epic=epic, children=[]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5735,6 +5735,7 @@ class JourneyWalkTests(unittest.TestCase):
                 patch.object(scan.server_beads, "note") as note, \
                 patch.object(scan.server_beads, "add_labels") as labels, \
                 patch.object(scan.server_beads, "file_child", side_effect=["vap-b1", "vap-b2"]) as child, \
+                patch.object(scan.server_beads, "dependent_epics", side_effect=self.later), \
                 patch.object(scan, "prepare_worker_workspace") as prepare, \
                 patch.object(scan, "start_isolated", return_value=worker) as start, \
                 patch.object(scan, "worker_terminal_status", return_value=status), \
@@ -5767,6 +5768,21 @@ class JourneyWalkTests(unittest.TestCase):
         self.assertEqual(metadata.call_args.kwargs[scan.journey_walk.STATE], "running")
         self.assertIn("fleet-worker-w", scan.walk_containers())  # the reaper leaves it alone
         self.assertEqual(self.written()["fleet_walk_key"], "k")
+
+    later = staticmethod(lambda database, epic_id: [])
+
+    def test_the_walk_is_told_what_the_epics_waiting_for_this_one_own(self):
+        # vap-vi32: M1's walk filed "there is no command line", which was all of M2.
+        self.later = lambda database, epic_id: [{"id": "vap-m4", "title": "M4: Flashcards", "description": "Cards."}]
+        self.advance(self.epic())
+        self.assertIn("- vap-m4: M4: Flashcards: Cards.", self.calls["start"].call_args.args[1])
+
+    def test_a_walk_still_starts_when_the_later_epics_cannot_be_read(self):
+        def down(database, epic_id):
+            raise scan.server_beads.Unreachable("down")
+        self.later = down
+        self.assertEqual(self.advance(self.epic()), 1)
+        self.assertIn("M3: Quizzes", self.calls["start"].call_args.args[1])
 
     def test_a_walk_waits_for_a_launch_slot_and_the_epic_stays_open(self):
         self.assertEqual(self.advance(self.epic(), budget=0), 0)
@@ -6381,6 +6397,51 @@ class BeadWorkerTests(unittest.TestCase):
         self.assertIn("This bead was waiting on the owner", prompts["yes"])
         self.assertIn(f"/workspace/{scan.bead_work.NEEDS_OWNER_FILE}", prompts["yes"])
         self.assertNotIn("This bead was waiting on the owner", prompts[""])
+
+    # vap-vi32: the worker of a discovered or walk bead saw only that bead.
+
+    def queued_body(self, rows, later=()):
+        claimed = {"id": "tally-88k.5", "title": "Standardise exit status", "description": "Use exit 1."}
+        with patch.object(scan.server_beads, "show", side_effect=lambda database, bead_id: rows.get(bead_id)), \
+                patch.object(scan.server_beads, "dependent_epics", return_value=list(later)) as dependents, \
+                patch.object(scan.beads, "create", return_value="fleet-1") as create, patch("builtins.print"):
+            scan.queue_repo_bead("o/tally", "tally", claimed, "local", {})
+        return create.call_args.kwargs["body"], dependents
+
+    EPIC_ROWS = {"tally-88k": {"id": "tally-88k", "issue_type": "epic", "title": "M2 command line",
+                               "description": "Exit 2 on bad input."},
+                 "tally-88k.3": {"id": "tally-88k.3", "parent": "tally-88k", "title": "tally months",
+                                 "description": "Print months."}}
+
+    def test_a_discovered_bead_is_queued_with_its_epic_and_the_bead_it_came_from(self):
+        rows = {**self.EPIC_ROWS, "tally-88k.5": {
+            "id": "tally-88k.5", "parent": "tally-88k", "external_ref": "fleet-discovery:ab",
+            "metadata": {"fleet_discovered_from": "tally-88k.3"}}}
+        body, _ = self.queued_body(rows, later=[{"id": "tally-9", "title": "M3 export", "description": "CSV."}])
+        self.assertTrue(body.startswith("Use exit 1.\n\n## Epic tally-88k: M2 command line"))
+        for part in ("Exit 2 on bad input.", "the epic wins", "Discovered while working tally-88k.3", "Print months.",
+                     "- tally-9: M3 export: CSV."):
+            self.assertIn(part, body)
+
+    def test_a_discovered_bead_filed_under_its_source_is_shown_that_source(self):
+        # Filed before vap-ga1b: a child of the worker's bead, with no metadata.
+        rows = {**self.EPIC_ROWS, "tally-88k.5": {"id": "tally-88k.5", "parent": "tally-88k.3",
+                                                  "external_ref": "fleet-discovery:ab"}}
+        self.assertIn("Discovered while working tally-88k.3", self.queued_body(rows)[0])
+
+    def test_an_owners_bead_is_queued_with_its_epic_only(self):
+        rows = {**self.EPIC_ROWS, "tally-88k.5": {"id": "tally-88k.5", "parent": "tally-88k"}}
+        body, dependents = self.queued_body(rows)
+        self.assertIn("Exit 2 on bad input.", body)
+        self.assertNotIn("the epic wins", body)
+        dependents.assert_not_called()
+
+    def test_a_bead_without_an_epic_or_a_readable_server_is_queued_as_it_is(self):
+        self.assertEqual(self.queued_body({"tally-88k.5": {"id": "tally-88k.5"}})[0], "Use exit 1.")
+        with patch.object(scan.server_beads, "show", side_effect=scan.server_beads.Unreachable("down")), \
+                patch.object(scan.beads, "create", return_value="fleet-1") as create, patch("builtins.print"):
+            scan.queue_repo_bead("o/tally", "tally", {"id": "t-1", "title": "T", "description": "Do X."}, "local", {})
+        self.assertEqual(create.call_args.kwargs["body"], "Do X.")
 
     def test_intake_marks_an_ask_bead_and_clears_the_mark_when_the_label_goes(self):
         with patch.object(scan.beads, "create", return_value="fleet-1") as create, patch("builtins.print"):

@@ -2739,6 +2739,26 @@ class FinishedEpicTests(unittest.TestCase):
                 with patch.object(server_beads, "run_json", side_effect=self.listed):
                     self.assertEqual([epic["id"] for epic, _ in server_beads.finished_epics("vap")], finished)
 
+    def test_epic_of_is_the_nearest_epic_above_a_bead(self):
+        rows = {"e": {"id": "e", "issue_type": "epic"}, "e.1": {"id": "e.1", "parent": "e", "issue_type": "task"},
+                "e.1.1": {"id": "e.1.1", "parent": "e.1"}, "t": {"id": "t"}, "loop": {"id": "loop", "parent": "loop"}}
+        with patch.object(server_beads, "show", side_effect=lambda database, bead_id: rows.get(bead_id)):
+            self.assertEqual(server_beads.epic_of("vap", rows["e.1.1"])["id"], "e")
+            self.assertEqual(server_beads.epic_of("vap", rows["e.1"])["id"], "e")
+            for alone in ("e", "t", "loop"):
+                self.assertIsNone(server_beads.epic_of("vap", rows[alone]))
+            self.assertIsNone(server_beads.epic_of("vap", {"id": "x", "parent": "gone"}))
+
+    def test_dependent_epics_are_the_open_epics_an_epic_blocks(self):
+        # vap-vi32: M2 waits for M1, so M2's scope is not a gap in M1.
+        rows = [{"id": "m2", "issue_type": "epic", "status": "open", "dependency_type": "blocks"},
+                {"id": "m1.1", "issue_type": "task", "status": "open", "dependency_type": "parent-child"},
+                {"id": "done", "issue_type": "epic", "status": "closed", "dependency_type": "blocks"},
+                {"id": "seen", "issue_type": "epic", "status": "open", "dependency_type": "related"}]
+        with patch.object(server_beads, "run_json", return_value=rows) as run_json:
+            self.assertEqual([row["id"] for row in server_beads.dependent_epics("vap", "m1")], ["m2"])
+        run_json.assert_called_once_with("vap", ["dep", "list", "m1", "--direction", "up"])
+
     def test_open_descendants_walks_every_level(self):
         tree = {"e": [{"id": "e.1", "status": "closed"}, {"id": "e.2", "status": "open"}],
                 "e.1": [{"id": "e.1.1", "status": "closed"}], "e.1.1": [{"id": "e.1.1.1", "status": "blocked"}]}
