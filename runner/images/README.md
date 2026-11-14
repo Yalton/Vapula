@@ -1,0 +1,86 @@
+# Run images
+
+General images for `vapula run` (see `docs/compute-offload.md`, "Images"),
+one per toolchain. A repository names one of them in `.vapula/run.toml`; it
+does not supply its own Dockerfile.
+
+| Image | Contents |
+|---|---|
+| `run-dotnet8` | .NET 8 SDK 8.0.428 on Debian 12 |
+| `run-godot47` | Godot 4.7-stable .NET ("mono") build for headless use, .NET 8 SDK 8.0.428, on Debian 12 |
+| `run-python` | Python 3.13 on Debian 13, with uv, pytest and pytest-xdist |
+
+All three are x86_64 only.
+
+## The user
+
+Every image has the user `worker`, UID 10001, with home `/home/worker` and
+working directory `/workspace`, and runs as `10001:1000` by default. These
+are the IDs of the fleet worker image (`controller/worker-image/Dockerfile`),
+so the runner can start a run container with the fleet's hardening flags
+(`controller/fleet/isolation.py`, `_hardening_args`) unchanged:
+`--user 10001:1000`, `--cap-drop ALL`, `no-new-privileges`, and a tmpfs at
+`/home/worker` owned by `10001:10001`. Do not change the IDs in one image
+only.
+
+The cache directories a repository is likely to name under `[cache]`
+(`/home/worker/.nuget/packages`, `/home/worker/.cache/pip`,
+`/home/worker/.cache/uv`) exist in the image and belong to `worker`, so a
+new named volume mounted there is writable by UID 10001.
+
+## Build
+
+Each image builds from its own directory; nothing outside it is read.
+`REGISTRY` is the Gitea registry path the controller's image allowlist
+names, for example `gitea.example/fleet`.
+
+```sh
+REGISTRY=gitea.example/fleet
+docker build -t "$REGISTRY/run-dotnet8:latest" runner/images/run-dotnet8
+docker build -t "$REGISTRY/run-godot47:latest" runner/images/run-godot47
+docker build -t "$REGISTRY/run-python:latest"  runner/images/run-python
+```
+
+## Check
+
+Run each image the way the runner will before pushing it:
+
+```sh
+docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-dotnet8:latest" dotnet --version
+docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-godot47:latest" godot --headless --version
+docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-python:latest"  python3 --version
+```
+
+Expected: `8.0.428`, `4.7.stable.mono.official.5b4e0cb0f`, `Python 3.13.x`.
+
+## Push
+
+```sh
+docker login "${REGISTRY%%/*}"
+docker push "$REGISTRY/run-dotnet8:latest"
+docker push "$REGISTRY/run-godot47:latest"
+docker push "$REGISTRY/run-python:latest"
+```
+
+A pool host pulls an image the first time a run names it. After pushing a
+rebuilt image, pull it on each pool host, or the host keeps running its
+cached copy.
+
+## Changing a version
+
+Every download is pinned: base images by tag and digest, Godot by version
+and SHA-256, Python packages by exact version. Change the tag, URL and hash
+together.
+
+- **Base digest:** `docker pull IMAGE:TAG`, then
+  `docker image inspect IMAGE:TAG --format '{{.RepoDigests}}'`.
+- **Godot:** the SHA-256 is the `digest` GitHub lists for the release asset
+  (`https://api.github.com/repos/godotengine/godot/releases/tags/4.7-stable`).
+  `run-godot47` stays on 4.7-stable rather than a later 4.7 patch because a
+  project's `.csproj` names `Godot.NET.Sdk/4.7.0`, and the engine must be the
+  same build as its GodotSharp assemblies. A project on another Godot version
+  needs another image.
+- `run-godot47/nuget-godot.config` registers the NuGet packages inside the
+  Godot archive as a machine-wide source, so `dotnet restore` of a Godot
+  project finds `Godot.NET.Sdk` without the network. Packages a project adds
+  beyond those still come from nuget.org or a `[cache]` volume.
