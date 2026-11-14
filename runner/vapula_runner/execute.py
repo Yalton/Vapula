@@ -18,7 +18,7 @@ between the last output and the clean-up.
 
 What a run creates, and how a sweeper finds it after a crash:
 
-- containers named `vrun-<run id>` (and short-lived `vrun-<run id>-...`
+- containers named `vrun-<run id>` (and short-lived `vrun-<run id>_...`
   helpers), labelled `vapula.runner=1` and `vapula.runner.run=<run id>`;
 - cache volumes named `vrun-cache-...`, labelled `vapula.runner=1` and
   `vapula.runner.kind=cache`; these are the only thing meant to outlive a run;
@@ -37,6 +37,7 @@ import os
 import re
 import select
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -279,6 +280,9 @@ def create_argv(spec: RunSpec) -> list[str]:
         # No core dumps: a crashing process would otherwise write a large core
         # file into the workspace.
         "--ulimit", "core=0",
+        # The output is read from the attached stream. Docker's own copy of it
+        # would be a log file of unbounded size on the host; nothing reads it.
+        "--log-driver", "none",
         # Tools write caches and state under $HOME and /tmp, so the root
         # filesystem stays writable; its layer goes with the container. The
         # workspace is the only host path mounted.
@@ -345,15 +349,40 @@ def make_run_writable(workspace: Path) -> None:
 
 
 def _own_tree(path: Path) -> None:
-    """Reopen directories this user owns so that rmtree can empty them."""
-    for directory, directories, _ in os.walk(path):
-        for name in directories:
-            child = Path(directory) / name
+    """Reopen directories this user owns so that rmtree can empty them.
+
+    It works by path, so it is only for a tree nothing else is writing to: the
+    caller skips it while a container of the run may still be alive. It keeps
+    its own list of directories instead of recursing, because a run can leave
+    a tree thousands of directories deep.
+    """
+    pending = [str(path)]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                children = [entry.path for entry in entries if entry.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue        # not ours to read, or a path too long to name: the helper's job
+        for child in children:
             try:
-                if not child.is_symlink():
-                    child.chmod(child.stat().st_mode | 0o700)
+                os.chmod(child, stat.S_IMODE(os.lstat(child).st_mode) | 0o700)
             except OSError:
                 pass
+            pending.append(child)
+
+
+def _remove_tree(path: Path) -> None:
+    """Delete what this user can of a tree; the caller looks at what is left.
+
+    rmtree recurses on older Pythons and holds a descriptor per level on all
+    of them, so a very deep tree ends it early. That must not end the
+    clean-up: the helper container and the final check come after it.
+    """
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except RecursionError:
+        pass
 
 
 class Run:
@@ -405,7 +434,9 @@ class Run:
                               text=True, errors="replace", timeout=timeout, check=False)
 
     def _helper(self, suffix: str) -> str:
-        name = f"{container_name(self.spec.run_id)}-{suffix}"
+        # "_" cannot be in a run id, so a helper never has the name of another
+        # run's container (run "aa" and run "aa-clean").
+        name = f"{container_name(self.spec.run_id)}_{suffix}"
         self._containers.append(name)
         return name
 
@@ -546,7 +577,8 @@ class Run:
             if os.path.lexists(str(self.spec.workspace)):
                 errors.append(f"workspace {self.spec.workspace} is not in a run directory; left in place")
         else:
-            error = self._remove_run_dir(run_dir)
+            # With a container possibly still alive, nothing is changed by path.
+            error = self._remove_run_dir(run_dir, quiet=not errors)
             if error:
                 errors.append(error)
         if errors:
@@ -567,11 +599,13 @@ class Run:
         except (OSError, subprocess.SubprocessError) as error:
             return f"container {name} could not be removed: {error}"
 
-    def _remove_run_dir(self, run_dir: Path) -> str:
+    def _remove_run_dir(self, run_dir: Path, quiet: bool = True) -> str:
+        """Delete the run directory. *quiet* says every container of the run is gone."""
         workspace = run_dir / "workspace"
-        _own_tree(run_dir)
+        if quiet:
+            _own_tree(run_dir)
         if workspace.is_dir() and not workspace.is_symlink():
-            shutil.rmtree(workspace, ignore_errors=True)
+            _remove_tree(workspace)
             if workspace.exists() and container_name(self.spec.run_id) in self._containers:
                 # What is left belongs to the run user.
                 cleaner = self._helper("clean")
@@ -582,7 +616,7 @@ class Run:
                 error = self._remove_container(cleaner)
                 if error:
                     self.cleanup_errors.append(error)
-        shutil.rmtree(run_dir, ignore_errors=True)
+        _remove_tree(run_dir)
         if os.path.lexists(run_dir):
             return f"run directory {run_dir} could not be removed"
         return ""
