@@ -126,3 +126,89 @@ def uninstalled_pytest_jobs(text):
     if not isinstance(jobs, dict):
         return []
     return [str(name) for name, job in jobs.items() if job_runs_uninstalled_pytest(job)]
+
+
+WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
+
+
+def declares_pytest(list_dir, read_file, log=None):
+    """Whether a top-level dependency file mentions pytest; unknown counts as yes.
+
+    *list_dir(path)* returns a Gitea contents listing ("" is the top level) and
+    *read_file(path)* the file's text, or None when it is missing.
+    """
+    try:
+        for entry in list_dir("") or []:
+            name = entry.get("name") or entry.get("path", "")
+            if entry.get("type") == "dir" and name == "requirements":
+                return True  # requirements/*.txt: not inspected, assume declared
+            if entry.get("type", "file") == "file" and PYTEST_DECLARATIONS.fullmatch(name):
+                text = read_file(name)
+                if text is None or "pytest" in text.lower():
+                    return True
+    except Exception as exc:  # noqa: BLE001 - outage: never hold on it
+        if log:
+            log(f"could not list dependency files ({exc.__class__.__name__}); not checked")
+        return True
+    return False
+
+
+def workflow_files_problem(repo, ref, list_dir, read_file, declares=None, log=None,
+                           actions_enabled=None):
+    """Why no pull from *ref* of *repo* can ever report checks, or None.
+
+    Shared by the scanner's pre-launch check and the handoff plan (vap-rvoz).
+    *list_dir(path)* returns a Gitea contents listing and raises when the
+    directory is absent; *read_file(path)* returns the text or None when it is
+    missing. A workflow that cannot be fetched is given the benefit of the
+    doubt: an outage must never hold work. *declares()* says whether the
+    repository declares pytest (default: :func:`declares_pytest`).
+    *actions_enabled()* returns the repository's Gitea ``has_actions`` flag:
+    only an explicit False is a problem (vap-9hdt), since with Actions off a
+    valid workflow file never runs.
+    """
+    if actions_enabled is not None:
+        try:
+            enabled = actions_enabled()
+        except Exception as exc:  # noqa: BLE001 - outage: never hold on it
+            enabled = None
+            if log:
+                log(f"could not read the repository's Actions setting "
+                    f"({exc.__class__.__name__}); not checked")
+        if enabled is False:
+            return (f"{repo} has Gitea Actions turned off, so no pull request from it can "
+                    "ever report checks; enable Actions in the repository settings")
+    if declares is None:
+        def declares():
+            return declares_pytest(list_dir, read_file, log)
+    found = False
+    for directory in WORKFLOW_DIRS:
+        try:
+            entries = list_dir(directory)
+        except Exception:  # noqa: BLE001 - absent directory is a 404
+            continue
+        for entry in entries or []:
+            path = entry.get("path", "") if isinstance(entry, dict) else ""
+            if not path.endswith((".yml", ".yaml")):
+                continue
+            found = True
+            try:
+                text = read_file(path)
+            except Exception as exc:  # noqa: BLE001 - outage: never hold on it
+                if log:
+                    log(f"could not read {path} ({exc.__class__.__name__}); not checked")
+                continue
+            problem = workflow_problem(text) if text is not None else None
+            if problem:
+                return (f"{path} on {ref} {problem}, so Gitea cannot run its checks; "
+                        "fix the workflow file")
+            jobs = uninstalled_pytest_jobs(text) if text is not None else []
+            if jobs and not declares():
+                return (f"{path} on {ref} runs pytest in job {', '.join(jobs)} but no earlier "
+                        "step installs it and the repository declares no pytest dependency, "
+                        "so its checks can only fail; add a step such as `pip install pytest` "
+                        "(or install the project's test requirements) before the test step")
+    if not found:
+        return (f"{repo} has no CI workflow under {' or '.join(WORKFLOW_DIRS)}, so no "
+                "pull request from it can ever report checks")
+    return None
