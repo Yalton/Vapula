@@ -59,6 +59,15 @@ class HolderTests(unittest.TestCase):
     def test_a_ready_sibling_holds_nothing_so_two_ready_beads_never_hold_each_other(self):
         self.assertIsNone(self.holder([row("t-1", "Files: tally/cli.py")]))
 
+    def test_a_sibling_that_waits_for_this_bead_never_holds_it(self):
+        # vap-tkzf: a sibling deferred behind this bead has a queue mirror and names the same
+        # file; holding this bead for it would leave the two waiting on each other.
+        waiting = {**row("t-1", "Files: tally/cli.py"),
+                   "dependencies": [{"issue_id": "t-1", "depends_on_id": "t-2", "type": "blocks"}]}
+        self.assertEqual(self.holder([waiting], started={"t-1"}), ("t-1", "tally/cli.py"))
+        self.assertIsNone(sibling_order.holder(self.PATHS, [waiting], {"t-1"}, "t-2"))
+        self.assertEqual(sibling_order.holder(self.PATHS, [waiting], {"t-1"}, "t-3"), ("t-1", "tally/cli.py"))
+
     def test_someone_elses_claim_is_not_the_fleets_work(self):
         self.assertIsNone(self.holder([row("t-1", "tally/cli.py", status="in_progress", assignee="dalton")]))
 

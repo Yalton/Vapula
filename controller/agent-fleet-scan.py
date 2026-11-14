@@ -5428,6 +5428,7 @@ FRESH_ATTEMPT_FIELDS = {
     "recovery_result": "", "stuck_reason": "", "ci_failure_log": "", "ci_log_unavailable": "", "conflict_finalize_failures": 0,
     "verify_infra_failures": 0, "candidate_commit": "", "publication_state": "",
     "merge_commit_sha": "", "bead_needs_owner": "", "needs_owner_question": "", "needs_owner_kept": "",
+    "bead_waits_for": "", "bead_deferred": "",
     "issue_assumptions": "", "bead_wip_cleaned": "", "bead_branches_cleaned": "", **HELD_FIELDS,
     **bug_outcome.CLEARED,
     **{attempts_key(t): 0 for t in project.TIERS}}
@@ -5727,7 +5728,7 @@ def park_behind_sibling(repo, database, claimed, index):
         return False
     siblings = server_beads.epic_siblings(database, claimed)
     started = {row["id"] for row in siblings if bead_work.external_ref(repo, row["id"]) in index}
-    found = sibling_order.holder(paths, siblings, started)
+    found = sibling_order.holder(paths, siblings, started, bead_id)
     if not found:
         return False
     why = sibling_order.reason(*found)
@@ -7034,6 +7035,33 @@ NEEDS_OWNER_HINT = (f"Answer in the bead (its description or a note), then remov
                     f"the bead's ticket thread in Vapula, which does both.")
 
 
+# A bead whose worker says it only waits for other open beads is made to wait for them
+# rather than handed to a human (vap-tkzf), at most this often: a worker that keeps saying
+# so is wrong about what it needs, and a person has to look.
+MAX_HANDBACK_DEFERRALS = 2
+
+
+def waiting_deferral(database, bead_id, waits):
+    """Make the source bead wait for the beads in *waits* that are still open.
+
+    Returns (the beads that now block it, this deferral's number), or ([], why it
+    cannot wait): it was deferred MAX_HANDBACK_DEFERRALS times already, or no named
+    bead is an open bead of this database that bd lets it wait for, so the wait would
+    never end or the worker's reason is wrong.
+    """
+    source = server_beads.show(database, bead_id) or {}
+    try:
+        done = int((source.get("metadata") or {}).get(server_beads.DEFERRALS_KEY) or 0)
+    except (TypeError, ValueError):
+        done = MAX_HANDBACK_DEFERRALS  # a count nobody can read: let a person look
+    if done >= MAX_HANDBACK_DEFERRALS:
+        return [], f"the bead was deferred {done} times already for beads it waits for"
+    blocking = server_beads.wait_for(database, bead_id, waits)
+    if not blocking:
+        return [], "none of them is an open bead in this database that it can wait for"
+    return blocking, done + 1
+
+
 def total_attempts(metadata):
     return sum(int(value or 0) for key, value in metadata.items()
                if str(key).startswith("attempts_") and str(value or 0).isdigit())
@@ -7230,10 +7258,39 @@ def project_one_bead_status(mirror, token):
     if (metadata.get("bead_give_up") and not metadata.get("bead_released")
             and not metadata.get("completion_pr")):
         reason = metadata["bead_give_up"]
+        waits = (metadata.get("bead_waits_for") or "").split() if metadata.get("bead_needs_owner") else []
+        if waits:
+            # vap-tkzf: the agent only waits for other beads. bead_deferred ("<number> <ids>") is
+            # written before any server change that counts, so a replay neither counts the
+            # deferral twice nor reads its own count as the limit.
+            number, *blocking = (metadata.get("bead_deferred") or "").split() or [""]
+            if not number:
+                blocking, number = waiting_deferral(database, bead_id, waits)
+                if blocking:
+                    beads.set_metadata(mirror["id"], bead_deferred=" ".join([str(number), *blocking]))
+            if blocking:
+                names = ", ".join(blocking)
+                server_beads.set_metadata(database, bead_id, **{server_beads.DEFERRALS_KEY: int(number)})
+                server_beads.note(database, bead_id, (
+                    f"Fleet deferred this bead (deferral {number} of {MAX_HANDBACK_DEFERRALS}): its agent "
+                    f"reported that it only waits for {names}, still open. It is now blocked by "
+                    f"{names} and the fleet tries it again once {'it closes' if len(blocking) == 1 else 'they close'}."
+                    f"\n\nThe agent wrote:\n{metadata['bead_needs_owner']}"))
+                if not server_beads.release(database, bead_id, reason):
+                    print(f"  {repo} {bead_id}: unclaiming failed or fleet no longer held the claim")
+                beads.set_metadata(mirror["id"], bead_released=1)
+                if mirror.get("status") != "closed":
+                    beads.close(mirror["id"])
+                print(f"  {repo} {bead_id}: deferred until {names} {'closes' if len(blocking) == 1 else 'close'} "
+                      f"(deferral {number} of {MAX_HANDBACK_DEFERRALS}); not handed to a human")
+                return
+            reason = f"{reason}, but {number}"
         if metadata.get("bead_needs_owner"):
             # Not a failure: the agent stopped to ask, so only human is added.
+            said = (f"\n\nThe agent said the bead only waits for {', '.join(waits)}, but {number}."
+                    if waits else "")
             text = (f"The agent found no safe assumption and needs the owner:\n"
-                    f"{metadata['bead_needs_owner']}\n\n{NEEDS_OWNER_HINT}")
+                    f"{metadata['bead_needs_owner']}{said}\n\n{NEEDS_OWNER_HINT}")
             labels = list(BEAD_NEEDS_OWNER_LABELS)
         else:
             text = f"Fleet gave up: {reason.rstrip('.')}. {BEAD_REQUEUE_HINT}"
@@ -7724,6 +7781,11 @@ def hand_to_owner(bead, metadata, candidate, token):
     cannot be pushed, or that publication refuses, is moved aside on the fleet
     host. The projection labels the source bead human (not fleet:failed) with
     the agent's question. The run moves on; dependents stay blocked.
+
+    A question whose first line says the bead only waits for other beads
+    (bead_work.handback_waits, vap-tkzf) records them in bead_waits_for: the
+    projection then makes the bead wait for those still open instead of
+    labelling it, and falls back to the owner when it cannot.
     """
     _, source_id = bead_source(metadata)
     workspace = metadata.get("candidate_workspace") or ""
@@ -7756,11 +7818,14 @@ def hand_to_owner(bead, metadata, candidate, token):
                                                                           if branch not in recorded else recorded),
                                needs_owner_resume=resume)
     note = f"{metadata['needs_owner_question'].strip()}\n\n{where}"
-    reason = "the agent found no safe assumption and needs the owner"
+    waits = bead_work.handback_waits(metadata["needs_owner_question"])
+    reason = (f"the agent reported that the bead only waits for other beads ({', '.join(waits)})" if waits
+              else "the agent found no safe assumption and needs the owner")
     beads.set_labels(bead["id"], stuck_labels(bead))
-    set_phase(bead, PHASE_STUCK, stuck_reason=reason, bead_needs_owner=note)
+    set_phase(bead, PHASE_STUCK, stuck_reason=reason, bead_needs_owner=note, bead_waits_for=" ".join(waits))
     report_work(bead, reason, token, give_up=True)
     print(f"  {work_name(metadata)}: {reason}; work kept unmerged")
+    return waits
 
 
 def finalize_terminal_candidate(bead, token):
@@ -7936,9 +8001,13 @@ def _finalize_terminal_candidate(bead, token):
         )
         candidate, metadata = take_worker_notes(bead, metadata, candidate, workspace, normal, review_fields)
         if normal and bead_source(metadata) and metadata.get("needs_owner_question"):
-            hand_to_owner(bead, metadata, candidate, token)
-            note_view_result(worker.container, "The agent needs the owner; the work was kept "
-                             "unmerged and the bead handed back.", failed=True)
+            if waits := hand_to_owner(bead, metadata, candidate, token):
+                note_view_result(worker.container, f"The agent reported that the bead only waits for "
+                                 f"{', '.join(waits)}; it is tried again once they close, or handed to "
+                                 "the owner if it cannot wait for them. Its work was kept unmerged.")
+            else:
+                note_view_result(worker.container, "The agent needs the owner; the work was kept "
+                                 "unmerged and the bead handed back.", failed=True)
             return True
         candidate, metadata = take_bug_outcome(bead, metadata, candidate, workspace, controller_workspace)
         record = bug_outcome.from_metadata(metadata, metadata.get(active_conversation_key(metadata)) or "run")
@@ -9270,6 +9339,10 @@ The controller records it on the bead and the change still merges.
 Only if no safe assumption exists (any choice could do real harm or be costly to
 undo), stop: write the question the owner must answer, and what you tried, to
 `{workdir}/.fleet-needs-owner.md`, then finish. That work is kept but not merged.
+If the only thing stopping you is that work from other open beads has not merged yet,
+make the first line of that file `fleet-reason: waits_for <bead id> <bead id>` (the exact
+ids, nothing else on the line) and explain below it. The bead then waits for those beads
+and is tried again when they close, without the owner. Use it for nothing else.
 
 Optional: if you learned up to 3 durable facts about this repository that would
 help the next agent (a test command, a layout rule, a pitfall), write them one
