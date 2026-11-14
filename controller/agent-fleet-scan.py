@@ -6897,6 +6897,16 @@ def merged_after_intake(pull, metadata):
     return merged is None or intake is None or merged >= intake
 
 
+def closed_after_intake(pull, metadata):
+    """False only for a pull request provably closed before this mirror's current run.
+
+    Gitea reports a closed pull request's head.sha as the tip of its branch name, so
+    once a re-run pushes to that branch the old run's closed pull request appears to
+    carry the new candidate (vap-011p)."""
+    closed, intake = _instant(pull.get("closed_at") or ""), _instant(metadata.get("bead_intake_at") or "")
+    return closed is None or intake is None or closed >= intake
+
+
 def complete_merged_bead_pull(repo, pull, bead_id, index, token=None):
     mirror = index.get(bead_work.external_ref(repo, bead_id))
     if mirror is None:
@@ -6928,7 +6938,8 @@ def give_up_on_closed_bead_pull(repo, pull, index):
     phase = metadata.get("phase")
     conflict_stuck = phase == PHASE_STUCK and metadata.get("publication_state") == "merge-conflict"
     if (metadata.get("bead_give_up") or not (phase == PHASE_AWAITING_CI or conflict_stuck)
-            or metadata.get("candidate_commit") != (pull.get("head") or {}).get("sha")):
+            or metadata.get("candidate_commit") != (pull.get("head") or {}).get("sha")
+            or not closed_after_intake(pull, metadata)):
         return False
     reason = f"pull request #{pull['number']} was closed without merging"
     beads.set_labels(mirror["id"], stuck_labels(mirror))
@@ -7047,6 +7058,20 @@ def pull_state(pull):
     return "merged" if pull.get("merged") or pull.get("merged_at") else str(pull.get("state") or "open")
 
 
+def merged_after_hand_back(mirror, database, bead_id):
+    """Whether *mirror*'s pull request merged after the fleet handed its bead back, and
+    nobody has claimed the bead since.
+
+    The hand-back unclaimed the bead, so the fleet no longer holds it. That is the
+    fleet's own release, not a lost claim: the merge still closes the bead (vap-011p).
+    A bead someone claimed afterwards is theirs and is left alone."""
+    metadata = mirror.get("metadata") or {}
+    if not (mirror.get("status") == "closed" and metadata.get("completion_pr")
+            and metadata.get("bead_released") and not metadata.get("bead_closed")):
+        return False
+    return (server_beads.show(database, bead_id) or {}).get("status") == "open"
+
+
 def project_one_bead_status(mirror, token):
     """Bring one repo bead on the server in line with its mirror.
 
@@ -7067,7 +7092,8 @@ def project_one_bead_status(mirror, token):
         beads.set_metadata(mirror["id"], **{MERGED_PULL_SHOWN: 1})
         print(f"  {repo} {bead_id}: showed merged pull request #{metadata['completion_pr']}")
         return
-    if metadata.get("bead_claim_lost") or not server_beads.held(database, bead_id):
+    if metadata.get("bead_claim_lost") or not (server_beads.held(database, bead_id)
+                                               or merged_after_hand_back(mirror, database, bead_id)):
         if not metadata.get("bead_claim_lost") and on_hold(database, bead_id):
             return  # unclaimed by hand but held: hold_released_beads saves the work, PR left open
         # A reclaimed or reassigned source belongs to its new claimant. Stop
@@ -8044,6 +8070,44 @@ def attach_worker_evidence_to_pull(metadata, branch, token):
     client.attach_worker_evidence(metadata["repo"], pull["number"], archive)
 
 
+def abandoned_branch_head(repo, branch, commit, workspace, token):
+    """The head of remote *branch* when a closed run left it behind, else None.
+
+    Abandoned means no open pull request uses the branch and its head is not part of
+    the candidate's history, so a plain push can never succeed (vap-011p)."""
+    pulls = gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []
+    if any((pull.get("head") or {}).get("ref") == branch for pull in pulls):
+        return None
+    found = gitea(f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='/')}", token) or {}
+    head = (found.get("commit") or {}).get("id")
+    if not head or head == commit or recovery.has_ancestor(workspace, head, commit):
+        return None
+    return head
+
+
+def push_candidate(metadata, workspace, branch, commit, token, **target):
+    """Push the candidate; a branch a closed run left behind is replaced.
+
+    A re-run after its pull request was closed unmerged starts from current
+    integration, so the old branch head rejects the push as non-fast-forward on every
+    scan. The replacement is leased to that head and never made while an open pull
+    request uses the branch (vap-011p)."""
+    try:
+        recovery.push(workspace, branch, token=token, **target)
+        return
+    except subprocess.CalledProcessError as exc:
+        try:
+            old = abandoned_branch_head(metadata["repo"], branch, commit, workspace, token)
+        except ScanTimeout:
+            raise
+        except Exception:  # noqa: BLE001 - the refused push is the failure to report
+            old = None
+        if not old:
+            raise exc
+    recovery.push(workspace, branch, token=token, replace=old, **target)
+    print(f"  {work_name(metadata)}: replaced {branch}, left at {old[:12]} by a closed run")
+
+
 def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, token, container,
                                 **fields):
     """Push a verified, committed candidate and open its pull request.
@@ -8071,8 +8135,8 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
               publication_workspace=str(workspace), publication_branch=branch,
               publication_ci="yes" if ci else "no",
               publication_state="committed", verification_result="passed")
-    recovery.push(workspace, branch, token=token,
-                  **({"remote_url": repo_url(metadata["repo"]), "sha": commit} if reviewed else {}))
+    push_candidate(metadata, workspace, branch, commit, token,
+                   **({"remote_url": repo_url(metadata["repo"]), "sha": commit} if reviewed else {}))
     set_phase(bead, phase, candidate_commit=commit, publication_state="pushed",
               **fields)
     if not ci and owner_review(metadata):
@@ -8087,6 +8151,10 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
             payload["body"] = payload["body"].rstrip() + "\n\n" + WORKER_EVIDENCE_PENDING
         gitea(f"/repos/{metadata['repo']}/pulls", token, "POST",
               payload)
+        if metadata.get("bead_pr_shown"):
+            # A re-run's new pull request: the source bead still shows the old run's,
+            # and project_bead_status shows one only while this is empty (vap-011p).
+            beads.set_metadata(bead["id"], bead_pr_shown="")
     if ci and metadata.get("review_section"):
         pulls = gitea(f"/repos/{metadata['repo']}/pulls?state=open&limit=50", token) or []
         pull = next((item for item in pulls if (item.get("head") or {}).get("ref") == branch), None)
@@ -8736,6 +8804,19 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
     return 0
 
 
+# Scans in a row a publication may fail the same way before the bead is set stuck
+# (vap-011p): at one scan every three minutes, a quarter of an hour.
+PUBLICATION_RETRY_LIMIT = 5
+
+
+def publication_failure(exc, token):
+    """A failed publication as text for the log and the bead, with the token removed.
+    git's own stderr is included: the exception alone says only "exit status 1"."""
+    stderr = getattr(exc, "stderr", None)
+    text = f"{exc}: {stderr.strip()}" if isinstance(stderr, str) and stderr.strip() else str(exc)
+    return (text.replace(token, "[redacted]") if token else text)[-2000:]
+
+
 def recover_ci_candidates(token, deferred_repos=(), *, max_review_spawns=0, used=None):
     review_spawns = 0
     for bead in beads.list_all():
@@ -8765,9 +8846,20 @@ def recover_ci_candidates(token, deferred_repos=(), *, max_review_spawns=0, used
                     metadata["candidate_commit"], metadata["publication_branch"],
                     metadata.get("publication_ci") == "yes", token, None)
             except Exception as exc:
-                detail = str(exc).replace(token, "[redacted]")[-2000:]
-                beads.set_metadata(bead["id"], recovery_result=detail)
+                detail = publication_failure(exc, token)
+                failures = 1 + (int(metadata.get("publication_failures") or 0)
+                                if detail == metadata.get("recovery_result") else 0)
+                beads.set_metadata(bead["id"], recovery_result=detail, publication_failures=failures)
                 print(f"  {work_name(metadata)}: publication retry deferred ({detail})", file=sys.stderr)
+                if failures >= PUBLICATION_RETRY_LIMIT:
+                    try:
+                        mark_repair_stuck(bead, token, f"publication failed the same way on {failures} scans "
+                                                       f"in a row: {detail[-500:]}", publication_failures=0)
+                    except ScanTimeout:
+                        raise
+                    except Exception as stuck_exc:  # noqa: BLE001 - the count stands; the next scan tries again
+                        print(f"  {work_name(metadata)}: could not mark the publication stuck "
+                              f"({one_line(stuck_exc, token)})", file=sys.stderr)
             continue
         if metadata.get("phase") == PHASE_CONFLICT_PREPARING:
             name = metadata.get("worker_container") or ""
