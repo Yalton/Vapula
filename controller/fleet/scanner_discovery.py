@@ -136,8 +136,11 @@ def ingest_discoveries(workspace, repo, token, source=None, refuse=None, *, gite
     """File a worker's credential-free JSON file as labeled Gitea issues, or,
     for a run of a repo bead (*source* is (database, bead id)), as beads on the
     beads server: beside that bead, blocked by it and by the open beads the row
-    names in `waits_for` (server_beads.file_discovered, vap-ga1b). A row an open
-    bead beside it already covers becomes a note on that bead (duplicate_of).
+    names in `waits_for` (server_beads.file_discovered, vap-ga1b). A bead with no
+    parent has top-level discoveries, which carry its fleet, agent or team mark
+    and usage override so intake routes them as it routed their source (vap-jwbi).
+    A row an open bead beside it already covers becomes a note on that bead
+    (duplicate_of).
 
     A child inherits its parent's agent pin through the parent chain, so its
     tier label is the pinned agent's (*agent_tier*(agent id)), not the one the
@@ -189,9 +192,22 @@ def ingest_discoveries(workspace, repo, token, source=None, refuse=None, *, gite
         mark = server_beads.handoff_mark(*source) if normalized else None
         pinned = agent_tier(mark[1]) if mark and mark[0] == "agent" and agent_tier else None
         database, source_id = source
-        parent = ((server_beads.show(*source) or {}).get("parent") or source_id) if normalized else source_id
-        peers = [peer for peer in (server_beads.open_children(database, parent) if normalized else [])
-                 if peer.get("id") != source_id]
+        parent, marks, peers = None, [], []
+        if normalized:
+            record = server_beads.show(*source)
+            if record is None:
+                # Filed blind it could land top-level without its source's marks.
+                raise RuntimeError(f"cannot read {source_id} to file its discoveries")
+            parent = record.get("parent") or None
+            if parent:
+                peers = server_beads.open_children(database, parent)
+            else:
+                # No parent hands a mark down, so the bead carries its source's (vap-jwbi).
+                # Children of the source are discoveries filed before it went top-level.
+                marks = server_beads.carried_marks(record.get("labels"))
+                peers = (server_beads.open_discoveries(database, source_id)
+                         + server_beads.open_children(database, source_id))
+            peers = list({peer.get("id"): peer for peer in peers if peer.get("id") != source_id}.values())
         created = []
         for row, after in zip(normalized, waits):
             # The reference covers title, body and tier only, as before waits_for existed.
@@ -207,7 +223,8 @@ def ingest_discoveries(workspace, repo, token, source=None, refuse=None, *, gite
                 print(f"  {repo} {source_id}: discovery {row['title']!r} is already {twin['id']}; noted there")
                 continue
             child = server_beads.file_discovered(database, source_id, parent, row["title"], row["body"],
-                                                 labels=[f"tier:{pinned or row['tier']}"], ref=ref, waits=after)
+                                                 labels=[f"tier:{pinned or row['tier']}", *marks], ref=ref,
+                                                 waits=after)
             if child:
                 created.append(child)
                 peers.append({"id": child, "title": row["title"], "description": row["body"],

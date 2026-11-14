@@ -240,15 +240,16 @@ class DiscoveryIntakeTests(unittest.TestCase):
                                  ["vap-1.1"])
             self.assertFalse(path.exists())
         gitea.assert_not_called()
-        child.assert_called_with("vap", "vap-1", "vap-1", "Fix latent collision bug", "Found while testing",
+        child.assert_called_with("vap", "vap-1", None, "Fix latent collision bug", "Found while testing",
                                  labels=["tier:local"], ref=ref, waits=[])
 
     @contextmanager
-    def bead_server(self, source=None, peers=(), mark=None):
+    def bead_server(self, source=None, peers=(), mark=None, filed_before=()):
         """The beads server as ingest_discoveries reads it; yields the file_discovered mock."""
         with patch.object(scan.server_beads, "handoff_mark", return_value=mark), \
                 patch.object(scan.server_beads, "show", return_value=source or {"id": "vap-1"}), \
-                patch.object(scan.server_beads, "open_children", return_value=list(peers)), \
+                patch.object(scan.server_beads, "open_children", return_value=list(peers)) as self.children, \
+                patch.object(scan.server_beads, "open_discoveries", return_value=list(filed_before)), \
                 patch.object(scan.server_beads, "note") as self.noted, \
                 patch.object(scan.server_beads, "file_discovered", return_value="vap-e.9") as filed:
             yield filed
@@ -362,6 +363,42 @@ class DiscoveryIntakeTests(unittest.TestCase):
         for row in different:
             with self.subTest(row=row):
                 self.assertIsNone(duplicate_of(row, [peer, {"id": "t-2", "title": "Fix the tests", "description": ""}]))
+
+    # vap-jwbi: a source with no parent has no epic to put its discovery under.
+
+    def test_a_discovery_of_a_bead_without_a_parent_is_filed_top_level_with_its_marks(self):
+        source = {"id": "tally-baj.3", "labels": ["agent:codex", "usage:past-gate", "tier:local", "fleet:ask"]}
+        created, filed = self.ingest_bead_rows([{"title": "Fix it", "body": "b"}], source=source,
+                                               mark=("agent", "codex"))
+        self.assertEqual(created, ["vap-e.9"])
+        self.assertEqual(filed.call_args.args[:3], ("tally", "tally-baj.3", None))
+        self.assertEqual(filed.call_args.kwargs["labels"], ["tier:frontier", "agent:codex", "usage:past-gate"])
+
+    def test_a_discovery_under_an_epic_carries_no_marks_of_its_own(self):
+        source = {"id": "tally-baj.3", "parent": "tally-baj", "labels": ["agent:codex"]}
+        _, filed = self.ingest_bead_rows([{"title": "Fix it", "body": "b"}], source=source)
+        self.assertEqual(filed.call_args.args[:3], ("tally", "tally-baj.3", "tally-baj"))
+        self.assertEqual(filed.call_args.kwargs["labels"], ["tier:frontier"])
+        self.children.assert_called_once_with("tally", "tally-baj")
+
+    def test_an_earlier_discovery_of_a_bead_without_a_parent_is_checked_for_duplicates(self):
+        row = {"title": self.STALE["title"], "body": "pyproject.toml again"}
+        for where in ("filed_before", "peers"):  # top-level, or a child filed before vap-jwbi
+            with self.subTest(where=where):
+                created, filed = self.ingest_bead_rows([row], **{where: [dict(self.STALE)]})
+                self.assertEqual(created, [])
+                filed.assert_not_called()
+                self.assertEqual(self.noted.call_args.args[:2], ("tally", "tally-88k.4"))
+
+    def test_a_source_that_cannot_be_read_keeps_the_discovery_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / scan.DISCOVERIES_FILE
+            path.write_text(json.dumps([{"title": "Fix it"}]))
+            with self.bead_server() as filed, patch.object(scan.server_beads, "show", return_value=None), \
+                    self.assertRaisesRegex(RuntimeError, "cannot read vap-1"):
+                scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1"))
+            filed.assert_not_called()
+            self.assertTrue(path.exists())
 
     # vap-j0fp: two workers under one epic each filed a follow-up for the same stand-in
     # in tally/query.py; both were created and both were worked.
