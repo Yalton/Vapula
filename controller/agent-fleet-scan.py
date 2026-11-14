@@ -2796,11 +2796,18 @@ def unresolved_conflict_repair(bead, token, candidate, summary):
     said = " ".join((summary or "").split())[:CONFLICT_SUMMARY_LIMIT]
     reason = problem + (f". Its final message: {said}" if said else "")
     attempts = int(metadata.get("conflict_attempts") or 0)
-    if attempts >= MAX_CONFLICT_REPAIRS:
-        mark_repair_stuck(bead, token, f"conflict worker left no valid resolution after {attempts} "
-                                       f"attempt{'s' if attempts != 1 else ''}: {reason}")
-        return
     head = metadata["conflict_head_sha"]
+    if attempts >= MAX_CONFLICT_REPAIRS:
+        # A bead's own pull request is rebuilt from nothing once before a human is asked (vap-hf9u).
+        if rebuild_conflicted_bead(
+                bead, token, metadata["conflict_pr"], metadata.get("candidate_branch"),
+                f"{attempts} conflict repair{'s' if attempts != 1 else ''} left no valid resolution ({problem})",
+                merge_conflict_sha=head):
+            return
+        mark_repair_stuck(bead, token, f"conflict worker left no valid resolution after {attempts} "
+                                       f"attempt{'s' if attempts != 1 else ''}: {reason}"
+                                       + conflict_rebuild_spent(metadata))
+        return
     # agent-stuck goes back on, as on the first merge-conflict stop: a stuck phase
     # without it is a human's resume (resume_merge_conflict), which resets the budget.
     beads.set_labels(bead["id"], stuck_labels(bead))
@@ -2810,6 +2817,119 @@ def unresolved_conflict_repair(bead, token, candidate, summary):
               conflict_retry_sha=head, conflict_retry_reason=reason)
     print(f"  {work_name(metadata)}: conflict repair {attempts} left no valid resolution ({problem}); "
           "retrying once")
+
+
+# A bead whose pull request still conflicts after its bounded repairs is not handed to
+# a human at once (vap-hf9u): the pull request is closed and the bead run again from
+# nothing on the current integration base, where its worker sees what landed meanwhile.
+# Once per bead: conflict_rebuild is "closing" from the decision until the pull request
+# is closed, then "yes", and no later conflict rebuilds a bead that carries "yes".
+# conflict_rebuild_pr is the pull request the fleet closed, which
+# give_up_on_closed_bead_pull must never read as a human's close.
+CONFLICT_REBUILD_CLOSING, CONFLICT_REBUILD_DONE = "closing", "yes"
+CONFLICT_REBUILD_COMMENT = (
+    "Closing without merging: this pull request conflicts with {base} and {why}. "
+    "The fleet discards this attempt and builds bead {bead} again from the current {base}, once. "
+    "The new work arrives as a new pull request from the same branch.")
+CONFLICT_REBUILD_STEP = """
+An earlier attempt at this bead was discarded: its pull request could not be merged with
+work that landed on {base} meanwhile, and the conflict could not be repaired. This run
+starts again from {base} as it is now. Read what is there first and build on it: reuse
+or extend the files, commands and tests that already exist instead of creating your own
+versions of them, and keep their behavior unless the bead says to change it.
+"""
+
+
+def conflict_rebuild_spent(metadata):
+    """What a hand-back says after the bead's one rebuild was used, else ""."""
+    if metadata.get("conflict_rebuild") != CONFLICT_REBUILD_DONE:
+        return ""
+    return "; the work was already rebuilt once on the current integration base, so it is not rebuilt again"
+
+
+def conflict_rebuild_available(metadata, branch):
+    """Whether this work may be rebuilt: a repo bead on its own bead/<id> branch that the
+    fleet alone pushed to, not yet rebuilt. Issues and maintenance work never are."""
+    source = bead_source(metadata)
+    return bool(source and branch == bead_work.branch_name(source[1])
+                and metadata.get("conflict_rebuild") != CONFLICT_REBUILD_DONE
+                and metadata.get("maintenance_issue") != "yes"
+                and not metadata.get("outside_head")  # someone else's commit is never discarded
+                and not metadata.get("bead_give_up"))
+
+
+def rebuild_conflicted_bead(bead, token, number, branch, why, **fields):
+    """Close a bead's unrepairable pull request and queue the bead again; False when
+    this work is not rebuilt (the caller then hands it to a human as before).
+
+    The decision is recorded first, with the bead left stuck on its merge conflict, so
+    an interrupted close is taken up again by recover_merge_conflicts (pull request
+    still open) or give_up_on_closed_bead_pull (already closed). *fields* go into that
+    first write.
+    """
+    metadata = bead.get("metadata") or {}
+    if not conflict_rebuild_available(metadata, branch):
+        return False
+    repo = metadata["repo"]
+    if (metadata.get("conflict_rebuild") != CONFLICT_REBUILD_CLOSING
+            or str(metadata.get("conflict_rebuild_pr")) != str(number)):
+        record = {"publication_state": "merge-conflict", "conflict_rebuild": CONFLICT_REBUILD_CLOSING,
+                  "conflict_rebuild_pr": number, "conflict_rebuild_reason": why,
+                  "stuck_reason": f"pull request #{number} still conflicts: {why}; rebuilding the work "
+                                  "on the current integration base",
+                  **fields}
+        beads.set_labels(bead["id"], stuck_labels(bead))
+        set_phase(bead, PHASE_STUCK, **record)
+        metadata = {**metadata, "phase": PHASE_STUCK, **record}
+        bead = {**bead, "metadata": metadata}
+    why = metadata.get("conflict_rebuild_reason") or why
+    try:
+        pull = gitea(f"/repos/{repo}/pulls/{number}", token) or {}
+        if pull.get("state") == "open":
+            base = (pull.get("base") or {}).get("ref") or "its base"
+            gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {
+                "body": CONFLICT_REBUILD_COMMENT.format(base=base, why=why, bead=source_bead_id(metadata))})
+            pull = gitea(f"/repos/{repo}/pulls/{number}", token, "PATCH", {"state": "closed"}) or {}
+    except ScanTimeout:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the recorded decision is finished next scan
+        print(f"  {work_name(metadata)}: closing pull request #{number} for a rebuild deferred "
+              f"({one_line(exc, token)})", file=sys.stderr)
+        return True
+    finish_conflict_rebuild(bead, pull)
+    return True
+
+
+def finish_conflict_rebuild(bead, pull):
+    """Queue a bead again from nothing once its conflicted pull request is closed.
+
+    The requeue is the one resume_test_tamper and requeue_refreshed_issues use: phase
+    queued with FRESH_ATTEMPT_FIELDS, then beads.reopen. bead_intake_at is moved past
+    the close, even when Gitea's clock is ahead, so the closed pull request belongs to
+    the run before this one (closed_after_intake, vap-011p); the branch it leaves
+    behind is replaced by push_candidate once no open pull request uses it.
+    """
+    metadata = bead.get("metadata") or {}
+    number = metadata.get("conflict_rebuild_pr")
+    intake, closed = datetime.now(timezone.utc), _instant(pull.get("closed_at") or "")
+    if closed is not None and closed >= intake:
+        intake = closed + timedelta(seconds=1)
+    # No saved usage WIP either: resuming from it would lay the discarded work over the new base.
+    set_phase(bead, "queued", **FRESH_ATTEMPT_FIELDS, **USAGE_WAIT_CLEARED, conflict_rebuild=CONFLICT_REBUILD_DONE,
+              bead_intake_at=intake.isoformat(), bead_noted_pr="", verification_result="",
+              repair_stuck_reason="", conflict_retry_sha="", conflict_retry_reason="",
+              conflict_wait_reason="")
+    beads.set_labels(bead["id"], [label for label in bead.get("labels") or [] if label != STUCK_LABEL])
+    beads.reopen(bead["id"])
+    source = bead_source(metadata)
+    try:
+        server_beads.note(source[0], source[1], (
+            f"Fleet closed pull request #{number} without merging: {metadata.get('conflict_rebuild_reason')}. "
+            "The bead is being built again from the current integration base, once."))
+    except Exception as exc:  # noqa: BLE001 - the note is a courtesy; the rebuild stands
+        print(f"  {work_name(metadata)}: rebuild note not written ({one_line(exc, None)})", file=sys.stderr)
+    print(f"  {work_name(metadata)}: pull request #{number} still conflicts after its conflict repairs; "
+          "closed it, rebuilding the bead on the current integration base")
 
 # A conflicted pull request whose CI is also red gets one repair for both (vap-4xib): a CI
 # fix alone would still leave a pull request that cannot merge.
@@ -2865,6 +2985,9 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                 continue
             if bead_source(metadata) and metadata.get("bead_give_up"):
                 continue  # already handed back; project_bead_status settles it
+            if metadata.get("conflict_rebuild") == CONFLICT_REBUILD_CLOSING and rebuild_conflicted_bead(
+                    bead, token, pr["number"], branch, metadata.get("conflict_rebuild_reason") or ""):
+                continue  # an interrupted rebuild: finish closing it (vap-hf9u)
             status = gitea(f"/repos/{repo}/commits/{head}/status", token) or {}
             state = merge.check_state(status.get("statuses") or [])
             failed = [s for s in status.get("statuses") or [] if (s.get("state") or s.get("status")) == "failure"]
@@ -2880,9 +3003,14 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                 continue
             attempts = int(metadata.get("conflict_attempts") or 0)
             if attempts >= MAX_CONFLICT_REPAIRS:
+                if rebuild_conflicted_bead(
+                        bead, token, pr["number"], branch,
+                        f"it still conflicts after {attempts} conflict repair{'s' if attempts != 1 else ''}"):
+                    continue
                 if bead_source(metadata):
                     give_up_conflicted_mirror(bead, f"pull request #{pr['number']} still conflicts "
-                                                    f"after {attempts} conflict repair(s)", token)
+                                                    f"after {attempts} conflict repair(s)"
+                                                    + conflict_rebuild_spent(metadata), token)
                 continue
             tier = current_tier(bead)
             resolved = launch_tier(bead, tier, used)
@@ -5582,6 +5710,8 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=N
     beads.set_metadata(existing["id"], phase="queued", issue_title=title, bead_intake_at=now,
                        bead_give_up="", bead_released="", bead_closed="", bead_noted_pr="",
                        bead_noted_attempts=0, bug_report=bug_mark(claimed), **FRESH_ATTEMPT_FIELDS,
+                       # A human made it ready again: its one conflict rebuild is available again.
+                       conflict_rebuild="",
                        ask_first=ask_first(claimed), needs_owner_resume="", **resume)
     resumed = f", resuming its work from {resume['usage_wip_ref']} with the owner's answer" if resume else ""
     print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier}{pinned}){resumed}")
@@ -7004,6 +7134,12 @@ def give_up_on_closed_bead_pull(repo, pull, index):
     if not mirror or mirror.get("status") == "closed":
         return False
     metadata = mirror.get("metadata") or {}
+    if metadata.get("conflict_rebuild") and str(metadata.get("conflict_rebuild_pr")) == str(pull.get("number")):
+        # The fleet closed this one itself to rebuild the bead (vap-hf9u): never a
+        # human's close. A rebuild interrupted after the close is finished here.
+        if metadata["conflict_rebuild"] == CONFLICT_REBUILD_CLOSING and not metadata.get("bead_give_up"):
+            finish_conflict_rebuild(mirror, pull)
+        return False
     # A pull stuck on a merge conflict keeps its candidate_commit. Any other
     # stuck hold (preflight, say) is not this pull's doing.
     phase = metadata.get("phase")
@@ -9820,6 +9956,8 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         prompt += bug_outcome.prompt_step(ISOLATED_WORKDIR, settings.get("e2e_command"))
     if bead_id and ((bead or {}).get("metadata") or {}).get("ask_first") == "yes":
         prompt += ASK_FIRST_STEP.format(workdir=ISOLATED_WORKDIR)
+    if bead_id and ((bead or {}).get("metadata") or {}).get("conflict_rebuild") == CONFLICT_REBUILD_DONE:
+        prompt += CONFLICT_REBUILD_STEP.format(base=base)
     if dry_run:
         label = f"{repo} {bead_id}" if bead_id else f"{repo}#{number}"
         print(f"    would spawn agent for {label} in {workdir}")
