@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import atexit
 import base64
+import contextlib
 import copy
 import hashlib
 import json
@@ -4501,6 +4502,105 @@ class BrokerStopTests(unittest.TestCase):
                              side_effect=scan.broker_client.BrokerUnavailable("no socket")):
             scan.stop_and_revoke({"id": "fleet-1"}, worker())
         stop.assert_called_once()
+
+    # vap-c7nk: the stop removes the container and its log, so the log is saved first.
+    def test_the_transcript_is_saved_before_the_container_is_removed(self):
+        order, out = [], io.StringIO()
+        bead = {"id": "fleet-1", "metadata": {"repo": "agents/tally", "issue": 7, "phase": "conflict-repair"}}
+        registry = {"fleet-test-worker": {"key": "registry-key", "broker_token": "the-grant"}}
+
+        def save(root, name, **kwargs):
+            order.append("save")
+            self.saved = (root, name, kwargs)
+            return root / "fleet-test-worker--agents-tally-7.log"
+
+        with tempfile.TemporaryDirectory() as state, \
+                patch.object(scan, "STATE_DIR", Path(state)), \
+                patch.object(scan.worker_transcript, "save", save), \
+                patch.object(scan.view_registry, "load", return_value=registry), \
+                patch.object(scan.isolation, "stop_worker", side_effect=lambda _: order.append("stop")), \
+                patch.object(scan.broker_client, "revoke", return_value={}), \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                contextlib.redirect_stdout(out):
+            scan.stop_and_revoke(bead, worker(), status="ERROR")
+            path = Path(state) / "worker-transcripts" / "fleet-test-worker--agents-tally-7.log"
+        self.assertEqual(order, ["save", "stop"])
+        root, name, kwargs = self.saved
+        self.assertEqual((root, name), (path.parent, "fleet-test-worker"))
+        self.assertEqual(kwargs["work"], "agents/tally#7")
+        self.assertEqual(kwargs["details"]["status"], "ERROR")
+        self.assertEqual(kwargs["details"]["bead"], "fleet-1")
+        self.assertEqual(kwargs["details"]["phase"], "conflict-repair")
+        self.assertEqual(kwargs["details"]["conversation"], "worker-1")
+        self.assertLessEqual({"test-key", "registry-key", "the-grant"}, set(kwargs["secrets"]))
+        self.assertIn(f"fleet-test-worker: transcript saved to {path}", out.getvalue())
+        metadata.assert_called_once_with("fleet-1", worker_transcript=str(path))
+
+    def test_a_worker_with_no_bead_is_named_from_the_view_registry(self):
+        registry = {"fleet-test-worker": {"repo": "agents/tally", "issue": None, "source_bead": "tal-9"}}
+        with patch.object(scan.worker_transcript, "save", return_value=None) as save, \
+                patch.object(scan.view_registry, "load", return_value=registry), \
+                patch.object(scan.isolation, "stop_worker"), \
+                patch.object(scan.broker_client, "revoke", return_value={}), \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch("builtins.print") as printed:
+            scan.stop_and_revoke(None, scan.launched_container("fleet-test-worker"))
+        self.assertEqual(save.call_args.kwargs["work"], "agents/tally tal-9")
+        metadata.assert_not_called()   # nothing saved: the container was already gone
+        printed.assert_not_called()
+
+    def test_an_opencode_conversation_is_saved_with_the_log(self):
+        handle = scan.isolation.Worker("fleet-test-worker", "http://127.0.0.1:1", "k", "ses_1", scan.isolation.OPENCODE)
+        events = [{"type": "token", "content": "I could not resolve the conflict"}]
+        with patch.object(scan.worker_transcript, "save", return_value=None) as save, \
+                patch.object(scan.worker_events, "fetch_events", return_value=events) as fetch, \
+                patch.object(scan.isolation, "stop_worker"), \
+                patch.object(scan.broker_client, "revoke", return_value={}):
+            scan.stop_and_revoke(None, handle)
+        fetch.assert_called_once_with(handle, None)
+        self.assertEqual([json.loads(line) for line in save.call_args.kwargs["events"].splitlines()], events)
+
+    def test_unreadable_opencode_events_still_save_the_log(self):
+        handle = scan.isolation.Worker("fleet-test-worker", "http://127.0.0.1:1", "k", "ses_1", scan.isolation.OPENCODE)
+        with patch.object(scan.worker_transcript, "save", return_value=None) as save, \
+                patch.object(scan.worker_events, "fetch_events", side_effect=OSError("refused")), \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke", return_value={}):
+            scan.stop_and_revoke(None, handle)
+        self.assertIn("refused", save.call_args.kwargs["events"])
+        stop.assert_called_once()
+
+    def test_a_transcript_that_cannot_be_saved_never_blocks_the_stop(self):
+        err = io.StringIO()
+        for failure in (OSError("disk full\nsecond line"), RuntimeError("docker logs timed out")):
+            with self.subTest(failure=failure), \
+                    patch.object(scan.worker_transcript, "save", side_effect=failure), \
+                    patch.object(scan.isolation, "stop_worker") as stop, \
+                    patch.object(scan.broker_client, "revoke", return_value={}), \
+                    patch.object(scan.beads, "set_metadata") as metadata, \
+                    contextlib.redirect_stderr(err):
+                scan.stop_and_revoke({"id": "fleet-1"}, worker())
+                stop.assert_called_once_with("fleet-test-worker")
+                metadata.assert_not_called()
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("fleet-test-worker: transcript not saved (disk full)", lines[0])
+
+    def test_a_transcript_path_that_cannot_be_recorded_never_blocks_the_stop(self):
+        with patch.object(scan.worker_transcript, "save", return_value=Path("/state/t.log")), \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke", return_value={}), \
+                patch.object(scan.beads, "set_metadata", side_effect=RuntimeError("bd down")), \
+                patch("builtins.print"):
+            scan.stop_and_revoke({"id": "fleet-1"}, worker())
+        stop.assert_called_once()
+
+    def test_the_unit_test_guard_keeps_stops_from_reading_docker_logs(self):
+        with patch.object(scan.isolation, "stop_worker"), \
+                patch.object(scan.broker_client, "revoke", return_value={}), \
+                patch("builtins.print") as printed:
+            scan.stop_and_revoke(None, worker())
+        printed.assert_not_called()
 
 
 class BrokerUsageTests(unittest.TestCase):

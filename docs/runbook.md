@@ -669,6 +669,24 @@ Applications) with the same scope and save it to the same file.
 
 Then remove `agent-stuck` from the bead. The next scan creates the fork.
 
+### What a stopped worker said
+
+Stopping a worker removes its container and, with it, the Docker log that
+holds a Claude Code worker's whole conversation. Before every stop the scanner
+therefore saves the log to
+`~/.local/state/agent-fleet/worker-transcripts/<container>--<repo>-<bead or issue>.log`
+(under `FLEET_STATE_DIR`; a worker with no known bead is just
+`<container>.log`). The scan log prints `transcript saved to <path>` and the
+queue bead carries the path as `worker_transcript`. The file starts with
+`# key: value` lines (conversation, repo, bead, phase, the worker's final
+status), then the last 2 MB of `docker logs --timestamps`; an OpenCode worker's
+conversation events follow as JSON lines, again at most the last 2 MB. Known
+credentials and common token shapes are replaced with `[redacted]`. Transcripts
+are deleted after 14 days, and only the newest 300 are kept. A transcript that
+cannot be saved is reported as `transcript not saved (...)` and the stop goes
+ahead. Workers Vapula runs for jobs are not covered; their conversations are
+in Vapula's own store.
+
 ### Resuming a stuck bead
 
 A stuck bead stays `in_progress` with its candidate kept. Removing
