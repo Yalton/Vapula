@@ -753,14 +753,55 @@ def write_snapshot(top, entries, directory, sink, limit):
 
 # --- talking to the runner ----------------------------------------------------------
 
-def sign_ticket(secret, run_id, client, expires):
-    """A run ticket, as sign() in runner/vapula_runner/ticket.py makes it."""
+def canonical_request(request):
+    """The one encoding of a run request, as canonical_request() in runner/vapula_runner/ticket.py makes it.
+
+    runner/README.md, "The canonical run request": JSON in UTF-8 without white
+    space, keys in order of their code points, only the escapes JSON requires,
+    and a whole float below 2**53 written as the whole number. These bytes
+    are what is sent and what the ticket is signed for.
+    """
+    def plain(value, depth):
+        if value is None or isinstance(value, (bool, str, int)):
+            return value
+        if isinstance(value, float):
+            if value != value or value in (float("inf"), float("-inf")):
+                raise ValueError("a run request cannot hold a number that is not finite")
+            return int(value) if value == int(value) and abs(value) < 2 ** 53 else value
+        if depth >= 16:
+            raise ValueError("a run request cannot be nested that deep")
+        if isinstance(value, (list, tuple)):
+            return [plain(item, depth + 1) for item in value]
+        if isinstance(value, dict):
+            if not all(isinstance(key, str) for key in value):
+                raise ValueError("the keys of a run request must be strings")
+            return {key: plain(item, depth + 1) for key, item in value.items()}
+        raise ValueError("a run request holds only objects, lists, strings, numbers, true, false and null")
+
+    if not isinstance(request, dict):
+        raise ValueError("a run request must be an object")
+    try:
+        return json.dumps(plain(request, 0), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                          allow_nan=False).encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("a run request must be valid Unicode") from None
+
+
+def sign_ticket(secret, run_id, client, expires, request=None):
+    """A run ticket (format v2), as sign() in runner/vapula_runner/ticket.py makes it.
+
+    *request* is the run request as the bytes that are sent; the ticket then
+    starts that request and no other. Without it the ticket cannot start a
+    run, only follow one.
+    """
     def encode(data):
         return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
-    message = b"\0".join([b"vapula-run-ticket", b"v1", run_id.encode(), client.encode(), str(expires).encode()])
+    covered = "-" if request is None else encode(hashlib.sha256(request).digest())
+    message = b"\0".join([b"vapula-run-ticket", b"v2", run_id.encode(), client.encode(), str(expires).encode(),
+                          covered.encode()])
     mac = hmac.new(secret.encode("ascii"), message, hashlib.sha256).digest()
-    return ".".join(["v1", str(expires), encode(client.encode()), encode(mac)])
+    return ".".join(["v2", str(expires), encode(client.encode()), covered, encode(mac)])
 
 
 def client_name(settings):
@@ -785,10 +826,11 @@ class _Runner:
         self.response = None        # and the answer being read from it
         self.known = False          # whether the runner may have heard of the run
 
-    def authorization(self):
-        # A fresh ticket each time: most runs outlast their first.
+    def authorization(self, request=None):
+        # A fresh ticket each time: most runs outlast their first. Only the one that
+        # starts the run is signed for a request, and for the very bytes that are sent.
         return "Vapula-Ticket " + sign_ticket(self.secret, self.run_id, self.client,
-                                              int(time.time()) + TICKET_LIFETIME)
+                                              int(time.time()) + TICKET_LIFETIME, request)
 
     def close(self):
         # The socket is only closed once the response that reads from it is.
@@ -802,7 +844,7 @@ class _Runner:
                     pass
 
     def start(self, request, snapshot, size):
-        """Upload the snapshot with the run request; the runner's answer, with the connection left open."""
+        """Upload the snapshot with the run request (its bytes); the runner's answer, with the connection left open."""
         self.close()
         connection = http.client.HTTPConnection(self.host, self.port, timeout=CONNECT_TIMEOUT)
         try:
@@ -815,8 +857,8 @@ class _Runner:
         broken = False
         try:
             connection.putrequest("POST", f"/v1/runs/{self.run_id}", skip_accept_encoding=True)
-            connection.putheader("Authorization", self.authorization())
-            connection.putheader("Vapula-Run", request)
+            connection.putheader("Authorization", self.authorization(request))
+            connection.putheader("Vapula-Run", base64.urlsafe_b64encode(request).rstrip(b"=").decode())
             connection.putheader("Content-Type", "application/gzip")
             connection.putheader("Content-Length", str(size))
             connection.endheaders()
@@ -1149,8 +1191,11 @@ def run(args):
         request["detach"] = True
     # --clean and [warm] wait for warm slots: until the runner keeps build
     # directories, every run starts from a fresh tree and is clean already.
-    header = base64.urlsafe_b64encode(json.dumps(request).encode()).rstrip(b"=").decode()
-    if len(header) > MAX_REQUEST_HEADER:
+    try:
+        sent = canonical_request(request)
+    except ValueError as error:     # a command-line word that is not text (a file name in another encoding)
+        raise RunError(EX_USAGE, f"the run request cannot be sent: {error}") from None
+    if len(sent) * 4 > MAX_REQUEST_HEADER * 3:      # base64 makes four characters of three bytes
         raise RunError(EX_USAGE, "the command line is too long to send; put it in a script in the tree")
 
     secret = settings.get("VAPULA_RUN_SECRET", "")
@@ -1190,7 +1235,7 @@ def run(args):
                 print(f"snapshot: {size} bytes compressed, {members} members, {content} bytes of files")
                 print(f"directory: {_show(directory) or '.'}")
                 return 0
-            return _attend(args, runner, header, snapshot, size, top, described["outputs"], limit)
+            return _attend(args, runner, sent, snapshot, size, top, described["outputs"], limit)
     except _Stop as stopped:
         state["stopping"] = True
         sys.stderr.flush()
@@ -1209,11 +1254,11 @@ def run(args):
             signal.signal(number, handler)
 
 
-def _attend(args, runner, header, snapshot, size, top, outputs, limit):
-    """Start the run and see it through; returns the exit code."""
+def _attend(args, runner, request, snapshot, size, top, outputs, limit):
+    """Start the run with *request*, its canonical bytes, and see it through; returns the exit code."""
     deadline = time.monotonic() + args.wait
     while True:
-        response = runner.start(header, snapshot, size)
+        response = runner.start(request, snapshot, size)
         if response.status != 503:
             break
         reason = _refusal(response)
