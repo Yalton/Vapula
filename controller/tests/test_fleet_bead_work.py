@@ -177,5 +177,25 @@ class LearnedFileTests(unittest.TestCase):
                          [("fleet-vap-1-1", "a"), ("fleet-vap-1-2", "b")])
 
 
+class HandbackReasonTests(unittest.TestCase):
+    """vap-tkzf: the structured first line of .fleet-needs-owner.md."""
+
+    def test_the_first_line_names_the_beads_the_work_waits_for(self):
+        text = "fleet-reason: waits_for vap-2, vap-e.3\n\nThe parser from vap-2 is not merged yet."
+        self.assertEqual(bead_work.handback_waits(text), ["vap-2", "vap-e.3"])
+        self.assertEqual(bead_work.handback_waits("fleet-reason: waits_for vap-2 vap-2  vap-3\n"), ["vap-2", "vap-3"])
+        self.assertEqual(bead_work.handback_waits("Fleet-Reason:waits_for vap-2"), ["vap-2"])
+
+    def test_anything_else_is_an_ordinary_question(self):
+        for text in ("", "Postgres or SQLite?", "Postgres?\nfleet-reason: waits_for vap-2",  # not the first line
+                     "fleet-reason: budget vap-2",  # unknown kind
+                     "fleet-reason: waits_for", "fleet-reason: waits_for ,",  # no ids
+                     "fleet-reason: waits_for vap-2 and vap-3 land",  # prose, not ids
+                     "fleet-reason: waits_for vap-2; rm -rf", "fleet-reason: waits_for -x",
+                     "fleet-reason: waits_for " + " ".join(f"vap-{n}" for n in range(11)),  # too many
+                     "waits_for: vap-2", None, 7):
+            self.assertEqual(bead_work.handback_waits(text), [], text)
+
+
 if __name__ == "__main__":
     unittest.main()
