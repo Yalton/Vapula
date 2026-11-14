@@ -1694,6 +1694,28 @@ class App(job_api.JobApiRoutes):
         alternatives = [agents.contact(other) for other in settings.active() if other.id != agent.id]
         return cap.plan_usage(contact, fleet_threshold=settings.fleet.usage_threshold, alternatives=alternatives)
 
+    def _handoff_ci(self, repo):
+        """(CI info, warning or None) for a handoff plan: the scanner's pre-launch CI check.
+
+        The scanner fails every ready bead of a repository whose integration branch has no
+        usable workflow (vap-rvoz), so the plan says so before anything is started. A Gitea
+        outage is reported as unchecked, never as a problem.
+        """
+        try:
+            settings = self.engine.git.settings(repo)
+            branch = settings.get("integration_branch") if isinstance(settings, dict) else None
+            if not isinstance(branch, str) or not branch:
+                return {"checked": False, "branch": None}, None
+            problem = self.engine.git.ci_workflow_problem(repo, branch)
+        except Exception as exc:  # noqa: BLE001 - an outage never blocks a plan
+            print(f"vapula: handoff CI check for {repo} failed ({exc})", file=sys.stderr)
+            return {"checked": False, "branch": None}, None
+        if not isinstance(problem, str) or not problem:
+            return {"checked": True, "branch": branch, "problem": None}, None
+        return ({"checked": True, "branch": branch, "problem": problem},
+                f"{problem}. The scanner will mark every bead of this project failed before any "
+                f"worker runs; add or fix the workflow on {branch} first.")
+
     def _start_project(self, payload=None, query=None, *, plan_only=False):
         """Start a project from a repository's existing epics: pin them to one agent.
 
@@ -1741,15 +1763,17 @@ class App(job_api.JobApiRoutes):
         pins = projects.epic_pins(view, epics, agent.id)
         others = projects.other_pins(view, epics, agent.id)
         titles = {epic["id"]: epic["title"] for epic in view["epics"]}
-        usage_info, warning = self._handoff_usage(settings, agent, past_gate)
+        usage_info, usage_warning = self._handoff_usage(settings, agent, past_gate)
+        ci_info, ci_warning = self._handoff_ci(repo)
         plan = {
             "repo": repo, "database": database, "agent": agent.id, "past_usage_gate": past_gate,
             "epics": [{"id": epic, "title": titles.get(epic, "")} for epic in epics],
             "takes_over": pins, "needs_replace": bool(pins and not replace), "other_pins": others,
-            "usage": usage_info,
+            "usage": usage_info, "ci": ci_info,
         }
-        if warning is not None:
-            plan["warning"] = warning
+        warnings = [text for text in (usage_warning, ci_warning) if text]
+        if warnings:
+            plan["warning"] = " ".join(warnings)
         if plan_only:
             return self._json(200, {"plan": plan})
         if pins and not replace:

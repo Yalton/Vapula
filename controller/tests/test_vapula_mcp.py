@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -738,6 +739,39 @@ class ProjectMcpTests(unittest.TestCase):
                               confirm=True)["structuredContent"]
         self.assertEqual(confirmed["plan"]["usage"]["resume_at"], "2026-11-12T18:00:00+00:00")
         self.assertIn("warning", confirmed["plan"])
+
+    def test_handoff_warns_when_the_repository_cannot_report_ci(self):
+        # agents/tally (vap-rvoz): no workflow, so the scanner failed every bead before any worker ran.
+        problem = ("o/r has no CI workflow under .gitea/workflows or .github/workflows, so no "
+                   "pull request from it can ever report checks")
+        self.engine.git.ci_workflow_problem.return_value = problem
+        plan = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude")["structuredContent"]["plan"]
+        self.engine.git.ci_workflow_problem.assert_called_with("o/r", "agent")
+        self.assertEqual(plan["ci"], {"checked": True, "branch": "agent", "problem": problem})
+        self.assertIn("no CI workflow", plan["warning"])
+        self.assertIn("before any worker runs", plan["warning"])
+
+    def test_handoff_ci_check_is_quiet_when_ci_works_and_survives_an_outage(self):
+        self.engine.git.ci_workflow_problem.return_value = None
+        plan = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude")["structuredContent"]["plan"]
+        self.assertEqual(plan["ci"], {"checked": True, "branch": "agent", "problem": None})
+        self.assertNotIn("warning", plan)
+
+        self.engine.git.ci_workflow_problem.side_effect = RuntimeError("502")
+        with patch("sys.stderr", new_callable=io.StringIO):
+            plan = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude")["structuredContent"]["plan"]
+        self.assertFalse(plan["ci"]["checked"])
+        self.assertNotIn("warning", plan)
+
+    def test_handoff_joins_the_usage_and_ci_warnings(self):
+        self.engine.capacity = capacity.Capacity(status=lambda: {
+            "claude": {"state": "ok", "window": {"five_hour": 12.0, "seven_day": 74.0,
+                                                "resets_at": {"seven_day": 1794506400}}},
+        })
+        self.engine.git.ci_workflow_problem.return_value = "o/r has Gitea Actions turned off"
+        plan = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude")["structuredContent"]["plan"]
+        self.assertIn("past_usage_gate", plan["warning"])
+        self.assertIn("Actions turned off", plan["warning"])
 
     def test_handoff_allows_over_fleet_gate_when_past_usage_gate_is_on_or_local(self):
         granted = dataclasses.replace(self.cfg.api_clients[0], may_pass_usage_gate=True)

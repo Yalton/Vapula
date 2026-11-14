@@ -7298,64 +7298,40 @@ def repo_has_ci_workflows(repo, ref, token):
 
 from fleet.scanner_ci import (PYTEST_DECLARATIONS, job_runs_uninstalled_pytest,
                              uninstalled_pytest_jobs, workflow_problem)
+from fleet import scanner_ci
+
+
+def _preflight_reader(repo, ref, token):
+    """(list_dir, read_file, log) over Gitea at *ref* for fleet.scanner_ci's checks."""
+    def list_dir(path):
+        if not path:
+            return gitea(f"/repos/{repo}/contents?{urllib.parse.urlencode({'ref': ref})}", token)
+        return gitea(f"/repos/{repo}/contents/{path}?ref={ref}", token)
+
+    def read_file(path):
+        return fetch_file_for_preflight(repo, path, token, ref=ref)
+
+    def log(message):
+        print(f"  {repo}: {message}", file=sys.stderr)
+
+    return list_dir, read_file, log
 
 
 def repo_declares_pytest(repo, ref, token):
     """Whether a top-level dependency file mentions pytest; unknown counts as yes."""
-    try:
-        entries = gitea(f"/repos/{repo}/contents?{urllib.parse.urlencode({'ref': ref})}", token)
-        for entry in entries or []:
-            name = entry.get("name") or entry.get("path", "")
-            if entry.get("type") == "dir" and name == "requirements":
-                return True  # requirements/*.txt: not inspected, assume declared
-            if entry.get("type", "file") == "file" and PYTEST_DECLARATIONS.fullmatch(name):
-                text = fetch_file_for_preflight(repo, name, token, ref=ref)
-                if text is None or "pytest" in text.lower():
-                    return True
-    except Exception as exc:  # noqa: BLE001 - outage: never hold on it
-        print(f"  {repo}: could not list dependency files ({exc.__class__.__name__}); not checked",
-              file=sys.stderr)
-        return True
-    return False
+    return scanner_ci.declares_pytest(*_preflight_reader(repo, ref, token))
 
 
 def ci_workflow_problem(repo, ref, token):
-    """Why no pull from *ref* can ever report checks, or None.
+    """Why no pull from *ref* can ever report checks, or None (fleet.scanner_ci).
 
     A workflow that cannot be fetched is given the benefit of the doubt: an
     outage must never hold work. Missing directories are absence, as before.
     """
-    found = False
-    for directory in WORKFLOW_DIRS:
-        try:
-            entries = gitea(f"/repos/{repo}/contents/{directory}?ref={ref}", token)
-        except Exception:  # noqa: BLE001 - absent directory is a 404
-            continue
-        for entry in entries or []:
-            path = entry.get("path", "")
-            if not path.endswith((".yml", ".yaml")):
-                continue
-            found = True
-            try:
-                text = fetch_file_for_preflight(repo, path, token, ref=ref)
-            except Exception as exc:  # noqa: BLE001 - outage: never hold on it
-                print(f"  {repo}: could not read {path} ({exc.__class__.__name__}); not checked",
-                      file=sys.stderr)
-                continue
-            problem = workflow_problem(text) if text is not None else None
-            if problem:
-                return (f"{path} on {ref} {problem}, so Gitea cannot run its checks; "
-                        "fix the workflow file")
-            jobs = uninstalled_pytest_jobs(text) if text is not None else []
-            if jobs and not repo_declares_pytest(repo, ref, token):
-                return (f"{path} on {ref} runs pytest in job {', '.join(jobs)} but no earlier "
-                        "step installs it and the repository declares no pytest dependency, "
-                        "so its checks can only fail; add a step such as `pip install pytest` "
-                        "(or install the project's test requirements) before the test step")
-    if not found:
-        return (f"{repo} has no CI workflow under {' or '.join(WORKFLOW_DIRS)}, so no "
-                "pull request from it can ever report checks")
-    return None
+    list_dir, read_file, log = _preflight_reader(repo, ref, token)
+    return scanner_ci.workflow_files_problem(
+        repo, ref, list_dir, read_file, declares=lambda: repo_declares_pytest(repo, ref, token), log=log,
+        actions_enabled=lambda: (gitea(f"/repos/{repo}", token) or {}).get("has_actions"))
 
 
 def bead_age_seconds(bead, now=None):
