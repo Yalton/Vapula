@@ -165,6 +165,18 @@ class RepoViewTests(unittest.TestCase):
         loop = [bead("b-2", kind="epic", blocks=["b-1"]), bead("b-1", kind="epic", blocks=["b-2"])]
         self.assertEqual([epic["id"] for epic in projects.repo_view(loop)["epics"]], ["b-1", "b-2"])
 
+    def test_a_bead_held_behind_a_sibling_names_it_and_says_why(self):
+        # vap-l64b: intake holds a bead while a sibling in flight changes the same file.
+        held = {"fleet_sibling_wait": "p-1.1", "fleet_sibling_wait_path": "tally/cli.py"}
+        rows = [bead("p-1", kind="epic"), bead("p-1.1", parent="p-1", status="in_progress", assignee="fleet"),
+                bead("p-1.2", parent="p-1", labels=["fleet:waiting"], metadata=held),
+                bead("p-1.3", parent="p-1", metadata=held)]  # woken: the keys alone hold nothing
+        items = by_id(projects.repo_view(rows)["beads"])
+        self.assertEqual((items["p-1.2"]["state"], items["p-1.2"]["blocked_by"], items["p-1.2"]["wait"]),
+                         ("blocked", ["p-1.1"], "waiting for p-1.1, both change tally/cli.py"))
+        self.assertEqual((items["p-1.3"]["state"], items["p-1.3"]["blocked_by"], items["p-1.3"]["wait"]),
+                         ("ready", [], None))
+
     def test_work_under_a_blocked_epic_is_blocked_as_bd_ready_sees_it(self):
         rows = [bead("a-avs", kind="epic"), bead("a-avs.1", parent="a-avs"),
                 bead("a-pch", kind="epic", blocks=["a-avs"]), bead("a-pch.1", parent="a-pch"),

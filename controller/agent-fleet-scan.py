@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, sibling_order, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 from fleet import bug_outcome
 from fleet import journey_walk
@@ -5652,6 +5652,8 @@ def wake_waiting_beads(databases):
             for row in server_beads.waiting(database):
                 if server_beads.HUMAN_LABEL in (row.get("labels") or []):
                     continue
+                if server_beads.waits_on_sibling(database, row):
+                    continue  # held behind a sibling that changes the same file (vap-l64b)
                 try:
                     blockers = server_beads.parse_blockers(row.get("metadata"))
                 except ValueError as exc:
@@ -5704,6 +5706,37 @@ def park_if_blocked(repo, database, claimed, databases):
         print(f"  {repo} {bead_id}: waiting on {blocker_names(pending)}; claim handed back")
     else:
         print(f"  {repo} {bead_id}: parked, but handing the claim back failed; it stays claimed "
+              "by fleet", file=sys.stderr)
+    return True
+
+
+def park_behind_sibling(repo, database, claimed, index):
+    """Hand *claimed* back, parked fleet:waiting, while a sibling of its epic that
+    names one of its files is in flight (vap-l64b, fleet/sibling_order.py); True
+    when it was handed back.
+
+    It starts on a later scan, once that sibling is merged and closed, so its
+    worker builds on the sibling's code instead of a stand-in of it. A bead
+    that names no file, has no epic above it, or is already in the fleet
+    queue is never held.
+    """
+    bead_id = claimed["id"]
+    mirror = index.get(bead_work.external_ref(repo, bead_id))
+    paths = sibling_order.bead_paths(claimed)
+    if not paths or (mirror and mirror.get("status") != "closed"):
+        return False
+    siblings = server_beads.epic_siblings(database, claimed)
+    started = {row["id"] for row in siblings if bead_work.external_ref(repo, row["id"]) in index}
+    found = sibling_order.holder(paths, siblings, started)
+    if not found:
+        return False
+    why = sibling_order.reason(*found)
+    text = (f"Fleet parked this bead: {why}. It starts once {found[0]} is merged and closed, so the "
+            "two are not built in parallel.")
+    if server_beads.park_behind_sibling(database, bead_id, *found, text):
+        print(f"  {repo} {bead_id}: {why}; claim handed back")
+    else:
+        print(f"  {repo} {bead_id}: {why}, but handing the claim back failed; it stays claimed "
               "by fleet", file=sys.stderr)
     return True
 
@@ -6329,6 +6362,12 @@ def intake_repo_beads(repos, token, budget, used):
                     if not queue_team_epic(repo, database, epic, mark[1], index, token):
                         break
                 continue
+            try:
+                if park_behind_sibling(repo, database, claimed, index):
+                    continue
+            except Exception as exc:  # noqa: BLE001 - a safety net: without it the bead runs as before
+                print(f"  {repo} {claimed['id']}: sibling check failed ({one_line(exc, token)}); starting it",
+                      file=sys.stderr)
             pinned, override, no_usage = (mark[1] if mark else None), None, False
             if pinned:
                 agent = FLEET_SETTINGS.agent(pinned) if FLEET_SETTINGS is not None else None
