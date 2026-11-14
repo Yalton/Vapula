@@ -411,3 +411,115 @@ To watch deliveries on the controller: `sqlite3 ~/.local/state/vapula/vapula.db 
    ```
 
    The scanner reads the token from `~/agent-fleet/vapula-token` (`VAPULA_TOKEN_FILE`) and calls Vapula at `http://127.0.0.1:8800` (`VAPULA_URL`). Without the token, team beads stay claimed, and the scan journal says `waiting for Vapula` until the token is in place.
+
+## Compute offload (experimental)
+
+Experimental and off by default. Everything in this section exists only while `config.json` has `"compute": {"enabled": true}`. While it is off, every path below answers exactly as an unknown `/api/v1/` route (404 with a client's token, 401 without one), no runner token is accepted, and the database has no compute table. Design: `docs/compute-offload.md`. Code: `vapula/compute.py` (the router and its routes), `vapula/run_ticket.py` (a byte-for-byte copy of `runner/vapula_runner/ticket.py`, which `deploy.sh` does not ship; `tests/test_compute_router.py` fails if the two differ). Tests: `test_compute_router.py`, `test_vapula_compute.py`.
+
+A client hands Vapula a command; the router picks a pool host and answers with that host's data port and a short-lived ticket. The working tree and the output travel between the client and the runner, never through Vapula. The wire protocol of the data port and the ticket format are in `runner/README.md`.
+
+### Configuration
+
+```json
+{
+  "compute": {
+    "enabled": true,
+    "images": ["gitea.example/fleet/run-python:latest"],
+    "runners": [{"name": "mlbox", "token_sha256": "<sha256 hex>", "ticket_secret": "<64 hex chars>"}]
+  }
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `enabled` | Turns the feature on. Default false. |
+| `images` | The image allowlist: the only images a run request may name. Empty (the default) refuses every request that names one. A request that names no image runs in the runner's own default image. Each runner also keeps its own allowlist. |
+| `runners` | One entry per pool host, written by `python3 -m vapula.apitoken --runner NAME`: the host's name, the hash of its runner token (`vaprun_...`) and the secret that signs tickets for it. The secret is never logged or returned. |
+
+A client needs `may_run_compute` (`python3 -m vapula.apitoken NAME --may-run-compute`), and is held to `max_compute_runs` (runs queued or running at once, default 2), `max_compute_cores` (cores one run may ask for, default 8) and `max_compute_runs_per_hour` (default 60).
+
+### Who may call what
+
+| Token | Routes | Otherwise |
+| --- | --- | --- |
+| An API client with `may_run_compute` | the five client routes | 403 without the scope; 403 on a runner route |
+| A runner (`vaprun_...`) | the three runner routes, for its own host and its own runs | 401 everywhere else, as an unknown token; another host's run reads as 404 |
+
+A client sees and stops only its own runs; any other run id reads as 404. Times are seconds since the Unix epoch.
+
+### POST /api/v1/compute/runs
+
+```json
+{"request": {"command": ["pytest", "-q"], "cpus": 4, "image": "gitea.example/fleet/run-python:latest"},
+ "requires": ["python"], "wait": 120, "host": "mlbox", "repo": "example-owner/lab"}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `request` | Required. The run request exactly as the client will send it to the runner in `Vapula-Run` (`runner/README.md`, "Wire protocol"). The ticket is signed for the canonical encoding of this object as it stands: nothing is filled in, and the runner refuses a request that differs by one byte. `command` (a non-empty list of strings) and `cpus` (above 0; a part of a core counts as a whole one) are required here. `image`, when present, must be on `compute.images`. The other keys are the runner's to check. At most 45000 bytes encoded. |
+| `requires` | Host labels the run needs. Default none. |
+| `wait` | Seconds to queue for a host, 0 to 600. Default 0. The request is held open while it queues. |
+| `host` | Run on this pool host only. |
+| `repo` | A note of which repository the run is for, kept with the run. |
+
+The run id is chosen by Vapula (`r-` and 32 hexadecimal digits); a client cannot name it.
+
+201:
+
+```json
+{"run": {"id": "r-...", "state": "running", "host": "mlbox", "...": "as GET /api/v1/compute/runs/{id}"},
+ "host": "mlbox", "data_url": "http://192.168.1.20:8787", "ticket": "v2....", "ticket_expires": 1763140000}
+```
+
+Send the snapshot to `data_url` + `/v1/runs/<id>` with `Authorization: Vapula-Ticket <ticket>` within the ticket's five minutes. This answer is the only place the ticket appears; it is not stored and cannot be read again.
+
+| Status | When |
+| --- | --- |
+| 400 | Invalid body (`field` names the part) |
+| 403 | `image` not on the allowlist, or `cpus` above `max_compute_cores`. Decided before a host is looked for; no run is recorded |
+| 429 | `max_compute_runs` or `max_compute_runs_per_hour` reached (`limit` is `concurrent` or `hourly`), with `Retry-After: 60` |
+| 503 | No host was free within `wait` (`"reason": "no host free"`, `Retry-After: 30`). The run is recorded as `failed`. `vapula run` exits 75 |
+| 409 | The run was stopped while it queued |
+
+Host choice, in order: the host is enabled and its runner is in `compute.runners`; it heartbeated within 15 seconds; it carries every label in `requires` (and is `host`, when given); its free cores (cores less those of its running runs) cover `cpus`; then the lowest CPU pressure wins (a host that has reported none ranks last), and ties go to the most free cores. A run that fits nowhere queues. The queue is served in arrival order: an earlier queued run is offered a free host first, and a run that fits no host holds nothing back. A queued request that hangs up gives up its place within about a second.
+
+### GET /api/v1/compute/runs/{id}
+
+```json
+{"id": "r-...", "state": "running", "host": "mlbox", "data_url": "http://192.168.1.20:8787",
+ "command": ["pytest", "-q"], "requires": ["python"], "cores": 4, "pinned_host": "", "repo": "",
+ "queued_at": 1763139700.0, "started_at": 1763139700.5, "finished_at": null, "exit_status": null,
+ "failure_reason": "", "stop_requested": false, "timings": {}}
+```
+
+`state` is `queued`, `running` (given a host), `finished` (`exit_status` is the command's), `failed` (`failure_reason` says why) or `cancelled`. Reasons the router gives: `no host free`; `runner lost` (the run's runner sent no heartbeat for 30 seconds; `vapula run` exits 70); `runner does not have the run` (five and a half minutes after it was given a host the runner still does not list it, so its ticket can no longer start it). The last two are replaced by the runner's own result if one arrives later. These are found when any compute route is called, not on a timer. No ticket is ever in this answer.
+
+### GET /api/v1/compute/runs
+
+`{"runs": [...]}`: the client's own runs, newest first. `?limit=` 1 to 100, default 20.
+
+### POST /api/v1/compute/runs/{id}/stop
+
+A queued run is cancelled at once. A running run is flagged (`stop_requested`), its runner is told on its next heartbeat, and the run becomes `cancelled` when the runner reports. Answers the run as above; stopping an ended run changes nothing.
+
+### GET /api/v1/compute/pool
+
+```json
+{"queue": 0, "hosts": [{"name": "mlbox", "labels": ["python"], "cores": 16, "free_cores": 12,
+  "memory_mb": 64000, "pressure": 2.5, "running": 1, "enabled": true, "live": true,
+  "runner_version": "0.1", "disk": {"warm_bytes": 0, "cache_bytes": 0}}]}
+```
+
+`live` says whether the host heartbeated within 15 seconds; `queue` counts queued runs. Other clients' run ids are not shown.
+
+### POST /api/v1/compute/hosts/register
+
+Runner only. `{"labels": ["python"], "cores": 16, "memory_mb": 64000, "version": "0.1", "data_url": "http://192.168.1.20:8787"}`. The host's name is the runner's name in `compute.runners`; a `name` in the body must equal it (403). `data_url` must be `http://host:port` and nothing more: no other scheme, no credentials, path, query or fragment, not a wildcard or multicast address (400). It is not compared with the address the request came from: Vapula may sit behind a proxy, and a runner may listen on another interface than the one it calls from. Clients upload their working tree to this address, so a runner token is trusted with that, as the runner itself is. Registering counts as a heartbeat and does not re-enable a host the owner disabled. Answers `{"name", "enabled", "data_url", "heartbeat_seconds": 5}`.
+
+### POST /api/v1/compute/hosts/heartbeat
+
+Runner only. `{"pressure": 2.5, "running_runs": ["r-..."], "disk": {"warm_bytes": 0, "cache_bytes": 0}}`: the CPU pressure reading (or null), the run ids the runner holds, and optionally its warm and cache disk use. 409 for a host that has not registered (register again). Answers `{"stop": ["r-..."]}`: the listed runs of this host that their client stopped. A run of another host, or an id Vapula does not know, is never in it.
+
+### POST /api/v1/compute/runs/{id}/result
+
+Runner only, for a run given to its own host; any other id is 404. `{"state": "finished", "exit_status": 0, "timings": {"run": 41.2}}`, `{"state": "failed", "reason": "image pull failed"}` or `{"state": "cancelled"}`. Answers `{"recorded": true, "state": "finished"}`; a report for a run that already has a result answers 200 with `"recorded": false`, so a runner that retries can stop.
