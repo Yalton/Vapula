@@ -1,0 +1,447 @@
+# Compute offload — run a command on an idle host
+
+Status: design, not implemented. Written 2026-11-13. Implementation is to
+be done under the owner's supervision, not handed to the fleet; any bead
+cut from this document must carry `fleet:held`.
+
+This is an experimental feature. It is off by default behind a controller
+setting (`compute.enabled`, false unless set), and it is not part of the
+first public release (`vap-h0qo`): with the setting off, no compute route,
+MCP tool or table is exposed, and the release documentation does not
+mention it. Owner decision, 2026-11-13.
+
+Companion spec: `/opt/loadgate/docs/design.md`
+describes the local gate that decides when a command should be offloaded.
+This document covers everything after that decision.
+
+## What this is for
+
+Agent sessions run heavy tests on whatever machine they happen to be on. On
+2026-11-13 one test sweep took a 16-core workstation to load 175 while two
+other machines in the same network sat idle with 12 and 16 free cores. The
+same will happen on the controller host when several fleet workers each
+start a heavy test.
+
+Compute offload lets a client hand Vapula a shell command and a copy of its
+working tree. Vapula picks an idle host from a pool, runs the command there
+in a disposable container, streams the output back, and returns the
+command's exit status. To the caller it behaves like running the command
+locally, only slower to start.
+
+Both kinds of client use it: interactive sessions on a workstation and
+Vapula's own fleet workers.
+
+## Non-goals
+
+- Deciding whether a command is heavy. That is loadgate's job, or the
+  caller's.
+- Running agents or models on pool hosts. A run is one shell command.
+- A general batch scheduler. There are no dependencies between runs, no
+  priorities beyond first come first served, and no fair-share accounting.
+- GPU scheduling beyond an exclusive lock on a labelled host.
+- Replacing sundering's `tools/remote-bot-eval`. It may later be rebuilt on
+  this; that is not part of this work.
+
+## Terms
+
+- **Run**: one command executed once on one pool host.
+- **Pool host**: a machine registered to take runs. The first two are
+  `mlbox` and `mediahost`. Host names are configuration, never code.
+- **Runner**: the daemon on a pool host that executes runs.
+- **Router**: the controller module that assigns runs to hosts.
+- **Snapshot**: an archive of the caller's working tree as it is on disk,
+  including uncommitted changes.
+
+## Shape
+
+```
+client (vapula run)            controller (router)            pool host (runner)
+       |  1 create run ------------->|                               |
+       |<----- 2 host + ticket ------|<---- heartbeat, pressure -----|
+       |  3 upload snapshot ---------------------------------------->|
+       |                             |                  4 container  |
+       |<=========== 5 output stream, exit status ===================|
+       |  6 fetch declared outputs <---------------------------------|
+       |                             |<----------- 7 result ---------|
+```
+
+The controller is the control plane only. Snapshots and output travel
+directly between client and runner, authorised by a short-lived ticket the
+controller signs. Reasons: the controller is a standard-library
+`ThreadingHTTPServer` and should not relay hundreds of megabytes per run,
+and a run should not fail because the controller restarted mid-stream.
+
+The runner makes only outbound calls to the controller (register,
+heartbeat, report). Clients must be able to reach the runner's data port.
+
+## Client: `vapula run`
+
+Added to `bin/vapula`, which today has one subcommand and speaks to
+`/api/v1` with the token from `$VAPULA_TOKEN` or `~/.config/vapula/token`.
+
+```
+vapula run [options] -- COMMAND [ARGS...]
+
+  --requires LABEL[,LABEL]   host labels needed (overrides the repository file)
+  --cpus N                   cores to request (default: from the repository file, else 4)
+  --timeout SECONDS          wall-clock cap (default 3600)
+  --wait SECONDS             how long to queue for a host (default 120)
+  --host NAME                pin to one host (for debugging)
+  --clean                    ignore and replace any kept build directory for this tree
+  --detach                   print the run id and return; do not stream
+  --dry-run                  print the chosen host, image and snapshot size; run nothing
+```
+
+Behaviour:
+
+- Runs from anywhere inside a git working tree. The snapshot root is the
+  tree's top level; the command runs in the same relative directory the
+  caller was in.
+- Streams the run's standard output and standard error to its own, in
+  order, as they are produced.
+- Exits with the command's exit status.
+- Interrupting it (Ctrl-C, or the caller's own timeout killing it) cancels
+  the run and removes the container, unless `--detach` was given.
+
+### Exit codes that mean "not your command"
+
+An agent must be able to tell a failing test from a failing pool. These
+codes are reserved for the infrastructure and are printed with a one-line
+reason on standard error:
+
+| Code | Meaning | What the caller should do |
+|---|---|---|
+| 69 | controller or runner unreachable | fall back to a capped local run |
+| 70 | runner failed (image, container, disk) | retry once, then fall back |
+| 75 | no host free within `--wait` | retry later or fall back |
+
+loadgate's deny message and the worker instructions both name the fallback
+(`loadgate capped -- COMMAND` on a workstation).
+
+## The repository file
+
+A repository opts in and describes its needs in `.vapula/run.toml`:
+
+```toml
+image    = "gitea.example/fleet/run-dotnet8:latest"   # must be on the controller's allowlist
+requires = ["dotnet8"]
+cpus     = 8
+timeout  = 3600
+
+[cache]                       # named volumes that survive between runs
+nuget = "/home/worker/.nuget/packages"
+
+[warm]                        # build directories kept between runs (opt-in, see below)
+paths = ["bin", "obj", "tests/**/bin", "tests/**/obj"]
+
+[snapshot]
+exclude = ["Assets/**/*.png", "*.import"]   # on top of .gitignore
+
+[outputs]                     # copied back into the caller's tree after the run
+paths = ["TestResults/**"]
+```
+
+Without the file, `vapula run` needs `--requires` and uses the default
+image. Nothing is copied back unless `outputs` names it.
+
+### Images
+
+Vapula keeps a small set of general run images, one per toolchain, built
+from Dockerfiles under `runner/images/` (owner decision, 2026-11-13). The
+first are `run-dotnet8`, `run-godot47` (Godot 4.7 mono, headless, with the
+.NET 8 SDK) and `run-python`. A repository names one of them; it does not
+supply its own Dockerfile. The repository file still takes any image on
+the controller's allowlist, so per-repository images can be allowed later
+without changing the format.
+
+## Snapshots
+
+The snapshot is every file git considers part of the tree: tracked files as
+they are on disk, plus untracked files that are not ignored
+(`git ls-files -co --exclude-standard`), minus `[snapshot] exclude`. It is
+a compressed tar stream. Committed-only snapshots are not enough: sessions
+test uncommitted work, usually in a worktree.
+
+Limits: the client refuses a snapshot above a configured size (default
+1 GB) and prints the ten largest paths so the repository file can exclude
+them.
+
+Version 1 sends the whole snapshot every time. On a local network that is
+seconds for a few hundred megabytes. If measurements show the transfer
+dominating short runs, the follow-up is a manifest exchange (client sends
+paths and hashes, runner asks only for what it lacks); it is deliberately
+not in version 1.
+
+For a run submitted by reference (repository plus commit, used by the MCP
+tool), the controller fetches the archive from Gitea with its existing bot
+credentials and hands it to the runner. Runners never hold Gitea
+credentials.
+
+## Router
+
+A new controller module beside `job_api.py`. It owns two tables added to
+`store_schema.py`:
+
+- `compute_hosts`: name, labels, cores, memory, runner version, data URL,
+  last heartbeat, last pressure reading, running runs, enabled flag.
+- `compute_runs`: id, client, repository hint, command, requested labels and
+  cores, host, state, queued/started/finished times, exit status, failure
+  reason.
+
+### Choosing a host
+
+1. Keep hosts that are enabled, heartbeated within 15 seconds, carry every
+   required label, and have the image available or pullable.
+2. Drop hosts whose free cores (cores minus cores promised to running runs)
+   are below the request.
+3. Drop hosts holding an exclusive run, and, if the request is exclusive,
+   hosts with any run.
+4. Of the rest, prefer a host that holds a free warm slot for this tree
+   (see "Warm build directories"), unless its CPU pressure is high; then
+   take the lowest CPU pressure; break ties by most free cores.
+5. If none remain, queue the request in arrival order until `--wait`
+   expires, then answer 75.
+
+A host label may be marked exclusive in configuration (for example `gpu`):
+a run that requires it takes the whole host. This replaces the hand-rolled
+`flock` box lock in sundering's `tools/remote-bot-eval`.
+
+Runners report pressure from `/proc/pressure/cpu`, so a pool host that is
+busy with something Vapula did not start (a game on a Steam rig, a media
+transcode) is seen as busy and skipped.
+
+### API
+
+Under `/api/v1/compute`, added to the route table in `job_api.py`:
+
+| Verb and path | Caller | Purpose |
+|---|---|---|
+| `POST /runs` | client | create a run; answers host, data URL and ticket, or queues |
+| `GET /runs/{id}` | client | state, host, exit status |
+| `POST /runs/{id}/stop` | client | cancel |
+| `GET /runs` | client | this client's recent runs |
+| `GET /pool` | client | hosts, labels, free cores, pressure, queue length |
+| `POST /hosts/register` | runner | announce name, labels, cores, version, data URL |
+| `POST /hosts/heartbeat` | runner | pressure, running runs; answers runs to stop |
+| `POST /runs/{id}/result` | runner | exit status, timings, failure reason |
+
+### MCP tools
+
+Added to `TOOLS` in `controller/vapula/mcp.py`, each a thin wrapper over a
+route above, following the existing `_route` pattern:
+
+- `compute_pool`: what is free right now.
+- `list_runs`, `run_status`, `stop_run`.
+- `submit_run`: repository, commit, command. For committed code only, since
+  the MCP server cannot see a caller's files. It returns a run id at once;
+  `run_status` returns the tail of the output and the exit status. MCP
+  clients cut long calls, so this never blocks for the length of a run.
+
+Submitting a dirty working tree is done with the CLI. This split is an
+owner decision.
+
+## Runner
+
+A new top-level directory `runner/`, installed on each pool host as one
+systemd unit. Standard-library Python, like the controller, so a pool host
+needs only Python and Docker.
+
+For each run it:
+
+1. Accepts the snapshot on its data port, checking the controller's ticket
+   (HMAC over run id, client, expiry, with a per-runner secret; valid for
+   one run and a few minutes).
+2. Unpacks it into a fresh directory under its work root.
+3. Starts one container with the same hardening the fleet uses today
+   (`controller/fleet/isolation.py`, `_hardening_args`): unprivileged user,
+   all capabilities dropped, `no-new-privileges`, a process limit, a memory
+   limit, `--cpus` set to the request, a tmpfs home, `--rm`. The workspace
+   is the only host path mounted. Declared caches are named Docker volumes.
+4. Streams the container's output to the client.
+5. On exit, packs the declared outputs for the client, reports the result
+   to the controller, and deletes the workspace directory.
+
+### Warm build directories
+
+A fresh tree per run means every run compiles the whole project. For a
+short test that can cost more than the test. A repository may therefore
+opt in to keeping its build directories between runs by listing them under
+`[warm]` in its repository file (owner decision, 2026-11-13, on condition
+that they stay organised and bounded). Source is still unpacked fresh every
+run; only the listed paths persist.
+
+**Slots.** Kept build directories live in warm slots. A slot is one
+labelled Docker volume holding the `[warm]` paths for one tree, where a
+tree is identified by repository, client and the client's working-tree
+path (so two worktrees of one repository do not overwrite each other's
+build output). Volume names are readable:
+`vrun-warm-<repository>-<short hash of client and tree path>`.
+
+**Bounded by construction.** Growth is capped by counts, not left to
+pruning alone:
+
+- At most 3 slots per repository per host. A fourth tree evicts the least
+  recently used slot.
+- A size cap per slot (default 5 GB). A run that leaves its slot over the
+  cap has the slot deleted, and the run's result says so.
+- A total budget per host for all warm slots and caches together (default
+  40 GB, set per host). Over budget, least recently used goes first.
+
+**One run per slot.** A slot is held by one run at a time. A second run for
+the same tree, arriving while the first is active, runs cold in a fresh
+directory and does not wait.
+
+**Timestamps.** Incremental builds compare file modification times, so the
+snapshot preserves them from the caller's disk and the runner restores
+them on unpack. Without this every run would rebuild everything and warm
+slots would be pointless.
+
+**Staleness.** Leftover build output can make a test pass that would fail
+on a clean build. `vapula run --clean` discards the slot before the run.
+The controller's verify step always runs clean. A slot is also discarded
+when the run image changes.
+
+### Pruning
+
+The runner prunes on a timer (hourly) and before each run when disk is
+short:
+
+- warm slots and cache volumes unused for 14 days;
+- least recently used slots and caches while the host is over its budget;
+- containers and workspace directories carrying the runner's label that do
+  not belong to a live run (the crash case; also done at start-up);
+- run images unused for 30 days.
+
+Each heartbeat reports the host's warm and cache disk use, so
+`compute_pool` and `GET /pool` show it per host. `vapula pool prune
+[--host NAME] [--all]` prunes on demand; `--all` removes every slot and
+cache.
+
+### Leaving no mess
+
+The owner's requirement is that runs leave no stray files on pool hosts.
+
+- The container and the workspace directory are removed when the run ends,
+  whatever the outcome, including client disconnect and timeout.
+- The only state that survives a run is cache volumes and warm slots. Both
+  are labelled Docker volumes, never loose files on the host's disk, both
+  must be declared in the repository file, and both are bounded and pruned
+  as above.
+- The runner's whole footprint is its work root, its labelled containers,
+  its labelled volumes and its images. Uninstalling it and deleting those
+  returns the host to its previous state.
+
+### Network
+
+Many test commands need to download dependencies once (`dotnet restore`),
+so a run's container has outbound network access. It must not be able to
+reach the home network: the runner install adds a firewall rule that blocks
+private address ranges from the run network, with an explicit allowance for
+the package cache or registry if one is configured. A repository file may
+set `network = "none"` for runs that need nothing.
+
+## Trust
+
+Compute offload gives every permitted client the ability to execute
+arbitrary commands on pool hosts. The controls are:
+
+- A new boolean scope on `ApiClient`, `may_run_compute`, checked on every
+  compute route. Off by default.
+- Per-client limits: concurrent runs, cores per run, runs per hour.
+- Runners use their own token type and can only register, heartbeat and
+  report. A runner token cannot submit jobs or runs.
+- An image allowlist on the controller. A repository file names an image;
+  it cannot name container flags.
+- The container hardening and network rule above. A run cannot see the
+  host's files, other runs, Docker, or local services.
+- Every run is recorded with client, command, host and exit status.
+
+A run's command and snapshot come from an agent and are untrusted. Nothing
+on a pool host may treat run output as instructions or configuration.
+
+## Fleet workers
+
+The worker image gains `bin/vapula`, and a worker's token gets
+`may_run_compute` through the existing credential broker. Worker
+instructions say when to use it. Workers already run with `--cpus 4` and
+8 GB, so one worker cannot take the controller host down alone; the value
+here is that a heavy test finishes sooner on an idle host and several
+workers do not queue behind four cores each.
+
+Worker containers are deliberately limited in what they can reach on the
+network and may not be able to connect to a pool host's data port. This
+must be checked before the worker step. If they cannot, the controller
+relays for them: the worker uploads its snapshot to the controller and
+reads output from it, and the controller forwards both to the runner
+(owner decision, 2026-11-13). The worker network is not opened to pool
+hosts. The relay is used only for clients flagged as needing it;
+workstation clients keep the direct path. A relayed run is lost if the
+controller restarts, and the worker sees exit 69.
+
+Workers are not gated (owner decision, 2026-11-13). They get the command
+and instructions, nothing enforced inside the container. Separately, the
+controller's own verify step (`verify()` in `controller/fleet/isolation.py`)
+runs through the pool when compute is enabled and a host is free, and
+locally as today otherwise. That moves the heaviest predictable load off
+the controller host without depending on any agent's judgement. Measure how
+often workers offload on their own before building a gate for them.
+
+## Failure handling
+
+- **Runner dies mid-run**: heartbeat stops; after 30 seconds the router
+  marks the run failed with reason `runner lost` and the client exits 70.
+- **Client dies mid-run**: the runner notices the closed stream and cancels,
+  unless the run was detached.
+- **Controller restarts mid-run**: the stream is direct, so the run
+  continues; the runner retries its result report until accepted.
+- **Timeout**: the runner stops the container, the client exits 124 with a
+  one-line reason, matching `timeout(1)`.
+- **Queue**: a queued request holds no resources; when `--wait` expires the
+  client exits 75.
+
+## Build order
+
+Each step ends with a command the owner can run to see it work.
+
+1. **Runner and `vapula run`, one host, no router.** Host and secret from
+   client configuration. Proves snapshot of a dirty tree, container,
+   caches, streaming, exit codes, cleanup. Test: in a sundering worktree
+   with an uncommitted change, `vapula run -- dotnet test
+   tests/Sundering.CoreTests --filter <one test>` on `mlbox`; then confirm
+   `docker ps -a` and the work root on `mlbox` are empty.
+2. **Router**: tables, registration, heartbeat, host choice, queue, tickets,
+   scope. Second host added. Test: two concurrent runs land on different
+   hosts; a third with `--cpus` above what is free queues and then exits
+   75.
+3. **Exclusive labels**, limits, the crash sweeper, **warm slots and
+   pruning**. Test: run the same test twice in one tree and see the second
+   skip most of the build; create a fourth tree's slot and see the oldest
+   removed; `vapula pool prune --all`, then confirm `docker volume ls` on
+   the host shows none of the runner's volumes.
+4. **MCP tools** and by-reference submission.
+5. **Worker image and broker scope**, worker instructions, the relay if the
+   worker network needs it, and the controller's verify step routed
+   through the pool.
+6. **Runner install script and runbook section**, including the firewall
+   rule and how to add a host.
+
+Controller tests run as CI does, from `controller/`:
+`python -m pytest <tests> -n 8 --dist loadgroup -q -p no:cacheprovider`.
+Runner tests that need Docker follow the existing convention and skip when
+`FLEET_AGENT_IMAGE` names no real image.
+
+## Open questions for the owner
+
+- **Warm slot defaults.** Three slots per repository, 5 GB per slot and
+  40 GB per host are starting guesses. Set them from what step 1 measures
+  for sundering's build output.
+- **Verify through the pool.** The verify step runs network-isolated today.
+  Pool runs have outbound network by default. Verify runs sent to the pool
+  must keep `network = "none"`; confirm the run images carry everything
+  verify needs offline.
+
+## Related
+
+- `docs/design.md`: the fleet's design and its isolation model.
+- `controller/docs/job-api.md`: tokens, scopes and the existing API.
+- `controller/fleet/isolation.py`: the container hardening this reuses.

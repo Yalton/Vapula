@@ -1,0 +1,1314 @@
+"""The runner's data port: snapshot in, output stream out, declared outputs afterwards.
+
+Plain HTTP on the address the configuration names (docs/compute-offload.md,
+"Shape" and "Runner"). The wire protocol is written down in runner/README.md;
+keep the two in step. Standard library only.
+
+    POST /v1/runs/<run id>            upload the snapshot and run the command
+    GET  /v1/runs/<run id>            state, exit status, tail of the output
+    GET  /v1/runs/<run id>/outputs    the declared outputs, as a tar
+    POST /v1/runs/<run id>/cancel     stop the run
+
+Every request carries a ticket for its run id (ticket.py). What a request may
+ask for is fixed here and by the configuration: a request never supplies a
+docker flag, a mount, a network name or a volume name.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import gzip
+import ipaddress
+import json
+import logging
+import os
+import re
+import select
+import socket
+import socketserver
+import stat
+import struct
+import tarfile
+import threading
+import time
+import zlib
+from dataclasses import dataclass, field, fields, replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path, PurePosixPath
+from typing import Callable, Dict, List, Optional, Sequence
+
+from . import execute as ex
+from . import ticket as tickets
+
+log = logging.getLogger("vapula_runner")
+
+if not hasattr(tarfile, "data_filter"):     # pragma: no cover - depends on the interpreter
+    raise ImportError("the runner needs tarfile extraction filters: Python 3.12 or later, "
+                      "or 3.11.4, 3.10.12, 3.9.17 and later patch releases")
+
+TICKET_SCHEME = "Vapula-Ticket"
+RUN_HEADER = "Vapula-Run"
+STREAM_TYPE = "application/vnd.vapula.run-stream"
+
+# Frames of the output stream: one type byte, a four-byte big-endian length, the payload.
+FRAME_OUTPUT, FRAME_EXIT, FRAME_ERROR, FRAME_KEEPALIVE = b"O", b"X", b"E", b"K"
+_FRAME = struct.Struct("!cI")
+
+RUNNER_FAILED = 70          # the client's exit code for an E frame (docs/compute-offload.md)
+
+GIB = 1 << 30
+_ROUTE = re.compile(r"/v1/runs/([a-z0-9][a-z0-9-]{0,62})(/outputs|/cancel)?")
+_CACHE_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,40}")
+_SIZE = re.compile(r"([1-9][0-9]*)([bkmg]?)")
+_UNITS = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
+
+_MAX_EXTENDED_HEADER = 1 << 20      # a pax or GNU long-name header; tarfile reads it into memory
+_MAX_EXTENDED_TOTAL = 4 << 20       # all such headers of one snapshot together
+_MAX_DEPTH = 200                    # directories on the way to a member of a snapshot
+_MAX_PATH_BYTES = 3072              # a member's whole path
+_MAX_NAME_SHOWN = 120               # of a path, in a message or a log line
+_QUICK_DRAIN_SECONDS = 0.25         # for a refusal that proves nothing about the sender
+_PER_MEMBER_OVERHEAD = 4096         # tar headers and padding allowed for in the unpacked stream
+_DRAIN_LIMIT = 16 << 20             # of a refused upload, read so the client sees the answer
+_DRAIN_SECONDS = 5
+_MAX_COMMAND_WORDS = 4096
+_MAX_OUTPUT_PATTERNS = 64
+_MAX_SKIPPED_LISTED = 50
+_TAIL_BYTES = 64 << 10
+_EXTENDED_TYPES = (tarfile.XHDTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+
+
+# --- configuration -----------------------------------------------------------
+
+class ConfigError(ValueError):
+    """The configuration file is unusable. The message never holds the secret."""
+
+
+@dataclass(frozen=True)
+class Config:
+    """The runner's configuration file, a JSON object with these keys (runner/README.md).
+
+    The first five have no default. The limits marked "spec" come from
+    docs/compute-offload.md; the others were chosen for this module.
+    """
+    host: str                               # the one address to listen on; never a wildcard
+    port: int
+    work_root: str
+    ticket_secret: str = field(repr=False)
+    images: Sequence[str] = ()              # the allowlist; a request for any other image is refused
+    default_image: str = ""                 # used when a request names none; must be on the allowlist
+    docker_network: str = "bridge"          # what a run with network access is attached to
+    max_runs: int = 2                       # runs at once, from upload to clean-up
+    max_connections: int = 32
+    max_connections_per_address: int = 8    # so one machine cannot hold every connection
+    default_cpus: float = 4                 # spec
+    max_cpus: float = 0                     # 0: every core of this host
+    default_memory: str = "8g"              # the fleet's worker limit
+    max_memory: str = "8g"
+    default_timeout: float = 3600           # spec
+    max_timeout: float = 14400
+    pids_limit: int = 256
+    max_snapshot_bytes: int = GIB           # compressed; spec (the client's own limit)
+    max_unpacked_bytes: int = 8 * GIB
+    max_members: int = 200000
+    max_outputs_bytes: int = GIB
+    max_caches: int = 8
+    header_timeout: float = 10              # seconds for the request line and headers, in all
+    body_idle_timeout: float = 30           # seconds without a byte of the snapshot
+    upload_timeout: float = 900             # seconds for the whole snapshot
+    send_timeout: float = 60                # seconds a write to the client may block
+    outputs_timeout: float = 900            # seconds for a whole download of the outputs
+    keepalive: float = 20                   # seconds of silence before a keep-alive frame
+    ticket_max_lifetime: float = tickets.MAX_LIFETIME
+    retain_seconds: float = 900             # how long a finished run's state and outputs are kept
+
+    def __post_init__(self):
+        def need(condition: bool, message: str) -> None:
+            if not condition:
+                raise ConfigError(message)
+
+        def number(name: str, low: float, whole: bool = False) -> None:
+            value = getattr(self, name)
+            kinds = (int,) if whole else (int, float)
+            need(not isinstance(value, bool) and isinstance(value, kinds) and value >= low,
+                 f"{name} must be a{' whole' if whole else ''} number, at least {low}")
+
+        need(isinstance(self.host, str), "host must be an IP address")
+        try:
+            address = ipaddress.ip_address(self.host)
+        except ValueError:
+            raise ConfigError("host must be an IP address of this machine, not a name") from None
+        need(not address.is_unspecified, "host must be one address of this machine, not a wildcard")
+        number("port", 0, whole=True)
+        need(self.port <= 65535, "port must be at most 65535")
+        need(isinstance(self.work_root, str) and os.path.isabs(self.work_root), "work_root must be an absolute path")
+        try:
+            tickets.check_secret(self.ticket_secret)
+        except ValueError as error:
+            raise ConfigError(str(error)) from None
+        need(isinstance(self.images, (list, tuple)) and all(
+            isinstance(image, str) and ex._IMAGE.fullmatch(image) for image in self.images),
+            "images must be a list of image references")
+        need(isinstance(self.default_image, str) and (not self.default_image or self.default_image in self.images),
+             "default_image must be one of images")
+        need(isinstance(self.docker_network, str) and bool(ex._NETWORK.fullmatch(self.docker_network))
+             and self.docker_network != "host", "docker_network must name a Docker network other than host")
+        for name in ("max_runs", "max_connections", "max_connections_per_address", "pids_limit", "max_snapshot_bytes", "max_unpacked_bytes",
+                     "max_members", "max_outputs_bytes"):
+            number(name, 1, whole=True)
+        number("max_caches", 0, whole=True)
+        # An attached run holds its connection; the rest are for status, outputs and cancelling.
+        need(self.max_connections > self.max_runs, "max_connections must be above max_runs")
+        need(self.max_connections_per_address <= self.max_connections,
+             "max_connections_per_address must be at most max_connections")
+        number("max_cpus", 0)
+        for name in ("default_cpus", "default_timeout", "max_timeout", "header_timeout", "body_idle_timeout",
+                     "upload_timeout", "send_timeout", "outputs_timeout", "keepalive", "ticket_max_lifetime"):
+            number(name, 0.001)
+        number("retain_seconds", 0)
+        for name in ("default_memory", "max_memory"):
+            need(isinstance(getattr(self, name), str) and bool(_SIZE.fullmatch(getattr(self, name))),
+                 f"{name} must be a size such as 8g")
+        need(_size(self.default_memory) <= _size(self.max_memory), "default_memory is above max_memory")
+
+    @property
+    def cpu_limit(self) -> float:
+        return self.max_cpus or float(os.cpu_count() or 1)
+
+
+def _size(text: str) -> int:
+    number, unit = _SIZE.fullmatch(text).groups()
+    return int(number) * _UNITS[unit]
+
+
+def load_config(path) -> Config:
+    """Read the configuration file. It holds the ticket secret, so only its owner may read it."""
+    try:
+        with open(path, "rb") as handle:
+            mode = os.fstat(handle.fileno()).st_mode
+            if not stat.S_ISREG(mode):
+                raise ConfigError(f"{path} is not a regular file")
+            if mode & 0o077:
+                raise ConfigError(f"{path} holds the ticket secret and must be readable by its owner only (chmod 600)")
+            raw = json.loads(handle.read().decode("utf-8"))
+    except OSError as error:
+        raise ConfigError(f"cannot read {path}: {error.strerror}") from None
+    except ValueError as error:
+        if isinstance(error, ConfigError):
+            raise
+        # A JSON error quotes a position, not the text, so no secret reaches the message.
+        raise ConfigError(f"{path} is not a JSON object") from None
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path} is not a JSON object")
+    known = {item.name for item in fields(Config)}
+    unknown = sorted(set(raw) - known)
+    if unknown:
+        raise ConfigError(f"{path}: unknown keys: {', '.join(unknown)}")
+    missing = [name for name in ("host", "port", "work_root", "ticket_secret", "images") if name not in raw]
+    if missing:
+        raise ConfigError(f"{path}: missing keys: {', '.join(missing)}")
+    return Config(**raw)
+
+
+# --- unpacking a snapshot ----------------------------------------------------
+
+class SnapshotError(ValueError):
+    """The snapshot is refused; whatever was unpacked so far must be deleted."""
+
+
+class SnapshotTooLarge(SnapshotError):
+    pass
+
+
+class UploadError(Exception):
+    """The snapshot did not arrive: the client went away, stalled, or the run was cancelled."""
+
+
+class _Member(tarfile.TarInfo):
+    """Refuses extended headers that would cost memory, before tarfile reads them.
+
+    tarfile reads a pax or GNU long-name header into memory whole, and keeps
+    every global pax header for the rest of the archive. Neither is a member,
+    so the member limit does not bound them: a global header is refused
+    outright (a snapshot has no use for one), and the others are held to a
+    size each and a total.
+    """
+
+    def _proc_member(self, archive):
+        if self.type == tarfile.XGLTYPE:
+            raise SnapshotError("the snapshot holds a global extended header, which is not accepted")
+        if self.type in _EXTENDED_TYPES:
+            total = getattr(archive, "vapula_extended_bytes", 0) + self.size
+            if self.size > _MAX_EXTENDED_HEADER or total > _MAX_EXTENDED_TOTAL:
+                raise SnapshotError("the extended headers in the snapshot are too large")
+            archive.vapula_extended_bytes = total
+        return super()._proc_member(archive)
+
+
+class _Gunzip:
+    """Reads one gzip stream, refusing to produce more than *limit* bytes."""
+
+    def __init__(self, source, limit: int):
+        self._source = source
+        self._limit = limit
+        self._inflater = zlib.decompressobj(31)     # gzip wrapper only
+        self._produced = 0
+        self._pending = b""
+
+    def read(self, size: int = 65536) -> bytes:
+        found = bytearray()
+        while len(found) < size and not self._inflater.eof:
+            data = self._pending or self._source.read(65536)
+            if not data:
+                raise SnapshotError("the snapshot ends before its compressed stream does")
+            piece = self._inflater.decompress(data, size - len(found))
+            self._pending = self._inflater.unconsumed_tail
+            self._produced += len(piece)
+            if self._produced > self._limit:
+                raise SnapshotTooLarge("the snapshot unpacks to more than this runner accepts")
+            found += piece
+        return bytes(found)
+
+    def finish(self) -> None:
+        """Read to the end of the stream, which checks its length and checksum."""
+        while not self._inflater.eof:
+            self.read(65536)
+        if self._inflater.unused_data or self._source.read(1):
+            raise SnapshotError("there is data after the end of the compressed snapshot")
+
+
+def _lstat(path: str) -> Optional[os.stat_result]:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _shown(name: str) -> str:
+    """A path from a snapshot, for a message: quoted, and cut short (a pax path can be a megabyte)."""
+    return repr(name if len(name) <= _MAX_NAME_SHOWN else name[:_MAX_NAME_SHOWN] + "...")
+
+
+def _real_directory(root: str, parts: Sequence[str], known: set, create: bool, allowed: int = 0) -> int:
+    """Make sure every directory on the way to a member is a real one, never a link.
+
+    Returns how many it had to create, at most *allowed*; the caller counts
+    them as members.
+    Nothing else writes to the workspace during the unpack, and a member is
+    never unpacked over an existing one, so a directory once seen stays real.
+    """
+    created = 0
+    for depth in range(1, len(parts) + 1):
+        relative = "/".join(parts[:depth])
+        if relative in known:
+            continue
+        path = os.path.join(root, relative)
+        found = _lstat(path)
+        if found is None and create:
+            if created >= allowed:
+                raise SnapshotTooLarge("the snapshot holds more members than this runner accepts")
+            os.mkdir(path)
+            created += 1
+        elif found is None or not stat.S_ISDIR(found.st_mode):
+            raise SnapshotError(f"{_shown(relative)} in the snapshot is not a directory, or is a link")
+        known.add(relative)
+    return created
+
+
+def _member_parts(name: str, what: str, climbs: bool = False) -> tuple:
+    """The names in a member's path or link target. Only a symbolic link's target may
+    hold "..", and the caller then judges where it leads."""
+    if not name or name.startswith("/") or "\0" in name:
+        raise SnapshotError(f"{what} {_shown(name)} in the snapshot is absolute or empty")
+    # Before the path is taken apart: a longer or deeper one costs time and memory at every step.
+    if len(name) > _MAX_PATH_BYTES or len(name.encode("utf-8", "surrogateescape")) > _MAX_PATH_BYTES \
+            or name.count("/") >= _MAX_DEPTH:
+        raise SnapshotError(f"{what} {_shown(name)} in the snapshot is longer than {_MAX_PATH_BYTES} bytes "
+                            f"or deeper than {_MAX_DEPTH} directories")
+    parts = PurePosixPath(name).parts
+    if ".." in parts and not climbs:
+        raise SnapshotError(f"{what} {_shown(name)} in the snapshot leaves the tree")
+    return parts
+
+
+def unpack_snapshot(source, workspace: Path, *, max_unpacked_bytes: int, max_members: int) -> int:
+    """Unpack a gzip-compressed tar read from *source* into the empty *workspace*.
+
+    Returns the number of members. Raises SnapshotError, leaving a partial
+    tree for the caller to delete, for anything but regular files, directories
+    and links that stay inside the tree; see runner/README.md, "Snapshot".
+    Modification times are restored, those of directories last.
+
+    Two layers refuse a hostile archive. The checks here are the strict ones:
+    names and link targets are judged before anything is written, a member is
+    never written through a link or over an existing member, and every link
+    is resolved again once the tree is complete. Under them the standard
+    library's `data` extraction filter judges each member a second time and
+    clears the mode bits (setuid, setgid, sticky, group and other write).
+    """
+    root = str(workspace)
+    reader = _Gunzip(source, max_unpacked_bytes + max_members * _PER_MEMBER_OVERHEAD + (1 << 20))
+    real = {""}
+    directories: List[tuple] = []
+    links: List[str] = []
+    count = unpacked = 0
+    try:
+        with tarfile.open(fileobj=reader, mode="r|", tarinfo=_Member, errorlevel=2) as archive:
+            for member in archive:
+                count += 1
+                if count > max_members:
+                    raise SnapshotTooLarge(f"the snapshot holds more than {max_members} members")
+                parts = _member_parts(member.name, "path")
+                if member.isdir():
+                    kind = "dir"
+                elif member.issym():
+                    kind = "symlink"
+                elif member.islnk():
+                    kind = "hardlink"
+                elif member.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and member.sparse is None:
+                    kind = "file"
+                else:
+                    raise SnapshotError(f"{_shown(member.name)} in the snapshot is a device, fifo or other "
+                                        "special member")
+                if not parts:               # the tree's own "." entry
+                    if kind != "dir":
+                        raise SnapshotError("the snapshot's root is not a directory")
+                    continue
+                relative = "/".join(parts)
+                target = os.path.join(root, relative)
+                # A directory a path implies is a member like any other: without this, a few
+                # members with long fresh paths create directories without limit.
+                try:
+                    count += _real_directory(root, parts[:-1], real, create=True, allowed=max_members - count)
+                except SnapshotTooLarge:
+                    raise SnapshotTooLarge(f"the snapshot holds more than {max_members} members") from None
+                existing = _lstat(target)
+                if kind == "dir":
+                    if existing is None:
+                        os.mkdir(target)
+                    elif not stat.S_ISDIR(existing.st_mode):
+                        raise SnapshotError(f"{_shown(relative)} appears twice in the snapshot")
+                    real.add(relative)
+                    directories.append((target, member.mtime))
+                    continue
+                if existing is not None:
+                    raise SnapshotError(f"{_shown(relative)} appears twice in the snapshot")
+                if kind == "symlink":
+                    aim = _member_parts(member.linkname, "link target", climbs=True)
+                    if ".." in PurePosixPath(os.path.normpath("/".join(parts[:-1] + aim))).parts:
+                        raise SnapshotError(f"link {_shown(relative)} in the snapshot points outside the tree")
+                elif kind == "hardlink":
+                    aim = _member_parts(member.linkname, "link target")
+                    _real_directory(root, aim[:-1], real, create=False)
+                    linked = _lstat(os.path.join(root, *aim)) if aim else None
+                    if linked is None or not stat.S_ISREG(linked.st_mode):
+                        raise SnapshotError(f"hard link {_shown(relative)} in the snapshot does not point at "
+                                            "a file unpacked before it")
+                else:
+                    unpacked += member.size
+                    if unpacked > max_unpacked_bytes:
+                        raise SnapshotTooLarge("the snapshot unpacks to more than this runner accepts")
+                archive.extract(tarfile.data_filter(member, root), root, filter="data")
+                if kind == "symlink":
+                    links.append(target)
+                    os.utime(target, (member.mtime, member.mtime), follow_symlinks=False)
+        reader.finish()
+        # A link judged while the tree was incomplete can come to point outside
+        # it through a link unpacked later; judge them all again now.
+        for link in links:
+            resolved = os.path.realpath(link)
+            if resolved != root and not resolved.startswith(root + os.sep):
+                raise SnapshotError(f"link {_shown(os.path.relpath(link, root))} in the snapshot points outside the tree")
+        for path, mtime in reversed(directories):
+            os.utime(path, (mtime, mtime))
+    except SnapshotError:
+        raise
+    except (tarfile.TarError, zlib.error, OSError, EOFError, ValueError, OverflowError,
+            NotImplementedError) as error:
+        raise SnapshotError(f"the snapshot cannot be unpacked: {str(error)[:300]}") from None
+    return count
+
+
+# --- packing declared outputs ------------------------------------------------
+
+def output_pattern(pattern: object) -> "re.Pattern[str]":
+    """The expression for one declared output path, or ValueError.
+
+    Paths are relative to the tree's top and use `/`. `*` and `?` match within
+    one name, `**` matches any number of directories, and a pattern that
+    matches a directory takes everything beneath it.
+    """
+    if not isinstance(pattern, str) or not pattern or len(pattern) > 1024 or "\0" in pattern or "\n" in pattern:
+        raise ValueError("an output path must be a short, non-empty string")
+    names = pattern.rstrip("/").split("/")
+    if pattern.startswith("/") or any(name in ("", ".", "..") for name in names):
+        raise ValueError(f"output path {pattern!r} must be relative and stay inside the tree")
+    expression = ""
+    for index, name in enumerate(names):
+        last = index == len(names) - 1
+        if name == "**":
+            expression += ".*" if last else "(?:[^/]+/)*"
+            continue
+        expression += "".join("[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char)
+                              for char in name)
+        expression += "" if last else "/"
+    return re.compile(expression + "(?:/.*)?", re.DOTALL)
+
+
+@dataclass
+class Packed:
+    """What became of a run's declared outputs."""
+    path: Optional[Path] = None     # the tar, while it is there to fetch
+    files: int = 0
+    size: int = 0                   # bytes of the tar
+    skipped: List[str] = field(default_factory=list)    # matched but not packed, with the reason
+    error: str = ""
+
+    def describe(self) -> dict:
+        return {"available": self.path is not None, "files": self.files, "bytes": self.size,
+                "skipped": self.skipped, "error": self.error}
+
+
+def pack_outputs(workspace: Path, patterns: Sequence[str], destination: Path, *, max_bytes: int) -> Packed:
+    """Write the files under *workspace* that match *patterns* to a gzip tar at *destination*.
+
+    Only regular files are packed, by paths relative to the workspace. The
+    tree is walked through directory descriptors without following links, so
+    a link the run left behind is never read through: nothing outside the
+    workspace can be packed. What matched but could not be packed (a link, a
+    special file, a file or directory the runner's user cannot read) is listed
+    in `skipped`, never silently dropped.
+    """
+    expressions = [output_pattern(pattern) for pattern in patterns]
+    packed = Packed()
+
+    def skip(relative: str, reason: str) -> None:
+        if len(packed.skipped) < _MAX_SKIPPED_LISTED:
+            packed.skipped.append(f"{relative}: {reason}")
+
+    def unreadable(error: OSError) -> None:
+        skip(str(error.filename), "directory cannot be read")
+
+    total = 0
+    try:
+        descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as zipped, \
+                tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            for directory, directories, files, handle in os.fwalk(str(workspace), onerror=unreadable):
+                directories.sort()
+                inside = os.path.relpath(directory, str(workspace))
+                for name in sorted(files):
+                    relative = name if inside == "." else f"{inside}/{name}"
+                    if not any(expression.fullmatch(relative) for expression in expressions):
+                        continue
+                    try:
+                        opened = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=handle)
+                    except OSError as error:
+                        skip(relative, "is a link" if os.path.islink(os.path.join(directory, name))
+                             else error.strerror or "cannot be opened")
+                        continue
+                    with os.fdopen(opened, "rb") as content:
+                        found = os.fstat(opened)
+                        if not stat.S_ISREG(found.st_mode):
+                            skip(relative, "not a regular file")
+                            continue
+                        total += found.st_size
+                        if total > max_bytes:
+                            raise SnapshotTooLarge(f"the declared outputs are larger than {max_bytes} bytes")
+                        member = tarfile.TarInfo(relative)
+                        member.size, member.mtime = found.st_size, found.st_mtime
+                        member.mode = stat.S_IMODE(found.st_mode) & 0o777
+                        archive.addfile(member, content)
+                        packed.files += 1
+        packed.path, packed.size = destination, destination.stat().st_size
+    except (OSError, tarfile.TarError, SnapshotTooLarge, RecursionError, ValueError) as error:
+        # RecursionError: the walk recurses on older Pythons, and a run can leave a tree of any depth.
+        if isinstance(error, SnapshotTooLarge):
+            packed.error = str(error)
+        elif isinstance(error, RecursionError):
+            packed.error = "outputs could not be packed: the run left a tree too deep to walk"
+        else:
+            packed.error = f"outputs could not be packed: {str(error)[:300]}"
+        packed.skipped = []
+        packed.files = 0
+        try:
+            os.unlink(destination)
+        except OSError:
+            pass
+    return packed
+
+
+# --- runs --------------------------------------------------------------------
+
+class Refused(Exception):
+    """A request is refused with an HTTP status and a one-line reason for the client."""
+
+    def __init__(self, status: int, message: str, drain: bool = True):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.drain = drain      # whether to read some of an unread upload before answering
+
+
+@dataclass(frozen=True)
+class Request:
+    """What a client asked for, already checked against the configuration."""
+    command: Sequence[str]
+    image: str
+    workdir: str
+    cpus: float
+    memory: str
+    timeout: float
+    network: str                    # a Docker network name taken from the configuration, or "none"
+    caches: Sequence[ex.CacheVolume]
+    outputs: Sequence[str]
+    detach: bool
+
+
+_REQUEST_KEYS = {"command", "image", "workdir", "cpus", "memory", "timeout", "network", "caches", "outputs", "detach"}
+
+
+def check_request(config: Config, raw: object) -> Request:
+    """Turn the decoded request object into a Request, or raise Refused.
+
+    Anything not named here is refused, so there is no way to pass a docker
+    flag. The image must be on the runner's allowlist; the network is the
+    configured one or none; a cache is named by a short word and becomes the
+    volume `vrun-cache-<word>`; sizes are held to the configured maxima.
+    """
+    def bad(message: str, status: int = 400) -> Refused:
+        return Refused(status, message)
+
+    def amount(name: str, default: float, limit: float) -> float:
+        value = raw.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= limit:
+            raise bad(f"{name} must be a number above 0 and at most {limit:g} on this runner")
+        return value
+
+    if not isinstance(raw, dict):
+        raise bad("the run request must be a JSON object")
+    unknown = sorted(str(key) for key in set(raw) - _REQUEST_KEYS)
+    if unknown:
+        raise bad(f"unknown request fields: {', '.join(unknown)[:200]}")
+    command = raw.get("command")
+    if (not isinstance(command, list) or not command or len(command) > _MAX_COMMAND_WORDS
+            or any(not isinstance(word, str) or "\0" in word for word in command) or not command[0]):
+        raise bad("command must be a non-empty list of strings")
+    image = raw.get("image", config.default_image)
+    if not isinstance(image, str) or not image:
+        raise bad("the request names no image and this runner has no default")
+    if image not in config.images:
+        raise bad("that image is not on this runner's allowlist", 403)
+    workdir = raw.get("workdir", "")
+    if not isinstance(workdir, str):
+        raise bad("workdir must be a string")
+    memory = raw.get("memory", config.default_memory)
+    if not isinstance(memory, str) or not _SIZE.fullmatch(memory) or _size(memory) > _size(config.max_memory):
+        raise bad(f"memory must be a size such as 4g, at most {config.max_memory} on this runner")
+    network = raw.get("network", "default")
+    if network not in ("default", "none"):
+        raise bad('network must be "default" or "none"')
+    declared = raw.get("caches", {})
+    if not isinstance(declared, dict) or len(declared) > config.max_caches:
+        raise bad(f"caches must be an object of at most {config.max_caches} names and paths")
+    caches = []
+    for name, target in sorted(declared.items()):
+        if not _CACHE_NAME.fullmatch(name) or not isinstance(target, str):
+            raise bad("a cache needs a short lower-case name and a path")
+        caches.append(ex.CacheVolume(ex.CACHE_PREFIX + name, target))
+    outputs = raw.get("outputs", [])
+    if not isinstance(outputs, list) or len(outputs) > _MAX_OUTPUT_PATTERNS:
+        raise bad(f"outputs must be a list of at most {_MAX_OUTPUT_PATTERNS} paths")
+    try:
+        for pattern in outputs:
+            output_pattern(pattern)
+    except ValueError as error:
+        raise bad(str(error)) from None
+    detach = raw.get("detach", False)
+    if not isinstance(detach, bool):
+        raise bad("detach must be true or false")
+    return Request(
+        command=command, image=image, workdir=workdir,
+        cpus=amount("cpus", min(config.default_cpus, config.cpu_limit), config.cpu_limit),
+        memory=memory, timeout=amount("timeout", min(config.default_timeout, config.max_timeout), config.max_timeout),
+        network=config.docker_network if network == "default" else "none",
+        caches=caches, outputs=outputs, detach=detach)
+
+
+def _public_error(error: Exception) -> str:
+    """What a client is told of a runner failure: what failed, not Docker's message."""
+    text = str(error)
+    summary = text.partition(": ")[0][:200] if isinstance(error, ex.RunnerError) else text[:300]
+    lowered = text.lower()
+    if isinstance(error, ex.RunnerError) and any(
+            sign in lowered for sign in ("no such image", "unable to find image", "pull access denied", "manifest unknown")):
+        summary += " (the image is not available on this host)"
+    return summary
+
+
+class Record:
+    """One run as the data port knows it, from the accepted request until it is forgotten."""
+
+    def __init__(self, run_id: str, client: str, request: Request):
+        self.run_id = run_id
+        self.client = client
+        self.request = request
+        self.state = "starting"             # starting, running, finished or failed
+        self.run: Optional[ex.Run] = None
+        self.exit_status: Optional[int] = None
+        self.outcome: Optional[str] = None
+        self.error = ""                     # why the runner failed, when state is failed
+        self.clean: Optional[bool] = None   # whether everything the run created was removed
+        self.outputs: Optional[Packed] = None
+        self.tail = bytearray()
+        self.finished_at: Optional[float] = None
+        self.done = threading.Event()
+        self.cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+        run = self.run
+        if run is not None:
+            run.cancel()
+
+    def keep_tail(self, chunk: bytes) -> None:
+        self.tail += chunk
+        if len(self.tail) > _TAIL_BYTES:
+            del self.tail[:len(self.tail) - _TAIL_BYTES]
+
+    def describe(self, tail: bool = False) -> dict:
+        found = {"run_id": self.run_id, "state": self.state, "detached": self.request.detach,
+                 "exit_status": self.exit_status, "outcome": self.outcome, "error": self.error,
+                 "clean": self.clean, "outputs": self.outputs.describe() if self.outputs else None}
+        if self.state == "failed":
+            found["code"] = RUNNER_FAILED
+        if tail:
+            found["output_tail"] = bytes(self.tail).decode("utf-8", "replace")
+        return found
+
+
+class Service:
+    """The runs of one runner: which exist, how many may run, and what they leave to fetch."""
+
+    def __init__(self, config: Config, *, docker: Sequence[str] = ex.DOCKER):
+        self.config = config
+        self.docker = list(docker)
+        self.work_root = Path(config.work_root).resolve()
+        self.work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.outputs_dir = self.work_root / "outputs"
+        self.outputs_dir.mkdir(mode=0o700, exist_ok=True)
+        self._journal = self.work_root / "started.log"
+        self._lock = threading.Lock()
+        self._records: Dict[str, Record] = {}
+        self._active = 0
+        self._stopping = False
+        # Run ids a ticket has started, until that ticket expires. Kept on disk
+        # too, so a restart does not let a still-valid ticket start a run again.
+        self._started: Dict[str, int] = {}
+        self._load_journal()
+        self._clear_outputs()       # no record survives a restart, so nothing can fetch these
+        self._stop = threading.Event()
+        self._janitor = threading.Thread(target=self._prune_forever, name="vapula-runner-prune", daemon=True)
+        self._janitor.start()
+
+    # - tickets and the one start per run id
+
+    def ticket(self, text: str, run_id: str) -> tickets.Ticket:
+        return tickets.verify(self.config.ticket_secret, text, run_id,
+                              max_lifetime=self.config.ticket_max_lifetime)
+
+    def _load_journal(self) -> None:
+        now = time.time()
+        try:
+            lines = self._journal.read_text().splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            run_id, _, expires = line.partition(" ")
+            if ex._RUN_ID.fullmatch(run_id) and expires.isdigit() and int(expires) > now:
+                self._started[run_id] = int(expires)
+        self._write_journal()
+
+    def _write_journal(self) -> None:
+        scratch = self._journal.with_suffix(".new")
+        descriptor = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w") as handle:
+            handle.writelines(f"{run_id} {expires}\n" for run_id, expires in sorted(self._started.items()))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(scratch, self._journal)
+
+    def _clear_outputs(self) -> None:
+        for path in self.outputs_dir.iterdir():
+            try:
+                path.unlink()
+            except OSError as error:
+                log.warning("cannot remove %s: %s", path, error.strerror)
+
+    # - the life of a run
+
+    def reserve(self, found: tickets.Ticket, request: Request) -> Record:
+        """Take one of the runner's run slots for a new run, or raise Refused."""
+        with self._lock:
+            if found.run_id in self._records or found.run_id in self._started:
+                raise Refused(409, "this run id has already been used on this runner")
+            if self._stopping:
+                raise Refused(503, "the runner is stopping")
+            if self._active >= self.config.max_runs:
+                raise Refused(503, f"the runner is at its limit of {self.config.max_runs} runs")
+            record = Record(found.run_id, found.client, request)
+            self._records[found.run_id] = record
+            self._active += 1
+            return record
+
+    def prepare(self, record: Record, expires: int) -> ex.RunSpec:
+        """Make the run's directory and record that its ticket has started a run."""
+        request = record.request
+        try:
+            workspace = ex.create_run_dir(self.work_root, record.run_id)
+        except FileExistsError:
+            raise Refused(409, "a directory for this run id is already on this runner") from None
+        spec = ex.RunSpec(run_id=record.run_id, workspace=workspace, image=request.image,
+                          command=list(request.command), workdir=request.workdir, cpus=request.cpus,
+                          memory=request.memory, timeout=request.timeout, network=request.network,
+                          caches=list(request.caches), pids_limit=self.config.pids_limit)
+        record.run = ex.Run(spec, docker=self.docker)
+        if record.cancelled.is_set():
+            record.run.cancel()
+        # Everything but the working directory can be judged before the upload is read.
+        ex.validate(replace(spec, workdir=""))
+        with self._lock:
+            self._started[record.run_id] = expires
+            with open(self._journal, "a") as handle:
+                handle.write(f"{record.run_id} {expires}\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        return spec
+
+    def abandon(self, record: Record) -> None:
+        """Give up a run that never started: delete its directory and free its slot."""
+        try:
+            if record.run is not None:
+                record.run.close()
+        except ex.CleanupError as error:
+            log.error("run %s: %s", record.run_id, error)
+        except Exception:
+            log.exception("run %s: its directory could not be removed", record.run_id)
+        finally:
+            # Whatever the clean-up did, the slot is free and the record gone.
+            with self._lock:
+                self._records.pop(record.run_id, None)
+                self._active -= 1
+            record.done.set()
+
+    def execute(self, record: Record, emit: Optional[Callable[[bytes], None]] = None) -> None:
+        """Run the command, pack its outputs and remove everything else it created."""
+        run, request = record.run, record.request
+        log.info("run %s client %s: starting image=%s cpus=%g memory=%s network=%s detached=%s",
+                 record.run_id, record.client, request.image, request.cpus, request.memory, request.network,
+                 request.detach)
+        try:
+            with run:
+                record.state = "running"
+                for chunk in run.output():
+                    record.keep_tail(chunk)
+                    if emit is not None:
+                        emit(chunk)
+                record.exit_status, record.outcome = run.exit_status, run.outcome
+                # While the workspace is still there. A cancelled run has nobody to fetch them.
+                if request.outputs and run.outcome != ex.CANCELLED:
+                    record.outputs = pack_outputs(
+                        Path(run.spec.workspace), request.outputs,
+                        self.outputs_dir / f"{record.run_id}.tar.gz", max_bytes=self.config.max_outputs_bytes)
+        except ex.CleanupError as error:
+            log.error("run %s: %s", record.run_id, error)
+        except (ex.RunnerError, ex.SpecError) as error:
+            # Docker's own words name paths on this host: they go to the log, a summary to the client.
+            log.error("run %s: %s", record.run_id, error)
+            record.error = _public_error(error)
+        except Exception:       # the client must still be told, and the slot freed
+            log.exception("run %s: unexpected failure", record.run_id)
+            record.error = "the runner failed unexpectedly"
+        finally:
+            # Clean means it was looked at: no reported leftover, and the directory really gone.
+            record.clean = not run.cleanup_errors and not os.path.lexists(Path(run.spec.workspace).parent)
+            if record.error or record.exit_status is None:
+                record.error = record.error or "the run did not finish"
+                self.discard_outputs(record)
+            record.finished_at = time.monotonic()
+            record.state = "failed" if record.error else "finished"
+            with self._lock:
+                self._active -= 1
+            record.done.set()
+            log.info("run %s client %s: %s exit=%s outcome=%s clean=%s%s", record.run_id, record.client,
+                     record.state, record.exit_status, record.outcome, record.clean,
+                     f" error={record.error!r}" if record.error else "")
+
+    def find(self, found: tickets.Ticket) -> Record:
+        with self._lock:
+            record = self._records.get(found.run_id)
+        if record is None:
+            raise Refused(404, "this runner has no such run")
+        if record.client != found.client:
+            raise Refused(403, "this run belongs to another client")
+        return record
+
+    def discard_outputs(self, record: Record) -> None:
+        packed = record.outputs
+        if packed is not None and packed.path is not None:
+            path, packed.path = packed.path, None
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    # - forgetting
+
+    def prune(self) -> None:
+        """Forget finished runs kept long enough, with their outputs, and expired tickets' run ids."""
+        now, wall = time.monotonic(), time.time()
+        with self._lock:
+            old = [record for record in self._records.values() if record.finished_at is not None
+                   and now - record.finished_at >= self.config.retain_seconds]
+            for record in old:
+                del self._records[record.run_id]
+            expired = [run_id for run_id, expires in self._started.items() if expires <= wall]
+            for run_id in expired:
+                del self._started[run_id]
+            if expired:
+                self._write_journal()
+        for record in old:
+            self.discard_outputs(record)
+
+    def _prune_forever(self) -> None:
+        while not self._stop.wait(min(30.0, max(1.0, self.config.retain_seconds / 4))):
+            try:
+                self.prune()
+            except Exception:
+                log.exception("pruning failed")
+
+    def stop(self, wait: float = 120) -> None:
+        """Cancel every run, wait for each to clean up, and delete what was kept to fetch."""
+        self._stop.set()
+        with self._lock:
+            self._stopping = True
+            records = list(self._records.values())
+        for record in records:
+            record.cancel()
+        deadline = time.monotonic() + wait
+        for record in records:
+            if not record.done.wait(max(0.0, deadline - time.monotonic())):
+                log.error("run %s did not stop in time", record.run_id)
+        for record in records:
+            self.discard_outputs(record)
+
+
+# --- the HTTP side -----------------------------------------------------------
+
+class _Body:
+    """The request body: at most the declared length, with an idle and a total time limit."""
+
+    def __init__(self, handler: "Handler", cancelled: Optional[threading.Event] = None):
+        config = handler.server.service.config
+        self._handler = handler
+        self._file = handler.rfile
+        self._deadline = time.monotonic() + config.upload_timeout
+        self._cancelled = cancelled
+        handler.connection.settimeout(config.body_idle_timeout)
+
+    def read(self, size: int = 65536) -> bytes:
+        left = self._handler.unread
+        if left <= 0:
+            return b""
+        if time.monotonic() > self._deadline:
+            raise UploadError("the upload took too long")
+        if self._cancelled is not None and self._cancelled.is_set():
+            raise UploadError("the run was cancelled during the upload")
+        try:
+            data = self._file.read1(min(size, left))
+        except OSError:
+            raise UploadError("the upload stalled or the connection failed") from None
+        if not data:
+            raise UploadError("the client closed the connection during the upload")
+        self._handler.unread -= len(data)
+        return data
+
+
+class _Stream:
+    """Writes frames to an attached client and notices when it has gone."""
+
+    def __init__(self, connection: socket.socket, keepalive: float, lost: Callable[[], None],
+                 unanswered: float = 60):
+        self._connection = connection
+        # A peer that vanished without closing acknowledges nothing: fail the connection
+        # after *unanswered* seconds of that, not after the kernel's many retries (Linux).
+        if hasattr(socket, "TCP_USER_TIMEOUT"):
+            try:
+                connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, max(1, int(unanswered * 1000)))
+            except OSError:
+                pass
+        self._keepalive = keepalive
+        self._lost = lost
+        self._lock = threading.Lock()
+        self._alive = True
+        self._last = time.monotonic()
+        self._finished = threading.Event()
+        self._watcher = threading.Thread(target=self._watch, name="vapula-runner-watch", daemon=True)
+        self._watcher.start()
+
+    def send(self, kind: bytes, payload: bytes = b"", last: bool = False) -> bool:
+        """Write one frame. After the *last* one nothing more is written, not even a keep-alive."""
+        with self._lock:
+            if not self._alive:
+                return False
+            try:
+                self._connection.sendall(_FRAME.pack(kind, len(payload)) + payload)
+                self._last = time.monotonic()
+                self._alive = not last
+                return True
+            except (OSError, ValueError):
+                self._alive = False
+        self._lost()
+        return False
+
+    def output(self, chunk: bytes) -> None:
+        self.send(FRAME_OUTPUT, chunk)
+
+    def _gone(self) -> bool:
+        """Whether the client closed its side. It sends nothing after the snapshot, so any
+        byte or end-of-file here is the client leaving."""
+        try:
+            readable, _, _ = select.select([self._connection], [], [], 0.2)
+            if not readable:
+                return False
+            self._connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            return True
+        except (BlockingIOError, InterruptedError):
+            return False
+        except (OSError, ValueError):
+            return True
+
+    def _watch(self) -> None:
+        while not self._finished.is_set():
+            if self._gone():
+                with self._lock:
+                    self._alive = False
+                self._lost()
+                return
+            if time.monotonic() - self._last >= self._keepalive:
+                self.send(FRAME_KEEPALIVE)
+
+    def finish(self) -> None:
+        self._finished.set()
+        self._watcher.join()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "vapula-runner"
+    sys_version = ""
+    timeout = None                      # set per phase below
+    disable_nagle_algorithm = True      # output frames are small and should not wait
+
+    def setup(self) -> None:
+        super().setup()
+        config = self.server.service.config
+        self.connection.settimeout(config.header_timeout)
+        # The socket timeout is per read; this bounds the request line and headers as a whole.
+        self._header_timer = threading.Timer(config.header_timeout, self._abort)
+        self._header_timer.daemon = True
+        self._header_timer.start()
+
+    def _abort(self) -> None:
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def parse_request(self) -> bool:
+        try:
+            return super().parse_request()
+        finally:
+            self._header_timer.cancel()
+
+    def finish(self) -> None:
+        self._header_timer.cancel()
+        try:
+            super().finish()
+        except OSError:
+            pass
+
+    # Headers are never logged, and of the request line only the method and the path
+    # before any "?": a ticket belongs in a header, but a client may get that wrong.
+    def log_request(self, code="-", size="-") -> None:
+        path = (getattr(self, "path", "") or "").partition("?")[0][:200].translate(_LOG_SAFE)
+        log.info("%s %s %s -> %s", self.client_address[0], (self.command or "-")[:16].translate(_LOG_SAFE), path,
+                 getattr(code, "value", code))
+
+    def log_error(self, format, *args) -> None:
+        log.info("%s request refused", self.client_address[0])
+
+    def log_message(self, format, *args) -> None:
+        pass
+
+    # - answers
+
+    def _json(self, status: int, payload: dict, extra: Sequence[tuple] = ()) -> None:
+        body = (json.dumps(payload) + "\n").encode()
+        self.close_connection = True
+        try:
+            self.connection.settimeout(self.server.service.config.send_timeout)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            for name, value in extra:
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+    def _refuse(self, status: int, message: str, extra: Sequence[tuple] = (), drain: bool = True) -> None:
+        """Answer a refusal. Some of an unread upload is read first, or the client,
+        still writing, would see a reset connection instead of the reason.
+
+        A sender without a ticket, or asking for a path that does not exist,
+        gets a quarter of a second of that and no more: enough to take in a
+        small upload that has already arrived, too little to hold a connection.
+        """
+        left = self.unread
+        if left and drain:
+            quick = status in (401, 404)
+            self.connection.settimeout(0.1 if quick else 2)
+            left = min(left, _DRAIN_LIMIT)
+            deadline = time.monotonic() + (_QUICK_DRAIN_SECONDS if quick else _DRAIN_SECONDS)
+            try:
+                while left > 0 and time.monotonic() < deadline:
+                    data = self.rfile.read1(min(65536, left))
+                    if not data:
+                        break
+                    left -= len(data)
+            except OSError:
+                pass
+        self._json(status, {"error": message}, extra)
+
+    def _length(self, quiet: bool = False) -> int:
+        text = self.headers.get("Content-Length", "")
+        if text.isascii() and text.isdigit() and len(text) < 20:
+            return int(text)
+        if quiet or (not text and self.command == "GET"):
+            return 0
+        raise Refused(411 if not text else 400, "the request needs a Content-Length")
+
+    # - routes
+
+    def do_GET(self) -> None:
+        self._route()
+
+    def do_POST(self) -> None:
+        self._route()
+
+    def _route(self) -> None:
+        self.close_connection = True
+        self.unread = self._length(quiet=True)      # bytes of the request body not read yet
+        service: Service = self.server.service
+        try:
+            route = _ROUTE.fullmatch(self.path)
+            if route is None:
+                raise Refused(404, "no such path")
+            run_id, action = route.groups()
+            scheme, _, text = self.headers.get("Authorization", "").partition(" ")
+            if scheme != TICKET_SCHEME or not text:
+                raise Refused(401, "a ticket is required")
+            try:
+                found = service.ticket(text.strip(), run_id)
+            except tickets.TicketError as error:
+                log.warning("%s run %s: ticket refused (%s)", self.client_address[0], run_id, error.reason)
+                raise Refused(401, str(error)) from None
+            if self.command == "POST" and action is None:
+                self._start(service, found)
+            elif self.command == "POST" and action == "/cancel":
+                record = service.find(found)
+                record.cancel()
+                log.info("run %s client %s: cancel requested", record.run_id, record.client)
+                self._json(202, record.describe())
+            elif self.command == "GET" and action is None:
+                self._json(200, service.find(found).describe(tail=True))
+            elif self.command == "GET" and action == "/outputs":
+                self._outputs(service, service.find(found))
+            else:
+                raise Refused(405, "that method is not used on this path")
+        except Refused as refusal:
+            extra = [("WWW-Authenticate", TICKET_SCHEME)] if refusal.status == 401 else []
+            if refusal.status == 503:
+                extra.append(("Retry-After", "5"))
+            self._refuse(refusal.status, refusal.message, extra, refusal.drain)
+
+    def _start(self, service: Service, found: tickets.Ticket) -> None:
+        config = service.config
+        length = self._length()
+        if length > config.max_snapshot_bytes:
+            raise Refused(413, f"the snapshot is larger than {config.max_snapshot_bytes} bytes")
+        try:
+            encoded = self.headers.get(RUN_HEADER, "")
+            raw = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8"))
+        except (binascii.Error, ValueError, RecursionError):      # RecursionError: JSON nested too deep
+            raise Refused(400, f"the {RUN_HEADER} header must be base64url of a JSON object") from None
+        request = check_request(config, raw)
+        record = service.reserve(found, request)
+        try:
+            spec = service.prepare(record, found.expires)
+            body = _Body(self, record.cancelled)
+            members = unpack_snapshot(body, Path(spec.workspace), max_unpacked_bytes=config.max_unpacked_bytes,
+                                      max_members=config.max_members)
+            ex.validate(spec)
+        except Exception as error:
+            service.abandon(record)     # whatever went wrong, the directory goes and the slot is freed
+            if isinstance(error, Refused):
+                raise
+            if isinstance(error, UploadError):
+                refusal = Refused(408, str(error), drain=False)     # it stalled; more waiting helps nobody
+            elif isinstance(error, (SnapshotError, ex.SpecError)):
+                refusal = Refused(413 if isinstance(error, SnapshotTooLarge) else 400, str(error))
+            else:
+                log.exception("run %s: could not be prepared", record.run_id)
+                refusal = Refused(500, "the runner could not prepare the run")
+            log.warning("run %s client %s: not started: %s", record.run_id, record.client, refusal.message)
+            raise refusal from None
+        log.info("run %s client %s: snapshot of %d bytes unpacked, %d members",
+                 record.run_id, record.client, length, members)
+        self.connection.settimeout(config.send_timeout)
+        if request.detach:
+            threading.Thread(target=service.execute, args=(record,), name=f"vapula-run-{record.run_id}",
+                             daemon=True).start()
+            self._json(202, record.describe())
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", STREAM_TYPE)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+        except OSError:
+            record.cancel()
+        stream = _Stream(self.connection, config.keepalive, record.cancel, config.send_timeout)
+        try:
+            service.execute(record, stream.output)
+            # After the last output, the clean-up and the packing: the one final frame.
+            stream.send(FRAME_ERROR if record.state == "failed" else FRAME_EXIT,
+                        json.dumps(record.describe()).encode(), last=True)
+        finally:
+            stream.finish()
+
+    def _outputs(self, service: Service, record: Record) -> None:
+        if not record.done.is_set():
+            raise Refused(409, "the run has not finished")
+        packed = record.outputs
+        path = packed.path if packed is not None else None
+        if path is None:
+            raise Refused(404, "this run has no outputs to fetch")
+        try:
+            content = open(path, "rb")
+        except OSError:
+            raise Refused(404, "this run has no outputs to fetch") from None
+        with content:
+            size = os.fstat(content.fileno()).st_size
+            self.connection.settimeout(service.config.send_timeout)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gzip")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                deadline = time.monotonic() + service.config.outputs_timeout
+                block = content.read(1 << 16)
+                while block:
+                    if time.monotonic() > deadline:
+                        # send_timeout bounds one block, this the whole download: a reader
+                        # that takes a block a minute does not hold the connection for days.
+                        log.warning("run %s: outputs download took too long", record.run_id)
+                        break
+                    following = content.read(1 << 16)
+                    if not following:
+                        # Deleted before the last block goes out, so that a client that has
+                        # read the whole tar finds nothing of the run left on this host.
+                        service.discard_outputs(record)
+                    self.connection.sendall(block)
+                    block = following
+            except OSError:
+                pass        # broken before the last block: kept, so the client can fetch again
+
+
+_LOG_SAFE = {code: "?" for code in [*range(32), 127]}
+
+
+class DataServer(ThreadingHTTPServer):
+    """The data port. It listens on the configured address only."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, config: Config, *, docker: Sequence[str] = ex.DOCKER):
+        self.address_family = socket.AF_INET6 if ":" in config.host else socket.AF_INET
+        self._connections = threading.BoundedSemaphore(config.max_connections)
+        self._per_address: Dict[str, int] = {}
+        self._per_address_lock = threading.Lock()
+        self.service = Service(config, docker=docker)
+        try:
+            super().__init__((config.host, config.port), Handler)
+        except BaseException:
+            self.service.stop(0)
+            raise
+
+    def server_bind(self) -> None:
+        # HTTPServer's own version also looks the host's name up in DNS, which is never used.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def _admit(self, address: str) -> bool:
+        """Count a new connection, unless its sender or the runner already has too many."""
+        with self._per_address_lock:
+            held = self._per_address.get(address, 0)
+            if held >= self.service.config.max_connections_per_address:
+                return False
+            if not self._connections.acquire(blocking=False):
+                return False
+            self._per_address[address] = held + 1
+            return True
+
+    def _release(self, address: str) -> None:
+        with self._per_address_lock:
+            held = self._per_address.get(address, 1) - 1
+            if held > 0:
+                self._per_address[address] = held
+            else:
+                self._per_address.pop(address, None)
+        self._connections.release()
+
+    def process_request(self, request, client_address) -> None:
+        if not self._admit(client_address[0]):
+            self.shutdown_request(request)      # too many connections: no thread is spent on it
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._release(client_address[0])
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._release(client_address[0])
+
+    def handle_error(self, request, client_address) -> None:
+        log.exception("request from %s failed", client_address[0])
+
+    def close(self) -> None:
+        """Stop listening, cancel every run and wait for each to be cleaned up."""
+        self.server_close()
+        self.service.stop()
