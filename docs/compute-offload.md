@@ -335,7 +335,10 @@ short:
 - warm slots and cache volumes unused for 14 days;
 - least recently used slots and caches while the host is over its budget;
 - containers and workspace directories carrying the runner's label that do
-  not belong to a live run (the crash case; also done at start-up);
+  not belong to a live run (the crash case; also done at start-up). This
+  part is built: the sweeper runs at start-up and every five minutes, never
+  touches volumes, and tells two runners on one host apart by a label made
+  from the work root (`runner/README.md`, "The crash sweeper");
 - run images unused for 30 days.
 
 Each heartbeat reports the host's warm and cache disk use, so
@@ -425,6 +428,9 @@ often workers offload on their own before building a gate for them.
 
 - **Runner dies mid-run**: heartbeat stops; after 30 seconds the router
   marks the run failed with reason `runner lost` and the client exits 70.
+  When the runner starts again, its first sweep removes the run's container
+  and directory and reports the run as failed: the run the router gave up
+  stays failed, with the runner's reason in place of `runner lost`.
 - **Client dies mid-run**: the runner notices the closed stream and cancels,
   unless the run was detached.
 - **Controller restarts mid-run**: the stream is direct, so the run

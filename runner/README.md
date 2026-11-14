@@ -11,10 +11,11 @@ the data port.
 | `vapula_runner/server.py` | the data port: snapshot in, output stream out, outputs afterwards |
 | `vapula_runner/ticket.py` | run tickets and the canonical run request; the controller signs with a byte-for-byte copy, `controller/vapula/run_ticket.py` (its deploy ships no `runner/`), and `controller/tests/test_compute_router.py` fails when the two differ |
 | `vapula_runner/control.py` | the control loop: registers with the controller, heartbeats, stops runs on its word, reports results |
+| `vapula_runner/sweep.py` | the crash sweeper: removes containers and run directories that no live run owns |
 | `vapula_runner/__main__.py` | the daemon |
 | `images/` | the run images |
 
-Not here yet: warm slots, pruning and the crash sweeper, the install script
+Not here yet: warm slots, pruning of caches and images, the install script
 and the firewall rule for the run network.
 
 Tickets are signed by the controller, which holds each runner's secret
@@ -104,6 +105,8 @@ are open to change once step 1 has been measured.
 | `keepalive` | 20 | Seconds of silence before a keep-alive frame. |
 | `ticket_max_lifetime` | 600 | A ticket that expires further ahead than this many seconds is refused. |
 | `retain_seconds` | 900 | How long a finished run's state and unfetched outputs are kept. |
+| `sweep_interval` | 300 | Seconds between two passes of the crash sweeper, at least 1. The first pass runs when the daemon starts. |
+| `sweep_min_age` | 60 | Seconds a leftover first seen after start-up must have been seen before the sweeper removes it. What the first pass finds is removed at once. |
 | `controller_url` | none | The controller's address, `http://HOST:PORT` (`https` works too; a path prefix is kept). With it the runner joins the pool (below). A URL with a user name, password, query or fragment is refused. Goes with `runner_token`: one without the other is refused. |
 | `runner_token` | none | This runner's token, `vaprun_...`, as printed once by `python3 -m vapula.apitoken --runner NAME` on the controller. |
 | `labels` | none | What this host offers, such as `["linux", "python", "dotnet8"]`: at most 32 names of lower-case letters, digits, `_`, `.` and `-`. A run goes only to a host that has every label it requires. |
@@ -576,13 +579,59 @@ trusted.
   `vrun-<run id>` for the run and `vrun-<run id>_init<N>` and
   `vrun-<run id>_clean` for its short-lived helpers (`_` cannot be in a
   run id, so a helper never has another run's name). Only `vrun-cache-*`
-  volumes outlive a run.
+  volumes outlive a run. Each container also carries
+  `vapula.runner.instance`, a short hash of the resolved work root, which
+  says whose it is when two runners share a host. Volumes do not carry it.
 - No Docker log of a run's output: the container runs with
   `--log-driver none`, and the output exists only in the stream to the
   client.
 
-A crash can leave a run's directory or container behind; the sweeper that
-removes them at start-up is a later step.
+### The crash sweeper
+
+A runner that is killed mid-run (`kill -9`, a power cut) cleans up nothing,
+and a clean-up can fail. `sweep.py` takes what that leaves. When the daemon
+starts, and every `sweep_interval` seconds after, it removes every container
+that carries this runner's instance label and every `vrun-<run id>`
+directory in the work root, unless a live run owns it. After a crash, the
+first pass of the restarted runner removes the container and the directory.
+
+- **What counts as live** is the runner's own table of runs, asked again
+  under its lock just before each removal. While the sweeper removes the
+  leftovers of a run id, a request with that run id is answered 409. A run
+  that has been admitted and has no container yet is live.
+- **Never touched**: a live run's container, helpers and directory;
+  `outputs/` and `started.log`; anything else in the work root that is not a
+  real directory named `vrun-<run id>`; every volume (the sweeper never runs
+  `docker volume`, so cache volumes stay); containers without this runner's
+  instance label, so another runner's on the same host, and anything not
+  labelled at all.
+- **One runner per work root.** The daemon holds a lock on the work root
+  and a second daemon given the same one exits with `another runner is using
+  the work root`. Two runners on one host need two work roots, and then
+  have two instances.
+- **Nothing outside the work root.** A link named `vrun-...` in the work
+  root is left alone and logged once. A directory is deleted only when it
+  resolves to itself directly in the work root and holds the runner's marker
+  for that run id; one without a marker is removed only if it is empty. The
+  deletion is the same code as at the end of a run: it follows no link, and
+  files only the run user can delete are deleted by the `_clean` helper
+  container, in the run's own image if `images` still allows it and else in
+  `default_image`.
+- **A Docker that fails or hangs** costs sweeps and nothing else. The
+  listing has 30 seconds and each removal its own limit; without a listing
+  the pass touches nothing and the next one comes after 30 seconds; a pass
+  ends after three failed removals. The sweeper has a thread of its own, so
+  the data port and the control loop go on, and SIGTERM does not wait for
+  it. What it logs never includes the ticket secret or the runner token.
+- **The controller is told.** In the pool, a run whose directory was made
+  before this daemon started is reported to the controller as `failed`,
+  with the reason that the runner stopped during the run. The controller
+  has usually failed such a run as `runner lost` already; the run stays
+  failed and takes the runner's reason.
+
+Containers started by a runner from before the instance label existed do
+not carry it and are not swept. Remove those by hand once, with no run
+under way: `docker ps -a --filter label=vapula.runner=1`.
 
 ## Tests
 
@@ -594,6 +643,8 @@ The unit tests use a stand-in `docker` and listen on 127.0.0.1 only. The
 tests named `test_real_*` start containers from `run-python:local` (or
 `$RUNNER_TEST_IMAGE`) and skip when that image is not present.
 `tests/test_control.py` is the control loop, against a scripted controller
-with a clock the tests move. The whole path, client to router to runner and
+with a clock the tests move. `tests/test_sweep.py` is the sweeper; its
+`test_real_*` test kills a process in the middle of a real run and sweeps
+with a work root of its own, so it sees no other container of the machine. The whole path, client to router to runner and
 the result back on the router, is `controller/tests/test_compute_end_to_end.py`:
 it needs the controller, so it lives with the controller's tests.

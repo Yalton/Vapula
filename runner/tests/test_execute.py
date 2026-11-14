@@ -118,8 +118,21 @@ HOME_TMPFS = "rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700"
 LABELS = ["--label", "vapula.runner=1", "--label", "vapula.runner.kind={}", "--label", "vapula.runner.run=r1"]
 
 
-def labels(kind):
-    return [word.format(kind) for word in LABELS]
+def labels(kind, fake=None):
+    """The labels of a container; with *fake*, also the instance of its work root."""
+    instance = ["--label", f"vapula.runner.instance={ex.instance_id(fake.work_root)}"] if fake else []
+    return [word.format(kind) for word in LABELS] + instance
+
+
+def test_the_instance_is_a_short_hash_of_the_resolved_work_root(tmp_path):
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    (tmp_path / "link").symlink_to(first)
+    assert ex.instance_id(first) == ex.instance_id(tmp_path / "link") == ex.instance_id(str(first) + "/")
+    assert ex.instance_id(first) != ex.instance_id(second)
+    assert len(ex.instance_id(first)) == 16 and set(ex.instance_id(first)) <= set("0123456789abcdef")
+    # A cache volume belongs to the host and carries no instance.
+    assert ex.labels(None, "cache") == ["--label", "vapula.runner=1", "--label", "vapula.runner.kind=cache"]
 
 
 # --- the docker command lines ------------------------------------------------
@@ -128,7 +141,7 @@ def test_create_argv_is_the_whole_boundary(fake):
     spec = fake.spec(command=["sh", "-c", "echo $HOME; rm -rf /"], workdir="src", cpus=8, memory="12g",
                      timeout=60, network="none")
     assert ex.create_argv(spec) == [
-        "create", "--rm", "--name", "vrun-r1", *labels("run"),
+        "create", "--rm", "--name", "vrun-r1", *labels("run", fake),
         "--network", "none",
         "--user", "10001:1000",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -176,7 +189,7 @@ def test_the_container_group_defaults_to_the_runners_own(fake):
 def test_helper_argvs(fake):
     spec = fake.spec()
     assert ex.volume_init_argv(spec, "vrun-cache-pip", "vrun-r1_init0") == [
-        "run", "--rm", "--name", "vrun-r1_init0", *labels("helper"),
+        "run", "--rm", "--name", "vrun-r1_init0", *labels("helper", fake),
         "--network", "none", "--user", "0:0",
         "--cap-drop", "ALL", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges",
         "--pids-limit", "64", "--memory", "256m", "--cpus", "1",
@@ -184,7 +197,7 @@ def test_helper_argvs(fake):
         "--entrypoint", "chown", "run-python:local", "10001:10001", "/cache",
     ]
     assert ex.workspace_clean_argv(spec, "vrun-r1_clean") == [
-        "run", "--rm", "--name", "vrun-r1_clean", *labels("helper"),
+        "run", "--rm", "--name", "vrun-r1_clean", *labels("helper", fake),
         "--network", "none", "--user", "10001:1000",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", "64", "--memory", "256m", "--cpus", "1",
@@ -401,7 +414,21 @@ def test_a_missing_docker_is_a_runner_error_and_cleans_up(fake):
 def test_the_run_directory_is_labelled_and_the_workspace_is_made_group_writable(fake):
     run_dir = fake.work_root / "vrun-r1"
     marker = json.loads((run_dir / ex.RUN_DIR_MARKER).read_text())
-    assert marker["vapula.runner"] == 1 and marker["vapula.runner.run"] == "r1"
+    assert marker["vapula.runner"] == 1 and marker["vapula.runner.run"] == "r1" and "image" not in marker
+    assert ex.read_marker(run_dir) == marker
+    noted = ex.create_run_dir(fake.work_root, "r2", "run-python:local").parent
+    assert ex.read_marker(noted)["image"] == "run-python:local"
+    # A marker is read only from a regular file of the run directory itself.
+    (noted / ex.RUN_DIR_MARKER).unlink()
+    assert ex.read_marker(noted) is None
+    (noted / ex.RUN_DIR_MARKER).symlink_to(run_dir / ex.RUN_DIR_MARKER)
+    assert ex.read_marker(noted) is None
+    (noted / ex.RUN_DIR_MARKER).unlink()
+    (noted / ex.RUN_DIR_MARKER).write_text("[1]")
+    assert ex.read_marker(noted) is None and ex.read_marker(fake.work_root / "nothing") is None
+    (noted / ex.RUN_DIR_MARKER).unlink()
+    (noted / "workspace").rmdir()
+    noted.rmdir()
     assert fake.workspace == run_dir.resolve() / "workspace"
     with pytest.raises(FileExistsError):
         ex.create_run_dir(fake.work_root, "r1")

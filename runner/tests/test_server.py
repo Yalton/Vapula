@@ -595,6 +595,7 @@ def test_the_container_gets_only_what_the_runner_allows(port, docker):
     assert create == [
         "create", "--rm", "--name", "vrun-r1",
         "--label", "vapula.runner=1", "--label", "vapula.runner.kind=run", "--label", "vapula.runner.run=r1",
+        "--label", f"vapula.runner.instance={ex.instance_id(port.work_root)}",
         "--network", "bridge",
         "--user", f"10001:{os.getgid()}",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",

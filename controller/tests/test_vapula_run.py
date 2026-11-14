@@ -1510,15 +1510,21 @@ class RealRunnerTests(ClientCase):
         values = dict(host="127.0.0.1", port=0, work_root=str(self.tmp / "work"), ticket_secret=SECRET,
                       images=[IMAGE], default_image=IMAGE, max_cpus=4, default_cpus=1, default_memory="512m")
         values.update(changes)
+        # A work root has one runner: the one a test started before goes first.
+        getattr(self, "_stop_runner", lambda: None)()
         server = runner_server.DataServer(runner_server.Config(**values), docker=docker)
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
+        stopped = []
 
         def stop():
-            server.shutdown()
-            thread.join()
-            server.close()
+            if not stopped:
+                stopped.append(True)
+                server.shutdown()
+                thread.join()
+                server.close()
 
+        self._stop_runner = stop
         self.addCleanup(stop)
         # The stand-in router gives out tickets signed with this runner's secret, as Vapula does.
         self.route_to(server.server_address[1], secret=values["ticket_secret"] if secret is None else secret)

@@ -3,10 +3,12 @@
 It serves the data port (server.py) on the one address the configuration
 names until it is told to stop. With a controller configured (controller_url
 and runner_token) it also registers there, heartbeats and reports each run's
-result (control.py); without one it stands alone and calls nobody. On SIGTERM
-or SIGINT it stops listening, cancels every run, waits for each to remove its
-container and directory, and then reports their results if the controller
-answers within a few seconds.
+result (control.py); without one it stands alone and calls nobody. Either way
+the sweeper (sweep.py) removes, now and every few minutes, the containers and
+run directories of this work root that no live run owns: what a crash left.
+On SIGTERM or SIGINT it stops listening and sweeping, cancels every run, waits
+for each to remove its container and directory, and then reports their
+results if the controller answers within a few seconds.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import threading
 
 from .control import Control, data_url
 from .server import ConfigError, DataServer, load_config
+from .sweep import Sweeper
 
 log = logging.getLogger("vapula_runner")
 
@@ -53,9 +56,13 @@ def main(argv=None) -> int:
                  control.address)
     else:
         log.info("no controller configured: standing alone")
+    # In a thread of its own: a Docker that hangs holds up neither the data port nor the stop.
+    sweeper = Sweeper(server.service, on_lost=control.run_lost if control is not None else None)
+    sweeper.start()
     try:
         server.serve_forever()
     finally:
+        sweeper.close()         # before the runs are cancelled: their own clean-up takes them
         server.close()          # every run is cancelled and cleaned up, and its result noted
         if control is not None:
             control.close()     # ... and reported, if the controller answers in time
