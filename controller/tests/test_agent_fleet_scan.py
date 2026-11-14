@@ -6574,6 +6574,24 @@ class BeadWorkerTests(unittest.TestCase):
                                  {"bead-o/r#vap-1": queued})
         set_metadata.assert_called_once_with(queued["id"], ask_first="")
 
+    def test_a_rebuilt_bead_is_told_its_earlier_attempt_was_discarded(self):
+        """vap-hf9u: only the run after a conflict rebuild carries the note."""
+        prompts = {}
+        for rebuilt in ("yes", ""):
+            row = mirror(conflict_rebuild=rebuilt)
+            with patch.object(scan, "project_settings", return_value={**self.SETTINGS, "beads": None}), \
+                    patch.object(scan, "repository_memories", return_value=""), \
+                    patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                    patch.object(scan, "start_isolated", return_value=worker()) as start:
+                scan.spawn("o/r", {"number": "vap-1", "bead": "vap-1", "title": "t", "body": "b"}, "bot", "token",
+                           False, base="integration", tier="local", used={}, bead=row)
+            prompts[rebuilt] = start.call_args.args[1]
+        said = " ".join(prompts["yes"].split())
+        self.assertIn("An earlier attempt at this bead was discarded: its pull request could not be merged "
+                      "with work that landed on integration meanwhile", said)
+        self.assertIn("starts again from integration as it is now", said)
+        self.assertNotIn("was discarded", prompts[""])
+
     def test_issue_prompts_do_not_ask_for_learned_facts(self):
         with patch.object(scan, "project_settings", return_value={**self.SETTINGS, "beads": None}), \
                 patch.object(scan, "repository_memories", return_value=""), \
@@ -8865,13 +8883,18 @@ class MirrorPullPathTests(unittest.TestCase):
     MARKERS = ("git diff --check failed: README.md:3: leftover conflict marker\n"
                "README.md:9: leftover conflict marker\ntally/cli.py:1: leftover conflict marker")
 
-    def unresolved(self, attempts, candidate_detail=MARKERS, summary="Both parents define `months` differently."):
-        """Finalize a FINISHED conflict worker whose checkout is not a resolution (vap-jocs)."""
+    def unresolved(self, attempts, candidate_detail=MARKERS, summary="Both parents define `months` differently.",
+                   rebuilt="yes", rebuild=None, **extra):
+        """Finalize a FINISHED conflict worker whose checkout is not a resolution (vap-jocs).
+
+        *rebuilt* is the bead's conflict_rebuild record: "yes" (its one rebuild is spent,
+        vap-hf9u) unless a test says otherwise; *rebuild* stands in for rebuild_conflicted_bead."""
         with tempfile.TemporaryDirectory() as tmp:
-            row = mirror(phase=scan.PHASE_CONFLICT_RUNNING, candidate_branch="bead/vap-1",
-                         conflict_head_sha="head", conflict_base_sha="base", conflict_pr=7,
-                         conflict_attempts=attempts, candidate_workspace=str(Path(tmp) / "worker"),
-                         **worker_metadata("conflict_conversation_id"))
+            row = mirror(**{"phase": scan.PHASE_CONFLICT_RUNNING, "candidate_branch": "bead/vap-1",
+                            "conflict_head_sha": "head", "conflict_base_sha": "base", "conflict_pr": 7,
+                            "conflict_attempts": attempts, "candidate_workspace": str(Path(tmp) / "worker"),
+                            "conflict_rebuild": rebuilt, **worker_metadata("conflict_conversation_id"),
+                            **extra})
             candidate = (None if candidate_detail is None else
                          scan.recovery.Candidate(Path(tmp) / "trusted", "head", True, candidate_detail))
             order = []
@@ -8885,9 +8908,14 @@ class MirrorPullPathTests(unittest.TestCase):
                  patch.object(scan.recovery, "verify") as verify, \
                  patch.object(scan.beads, "set_labels") as set_labels, \
                  patch.object(scan, "set_phase") as set_phase, \
+                 patch.object(scan, "gitea", side_effect=AssertionError("no Gitea call expected")), \
+                 patch.object(scan, "rebuild_conflicted_bead", **({"wraps": scan.rebuild_conflicted_bead}
+                                                                  if rebuild is None else
+                                                                  {"return_value": rebuild})) as rebuilder, \
                  patch.object(scan, "mark_repair_stuck") as stuck, patch("builtins.print") as printed:
                 self.assertTrue(scan.finalize_conflict_candidate(row, "token"))
             verify.assert_not_called()
+            self.rebuilder = rebuilder
             # The container, and its transcript with it, is removed by the stop.
             self.assertEqual(order, ["summary", "stop"])
             return set_phase, set_labels, stuck, [str(c.args[0]) for c in printed.call_args_list]
@@ -8917,6 +8945,30 @@ class MirrorPullPathTests(unittest.TestCase):
         self.assertTrue(reason.startswith("conflict worker left no valid resolution after 2 attempts: "
                                           "2 files still had conflict markers (README.md, tally/cli.py)"), reason)
         self.assertIn("Its final message: Both parents define `months` differently.", reason)
+        # vap-hf9u: the human is told the rebuild was spent too.
+        self.assertIn("already rebuilt once", reason)
+
+    def test_a_second_unresolved_conflict_repair_rebuilds_a_bead_instead_of_stopping(self):
+        """vap-hf9u: the bead's own pull request is closed and the bead run again on the new base."""
+        set_phase, _, stuck, _ = self.unresolved(attempts=scan.MAX_CONFLICT_REPAIRS, rebuilt="", rebuild=True)
+        stuck.assert_not_called()
+        set_phase.assert_not_called()
+        args, fields = self.rebuilder.call_args.args, self.rebuilder.call_args.kwargs
+        self.assertEqual(args[2:4], (7, "bead/vap-1"))
+        self.assertIn("2 conflict repairs left no valid resolution", args[4])
+        self.assertIn("README.md, tally/cli.py", args[4])
+        # Left where recover_merge_conflicts finds it again if the close is interrupted.
+        self.assertEqual(fields, {"merge_conflict_sha": "head"})
+
+    def test_an_unresolved_conflict_repair_that_cannot_be_rebuilt_is_stuck_as_before(self):
+        for extra in ({"maintenance_issue": "yes"}, {"outside_head": "yes"},
+                      {"candidate_branch": "fix/issue-4"}, {"source_bead": "", "issue": 4}):
+            with self.subTest(extra=extra):
+                set_phase, _, stuck, _ = self.unresolved(attempts=scan.MAX_CONFLICT_REPAIRS, rebuilt="", **extra)
+                set_phase.assert_not_called()  # and no Gitea call: the helper fails on one
+                reason = stuck.call_args.args[2]
+                self.assertTrue(reason.startswith("conflict worker left no valid resolution after 2 attempts"))
+                self.assertNotIn("rebuilt", reason)
 
     def test_an_unresolved_conflict_repair_names_each_kind_of_bad_candidate(self):
         for detail, expected in (
@@ -9017,12 +9069,161 @@ class ConflictDeadEndTests(unittest.TestCase):
         close.assert_called_once_with("fleet-9")
         return server.note.call_args.args[2]
 
-    def test_exhausted_conflict_repairs_give_a_mirror_up(self):
-        give_up, _, lines = self.recover(mirror(**self.STUCK, conflict_attempts=scan.MAX_CONFLICT_REPAIRS),
+    def rebuild(self, row, *, closed_at="2026-11-13T18:00:00Z", fail=None, pull_state="open"):
+        """recover_merge_conflicts on *row*, whose conflict repairs are spent (vap-hf9u).
+
+        Returns the ordered effects, the row as its metadata, labels and status were
+        left, and the printed lines."""
+        pull, events = self.pull(), []
+        state = {"pull": pull_state}
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if method != "GET":
+                if fail == (method, path.rsplit("/", 1)[-1]):
+                    raise RuntimeError("gitea 502")
+                events.append((method, path, payload))
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [pull] if state["pull"] == "open" else []
+            if path.endswith("/pulls/7"):
+                if method == "PATCH":
+                    state["pull"] = payload["state"]
+                return {**pull, "state": state["pull"],
+                        "closed_at": closed_at if state["pull"] == "closed" else None}
+            return {"statuses": [{"status": "success"}]}
+
+        def set_metadata(bead_id, **fields):
+            events.append(("metadata", dict(fields)))
+            row["metadata"] = {**row["metadata"], **fields}
+
+        def set_labels(bead_id, labels):
+            row["labels"] = list(labels)
+
+        def reopen(bead_id):
+            events.append(("reopen", bead_id))
+            row["status"] = "open"
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"bead-o/r#vap-1": row}), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan, "start_isolated") as start, \
+                patch.object(scan.recovery, "prepare_conflict") as prepare, \
+                patch.object(scan.server_beads, "note") as note, \
+                patch.object(scan.beads, "set_metadata", side_effect=set_metadata), \
+                patch.object(scan.beads, "set_labels", side_effect=set_labels), \
+                patch.object(scan.beads, "reopen", side_effect=reopen), \
+                patch("builtins.print") as printed:
+            self.assertEqual(scan.recover_merge_conflicts(["o/r"], "bot", "token", 1, {}), 0)
+        start.assert_not_called()
+        prepare.assert_not_called()
+        self.note = note
+        return events, row, [str(c.args[0]) for c in printed.call_args_list]
+
+    def spent(self, **metadata):
+        return mirror(**self.STUCK, conflict_attempts=scan.MAX_CONFLICT_REPAIRS, candidate_commit="c1",
+                      bead_intake_at="2026-11-13T12:00:00+00:00", bead_noted_pr=7, bead_pr_shown=7,
+                      conflict_retry_sha="c1", conflict_retry_reason="markers", attempts_local=2,
+                      usage_wip_ref="refs/fleet/wip/vap-1", **metadata)
+
+    def test_exhausted_conflict_repairs_rebuild_a_bead_once_on_the_new_base(self):
+        """vap-hf9u: the pull request is closed with a comment and the bead queued again from nothing."""
+        row = self.spent()
+        row["labels"] = ["tier:local", scan.STUCK_LABEL, "agent:coder"]
+        events, row, lines = self.rebuild(row)
+        kinds = [event[0] for event in events]
+        # Recorded before the close, closed before the requeue, claimable last.
+        self.assertEqual(kinds, ["metadata", "POST", "PATCH", "metadata", "reopen"])
+        self.assertEqual(events[0][1]["conflict_rebuild"], "closing")
+        self.assertEqual(events[0][1]["conflict_rebuild_pr"], 7)
+        comment = events[1]
+        self.assertTrue(comment[1].endswith("/repos/o/r/issues/7/comments"))
+        self.assertIn("conflicts with integration", comment[2]["body"])
+        self.assertIn("2 conflict repairs", comment[2]["body"])
+        self.assertIn("vap-1", comment[2]["body"])
+        self.assertEqual(events[2][1:], ("/repos/o/r/pulls/7", {"state": "closed"}))
+        metadata = row["metadata"]
+        self.assertEqual((metadata["phase"], metadata["conflict_rebuild"], row["status"]), ("queued", "yes", "open"))
+        # A fresh attempt: nothing of the discarded run steers the next one.
+        for key in ("candidate_commit", "publication_state", "merge_conflict_sha", "stuck_reason",
+                    "conflict_retry_sha", "conflict_retry_reason", "bead_noted_pr", "usage_wip_ref"):
+            self.assertEqual(metadata[key], "", key)
+        self.assertEqual((metadata["conflict_attempts"], metadata["attempts_local"]), (0, 0))
+        self.assertFalse(metadata.get("bead_give_up"))
+        self.assertEqual(row["labels"], ["tier:local", "agent:coder"])
+        self.assertTrue(any("rebuilding" in line and "#7" in line for line in lines), lines)
+        self.note.assert_called_once()
+        self.assertIn("pull request #7", self.note.call_args.args[2])
+
+    def test_the_rebuilt_run_is_not_given_back_for_the_pull_request_the_fleet_closed(self):
+        """vap-011p's trap: the closed pull reports the branch tip, which is the re-run's candidate."""
+        for closed_at in ("2026-11-13T18:00:00Z", "2099-01-01T00:00:00Z"):  # the second: Gitea's clock ahead
+            with self.subTest(closed_at=closed_at):
+                _, row, _ = self.rebuild(self.spent(), closed_at=closed_at)
+                intake = datetime.fromisoformat(row["metadata"]["bead_intake_at"])
+                self.assertGreater(intake, datetime.fromisoformat(closed_at.replace("Z", "+00:00")))
+                rerun = {**row, "status": "in_progress",
+                         "metadata": {**row["metadata"], "phase": scan.PHASE_AWAITING_CI, "candidate_commit": "c2"}}
+                old = {**self.pull(), "state": "closed", "merged": False, "closed_at": closed_at,
+                       "head": {"ref": "bead/vap-1", "sha": "c2"}}
+                with patch.object(scan.beads, "set_labels") as set_labels, \
+                        patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print"):
+                    self.assertFalse(scan.give_up_on_closed_bead_pull("o/r", old, {"bead-o/r#vap-1": rerun}))
+                    # The fleet's own closed pull is recognised by number even without the timestamps.
+                    rerun["metadata"]["bead_intake_at"] = ""
+                    self.assertFalse(scan.give_up_on_closed_bead_pull("o/r", old, {"bead-o/r#vap-1": rerun}))
+                    # A human closing the re-run's own pull request still gives the bead back.
+                    new = {**old, "number": 9, "closed_at": "2099-06-01T00:00:00Z"}
+                    self.assertTrue(scan.give_up_on_closed_bead_pull("o/r", new, {"bead-o/r#vap-1": rerun}))
+                set_labels.assert_called_once()
+                self.assertIn("#9 was closed without merging", set_metadata.call_args.kwargs["bead_give_up"])
+
+    def test_a_rebuild_interrupted_before_the_close_is_finished_by_the_next_scan(self):
+        events, row, lines = self.rebuild(self.spent(), fail=("PATCH", "7"))
+        self.assertEqual([event[0] for event in events], ["metadata", "POST"])
+        self.assertEqual((row["metadata"]["phase"], row["metadata"]["conflict_rebuild"], row["status"]),
+                         (scan.PHASE_STUCK, "closing", "in_progress"))
+        self.assertFalse(row["metadata"].get("bead_give_up"))
+        self.assertTrue(any("deferred" in line for line in lines), lines)
+        events, row, _ = self.rebuild(row)
+        self.assertEqual([event[0] for event in events], ["POST", "PATCH", "metadata", "reopen"])
+        self.assertEqual((row["metadata"]["phase"], row["metadata"]["conflict_rebuild"]), ("queued", "yes"))
+
+    def test_a_rebuild_interrupted_after_the_close_is_finished_from_the_closed_pull(self):
+        row = self.spent(conflict_rebuild="closing", conflict_rebuild_pr=7)
+        closed = {**self.pull(), "state": "closed", "merged": False, "closed_at": "2026-11-13T18:00:00Z"}
+        with patch.object(scan.beads, "set_labels"), patch.object(scan.server_beads, "note"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "reopen") as reopen, patch("builtins.print"):
+            self.assertFalse(scan.give_up_on_closed_bead_pull("o/r", closed, {"bead-o/r#vap-1": row}))
+        fields = set_metadata.call_args.kwargs
+        self.assertEqual((fields["phase"], fields["conflict_rebuild"]), ("queued", "yes"))
+        self.assertNotIn("bead_give_up", fields)
+        reopen.assert_called_once_with("fleet-9")
+
+    def test_a_bead_is_not_rebuilt_when_the_pull_request_is_not_the_fleets_alone(self):
+        # Maintenance work and a head its owner pushed keep today's hand-back.
+        for extra in ({"maintenance_issue": "yes"}, {"outside_head": "yes"}):
+            with self.subTest(extra=extra):
+                give_up, _, _ = self.recover(mirror(**self.STUCK, conflict_attempts=scan.MAX_CONFLICT_REPAIRS,
+                                                    **extra), [{"status": "success"}])
+                self.assertEqual(len(give_up), 1)
+                self.assertNotIn("rebuilt", give_up[0])
+
+    def test_a_human_requeue_gives_the_bead_its_one_rebuild_back(self):
+        old = mirror(status="closed", phase=scan.PHASE_STUCK, bead_give_up="r", bead_released=1,
+                     conflict_rebuild="yes", conflict_rebuild_pr=7)
+        claimed = {"id": "vap-1", "title": "Add X", "description": "Do X.", "labels": []}
+        with patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "reopen_closed"), patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "set_description"), patch("builtins.print"):
+            scan.queue_repo_bead("o/r", "vap", claimed, "local", {"bead-o/r#vap-1": old})
+        self.assertEqual(set_metadata.call_args.kwargs["conflict_rebuild"], "")
+
+    def test_exhausted_conflict_repairs_give_a_rebuilt_mirror_up(self):
+        give_up, _, lines = self.recover(mirror(**self.STUCK, conflict_attempts=scan.MAX_CONFLICT_REPAIRS,
+                                                conflict_rebuild="yes", conflict_rebuild_pr=5),
                                          [{"status": "success"}])
         self.assertEqual(len(give_up), 1)
         self.assertIn("conflict repair", give_up[0])
         self.assertIn("#7", give_up[0])
+        self.assertIn("already rebuilt once", give_up[0])
         self.assertTrue(any(line.startswith("  o/r vap-1: ") for line in lines))
         self.project(give_up[0])
 
