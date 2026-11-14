@@ -86,6 +86,13 @@ jobs:
         # jobs at once; workers mostly wait on subprocesses, and locally 8
         # beat 4 even at a load of 45 while 12 gained nothing (vap-p69s).
         run: python -m pytest $TESTS -n 8 --dist loadgroup -q -p no:cacheprovider --durations=10
+      - name: Run the compute runner tests
+        if: steps.scope.outputs.controller != 'none'
+        # Standard library only. The container tests need a local run image
+        # (runner/images) and skip themselves here.
+        working-directory: runner
+        timeout-minutes: 5
+        run: python -m pytest tests -q -p no:cacheprovider
       - name: Build the Vapula UI
         if: steps.scope.outputs.controller != 'none'
         working-directory: controller/vapula-ui

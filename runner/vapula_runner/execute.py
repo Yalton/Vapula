@@ -1,0 +1,602 @@
+"""Execute one run in a hardened container and leave nothing behind.
+
+The runner's execution core (docs/compute-offload.md, "Runner" and "Leaving
+no mess"). No network code and nothing outside the standard library: the
+data port builds on this.
+
+    workspace = create_run_dir(work_root, run_id)
+    ...unpack the snapshot into workspace...
+    with Run(RunSpec(run_id=run_id, workspace=workspace, image=..., command=[...])) as run:
+        for chunk in run.output():
+            ...send chunk to the client...
+        status = run.exit_status
+        ...pack declared outputs from workspace...
+    # The container, the workspace and its run directory are gone here.
+
+`execute(spec)` is the same as one generator, for callers with nothing to do
+between the last output and the clean-up.
+
+What a run creates, and how a sweeper finds it after a crash:
+
+- containers named `vrun-<run id>` (and short-lived `vrun-<run id>-...`
+  helpers), labelled `vapula.runner=1` and `vapula.runner.run=<run id>`;
+- cache volumes named `vrun-cache-...`, labelled `vapula.runner=1` and
+  `vapula.runner.kind=cache`; these are the only thing meant to outlive a run;
+- the run directory `<work root>/vrun-<run id>`, which holds the marker file
+  `.vapula-runner` beside the `workspace` directory the container sees.
+
+The container boundary is copied from `_hardening_args` in
+controller/fleet/isolation.py; the runner must not import the controller, so
+keep the two in step by hand.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Generator, Iterator, Sequence
+
+DOCKER = ("docker",)
+
+LABEL = "vapula.runner"
+RUN_LABEL = "vapula.runner.run"
+KIND_LABEL = "vapula.runner.kind"
+NAME_PREFIX = "vrun-"
+CACHE_PREFIX = "vrun-cache-"
+RUN_DIR_MARKER = ".vapula-runner"
+
+# The user every run image is built for (runner/images/README.md), the same
+# IDs as the fleet worker image.
+RUN_UID = 10001
+RUN_HOME = "/home/worker"
+WORKSPACE_MOUNT = "/workspace"
+_HOME_TMPFS = f"rw,nosuid,nodev,size=1g,uid={RUN_UID},gid={RUN_UID},mode=700"
+
+# Reported instead of the container's own status, which is 137 either way.
+TIMEOUT_STATUS = 124        # as timeout(1); the client prints the reason
+CANCELLED_STATUS = 137
+
+EXITED, TIMED_OUT, CANCELLED = "exited", "timeout", "cancelled"
+
+_RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+_IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]*")
+_NETWORK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_MEMORY = re.compile(r"[1-9][0-9]*[bkmg]?")
+_VOLUME = re.compile(re.escape(CACHE_PREFIX) + r"[a-z0-9][a-z0-9_.-]*")
+_CACHE_TARGET = re.compile(r"(/[A-Za-z0-9._-]+)+")
+
+# Everything a helper container may be given; it does one small fixed job.
+_HELPER_LIMITS = ("--pids-limit", "64", "--memory", "256m", "--cpus", "1")
+# Empties a workspace as the run user. The first pass reopens directories the
+# run closed to itself (chmod 000) before find descends into them.
+_EMPTY_WORKSPACE = (
+    f"find {WORKSPACE_MOUNT} -mindepth 1 -type d -user {RUN_UID} -exec chmod u+rwx {{}} ';' 2>/dev/null; "
+    f"find {WORKSPACE_MOUNT} -mindepth 1 -delete 2>/dev/null; exit 0"
+)
+
+_CONTROL_TIMEOUT = 60       # one docker command that should answer at once
+_DRAIN_SECONDS = 10         # how long a killed container's output is awaited
+
+
+class SpecError(ValueError):
+    """The request itself is unusable; nothing was started."""
+
+
+class RunnerError(RuntimeError):
+    """The pool host could not start the run (image, volume, Docker): the client's exit 70."""
+
+
+class CleanupError(RuntimeError):
+    """Something a run created could not be removed; the sweeper must take it."""
+
+
+@dataclass(frozen=True)
+class CacheVolume:
+    """A named Docker volume kept between runs, mounted beneath the run user's home."""
+    volume: str     # vrun-cache-...
+    target: str     # absolute path in the container, below /home/worker
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    run_id: str
+    workspace: Path                 # from create_run_dir(), snapshot already unpacked
+    image: str
+    command: Sequence[str]          # argv; never interpreted by a shell on the host
+    workdir: str = ""               # relative to the workspace
+    cpus: float = 4
+    memory: str = "8g"
+    timeout: float = 3600           # seconds of wall clock once the container starts
+    network: str = "bridge"         # a Docker network name, or "none"
+    caches: Sequence[CacheVolume] = ()
+    pids_limit: int = 256
+    # The container's group. It must own the workspace files, so by default it
+    # is the group the runner itself runs as (1000 on the fleet's hosts).
+    gid: int | None = None
+    create_timeout: float = 900     # covers pulling the image
+
+
+def container_name(run_id: str) -> str:
+    return NAME_PREFIX + run_id
+
+
+def labels(run_id: str | None, kind: str) -> list[str]:
+    """`--label` flags for anything a run creates."""
+    found = ["--label", f"{LABEL}=1", "--label", f"{KIND_LABEL}={kind}"]
+    if run_id is not None:
+        found += ["--label", f"{RUN_LABEL}={run_id}"]
+    return found
+
+
+def create_run_dir(work_root: str | Path, run_id: str) -> Path:
+    """Make the labelled directory for one run and return its empty workspace.
+
+    The run directory is `<work root>/vrun-<run id>`; its marker file is the
+    directory's label. Only the `workspace` inside it is shown to the
+    container, so the marker is never part of the tree a command sees.
+    """
+    if not _RUN_ID.fullmatch(run_id):
+        raise SpecError(f"run id {run_id!r} is not lower-case letters, digits and dashes")
+    run_dir = Path(work_root).resolve() / container_name(run_id)
+    run_dir.mkdir(mode=0o700, parents=True)
+    (run_dir / RUN_DIR_MARKER).write_text(
+        json.dumps({LABEL: 1, RUN_LABEL: run_id, "created": int(time.time())}) + "\n")
+    workspace = run_dir / "workspace"
+    workspace.mkdir(mode=0o770)
+    return workspace
+
+
+def _run_dir(spec: RunSpec) -> Path | None:
+    """The labelled run directory holding the spec's workspace, or None if it is not one.
+
+    Nothing is ever deleted on the strength of a caller's path alone: the
+    directory must be the one create_run_dir() made for this run id.
+    """
+    if not isinstance(spec.run_id, str) or not _RUN_ID.fullmatch(spec.run_id):
+        return None
+    workspace = Path(spec.workspace)
+    run_dir = workspace.parent
+    if (not workspace.is_absolute() or workspace.name != "workspace"
+            or run_dir.name != container_name(spec.run_id) or run_dir.is_symlink()
+            or not (run_dir / RUN_DIR_MARKER).is_file()):
+        return None
+    return run_dir
+
+
+def workdir_in_container(workspace: Path, workdir: str) -> str:
+    """The container path for a caller's relative directory, refusing any way out."""
+    if "\0" in workdir or "\n" in workdir:
+        raise SpecError("working directory holds a control character")
+    relative = PurePosixPath(workdir or ".")
+    if relative.is_absolute() or ".." in relative.parts:
+        raise SpecError(f"working directory {workdir!r} must be relative and stay inside the tree")
+    # A link in the snapshot must not lead out either, and Docker would create
+    # a missing directory as root.
+    root = workspace.resolve()
+    target = (root / relative).resolve()
+    if target != root and root not in target.parents:
+        raise SpecError(f"working directory {workdir!r} leaves the tree through a link")
+    if not target.is_dir():
+        raise SpecError(f"working directory {workdir!r} is not a directory in the snapshot")
+    return str(PurePosixPath(WORKSPACE_MOUNT) / target.relative_to(root).as_posix())
+
+
+def validate(spec: RunSpec) -> None:
+    """Raise SpecError unless every field is safe to put on a docker command line."""
+    if _run_dir(spec) is None:
+        raise SpecError("workspace is not the workspace of this run's directory (create_run_dir)")
+    workspace = Path(spec.workspace)
+    if workspace.is_symlink() or not workspace.is_dir() or workspace.resolve() != workspace:
+        raise SpecError("workspace must be a real directory given by its resolved path")
+    # --mount takes comma-separated fields.
+    if any(char in str(workspace) for char in ',"\n\0'):
+        raise SpecError("workspace path holds a character --mount cannot carry")
+    if not isinstance(spec.image, str) or not _IMAGE.fullmatch(spec.image):
+        raise SpecError(f"image {spec.image!r} is not an image reference")
+    command = spec.command
+    if (isinstance(command, (str, bytes)) or not command
+            or any(not isinstance(word, str) or "\0" in word for word in command)):
+        raise SpecError("command must be a non-empty list of strings")
+    if not command[0]:
+        raise SpecError("command names no program")
+    workdir_in_container(workspace, spec.workdir)
+    if isinstance(spec.cpus, bool) or not isinstance(spec.cpus, (int, float)) or not 0 < spec.cpus <= 1024:
+        raise SpecError(f"cpus {spec.cpus!r} is not a positive number")
+    if not isinstance(spec.memory, str) or not _MEMORY.fullmatch(spec.memory):
+        raise SpecError(f"memory {spec.memory!r} is not a size such as 8g")
+    if isinstance(spec.timeout, bool) or not isinstance(spec.timeout, (int, float)) or spec.timeout <= 0:
+        raise SpecError(f"timeout {spec.timeout!r} is not a positive number of seconds")
+    # "host" would put the command on the pool host's own network stack.
+    if not isinstance(spec.network, str) or not _NETWORK.fullmatch(spec.network) or spec.network == "host":
+        raise SpecError(f"network {spec.network!r} is not allowed")
+    if isinstance(spec.pids_limit, bool) or not isinstance(spec.pids_limit, int) or spec.pids_limit < 1:
+        raise SpecError(f"pids limit {spec.pids_limit!r} is not a positive integer")
+    if spec.gid is not None and (isinstance(spec.gid, bool) or not isinstance(spec.gid, int) or spec.gid < 0):
+        raise SpecError(f"gid {spec.gid!r} is not a group id")
+    volumes, targets = set(), set()
+    for cache in spec.caches:
+        if not isinstance(cache.volume, str) or not _VOLUME.fullmatch(cache.volume):
+            raise SpecError(f"cache volume {cache.volume!r} is not named {CACHE_PREFIX}...")
+        target = cache.target
+        if (not isinstance(target, str) or not _CACHE_TARGET.fullmatch(target)
+                or ".." in PurePosixPath(target).parts or "." in PurePosixPath(target).parts
+                or not target.startswith(RUN_HOME + "/")):
+            raise SpecError(f"cache path {target!r} is not a plain path below {RUN_HOME}")
+        if cache.volume in volumes or target in targets:
+            raise SpecError(f"cache {cache.volume} at {target} is declared twice")
+        volumes.add(cache.volume)
+        targets.add(target)
+
+
+def _gid(spec: RunSpec) -> int:
+    return os.getgid() if spec.gid is None else spec.gid
+
+
+def _cache_mounts(caches: Sequence[CacheVolume]) -> list[str]:
+    """Mount flags for the caches, and for the directories between them and the home.
+
+    Docker creates a missing mount point as root, so `~/.cache` above a volume
+    at `~/.cache/pip` would be a root-owned directory the run user cannot
+    write beside the cache. Each such directory gets its own tmpfs owned by
+    the run user, as the home is.
+    """
+    targets = {cache.target for cache in caches}
+    home = PurePosixPath(RUN_HOME)
+    between = {str(parent) for target in targets for parent in PurePosixPath(target).parents
+               if home in parent.parents} - targets
+    flags: list[str] = []
+    for directory in sorted(between):
+        flags += ["--tmpfs", f"{directory}:{_HOME_TMPFS}"]
+    for cache in caches:
+        flags += ["--mount", f"type=volume,src={cache.volume},dst={cache.target}"]
+    return flags
+
+
+def create_argv(spec: RunSpec) -> list[str]:
+    """`docker create` arguments for the run's container: the whole boundary, kept explicit.
+
+    Copied from `_hardening_args` in controller/fleet/isolation.py. The
+    differences are the ones the run asks for (network, memory, cpus, caches)
+    and the runner's labels.
+    """
+    return [
+        "create", "--rm", "--name", container_name(spec.run_id),
+        *labels(spec.run_id, "run"),
+        "--network", spec.network,
+        # UID is the unprivileged image user; GID is the group that owns the
+        # unpacked workspace, made group-writable just before this.
+        "--user", f"{RUN_UID}:{_gid(spec)}",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--pids-limit", str(spec.pids_limit), "--memory", spec.memory, "--cpus", f"{spec.cpus:g}",
+        # No core dumps: a crashing process would otherwise write a large core
+        # file into the workspace.
+        "--ulimit", "core=0",
+        # Tools write caches and state under $HOME and /tmp, so the root
+        # filesystem stays writable; its layer goes with the container. The
+        # workspace is the only host path mounted.
+        "--tmpfs", f"{RUN_HOME}:{_HOME_TMPFS}",
+        *_cache_mounts(spec.caches),
+        "--mount", f"type=bind,src={spec.workspace},dst={WORKSPACE_MOUNT}",
+        "--workdir", workdir_in_container(Path(spec.workspace), spec.workdir),
+        spec.image, *spec.command,
+    ]
+
+
+def volume_init_argv(spec: RunSpec, volume: str, name: str) -> list[str]:
+    """A one-off container that hands a new cache volume to the run user.
+
+    A new volume belongs to root unless the image happens to have a directory
+    of the run user's at the mount point. Root here holds CAP_CHOWN and
+    nothing else, has no network, and sees only the empty volume.
+    """
+    return [
+        "run", "--rm", "--name", name, *labels(spec.run_id, "helper"),
+        "--network", "none", "--user", "0:0",
+        "--cap-drop", "ALL", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges",
+        *_HELPER_LIMITS,
+        "--mount", f"type=volume,src={volume},dst=/cache",
+        "--entrypoint", "chown", spec.image, f"{RUN_UID}:{RUN_UID}", "/cache",
+    ]
+
+
+def workspace_clean_argv(spec: RunSpec, name: str) -> list[str]:
+    """A one-off container that deletes what the run wrote, as the run user.
+
+    Files the run created belong to UID 10001, in directories the runner's
+    own user cannot write. The run user can delete them; no root and no sudo
+    is involved.
+    """
+    return [
+        "run", "--rm", "--name", name, *labels(spec.run_id, "helper"),
+        "--network", "none", "--user", f"{RUN_UID}:{_gid(spec)}",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        *_HELPER_LIMITS,
+        "--mount", f"type=bind,src={spec.workspace},dst={WORKSPACE_MOUNT}",
+        "--entrypoint", "sh", spec.image, "-c", _EMPTY_WORKSPACE,
+    ]
+
+
+def make_run_writable(workspace: Path) -> None:
+    """Give the workspace's group, which the container runs as, the owner's access.
+
+    The fleet's `make_worker_writable`: the snapshot is unpacked as the
+    runner's user, and the container user shares only its group. Modification
+    times are untouched, which incremental builds depend on.
+    """
+    for directory, directories, files in os.walk(workspace):
+        for name in [*directories, *files]:
+            path = Path(directory) / name
+            if path.is_symlink():
+                continue
+            mode = path.stat().st_mode
+            if path.is_dir():
+                path.chmod(mode | 0o070)
+            else:
+                path.chmod(mode | 0o060 | (0o010 if mode & 0o100 else 0))
+    workspace.chmod(workspace.stat().st_mode | 0o070)
+
+
+def _own_tree(path: Path) -> None:
+    """Reopen directories this user owns so that rmtree can empty them."""
+    for directory, directories, _ in os.walk(path):
+        for name in directories:
+            child = Path(directory) / name
+            try:
+                if not child.is_symlink():
+                    child.chmod(child.stat().st_mode | 0o700)
+            except OSError:
+                pass
+
+
+class Run:
+    """One run, from its container to the removal of everything it created.
+
+    Use it as a context manager: leaving the block removes the container, any
+    helper container and the run directory, whatever happened inside. Iterate
+    `output()` in one thread; `cancel()` may be called from any other.
+    """
+
+    def __init__(self, spec: RunSpec, *, docker: Sequence[str] = DOCKER):
+        self.spec = spec
+        self.exit_status: int | None = None
+        self.outcome: str | None = None     # EXITED, TIMED_OUT or CANCELLED once output() ends
+        self.cleanup_errors: list[str] = []
+        self._docker = list(docker)
+        self._containers: list[str] = []    # every name handed to docker, for removal
+        self._process: subprocess.Popen | None = None
+        self._started = False
+        self._closed = False
+        self._cancel = threading.Event()
+        self._lock = threading.Lock()
+        self._wake_read, self._wake_write = os.pipe()
+
+    def __enter__(self) -> "Run":
+        return self
+
+    def __exit__(self, kind, error, traceback) -> None:
+        try:
+            self.close()
+        except CleanupError:
+            # Never hide the error that ended the block; the leftovers are in
+            # cleanup_errors and carry the label.
+            if kind is None:
+                raise
+
+    def cancel(self) -> None:
+        """Stop the run: its container is killed and output() ends. Safe from any thread."""
+        self._cancel.set()
+        with self._lock:
+            if not self._closed:
+                try:
+                    os.write(self._wake_write, b"x")
+                except OSError:
+                    pass
+
+    def _call(self, args: Sequence[str], timeout: float) -> subprocess.CompletedProcess:
+        return subprocess.run([*self._docker, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, errors="replace", timeout=timeout, check=False)
+
+    def _helper(self, suffix: str) -> str:
+        name = f"{container_name(self.spec.run_id)}-{suffix}"
+        self._containers.append(name)
+        return name
+
+    def _ensure_caches(self) -> None:
+        for index, cache in enumerate(self.spec.caches):
+            found = self._call(["volume", "inspect", "--format", f'{{{{index .Labels "{LABEL}"}}}}',
+                                cache.volume], _CONTROL_TIMEOUT)
+            if found.returncode == 0:
+                if found.stdout.strip() != "1":
+                    raise RunnerError(f"volume {cache.volume} exists but is not the runner's")
+                continue
+            made = self._call(["volume", "create", *labels(None, "cache"), cache.volume], _CONTROL_TIMEOUT)
+            if made.returncode != 0:
+                raise RunnerError(f"cannot create volume {cache.volume}: {made.stderr.strip()}")
+            try:
+                owned = self._call(volume_init_argv(self.spec, cache.volume, self._helper(f"init{index}")),
+                                   self.spec.create_timeout)
+                failure = owned.stderr.strip() if owned.returncode != 0 else ""
+            except subprocess.TimeoutExpired:
+                failure = "timed out"
+            if failure:
+                # Left in place it would be found next time and used unwritable.
+                self._call(["volume", "rm", cache.volume], _CONTROL_TIMEOUT)
+                raise RunnerError(f"cannot prepare volume {cache.volume}: {failure}")
+
+    def _kill(self) -> None:
+        """Kill the container itself; ending the docker client would leave it running."""
+        try:
+            self._call(["kill", container_name(self.spec.run_id)], _CONTROL_TIMEOUT)
+        except (OSError, subprocess.SubprocessError):
+            pass    # close() removes it by force either way
+
+    def output(self) -> Iterator[bytes]:
+        """Start the container and yield its standard output and error as they arrive.
+
+        Raises SpecError for an unusable request and RunnerError when the host
+        cannot start it. When the iterator ends, `exit_status` and `outcome`
+        are set and the workspace is still there for the caller to read.
+        Leaving the iterator any other way (an exception, or the consumer
+        dropping it) closes the run at once.
+        """
+        if self._started:
+            raise RuntimeError("a run's output can be read once")
+        self._started = True
+        finished = False
+        try:
+            validate(self.spec)
+            name = container_name(self.spec.run_id)
+            make_run_writable(Path(self.spec.workspace))
+            if not self._cancel.is_set():
+                self._ensure_caches()
+            if not self._cancel.is_set():
+                self._containers.append(name)
+                try:
+                    created = self._call(create_argv(self.spec), self.spec.create_timeout)
+                except subprocess.TimeoutExpired:
+                    raise RunnerError(f"creating the container for {self.spec.image} timed out") from None
+                if created.returncode != 0:
+                    raise RunnerError(f"cannot create the container: {created.stderr.strip()}")
+            if not self._cancel.is_set():
+                yield from self._stream(name)
+            else:
+                self.outcome, self.exit_status = CANCELLED, CANCELLED_STATUS
+            finished = True
+        except OSError as error:
+            raise RunnerError(f"cannot run docker: {error}") from error
+        finally:
+            if not finished:
+                try:
+                    self.close()
+                except CleanupError:
+                    pass    # recorded in cleanup_errors; the original error matters more
+
+    def _stream(self, name: str) -> Iterator[bytes]:
+        # `start --attach` attaches before it starts, so no output is missed,
+        # and exits with the container's status.
+        process = subprocess.Popen([*self._docker, "start", "--attach", name], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self._process = process
+        stream = process.stdout.fileno()
+        deadline = time.monotonic() + self.spec.timeout
+        stopped: str | None = None
+        drain_until = 0.0
+        while True:
+            now = time.monotonic()
+            if stopped is None:
+                if self._cancel.is_set():
+                    stopped = CANCELLED
+                elif now >= deadline:
+                    stopped = TIMED_OUT
+                if stopped is not None:
+                    self._kill()
+                    # The client ends when the container does; a stuck one is not waited for.
+                    drain_until = time.monotonic() + _DRAIN_SECONDS
+                    continue
+                wait, watched = deadline - now, [stream, self._wake_read]
+            else:
+                wait, watched = drain_until - now, [stream]
+                if wait <= 0:
+                    break
+            ready, _, _ = select.select(watched, [], [], wait)
+            if stream in ready:
+                chunk = os.read(stream, 65536)
+                if not chunk:
+                    break
+                yield chunk
+        if process.poll() is None and stopped is not None:
+            process.kill()
+        status = process.wait()
+        self.outcome = stopped or EXITED
+        self.exit_status = {TIMED_OUT: TIMEOUT_STATUS, CANCELLED: CANCELLED_STATUS}.get(stopped, status)
+
+    def close(self) -> None:
+        """Remove the container, any helper and the run directory. Safe to call twice.
+
+        Raises CleanupError, after trying everything, if something is left.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for descriptor in (self._wake_read, self._wake_write):
+                os.close(descriptor)
+        errors = self.cleanup_errors
+        for name in list(self._containers):
+            error = self._remove_container(name)
+            if error:
+                errors.append(error)
+        process = self._process
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            process.stdout.close()
+        run_dir = _run_dir(self.spec)
+        if run_dir is None:
+            # Not a directory this module labelled: it is not ours to delete.
+            if os.path.lexists(str(self.spec.workspace)):
+                errors.append(f"workspace {self.spec.workspace} is not in a run directory; left in place")
+        else:
+            error = self._remove_run_dir(run_dir)
+            if error:
+                errors.append(error)
+        if errors:
+            raise CleanupError("; ".join(errors))
+
+    def _remove_container(self, name: str) -> str:
+        """Force-remove one container and wait until Docker no longer lists it."""
+        try:
+            self._call(["rm", "--force", name], _CONTROL_TIMEOUT)
+            # --rm may still be removing it; "already in progress" is not gone yet.
+            for _ in range(50):
+                listed = self._call(["ps", "--all", "--quiet", "--filter", f"name=^{name}$"],
+                                    _CONTROL_TIMEOUT)
+                if listed.returncode == 0 and not listed.stdout.strip():
+                    return ""
+                time.sleep(0.2)
+            return f"container {name} could not be removed: {listed.stderr.strip() or 'still listed'}"
+        except (OSError, subprocess.SubprocessError) as error:
+            return f"container {name} could not be removed: {error}"
+
+    def _remove_run_dir(self, run_dir: Path) -> str:
+        workspace = run_dir / "workspace"
+        _own_tree(run_dir)
+        if workspace.is_dir() and not workspace.is_symlink():
+            shutil.rmtree(workspace, ignore_errors=True)
+            if workspace.exists() and container_name(self.spec.run_id) in self._containers:
+                # What is left belongs to the run user.
+                cleaner = self._helper("clean")
+                try:
+                    self._call(workspace_clean_argv(self.spec, cleaner), 600)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                error = self._remove_container(cleaner)
+                if error:
+                    self.cleanup_errors.append(error)
+        shutil.rmtree(run_dir, ignore_errors=True)
+        if os.path.lexists(run_dir):
+            return f"run directory {run_dir} could not be removed"
+        return ""
+
+
+def execute(spec: RunSpec, *, docker: Sequence[str] = DOCKER) -> Generator[bytes, None, int]:
+    """Run *spec*, yielding its output; the generator's return value is the exit status.
+
+    Everything the run created is removed when the generator finishes, is
+    closed, or is thrown into. A caller that must read the workspace after the
+    command (to pack outputs) uses `Run` directly instead. CleanupError is
+    raised in place of the return when the run ended normally but left
+    something behind.
+    """
+    with Run(spec, docker=docker) as run:
+        yield from run.output()
+        return run.exit_status
