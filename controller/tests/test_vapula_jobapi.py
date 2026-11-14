@@ -36,7 +36,8 @@ def client(name="ancilla", token=TOKEN, **scope):
                      tuple(scope.get("callback_hosts", ())), scope.get("callback_secret", "s" * 40),
                      scope.get("max_open_jobs", config.MAX_OPEN_JOBS), scope.get("may_merge_review", False),
                      scope.get("may_pass_usage_gate", False), scope.get("may_report_outcomes", False),
-                     scope.get("may_submit_goal_jobs", False), scope.get("may_hand_off_projects", False))
+                     scope.get("may_submit_goal_jobs", False), scope.get("may_hand_off_projects", False),
+                     scope.get("may_run_compute", False))
 
 
 class ConfigTests(unittest.TestCase):

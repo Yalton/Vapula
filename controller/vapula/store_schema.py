@@ -392,6 +392,55 @@ INSERT OR IGNORE INTO pulls (thread_id, repo, series, pr_number, pr_url, state)
 """
 
 
+# Compute offload (docs/compute-offload.md, vap-oq6f). Experimental and off by default, so these
+# tables are NOT part of SCHEMA: ensure_compute_schema creates them, and Store calls it only when
+# config.json has compute.enabled true. A database that never had the feature on is unchanged.
+# Turning the feature off again leaves the tables (and the run history) in place, unread.
+# Times are epoch seconds, as the router compares heartbeats within seconds.
+COMPUTE_SCHEMA = """
+-- A pool host, keyed by the name its runner registers. labels_json: the labels it offers.
+-- pressure: the last /proc/pressure/cpu reading its heartbeat sent (NULL: none yet).
+-- running_runs_json: the run ids its last heartbeat said it is running. enabled: 0 takes the
+-- host out of host choice; registering again does not turn it back on.
+CREATE TABLE IF NOT EXISTS compute_hosts (
+  name TEXT PRIMARY KEY, labels_json TEXT NOT NULL DEFAULT '[]',
+  cores INTEGER NOT NULL DEFAULT 0, memory_mb INTEGER NOT NULL DEFAULT 0,
+  runner_version TEXT NOT NULL DEFAULT '', data_url TEXT NOT NULL DEFAULT '',
+  last_heartbeat_at REAL NOT NULL DEFAULT 0, pressure REAL,
+  running_runs_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1,
+  registered_at REAL NOT NULL);
+-- One command run once on one host. client: the API client that asked. command_json: its argv.
+-- host '' until one is chosen. state: queued, running, then finished (exit_status set), failed
+-- (failure_reason set) or cancelled.
+CREATE TABLE IF NOT EXISTS compute_runs (
+  id TEXT PRIMARY KEY, client TEXT NOT NULL, repo_hint TEXT NOT NULL DEFAULT '',
+  command_json TEXT NOT NULL, labels_json TEXT NOT NULL DEFAULT '[]', cores INTEGER NOT NULL,
+  host TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'queued',
+  queued_at REAL NOT NULL, started_at REAL, finished_at REAL,
+  exit_status INTEGER, failure_reason TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS compute_runs_client ON compute_runs (client, queued_at);
+CREATE INDEX IF NOT EXISTS compute_runs_state ON compute_runs (state, queued_at);
+"""
+# Columns added to the compute tables after their first release go here, as in MIGRATIONS, so a
+# database that already has the tables gains them.
+COMPUTE_MIGRATIONS = {"compute_hosts": {}, "compute_runs": {}}
+
+
+def _add_columns(db, migrations):
+    for table, columns in migrations.items():
+        have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        for name, decl in columns.items():
+            if name not in have:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
+def ensure_compute_schema(connect):
+    """Create or upgrade the compute tables; called only when compute.enabled is true."""
+    with closing(connect()) as db, db:
+        db.executescript(COMPUTE_SCHEMA)
+        _add_columns(db, COMPUTE_MIGRATIONS)
+
+
 def ensure_schema(connect):
     """Create current tables and upgrade legacy databases before Store serves reads."""
     with closing(connect()) as db, db:
@@ -418,11 +467,7 @@ def ensure_schema(connect):
                            (old["thread_id"], repo, old["series"], old["pr_number"],
                             old["pr_url"], old["state"]))
             db.execute("DROP TABLE pulls_legacy")
-        for table, columns in MIGRATIONS.items():
-            have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
-            for name, decl in columns.items():
-                if name not in have:
-                    db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        _add_columns(db, MIGRATIONS)
         # Pieces from before state_changed_at: their thread's last change is the closest known time.
         db.execute("UPDATE pieces SET state_changed_at = COALESCE((SELECT updated_at FROM threads"
                    " WHERE threads.id = pieces.thread_id), '') WHERE state_changed_at = ''")

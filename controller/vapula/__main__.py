@@ -92,7 +92,8 @@ def main():
                       or Path.home() / ".config/agent-fleet/gitea-token")
     token = token_file.read_text().strip()
     store = Store(Path(os.environ.get("VAPULA_DB")
-                       or Path.home() / ".local/state/vapula/vapula.db"))
+                       or Path.home() / ".local/state/vapula/vapula.db"),
+                  compute=cfg.compute.enabled)  # the compute tables exist only when it is on
     gitea_url = os.environ.get("GITEA_URL", "")
     if not gitea_url:
         raise SystemExit("GITEA_URL is not set; the install configuration "
