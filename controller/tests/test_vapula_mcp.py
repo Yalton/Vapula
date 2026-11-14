@@ -773,6 +773,53 @@ class ProjectMcpTests(unittest.TestCase):
         self.assertIn("past_usage_gate", plan["warning"])
         self.assertIn("Actions turned off", plan["warning"])
 
+    def test_handoff_notes_siblings_that_will_run_one_after_another(self):
+        # vap-ifxc: informational, in its own fields; never a warning.
+        self.engine.git.ci_workflow_problem.return_value = None
+        self.ROWS = [{"id": "w-1", "title": "Parser", "status": "open", "issue_type": "epic"},
+                     {"id": "w-1.1", "title": "CLI", "status": "open", "issue_type": "task", "parent": "w-1",
+                      "description": "Create tally/cli.py."},
+                     {"id": "w-1.2", "title": "Add", "status": "open", "issue_type": "task", "parent": "w-1",
+                      "description": "Add a command to tally/cli.py."},
+                     {"id": "w-1.3", "title": "List", "status": "open", "issue_type": "task", "parent": "w-1",
+                      "description": "Add another to tally/cli.py.",
+                      "dependencies": [{"depends_on_id": "w-1.2", "type": "blocks"}]},
+                     {"id": "w-1.4", "title": "Docs", "status": "open", "issue_type": "task", "parent": "w-1",
+                      "description": "Write docs/usage.md."}]
+        self.labels = {row["id"]: [] for row in self.ROWS}
+        with patch("vapula.server.server_beads.run_existing_json", wraps=server.server_beads.run_existing_json) as read:
+            plan = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude")["structuredContent"]["plan"]
+        self.assertEqual(read.call_count, 1)  # the rows the plan already read: no further query
+        self.assertEqual(plan["serial"], [{"epic": "w-1", "path": "tally/cli.py", "beads": ["w-1.1", "w-1.2", "w-1.3"]}])
+        self.assertEqual(plan["serial_note"], "w-1.1, w-1.2 and w-1.3 all change tally/cli.py and have no "
+                                              "dependency between them: they will run one after another.")
+        self.assertNotIn("warning", plan)
+        confirmed = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude",
+                              confirm=True)["structuredContent"]
+        self.assertEqual(confirmed["plan"]["serial"], plan["serial"])
+
+    def test_handoff_has_no_serial_note_when_no_siblings_share_a_file(self):
+        self.engine.git.ci_workflow_problem.return_value = None
+        plan = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude")["structuredContent"]["plan"]
+        self.assertEqual(plan["serial"], [])
+        self.assertNotIn("serial_note", plan)
+        self.assertNotIn("warning", plan)
+
+    def test_handoff_caps_a_long_serial_list_and_says_how_many_more(self):
+        self.engine.git.ci_workflow_problem.return_value = None
+        files = " ".join(f"src/f{i:02}.py" for i in range(25))
+        self.ROWS = [{"id": "w-1", "title": "Parser", "status": "open", "issue_type": "epic"},
+                     {"id": "w-1.1", "title": "A", "status": "open", "issue_type": "task", "parent": "w-1",
+                      "description": files},
+                     {"id": "w-1.2", "title": "B", "status": "open", "issue_type": "task", "parent": "w-1",
+                      "description": files}]
+        self.labels = {row["id"]: [] for row in self.ROWS}
+        plan = self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude")["structuredContent"]["plan"]
+        self.assertEqual(len(plan["serial"]), 20)
+        self.assertEqual(plan["serial_more"], 5)
+        self.assertIn("22 more", plan["serial_note"])
+        self.assertLess(len(plan["serial_note"]), 400)
+
     def test_handoff_allows_over_fleet_gate_when_past_usage_gate_is_on_or_local(self):
         granted = dataclasses.replace(self.cfg.api_clients[0], may_pass_usage_gate=True)
         self.cfg = dataclasses.replace(self.cfg, api_clients=(granted, self.cfg.api_clients[1]))

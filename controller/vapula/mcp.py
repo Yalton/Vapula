@@ -158,7 +158,9 @@ PROJECT_TOOLS = [
     {"name": "handoff_project", "title": "Hand a repository's epics to an agent",
      "description": "Start a project: pin open epics of the repository (top-level epics on the shared beads "
                     "server) to one agent, which then works their beads. Without confirm: true nothing is "
-                    "written: the reply is the plan (epics, pins it would take over, needs_replace). Run it "
+                    "written: the reply is the plan (epics, pins it would take over, needs_replace, and serial: "
+                    "beads of one epic that name the same file with no dependency, which run one after "
+                    "another). Run it "
                     "again with confirm: true to start. epics is a list of epic ids or \"all\" (every open "
                     "epic no team holds). Needs may_hand_off_projects; the repository must be enrolled on the "
                     "beads server (its .fleet.json naming the database) first.",

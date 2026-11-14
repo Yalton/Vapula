@@ -635,6 +635,30 @@ class StartProjectTests(unittest.TestCase):
         gone = projects.project_view(view, ["w-9"])
         self.assertEqual((gone["epics"], gone["state"], gone["missing"]), ([], "empty", ["w-9"]))
 
+    def test_the_plan_lists_siblings_that_name_one_file_with_no_dependency(self):
+        # vap-ifxc: the scanner runs them one after another (vap-l64b); the plan says so up front.
+        text = lambda row, words: {**row, "description": words}
+        rows = [bead("t-1", kind="epic"),
+                text(bead("t-1.1", parent="t-1"), "Create tally/cli.py."),
+                text(bead("t-1.2", parent="t-1"), "Add `add` to tally/cli.py."),
+                text(bead("t-1.3", parent="t-1", blocks=["t-1.1"]), "Add `list` to tally/cli.py."),
+                text(bead("t-1.4", parent="t-1", status="closed"), "Drafted tally/cli.py."),
+                bead("t-1.5", parent="t-1", kind="epic"),  # a nested epic has its own siblings
+                text(bead("t-1.5.1", parent="t-1.5"), "Also tally/cli.py."),
+                bead("t-2", kind="epic"),
+                text(bead("t-2.1", parent="t-2"), "README.md"), text(bead("t-2.2", parent="t-2"), "README.md"),
+                bead("t-3", kind="epic"),
+                text(bead("t-3.1", parent="t-3"), "docs/a.md"), text(bead("t-3.2", parent="t-3"), "docs/a.md")]
+        view = projects.repo_view(rows)
+        self.assertEqual(projects.serial_plan(rows, view, ["t-2", "t-1"]),
+                         [{"epic": "t-1", "path": "tally/cli.py", "beads": ["t-1.1", "t-1.2", "t-1.3"]},
+                          {"epic": "t-2", "path": "README.md", "beads": ["t-2.1", "t-2.2"]}])
+        self.assertEqual(projects.serial_plan(rows, view, ["t-3"]),
+                         [{"epic": "t-3", "path": "docs/a.md", "beads": ["t-3.1", "t-3.2"]}])
+        ordered = [bead("o-1", kind="epic"), text(bead("o-1.1", parent="o-1"), "a.py"),
+                   text(bead("o-1.2", parent="o-1", blocks=["o-1.1"]), "a.py")]
+        self.assertEqual(projects.serial_plan(ordered, projects.repo_view(ordered), ["o-1"]), [])
+
     def test_a_cancel_takes_off_only_what_vapula_wrote_and_is_still_there(self):
         ours = {"w-1": {"replace": None, "agent": True, "usage": "usage:past-gate"}}
         result, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate", "size:l"]}, marks=ours, remove=True)

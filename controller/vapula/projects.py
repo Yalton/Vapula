@@ -765,6 +765,27 @@ def project_view(view, epics):
             "missing": [epic for epic in epics if epic not in ids]}
 
 
+def serial_plan(rows, view, epics):
+    """What a handoff plan says will run one after another (vap-ifxc): the open beads of the
+    chosen *epics* that name one file and have no dependency between them, which bead intake
+    holds one behind another (fleet/sibling_order.py, vap-l64b).
+
+    *rows* are the bd rows *view* (repo_view) was built from; they carry the descriptions.
+    Beads are grouped as the scanner groups siblings: by their nearest epic above, so a
+    nested epic's beads are their own group. [{"epic", "path", "beads"}] by epic, then path.
+    """
+    by_id = {row["id"]: row for row in rows}
+    chains = _ancestors(by_id)
+    groups = {}
+    for item in view["beads"]:
+        if item["epic"] not in epics or item["issue_type"] == "epic" or item["status"] in ("closed", "deferred"):
+            continue
+        nearest = next((other for other in chains[item["id"]] if by_id[other].get("issue_type") == "epic"), None)
+        if nearest:
+            groups.setdefault(nearest, []).append(by_id[item["id"]])
+    return [{"epic": epic, **entry} for epic in sorted(groups) for entry in sibling_order.unordered(groups[epic])]
+
+
 # -- slice E2: a planned breakdown written as beads, by Vapula only. Every value comes from
 # plan.validate_breakdown and reaches bd as --flag=value or stdin in an argument list: never a
 # shell, and never a positional a leading dash could turn into a flag.
