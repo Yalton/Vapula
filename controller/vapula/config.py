@@ -191,6 +191,9 @@ class ComputeRunner:
     never returns it, so it cannot submit jobs or runs. *name* is the host name it registers as."""
     name: str
     token_sha256: str
+    # Signs the tickets that let a client reach this runner's data port, so it is kept as is
+    # (config.json is 0600) and the runner holds the same value; never in a repr.
+    ticket_secret: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -355,17 +358,27 @@ def _compute(raw) -> ComputeConfig:
         raise ConfigError("compute.runners must be a list")
     runners = []
     for entry in raw_runners:
-        if not isinstance(entry, dict) or set(entry) - {"name", "token_sha256"}:
-            raise ConfigError("compute runner must have only name and token_sha256")
+        if not isinstance(entry, dict) or set(entry) - {"name", "token_sha256", "ticket_secret"}:
+            raise ConfigError("compute runner must have only name, token_sha256 and ticket_secret")
         name, digest = entry.get("name"), entry.get("token_sha256")
         if not isinstance(name, str) or not CLIENT_NAME.fullmatch(name):
             raise ConfigError("compute runner name must be 1-40 lowercase letters, numbers or hyphens")
         if not isinstance(digest, str) or not SHA256_HEX.fullmatch(digest):
             raise ConfigError(f"compute runner {name}: token_sha256 missing; "
                               f"run: python3 -m vapula.apitoken --runner {name}")
-        runners.append(ComputeRunner(name, digest))
+        # The value itself never goes into a message: it signs tickets.
+        secret = entry.get("ticket_secret")
+        if secret is None or secret == "":  # an entry written before tickets had a secret
+            raise ConfigError(f"compute runner {name}: ticket_secret missing; "
+                              f"run: python3 -m vapula.apitoken --runner {name}")
+        if not isinstance(secret, str) or not SECRET.fullmatch(secret):
+            raise ConfigError(f"compute runner {name}: ticket_secret must be 32-256 printable characters")
+        runners.append(ComputeRunner(name, digest, secret))
     if len({r.name for r in runners}) != len(runners) or len({r.token_sha256 for r in runners}) != len(runners):
         raise ConfigError("duplicate compute runner or token")
+    # One secret per runner: a shared one would let a ticket for one host open another.
+    if len({r.ticket_secret for r in runners}) != len(runners):
+        raise ConfigError("two compute runners share a ticket_secret")
     return ComputeConfig(enabled, tuple(runners))
 
 
@@ -487,6 +500,13 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
     if {r.token_sha256 for r in compute.runners} & ({c.token_sha256 for c in clients}
                                                     | {p.token_sha256 for p in coordination.principals}):
         raise ConfigError("a compute runner shares a token with an API client or coordination principal")
+    # Only a token's hash is kept; a token pasted in as a ticket secret would sit here in the clear.
+    tokens = ({r.token_sha256 for r in compute.runners} | {c.token_sha256 for c in clients}
+              | {p.token_sha256 for p in coordination.principals})
+    for runner in compute.runners:
+        if hashlib.sha256(runner.ticket_secret.encode()).hexdigest() in tokens:
+            raise ConfigError(f"compute runner {runner.name}: ticket_secret is a bearer token; "
+                              f"run: python3 -m vapula.apitoken --runner {runner.name}")
     return Config(contacts, tuple(repos), stored, workers, org, clients, public_url.rstrip("/"),
                   tuple(team.items()), tuple(origin(o) for o in origins), coordination, compute)
 
@@ -516,6 +536,11 @@ def new_runner_token() -> tuple[str, str]:
 
 
 def new_callback_secret() -> str:
+    return secrets.token_hex(32)
+
+
+def new_ticket_secret() -> str:
+    """A fresh per-runner secret for signing compute tickets: 256 random bits as hex."""
     return secrets.token_hex(32)
 
 
