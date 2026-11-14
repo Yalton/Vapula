@@ -33,6 +33,17 @@ class NamingTests(unittest.TestCase):
         pull = {"head": {"ref": "bead/vap-1"}, "body": "Bead: vap-2"}
         self.assertIsNone(bead_work.pull_bead_id(pull))
 
+    def test_a_pull_whose_branch_was_deleted_is_recognised_by_label_and_body(self):
+        # vap-011p: once the head branch is deleted (delete_branch_after_merge), Gitea
+        # reports head.ref as refs/pull/N/head and keeps the branch name in head.label.
+        head = {"ref": "refs/pull/14/head", "label": "bead/vap-1a.2"}
+        self.assertEqual(bead_work.pull_bead_id({"head": head, "body": "Bead: vap-1a.2"}), "vap-1a.2")
+        # Without a branch to vouch for it, the body must name the same bead.
+        self.assertIsNone(bead_work.pull_bead_id({"head": head, "body": ""}))
+        self.assertIsNone(bead_work.pull_bead_id({"head": head, "body": "Bead: vap-2"}))
+        fork = {"ref": "refs/pull/14/head", "label": "someone:bead/vap-1a.2"}
+        self.assertIsNone(bead_work.pull_bead_id({"head": fork, "body": "Bead: vap-1a.2"}))
+
     def test_issue_and_direct_pulls_are_not_bead_pulls(self):
         for ref in ("fix/issue-5", "direct/abc", "bead/", "bead/../x", ""):
             with self.subTest(ref=ref):
