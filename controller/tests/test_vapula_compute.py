@@ -1,0 +1,472 @@
+"""Compute offload groundwork (vap-oq6f.6): the compute.enabled flag, the compute tables,
+the may_run_compute scope with its limits, and runner tokens. All of it inert while off."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import ExitStack, redirect_stdout
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import broker_client
+from vapula import __main__ as entry, apitoken, config, mcp, server
+from vapula.config import ComputeConfig, ComputeRunner, Config, Contact
+from vapula.store import ComputeDisabled, ComputeLimit, Store
+from test_vapula_jobapi import OTHER_TOKEN, TOKEN, client, sha
+
+RUNNER_TOKEN = "vaprun_test-runner-token"
+
+
+def schema(path):
+    """{name: sql} of every table and index in the database at *path*."""
+    db = sqlite3.connect(path)
+    try:
+        return dict(db.execute("SELECT name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall())
+    finally:
+        db.close()
+
+
+class Clock:
+    def __init__(self, at=1000.0):
+        self.at = at
+
+    def __call__(self):
+        return self.at
+
+
+class ComputeConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / "config.json"
+        self.data = {
+            "contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["direct"]}],
+            "password_scrypt": config.hash_password("pw"),
+            "api_clients": [{"name": "ancilla", "token_sha256": sha(TOKEN), "contacts": ["local"],
+                             "repos": ["yalt/*"]}],
+        }
+
+    def load(self):
+        self.path.write_text(json.dumps(self.data))
+        return config.load(self.path)
+
+    def test_compute_is_off_and_the_scope_ungranted_unless_set(self):
+        cfg = self.load()
+        self.assertEqual(cfg.compute, ComputeConfig(False, ()))
+        found = cfg.api_client(TOKEN)
+        self.assertFalse(found.may_run_compute)
+        self.assertEqual((found.max_compute_runs, found.max_compute_cores, found.max_compute_runs_per_hour),
+                         (config.MAX_COMPUTE_RUNS, config.MAX_COMPUTE_CORES, config.MAX_COMPUTE_RUNS_PER_HOUR))
+        self.assertFalse(cfg.may_run_compute(found))
+
+    def test_scope_and_limits_load(self):
+        self.data["api_clients"][0].update(may_run_compute=True, max_compute_runs=4, max_compute_cores=16,
+                                           max_compute_runs_per_hour=7)
+        found = self.load().api_client(TOKEN)
+        self.assertTrue(found.may_run_compute)
+        self.assertEqual((found.max_compute_runs, found.max_compute_cores, found.max_compute_runs_per_hour),
+                         (4, 16, 7))
+
+    def test_a_client_runs_compute_only_with_the_scope_and_the_feature_on(self):
+        granted = {**self.data["api_clients"][0], "may_run_compute": True}
+        for enabled, scoped, allowed in ((False, False, False), (False, True, False),
+                                         (True, False, False), (True, True, True)):
+            with self.subTest(enabled=enabled, scoped=scoped):
+                self.data["compute"] = {"enabled": enabled}
+                self.data["api_clients"] = [granted if scoped else {**granted, "may_run_compute": False}]
+                cfg = self.load()
+                self.assertEqual(cfg.may_run_compute(cfg.api_client(TOKEN)), allowed)
+        self.assertFalse(cfg.may_run_compute(None))
+
+    def test_invalid_scope_limits_and_compute_settings_refuse_startup(self):
+        good = self.data["api_clients"][0]
+        for bad in ({**good, "may_run_compute": "yes"}, {**good, "may_run_compute": 1},
+                    {**good, "max_compute_runs": 0}, {**good, "max_compute_cores": True},
+                    {**good, "max_compute_runs_per_hour": "5"}):
+            with self.subTest(bad=bad):
+                self.data["api_clients"] = [bad]
+                with self.assertRaises(config.ConfigError):
+                    self.load()
+        self.data["api_clients"] = [good]
+        runner = {"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN)}
+        for bad in ([], {"enabled": "yes"}, {"enabled": True, "extra": 1}, {"runners": {}},
+                    {"runners": ["mlbox"]}, {"runners": [{**runner, "name": "ML Box"}]},
+                    {"runners": [{**runner, "token_sha256": "abc"}]}, {"runners": [{**runner, "scopes": []}]},
+                    {"runners": [runner, runner]},
+                    {"runners": [runner, {**runner, "name": "mediahost"}]},
+                    {"runners": [runner, {**runner, "token_sha256": sha("x")}]}):
+            with self.subTest(bad=bad):
+                self.data["compute"] = bad
+                with self.assertRaises(config.ConfigError):
+                    self.load()
+
+    def test_a_runner_token_is_found_only_as_a_runner_and_only_while_compute_is_on(self):
+        self.data["compute"] = {"enabled": True, "runners": [{"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN)}]}
+        cfg = self.load()
+        self.assertEqual(cfg.compute.runner(RUNNER_TOKEN), ComputeRunner("mlbox", sha(RUNNER_TOKEN)))
+        self.assertIsNone(cfg.api_client(RUNNER_TOKEN))  # never a job API client
+        for bad in ("", None, TOKEN, RUNNER_TOKEN + "x", sha(RUNNER_TOKEN)):
+            self.assertIsNone(cfg.compute.runner(bad))
+        self.data["compute"]["enabled"] = False
+        self.assertIsNone(self.load().compute.runner(RUNNER_TOKEN))
+
+    def test_a_runner_may_not_share_a_token_with_a_client_or_principal(self):
+        self.data["compute"] = {"runners": [{"name": "mlbox", "token_sha256": sha(TOKEN)}]}
+        with self.assertRaises(config.ConfigError):
+            self.load()
+        self.data["compute"] = {"runners": [{"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN)}]}
+        self.data["coordination"] = {"principals": [{"id": "codex", "token_sha256": sha(RUNNER_TOKEN),
+                                                     "repos": ["yalt/*"], "scopes": ["register"]}]}
+        with self.assertRaises(config.ConfigError):
+            self.load()
+
+
+class ComputeSchemaTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / "m.db"
+
+    def test_with_the_flag_off_there_is_no_compute_table_and_the_methods_refuse(self):
+        store = Store(self.path)
+        self.assertFalse(store.compute)
+        self.assertEqual([name for name in schema(self.path) if "compute" in name], [])
+        for call in (store.compute_hosts, lambda: store.compute_host("mlbox"), store.compute_runs,
+                     lambda: store.compute_run("r-1"),
+                     lambda: store.compute_register_host("mlbox", labels=[], cores=1, memory_mb=1,
+                                                         runner_version="1", data_url="http://mlbox:1"),
+                     lambda: store.compute_heartbeat("mlbox", pressure=0.0, running_runs=[]),
+                     lambda: store.compute_set_host_enabled("mlbox", False),
+                     lambda: store.compute_create_run("ancilla", ["true"], cores=1),
+                     lambda: store.compute_start_run("r-1", "mlbox"),
+                     lambda: store.compute_end_run("r-1", "cancelled")):
+            with self.assertRaises(ComputeDisabled):
+                call()
+        self.assertEqual([name for name in schema(self.path) if "compute" in name], [])
+
+    def test_turning_the_flag_on_adds_only_the_compute_tables_to_an_existing_database(self):
+        store = Store(self.path)
+        tid, _ = store.create_job("ancilla", "ref", "local", "o/r", "do it")
+        before = schema(self.path)
+        store.close()
+        on = Store(self.path, compute=True)
+        after = schema(self.path)
+        added = set(after) - set(before)
+        self.assertEqual(added, {"compute_hosts", "compute_runs", "compute_runs_client", "compute_runs_state"})
+        self.assertEqual({name: sql for name, sql in after.items() if name not in added}, before)
+        self.assertEqual(on.thread(tid)["instruction"], "do it")  # existing rows untouched
+        run = on.compute_create_run("ancilla", ["true"], cores=1)
+        on.close()
+        Store(self.path, compute=True).close()  # reopening is a no-op
+        self.assertEqual(schema(self.path), after)
+        # Off again: the tables and their rows stay, unread; nothing else changes.
+        off = Store(self.path)
+        self.assertEqual(schema(self.path), after)
+        with self.assertRaises(ComputeDisabled):
+            off.compute_run(run)
+        self.assertEqual(Store(self.path, compute=True).compute_run(run)["state"], "queued")
+
+    def test_a_compute_table_from_an_earlier_release_gains_later_columns(self):
+        Store(self.path, compute=True).close()
+        later = {"compute_hosts": {"disk_json": "TEXT NOT NULL DEFAULT '{}'"}, "compute_runs": {}}
+        with patch("vapula.store_schema.COMPUTE_MIGRATIONS", later):
+            Store(self.path, compute=True).close()
+            Store(self.path, compute=True).close()
+        db = sqlite3.connect(self.path)
+        self.addCleanup(db.close)
+        self.assertIn("disk_json", {row[1] for row in db.execute("PRAGMA table_info(compute_hosts)")})
+
+
+class ComputeStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "m.db", compute=True)
+        self.clock = Clock()
+
+    def register(self, name="mlbox", **facts):
+        facts = {"labels": ["dotnet8", "gpu"], "cores": 16, "memory_mb": 64000, "runner_version": "0.1",
+                 "data_url": "http://mlbox:8810", **facts}
+        self.store.compute_register_host(name, clock=self.clock, **facts)
+
+    def test_a_host_registers_heartbeats_and_keeps_the_owners_enabled_flag(self):
+        self.assertEqual(self.store.compute_hosts(), [])
+        self.assertIsNone(self.store.compute_host("mlbox"))
+        self.assertFalse(self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], clock=self.clock))
+        self.register()
+        host = self.store.compute_host("mlbox")
+        self.assertEqual(host, {"name": "mlbox", "labels": ["dotnet8", "gpu"], "cores": 16, "memory_mb": 64000,
+                                "runner_version": "0.1", "data_url": "http://mlbox:8810",
+                                "last_heartbeat_at": 1000.0, "pressure": None, "running_runs": [],
+                                "enabled": True, "registered_at": 1000.0})
+        self.clock.at = 1010.0
+        self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=12.5, running_runs=["r-1"],
+                                                     clock=self.clock))
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["last_heartbeat_at"], host["pressure"], host["running_runs"]),
+                         (1010.0, 12.5, ["r-1"]))
+        self.assertTrue(self.store.compute_set_host_enabled("mlbox", False))
+        self.assertFalse(self.store.compute_set_host_enabled("nobody", False))
+        self.clock.at = 1020.0
+        self.register(cores=12, labels=["dotnet8"], runner_version="0.2")  # the runner restarted
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["cores"], host["labels"], host["runner_version"], host["enabled"],
+                          host["registered_at"], host["last_heartbeat_at"]),
+                         (12, ["dotnet8"], "0.2", False, 1000.0, 1020.0))
+        self.register("mediahost")
+        self.assertEqual([h["name"] for h in self.store.compute_hosts()], ["mediahost", "mlbox"])
+
+    def test_a_run_is_recorded_from_queue_to_exit_status(self):
+        run_id = self.store.compute_create_run("ancilla", ["dotnet", "test"], cores=8, labels=["dotnet8"],
+                                               repo_hint="yalt/sundering", clock=self.clock)
+        self.assertEqual(self.store.compute_run(run_id), {
+            "id": run_id, "client": "ancilla", "repo_hint": "yalt/sundering", "command": ["dotnet", "test"],
+            "labels": ["dotnet8"], "cores": 8, "host": "", "state": "queued", "queued_at": 1000.0,
+            "started_at": None, "finished_at": None, "exit_status": None, "failure_reason": ""})
+        self.clock.at = 1005.0
+        self.assertTrue(self.store.compute_start_run(run_id, "mlbox", clock=self.clock))
+        self.assertFalse(self.store.compute_start_run(run_id, "mediahost", clock=self.clock))  # already placed
+        self.clock.at = 1060.0
+        self.assertTrue(self.store.compute_end_run(run_id, "finished", exit_status=3, clock=self.clock))
+        self.assertFalse(self.store.compute_end_run(run_id, "failed", failure_reason="runner lost",
+                                                    clock=self.clock))  # the first result stands
+        run = self.store.compute_run(run_id)
+        self.assertEqual((run["host"], run["state"], run["started_at"], run["finished_at"], run["exit_status"],
+                          run["failure_reason"]), ("mlbox", "finished", 1005.0, 1060.0, 3, ""))
+        self.assertIsNone(self.store.compute_run("r-nope"))
+
+    def test_a_run_fails_with_a_reason_or_is_cancelled_while_queued(self):
+        lost = self.store.compute_create_run("ancilla", ["make"], cores=1, clock=self.clock)
+        self.store.compute_start_run(lost, "mlbox", clock=self.clock)
+        self.assertTrue(self.store.compute_end_run(lost, "failed", failure_reason="runner lost", clock=self.clock))
+        queued = self.store.compute_create_run("ancilla", ["make"], cores=1, clock=self.clock)
+        self.assertTrue(self.store.compute_end_run(queued, "cancelled", clock=self.clock))
+        self.assertEqual([(self.store.compute_run(r)["state"], self.store.compute_run(r)["failure_reason"])
+                          for r in (lost, queued)], [("failed", "runner lost"), ("cancelled", "")])
+        for bad in (lambda: self.store.compute_end_run(lost, "running"),
+                    lambda: self.store.compute_end_run(lost, "finished"),
+                    lambda: self.store.compute_create_run("ancilla", [], cores=1),
+                    lambda: self.store.compute_create_run("ancilla", ["a", 1], cores=1)):
+            with self.assertRaises(ValueError):
+                bad()
+
+    def test_runs_list_newest_first_by_client_and_state(self):
+        ids = []
+        for at, who in ((1000.0, "ancilla"), (1001.0, "other"), (1002.0, "ancilla")):
+            self.clock.at = at
+            ids.append(self.store.compute_create_run(who, ["true"], cores=1, clock=self.clock))
+        self.store.compute_start_run(ids[0], "mlbox", clock=self.clock)
+        self.assertEqual([r["id"] for r in self.store.compute_runs()], ids[::-1])
+        self.assertEqual([r["id"] for r in self.store.compute_runs(client="ancilla")], [ids[2], ids[0]])
+        self.assertEqual([r["id"] for r in self.store.compute_runs(states=("running",))], [ids[0]])
+        self.assertEqual([r["id"] for r in self.store.compute_runs(client="ancilla", limit=1)], [ids[2]])
+
+    def test_a_client_is_held_to_its_concurrent_and_hourly_caps(self):
+        def create(who="ancilla"):
+            return self.store.compute_create_run(who, ["true"], cores=1, max_concurrent=2, max_per_hour=3,
+                                                 clock=self.clock)
+        first, second = create(), create()
+        with self.assertRaises(ComputeLimit) as raised:
+            create()
+        self.assertEqual((raised.exception.limit, raised.exception.count, raised.exception.cap),
+                         ("concurrent", 2, 2))
+        create("other")  # another client's runs do not count
+        self.store.compute_end_run(first, "cancelled", clock=self.clock)
+        create()  # the third this hour
+        self.store.compute_end_run(second, "cancelled", clock=self.clock)
+        with self.assertRaises(ComputeLimit) as raised:
+            create()
+        self.assertEqual((raised.exception.limit, raised.exception.count, raised.exception.cap), ("hourly", 3, 3))
+        self.assertEqual(len(self.store.compute_runs(client="ancilla")), 3)  # a refused run is not recorded
+        self.clock.at += 3601
+        create()
+
+
+class ComputeApiInertTests(unittest.TestCase):
+    """The HTTP and MCP surface with this groundwork in: no compute route or tool, whatever the flag,
+    and a runner token opens no job route. The router bead (vap-oq6f.7) adds the routes."""
+
+    def app(self, compute):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        no_broker = patch.object(broker_client, "SOCKET", Path(directory.name) / "no-broker.sock")
+        no_broker.start()
+        self.addCleanup(no_broker.stop)
+        cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),), (),
+                     config.hash_password("pw"), 2,
+                     api_clients=(client(may_run_compute=True), client("other", OTHER_TOKEN)),
+                     public_url="http://devhost:8800",
+                     compute=ComputeConfig(compute, (ComputeRunner("mlbox", sha(RUNNER_TOKEN)),)))
+        engine = MagicMock()
+        engine.running_count.return_value = 0
+        engine.capacity.decide.return_value = ("local", "")
+        return server.App(cfg, Store(Path(directory.name) / "m.db", compute=compute), engine,
+                          wake=threading.Event(), ui_dir=None, gitea_url="https://repo.example/")
+
+    @staticmethod
+    def call(app, method, path, body=None, token=TOKEN):
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                   "Authorization": f"Bearer {token}"}
+        status, _, payload = app.handle(method, path, headers, json.dumps(body).encode() if body is not None else b"")
+        return status, json.loads(payload or b"null")
+
+    def test_with_the_flag_off_no_compute_route_or_tool_exists(self):
+        app = self.app(False)
+        for method, path in (("GET", "/api/v1/compute/pool"), ("GET", "/api/v1/compute/runs"),
+                             ("POST", "/api/v1/compute/runs"), ("POST", "/api/v1/compute/hosts/register"),
+                             ("POST", "/api/v1/compute/hosts/heartbeat")):
+            with self.subTest(path=path):
+                self.assertEqual(self.call(app, method, path, {} if method == "POST" else None),
+                                 (404, {"error": "not found"}))
+        status, body = self.call(app, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        self.assertEqual(status, 200)
+        names = {tool["name"] for tool in body["result"]["tools"]}
+        self.assertEqual({name for name in names if "run" in name or "compute" in name or "pool" in name}, set())
+        self.assertEqual({tool["name"] for tool in mcp.TOOLS} & {"compute_pool", "list_runs", "run_status",
+                                                               "stop_run", "submit_run"}, set())
+
+    def test_the_job_api_answers_as_before_for_a_client_with_the_scope(self):
+        app = self.app(False)
+        status, body = self.call(app, "GET", "/api/v1/jobs")
+        self.assertEqual((status, body), (200, {"jobs": []}))
+        status, body = self.call(app, "GET", "/api/v1/agents")
+        self.assertEqual((status, [agent["id"] for agent in body["agents"]]), (200, ["local"]))
+
+    def test_a_runner_token_is_refused_on_every_job_route(self):
+        for compute in (False, True):
+            app = self.app(compute)
+            for method, path in (("GET", "/api/v1/agents"), ("GET", "/api/v1/jobs"), ("POST", "/api/v1/jobs"),
+                                 ("GET", "/api/v1/jobs/d-1"), ("POST", "/api/v1/jobs/d-1/messages"),
+                                 ("POST", "/api/v1/jobs/d-1/stop"), ("GET", "/api/v1/track-record"),
+                                 ("GET", "/api/v1/track-record/pulls"), ("POST", "/api/v1/track-record/pulls"),
+                                 ("POST", "/api/v1/compute/runs"), ("POST", "/mcp")):
+                with self.subTest(compute=compute, method=method, path=path):
+                    body = {"contact": "local", "repo": "yalt/lab", "instruction": "x"}
+                    status, _ = self.call(app, method, path, body if method == "POST" else None,
+                                          token=RUNNER_TOKEN)
+                    self.assertEqual(status, 401)
+            self.assertEqual(app.store.client_jobs("mlbox"), [])
+            self.assertEqual(self.call(app, "GET", "/api/v1/jobs")[0], 200)  # a client's token still works
+
+
+class ComputeStartupTests(unittest.TestCase):
+    def test_main_opens_the_store_with_the_configured_flag(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                token = Path(tmp) / "token"
+                token.write_text("t\n")
+                cfg = MagicMock()
+                cfg.compute.enabled = enabled
+                stack.enter_context(patch.dict(os.environ, {"FLEET_GITEA_TOKEN_FILE": str(token),
+                                                            "VAPULA_DB": str(Path(tmp) / "m.db"),
+                                                            "GITEA_URL": "https://repo.example"}))
+                stack.enter_context(patch.object(entry, "load_config", return_value=cfg))
+                opened = stack.enter_context(patch.object(entry, "Store"))
+                for name in ("OpenCodeRuntime", "start_worker_listener", "stop_worker_listener", "run"):
+                    stack.enter_context(patch.object(entry, name))
+                stack.enter_context(patch.object(entry.gitea, "Client"))
+                entry.main()
+                opened.assert_called_once_with(Path(tmp) / "m.db", compute=enabled)
+
+
+class ComputeTokenCliTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {"FLEET_SETTINGS": str(Path(tempfile.gettempdir()) / "no-such-fleet-settings.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / "config.json"
+        self.path.write_text(json.dumps({
+            "contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["direct"]}],
+            "password_scrypt": config.hash_password("pw")}))
+
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            apitoken.main(list(argv), path=self.path)
+        return out.getvalue()
+
+    def mint(self, *argv):
+        return self.run_cli(*argv).strip().splitlines()[-1]
+
+    def test_may_run_compute_defaults_false_is_granted_and_kept(self):
+        token = self.mint("ancilla", "--contact", "local", "--repo", "yalt/*")
+        self.assertFalse(config.load(self.path).api_client(token).may_run_compute)
+        self.assertFalse(json.loads(self.path.read_text())["api_clients"][0]["may_run_compute"])
+        self.assertNotIn("compute", json.loads(self.path.read_text()))  # minting a client turns nothing on
+        token = self.mint("ancilla", "--may-run-compute")
+        self.assertTrue(config.load(self.path).api_client(token).may_run_compute)
+        token = self.mint("ancilla")
+        self.assertTrue(config.load(self.path).api_client(token).may_run_compute)  # kept on rotation
+        token = self.mint("ancilla", "--no-may-run-compute")
+        self.assertFalse(config.load(self.path).api_client(token).may_run_compute)
+
+    def test_compute_limits_are_set_kept_and_validated(self):
+        token = self.mint("ancilla", "--contact", "local", "--repo", "yalt/*", "--may-run-compute",
+                          "--max-compute-runs", "4", "--max-compute-cores", "16",
+                          "--max-compute-runs-per-hour", "20")
+        found = config.load(self.path).api_client(token)
+        self.assertEqual((found.max_compute_runs, found.max_compute_cores, found.max_compute_runs_per_hour),
+                         (4, 16, 20))
+        token = self.mint("ancilla", "--max-compute-cores", "2")  # the others are kept on rotation
+        found = config.load(self.path).api_client(token)
+        self.assertEqual((found.max_compute_runs, found.max_compute_cores, found.max_compute_runs_per_hour),
+                         (4, 2, 20))
+        before = self.path.read_text()
+        for flag in ("--max-compute-runs", "--max-compute-cores", "--max-compute-runs-per-hour"):
+            with self.assertRaises(SystemExit):
+                self.run_cli("ancilla", flag, "0")
+            self.assertEqual(self.path.read_text(), before)
+
+    def test_a_runner_token_is_minted_replaced_and_revoked(self):
+        client_token = self.mint("ancilla", "--contact", "local", "--repo", "yalt/*", "--may-run-compute")
+        out = self.run_cli("--runner", "mlbox")
+        token = out.strip().splitlines()[-1]
+        self.assertTrue(token.startswith(config.RUNNER_TOKEN_PREFIX))
+        self.assertFalse(client_token.startswith(config.RUNNER_TOKEN_PREFIX))
+        raw = self.path.read_text()
+        self.assertNotIn(token, raw)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        data = json.loads(raw)
+        self.assertEqual(data["compute"], {"runners": [{"name": "mlbox", "token_sha256": sha(token)}]})
+        cfg = config.load(self.path)
+        self.assertFalse(cfg.compute.enabled)  # minting a runner does not turn the feature on
+        self.assertIsNone(cfg.compute.runner(token))
+        self.assertIsNone(cfg.api_client(token))
+        data["compute"]["enabled"] = True
+        self.path.write_text(json.dumps(data))
+        cfg = config.load(self.path)
+        self.assertEqual(cfg.compute.runner(token).name, "mlbox")
+        self.assertIsNone(cfg.api_client(token))  # a runner can never submit jobs
+        self.assertIsNone(cfg.compute.runner(client_token))  # nor a client act as a runner
+        replaced = self.run_cli("--runner", "mlbox").strip().splitlines()[-1]
+        cfg = config.load(self.path)
+        self.assertIsNone(cfg.compute.runner(token))
+        self.assertEqual(cfg.compute.runner(replaced).name, "mlbox")
+        self.assertTrue(cfg.compute.enabled)  # the owner's setting is kept
+        self.assertEqual(cfg.api_client(client_token).name, "ancilla")  # clients untouched
+        self.assertIn("revoked", self.run_cli("--runner", "mlbox", "--revoke"))
+        self.assertEqual(config.load(self.path).compute.runners, ())
+        with self.assertRaises(SystemExit):
+            self.run_cli("--runner", "mlbox", "--revoke")
+
+    def test_a_bad_runner_name_or_a_client_name_beside_it_changes_nothing(self):
+        before = self.path.read_text()
+        with self.assertRaises(SystemExit):
+            self.run_cli("--runner", "ML Box")
+        with self.assertRaises(SystemExit), patch("sys.stderr", io.StringIO()):
+            self.run_cli("ancilla", "--runner", "mlbox")
+        self.assertEqual(self.path.read_text(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

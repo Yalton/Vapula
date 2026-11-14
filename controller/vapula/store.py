@@ -117,6 +117,23 @@ class JobLimit(Exception):
         self.open_jobs, self.limit = open_jobs, limit
 
 
+class ComputeDisabled(RuntimeError):
+    """A compute method was called on a Store opened without compute (compute.enabled is false)."""
+
+
+class ComputeLimit(Exception):
+    """An API client is at one of its compute caps. *limit* names it: 'concurrent' or 'hourly'."""
+
+    def __init__(self, limit, count, cap):
+        super().__init__(f"{count} runs, {limit} limit {cap}")
+        self.limit, self.count, self.cap = limit, count, cap
+
+
+# compute_runs.state: a run is live until it finishes, fails or is cancelled.
+COMPUTE_LIVE = ("queued", "running")
+COMPUTE_ENDED = ("finished", "failed", "cancelled")
+COMPUTE_HOUR_SECONDS = 3600
+
 # How often Store.wait looks again with no write seen: a write from another
 # process (another Store on the same file) wakes nobody here.
 WAIT_RECHECK_SECONDS = 5
@@ -220,8 +237,11 @@ class Store:
     def _team_key(api_client, team_id):
         return f"client:{api_client}:{team_id}" if api_client else f"owner:{team_id}"
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, compute=False):
+        """*compute*: config.json's compute.enabled. Only then do the compute tables exist and the
+        compute_* methods work; otherwise the database is exactly as it was before the feature."""
         self.path = Path(path)
+        self.compute = bool(compute)
         self.writes, self.written = 0, threading.Condition()  # Store.wait sleeps on these
         self._pool = _Pool()
         # Close the idle connections when the Store is dropped without close() (tests make many).
@@ -231,6 +251,8 @@ class Store:
         if not self.path.exists():
             os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
         store_schema.ensure_schema(self._connect)
+        if self.compute:
+            store_schema.ensure_compute_schema(self._connect)
 
     def _connect(self):
         """A connection for this caller alone until it closes it: an idle one from
@@ -2261,6 +2283,150 @@ class Store:
         settled = self._rows("SELECT * FROM fleet_pulls WHERE outcome != ''")
         open_count = self._rows("SELECT COUNT(*) AS n FROM fleet_pulls WHERE outcome = ''")[0]["n"]
         return track_record.summarize(settled, open_count)
+
+    # -- compute offload (vap-oq6f; docs/compute-offload.md). Every method refuses unless the Store
+    # was opened with compute=True, since the tables exist only then.
+    def _compute_on(self):
+        if not self.compute:
+            raise ComputeDisabled("compute is not enabled (config.json compute.enabled)")
+
+    @staticmethod
+    def _compute_host(row):
+        row = dict(row)
+        row["labels"] = json.loads(row.pop("labels_json"))
+        row["running_runs"] = json.loads(row.pop("running_runs_json"))
+        row["enabled"] = bool(row["enabled"])
+        return row
+
+    @staticmethod
+    def _compute_run(row):
+        row = dict(row)
+        row["command"] = json.loads(row.pop("command_json"))
+        row["labels"] = json.loads(row.pop("labels_json"))
+        return row
+
+    def compute_register_host(self, name, *, labels, cores, memory_mb, runner_version, data_url,
+                              clock=time.time):
+        """A runner announces its host: a new row, or its facts replaced. Registering counts as a
+        heartbeat. The owner's enabled flag and the first registration time are kept."""
+        self._compute_on()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            at = clock()
+            db.execute("INSERT INTO compute_hosts (name, labels_json, cores, memory_mb, runner_version, data_url, "
+                       "last_heartbeat_at, registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                       "ON CONFLICT (name) DO UPDATE SET labels_json = excluded.labels_json, "
+                       "cores = excluded.cores, memory_mb = excluded.memory_mb, "
+                       "runner_version = excluded.runner_version, data_url = excluded.data_url, "
+                       "last_heartbeat_at = excluded.last_heartbeat_at",
+                       (name, json.dumps(sorted(set(labels))), int(cores), int(memory_mb), runner_version,
+                        data_url, at, at))
+
+    def compute_heartbeat(self, name, *, pressure, running_runs, clock=time.time):
+        """Note a host's heartbeat, CPU pressure and the runs it says it is running. False for a
+        host that never registered."""
+        self._compute_on()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute("UPDATE compute_hosts SET last_heartbeat_at = ?, pressure = ?, "
+                                 "running_runs_json = ? WHERE name = ?",
+                                 (clock(), None if pressure is None else float(pressure),
+                                  json.dumps(list(running_runs)), name)).rowcount
+        return changed == 1
+
+    def compute_set_host_enabled(self, name, enabled):
+        """Take a host out of (or back into) host choice. False for an unknown host."""
+        self._compute_on()
+        with closing(self._connect()) as db, db:
+            changed = db.execute("UPDATE compute_hosts SET enabled = ? WHERE name = ?",
+                                 (int(bool(enabled)), name)).rowcount
+        return changed == 1
+
+    def compute_host(self, name):
+        self._compute_on()
+        rows = self._rows("SELECT * FROM compute_hosts WHERE name = ?", (name,))
+        return self._compute_host(rows[0]) if rows else None
+
+    def compute_hosts(self):
+        self._compute_on()
+        return [self._compute_host(row) for row in self._rows("SELECT * FROM compute_hosts ORDER BY name")]
+
+    def compute_create_run(self, client, command, *, cores, labels=(), repo_hint="", max_concurrent=None,
+                           max_per_hour=None, clock=time.time):
+        """Queue a run for API client *client* and return its id. *command* is the argv.
+
+        Raises ComputeLimit when the client already has *max_concurrent* runs queued or running,
+        or has created *max_per_hour* runs in the last hour. One write transaction holds the
+        counts and the insert, so two concurrent requests cannot both pass a cap."""
+        self._compute_on()
+        command = list(command)
+        if not command or any(not isinstance(part, str) for part in command):
+            raise ValueError("command must be a non-empty list of strings")
+        run_id = f"r-{secrets.token_hex(8)}"
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            at = clock()
+            if max_concurrent is not None:
+                marks = ",".join("?" for _ in COMPUTE_LIVE)
+                live = db.execute(f"SELECT COUNT(*) FROM compute_runs WHERE client = ? AND state IN ({marks})",
+                                  (client, *COMPUTE_LIVE)).fetchone()[0]
+                if live >= max_concurrent:
+                    raise ComputeLimit("concurrent", live, max_concurrent)
+            if max_per_hour is not None:
+                recent = db.execute("SELECT COUNT(*) FROM compute_runs WHERE client = ? AND queued_at > ?",
+                                    (client, at - COMPUTE_HOUR_SECONDS)).fetchone()[0]
+                if recent >= max_per_hour:
+                    raise ComputeLimit("hourly", recent, max_per_hour)
+            db.execute("INSERT INTO compute_runs (id, client, repo_hint, command_json, labels_json, cores, "
+                       "queued_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (run_id, client, repo_hint, json.dumps(command), json.dumps(sorted(set(labels))),
+                        int(cores), at))
+        return run_id
+
+    def compute_start_run(self, run_id, host, *, clock=time.time):
+        """Give a queued run its host and mark it running. False when it is not queued any more."""
+        self._compute_on()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute("UPDATE compute_runs SET host = ?, state = 'running', started_at = ? "
+                                 "WHERE id = ? AND state = 'queued'", (host, clock(), run_id)).rowcount
+        return changed == 1
+
+    def compute_end_run(self, run_id, state, *, exit_status=None, failure_reason="", clock=time.time):
+        """End a live run as finished (with its exit status), failed (with the reason) or cancelled.
+        False when it had already ended: the first result stands."""
+        self._compute_on()
+        if state not in COMPUTE_ENDED:
+            raise ValueError(f"state must be one of {', '.join(COMPUTE_ENDED)}")
+        if state == "finished" and (not isinstance(exit_status, int) or isinstance(exit_status, bool)):
+            raise ValueError("a finished run needs its exit status")
+        marks = ",".join("?" for _ in COMPUTE_LIVE)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute(f"UPDATE compute_runs SET state = ?, finished_at = ?, exit_status = ?, "
+                                 f"failure_reason = ? WHERE id = ? AND state IN ({marks})",
+                                 (state, clock(), exit_status, failure_reason, run_id, *COMPUTE_LIVE)).rowcount
+        return changed == 1
+
+    def compute_run(self, run_id):
+        self._compute_on()
+        rows = self._rows("SELECT * FROM compute_runs WHERE id = ?", (run_id,))
+        return self._compute_run(rows[0]) if rows else None
+
+    def compute_runs(self, *, client=None, states=None, limit=50):
+        """Runs, newest first: one client's with *client*, only those in *states* when given."""
+        self._compute_on()
+        where, args = [], []
+        if client is not None:
+            where.append("client = ?")
+            args.append(client)
+        if states is not None:
+            states = tuple(states)
+            where.append(f"state IN ({','.join('?' for _ in states)})")
+            args.extend(states)
+        sql = ("SELECT * FROM compute_runs" + (" WHERE " + " AND ".join(where) if where else "")
+               + " ORDER BY queued_at DESC, rowid DESC LIMIT ?")
+        return [self._compute_run(row) for row in self._rows(sql, (*args, int(limit)))]
 
     def reviews(self, thread_id):
         rows = self._rows("SELECT * FROM reviews WHERE thread_id = ? ORDER BY id", (thread_id,))
