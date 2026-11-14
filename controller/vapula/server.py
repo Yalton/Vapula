@@ -1456,7 +1456,13 @@ class App(job_api.JobApiRoutes):
 
     def _project_reply(self, row, view=None):
         """*row* as the page shows it: writing says a label write is queued or running; a
-        planned project's chat is its planning thread's state and messages, oldest first."""
+        planned project's chat is its planning thread's state and messages, oldest first.
+
+        With the project's *view*, a project whose every epic is closed reads lifecycle_stage
+        "checking_results" until the owner accepts it (vap-r1nq). Its stored state stays
+        "active": that is the owner's record that it was started and not released, which the
+        release, hand-off and label routes and the epic hold all go by. Nothing is stored for
+        a finished project, so no scan or label write can reopen it."""
         with self._project_guard:
             reply = {**row, "writing": row["id"] in self.project_writes}
         if view is not None and view.get("complete") and not row.get("accepted_at") and row.get("state") == "active":

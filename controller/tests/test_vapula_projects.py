@@ -659,6 +659,29 @@ class StartProjectTests(unittest.TestCase):
                    text(bead("o-1.2", parent="o-1", blocks=["o-1.1"]), "a.py")]
         self.assertEqual(projects.serial_plan(ordered, projects.repo_view(ordered), ["o-1"]), [])
 
+    def test_a_project_is_complete_once_every_one_of_its_epics_is_closed(self):
+        # vap-r1nq: the stored project stays "active" (it still holds its epics); this is the truth.
+        rows = [bead("c-1", kind="epic", status="closed"), bead("c-1.1", parent="c-1", status="closed"),
+                bead("c-2", kind="epic", status="closed"), bead("c-2.1", parent="c-2", status="closed"),
+                bead("c-3", kind="epic"), bead("c-3.1", parent="c-3"),
+                bead("c-3.2", parent="c-3", kind="epic", status="closed"),
+                bead("c-3.2.1", parent="c-3.2", status="closed"),
+                bead("c-4", kind="epic", status="closed"), bead("c-4.1", parent="c-4")]
+        view = projects.repo_view(rows)
+        done = projects.project_view(view, ["c-1", "c-2"])
+        self.assertEqual((done["complete"], done["state"]), (True, "finished"))
+        self.assertFalse(view["complete"])  # the repository has other open work; the project has none
+        part = projects.project_view(view, ["c-1", "c-3"])  # one epic still open
+        self.assertFalse(part["complete"])
+        self.assertNotEqual(part["state"], "finished")
+        nested = projects.project_view(view, ["c-3.2"])  # closed under an epic that is still open
+        self.assertEqual((nested["complete"], nested["state"]), (True, "finished"))
+        left = projects.project_view(view, ["c-4"])  # closed with open work left under it
+        self.assertFalse(left["complete"])
+        self.assertFalse(projects.project_view(view, ["c-9"])["complete"])  # gone is not finished
+        self.assertFalse(projects.project_view(view, [])["complete"])
+        self.assertFalse(projects.project_view(projects.repo_view(self.ROWS), ["w-2"])["complete"])
+
     def test_a_cancel_takes_off_only_what_vapula_wrote_and_is_still_there(self):
         ours = {"w-1": {"replace": None, "agent": True, "usage": "usage:past-gate"}}
         result, writes = self.apply({"w-1": ["agent:claude", "usage:past-gate", "size:l"]}, marks=ours, remove=True)

@@ -747,18 +747,23 @@ def hold_beads(database, bead_ids):
 def project_view(view, epics):
     """*view* (repo_view) narrowed to a project's *epics*, its run state summed again.
     missing: project epics that are no lane now (closed with nothing open under them, or gone).
-    A project whose every epic finished reads "finished", not "empty" (vap-kik1)."""
+    A project whose every epic finished reads "finished", not "empty" (vap-kik1).
+    complete: the project has epics, each is closed and none has open work left under it
+    (vap-r1nq). The stored project still says "active" then, which only means it was not
+    released; this is what says its work is done.
+    """
     lanes = [epic for epic in view["epics"] if epic["id"] in epics]
     ids = {epic["id"] for epic in lanes}
     beads = [item for item in view["beads"] if item["epic"] in ids]
     states = {epic["state"] for epic in lanes}
-    done = {epic["id"] for epic in view.get("finished", ())}
-    if not lanes and epics and all(epic in done for epic in epics):
+    closed = {item["id"] for item in (*view["beads"], *view.get("finished_beads", ())) if item["status"] == "closed"}
+    complete = bool(epics) and not lanes and all(epic in closed for epic in epics)
+    if complete:
         states = {"finished"}
     waits = sorted(epic["usage_wait_until"] for epic in lanes if epic["state"] == "usage-wait")
     return {"state": next((state for state in RUN_STATES if state in states), "empty"),
             "usage_wait_until": waits[0] if "running" not in states and waits else None,
-            "epics": lanes, "beads": beads,
+            "epics": lanes, "beads": beads, "complete": complete,
             "agents": sorted({agent for epic in lanes for agent in epic["agents"]}),
             "needs_owner": [item for item in view["needs_owner"] if item["epic"] in ids],
             "assumptions": [item for item in view["assumptions"] if item["epic"] in ids],

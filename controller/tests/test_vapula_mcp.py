@@ -598,6 +598,10 @@ class McpTests(unittest.TestCase):
         self.assertEqual((status, json.loads(raw)), (400, {"error": "archived must be true or false"}))
 
 
+def by_id_stage(rows):
+    return {row["id"]: row["lifecycle_stage"] for row in rows}
+
+
 class ProjectMcpTests(unittest.TestCase):
     """handoff_project and project_status (vap-uxa7): the Projects page's start and view, on the
     job MCP, for a token granted may_hand_off_projects."""
@@ -858,6 +862,62 @@ class ProjectMcpTests(unittest.TestCase):
         self.assertEqual(lexer["state"], "usage-wait")
         self.assertEqual(lexer["usage_wait_until"], "2026-11-12T18:00:00+00:00")
         self.assertEqual(lexer["usage_wait_provider"], "claude")
+
+    def close(self, *bead_ids):
+        self.ROWS = [{**row, "status": "closed"} if row["id"] in bead_ids else row for row in self.ROWS]
+        self.app.project_beads.forget("watch")
+
+    def test_status_says_a_project_is_finished_once_all_its_epics_are_closed(self):
+        # vap-r1nq: tally2 read run "finished", complete true, and its project only state "active".
+        self.ROWS = [{"id": "w-1", "title": "Parser", "status": "open", "issue_type": "epic"},
+                     {"id": "w-1.1", "title": "Lexer", "status": "closed", "issue_type": "task", "parent": "w-1"},
+                     {"id": "w-2", "title": "Docs", "status": "open", "issue_type": "epic"},
+                     {"id": "w-2.1", "title": "Guide", "status": "open", "issue_type": "task", "parent": "w-2"},
+                     {"id": "w-5", "title": "Later", "status": "open", "issue_type": "epic"},
+                     {"id": "w-5.1", "title": "More", "status": "open", "issue_type": "task", "parent": "w-5"}]
+        self.labels = {row["id"]: [] for row in self.ROWS}
+        self.tool("handoff_project", repo="o/r", epics=["w-1", "w-2"], agent="claude", confirm=True)
+        while self.queued:
+            self.queued.pop(0)()
+        status = lambda: self.tool("project_status", repo="o/r")["structuredContent"]
+
+        self.close("w-1")  # one epic of the project is still open
+        [mine] = status()["projects"]
+        self.assertEqual((mine["state"], mine["complete"], mine["lifecycle_stage"]), ("active", False, "working"))
+        self.assertNotEqual(mine["run"], "finished")
+
+        self.close("w-2", "w-2.1")
+        data = status()
+        self.assertFalse(data["complete"])  # the repository still has w-5; the project is done
+        [mine] = data["projects"]
+        self.assertEqual((mine["run"], mine["complete"], mine["lifecycle_stage"]),
+                         ("finished", True, "checking_results"))
+        self.assertEqual(mine["state"], "active")  # the owner's record: it is not released
+        [listed] = self.tool("list_projects", repo="o/r")["structuredContent"]["projects"]
+        self.assertEqual((listed["state"], listed["lifecycle_stage"]), ("active", "checking_results"))
+
+        # Reading it changes nothing: no label write is queued and the record is as it was.
+        writes = list(self.writes)
+        self.assertEqual(status()["projects"], data["projects"])
+        self.assertEqual((self.queued, self.writes), ([], writes))
+        self.assertEqual(self.store.projects("o/r")[0]["labels"], "applied")
+
+        # New epics of the same repository are handed off as before, beside the finished project.
+        again = self.tool("handoff_project", repo="o/r", epics=["w-5"], agent="claude", confirm=True)
+        self.assertFalse(again["isError"], again)
+        by_epics = {tuple(p["epics"]): p for p in status()["projects"]}
+        self.assertEqual((by_epics[("w-5",)]["complete"], by_epics[("w-5",)]["lifecycle_stage"]), (False, "working"))
+        self.assertTrue(by_epics[("w-1", "w-2")]["complete"])
+
+        accepted = self.tool("accept_project", project_id=mine["id"], note="checked")["structuredContent"]["project"]
+        self.assertEqual(accepted["lifecycle_stage"], "accepted")
+        self.assertEqual(by_id_stage(status()["projects"])[mine["id"]], "accepted")
+
+    def test_status_reports_no_progress_for_a_project_whose_beads_cannot_be_read(self):
+        self.tool("handoff_project", repo="o/r", epics=["w-1"], agent="claude", confirm=True)
+        with patch.object(self.app, "_project_run", return_value=("unavailable", None)):
+            [mine] = self.tool("project_status", repo="o/r")["structuredContent"]["projects"]
+        self.assertEqual((mine["run"], mine["complete"], mine["lifecycle_stage"]), (None, False, "working"))
 
     def test_save_list_and_accept_project_idea_without_repo(self):
         names = {tool["name"] for tool in self.rpc("tools/list")["result"]["tools"]}
