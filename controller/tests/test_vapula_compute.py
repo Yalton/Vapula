@@ -245,6 +245,32 @@ class ComputeSchemaTests(unittest.TestCase):
         self.assertIn("later_json", {row[1] for row in db.execute("PRAGMA table_info(compute_hosts)")})
 
 
+    def test_tables_from_before_the_runners_limits_gain_them_and_old_rows_have_none(self):
+        """vap-oq6f.34: a host and a run recorded before the columns existed read as no limit said."""
+        from vapula import store_schema
+        earlier = {"compute_hosts": {"disk_json": "TEXT NOT NULL DEFAULT '{}'"},
+                   "compute_runs": {"queue_until": "REAL", "pinned_host": "TEXT NOT NULL DEFAULT ''",
+                                    "stop_requested_at": "REAL", "timings_json": "TEXT NOT NULL DEFAULT '{}'"}}
+        with patch("vapula.store_schema.COMPUTE_MIGRATIONS", earlier):
+            Store(self.path, compute=True).close()
+        db = sqlite3.connect(self.path)
+        self.addCleanup(db.close)
+        self.assertNotIn("max_runs", {row[1] for row in db.execute("PRAGMA table_info(compute_hosts)")})
+        with db:
+            db.execute("INSERT INTO compute_hosts (name, cores, registered_at) VALUES ('oldbox', 8, 1.0)")
+            db.execute("INSERT INTO compute_runs (id, client, command_json, cores, queued_at) "
+                       "VALUES ('r-old', 'ancilla', '[\"x\"]', 4, 1.0)")
+        for _ in range(2):      # and opening it again changes nothing
+            store = Store(self.path, compute=True)
+            self.addCleanup(store.close)
+            host, run = store.compute_host("oldbox"), store.compute_run("r-old")
+            self.assertEqual((host["cores"], host["max_runs"], host["max_run_cpus"], host["max_run_memory_bytes"]),
+                             (8, None, None, None))
+            self.assertEqual((run["cores"], run["cpus"], run["memory_bytes"]), (4, None, None))
+        for table, columns in store_schema.COMPUTE_MIGRATIONS.items():
+            self.assertLessEqual(set(columns), {row[1] for row in db.execute(f"PRAGMA table_info({table})")})
+
+
 class ComputeStoreTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -266,7 +292,8 @@ class ComputeStoreTests(unittest.TestCase):
         self.assertEqual(host, {"name": "mlbox", "labels": ["dotnet8", "gpu"], "cores": 16, "memory_mb": 64000,
                                 "runner_version": "0.1", "data_url": "http://mlbox:8810",
                                 "last_heartbeat_at": 1000.0, "pressure": None, "running_runs": [],
-                                "enabled": True, "registered_at": 1000.0, "disk": {}})
+                                "enabled": True, "registered_at": 1000.0, "disk": {},
+                                "max_runs": None, "max_run_cpus": None, "max_run_memory_bytes": None})
         self.clock.at = 1010.0
         self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=12.5, running_runs=["r-1"],
                                                      disk={"warm_bytes": 7}, clock=self.clock))
@@ -287,6 +314,14 @@ class ComputeStoreTests(unittest.TestCase):
                          (12, ["dotnet8"], "0.2", False, 1000.0, 1020.0))
         self.register("mediahost")
         self.assertEqual([h["name"] for h in self.store.compute_hosts()], ["mediahost", "mlbox"])
+        # What the runner takes is kept as it says it, and forgotten when it registers without.
+        self.register(max_runs=2, max_run_cpus=2.5, max_run_memory_bytes=8 << 30)
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["cores"], host["max_runs"], host["max_run_cpus"], host["max_run_memory_bytes"]),
+                         (16, 2, 2.5, 8 << 30))
+        self.register()
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["max_runs"], host["max_run_cpus"], host["max_run_memory_bytes"]), (None, None, None))
 
     def test_a_run_is_recorded_from_queue_to_exit_status(self):
         run_id = self.store.compute_create_run("ancilla", ["dotnet", "test"], cores=8, labels=["dotnet8"],
@@ -295,7 +330,11 @@ class ComputeStoreTests(unittest.TestCase):
             "id": run_id, "client": "ancilla", "repo_hint": "yalt/sundering", "command": ["dotnet", "test"],
             "labels": ["dotnet8"], "cores": 8, "host": "", "state": "queued", "queued_at": 1000.0,
             "started_at": None, "finished_at": None, "exit_status": None, "failure_reason": "",
-            "queue_until": None, "pinned_host": "", "stop_requested_at": None, "timings": {}})
+            "queue_until": None, "pinned_host": "", "stop_requested_at": None, "timings": {},
+            "cpus": None, "memory_bytes": None})
+        sized = self.store.compute_run(self.store.compute_create_run(
+            "ancilla", ["x"], cores=3, cpus=2.5, memory_bytes=4 << 30, clock=self.clock))
+        self.assertEqual((sized["cores"], sized["cpus"], sized["memory_bytes"]), (3, 2.5, 4 << 30))
         self.assertRegex(run_id, r"\Ar-[0-9a-f]{32}\Z")  # 128 random bits, in the runner's run-id alphabet
         self.assertFalse(self.store.compute_request_stop(run_id, clock=self.clock))  # not running yet
         self.clock.at = 1005.0

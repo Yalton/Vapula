@@ -428,10 +428,17 @@ CREATE INDEX IF NOT EXISTS compute_runs_state ON compute_runs (state, queued_at)
 # no deadline); pinned_host, the one host its client asked for ('' any); stop_requested_at, when
 # its client asked for a running run to be stopped (the runner is told on its next heartbeat);
 # timings_json, the timings its runner reported with the result.
+# What a runner takes (vap-oq6f.34), each NULL when its runner did not say (an older runner) and
+# then no limit to the router. compute_hosts: max_runs, the runs it holds at once; max_run_cpus and
+# max_run_memory_bytes, the most one run may ask for. compute_hosts.cores stays what it was: the
+# cores the host gives the pool over all its runs. compute_runs: cpus, the request's cpus as
+# asked (cores is that rounded up); memory_bytes, its memory when the request names one.
 COMPUTE_MIGRATIONS = {
-    "compute_hosts": {"disk_json": "TEXT NOT NULL DEFAULT '{}'"},
+    "compute_hosts": {"disk_json": "TEXT NOT NULL DEFAULT '{}'", "max_runs": "INTEGER", "max_run_cpus": "REAL",
+                      "max_run_memory_bytes": "INTEGER"},
     "compute_runs": {"queue_until": "REAL", "pinned_host": "TEXT NOT NULL DEFAULT ''",
-                     "stop_requested_at": "REAL", "timings_json": "TEXT NOT NULL DEFAULT '{}'"},
+                     "stop_requested_at": "REAL", "timings_json": "TEXT NOT NULL DEFAULT '{}'",
+                     "cpus": "REAL", "memory_bytes": "INTEGER"},
 }
 
 

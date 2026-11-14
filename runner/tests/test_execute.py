@@ -53,6 +53,7 @@ elif args[0] == "start":
     sys.stderr.write("err\n"); sys.stderr.flush()
     status = 137
     if mode.startswith("exit:"):
+        time.sleep(float(os.environ.get("FAKE_DOCKER_SECONDS", "0")))     # how long the command takes
         status = int(mode[5:])
     else:
         while not (state / ("killed-" + name)).exists():

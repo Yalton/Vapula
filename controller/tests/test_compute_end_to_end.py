@@ -45,6 +45,9 @@ from test_vapula_run import IMAGE, ClientCase, _docker, _fake_docker_source, _im
 API_TOKEN = "vap_end-to-end-job-token-never-printed"
 RUNNER_TOKEN = "vaprun_end-to-end-runner-token-never-printed"
 TICKET_SECRET = "e" * 64
+OTHER_RUNNER_TOKEN = "vaprun_end-to-end-second-runner-never-printed"
+OTHER_TICKET_SECRET = "f" * 64
+RUNNERS = {"testbox": (RUNNER_TOKEN, TICKET_SECRET), "otherbox": (OTHER_RUNNER_TOKEN, OTHER_TICKET_SECRET)}
 BASE = "/api/v1/compute"
 
 
@@ -55,11 +58,11 @@ class EndToEnd(ClientCase):
         no_broker.start()
         self.addCleanup(no_broker.stop)
         caller = dataclasses.replace(client("laptop", API_TOKEN, may_run_compute=True),
-                                     max_compute_runs=2, max_compute_cores=8, max_compute_runs_per_hour=50)
+                                     max_compute_runs=4, max_compute_cores=8, max_compute_runs_per_hour=50)
         cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), config.hash_password("pw"), 2,
                      api_clients=(caller,),
-                     compute=ComputeConfig(True, (ComputeRunner("testbox", sha(RUNNER_TOKEN), TICKET_SECRET),),
-                                           (IMAGE,)))
+                     compute=ComputeConfig(True, tuple(ComputeRunner(name, sha(token), secret)
+                                                       for name, (token, secret) in RUNNERS.items()), (IMAGE,)))
         engine = MagicMock()
         engine.running_count.return_value = 0
         self.app = server.App(cfg, Store(self.tmp / "m.db", compute=True), engine, wake=threading.Event(),
@@ -74,7 +77,7 @@ class EndToEnd(ClientCase):
         self.configure(ready[0].server_address[1], token=API_TOKEN)
 
     def check_nothing_secret(self, shown):
-        for secret in (API_TOKEN, RUNNER_TOKEN, TICKET_SECRET):
+        for secret in (API_TOKEN, RUNNER_TOKEN, TICKET_SECRET, OTHER_RUNNER_TOKEN, OTHER_TICKET_SECRET):
             self.assertNotIn(secret.encode(), shown)
 
     def router(self, path):
@@ -91,12 +94,15 @@ class EndToEnd(ClientCase):
             self.assertLess(time.monotonic(), deadline, f"{what} did not happen")
             time.sleep(0.05)
 
-    def start_runner(self, docker):
-        """The data port and its control loop, configured as a pool host's runner is."""
-        settings = runner_server.Config(
-            host="127.0.0.1", port=0, work_root=str(self.tmp / "work"), ticket_secret=TICKET_SECRET,
+    def start_runner(self, docker, name="testbox", **changes):
+        """The data port and its control loop, configured as pool host *name*'s runner is."""
+        token, secret = RUNNERS[name]
+        values = dict(
+            host="127.0.0.1", port=0, work_root=str(self.tmp / f"work-{name}"), ticket_secret=secret,
             images=[IMAGE], default_image=IMAGE, max_cpus=4, default_cpus=1, default_memory="512m",
-            controller_url=self.url, runner_token=RUNNER_TOKEN, labels=["python", "linux"], controller_timeout=5)
+            controller_url=self.url, runner_token=token, labels=["python", "linux"], controller_timeout=5)
+        values.update(changes)
+        settings = runner_server.Config(**values)
         port = runner_server.DataServer(settings, docker=docker)
         thread = threading.Thread(target=port.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
@@ -111,22 +117,26 @@ class EndToEnd(ClientCase):
             loop.close()
 
         self.addCleanup(stop)
-        host = self.until(lambda: [host for host in self.router("/pool")["hosts"] if host["live"]],
-                          "the runner's registration")[0]
-        self.assertEqual((host["name"], host["labels"], host["cores"], host["free_cores"]),
-                         ("testbox", ["linux", "python"], 4, 4))
+        host = self.until(lambda: [host for host in self.router("/pool")["hosts"]
+                                   if host["live"] and host["name"] == name], "the runner's registration")[0]
+        # The cores it gives the pool, and what its runner takes: runs at once, and the size of one.
+        self.assertEqual((host["labels"], host["cores"], host["free_cores"], host["max_runs"], host["max_run_cpus"],
+                          host["max_run_memory_bytes"]),
+                         (["linux", "python"], settings.pool_cores, settings.pool_cores, settings.max_runs,
+                          settings.cpu_limit, 8 << 30))
         return port, loop
 
     def recorded(self, run_id, state):
         return self.until(lambda: (lambda run: run if run["state"] == state else None)(self.router(f"/runs/{run_id}")),
                           f"run {run_id} becoming {state} on the router")
 
-    def fake_docker(self, mode):
+    def fake_docker(self, mode, seconds=0):
         state = self.tmp / "docker-state"
         state.mkdir(exist_ok=True)
         script = self.tmp / "fake_docker.py"
         script.write_text(_fake_docker_source())
-        env = patch.dict(os.environ, {"FAKE_DOCKER_STATE": str(state), "FAKE_DOCKER_MODE": mode})
+        env = patch.dict(os.environ, {"FAKE_DOCKER_STATE": str(state), "FAKE_DOCKER_MODE": mode,
+                                      "FAKE_DOCKER_SECONDS": str(seconds)})
         env.start()
         self.addCleanup(env.stop)
         return [sys.executable, str(script)]
@@ -146,9 +156,60 @@ class EndToEnd(ClientCase):
         self.until(lambda: not loop.unreported() and self.router("/pool")["hosts"][0]["free_cores"] == 4,
                    "the run's cores being free again")
         # No host carries the label: the router says so within the wait, and the runner hears nothing.
-        done = self.run_cli("--requires", "gpu", "--wait", "0", "--", "true")
-        self.assertEqual((done.returncode, done.stderr), (75, b"vapula run: no host free within 0 seconds\n"))
+        # No host carries the label: the router says so at once, whatever the wait, and the runner
+        # hears nothing. The same for more cpus than the runner allows one run (max_cpus 4).
+        began = time.monotonic()
+        done = self.run_cli("--requires", "gpu", "--wait", "600", "--", "true")
+        self.assertEqual((done.returncode, done.stderr), (75, b"vapula run: no pool host can take this run: no "
+                                                              b"enabled pool host has the labels gpu\n"))
+        done = self.run_cli("--requires", "python", "--cpus", "5", "--wait", "600", "--", "true")
+        self.assertEqual(done.returncode, 75)
+        self.assertIn(b"vapula run: no pool host can take this run: no enabled pool host with those labels takes a "
+                      b"run of this size", done.stderr)
+        self.assertLess(time.monotonic() - began, 60)
         self.assertEqual(len(port.service._records), 1)
+
+    def test_two_runners_of_one_run_each_take_two_runs_and_the_third_waits_and_is_told_no_host(self):
+        """vap-oq6f.34. Each host has cores to spare and a runner that holds one run. The router
+        counts the runs, so no run is sent to a runner that would answer 503."""
+        docker = self.fake_docker("hang")
+        ports = {name: self.start_runner(docker, name, max_runs=1, pool_cpus=8)[0] for name in RUNNERS}
+
+        def executing():
+            return {name: record for name, port in ports.items() for record in port.service._records.values()
+                    if record.executed_at is not None}
+
+        first = self.start_cli("--requires", "python", "--cpus", "1", "--", "sleep", "600")
+        self.until(lambda: len(executing()) == 1, "the first run starting")
+        second = self.start_cli("--requires", "python", "--cpus", "1", "--", "sleep", "600")
+        records = self.until(lambda: len(executing()) == 2 and executing(), "the second run starting on the other host")
+        pool = {host["name"]: (host["running"], host["max_runs"], host["free_cores"])
+                for host in self.router("/pool")["hosts"]}
+        self.assertEqual(pool, {"testbox": (1, 1, 7), "otherbox": (1, 1, 7)})
+        # Seven cores free on each host, and no run slot: the third queues, and its wait ends.
+        began = time.monotonic()
+        done = self.run_cli("--requires", "python", "--cpus", "1", "--wait", "4", "--", "true")
+        self.assertEqual((done.returncode, done.stdout), (75, b""), done.stderr)
+        self.assertEqual(done.stderr, b"vapula run: waiting for a free host, up to 4 seconds (1 run queued, this one "
+                                      b"among them)\nvapula run: no host free within 4 seconds\n")
+        self.assertGreaterEqual(time.monotonic() - began, 4)
+        third = self.router("/runs")["runs"][0]
+        self.assertEqual((third["state"], third["failure_reason"], third["host"]), ("failed", "no host free", ""))
+        self.assertGreaterEqual(third["finished_at"] - third["queued_at"], 3.9)
+        # It reached neither runner: each still has its one run and was asked for nothing else.
+        self.assertEqual({name: len(port.service._records) for name, port in ports.items()},
+                         {"testbox": 1, "otherbox": 1})
+        self.assertEqual({self.router(f"/runs/{record.run_id}")["host"] for record in records.values()},
+                         set(RUNNERS))
+        for process in (first, second):
+            process.send_signal(signal.SIGINT)
+        for process in (first, second):
+            self.assertEqual(process.wait(15), 130)
+        for record in records.values():
+            self.assertTrue(record.done.wait(30), "the run did not end on its runner")
+            self.recorded(record.run_id, "cancelled")
+        self.until(lambda: all(host["running"] == 0 for host in self.router("/pool")["hosts"]),
+                   "both run slots being free again")
 
     def test_ctrl_c_ends_the_run_on_the_runner_and_on_the_router(self):
         port, loop = self.start_runner(self.fake_docker("hang"))
@@ -166,6 +227,60 @@ class EndToEnd(ClientCase):
         run = self.recorded(record.run_id, "cancelled")
         self.assertEqual(run["host"], "testbox")
         self.until(lambda: self.router("/pool")["hosts"][0]["free_cores"] == 4, "the run's cores being free again")
+
+    def short_tickets(self, seconds):
+        """Tickets that last *seconds*, not five minutes, and every fresh one the router then signs."""
+        router = self.app.compute_router
+        router.ticket_lifetime = seconds
+        signed, reissue = [], router.reissue
+
+        def noted(caller, run_id):
+            answer = reissue(caller, run_id)
+            signed.append((run_id, time.time(), answer["ticket_expires"]))
+            return answer
+
+        router.reissue = noted
+        return signed
+
+    def test_a_run_that_outlives_its_ticket_has_its_outputs_fetched_with_a_fresh_one(self):
+        signed = self.short_tickets(4)
+        port, loop = self.start_runner(self.fake_docker("exit:0", seconds=5))
+        self.write(".vapula/run.toml", 'requires = ["python"]\ncpus = 1\n[outputs]\npaths = ["sub/**"]\n')
+        process = self.start_cli("--", "make")
+        record = self.until(lambda: [record for record in port.service._records.values()
+                                     if record.executed_at is not None], "the run starting")[0]
+        began = time.time()
+        # The stand-in runs nothing, so the output is the snapshot's own file: changed here
+        # meanwhile, it reads as it was sent once the outputs have been copied back.
+        self.write("sub/run.sh", "changed while the run went on\n")
+        self.assertEqual(process.wait(40), 0)
+        self.assertEqual((process.stderr.read(), sorted(process.stdout.read().split())), (b"", [b"err", b"out"]))
+        self.assertEqual((self.repo / "sub" / "run.sh").read_text(), "echo run\n")
+        # One fresh ticket, asked for when the first was over, and the runner took it.
+        (run_id, at, expires), = signed
+        self.assertEqual(run_id, record.run_id)
+        first_expired = int(self.app.store.compute_run(run_id)["started_at"]) + 4
+        self.assertGreaterEqual(at, first_expired - 2)       # the client's margin
+        self.assertGreaterEqual(time.time(), first_expired)
+        self.assertGreater(at - began, 3)
+        self.assertEqual(expires - int(at), 4)
+        self.assertIsNone(record.outputs.path)               # fetched whole, so the runner let them go
+        run = self.recorded(run_id, "finished")
+        self.assertEqual((run["exit_status"], run["host"]), (0, "testbox"))
+
+    @unittest.skipUnless(_image_present(), f"run image {IMAGE} is not present locally")
+    def test_a_real_container_that_outlives_its_ticket_has_its_outputs_fetched(self):
+        before = _docker("ps", "--all", "--quiet", "--filter", "label=vapula.runner=1").split()
+        signed = self.short_tickets(4)
+        port, loop = self.start_runner(runner_execute.DOCKER)
+        self.write(".vapula/run.toml", f'image = "{IMAGE}"\nrequires = ["python"]\ncpus = 1\ntimeout = 60\n'
+                                       'network = "none"\n[outputs]\npaths = ["out/**"]\n')
+        done = self.run_cli("--", "sh", "-c", "sleep 6; mkdir out; echo result > out/r.txt", timeout=120)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
+        self.assertEqual((self.repo / "out" / "r.txt").read_text(), "result\n")
+        self.assertEqual(len(signed), 1)
+        self.recorded(signed[0][0], "finished")
+        self.assertEqual(_docker("ps", "--all", "--quiet", "--filter", "label=vapula.runner=1").split(), before)
 
     @unittest.skipUnless(_image_present(), f"run image {IMAGE} is not present locally")
     def test_the_same_with_a_real_container(self):

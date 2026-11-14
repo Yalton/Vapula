@@ -2308,21 +2308,30 @@ class Store:
         return row
 
     def compute_register_host(self, name, *, labels, cores, memory_mb, runner_version, data_url,
-                              clock=time.time):
+                              max_runs=None, max_run_cpus=None, max_run_memory_bytes=None, clock=time.time):
         """A runner announces its host: a new row, or its facts replaced. Registering counts as a
-        heartbeat. The owner's enabled flag and the first registration time are kept."""
+        heartbeat. The owner's enabled flag and the first registration time are kept.
+
+        *cores* is what the host gives the pool over all its runs. *max_runs*, *max_run_cpus* and
+        *max_run_memory_bytes* are the runs it holds at once and the most one run may ask for;
+        None (a runner that does not say) is stored as no limit, also over an earlier value."""
         self._compute_on()
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             at = clock()
             db.execute("INSERT INTO compute_hosts (name, labels_json, cores, memory_mb, runner_version, data_url, "
-                       "last_heartbeat_at, registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                       "max_runs, max_run_cpus, max_run_memory_bytes, last_heartbeat_at, registered_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                        "ON CONFLICT (name) DO UPDATE SET labels_json = excluded.labels_json, "
                        "cores = excluded.cores, memory_mb = excluded.memory_mb, "
                        "runner_version = excluded.runner_version, data_url = excluded.data_url, "
+                       "max_runs = excluded.max_runs, max_run_cpus = excluded.max_run_cpus, "
+                       "max_run_memory_bytes = excluded.max_run_memory_bytes, "
                        "last_heartbeat_at = excluded.last_heartbeat_at",
                        (name, json.dumps(sorted(set(labels))), int(cores), int(memory_mb), runner_version,
-                        data_url, at, at))
+                        data_url, None if max_runs is None else int(max_runs),
+                        None if max_run_cpus is None else float(max_run_cpus),
+                        None if max_run_memory_bytes is None else int(max_run_memory_bytes), at, at))
 
     def compute_heartbeat(self, name, *, pressure, running_runs, disk=None, clock=time.time):
         """Note a host's heartbeat, CPU pressure and the runs it says it is running, and its warm
@@ -2355,10 +2364,13 @@ class Store:
         return [self._compute_host(row) for row in self._rows("SELECT * FROM compute_hosts ORDER BY name")]
 
     def compute_create_run(self, client, command, *, cores, labels=(), repo_hint="", max_concurrent=None,
-                           max_per_hour=None, queue_until=None, pinned_host="", clock=time.time):
+                           max_per_hour=None, queue_until=None, pinned_host="", cpus=None, memory_bytes=None,
+                           clock=time.time):
         """Queue a run for API client *client* and return its id. *command* is the argv.
         *queue_until*: when it stops waiting for a host (None: no deadline). *pinned_host*: the
-        one host it may run on ('' any). The id is 128 random bits, in the runner's run-id alphabet.
+        one host it may run on ('' any). *cpus*: the cpus as asked, of which *cores* is the whole
+        number counted (None: the same). *memory_bytes*: the memory asked for, when the request
+        names one. The id is 128 random bits, in the runner's run-id alphabet.
 
         Raises ComputeLimit when the client already has *max_concurrent* runs queued or running,
         or has created *max_per_hour* runs in the last hour. One write transaction holds the
@@ -2383,9 +2395,11 @@ class Store:
                 if recent >= max_per_hour:
                     raise ComputeLimit("hourly", recent, max_per_hour)
             db.execute("INSERT INTO compute_runs (id, client, repo_hint, command_json, labels_json, cores, "
-                       "queued_at, queue_until, pinned_host) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       "queued_at, queue_until, pinned_host, cpus, memory_bytes) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (run_id, client, repo_hint, json.dumps(command), json.dumps(sorted(set(labels))),
-                        int(cores), at, queue_until, pinned_host))
+                        int(cores), at, queue_until, pinned_host, None if cpus is None else float(cpus),
+                        None if memory_bytes is None else int(memory_bytes)))
         return run_id
 
     def compute_start_run(self, run_id, host, *, clock=time.time):

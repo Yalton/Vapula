@@ -39,7 +39,7 @@ MLBOX_SECRET, MEDIABOX_SECRET = "5" * 64, "6" * 64
 IMAGE = "gitea.example/fleet/run-python:latest"
 BASE = "/api/v1/compute"
 CLIENT_ROUTES = (("POST", "/runs"), ("GET", "/runs"), ("GET", "/runs/r-1"), ("POST", "/runs/r-1/stop"),
-                 ("GET", "/pool"))
+                 ("POST", "/runs/r-1/ticket"), ("GET", "/pool"))
 RUNNER_ROUTES = (("POST", "/hosts/register"), ("POST", "/hosts/heartbeat"), ("POST", "/runs/r-1/result"))
 
 
@@ -311,6 +311,9 @@ class RegistrationTests(RouterCase):
         for bad in ([], None, {**good, "extra": 1}, {**good, "labels": "python"}, {**good, "labels": ["Py"]},
                     {**good, "cores": 0}, {**good, "cores": True}, {**good, "cores": 1.5},
                     {**good, "memory_mb": -1}, {**good, "version": "x" * 65}, {**good, "version": "a\nb"},
+                    {**good, "max_runs": 0}, {**good, "max_runs": 1.5}, {**good, "max_runs": True},
+                    {**good, "max_run_cpus": 0}, {**good, "max_run_cpus": "4"}, {**good, "max_run_cpus": float("inf")},
+                    {**good, "max_run_memory_bytes": 0}, {**good, "max_run_memory_bytes": "8g"},
                     {key: value for key, value in good.items() if key != "cores"}):
             with self.subTest(bad=bad):
                 self.assertEqual(self.call("POST", "/hosts/register", bad, token=MLBOX_TOKEN)[0], 400)
@@ -440,6 +443,188 @@ class HostChoiceTests(RouterCase):
         self.assertEqual(pool, {"mediahost": True, "mlbox": False})
 
 
+class RunnerLimitTests(RouterCase):
+    """vap-oq6f.34: the runner says how many runs it holds and how large one may be, and a run is
+    sent only where it will be taken."""
+
+    LIMITS = {"max_runs": 1, "max_run_cpus": 4, "max_run_memory_bytes": 8 << 30}
+
+    def host(self, name, **facts):
+        return {"name": name, "enabled": True, "last_heartbeat_at": self.clock(), "labels": ["python"],
+                "cores": 16, "pressure": 1.0, **facts}
+
+    def choose(self, hosts, cores=4, **more):
+        free = more.pop("free", None) or {host["name"]: host["cores"] for host in hosts}
+        chosen = compute.choose_host(hosts, free, cores=cores, now=self.clock(), **more)
+        return chosen and chosen["name"]
+
+    def test_a_host_with_no_run_slot_left_is_not_chosen(self):
+        hosts = [self.host("a", pressure=0.0), self.host("b")]
+        self.assertEqual(self.choose(hosts, slots={"a": 0, "b": 1}), "b")
+        self.assertEqual(self.choose(hosts, slots={"a": 0}), "b")             # b's runner said no limit
+        self.assertEqual(self.choose(hosts, slots={"a": 1, "b": 0}), "a")
+        self.assertIsNone(self.choose(hosts, slots={"a": 0, "b": -1}))
+        self.assertEqual(self.choose(hosts), "a")
+
+    def test_a_host_whose_limit_for_one_run_is_below_the_request_is_not_chosen(self):
+        hosts = [self.host("a", pressure=0.0, max_run_cpus=2.5, max_run_memory_bytes=4 << 30),
+                 self.host("b", max_run_cpus=8, max_run_memory_bytes=None)]
+        self.assertEqual(self.choose(hosts, cores=3, cpus=2.5), "a")          # the cpus as asked, not rounded up
+        self.assertEqual(self.choose(hosts, cores=3, cpus=2.6), "b")
+        self.assertEqual(self.choose(hosts, cores=3), "b")                    # an old row: its cores stand in
+        self.assertEqual(self.choose(hosts, cores=2, cpus=2, memory=4 << 30), "a")
+        self.assertEqual(self.choose(hosts, cores=2, cpus=2, memory=(4 << 30) + 1), "b")
+        self.assertIsNone(self.choose(hosts, cores=9, cpus=9))
+        self.assertIsNone(self.choose(hosts[:1], cores=2, cpus=2, memory=5 << 30))
+        # More cores than the host gives the pool can never be free there.
+        self.assertFalse(compute.takes(self.host("c", cores=4), cores=5))
+        self.assertTrue(compute.takes(self.host("c", cores=4), cores=4, cpus=3.5, memory=1 << 40))
+
+    def test_a_runner_registers_what_it_takes_and_one_that_does_not_is_treated_as_before(self):
+        self.register(**self.LIMITS)
+        self.register(MEDIABOX_TOKEN)                                         # an older runner: cores only
+        rows = {host["name"]: host for host in self.store.compute_hosts()}
+        self.assertEqual([(rows[name]["cores"], rows[name]["max_runs"], rows[name]["max_run_cpus"],
+                           rows[name]["max_run_memory_bytes"]) for name in ("mlbox", "mediahost")],
+                         [(16, 1, 4.0, 8 << 30), (16, None, None, None)])
+        self.beat(pressure=0.0)
+        self.beat(MEDIABOX_TOKEN, pressure=50.0)
+        self.app.cfg = self.cfg = self.make_config(max_compute_runs=10)
+        self.assertEqual(self.start()["host"], "mlbox")
+        # The older runner is held to its cores alone: four runs of four cores, then none.
+        self.assertEqual([self.start()["host"] for _ in range(4)], ["mediahost"] * 4)
+        self.assertEqual(self.submit()[0], 503)
+        pool = {host["name"]: host for host in self.call("GET", "/pool")[1]["hosts"]}
+        self.assertEqual([(pool[name]["running"], pool[name]["max_runs"], pool[name]["free_cores"])
+                          for name in ("mlbox", "mediahost")], [(1, 1, 12), (4, None, 0)])
+        # Registering again without them forgets them, as every other fact is replaced.
+        self.register()
+        self.assertEqual(self.start()["host"], "mlbox")
+
+    def test_a_host_at_its_run_limit_is_passed_over_for_one_that_is_free(self):
+        self.register(**self.LIMITS)
+        self.register(MEDIABOX_TOKEN, **self.LIMITS)
+        self.beat(pressure=0.0)
+        self.beat(MEDIABOX_TOKEN, pressure=50.0)
+        request = self.request(cpus=1)
+        first = self.start(request=request)
+        self.assertEqual(first["host"], "mlbox")
+        # mlbox has 15 cores free and the lower pressure, and one run is all its runner takes.
+        second = self.start(request=request)
+        self.assertEqual(second["host"], "mediahost")
+        status, answer = self.submit(request=request, wait=3)
+        self.assertEqual((status, answer["reason"], self.pauses), (503, "no host free", [1.0] * 3))
+        self.assertEqual(self.submit(request=request, host="mlbox")[1]["reason"], "no host free")
+        pool = {host["name"]: (host["free_cores"], host["running"]) for host in self.call("GET", "/pool")[1]["hosts"]}
+        self.assertEqual(pool, {"mlbox": (15, 1), "mediahost": (15, 1)})
+        self.assertEqual(self.report(second["run"]["id"], MEDIABOX_TOKEN)[0], 200)
+        self.assertEqual(self.start(request=request)["host"], "mediahost")
+
+    def test_the_count_is_the_routers_own_not_the_heartbeats(self):
+        self.register(**self.LIMITS)
+        request = self.request(cpus=1)
+        run_id = self.start(request=request)["run"]["id"]
+        # The run is on its way: the runner's heartbeat does not list it yet, and it holds the slot.
+        self.assertEqual(self.beat(running=[]), {"stop": []})
+        self.assertEqual(self.store.compute_host("mlbox")["running_runs"], [])
+        self.assertEqual(self.submit(request=request)[0], 503)
+        # A heartbeat that still lists a run whose result has arrived does not hold the slot.
+        self.beat(running=[run_id])
+        self.assertEqual(self.report(run_id)[0], 200)
+        self.beat(running=[run_id])
+        self.assertEqual(self.start(request=request)["host"], "mlbox")
+
+    def test_a_request_above_a_hosts_limit_for_one_run_goes_to_a_host_that_takes_it(self):
+        self.register(max_runs=4, max_run_cpus=2, max_run_memory_bytes=4 << 30)
+        self.register(MEDIABOX_TOKEN, max_runs=4, max_run_cpus=8, max_run_memory_bytes=16 << 30)
+        self.beat(pressure=0.0)
+        self.beat(MEDIABOX_TOKEN, pressure=50.0)
+        self.app.cfg = self.cfg = self.make_config(max_compute_runs=10)
+        for request, host in ((self.request(cpus=2), "mlbox"), (self.request(cpus=2.5), "mediahost"),
+                              (self.request(cpus=1, memory="4g"), "mlbox"),
+                              (self.request(cpus=1, memory="4097m"), "mediahost"),
+                              (self.request(cpus=1, memory="lots"), "mlbox"),    # not a size: the runner's to refuse
+                              (self.request(cpus=1, memory=4), "mlbox")):
+            with self.subTest(request=request):
+                made = self.start(request=request)
+                self.assertEqual(made["host"], host)
+                # The request is signed as it stands, whatever was read from it.
+                runner_ticket.check_request(
+                    runner_ticket.verify({"mlbox": MLBOX_SECRET, "mediahost": MEDIABOX_SECRET}[host], made["ticket"],
+                                         made["run"]["id"], now=self.clock()),
+                    runner_ticket.canonical_request(request))
+        row = self.run_row(self.start(request=self.request(cpus=2.5, memory="2g"))["run"]["id"])
+        self.assertEqual((row["cores"], row["cpus"], row["memory_bytes"]), (3, 2.5, 2 << 30))
+
+    def test_a_run_no_host_could_ever_take_is_refused_at_once_whatever_the_wait(self):
+        self.register(labels=["python"], max_runs=2, max_run_cpus=4, max_run_memory_bytes=8 << 30)
+        self.register(MEDIABOX_TOKEN, cores=8, labels=["python", "dotnet8"], max_runs=2, max_run_cpus=6,
+                      max_run_memory_bytes=4 << 30)
+        began = self.clock()
+        for body, why in (
+                ({"request": self.request(cpus=7)}, "no enabled pool host with those labels takes a run of this size"),
+                ({"request": self.request(cpus=5, memory="6g")}, "takes a run of this size"),
+                ({"request": self.request(memory="9g")}, "takes a run of this size"),
+                ({"request": self.request(cpus=5), "requires": ["python"], "host": "mlbox"},
+                 "mlbox does not take a run of this size"),
+                ({"request": self.request(), "requires": ["gpu", "python"]},
+                 "no enabled pool host has the labels gpu, python"),
+                ({"request": self.request(), "requires": ["dotnet8"], "host": "mlbox"},
+                 "mlbox does not have the labels dotnet8"),
+                ({"request": self.request(), "host": "nobody"}, "nobody is not an enabled pool host")):
+            with self.subTest(body=body):
+                status, headers, payload = self.call("POST", "/runs", {**body, "wait": 600}, raw=True)
+                answer = json.loads(payload)
+                self.assertEqual((status, answer["reason"]), (503, "no host can take the run"), answer)
+                self.assertIn(why, answer["error"])
+                self.assertNotIn("Retry-After", headers)
+                self.assertNotIn("ticket", answer)
+                run = self.run_row(answer["run"]["id"])
+                self.assertEqual((run["state"], run["failure_reason"], run["host"]),
+                                 ("failed", "no host can take the run", ""))
+        self.assertEqual((self.pauses, self.clock()), ([], began))            # nobody waited
+        # A host that is disabled, or whose runner left the configuration, is no host to wait for.
+        self.store.compute_set_host_enabled("mediahost", False)
+        status, answer = self.submit(request=self.request(cpus=5), wait=600)
+        self.assertEqual((status, answer["reason"], self.pauses), (503, "no host can take the run", []))
+        self.app.cfg = dataclasses.replace(
+            self.cfg, compute=ComputeConfig(True, self.cfg.compute.runners[1:], (IMAGE,)))
+        status, answer = self.submit(wait=600)
+        self.assertEqual((status, answer["error"], self.pauses), (503, "no pool host is registered and enabled", []))
+
+    def test_a_run_a_host_could_take_later_still_waits(self):
+        """Busy, full or silent now is not never: those are what the wait is for."""
+        self.register(cores=4, **self.LIMITS)
+        self.start(request=self.request(cpus=1))                               # the one slot is taken
+        status, answer = self.submit(request=self.request(cpus=4), wait=2)
+        self.assertEqual((status, answer["reason"], self.pauses), (503, "no host free", [1.0, 1.0]))
+        self.clock.at += 20                                                    # and now it is not heard from
+        status, answer = self.submit(request=self.request(cpus=4), wait=1)
+        self.assertEqual((status, answer["reason"]), (503, "no host free"))
+
+    def test_queued_runs_are_placed_on_paper_with_the_run_slots_too(self):
+        self.register(**self.LIMITS)
+        holder = self.start(request=self.request(cpus=1))["run"]["id"]
+        until = self.clock() + 100
+        first = self.store.compute_create_run("other", ["a"], cores=1, cpus=1, queue_until=until, clock=self.clock)
+        self.clock.at += 1
+        big = self.store.compute_create_run("ancilla", ["c"], cores=5, cpus=5, queue_until=until, clock=self.clock)
+        self.clock.at += 1
+        second = self.store.compute_create_run("ancilla", ["b"], cores=1, cpus=1, queue_until=until,
+                                               clock=self.clock)
+        self.beat(running=[holder])
+        self.assertEqual([self.router._place(self.run_row(run)) for run in (first, big, second)], [None] * 3)
+        self.report(holder)
+        # Fourteen cores are free and one slot: the first in line has it, the next does not.
+        self.assertEqual(self.router._place(self.run_row(first))["name"], "mlbox")
+        self.assertIsNone(self.router._place(self.run_row(second)))
+        self.assertTrue(self.store.compute_start_run(first, "mlbox", clock=self.clock))
+        self.report(first)
+        # A queued run above the host's limit for one run holds no slot back from those behind it.
+        self.assertIsNone(self.router._place(self.run_row(big)))
+        self.assertEqual(self.router._place(self.run_row(second))["name"], "mlbox")
+
+
 class TicketTests(RouterCase):
     def test_the_vendored_ticket_module_is_the_runners_file_byte_for_byte(self):
         """The controller is deployed without runner/, so it carries a copy. Change one, copy it over."""
@@ -496,6 +681,139 @@ class TicketTests(RouterCase):
             self.assertEqual(self.call("POST", "/runs", body)[0], 400)
         self.assertEqual(self.call("POST", "/runs", {"request": {**self.request(), "run_id": "r-mine"}})[0], 201)
         self.assertIsNone(self.store.compute_run("r-mine"))  # a key inside the request is the runner's to refuse
+
+
+class ReissueTests(RouterCase):
+    """POST /runs/ID/ticket (vap-oq6f.24): a fresh ticket for a run that outlived its first."""
+
+    def setUp(self):
+        super().setUp()
+        self.register()
+
+    def fresh(self, run_id, token=TOKEN):
+        return self.call("POST", f"/runs/{run_id}/ticket", token=token)
+
+    def test_a_ticket_issued_again_after_the_first_expired_is_accepted_by_the_runners_verify(self):
+        made = self.start(request=self.request(outputs=["out/**"]))
+        run_id = made["run"]["id"]
+        for _ in range(runner_ticket.DEFAULT_LIFETIME // 10 + 1):   # the run goes on; its runner is heard from
+            self.clock.at += 10
+            self.beat(running=[run_id])
+        with self.assertRaises(runner_ticket.TicketError) as refused:
+            runner_ticket.verify(MLBOX_SECRET, made["ticket"], run_id, now=self.clock())
+        self.assertEqual(refused.exception.reason, runner_ticket.EXPIRED)
+        status, headers, payload = self.call("POST", f"/runs/{run_id}/ticket", raw=True)
+        answer = json.loads(payload)
+        self.assertEqual((status, headers.get("Cache-Control")), (200, "no-store"))
+        self.assertEqual({key: value for key, value in answer.items() if key != "ticket"},
+                         {"id": run_id, "state": "running", "host": "mlbox", "data_url": "http://mlbox.lan:8787",
+                          "ticket_expires": int(self.clock()) + runner_ticket.DEFAULT_LIFETIME})
+        found = runner_ticket.verify(MLBOX_SECRET, answer["ticket"], run_id, now=self.clock())
+        self.assertEqual((found.run_id, found.client, found.expires, found.request),
+                         (run_id, "ancilla", answer["ticket_expires"], ""))
+        # It reads and cancels, and can never start a run: not this request, not any.
+        self.assertEqual(answer["ticket"].split(".")[3], "-")
+        with self.assertRaises(runner_ticket.TicketError) as refused:
+            runner_ticket.check_request(found, runner_ticket.canonical_request(self.request(outputs=["out/**"])))
+        self.assertEqual(refused.exception.reason, runner_ticket.NOT_FOR_START)
+        # This runner's, this run's, and for a few minutes, as the first was.
+        for secret, run, now in ((MEDIABOX_SECRET, run_id, self.clock()), (MLBOX_SECRET, "r-other", self.clock()),
+                                 (MLBOX_SECRET, run_id, self.clock() + runner_ticket.DEFAULT_LIFETIME)):
+            with self.assertRaises(runner_ticket.TicketError):
+                runner_ticket.verify(secret, answer["ticket"], run, now=now)
+        self.assertEqual(self.run_row(run_id)["state"], "running")  # asking changes nothing about the run
+
+    def test_only_the_runs_own_client_is_given_one(self):
+        mine = self.start()["run"]["id"]
+        missing = self.call("GET", "/runs/r-" + "0" * 32, raw=True)
+        self.assertEqual(missing[0], 404)
+        for run_id in (mine, "r-" + "0" * 32):
+            # Another client's run and an id nobody has answer the same bytes, as GET does.
+            status, headers, payload = self.call("POST", f"/runs/{run_id}/ticket", token=OTHER_TOKEN, raw=True)
+            self.assertEqual((status, headers, payload), missing)
+            self.assertEqual(json.loads(payload), {"error": "no such run"})
+        self.assertEqual(self.fresh(mine, PLAIN_TOKEN), (403, {"error": "compute runs need may_run_compute"}))
+        for token in (MLBOX_TOKEN, MEDIABOX_TOKEN, "vap_wrong", None):  # a runner token is no token here
+            self.assertEqual(self.fresh(mine, token)[0], 401)
+        self.assertEqual(self.call("GET", f"/runs/{mine}/ticket")[0], 404)  # POST only
+        self.assertEqual(self.call("POST", f"/runs/{mine}/ticket", {"client": "other"})[0], 400)
+        self.assertEqual(self.call("POST", f"/runs/{mine}/ticket", {})[0], 200)
+        self.assertEqual(self.router._reissued.get("other"), None)
+
+    def test_which_runs_are_given_one(self):
+        self.register(MEDIABOX_TOKEN, cores=4)
+        queued = self.store.compute_create_run("ancilla", ["x"], cores=64, queue_until=self.clock() + 900,
+                                               clock=self.clock)
+        self.assertEqual(self.fresh(queued)[1]["reason"], "run is queued")
+        self.store.compute_end_run(queued, "failed", failure_reason=compute.NO_HOST, clock=self.clock)
+        status, answer = self.fresh(queued)
+        self.assertEqual((status, answer["reason"]), (409, "run never had a host"))
+        self.assertNotIn("ticket", answer)
+
+        run_id = self.start(host="mlbox")["run"]["id"]
+        self.beat(running=[run_id])
+        self.assertEqual(self.report(run_id)[0], 200)
+        ended = self.clock()
+        # A finished run's outputs wait at the runner: a ticket for as long as an hour after the end.
+        self.clock.at = ended + compute.TICKET_AFTER_END_SECONDS
+        status, answer = self.fresh(run_id)
+        self.assertEqual((status, answer["state"]), (200, "finished"))
+        runner_ticket.verify(MLBOX_SECRET, answer["ticket"], run_id, now=self.clock())
+        self.clock.at += 1
+        status, answer = self.fresh(run_id)
+        self.assertEqual((status, answer["reason"]), (409, "run ended too long ago"))
+        self.assertNotIn("ticket", answer)
+
+        # A run the router failed as lost may still be at its runner: its client may read and cancel it there.
+        self.beat(MEDIABOX_TOKEN)
+        lost = self.start(host="mediahost")["run"]["id"]
+        self.clock.at += compute.RUNNER_LOST_SECONDS + 1
+        status, answer = self.fresh(lost)
+        self.assertEqual((status, answer["state"], self.run_row(lost)["failure_reason"]),
+                         (200, "failed", "runner lost"))
+        runner_ticket.verify(MEDIABOX_SECRET, answer["ticket"], lost, now=self.clock())
+        # A host whose runner has left the configuration has no secret to sign with.
+        self.app.cfg = dataclasses.replace(
+            self.cfg, compute=ComputeConfig(True, self.cfg.compute.runners[:1], (IMAGE,)))
+        status, answer = self.fresh(lost)
+        self.assertEqual((status, answer["reason"]), (409, "host is not a configured pool host"))
+        self.assertNotIn("ticket", answer)
+
+    def test_a_cancelled_run_that_had_a_host_is_given_one(self):
+        run_id = self.start()["run"]["id"]
+        self.beat(running=[run_id])
+        self.call("POST", f"/runs/{run_id}/stop", {})
+        self.assertEqual(self.report(run_id, state="cancelled")[0], 200)
+        status, answer = self.fresh(run_id)
+        self.assertEqual((status, answer["state"]), (200, "cancelled"))
+
+    def test_a_client_is_held_to_thirty_fresh_tickets_a_minute(self):
+        mine = self.start()["run"]["id"]
+        theirs = self.start(OTHER_TOKEN)["run"]["id"]
+        for _ in range(compute.TICKETS_PER_MINUTE):
+            self.assertEqual(self.fresh(mine)[0], 200)
+            self.clock.at += 1
+        self.beat(running=[mine, theirs])
+        status, headers, payload = self.call("POST", f"/runs/{mine}/ticket", raw=True)
+        answer = json.loads(payload)
+        self.assertEqual((status, headers["Retry-After"], answer["limit"]), (429, "30", "tickets"))
+        self.assertNotIn("ticket", answer)
+        self.assertEqual(self.fresh(theirs, OTHER_TOKEN)[0], 200)   # each client has its own count
+        self.assertEqual(self.fresh(theirs)[0], 404)                # and a refusal is not counted
+        self.clock.at += 30
+        self.beat(running=[mine, theirs])
+        self.assertEqual(self.fresh(mine)[0], 200)
+        self.assertEqual(self.fresh(mine)[0], 429)
+
+    def test_the_lifetime_can_be_set_for_tests(self):
+        self.router.ticket_lifetime = 2
+        made = self.start()
+        self.assertEqual(made["ticket_expires"], int(self.clock()) + 2)
+        self.clock.at += 2
+        self.beat(running=[made["run"]["id"]])
+        again = self.fresh(made["run"]["id"])[1]
+        self.assertEqual(again["ticket_expires"], int(self.clock()) + 2)
+        runner_ticket.verify(MLBOX_SECRET, again["ticket"], made["run"]["id"], now=self.clock() + 1.5)
 
 
 class ApprovalTests(RouterCase):
@@ -885,7 +1203,8 @@ class ClientRunTests(RouterCase):
         self.assertEqual(self.beat(MEDIABOX_TOKEN, running=[run_id, "r-unknown"]), {"stop": []})
 
     def test_the_pool_shows_hosts_and_the_queue_without_other_clients_runs(self):
-        self.register(MEDIABOX_TOKEN, cores=8, labels=["dotnet8"])
+        self.register(MEDIABOX_TOKEN, cores=8, labels=["dotnet8"], max_runs=2, max_run_cpus=4,
+                      max_run_memory_bytes=8 << 30)
         self.beat(pressure=2.5, disk={"warm_bytes": 5, "cache_bytes": 6})
         theirs = self.start(OTHER_TOKEN, host="mlbox")["run"]["id"]
         self.store.compute_create_run("other", ["x"], cores=64, queue_until=self.clock() + 60, clock=self.clock)
@@ -893,15 +1212,17 @@ class ClientRunTests(RouterCase):
         self.assertEqual(status, 200)
         self.assertEqual(pool, {"queue": 1, "hosts": [
             {"name": "mediahost", "labels": ["dotnet8"], "cores": 8, "free_cores": 8, "memory_mb": 64000,
-             "pressure": None, "running": 0, "enabled": True, "live": True, "runner_version": "0.1", "disk": {}},
+             "pressure": None, "running": 0, "max_runs": 2, "max_run_cpus": 4.0,
+             "max_run_memory_bytes": 8 << 30, "enabled": True, "live": True, "runner_version": "0.1", "disk": {}},
             {"name": "mlbox", "labels": ["python"], "cores": 16, "free_cores": 12, "memory_mb": 64000,
-             "pressure": 2.5, "running": 1, "enabled": True, "live": True, "runner_version": "0.1",
+             "pressure": 2.5, "running": 1, "max_runs": None, "max_run_cpus": None,
+             "max_run_memory_bytes": None, "enabled": True, "live": True, "runner_version": "0.1",
              "disk": {"warm_bytes": 5, "cache_bytes": 6}}]})
         self.assertNotIn(theirs, json.dumps(pool))
 
 
 class SecretTests(RouterCase):
-    def test_no_secret_and_no_ticket_leaves_except_the_one_ticket_in_the_creating_answer(self):
+    def test_no_secret_and_no_ticket_leaves_except_in_the_two_answers_that_issue_one(self):
         errors, records = io.StringIO(), []
         handler = logging.Handler()
         handler.emit = records.append
@@ -924,6 +1245,11 @@ class SecretTests(RouterCase):
             call("GET", "/runs")
             call("GET", "/pool")
             call("GET", f"/runs/{run_id}", token=OTHER_TOKEN)
+            _, again = call("POST", f"/runs/{run_id}/ticket")                            # 200: the second ticket
+            call("POST", f"/runs/{run_id}/ticket", token=OTHER_TOKEN)                    # 404
+            call("POST", f"/runs/{run_id}/ticket", {"ticket": issued})                   # 400
+            call("GET", f"/runs/{run_id}")
+            call("GET", "/runs")
             call("POST", "/runs", {"request": self.request(), "wait": 2})                # no host: 503
             call("POST", "/runs", {"request": self.request(image="evil")})               # 403
             call("POST", "/runs", {"request": {"command": ["x"], "cpus": float("nan")}})  # 400
@@ -935,22 +1261,31 @@ class SecretTests(RouterCase):
             call("POST", "/hosts/register", {"labels": [], "cores": 4, "memory_mb": 1, "version": "0.1",
                                              "data_url": f"http://{MLBOX_SECRET}@x:1"}, MLBOX_TOKEN)
             call("GET", f"/runs/{run_id}")
+            self.clock.at += 1
+            _, last = call("POST", f"/runs/{run_id}/ticket")                             # 200 for an ended run
         self.assertEqual([status for _, _, status, _ in answers],
-                         [200, 201, 200, 200, 200, 200, 404, 503, 403, 400, 400, 200, 200, 200, 400, 400, 200])
+                         [200, 201, 200, 200, 200, 200, 404, 200, 404, 400, 200, 200, 503, 403, 400, 400, 200,
+                          200, 200, 400, 400, 200, 200])
         with_ticket = [index for index, (_, _, _, text) in enumerate(answers) if '"ticket' in text]
-        self.assertEqual(with_ticket, [1])
-        signature = issued.rsplit(".", 1)[1]
-        everything = "".join(text for index, (_, _, _, text) in enumerate(answers) if index != 1)
+        self.assertEqual(with_ticket, [1, 7, 22])
+        self.assertEqual([answers[index][:2] for index in with_ticket],
+                         [("POST", "/runs"), ("POST", f"/runs/{run_id}/ticket"), ("POST", f"/runs/{run_id}/ticket")])
+        again, last = again["ticket"], last["ticket"]
+        self.assertEqual(len({issued, again, last}), 3)
+        signatures = [text.rsplit(".", 1)[1] for text in (issued, again, last)]
+        everything = "".join(text for index, (_, _, _, text) in enumerate(answers) if index not in with_ticket)
         logged = errors.getvalue() + "".join(record.getMessage() for record in records)
-        for secret in (MLBOX_SECRET, MEDIABOX_SECRET, issued, signature, MLBOX_TOKEN, TOKEN):
+        for secret in (MLBOX_SECRET, MEDIABOX_SECRET, issued, again, last, *signatures, MLBOX_TOKEN, TOKEN):
             self.assertNotIn(secret, everything)
             self.assertNotIn(secret, logged)
-        self.assertNotIn(MLBOX_SECRET, answers[1][3])
+        for index in with_ticket:
+            self.assertNotIn(MLBOX_SECRET, answers[index][3])
+            self.assertEqual(answers[index][3].count('"ticket"'), 1)
         self.assertNotIn(MLBOX_SECRET, repr(self.cfg))
         # The ticket is not kept: nothing in the database holds it or the secret.
         stored = Path(self.dir.name, "m.db").read_bytes()
-        for secret in (MLBOX_SECRET.encode(), issued.encode(), signature.encode()):
-            self.assertNotIn(secret, stored)
+        for secret in (MLBOX_SECRET, issued, again, last, *signatures):
+            self.assertNotIn(secret.encode(), stored)
 
 
 class ServedTests(RouterCase):
@@ -1023,7 +1358,8 @@ class DocsTests(unittest.TestCase):
         section = text[start:]
         self.assertNotIn("\n## ", section[1:])  # the last section, so the rest of the page does not name it
         for route in ("POST /api/v1/compute/runs", "GET /api/v1/compute/runs/{id}",
-                      "POST /api/v1/compute/runs/{id}/stop", "GET /api/v1/compute/runs",
+                      "POST /api/v1/compute/runs/{id}/stop", "POST /api/v1/compute/runs/{id}/ticket",
+                      "GET /api/v1/compute/runs",
                       "GET /api/v1/compute/pool", "POST /api/v1/compute/hosts/register",
                       "POST /api/v1/compute/hosts/heartbeat", "POST /api/v1/compute/runs/{id}/result"):
             self.assertIn(route, section)

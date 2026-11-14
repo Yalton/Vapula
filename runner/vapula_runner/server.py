@@ -108,7 +108,8 @@ class Config:
     max_connections: int = 32
     max_connections_per_address: int = 8    # so one machine cannot hold every connection
     default_cpus: float = 4                 # spec
-    max_cpus: float = 0                     # 0: every core of this host
+    max_cpus: float = 0                     # the most one run may ask for; 0: every core of this host
+    pool_cpus: int = 0                      # cores given to the pool in all; 0: max_cpus, or every core
     default_memory: str = "8g"              # the fleet's worker limit
     max_memory: str = "8g"
     default_timeout: float = 3600           # spec
@@ -173,6 +174,7 @@ class Config:
         need(self.max_connections_per_address <= self.max_connections,
              "max_connections_per_address must be at most max_connections")
         number("max_cpus", 0)
+        number("pool_cpus", 0, whole=True)
         for name in ("default_cpus", "default_timeout", "max_timeout", "header_timeout", "body_idle_timeout",
                      "upload_timeout", "send_timeout", "outputs_timeout", "keepalive", "ticket_max_lifetime"):
             number(name, 0.001)
@@ -199,7 +201,19 @@ class Config:
 
     @property
     def cpu_limit(self) -> float:
+        """The most cores one run may ask for."""
         return self.max_cpus or float(os.cpu_count() or 1)
+
+    @property
+    def pool_cores(self) -> int:
+        """The cores this host gives to the pool, over all its runs at once: what the controller
+        counts down from. Not the limit of one run, which is `cpu_limit`."""
+        return self.pool_cpus or max(1, int(self.cpu_limit))
+
+    @property
+    def memory_limit(self) -> int:
+        """The most memory one run may ask for, in bytes."""
+        return _size(self.max_memory)
 
 
 def controller_address(url: str) -> tuple:

@@ -81,11 +81,12 @@ are open to change once step 1 has been measured.
 |---|---|---|
 | `default_image` | none | Used when a request names no image; must be in `images`. |
 | `docker_network` | `bridge` | The Docker network a run with network access is attached to. `host` is refused. The firewall rule of the spec's "Network" section belongs to this network and is not installed by this step. |
-| `max_runs` | 2 | Runs at once, counted from the accepted upload until the run's directory is gone. |
+| `max_runs` | 2 | Runs at once, counted from the accepted upload until the run's directory is gone. Registered with the controller, which sends no run to a host that has this many. |
 | `max_connections` | 32 | Connections at once; one more is closed at once. Must be above `max_runs`. |
 | `max_connections_per_address` | 8 (mine) | Connections at once from one source address; one more is closed at once. At most `max_connections`. Machines behind one address translation share it. |
 | `default_cpus` | 4 (spec) | Cores for a request that names none. |
-| `max_cpus` | every core | The most a request may ask for. |
+| `max_cpus` | every core | The most one request may ask for. Registered with the controller, which sends no larger run here. |
+| `pool_cpus` | `max_cpus`, or every core | A whole number: the cores this host gives to the pool over all its runs at once. The controller counts each run's cores down from it. Set it above `max_cpus` to hold several runs of up to `max_cpus` each. |
 | `default_memory`, `max_memory` | `8g`, `8g` | Memory limit for a run, and the most a request may ask for (a number with `b`, `k`, `m` or `g`). |
 | `default_timeout` | 3600 (spec) | Seconds of wall clock for a request that names none. |
 | `max_timeout` | 14400 | The longest a request may ask for. |
@@ -117,9 +118,16 @@ With `controller_url` and `runner_token` it also runs a control loop, in one
 thread of its own, against the controller's `/api/v1/compute` routes
 (`controller/docs/job-api.md`, "Compute offload"):
 
-- At start it registers: its labels, its cores (`max_cpus`, or every core),
-  its memory, its version and the address of its data port
-  (`http://<host>:<port>`). The controller knows the runner by its token.
+- At start it registers: its labels, the cores it gives the pool
+  (`pool_cpus`; without it `max_cpus`, or every core), its memory, its
+  version, the address of its data port (`http://<host>:<port>`), and what
+  it takes: `max_runs`, the most cpus one run may ask for (`max_cpus`, or
+  every core) and the most memory (`max_memory`). The cores of the pool and
+  the limit of one run are two values: until `vap-oq6f.34` only the first
+  was registered, as `max_cpus`, and the controller sent runs this runner
+  then refused. The controller knows the runner by its token. A controller
+  from before these fields refuses a registration that has them (400):
+  update the controller first.
 - Every 5 seconds (the controller's answer to registering may say 1 to 15)
   it sends a heartbeat: the CPU pressure of the host (`some avg10` of
   `/proc/pressure/cpu`, or null where the kernel has none) and the ids of
@@ -194,9 +202,10 @@ letters, digits and `-`).
    }
    ```
 
-The controller counts cores, so `max_cpus` is the number of cores the host
-gives to the pool. `vapula run` asks for 4 when nothing says otherwise, and
-a host whose `max_cpus` is below a request's `cpus` refuses it. The data
+The controller counts cores: without `pool_cpus`, `max_cpus` is both the
+most one run may ask for and the number of cores the host gives to the pool.
+`vapula run` asks for 4 when nothing says otherwise, and a request above a
+host's `max_cpus` is not sent to it. The data
 port must be reachable from the client machines, and the controller from the
 host. A client needs a job API token with `may_run_compute`
 (`python3 -m vapula.apitoken NAME --may-run-compute`), in `VAPULA_TOKEN` or
@@ -237,9 +246,10 @@ There are two kinds of ticket, told apart by the `request` field:
   by both using the canonical encoding below.
 - **A ticket without a request** (`-`) cannot start a run (403). It is
   bound to the run id and the client, as every ticket is, and is all that
-  status, outputs and cancel need. Whoever issues a ticket again for a run
-  that has outlived its first one (`vap-oq6f.24`) signs this kind, and
-  needs to know only the run id and the client's name, not the request.
+  status, outputs and cancel need. The controller signs this kind when a
+  run's own client asks for a fresh ticket
+  (`POST /api/v1/compute/runs/{id}/ticket`, `controller/docs/job-api.md`):
+  it takes only the run id and the client's name, not the request.
 
 A ticket that starts a run is also accepted for that run's status, outputs
 and cancel while it lasts; the request field is not looked at there.
@@ -277,7 +287,11 @@ What the runner enforces:
 - Status, outputs and cancel need a ticket that is valid at that moment.
   A run that outlasts its ticket (most do) needs a fresh ticket for the
   same run id and the same client; a ticket naming another client is
-  answered 403.
+  answered 403. The client gets one from the controller, which signs it
+  while the run goes on and for an hour after it ended; `vapula run` asks
+  before it fetches the outputs of a run whose first ticket is over. A
+  finished run's status and outputs are here for `retain_seconds` (900 by
+  default) and no longer, whatever ticket is shown.
 - The runner's and the signer's clocks must agree to well within a
   ticket's lifetime.
 - Neither the secret nor a ticket is written to the log.
@@ -379,7 +393,7 @@ Answers before the run starts:
 | 408 | The upload stalled or took too long. | yes |
 | 409 | The run id has already been used. | - |
 | 411, 413 | No `Content-Length`; snapshot too large, compressed or unpacked, or too many members. | 413 after the upload began: yes |
-| 503 | The runner is at `max_runs` or stopping. `Retry-After` is set. Same ticket and run id may be tried again. | no |
+| 503 | The runner is at `max_runs` or stopping. `Retry-After` is set. Same ticket and run id may be tried again. In the pool this is rare: the controller counts the runs it sent and sends no more than `max_runs`. | no |
 
 A refusal sent while the client is still uploading may reach it as a reset
 connection instead; the runner reads up to 16 MB of the rest to make that

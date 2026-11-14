@@ -17,7 +17,9 @@ over the run request the router approved.
 Nothing here runs on a timer. Lost runners and expired queue places are found by `Router.sweep`,
 which every compute route runs first, and which a waiting `POST /runs` runs once a second.
 
-Never log or return a ticket_secret, and return a ticket only in the answer that creates its run.
+Never log or return a ticket_secret. A ticket is returned in two answers only, both to a POST by
+the run's own client: the one that creates the run, and POST /runs/ID/ticket, which signs a fresh
+ticket that cannot start a run. No ticket is stored, logged or put in any other answer.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ import math
 import re
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from urllib.parse import urlsplit
 
 # The runner's ticket code. deploy.sh ships controller/ only, so the controller cannot import the
@@ -57,6 +59,13 @@ QUEUE_GRACE_SECONDS = 10        # a queued run this far past its deadline has no
 LIMIT_RETRY_SECONDS = 60
 NO_HOST_RETRY_SECONDS = 30
 RUN_LIST_LIMIT = 100
+# A fresh ticket is signed for an ended run this long after its end. The runner keeps a finished
+# run's state and outputs for its own retain_seconds (default 900), which the router is not told;
+# an hour covers that default four times over, and a ticket for a run the runner has forgotten
+# opens nothing there (404).
+TICKET_AFTER_END_SECONDS = 3600
+TICKETS_PER_MINUTE = 30         # fresh tickets one client may be signed in any 60 seconds
+TICKET_WINDOW_SECONDS = 60
 MAX_REQUEST_BYTES = 45000       # the request travels base64url in one header line of about 64 kB
 MAX_LABELS = 32
 MAX_RUNNING_RUNS = 256
@@ -70,13 +79,22 @@ EVERY_RUN = 100000              # a limit above any number of live runs
 RUNNER_LOST = "runner lost"
 RUN_MISSING = "runner does not have the run"
 NO_HOST = "no host free"
+NO_FIT = "no host can take the run"
 CLIENT_GONE = "client went away while queued"
 PROVISIONAL = (RUNNER_LOST, RUN_MISSING)
+# Why POST /runs/ID/ticket signed nothing (409, in "reason").
+TICKET_QUEUED = "run is queued"
+TICKET_NO_HOST = "run never had a host"
+TICKET_NO_RUNNER = "host is not a configured pool host"
+TICKET_TOO_OLD = "run ended too long ago"
 
 _LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
 _HOST_NAME = re.compile(r"[a-z0-9-]{1,40}")
 _RUN_ID = re.compile(RUN_ID)
 _DISK_KEYS = ("warm_bytes", "cache_bytes")
+# A size as the runner reads a request's memory (runner/vapula_runner/server.py, _SIZE).
+_SIZE = re.compile(r"([1-9][0-9]*)([bkmg]?)")
+_UNITS = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
 
 
 class Refused(Exception):
@@ -171,20 +189,39 @@ def data_url(value):
 
 # -- host choice
 
-def choose_host(hosts, free, *, cores, labels=(), pinned="", now):
+def takes(host, *, cores, labels=(), pinned="", cpus=None, memory=None):
+    """Whether *host* could run such a run at all, whatever it is doing now: it carries every
+    label (and is *pinned*, when the client named one), gives the pool at least *cores* cores, and
+    its runner takes one run of *cpus* cpus (*cores* when not given) and *memory* bytes (None: the
+    request names none). A limit its runner did not register (None, or no such key) is no limit.
+    """
+    if pinned and host["name"] != pinned:
+        return False
+    if not set(labels) <= set(host["labels"]) or cores > host["cores"]:
+        return False
+    most = host.get("max_run_cpus")
+    if most is not None and (cores if cpus is None else cpus) > most:
+        return False
+    most = host.get("max_run_memory_bytes")
+    return most is None or memory is None or memory <= most
+
+
+def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, memory=None, slots=None):
     """The host for a run of *cores* cores needing *labels*, or None (spec, "Choosing a host").
 
-    *hosts* are compute_hosts rows and *free* maps a host's name to its free cores (cores minus
-    those promised to running runs). In order: keep hosts that are enabled, heartbeated within
-    HEARTBEAT_FRESH_SECONDS and carry every label (and are *pinned*, when the client named one);
-    drop those with fewer free cores than asked; take the lowest CPU pressure (a host that has
+    *hosts* are compute_hosts rows, *free* maps a host's name to its free cores (cores minus
+    those promised to running runs) and *slots* maps it to the runs it can still take (its
+    runner's max_runs minus its running runs; a host not in it has no such limit). In order: keep
+    hosts that are enabled, heartbeated within HEARTBEAT_FRESH_SECONDS and could take the run at
+    all (`takes`: labels, the pin, and the runner's limits for one run); drop those with fewer
+    free cores than asked or no run slot left; take the lowest CPU pressure (a host that has
     reported none yet ranks last); break ties by most free cores, then by name.
     """
-    wanted = set(labels)
+    slots = slots or {}
     fit = [host for host in hosts
            if host["enabled"] and now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS
-           and wanted <= set(host["labels"]) and (not pinned or host["name"] == pinned)
-           and free.get(host["name"], 0) >= cores]
+           and takes(host, cores=cores, labels=labels, pinned=pinned, cpus=cpus, memory=memory)
+           and free.get(host["name"], 0) >= cores and slots.get(host["name"], 1) >= 1]
     if not fit:
         return None
     return min(fit, key=lambda host: (math.inf if host["pressure"] is None else host["pressure"],
@@ -205,6 +242,10 @@ class Router:
         # Heartbeats older than the router itself say nothing: after a restart every runner gets
         # RUNNER_LOST_SECONDS to be heard from before its runs are called lost.
         self.started = clock()
+        # Seconds a ticket signed here lasts. Tests shorten it; the runner refuses a ticket that
+        # expires more than its ticket_max_lifetime (600 s) ahead.
+        self.ticket_lifetime = ticket.DEFAULT_LIFETIME
+        self._reissued = {}     # client name -> when its recent fresh tickets were signed
         self._lock = threading.RLock()
         self._changed = threading.Condition()
         self.pause = self._pause
@@ -244,20 +285,32 @@ class Router:
         """Host names that have a runner in the configuration, and so a secret to sign with."""
         return {runner.name: runner for runner in self.config().compute.runners}
 
-    def _free(self, hosts):
-        promised = Counter()
+    def _capacity(self, hosts):
+        """What each of *hosts* has left: ({name: free cores}, {name: free run slots}, {name: runs}).
+
+        Counted from the router's own record: every run it gave the host that has not ended,
+        whether or not it has reached the runner yet. A heartbeat's running_runs is seconds old
+        and misses a run still on its way, so it is not what is counted. A host whose runner
+        registered no max_runs is not in the slots: it has no such limit.
+        """
+        promised, running = Counter(), Counter()
         for run in self.store.compute_runs(states=("running",), limit=EVERY_RUN):
             promised[run["host"]] += run["cores"]
-        return {host["name"]: host["cores"] - promised[host["name"]] for host in hosts}, promised
+            running[run["host"]] += 1
+        free = {host["name"]: host["cores"] - promised[host["name"]] for host in hosts}
+        slots = {host["name"]: host["max_runs"] - running[host["name"]] for host in hosts
+                 if host["max_runs"] is not None}
+        return free, slots, running
 
     def pool(self):
         now, known = self.clock(), self._signable()
         hosts = self.store.compute_hosts()
-        free, _ = self._free(hosts)
-        running = Counter(run["host"] for run in self.store.compute_runs(states=("running",), limit=EVERY_RUN))
+        free, _, running = self._capacity(hosts)
         return {"hosts": [{"name": host["name"], "labels": host["labels"], "cores": host["cores"],
                            "free_cores": max(free[host["name"]], 0), "memory_mb": host["memory_mb"],
                            "pressure": host["pressure"], "running": running[host["name"]],
+                           "max_runs": host["max_runs"], "max_run_cpus": host["max_run_cpus"],
+                           "max_run_memory_bytes": host["max_run_memory_bytes"],
                            "enabled": host["enabled"] and host["name"] in known,
                            "live": now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS,
                            "runner_version": host["runner_version"], "disk": host["disk"]}
@@ -272,28 +325,67 @@ class Router:
         """
         now, known = self.clock(), self._signable()
         hosts = [host for host in self.store.compute_hosts() if host["name"] in known]
-        free, _ = self._free(hosts)
+        free, slots, _ = self._capacity(hosts)
+
+        def choose(wanted):
+            return choose_host(hosts, free, cores=wanted["cores"], labels=wanted["labels"],
+                               pinned=wanted["pinned_host"], now=now, cpus=wanted["cpus"],
+                               memory=wanted["memory_bytes"], slots=slots)
+
         for other in reversed(self.store.compute_runs(states=("queued",), limit=EVERY_RUN)):
             if other["id"] == run["id"]:
                 break
             if other["queue_until"] is not None and other["queue_until"] < now:
                 continue  # its wait is over; it is about to be answered "no host"
-            taken = choose_host(hosts, free, cores=other["cores"], labels=other["labels"],
-                                pinned=other["pinned_host"], now=now)
+            taken = choose(other)
             if taken is not None:
                 free[taken["name"]] -= other["cores"]
-        return choose_host(hosts, free, cores=run["cores"], labels=run["labels"], pinned=run["pinned_host"],
-                           now=now)
+                if taken["name"] in slots:
+                    slots[taken["name"]] -= 1
+        return choose(run)
+
+    def _unplaceable(self, *, cores, labels, pinned, cpus, memory):
+        """Why no host could ever take such a run, or "" when one could.
+
+        Judged against the hosts that are registered, enabled and in compute.runners at this
+        moment, whether or not they are heard from or busy: those are the hosts a run can wait
+        for. A host that registers, is enabled or is given more room later is not waited for; the
+        client asks again.
+        """
+        known = self._signable()
+        hosts = [host for host in self.store.compute_hosts() if host["enabled"] and host["name"] in known]
+        if any(takes(host, cores=cores, labels=labels, pinned=pinned, cpus=cpus, memory=memory) for host in hosts):
+            return ""
+        if not hosts:
+            return "no pool host is registered and enabled"
+        if pinned:
+            hosts = [host for host in hosts if host["name"] == pinned]
+            if not hosts:
+                return f"{pinned} is not an enabled pool host"
+        which = pinned or "no enabled pool host"
+        if not any(set(labels) <= set(host["labels"]) for host in hosts):
+            return f"{which} {'does not have' if pinned else 'has'} the labels {', '.join(labels)}"
+        return (f"{which} {'does not take' if pinned else 'with those labels takes'} a run of this size "
+                f"(request.cpus is above its cores or its limit for one run, or request.memory is above its limit)")
 
     # -- runner side
     def register(self, runner, payload):
-        body = _object(payload, "body", ("name", "labels", "cores", "memory_mb", "version", "data_url"),
+        body = _object(payload, "body", ("name", "labels", "cores", "memory_mb", "version", "data_url",
+                                         "max_runs", "max_run_cpus", "max_run_memory_bytes"),
                        ("labels", "cores", "memory_mb", "version", "data_url"))
         if body.get("name", runner.name) != runner.name:
             raise Refused(403, "a runner registers only the host its token was minted for")
         facts = {"labels": _labels(body["labels"], "labels"), "cores": _whole(body["cores"], "cores", 1, 4096),
                  "memory_mb": _whole(body["memory_mb"], "memory_mb", 0, 2 ** 40),
                  "runner_version": _line(body["version"], "version", 64), "data_url": data_url(body["data_url"])}
+        # What the runner takes. A runner from before these says none of them: no limit is known,
+        # and the host is chosen by its cores alone, as it was.
+        if body.get("max_runs") is not None:
+            facts["max_runs"] = _whole(body["max_runs"], "max_runs", 1, 4096)
+        if body.get("max_run_cpus") is not None:
+            facts["max_run_cpus"] = _number(body["max_run_cpus"], "max_run_cpus", 0.01, 4096)
+        if body.get("max_run_memory_bytes") is not None:
+            facts["max_run_memory_bytes"] = _whole(body["max_run_memory_bytes"], "max_run_memory_bytes", 1, 2 ** 62)
         with self._lock:
             self.store.compute_register_host(runner.name, clock=self.clock, **facts)
             host = self.store.compute_host(runner.name)
@@ -393,12 +485,14 @@ class Router:
 
     def approve(self, client, payload):
         """Check a POST /runs body against what *client* may ask for: (request, labels, wait,
-        pinned host, repository hint, cores). Nothing is chosen or stored before this passes.
+        pinned host, repository hint, cores, cpus, memory in bytes or None). Nothing is chosen or
+        stored before this passes.
 
         The request is approved as it stands and signed as it stands: no default is filled in,
         since the runner refuses a request that differs by one byte from the one signed. What
-        the router does not rely on (workdir, memory, timeout, network, caches, outputs, detach)
-        is left to the runner's own checks, which hold beneath every ticket.
+        the router does not rely on (workdir, timeout, network, caches, outputs, detach) is left
+        to the runner's own checks, which hold beneath every ticket. A memory that reads as a
+        size is used in host choice; one that does not is the runner's to refuse.
         """
         body = _object(payload, "body", ("request", "requires", "wait", "host", "repo"), ("request",))
         request = body["request"]
@@ -417,7 +511,10 @@ class Router:
         if "cpus" not in request:
             # The runner's default is not known here, and the client's cores cap must hold.
             raise BadInput("request.cpus", "request.cpus is required: the router counts a run's cores")
-        cores = math.ceil(_number(request["cpus"], "request.cpus", 0.01, 4096))
+        cpus = _number(request["cpus"], "request.cpus", 0.01, 4096)
+        cores = math.ceil(cpus)
+        size = _SIZE.fullmatch(request["memory"]) if isinstance(request.get("memory"), str) else None
+        memory = int(size.group(1)) * _UNITS[size.group(2)] if size else None
         labels = _labels(body.get("requires", []), "requires")
         wait = _number(body.get("wait", 0), "wait", 0, MAX_WAIT_SECONDS)
         pinned = body.get("host", "")
@@ -431,7 +528,7 @@ class Router:
         if cores > client.max_compute_cores:
             raise Refused(403, f"request.cpus is above this client's max_compute_cores "
                                f"({client.max_compute_cores})")
-        return request, labels, wait, pinned, repo, cores
+        return request, labels, wait, pinned, repo, cores, cpus, memory
 
     def create(self, client, payload, connected=None):
         """POST /runs: (status, body, headers). 201 with host, data URL and ticket; else why not.
@@ -441,17 +538,23 @@ class Router:
         waiting request is one of its client's live runs, so max_compute_runs bounds how many
         threads a client can hold. *connected*() says whether the client is still there.
         """
-        request, labels, wait, pinned, repo, cores = self.approve(client, payload)
+        request, labels, wait, pinned, repo, cores, cpus, memory = self.approve(client, payload)
         deadline = self.clock() + wait
         try:
             run_id = self.store.compute_create_run(
                 client.name, request["command"], cores=cores, labels=labels, repo_hint=repo,
                 max_concurrent=client.max_compute_runs, max_per_hour=client.max_compute_runs_per_hour,
-                queue_until=deadline, pinned_host=pinned, clock=self.clock)
+                queue_until=deadline, pinned_host=pinned, cpus=cpus, memory_bytes=memory, clock=self.clock)
         except ComputeLimit as exc:
             which = {"concurrent": "max_compute_runs", "hourly": "max_compute_runs_per_hour"}[exc.limit]
             raise Refused(429, f"this client is at its {exc.limit} run limit ({which} {exc.cap})",
                           {"Retry-After": str(LIMIT_RETRY_SECONDS)}, limit=exc.limit) from None
+        # A run no host could ever take is answered now: waiting would not find it a host.
+        why = self._unplaceable(cores=cores, labels=labels, pinned=pinned, cpus=cpus, memory=memory)
+        if why:
+            self.store.compute_end_run(run_id, "failed", failure_reason=NO_FIT, clock=self.clock)
+            self._wake()
+            return 503, {"error": why, "reason": NO_FIT, "run": self.view(self.store.compute_run(run_id))}, {}
         try:
             host = self._queue(run_id, deadline, connected)
         except BaseException:
@@ -465,11 +568,51 @@ class Router:
                 return 409, {"error": "the run was stopped while it was queued", "run": self.view(run)}, {}
             return (503, {"error": "no host was free within the wait", "reason": NO_HOST, "run": self.view(run)},
                     {"Retry-After": str(NO_HOST_RETRY_SECONDS)})
-        expires = int(self.clock()) + ticket.DEFAULT_LIFETIME
+        expires = int(self.clock()) + self.ticket_lifetime
         signed = ticket.sign(self._signable()[host["name"]].ticket_secret, run_id, client.name, expires,
                              ticket.canonical_request(request))
         return 201, {"run": self.view(run), "host": host["name"], "data_url": host["data_url"],
                      "ticket": signed, "ticket_expires": expires}, {}
+
+    def reissue(self, client, run_id):
+        """POST /runs/ID/ticket: a fresh ticket for the client's own run, or None for a run not
+        its own. Refused (409, with a reason) when there is nothing to sign for or with.
+
+        The ticket is signed without a run request, so the runner takes it for status, outputs
+        and cancel and never for a start. It is signed for a run that has a host whose runner is
+        still in the configuration: while it runs, and for TICKET_AFTER_END_SECONDS after it
+        ended, however it ended (a run the router failed as "runner lost" may still be at its
+        runner). Each client is held to TICKETS_PER_MINUTE; the count is kept in memory only.
+        """
+        with self._lock:
+            run = self.owned(client, run_id)
+            if run is None:
+                return None
+            now = self.clock()
+            if run["state"] == "queued":
+                raise Refused(409, "the run is queued: it has no host yet", reason=TICKET_QUEUED)
+            if not run["host"]:
+                raise Refused(409, "the run ended without ever having a host", reason=TICKET_NO_HOST)
+            runner, host = self._signable().get(run["host"]), self.store.compute_host(run["host"])
+            if runner is None or host is None:
+                raise Refused(409, "the run's host is no longer a pool host of this controller",
+                              reason=TICKET_NO_RUNNER)
+            if run["finished_at"] is not None and now - run["finished_at"] > TICKET_AFTER_END_SECONDS:
+                raise Refused(409, f"the run ended more than {TICKET_AFTER_END_SECONDS} seconds ago; its "
+                                   f"runner no longer keeps it", reason=TICKET_TOO_OLD)
+            recent = self._reissued.setdefault(client.name, deque())
+            while recent and now - recent[0] >= TICKET_WINDOW_SECONDS:
+                recent.popleft()
+            if len(recent) >= TICKETS_PER_MINUTE:
+                again = max(1, math.ceil(TICKET_WINDOW_SECONDS - (now - recent[0])))
+                raise Refused(429, f"this client has been given {TICKETS_PER_MINUTE} fresh tickets within "
+                                   f"{TICKET_WINDOW_SECONDS} seconds", {"Retry-After": str(again)},
+                              limit="tickets")
+            recent.append(now)
+            expires = int(now) + self.ticket_lifetime
+            signed = ticket.sign(runner.ticket_secret, run_id, client.name, expires)
+        return {"id": run_id, "state": run["state"], "host": run["host"], "data_url": host["data_url"],
+                "ticket": signed, "ticket_expires": expires}
 
     def _queue(self, run_id, deadline, connected):
         """Wait until queued *run_id* has a host and start it there: the host's row, or None when
@@ -534,6 +677,7 @@ class ComputeRoutes:
             ("GET", PREFIX + r"/runs", self._for_client(self._compute_list)),
             ("GET", PREFIX + rf"/runs/{run}", self._for_client(self._compute_get)),
             ("POST", PREFIX + rf"/runs/{run}/stop", self._for_client(self._compute_stop)),
+            ("POST", PREFIX + rf"/runs/{run}/ticket", self._for_client(self._compute_ticket)),
             ("GET", PREFIX + r"/pool", self._for_client(self._compute_pool)),
             ("POST", PREFIX + r"/hosts/register", self._for_runner(self._compute_register)),
             ("POST", PREFIX + r"/hosts/heartbeat", self._for_runner(self._compute_heartbeat)),
@@ -582,6 +726,14 @@ class ComputeRoutes:
         if view is None:
             return self._json(404, {"error": "no such run"})
         return self._json(200, view)
+
+    def _compute_ticket(self, client, run_id, payload=None, query=None):
+        if payload is not None:
+            _object(payload, "body", ())
+        answer = self.compute_router.reissue(client, run_id)
+        if answer is None:
+            return self._json(404, {"error": "no such run"})
+        return self._json(200, answer, {"Cache-Control": "no-store"})
 
     def _compute_pool(self, client, payload=None, query=None):
         return self._json(200, self.compute_router.pool())
