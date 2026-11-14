@@ -425,6 +425,7 @@ A client hands Vapula a command; the router picks a pool host and answers with t
   "compute": {
     "enabled": true,
     "images": ["gitea.example/fleet/run-python:latest"],
+    "exclusive_labels": ["gpu"],
     "runners": [{"name": "mlbox", "token_sha256": "<sha256 hex>", "ticket_secret": "<64 hex chars>"}]
   }
 }
@@ -434,9 +435,12 @@ A client hands Vapula a command; the router picks a pool host and answers with t
 | --- | --- |
 | `enabled` | Turns the feature on. Default false. |
 | `images` | The image allowlist: the only images a run request may name. Empty (the default) refuses every request that names one. A request that names no image runs in the runner's own default image. Each runner also keeps its own allowlist. |
+| `exclusive_labels` | Host labels that take the whole host. A run whose `requires` names one is given only a host with no run on it, and that host is given nothing else while the run lasts. A run that does not require the label may use a host that carries it, when no exclusive run is there. At most 32 labels, spelled as a host label is. Default none. Read when a host is chosen, so a change applies to the runs already there. |
 | `runners` | One entry per pool host, written by `python3 -m vapula.apitoken --runner NAME`: the host's name, the hash of its runner token (`vaprun_...`) and the secret that signs tickets for it. The secret is never logged or returned. |
 
 A client needs `may_run_compute` (`python3 -m vapula.apitoken NAME --may-run-compute`), and is held to `max_compute_runs` (runs queued or running at once, default 2), `max_compute_cores` (cores one run may ask for, default 8) and `max_compute_runs_per_hour` (default 60).
+
+The hour counts the runs that were given a host, however they ended, and the runs still queued. A request that ended without ever having a host (`no host free`, `no host can take the run`, stopped or abandoned while it queued) is not counted, so a client that asks a busy pool again keeps its hour. What bounds such requests instead: each one that waits is one of the client's `max_compute_runs` while it waits, and a client is held to 10 of them ending in any 60 seconds, after which `POST /runs` answers 429 with `"limit": "attempts"` and records nothing. That number is not configurable. A request refused with 429 or 403 records no run at all.
 
 ### Who may call what
 
@@ -477,16 +481,16 @@ Send the snapshot to `data_url` + `/v1/runs/<id>` with `Authorization: Vapula-Ti
 | --- | --- |
 | 400 | Invalid body (`field` names the part) |
 | 403 | `image` not on the allowlist, or `cpus` above `max_compute_cores`. Decided before a host is looked for; no run is recorded |
-| 429 | `max_compute_runs` or `max_compute_runs_per_hour` reached (`limit` is `concurrent` or `hourly`), with `Retry-After: 60` |
+| 429 | `max_compute_runs` or `max_compute_runs_per_hour` reached (`limit` is `concurrent` or `hourly`), or 10 of this client's requests ended without a host within 60 seconds (`limit` is `attempts`); with `Retry-After: 60`. No run is recorded |
 | 503 | No host was free within `wait` (`"reason": "no host free"`, `Retry-After: 30`). The run is recorded as `failed`. `vapula run` exits 75 |
 | 503 | No host could ever take the run (`"reason": "no host can take the run"`; `error` says which of labels, `host` or size; no `Retry-After`). Answered at once, whatever `wait` is. The run is recorded as `failed`. `vapula run` exits 75 |
 | 409 | The run was stopped while it queued |
 
-Host choice, in order: the host is enabled and its runner is in `compute.runners`; it heartbeated within 15 seconds; it carries every label in `requires` (and is `host`, when given); its runner takes a run of this size (`cpus` at most its `max_run_cpus`, and `memory`, when the request names one that reads as a size, at most its `max_run_memory_bytes`); its free cores (cores less those of its running runs) cover `cpus`; it has a run slot left (fewer running runs than its `max_runs`); then the lowest CPU pressure wins (a host that has reported none ranks last), and ties go to the most free cores. A limit a host's runner did not register is no limit. A run that fits nowhere now queues. The queue is served in arrival order: an earlier queued run is offered a free host first, and a run that fits no host holds nothing back. A queued request that hangs up gives up its place within about a second.
+Host choice, in order: the host is enabled and its runner is in `compute.runners`; it heartbeated within 15 seconds; it carries every label in `requires` (and is `host`, when given); its runner takes a run of this size (`cpus` at most its `max_run_cpus`, and `memory`, when the request names one that reads as a size, at most its `max_run_memory_bytes`); its free cores (cores less those of its running runs) cover `cpus`; it has a run slot left (fewer running runs than its `max_runs`); it holds no exclusive run, and no run at all if this run is exclusive (it requires a label in `compute.exclusive_labels`); then the lowest CPU pressure wins (a host that has reported none ranks last), and ties go to the most free cores. A limit a host's runner did not register is no limit. A run that fits nowhere now queues. The queue is served in arrival order: an earlier queued run is offered a free host first, and a run that fits no host holds nothing back, with one exception: a queued exclusive run that finds no empty host keeps one from the runs behind it (the live host it could take that has the fewest runs, then by name), so that the host empties for it. A queued request that hangs up gives up its place within about a second.
 
 Running runs are counted from Vapula's own record: every run it gave the host that has not ended, including one still on its way to the runner. The list in a heartbeat is seconds old and is not what is counted. A runner frees a run's slot before it reports the run's end, so Vapula's count is not below the runner's own, with one exception: a run Vapula failed as `runner lost` or `runner does not have the run` no longer counts here though its runner may still hold it. A run sent to a runner that is full all the same is answered 503 there, and `vapula run` tries that host again within its `--wait`.
 
-A run that no host could ever take does not queue: it is answered 503 `no host can take the run` at once. That is judged against the hosts that are registered, enabled and in `compute.runners` at that moment, busy or silent or not: no such host has the labels (or `host` is not one of them), or `cpus` is above each one's cores and limit for one run, or `memory` is above each one's limit. A host that registers or is enabled a moment later is not waited for; ask again.
+A run that no host could ever take does not queue: it is answered 503 `no host can take the run` at once. That is judged against the hosts that are registered, enabled and in `compute.runners` at that moment, busy or silent or not: no such host has the labels (or `host` is not one of them), or `cpus` is above each one's cores and limit for one run, or `memory` is above each one's limit. A host that registers or is enabled a moment later is not waited for; ask again. An exclusive run whose hosts are all busy is not such a run: it queues.
 
 ### GET /api/v1/compute/runs/{id}
 
@@ -532,13 +536,14 @@ A ticket is signed while the run is `running` and for one hour after it ended, h
 ### GET /api/v1/compute/pool
 
 ```json
-{"queue": 0, "hosts": [{"name": "mlbox", "labels": ["python"], "cores": 16, "free_cores": 12,
-  "memory_mb": 64000, "pressure": 2.5, "running": 1, "max_runs": 2, "max_run_cpus": 8.0,
+{"queue": 0, "exclusive_labels": ["gpu"],
+ "hosts": [{"name": "mlbox", "labels": ["python"], "cores": 16, "free_cores": 12,
+  "memory_mb": 64000, "pressure": 2.5, "running": 1, "exclusive": false, "max_runs": 2, "max_run_cpus": 8.0,
   "max_run_memory_bytes": 8589934592, "enabled": true, "live": true,
   "runner_version": "0.1", "disk": {"warm_bytes": 0, "cache_bytes": 0}}]}
 ```
 
-`live` says whether the host heartbeated within 15 seconds; `queue` counts queued runs. `cores` is what the host gives the pool over all its runs, `running` the runs Vapula has given it that have not ended, and `max_runs`, `max_run_cpus` and `max_run_memory_bytes` what its runner takes (null: the runner did not say, and there is no such limit). Other clients' run ids are not shown.
+`live` says whether the host heartbeated within 15 seconds; `queue` counts queued runs. `cores` is what the host gives the pool over all its runs, `running` the runs Vapula has given it that have not ended, `exclusive` whether one of those takes the whole host (the host is then given nothing, whatever `free_cores` says), and `max_runs`, `max_run_cpus` and `max_run_memory_bytes` what its runner takes (null: the runner did not say, and there is no such limit). `exclusive_labels` is `compute.exclusive_labels`: the labels that take a whole host when a run requires them. Other clients' run ids are not shown.
 
 ### POST /api/v1/compute/hosts/register
 

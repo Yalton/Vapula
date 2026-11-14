@@ -209,6 +209,7 @@ class FakeRouter:
         self.script = {}
         self.lifetime = 300         # of the ticket that comes with the run
         self.fresh_lifetime = 300   # of one asked for later
+        self.pool_facts = {}        # what GET /pool says besides the hosts and the queue
         self.hosts = [{"name": "testbox", "labels": ["linux", "python"], "cores": 16, "free_cores": 12,
                        "memory_mb": 64000, "pressure": 1.5, "running": 1, "enabled": True, "live": True,
                        "runner_version": "0.1", "disk": None}]
@@ -273,7 +274,7 @@ class FakeRouter:
         answer_json(200, {"id": request["run_id"], "state": "running", "failure_reason": ""})(handler, request)
 
     def answer_pool(self, handler, request):
-        answer_json(200, {"queue": 0, "hosts": self.hosts})(handler, request)
+        answer_json(200, {"queue": 0, "hosts": self.hosts, **self.pool_facts})(handler, request)
 
     def answer_None(self, handler, request):
         answer_json(404, {"error": "not found"})(handler, request)
@@ -1115,6 +1116,19 @@ class RunTests(ClientCase):
                                 (("--requires", "python", "--cpus", "13"), "host: none free now (0 queued)"),
                                 (("--requires", "dotnet8"), "host: none free now (0 queued)"),
                                 (("--requires", "python", "--host", "stale"), "host: none free now (0 queued)")):
+            done = self.run_cli(*arguments, "--dry-run", "--", "true")
+            self.assertEqual((done.returncode, done.stdout.decode().splitlines()[0]), (0, host), arguments)
+        # A label Vapula marks exclusive: such a run takes a host with no run on it, and a host
+        # that holds one takes nothing. Without the label, the host is one like any other.
+        runner.router.pool_facts = {"exclusive_labels": ["gpu"]}
+        runner.router.hosts = [{**box, "name": "busy", "labels": ["gpu", "python"], "pressure": 0.0, "running": 1},
+                               {**box, "name": "empty", "labels": ["gpu", "python"], "pressure": 9.0, "running": 0},
+                               {**box, "name": "whole", "labels": ["gpu", "python"], "pressure": 0.0, "running": 1,
+                                "exclusive": True}]
+        for arguments, host in ((("--requires", "gpu"), "host: empty (12 of 16 cores free)"),
+                                (("--requires", "python"), "host: busy (12 of 16 cores free)"),
+                                (("--requires", "gpu", "--host", "busy"), "host: none free now (0 queued)"),
+                                (("--requires", "python", "--host", "whole"), "host: none free now (0 queued)")):
             done = self.run_cli(*arguments, "--dry-run", "--", "true")
             self.assertEqual((done.returncode, done.stdout.decode().splitlines()[0]), (0, host), arguments)
         self.assertEqual(({request["name"] for request in runner.router.requests}, runner.connections), ({"pool"}, 0))
