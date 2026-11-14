@@ -8729,6 +8729,91 @@ class MirrorPullPathTests(unittest.TestCase):
             verify.assert_called_once_with(candidate, "true", timeout_seconds=1800,
                                            rerun_seconds=scan.flaky_rerun_seconds)
 
+    MARKERS = ("git diff --check failed: README.md:3: leftover conflict marker\n"
+               "README.md:9: leftover conflict marker\ntally/cli.py:1: leftover conflict marker")
+
+    def unresolved(self, attempts, candidate_detail=MARKERS, summary="Both parents define `months` differently."):
+        """Finalize a FINISHED conflict worker whose checkout is not a resolution (vap-jocs)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            row = mirror(phase=scan.PHASE_CONFLICT_RUNNING, candidate_branch="bead/vap-1",
+                         conflict_head_sha="head", conflict_base_sha="base", conflict_pr=7,
+                         conflict_attempts=attempts, candidate_workspace=str(Path(tmp) / "worker"),
+                         **worker_metadata("conflict_conversation_id"))
+            candidate = (None if candidate_detail is None else
+                         scan.recovery.Candidate(Path(tmp) / "trusted", "head", True, candidate_detail))
+            order = []
+            with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.server_beads, "held", return_value=True), \
+                 patch.object(scan, "worker_final_summary",
+                              side_effect=lambda worker: order.append("summary") or summary), \
+                 patch.object(scan, "stop_and_revoke", side_effect=lambda *a, **k: order.append("stop")), \
+                 patch.object(scan.isolation, "reclaim_candidate"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                 patch.object(scan.recovery, "verify") as verify, \
+                 patch.object(scan.beads, "set_labels") as set_labels, \
+                 patch.object(scan, "set_phase") as set_phase, \
+                 patch.object(scan, "mark_repair_stuck") as stuck, patch("builtins.print") as printed:
+                self.assertTrue(scan.finalize_conflict_candidate(row, "token"))
+            verify.assert_not_called()
+            # The container, and its transcript with it, is removed by the stop.
+            self.assertEqual(order, ["summary", "stop"])
+            return set_phase, set_labels, stuck, [str(c.args[0]) for c in printed.call_args_list]
+
+    def test_a_first_unresolved_conflict_repair_is_retried_once_not_handed_to_a_human(self):
+        """vap-jocs: tally PR #11's worker explained and stopped; the bead went to a human after one try."""
+        set_phase, set_labels, stuck, lines = self.unresolved(attempts=1)
+        stuck.assert_not_called()
+        set_phase.assert_called_once()
+        self.assertEqual(set_phase.call_args.args[1], scan.PHASE_STUCK)
+        fields = set_phase.call_args.kwargs
+        # Exactly what recover_merge_conflicts needs to launch attempt 2 on the same head.
+        self.assertEqual((fields["publication_state"], fields["merge_conflict_sha"]), ("merge-conflict", "head"))
+        self.assertEqual(fields["conflict_retry_sha"], "head")
+        self.assertIn("2 files still had conflict markers (README.md, tally/cli.py)", fields["conflict_retry_reason"])
+        self.assertIn("Both parents define `months` differently.", fields["conflict_retry_reason"])
+        self.assertNotIn("conflict_attempts", fields)  # the launch counts attempts; a retry never resets them
+        # agent-stuck stays on: a stuck phase without it reads as a human's resume, which resets the budget.
+        self.assertIn(scan.STUCK_LABEL, set_labels.call_args.args[1])
+        self.assertEqual(lines, ["  o/r vap-1: conflict repair 1 left no valid resolution (2 files still had "
+                                 "conflict markers (README.md, tally/cli.py)); retrying once"])
+
+    def test_a_second_unresolved_conflict_repair_is_stuck_and_says_what_was_wrong(self):
+        set_phase, _, stuck, _ = self.unresolved(attempts=scan.MAX_CONFLICT_REPAIRS)
+        set_phase.assert_not_called()
+        reason = stuck.call_args.args[2]
+        self.assertTrue(reason.startswith("conflict worker left no valid resolution after 2 attempts: "
+                                          "2 files still had conflict markers (README.md, tally/cli.py)"), reason)
+        self.assertIn("Its final message: Both parents define `months` differently.", reason)
+
+    def test_an_unresolved_conflict_repair_names_each_kind_of_bad_candidate(self):
+        for detail, expected in (
+                (None, "the checkout it left is identical to the pull request head"),
+                ("git diff --check failed: a.py:2: trailing whitespace.", "git diff --check failed: a.py:2"),
+                ("generated artifacts rejected: a.pyc", "generated artifacts rejected: a.pyc")):
+            _, _, stuck, _ = self.unresolved(attempts=scan.MAX_CONFLICT_REPAIRS, candidate_detail=detail, summary="")
+            self.assertIn(expected, stuck.call_args.args[2])
+            self.assertNotIn("final message", stuck.call_args.args[2])
+
+    def test_a_retried_conflict_repair_is_told_why_the_first_attempt_failed(self):
+        stuck = {"phase": scan.PHASE_STUCK, "publication_state": "merge-conflict", "merge_conflict_sha": "c1",
+                 "conflict_attempts": 1, "conflict_retry_sha": "c1",
+                 "conflict_retry_reason": "2 files still had conflict markers (README.md, tally/cli.py)"}
+        prompt, _ = self.conflict(mirror(**stuck), self.bead_pull(mergeable=False))
+        self.assertIn("An earlier repair of this same conflict was not usable: 2 files still had conflict "
+                      "markers (README.md, tally/cli.py)", prompt)
+        # A reason recorded for another head says nothing about this conflict.
+        prompt, _ = self.conflict(mirror(**{**stuck, "conflict_retry_sha": "old"}), self.bead_pull(mergeable=False))
+        self.assertNotIn("earlier repair", prompt)
+
+    def test_the_conflict_prompt_settles_contradicting_parents_instead_of_stopping(self):
+        """vap-jocs: both parents created tally/cli.py with tests asserting different output."""
+        stuck = {"phase": scan.PHASE_STUCK, "publication_state": "merge-conflict", "merge_conflict_sha": "c1"}
+        prompt, _ = self.conflict(mirror(**stuck), self.bead_pull(mergeable=False))
+        self.assertIn("the integration base wins", prompt)
+        self.assertIn("including its tests", prompt)
+        self.assertNotIn("Resolve only the\nunmerged paths", prompt)
+        self.assertNotIn("If a behavior\ncannot be preserved, stop and explain", prompt)
+
     def test_dry_run_dispatch_names_the_work(self):
         issue = {"id": "bead-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 4}}
         with patch.object(scan.beads, "ready", return_value=[mirror(status="open"), issue]), \
