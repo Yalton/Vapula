@@ -6,6 +6,7 @@ import importlib.util
 import atexit
 import base64
 import copy
+import hashlib
 import json
 import io
 import os
@@ -233,28 +234,146 @@ class DiscoveryIntakeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / scan.DISCOVERIES_FILE
             path.write_text(json.dumps([row, row]))
-            with patch.object(scan, "gitea") as gitea, \
-                    patch.object(scan.server_beads, "handoff_mark", return_value=None), \
-                    patch.object(scan.server_beads, "file_child", side_effect=["vap-1.1", None]) as child:
+            with patch.object(scan, "gitea") as gitea, self.bead_server() as child:
+                child.side_effect = ["vap-1.1", None]
                 self.assertEqual(scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1")),
                                  ["vap-1.1"])
             self.assertFalse(path.exists())
         gitea.assert_not_called()
-        child.assert_called_with("vap", "vap-1", "Fix latent collision bug", "Found while testing",
-                                 labels=["tier:local"], ref=ref)
+        child.assert_called_with("vap", "vap-1", "vap-1", "Fix latent collision bug", "Found while testing",
+                                 labels=["tier:local"], ref=ref, waits=[])
+
+    @contextmanager
+    def bead_server(self, source=None, peers=(), mark=None):
+        """The beads server as ingest_discoveries reads it; yields the file_discovered mock."""
+        with patch.object(scan.server_beads, "handoff_mark", return_value=mark), \
+                patch.object(scan.server_beads, "show", return_value=source or {"id": "vap-1"}), \
+                patch.object(scan.server_beads, "open_children", return_value=list(peers)), \
+                patch.object(scan.server_beads, "note") as self.noted, \
+                patch.object(scan.server_beads, "file_discovered", return_value="vap-e.9") as filed:
+            yield filed
+
+    def ingest_bead_rows(self, rows, **server):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / scan.DISCOVERIES_FILE).write_text(json.dumps(rows))
+            with self.bead_server(**server) as filed, patch("builtins.print"):
+                created = scan.ingest_discoveries(tmp, "o/tally", "token", source=("tally", "tally-baj.3"))
+        return created, filed
+
+    # vap-ga1b: tally-baj.3.1 ("once the Expense model and totals module merge, switch
+    # tests/test_query.py to them") was a child of tally-baj.3 with nothing blocking it. It was
+    # claimed two minutes later, found nothing to switch to and went to the owner.
+
+    def test_a_bead_discovery_is_filed_beside_its_source_and_waits_for_the_beads_it_names(self):
+        created, filed = self.ingest_bead_rows(
+            [{"title": "Switch tests/test_query.py to the Expense model", "body": "Once they merge.",
+              "waits_for": ["tally-baj.1", "tally-baj.2"]}],
+            source={"id": "tally-baj.3", "parent": "tally-baj"})
+        self.assertEqual(created, ["vap-e.9"])
+        self.assertEqual(filed.call_args.args[:3], ("tally", "tally-baj.3", "tally-baj"))
+        self.assertEqual(filed.call_args.kwargs["waits"], ["tally-baj.1", "tally-baj.2"])
+
+    def test_beads_to_wait_for_that_are_not_ids_are_dropped_not_refused(self):
+        for waits, kept in (("tally-baj.1", ["tally-baj.1"]), (["tally-baj.1", 7, "--force", "a,b", "x:y", ""],
+                                                              ["tally-baj.1"]),
+                            ({"id": "tally-baj.1"}, []), (None, []), ([f"t-{n}" for n in range(30)],
+                                                                      [f"t-{n}" for n in range(10)])):
+            with self.subTest(waits=waits):
+                _, filed = self.ingest_bead_rows([{"title": "Fix it", "waits_for": waits}])
+                self.assertEqual(filed.call_args.kwargs["waits"], kept)
+
+    def test_the_beads_to_wait_for_do_not_change_a_discoverys_reference(self):
+        row = {"title": "Fix it", "body": "", "tier": "frontier"}
+        ref = "fleet-discovery:" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+        _, filed = self.ingest_bead_rows([{"title": "Fix it", "waits_for": ["t-1"]}])
+        self.assertEqual(filed.call_args.kwargs["ref"], ref)
+
+    def test_an_issue_discovery_may_name_beads_to_wait_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / scan.DISCOVERIES_FILE).write_text(json.dumps([{"title": "Fix it", "waits_for": ["t-1"]}]))
+            with patch.object(scan, "gitea", side_effect=[
+                    [{"name": "agent", "id": 1}, {"name": "tier:frontier", "id": 2}], [], {"number": 42}]):
+                self.assertEqual(scan.ingest_discoveries(tmp, "acme/game", "token"), [{"number": 42}])
+
+    # vap-5som: the workers of tally-88k.2 and tally-88k.1 ran in parallel and each filed the
+    # same stale pyproject.toml line; both beads were worked.
+
+    STALE = {"id": "tally-88k.4", "status": "in_progress",
+             "title": "pyproject.toml description still says there is no command line",
+             "description": 'pyproject.toml says "no command-line interface yet", but the tally command exists.'}
+
+    def test_a_discovery_an_open_bead_of_the_epic_already_covers_becomes_a_note_on_it(self):
+        row = {"title": "Stale project description in pyproject.toml",
+               "body": 'The description in pyproject.toml reads "no command-line interface yet". Update it.'}
+        created, filed = self.ingest_bead_rows([row], source={"id": "tally-88k.1", "parent": "tally-88k"},
+                                               peers=[self.STALE, {"id": "tally-88k.1", "title": row["title"]}])
+        self.assertEqual(created, [])
+        filed.assert_not_called()
+        database, bead_id, text = self.noted.call_args.args
+        self.assertEqual((database, bead_id), ("tally", "tally-88k.4"))
+        self.assertIn("tally-baj.3", text)
+        self.assertIn(row["body"], text)
+
+    def test_a_duplicate_is_noted_once_across_a_retried_scan(self):
+        row = {"title": self.STALE["title"], "body": "pyproject.toml again"}
+        ref = "fleet-discovery:" + hashlib.sha256(
+            json.dumps({**row, "tier": "frontier"}, sort_keys=True).encode()).hexdigest()
+        self.ingest_bead_rows([row, row], peers=[dict(self.STALE)])
+        self.assertEqual(self.noted.call_count, 1)
+        self.assertIn(ref, self.noted.call_args.args[2])
+        self.ingest_bead_rows([row], peers=[{**self.STALE, "notes": f"earlier\n{ref}"}])
+        self.noted.assert_not_called()
+
+    def test_a_discovery_filed_by_an_earlier_try_is_not_its_own_duplicate(self):
+        row = {"title": "Fix it now please", "body": "", "tier": "frontier"}
+        ref = "fleet-discovery:" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+        _, filed = self.ingest_bead_rows([row], peers=[{"id": "t-9", "title": row["title"], "external_ref": ref}])
+        filed.assert_called_once()
+        self.noted.assert_not_called()
+
+    def test_two_discoveries_in_one_file_about_one_problem_file_one_bead(self):
+        rows = [{"title": "Stale description in pyproject.toml", "body": "x"},
+                {"title": "Stale description in pyproject.toml", "body": "y"}]
+        created, filed = self.ingest_bead_rows(rows)
+        self.assertEqual((created, filed.call_count, self.noted.call_count), (["vap-e.9"], 1, 1))
+
+    def test_only_a_likely_duplicate_is_merged(self):
+        duplicate_of = scan.scanner_discovery.duplicate_of
+        peer = dict(self.STALE)
+        same = [
+            # the same title, however it is spelled
+            {"title": "Pyproject.toml description still says: there is no command line!", "body": ""},
+            # most of the title's words and the same file
+            {"title": "pyproject.toml description says there is no command line", "body": "Stale."},
+            # the same file and the same quoted text
+            {"title": "Stale metadata", "body": 'pyproject.toml has "no command-line interface yet" in it.'}]
+        different = [
+            # the same file, another problem
+            {"title": "pyproject.toml pins an old setuptools", "body": "Raise the pin in pyproject.toml."},
+            # the same words about another file
+            {"title": "README.md description still says there is no command line", "body": "In README.md."},
+            # the same quoted text in another file
+            {"title": "Stale docs", "body": 'README.md has "no command-line interface yet" in it.'},
+            # a short shared title says too little
+            {"title": "Fix tests", "body": ""}]
+        for row in same:
+            with self.subTest(row=row):
+                self.assertEqual(duplicate_of(row, [peer])["id"], "tally-88k.4")
+        for row in different:
+            with self.subTest(row=row):
+                self.assertIsNone(duplicate_of(row, [peer, {"id": "t-2", "title": "Fix the tests", "description": ""}]))
 
     def test_bead_run_discovery_is_kept_when_the_server_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / scan.DISCOVERIES_FILE
             path.write_text(json.dumps([{"title": "Fix it"}]))
-            with patch.object(scan.server_beads, "handoff_mark", return_value=None), \
-                    patch.object(scan.server_beads, "file_child", side_effect=scan.server_beads.Unreachable("down")), \
-                    self.assertRaises(scan.server_beads.Unreachable):
+            with self.bead_server() as child, self.assertRaises(scan.server_beads.Unreachable):
+                child.side_effect = scan.server_beads.Unreachable("down")
                 scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1"))
             self.assertTrue(path.exists())
             # The pin lookup fails the same way: the file stays for the next scan.
             with patch.object(scan.server_beads, "handoff_mark", side_effect=scan.server_beads.Unreachable("down")), \
-                    patch.object(scan.server_beads, "file_child") as child, \
+                    patch.object(scan.server_beads, "file_discovered") as child, \
                     self.assertRaises(scan.server_beads.Unreachable):
                 scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1"))
             child.assert_not_called()
@@ -267,14 +386,17 @@ class DiscoveryIntakeTests(unittest.TestCase):
                            (("agent", "gone"), "local"), (("team", "crew"), "local")):
             with self.subTest(mark=mark), tempfile.TemporaryDirectory() as tmp:
                 (Path(tmp) / scan.DISCOVERIES_FILE).write_text(json.dumps([row]))
-                with patch.object(scan.server_beads, "handoff_mark", return_value=mark), \
-                        patch.object(scan.server_beads, "file_child", return_value="vap-1.1") as child:
+                with self.bead_server(mark=mark) as child:
                     scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1"))
                 self.assertEqual(child.call_args.kwargs["labels"], [f"tier:{tier}"])
 
     def test_bead_worker_prompt_says_discoveries_become_beads(self):
-        self.assertIn("child bead", scan.BEAD_WORKER_PROMPT)
+        self.assertIn("files it as a bead", scan.BEAD_WORKER_PROMPT)
         self.assertNotIn("remote issue", scan.BEAD_WORKER_PROMPT)
+
+    def test_bead_worker_prompt_asks_for_the_beads_a_discovery_waits_for(self):
+        self.assertIn("`waits_for`", scan.BEAD_WORKER_PROMPT)
+        self.assertNotIn("waits_for", scan.WORKER_PROMPT)
 
     # vap-unyb: a maintenance worker filed its "not applicable" verdict as a
     # discovery (#13 -> #17), and each discovery-born issue's worker filed
@@ -5634,6 +5756,7 @@ class JourneyWalkTests(unittest.TestCase):
                 patch.object(scan.server_beads, "note") as note, \
                 patch.object(scan.server_beads, "add_labels") as labels, \
                 patch.object(scan.server_beads, "file_child", side_effect=["vap-b1", "vap-b2"]) as child, \
+                patch.object(scan.server_beads, "dependent_epics", side_effect=self.later), \
                 patch.object(scan, "prepare_worker_workspace") as prepare, \
                 patch.object(scan, "start_isolated", return_value=worker) as start, \
                 patch.object(scan, "worker_terminal_status", return_value=status), \
@@ -5666,6 +5789,21 @@ class JourneyWalkTests(unittest.TestCase):
         self.assertEqual(metadata.call_args.kwargs[scan.journey_walk.STATE], "running")
         self.assertIn("fleet-worker-w", scan.walk_containers())  # the reaper leaves it alone
         self.assertEqual(self.written()["fleet_walk_key"], "k")
+
+    later = staticmethod(lambda database, epic_id: [])
+
+    def test_the_walk_is_told_what_the_epics_waiting_for_this_one_own(self):
+        # vap-vi32: M1's walk filed "there is no command line", which was all of M2.
+        self.later = lambda database, epic_id: [{"id": "vap-m4", "title": "M4: Flashcards", "description": "Cards."}]
+        self.advance(self.epic())
+        self.assertIn("- vap-m4: M4: Flashcards: Cards.", self.calls["start"].call_args.args[1])
+
+    def test_a_walk_still_starts_when_the_later_epics_cannot_be_read(self):
+        def down(database, epic_id):
+            raise scan.server_beads.Unreachable("down")
+        self.later = down
+        self.assertEqual(self.advance(self.epic()), 1)
+        self.assertIn("M3: Quizzes", self.calls["start"].call_args.args[1])
 
     def test_a_walk_waits_for_a_launch_slot_and_the_epic_stays_open(self):
         self.assertEqual(self.advance(self.epic(), budget=0), 0)
@@ -6280,6 +6418,51 @@ class BeadWorkerTests(unittest.TestCase):
         self.assertIn("This bead was waiting on the owner", prompts["yes"])
         self.assertIn(f"/workspace/{scan.bead_work.NEEDS_OWNER_FILE}", prompts["yes"])
         self.assertNotIn("This bead was waiting on the owner", prompts[""])
+
+    # vap-vi32: the worker of a discovered or walk bead saw only that bead.
+
+    def queued_body(self, rows, later=()):
+        claimed = {"id": "tally-88k.5", "title": "Standardise exit status", "description": "Use exit 1."}
+        with patch.object(scan.server_beads, "show", side_effect=lambda database, bead_id: rows.get(bead_id)), \
+                patch.object(scan.server_beads, "dependent_epics", return_value=list(later)) as dependents, \
+                patch.object(scan.beads, "create", return_value="fleet-1") as create, patch("builtins.print"):
+            scan.queue_repo_bead("o/tally", "tally", claimed, "local", {})
+        return create.call_args.kwargs["body"], dependents
+
+    EPIC_ROWS = {"tally-88k": {"id": "tally-88k", "issue_type": "epic", "title": "M2 command line",
+                               "description": "Exit 2 on bad input."},
+                 "tally-88k.3": {"id": "tally-88k.3", "parent": "tally-88k", "title": "tally months",
+                                 "description": "Print months."}}
+
+    def test_a_discovered_bead_is_queued_with_its_epic_and_the_bead_it_came_from(self):
+        rows = {**self.EPIC_ROWS, "tally-88k.5": {
+            "id": "tally-88k.5", "parent": "tally-88k", "external_ref": "fleet-discovery:ab",
+            "metadata": {"fleet_discovered_from": "tally-88k.3"}}}
+        body, _ = self.queued_body(rows, later=[{"id": "tally-9", "title": "M3 export", "description": "CSV."}])
+        self.assertTrue(body.startswith("Use exit 1.\n\n## Epic tally-88k: M2 command line"))
+        for part in ("Exit 2 on bad input.", "the epic wins", "Discovered while working tally-88k.3", "Print months.",
+                     "- tally-9: M3 export: CSV."):
+            self.assertIn(part, body)
+
+    def test_a_discovered_bead_filed_under_its_source_is_shown_that_source(self):
+        # Filed before vap-ga1b: a child of the worker's bead, with no metadata.
+        rows = {**self.EPIC_ROWS, "tally-88k.5": {"id": "tally-88k.5", "parent": "tally-88k.3",
+                                                  "external_ref": "fleet-discovery:ab"}}
+        self.assertIn("Discovered while working tally-88k.3", self.queued_body(rows)[0])
+
+    def test_an_owners_bead_is_queued_with_its_epic_only(self):
+        rows = {**self.EPIC_ROWS, "tally-88k.5": {"id": "tally-88k.5", "parent": "tally-88k"}}
+        body, dependents = self.queued_body(rows)
+        self.assertIn("Exit 2 on bad input.", body)
+        self.assertNotIn("the epic wins", body)
+        dependents.assert_not_called()
+
+    def test_a_bead_without_an_epic_or_a_readable_server_is_queued_as_it_is(self):
+        self.assertEqual(self.queued_body({"tally-88k.5": {"id": "tally-88k.5"}})[0], "Use exit 1.")
+        with patch.object(scan.server_beads, "show", side_effect=scan.server_beads.Unreachable("down")), \
+                patch.object(scan.beads, "create", return_value="fleet-1") as create, patch("builtins.print"):
+            scan.queue_repo_bead("o/tally", "tally", {"id": "t-1", "title": "T", "description": "Do X."}, "local", {})
+        self.assertEqual(create.call_args.kwargs["body"], "Do X.")
 
     def test_intake_marks_an_ask_bead_and_clears_the_mark_when_the_label_goes(self):
         with patch.object(scan.beads, "create", return_value="fleet-1") as create, patch("builtins.print"):

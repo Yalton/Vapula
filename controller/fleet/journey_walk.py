@@ -28,6 +28,8 @@ MAX_BUGS = 10  # bug beads filed per walk
 TITLE_CHARS = 120
 BODY_CHARS = 4_000
 NOTE_CHARS = 3_000
+LATER_EPICS = 5  # epics waiting for the walked one that the prompt names
+LATER_CHARS = 300  # of each one's description
 
 # Epic metadata written by the scanner. STATE is "" (walk due), "running", or "owner".
 STATE = "fleet_walk_state"
@@ -48,7 +50,7 @@ Epic {epic_id}: {title}
 {description}
 Its pieces (all merged):
 {children}
-{previous}
+{previous}{later}
 1. From the epic and its pieces, list the user journeys it promises: the end-to-end things a user
    now does (for example "draft a course, read a lesson, take its quiz, review the cards"). Use
    the epic's own words where it states them. A journey crosses pieces; it is not one feature.
@@ -69,8 +71,20 @@ Its pieces (all merged):
 """
 
 
-def prompt(*, repo, epic, children, try_command="", previous=()):
-    """The walker's prompt; *previous* are the bug titles an earlier walk filed, now closed."""
+def later_epics(later, limit=LATER_EPICS):
+    """One line per open epic that waits for this one: its id, title and start of its text."""
+    return "".join(f"- {epic.get('id')}: {epic.get('title', '')}"
+                   + (f": {text}\n" if (text := _text(epic.get("description") or "", LATER_CHARS)) else "\n")
+                   for epic in list(later)[:limit])
+
+
+def prompt(*, repo, epic, children, try_command="", previous=(), later=()):
+    """The walker's prompt; *previous* are the bug titles an earlier walk filed, now closed.
+    *later* are the open epics that wait for this one (vap-vi32): what they will build is
+    missing here by design, so the walker must not file it."""
+    after = ("\nThese later epics wait for this one and are not built yet. Something missing here that "
+             "one of them covers is not a bug of this epic: do not file it.\n" + later_epics(later)
+             if later else "")
     lines = "".join(f"- {child.get('id')}: {child.get('title', '')}\n" for child in children[:40])
     before = ("\nAn earlier walk found these bugs; they have since been fixed and merged. Check them "
               "again on the way:\n" + "".join(f"- {title}\n" for title in previous[:MAX_BUGS])
@@ -79,7 +93,7 @@ def prompt(*, repo, epic, children, try_command="", previous=()):
              else "   Find how to start the program in README.md or AGENTS.md, or from the code.\n")
     return PROMPT.format(repo=repo, epic_id=epic.get("id", ""), title=epic.get("title", ""),
                          description=(epic.get("description") or "").strip()[:6_000],
-                         children=lines or "- (none listed)\n", previous=before, start=start,
+                         children=lines or "- (none listed)\n", previous=before, later=after, start=start,
                          result=RESULT_FILE)
 
 

@@ -111,6 +111,33 @@ def render_task(bead):
     return "\n\n".join(part for part in parts if part)
 
 
+EPIC_CONTEXT_CHARS = 4_000
+SOURCE_CONTEXT_CHARS = 1_500
+
+
+def render_context(epic, *, source=None, later=(), fleet_filed=False):
+    """What a bead's worker needs from above the bead (vap-vi32), appended to render_task: the
+    text of its *epic*; for a bead the fleet filed itself (a discovery or a journey walk bug),
+    that the epic wins over it, the bead its worker was on (*source*) and the open epics that
+    wait for this one (*later*), whose work is not built here. "" without an epic."""
+    if not epic:
+        return ""
+    from fleet import journey_walk  # the same list the walker is given
+    parts = [f"## Epic {epic.get('id')}: {epic.get('title', '')}\n\n"
+             + ("The fleet filed this bead itself, from a worker's finding. Where it contradicts the epic "
+                "below, the epic wins; say so in your report.\n\n" if fleet_filed else
+                "This bead is one piece of the epic below. Keep to what the epic specifies.\n\n")
+             + (epic.get("description") or "").strip()[:EPIC_CONTEXT_CHARS]]
+    if source:
+        parts.append(f"## Discovered while working {source.get('id')}: {source.get('title', '')}\n\n"
+                     + render_task({**source, "metadata": {}})[:SOURCE_CONTEXT_CHARS])
+    if later:
+        parts.append("## Owned by later epics\n\nThese epics wait for this one and own the work they describe. "
+                     "Do not build it here, even if this bead asks for it; report that instead.\n\n"
+                     + journey_walk.later_epics(later).rstrip())
+    return "".join(f"\n\n{part.strip()}" for part in parts)
+
+
 def owner_answers(value):
     """The answers in a bead's fleet_owner_answers value (a JSON list, or its text)."""
     if isinstance(value, str):

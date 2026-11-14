@@ -5510,6 +5510,32 @@ def bug_work(issue, bead):
     return bug_outcome.is_bug(issue.get("labels"))
 
 
+FLEET_FILED_REFS = ("fleet-discovery:", "fleet-walk:")  # beads the fleet filed from a worker's finding
+
+
+def bead_context(database, claimed):
+    """The epic context a claimed repo bead's worker is given below its task (vap-vi32,
+    bead_work.render_context). Advisory: "" when the bead has no epic or the server
+    cannot be read, so the bead is queued either way."""
+    try:
+        row = server_beads.show(database, claimed["id"]) or claimed
+        epic = server_beads.epic_of(database, row)
+        if not epic:
+            return ""
+        ref = str(row.get("external_ref") or "")
+        fleet_filed = ref.startswith(FLEET_FILED_REFS)
+        # A discovery filed before vap-ga1b is a child of its source and carries no metadata.
+        source_id = (row.get("metadata") or {}).get(server_beads.DISCOVERED_FROM_KEY) or (
+            row.get("parent") if ref.startswith(FLEET_FILED_REFS[0]) and row.get("parent") != epic["id"] else None)
+        return bead_work.render_context(
+            epic, source=server_beads.show(database, source_id) if source_id else None,
+            later=server_beads.dependent_epics(database, epic["id"]) if fleet_filed else (),
+            fleet_filed=fleet_filed)
+    except Exception as exc:  # noqa: BLE001 - context is a help, never a reason to drop the claim
+        print(f"  {claimed.get('id')}: epic context not read ({one_line(exc, None)})", file=sys.stderr)
+        return ""
+
+
 def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=None, token=None):
     """Put a claimed repo bead in the fleet queue as a mirror bead; return its id,
     or None when an owner's fleet:adopt-head was refused and the bead handed back.
@@ -5526,7 +5552,7 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None, override=N
     pinned = f", agent {agent}" if agent else ""
     ref = bead_work.external_ref(repo, claimed["id"])
     title = claimed.get("title") or claimed["id"]
-    body = bead_work.render_task(claimed)
+    body = bead_work.render_task(claimed) + bead_context(database, claimed)
     now = datetime.now(timezone.utc).isoformat()
     existing = index.get(ref)
     if existing is None:
@@ -6149,7 +6175,12 @@ def _start_walk(repo, database, epic, children, settings, token):
     previous = [child.get("title", "") for child in children
                 if any(ref == (child.get("external_ref") or "") for ref in
                        (journey_walk.bug_ref(epic["id"], round_ - 1, n) for n in range(journey_walk.MAX_BUGS)))]
-    text = journey_walk.prompt(repo=repo, epic=epic, children=children,
+    try:
+        later = server_beads.dependent_epics(database, epic["id"])
+    except Exception as exc:  # noqa: BLE001 - the walk runs without them
+        print(f"  {repo} {epic['id']}: later epics not read ({one_line(exc, token)})", file=sys.stderr)
+        later = []
+    text = journey_walk.prompt(repo=repo, epic=epic, children=children, later=later,
                                try_command=(settings.get("try_command") or ""), previous=previous)
 
     def on_worker(name):
@@ -9255,8 +9286,13 @@ the options you see, to `{workdir}/.fleet-needs-owner.md` and finish without bui
 The owner answers on the bead's thread and the next run builds it. If the bead and its
 answers settle everything you need, build it as usual instead.
 """
+# vap-ga1b: a discovery that waits for other work was dispatched at once and went to the owner.
+DISCOVERED_BEAD_RULE = (
+    "The controller files it as a bead that starts after yours has merged.\n"
+    "   If it must also wait for other open beads (\"once X and Y land, ...\"), list their ids in an\n"
+    "   optional `waits_for` list, and it starts when they have merged too.")
 BEAD_WORKER_PROMPT = WORKER_PROMPT.replace("Work issue #{number}", "Work bead {number}", 1).replace(
-    "The controller creates the remote issue.", "The controller files it as a child bead.", 1) + LEARNED_STEP
+    "The controller creates the remote issue.", DISCOVERED_BEAD_RULE, 1) + LEARNED_STEP
 assert BEAD_WORKER_PROMPT.startswith("Work bead {number}")
 assert bead_work.LEARNED_FILE in LEARNED_STEP
 assert bead_work.NEEDS_OWNER_FILE in LEARNED_STEP and publication_review.ASSUMPTIONS in LEARNED_STEP

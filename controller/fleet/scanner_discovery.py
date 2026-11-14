@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 from fleet import maintenance, project, server_beads
@@ -37,10 +38,67 @@ def discovery_refusal(bead):
     return None
 
 
+WAITS_KEY = "waits_for"  # the open beads a bead-run discovery must wait for (vap-ga1b)
+MAX_WAITS = 10
+_BEAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def _waits(value):
+    """The bead ids in a row's waits_for. Anything else is dropped: a worker's slip in
+    naming them must not cost the discovery, and an id is later a bd argument."""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and _BEAD_ID.fullmatch(item)][:MAX_WAITS]
+
+
+# Likely-duplicate test for bead discoveries (vap-5som). Missing a duplicate costs one
+# no-op bead; merging two different problems loses one, so every rule needs two signals.
+_TITLE_WORD = re.compile(r"[a-z0-9]+")
+_FILE_NAME = re.compile(r"(?<![\w.-])(?:[\w.-]+/)*([\w-]{2,}(?:\.[\w-]+)*\.[A-Za-z][A-Za-z0-9]{0,4})(?![\w/])")
+_QUOTED = re.compile(r"""(?<!\w)(["'`])([^"'`\n]{8,200})\1(?!\w)""")
+_FILLER = frozenset("a an the in of to for and or is are on with that this it its there".split())
+DUPLICATE_TITLE_WORDS = 3  # an equal title shorter than this ("Fix tests") says too little
+DUPLICATE_OVERLAP = 0.6  # shared title words over all title words, with a shared file name
+
+
+def _traits(title, text):
+    words = [word for word in _TITLE_WORD.findall(title.lower()) if word not in _FILLER]
+    both = f"{title}\n{text}"
+    quotes = {" ".join(match.group(2).lower().split()) for match in _QUOTED.finditer(both)}
+    return (words, {name.lower() for name in _FILE_NAME.findall(both)},
+            {quote for quote in quotes if len(quote.split()) >= 3})
+
+
+def duplicate_of(row, peers):
+    """The first of *peers* (bead rows) that likely reports the same problem as *row*, or None.
+
+    The same problem means: an equal title of at least DUPLICATE_TITLE_WORDS words whose
+    file names do not contradict; or a shared file name together with either mostly the
+    same title words or the same quoted text of three words or more.
+    """
+    words, files, quotes = _traits(row["title"], row.get("body") or "")
+    for peer in peers:
+        other_words, other_files, other_quotes = _traits(peer.get("title") or "", peer.get("description") or "")
+        shared_file = bool(files & other_files)
+        if words == other_words:
+            if len(words) >= DUPLICATE_TITLE_WORDS and (shared_file or not (files and other_files)):
+                return peer
+            continue
+        union = set(words) | set(other_words)
+        if shared_file and (quotes & other_quotes
+                            or len(set(words) & set(other_words)) >= DUPLICATE_OVERLAP * len(union)):
+            return peer
+    return None
+
+
 def ingest_discoveries(workspace, repo, token, source=None, refuse=None, *, gitea, agent_tier=None):
     """File a worker's credential-free JSON file as labeled Gitea issues, or,
-    for a run of a repo bead (*source* is (database, bead id)), as child beads
-    of that bead on the beads server.
+    for a run of a repo bead (*source* is (database, bead id)), as beads on the
+    beads server: beside that bead, blocked by it and by the open beads the row
+    names in `waits_for` (server_beads.file_discovered, vap-ga1b). A row an open
+    bead beside it already covers becomes a note on that bead (duplicate_of).
 
     A child inherits its parent's agent pin through the parent chain, so its
     tier label is the pinned agent's (*agent_tier*(agent id)), not the one the
@@ -74,9 +132,9 @@ def ingest_discoveries(workspace, repo, token, source=None, refuse=None, *, gite
         raise RuntimeError(f"invalid {DISCOVERIES_FILE}: {exc.__class__.__name__}") from None
     if not isinstance(rows, list) or len(rows) > 20:
         raise RuntimeError(f"invalid {DISCOVERIES_FILE}: expected a list")
-    normalized = []
+    normalized, waits = [], []
     for row in rows:
-        if set(row) - {"title", "body", "tier"} or not isinstance(row.get("title"), str):
+        if set(row) - {"title", "body", "tier", WAITS_KEY} or not isinstance(row.get("title"), str):
             raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
         title, body = row["title"].strip(), row.get("body", "")
         tier = row.get("tier", "frontier")
@@ -87,16 +145,34 @@ def ingest_discoveries(workspace, repo, token, source=None, refuse=None, *, gite
         if not title or len(title) > 120 or not isinstance(body, str) or len(body) > 4000 or tier not in project.TIERS:
             raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
         normalized.append({"title": title, "body": body.strip(), "tier": tier})
+        waits.append(_waits(row.get(WAITS_KEY)))
     if source:
         mark = server_beads.handoff_mark(*source) if normalized else None
         pinned = agent_tier(mark[1]) if mark and mark[0] == "agent" and agent_tier else None
+        database, source_id = source
+        parent = ((server_beads.show(*source) or {}).get("parent") or source_id) if normalized else source_id
+        peers = [peer for peer in (server_beads.open_children(database, parent) if normalized else [])
+                 if peer.get("id") != source_id]
         created = []
-        for row in normalized:
+        for row, after in zip(normalized, waits):
+            # The reference covers title, body and tier only, as before waits_for existed.
             ref = "fleet-discovery:" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
-            child = server_beads.file_child(*source, row["title"], row["body"],
-                                            labels=[f"tier:{pinned or row['tier']}"], ref=ref)
+            # A peer with this reference is this row, filed by a try that failed later.
+            twin = None if any(peer.get("external_ref") == ref for peer in peers) else duplicate_of(row, peers)
+            if twin:
+                if ref not in (twin.get("notes") or ""):
+                    server_beads.note(database, twin["id"], (
+                        f"The worker of {source_id} found what looks like the same problem; no second "
+                        f"bead was filed ({ref}).\n\n{row['title']}\n\n{row['body']}").strip())
+                    twin["notes"] = f"{twin.get('notes') or ''}\n{ref}"
+                print(f"  {repo} {source_id}: discovery {row['title']!r} is already {twin['id']}; noted there")
+                continue
+            child = server_beads.file_discovered(database, source_id, parent, row["title"], row["body"],
+                                                 labels=[f"tier:{pinned or row['tier']}"], ref=ref, waits=after)
             if child:
                 created.append(child)
+                peers.append({"id": child, "title": row["title"], "description": row["body"],
+                              "external_ref": ref})
         path.unlink()
         return created
     labels = {label.get("name"): label.get("id") for label in (gitea(f"/repos/{repo}/labels?limit=100", token) or [])}

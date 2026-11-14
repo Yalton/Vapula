@@ -108,7 +108,9 @@ class FakeBd:
         if command[-4:] == ["config", "get", "issue_prefix", "--json"]:
             return subprocess.CompletedProcess(command, 0, stderr="", stdout=json.dumps(
                 {"key": "issue_prefix", "schema_version": 1, "value": self.prefix}))
-        return subprocess.CompletedProcess(command, 0, stdout=self.answers.get(verb, ""), stderr="")
+        answer = self.answers.get(verb, "")
+        return subprocess.CompletedProcess(command, 0, stderr="",
+                                           stdout=answer(command) if callable(answer) else answer)
 
     def commands(self, verb):
         return [c for c, _ in self.calls if verb in c]
@@ -504,6 +506,62 @@ class CommandTests(ServerBeadsTestCase):
             {"depends_on_id": "vap-1", "type": "blocks"}]}])})
         server_beads.file_dependent_child("vap", "vap-e", "vap-1", "t", "b", labels=[], ref="r")
         self.assertEqual(fake.commands("create") + fake.commands("dep"), [])
+
+    # vap-ga1b: bd calls a child of an open bead ready, and refuses a blocking dependency
+    # on the child's own parent. Discovered work is filed beside its source instead.
+
+    def test_file_discovered_files_beside_the_source_and_blocked_by_it(self):
+        beads_ = {"vap-e.2": {"id": "vap-e.2", "status": "open"}, "vap-e.3": {"id": "vap-e.3", "status": "closed"}}
+        fake = self.bd(answers={"list": "[]", "create": "vap-e.4\n", "show": lambda command: json.dumps(
+            [beads_[command[command.index("show") + 1]]] if command[command.index("show") + 1] in beads_ else [])})
+        self.assertEqual(server_beads.file_discovered(
+            "vap", "vap-e.1", "vap-e", "-odd title", "body", labels=["tier:local"], ref="fleet-discovery:ab",
+            waits=["vap-e.2", "vap-e.3", "vap-nope", "vap-e", "vap-e.1", "vap-e.2"]), "vap-e.4")
+        command, kwargs = fake.calls[-1]
+        self.assertEqual(command[command.index("--actor") + 1], "fleet")
+        self.assertEqual(command[command.index("create"):], [
+            "create", "--title", "-odd title", "--parent", "vap-e", "--no-inherit-labels",
+            "--labels", "tier:local", "--external-ref", "fleet-discovery:ab",
+            "--metadata", json.dumps({"fleet_discovered_from": "vap-e.1"}),
+            "--deps", "vap-e.1,vap-e.2",  # the closed, unknown and parent ids are left out
+            "--stdin", "--allow-empty-description", "--silent"])
+        self.assertEqual(kwargs["input"], "body")
+
+    def test_file_discovered_under_a_bead_without_a_parent_stays_its_child(self):
+        # bd refuses a dependency on the bead's own parent, so only the named beads hold it.
+        fake = self.bd(answers={"list": "[]", "create": "vap-1.1\n"})
+        self.assertEqual(server_beads.file_discovered("vap", "vap-1", "vap-1", "t", "b", labels=["tier:local"],
+                                                      ref="r"), "vap-1.1")
+        command = fake.commands("create")[-1]
+        self.assertEqual(command[command.index("--parent") + 1], "vap-1")
+        self.assertNotIn("--deps", command)
+
+    def test_file_discovered_skips_a_ref_already_filed(self):
+        fake = self.bd(answers={"list": json.dumps([{"id": "vap-e.4"}])})
+        self.assertIsNone(server_beads.file_discovered("vap", "vap-e.1", "vap-e", "t", "b", labels=[], ref="r"))
+        self.assertEqual(fake.commands("create"), [])
+
+    def test_file_discovered_drops_the_named_beads_when_bd_refuses_them(self):
+        # A named bead bd will not take (an ancestor, a cycle) never loses the discovery.
+        def create(command):
+            if "vap-e.1,vap-x" in command:
+                raise subprocess.CalledProcessError(1, command, stderr="would create a deadlock")
+            return "vap-e.4\n"
+        fake = self.bd(answers={"list": "[]", "create": create,
+                                "show": json.dumps([{"id": "vap-x", "status": "open"}])})
+        with patch("builtins.print"):
+            self.assertEqual(server_beads.file_discovered("vap", "vap-e.1", "vap-e", "t", "b", labels=["tier:local"],
+                                                          ref="r", waits=["vap-x"]), "vap-e.4")
+        command = fake.commands("create")[-1]
+        self.assertEqual(command[command.index("--deps") + 1], "vap-e.1")
+
+    def test_open_children_lists_the_open_and_running_children(self):
+        rows = [{"id": "vap-e.1", "status": "open"}, {"id": "vap-e.2", "status": "in_progress"}]
+        fake = self.bd(answers={"list": json.dumps(rows)})
+        self.assertEqual(server_beads.open_children("vap", "vap-e"), rows)
+        command = fake.commands("list")[-1]
+        self.assertEqual(command[command.index("list"):], ["list", "--parent", "vap-e", "--status",
+                                                           "open,in_progress", "--limit", "0", "--json"])
 
     def test_release_hands_back_only_a_fleet_claim(self):
         fake = self.bd()
@@ -2680,6 +2738,26 @@ class FinishedEpicTests(unittest.TestCase):
                 self.CHILDREN = {**FinishedEpicTests.CHILDREN, "m3.1": [{"id": "m3.1.1", "status": state}]}
                 with patch.object(server_beads, "run_json", side_effect=self.listed):
                     self.assertEqual([epic["id"] for epic, _ in server_beads.finished_epics("vap")], finished)
+
+    def test_epic_of_is_the_nearest_epic_above_a_bead(self):
+        rows = {"e": {"id": "e", "issue_type": "epic"}, "e.1": {"id": "e.1", "parent": "e", "issue_type": "task"},
+                "e.1.1": {"id": "e.1.1", "parent": "e.1"}, "t": {"id": "t"}, "loop": {"id": "loop", "parent": "loop"}}
+        with patch.object(server_beads, "show", side_effect=lambda database, bead_id: rows.get(bead_id)):
+            self.assertEqual(server_beads.epic_of("vap", rows["e.1.1"])["id"], "e")
+            self.assertEqual(server_beads.epic_of("vap", rows["e.1"])["id"], "e")
+            for alone in ("e", "t", "loop"):
+                self.assertIsNone(server_beads.epic_of("vap", rows[alone]))
+            self.assertIsNone(server_beads.epic_of("vap", {"id": "x", "parent": "gone"}))
+
+    def test_dependent_epics_are_the_open_epics_an_epic_blocks(self):
+        # vap-vi32: M2 waits for M1, so M2's scope is not a gap in M1.
+        rows = [{"id": "m2", "issue_type": "epic", "status": "open", "dependency_type": "blocks"},
+                {"id": "m1.1", "issue_type": "task", "status": "open", "dependency_type": "parent-child"},
+                {"id": "done", "issue_type": "epic", "status": "closed", "dependency_type": "blocks"},
+                {"id": "seen", "issue_type": "epic", "status": "open", "dependency_type": "related"}]
+        with patch.object(server_beads, "run_json", return_value=rows) as run_json:
+            self.assertEqual([row["id"] for row in server_beads.dependent_epics("vap", "m1")], ["m2"])
+        run_json.assert_called_once_with("vap", ["dep", "list", "m1", "--direction", "up"])
 
     def test_open_descendants_walks_every_level(self):
         tree = {"e": [{"id": "e.1", "status": "closed"}, {"id": "e.2", "status": "open"}],
