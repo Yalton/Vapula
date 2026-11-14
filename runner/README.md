@@ -9,7 +9,7 @@ the data port.
 |---|---|
 | `vapula_runner/execute.py` | one run in a hardened container, and its clean-up |
 | `vapula_runner/server.py` | the data port: snapshot in, output stream out, outputs afterwards |
-| `vapula_runner/ticket.py` | run tickets; also imported by the controller to sign them |
+| `vapula_runner/ticket.py` | run tickets and the canonical run request; also imported by the controller to sign them |
 | `vapula_runner/__main__.py` | the daemon |
 | `images/` | the run images |
 
@@ -100,24 +100,54 @@ are open to change once step 1 has been measured.
 
 ## Tickets
 
-Every request carries a ticket for the run id in its address:
+Every request carries a ticket for the run id in its address. This is
+ticket format v2; v1, which did not cover the run request, is refused.
 
 ```
-Authorization: Vapula-Ticket v1.<expires>.<client>.<mac>
+Authorization: Vapula-Ticket v2.<expires>.<client>.<request>.<mac>
 ```
 
 - `expires`: whole seconds since the Unix epoch, decimal.
 - `client`: the client's name (1 to 128 printable ASCII characters without
   spaces), UTF-8, base64url without padding.
+- `request`: the SHA-256 of the run request, base64url without padding (43
+  characters), or `-` for a ticket that cannot start a run.
 - `mac`: HMAC-SHA256, base64url without padding, keyed with the runner's
   secret, over the bytes
-  `"vapula-run-ticket" NUL "v1" NUL <run id> NUL <client> NUL <expires>`.
+  `"vapula-run-ticket" NUL "v2" NUL <run id> NUL <client> NUL <expires> NUL <request>`,
+  with `<request>` exactly as it is written in the ticket (the 43
+  characters, or `-`). The version is part of what is signed, so a v1 MAC
+  is never a v2 MAC.
+
+There are two kinds of ticket, told apart by the `request` field:
+
+- **A ticket that starts a run** names the one run request it was signed
+  for. The hash is taken over the bytes of the request as they travel: the
+  content of the `Vapula-Run` header once its base64url is decoded. The
+  runner hashes the bytes it received, before it reads them as JSON, and
+  refuses the start (403) unless the hash is the one in the ticket. It does
+  not encode the request again, so there is no encoding of the runner's
+  that could differ from the signer's; the spelling of the base64 (padded
+  or not) is not part of the request. Signer and sender agree on the bytes
+  by both using the canonical encoding below.
+- **A ticket without a request** (`-`) cannot start a run (403). It is
+  bound to the run id and the client, as every ticket is, and is all that
+  status, outputs and cancel need. Whoever issues a ticket again for a run
+  that has outlived its first one (`vap-oq6f.24`) signs this kind, and
+  needs to know only the run id and the client's name, not the request.
+
+A ticket that starts a run is also accepted for that run's status, outputs
+and cancel while it lasts; the request field is not looked at there.
 
 `vapula_runner/ticket.py` is the one implementation: `sign(secret, run_id,
-client, expires)` and `verify(secret, ticket, run_id)`. It imports only the
-standard library and nothing else from the runner, and works on Python 3.9,
-so the controller and `bin/vapula` can load the file as it is. Signers
-should give a ticket `ticket.DEFAULT_LIFETIME` (300 seconds).
+client, expires, request=None)` with `request` the bytes that will be sent,
+`verify(secret, ticket, run_id)`, `check_request(found, received)`,
+`canonical_request(object)` and `request_digest(bytes)`. It imports only
+the standard library and nothing else from the runner, and works on Python
+3.9, so the controller can load the file as it is. `bin/vapula` does not
+import it and repeats `sign` and `canonical_request`;
+`controller/tests/test_vapula_run.py` holds the two to the same bytes.
+Signers should give a ticket `ticket.DEFAULT_LIFETIME` (300 seconds).
 
 What the runner enforces:
 
@@ -127,6 +157,12 @@ What the runner enforces:
 - A ticket is bound to its run id: presented for another run it does not
   verify. A run id is a lower-case letter or digit followed by up to 62
   lower-case letters, digits and dashes.
+- A start is bound to its request: any other request, or the same one with
+  one byte changed, is answered 403 `signed for another run request`, and a
+  ticket without a request 403 `not signed to start a run`. The comparison
+  takes constant time, the answer and the log name no hash, and the run id
+  is not used up, so the request the ticket was signed for can still be
+  sent.
 - A ticket starts one run. The first upload that is accepted uses the run
   id up, whether the run then succeeds or not; the runner remembers it, on
   disk as well, until the ticket has expired, and for as long as it still
@@ -140,6 +176,55 @@ What the runner enforces:
   ticket's lifetime.
 - Neither the secret nor a ticket is written to the log.
 
+### The canonical run request
+
+The one encoding of a run request. A client sends exactly these bytes
+(base64url, in `Vapula-Run`) and a signer hashes exactly these bytes, so a
+router can sign for the request it approved without seeing what the client
+will send. `canonical_request` in `ticket.py` is the definition in code.
+
+The request is a JSON object (see the table under "Wire protocol"),
+written as JSON in UTF-8 with:
+
+- **No white space** anywhere outside strings: `{"a":1,"b":[2,3]}`.
+- **Object keys in ascending order of their Unicode code points**, at every
+  depth. (Not UTF-16 order: U+FFFF sorts before U+1F600.) Lists
+  keep their order.
+- **Strings** between double quotes, every character as itself in UTF-8,
+  except: `"` as `\"`, `\` as `\\`, and the characters below U+0020 as
+  `\b` `\t` `\n` `\f` `\r` where JSON has such a short form and as
+  `\u00XX` with lower-case hexadecimal digits otherwise. Nothing else is
+  escaped: not `/`, not U+007F, not non-ASCII. Strings are not normalised:
+  `é` as one code point and as `e` with a combining accent are different.
+  A string that is not valid Unicode (a lone surrogate) cannot be encoded.
+- **Whole numbers** in decimal without a sign for zero or positive values,
+  with `-` for negative ones, no leading zeros, no exponent, no fraction.
+- **Other numbers** (floats): one that is a whole number of magnitude below
+  2^53 is written as that whole number (`4.0` and `-0.0` become `4` and
+  `0`), so `--cpus 4` and `cpus = 4` are one request. Any other is written
+  as the shortest decimal text that reads back as the same double, in the
+  form Python's `repr` gives it: `2.5`, `0.1`, `1e-07`, `1e+22`,
+  `9007199254740992.0`. Not-a-number and the infinities cannot be encoded.
+- `true`, `false`, `null` as in JSON; `true` is not `1`.
+- **Nothing added and nothing left out.** The encoding does not know the
+  request's keys or their defaults. A request without `detach` and one with
+  `"detach": false` do the same on the runner and are still two requests
+  with two hashes; so are a request without `image` (the runner's default
+  image) and one that names that image. A signer signs the object it
+  approved, and the client sends that object.
+- At most 16 lists and objects inside one another.
+
+In Python: `json.dumps(request, sort_keys=True, separators=(",", ":"),
+ensure_ascii=False, allow_nan=False).encode("utf-8")`, after turning each
+whole float below 2^53 into an `int`.
+
+Example: the request `{"command": ["pytest", "-q"], "image":
+"run-python:local", "cpus": 2.0}` is the 63 bytes
+
+```
+{"command":["pytest","-q"],"cpus":2,"image":"run-python:local"}
+```
+
 ## Wire protocol
 
 HTTP/1.1 without TLS. One request per connection; the runner closes it.
@@ -152,7 +237,9 @@ Request headers:
 - `Authorization`: the ticket.
 - `Content-Length`: required; chunked uploads are not accepted (411).
 - `Vapula-Run`: the run request, a JSON object, UTF-8, base64url (padding
-  optional). One header line, so at most about 64 kB.
+  optional). One header line, so at most about 64 kB. Its decoded bytes
+  must be the ones the ticket was signed for: send the canonical encoding
+  ("The canonical run request").
 
 Request body: the snapshot, one gzip stream holding a tar (see "Snapshot").
 
@@ -182,7 +269,7 @@ Answers before the run starts:
 |---|---|---|
 | 400 | The request or the snapshot is refused; the body says why. | only if the upload had been accepted (a refused snapshot or `workdir`) |
 | 401 | No ticket, or it is refused. | no |
-| 403 | The image is not on the allowlist. | no |
+| 403 | The ticket was not signed for this request, or cannot start a run; or the image is not on the runner's allowlist. | no |
 | 408 | The upload stalled or took too long. | yes |
 | 409 | The run id has already been used. | - |
 | 411, 413 | No `Content-Length`; snapshot too large, compressed or unpacked, or too many members. | 413 after the upload began: yes |
@@ -335,18 +422,24 @@ The data port is plain HTTP on the local network, as the design has it.
 - **Not encrypted.** Anyone who can read the traffic between client and
   runner sees the snapshot (the source tree), the command, the output, the
   outputs, and the ticket.
-- **Not integrity-protected.** The ticket covers the run id, the client's
-  name and the expiry. It does not cover the request (image, command,
-  limits) or the snapshot, so someone who can alter traffic can change what
-  runs, within what the runner's own configuration allows.
+- **The request is integrity-protected, the rest is not.** The ticket
+  covers the run id, the client's name, the expiry and the run request
+  (image, command, working directory, limits, network, caches, outputs,
+  detach): a request altered on the way, or another request sent with the
+  same ticket, is refused. It does not cover the snapshot, the output
+  stream or the outputs download, so someone who can alter traffic can
+  still change the files the approved command runs on, and what the client
+  is shown.
 - **A captured ticket** is good until it expires, for that run id only.
   With it one can read that run's status and outputs, or cancel it. It
   cannot start the run a second time. Taken before the client's own upload
-  arrives, it can start the run with a request of the thief's choosing.
+  arrives, it can start the run with the request it was signed for and no
+  other, on a snapshot of the thief's choosing.
 - **What holds regardless:** no request without a valid ticket reaches
-  Docker or the disk; a ticket cannot be forged or stretched without the
-  secret; and whatever a request says, the run stays inside the container
-  boundary and the runner's allowlist and limits.
+  Docker or the disk; a ticket cannot be forged, stretched or moved to
+  another request without the secret; and whatever a request says, the run
+  stays inside the container boundary and the runner's allowlist and
+  limits.
 
 Keep the port reachable only from machines that may run code on the pool
 (the install step's firewall rule), and treat the network segment as

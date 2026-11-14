@@ -426,7 +426,7 @@ def test_a_configuration_file_others_can_read_is_refused(tmp_path):
 # --- a data port with a stand-in docker --------------------------------------
 
 def encode(request: dict) -> str:
-    return base64.urlsafe_b64encode(json.dumps(request).encode()).rstrip(b"=").decode()
+    return base64.urlsafe_b64encode(ticket.canonical_request(request)).rstrip(b"=").decode()
 
 
 def frames(data: bytes) -> list:
@@ -462,8 +462,12 @@ class Port:
         self.thread.join()
         self.server.close()
 
-    def ticket(self, run_id: str, client: str = "alice", lifetime: float = 120, secret: str = SECRET) -> str:
-        return ticket.sign(secret, run_id, client, int(time.time() + lifetime))
+    def ticket(self, run_id: str, client: str = "alice", lifetime: float = 120, secret: str = SECRET,
+               request=None) -> str:
+        """A ticket for the run; with *request* (an object, or the bytes sent) one that starts it."""
+        if isinstance(request, dict):
+            request = ticket.canonical_request(request)
+        return ticket.sign(secret, run_id, client, int(time.time() + lifetime), request)
 
     def call(self, method: str, path: str, *, ticket=None, body=None, request=None, headers=None):
         """One request: (status, body). A JSON body is decoded."""
@@ -484,9 +488,13 @@ class Port:
         self.last = response
         return response.status, data
 
+    def start_ticket(self, run_id: str, request=None, **options) -> str:
+        """The ticket `run` sends for *request*."""
+        return self.ticket(run_id, request={"command": ["pytest", "-q"], **(request or {})}, **options)
+
     def run(self, run_id: str, request=None, data: bytes = SMALL, **options):
         request = {"command": ["pytest", "-q"], **(request or {})}
-        options.setdefault("ticket", self.ticket(run_id))
+        options.setdefault("ticket", self.ticket(run_id, request=request))
         return self.call("POST", f"/v1/runs/{run_id}", body=data, request=request, **options)
 
     def record(self, run_id: str) -> srv.Record:
@@ -650,10 +658,12 @@ def test_a_request_outside_what_the_runner_allows_is_refused_and_starts_nothing(
 
 
 def test_a_request_that_is_not_a_json_object_is_refused(port):
-    for headers in ({}, {"Vapula-Run": "!!!"}, {"Vapula-Run": encode(["a", "list"])},
-                    {"Vapula-Run": base64.urlsafe_b64encode(b"\xff{").decode()}):
-        status, data = port.call("POST", "/v1/runs/r1", ticket=port.ticket("r1"), body=SMALL, headers=headers)
-        assert status == 400, data
+    # Each ticket is signed for the bytes that are sent, so it is the request that is refused.
+    for headers, sent in (({}, b""), ({"Vapula-Run": "!!!"}, b""), ({"Vapula-Run": "WyJhIiwibGlzdCJd"}, b'["a","list"]'),
+                          ({"Vapula-Run": base64.urlsafe_b64encode(b"\xff{").decode()}, b"\xff{")):
+        status, data = port.call("POST", "/v1/runs/r1", ticket=port.ticket("r1", request=sent), body=SMALL,
+                                 headers=headers)
+        assert status == 400 and "JSON object" in data["error"], data
 
 
 # - tickets
@@ -682,32 +692,32 @@ def test_a_request_without_a_valid_ticket_is_refused_before_anything_happens(por
 
 
 def test_a_ticket_starts_one_run_only(port, docker):
-    text = port.ticket("r1")
+    text = port.start_ticket("r1")
     assert port.run("r1", ticket=text)[0] == 200
     status, data = port.run("r1", ticket=text)
     assert status == 409 and "already been used" in data["error"]
     # Nor does a fresh ticket for the same run id, while the runner remembers the run.
-    assert port.run("r1", ticket=port.ticket("r1"))[0] == 409
+    assert port.run("r1")[0] == 409
     assert docker.verbs().count("create") == 1
 
 
 def test_a_ticket_cannot_start_its_run_again_after_the_runner_restarts(port, docker):
-    text = port.ticket("r1")
+    text = port.start_ticket("r1")
     assert port.run("r1", ticket=text)[0] == 200
-    assert port.run("r9", {"network": "host"}, ticket=port.ticket("r9"))[0] == 400     # refused: not used up
+    assert port.run("r9", {"network": "host"})[0] == 400     # refused: not used up
     port.stop()
     assert (port.work_root / "started.log").read_text().split()[0] == "r1"
     assert stat.S_IMODE((port.work_root / "started.log").stat().st_mode) == 0o600
     port.start()
     assert port.service._records == {}
     assert port.run("r1", ticket=text)[0] == 409
-    assert port.run("r9", ticket=port.ticket("r9"))[0] == 200
+    assert port.run("r9")[0] == 200
     assert docker.verbs().count("create") == 2
 
 
 def test_a_started_run_id_is_forgotten_only_once_its_ticket_has_expired(make_port):
     port = make_port(retain_seconds=0)
-    assert port.run("r1", ticket=port.ticket("r1", lifetime=2))[0] == 200
+    assert port.run("r1", ticket=port.start_ticket("r1", lifetime=2))[0] == 200
     port.service.prune()
     assert port.service._records == {} and "r1" in port.service._started
     assert port.run("r1")[0] == 409
@@ -725,23 +735,114 @@ def test_another_clients_ticket_for_the_same_run_id_sees_nothing(port):
     assert port.call("GET", "/v1/runs/r1/outputs", ticket=port.ticket("r1"))[0] == 200
 
 
+# - the request a ticket was signed for
+
+APPROVED = {"command": ["pytest", "-q"], "image": "run-python:local", "workdir": "src", "cpus": 1, "memory": "1g",
+            "timeout": 60, "network": "none", "caches": {"pip": "/home/worker/.cache/pip"},
+            "outputs": ["results/**"], "detach": False}
+
+
+@pytest.mark.parametrize("change", [
+    {"image": "run-dotnet8:local"}, {"command": ["pytest", "-q", "-x"]}, {"command": ["sh", "-c", "pytest -q"]},
+    {"workdir": ""}, {"cpus": 2}, {"memory": "2g"}, {"timeout": 61}, {"network": "default"},
+    {"caches": {"pip": "/home/worker/.cache/other"}}, {"caches": {"pip": "/home/worker/.cache/pip", "b": "/home/worker/b"}},
+    {"outputs": ["results/**", "src/**"]}, {"outputs": []}, {"detach": True},
+    {"image": None}, {"workdir": None}, {"cpus": None}, {"memory": None}, {"timeout": None}, {"network": None},
+    {"caches": None}, {"outputs": None}, {"detach": None},             # the key left out
+    {"extra": 1},
+])
+def test_a_ticket_signed_for_one_request_does_not_start_another(make_port, docker, change):
+    port = make_port(images=["run-python:local", "run-dotnet8:local"], default_image="run-python:local")
+    assert set(APPROVED) == srv._REQUEST_KEYS, "a request field the ticket test does not vary"
+    other = {key: value for key, value in {**APPROVED, **change}.items() if value is not None}
+    text = port.ticket("r1", request=APPROVED)
+    status, data = port.call("POST", "/v1/runs/r1", ticket=text, body=SMALL, request=other)
+    assert status == 403 and data == {"error": "ticket refused: signed for another run request"}
+    assert docker.calls() == [] and port.left_behind() == [] and port.service._records == {}
+    # The run id is not used up: the request the ticket was signed for still starts.
+    status, data = port.call("POST", "/v1/runs/r1", ticket=text, body=SMALL, request=APPROVED)
+    assert status == 200 and docker.verbs().count("create") == 1
+
+
+def test_a_request_altered_on_the_way_is_refused_whatever_it_then_says(port, docker):
+    sent = ticket.canonical_request({"command": ["pytest", "-qq"]})
+    text = port.ticket("r1", request=sent)
+    for altered in (sent + b" ", b" " + sent, sent.replace(b'","', b'", "'), sent.replace(b"pytest", b"pytesT"),
+                    sent[:-1], b"", b"{}", sent + sent, b'{"command":["pytest","-qq"],"command":["id"]}'):
+        header = base64.urlsafe_b64encode(altered).decode()
+        status, data = port.call("POST", "/v1/runs/r1", ticket=text, body=SMALL, headers={"Vapula-Run": header})
+        assert status == 403 and data == {"error": "ticket refused: signed for another run request"}, altered
+    # No header at all is not the request either.
+    assert port.call("POST", "/v1/runs/r1", ticket=text, body=SMALL)[0] == 403
+    assert docker.calls() == [] and port.left_behind() == []
+    # The same bytes in another spelling of the base64 are the same request.
+    padded = base64.urlsafe_b64encode(sent).decode()
+    assert padded.endswith("=") and padded != encode({"command": ["pytest", "-qq"]})
+    assert port.call("POST", "/v1/runs/r1", ticket=text, body=SMALL, headers={"Vapula-Run": padded})[0] == 200
+
+
+def test_the_runner_hashes_the_bytes_it_received_not_its_own_encoding_of_them(port, docker):
+    # Signed for these bytes, which are not the canonical encoding: what was signed is what runs.
+    sent = b'{ "command" : ["pytest", "-q"] }'
+    assert sent != ticket.canonical_request(json.loads(sent))
+    header = base64.urlsafe_b64encode(sent).decode()
+    status, data = port.call("POST", "/v1/runs/r1", ticket=port.ticket("r1", request=sent), body=SMALL,
+                             headers={"Vapula-Run": header})
+    assert status == 200
+    # And a ticket for the canonical encoding does not cover them.
+    status, data = port.call("POST", "/v1/runs/r2", ticket=port.ticket("r2", request=json.loads(sent)), body=SMALL,
+                             headers={"Vapula-Run": header})
+    assert status == 403
+
+
+def test_a_ticket_signed_without_a_request_cannot_start_a_run_but_follows_one(port, docker):
+    docker.mode("hang")
+    status, data = port.run("r1", ticket=port.ticket("r1"))
+    assert status == 403 and data == {"error": "ticket refused: not signed to start a run"}
+    assert docker.calls() == [] and port.service._records == {}
+    assert port.run("r1", {"detach": True})[0] == 202
+    # Status, outputs and cancel need no request: such a ticket is enough, and so is the one that started the run.
+    for text in (port.ticket("r1"), port.start_ticket("r1", {"detach": True})):
+        assert port.call("GET", "/v1/runs/r1", ticket=text)[0] == 200
+        assert port.call("GET", "/v1/runs/r1/outputs", ticket=text)[0] == 409
+    assert port.call("POST", "/v1/runs/r1/cancel", ticket=port.ticket("r1"))[0] == 202
+    port.wait("r1")
+
+
+def test_a_v1_ticket_is_refused_on_every_route(port, docker):
+    import hashlib
+    import hmac
+    expires = str(int(time.time()) + 120)
+    encode64 = lambda data: base64.urlsafe_b64encode(data).rstrip(b"=").decode()    # noqa: E731
+    message = b"\0".join([b"vapula-run-ticket", b"v1", b"r1", b"alice", expires.encode()])
+    old = f"v1.{expires}.{encode64(b'alice')}.{encode64(hmac.new(SECRET.encode(), message, hashlib.sha256).digest())}"
+    for method, path in (("POST", "/v1/runs/r1"), ("GET", "/v1/runs/r1"), ("GET", "/v1/runs/r1/outputs"),
+                         ("POST", "/v1/runs/r1/cancel")):
+        status, data = port.call(method, path, ticket=old, body=SMALL if method == "POST" else None,
+                                 request={"command": ["true"]})
+        assert status == 401 and "malformed" in data["error"], (method, path, data)
+    assert docker.calls() == [] and port.service._records == {}
+
+
 def test_neither_the_secret_nor_a_ticket_is_ever_logged(port, docker, caplog):
     caplog.set_level(logging.DEBUG)
-    good, other = port.ticket("r1"), port.ticket("r2")
+    good, other = port.start_ticket("r1", {"outputs": ["results/**"]}), port.ticket("r2")
     port.run("r1", {"outputs": ["results/**"]}, ticket=good)
-    port.run("r1", ticket=good)
+    port.run("r1", {"outputs": ["results/**"]}, ticket=good)
+    port.run("r5", {"image": "other"}, ticket=port.start_ticket("r5"))      # not the request it was signed for
     port.call("GET", "/v1/runs/r1", ticket=good)
     port.call("GET", "/v1/runs/r1/outputs", ticket=good)
     port.call("GET", "/v1/runs/r1", ticket=other)
     port.call("GET", "/v1/runs/r1", ticket=good[:-2] + "zz")
     port.call("GET", f"/v1/runs/r1?ticket={good}")
-    port.run("r3", {"image": "nope"}, ticket=port.ticket("r3"))
-    port.run("r4", data=snapshot(member("../evil", b"x")), ticket=port.ticket("r4"))
+    port.run("r3", {"image": "nope"})
+    port.run("r4", data=snapshot(member("../evil", b"x")))
     text = caplog.text
     assert "run r1 client alice" in text and "ticket refused (bad signature)" in text
+    assert "run r5 client alice: request refused (signed for another run request)" in text
     assert SECRET not in text
-    # Not even when a client puts it in the address by mistake.
-    for secret in (good, other, good.rsplit(".", 1)[1], other.rsplit(".", 1)[1]):
+    # Not even when a client puts it in the address by mistake; nor the digest a ticket was signed for.
+    for secret in (good, other, good.rsplit(".", 1)[1], other.rsplit(".", 1)[1], good.split(".")[3]):
         assert secret not in text
     assert "GET /v1/runs/r1 -> 404" in text and "POST /v1/runs/r1 -> 200" in text
 
@@ -804,8 +905,9 @@ def raw(port: Port, text: bytes, wait: float = 5.0) -> bytes:
 
 
 def head(port: Port, run_id: str, length, request=None) -> bytes:
-    lines = [f"POST /v1/runs/{run_id} HTTP/1.1", "Host: runner", f"Authorization: Vapula-Ticket {port.ticket(run_id)}",
-             f"Vapula-Run: {encode(request or {'command': ['true']})}"]
+    request = request or {"command": ["true"]}
+    lines = [f"POST /v1/runs/{run_id} HTTP/1.1", "Host: runner",
+             f"Authorization: Vapula-Ticket {port.ticket(run_id, request=request)}", f"Vapula-Run: {encode(request)}"]
     if length is not None:
         lines.append(f"Content-Length: {length}")
     return "\r\n".join(lines).encode() + b"\r\n\r\n"
@@ -906,8 +1008,9 @@ def test_a_run_given_up_frees_its_slot_even_if_its_directory_cannot_be_removed(m
 
 
 def test_a_request_nested_too_deep_to_parse_is_refused(port):
-    nested = base64.urlsafe_b64encode(b"[" * 20000 + b"]" * 20000).decode()
-    status, data = port.call("POST", "/v1/runs/r1", ticket=port.ticket("r1"), body=SMALL,
+    sent = b"[" * 20000 + b"]" * 20000
+    nested = base64.urlsafe_b64encode(sent).decode()
+    status, data = port.call("POST", "/v1/runs/r1", ticket=port.ticket("r1", request=sent), body=SMALL,
                              headers={"Vapula-Run": nested})
     assert status == 400 and "JSON object" in data["error"]
     assert port.service._active == 0

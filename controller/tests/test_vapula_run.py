@@ -157,10 +157,10 @@ class FakeRunner:
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 route = re.fullmatch(r"/v1/runs/([^/]+)(/outputs|/cancel)?", self.path)
                 encoded = self.headers.get("Vapula-Run", "")
+                sent = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)) if encoded else None
                 request = {"method": self.command, "run_id": route.group(1), "action": route.group(2) or "",
                            "ticket": self.headers.get("Authorization", "").partition(" ")[2], "body": body,
-                           "run": json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-                           if encoded else None}
+                           "sent": sent, "run": json.loads(sent) if encoded else None}
                 outer.requests.append(request)
                 try:
                     outer.script[(self.command, request["action"])](self, request)
@@ -487,9 +487,21 @@ class TicketAndConfigTests(ClientCase):
         expires = int(time.time()) + 300
         mine = cli.sign_ticket(SECRET, "r1-abc", "tester@box", expires)
         self.assertEqual(mine, runner_ticket.sign(SECRET, "r1-abc", "tester@box", expires))
-        self.assertEqual(runner_ticket.verify(SECRET, mine, "r1-abc"), ("r1-abc", "tester@box", expires))
+        self.assertEqual(runner_ticket.verify(SECRET, mine, "r1-abc"), ("r1-abc", "tester@box", expires, ""))
         with self.assertRaises(runner_ticket.TicketError):
             runner_ticket.verify(SECRET, mine, "r2")
+        # The ticket that starts a run is signed for the request, as the runner's own signer does it.
+        sent = cli.canonical_request({"command": ["pytest", "-q"], "image": "run-python:local", "cpus": 2.0})
+        starting = cli.sign_ticket(SECRET, "r1-abc", "tester@box", expires, sent)
+        self.assertEqual(starting, runner_ticket.sign(SECRET, "r1-abc", "tester@box", expires, sent))
+        self.assertTrue(starting.startswith("v2."))
+        found = runner_ticket.verify(SECRET, starting, "r1-abc")
+        runner_ticket.check_request(found, sent)
+        for other in (sent.replace(b"run-python", b"run-dotnet8"), sent + b"\n"):
+            with self.assertRaises(runner_ticket.TicketError):
+                runner_ticket.check_request(found, other)
+        with self.assertRaises(runner_ticket.TicketError):      # and the other kind starts nothing
+            runner_ticket.check_request(runner_ticket.verify(SECRET, mine, "r1-abc"), sent)
         self.assertEqual(cli.TICKET_LIFETIME, runner_ticket.DEFAULT_LIFETIME)
         with patch("getpass.getuser", return_value="some one"), patch("socket.gethostname", return_value="bøx"):
             name = cli.client_name({})
@@ -502,7 +514,80 @@ class TicketAndConfigTests(ClientCase):
         self.assertEqual(self.run_cli("--requires", "python", "--", "true").returncode, 0)
         request, = runner.requests
         self.assertRegex(request["run_id"], r"^[a-z0-9][a-z0-9-]{0,62}$")
-        self.assertEqual(runner_ticket.verify(SECRET, request["ticket"], request["run_id"]).client, "tester")
+        found = runner_ticket.verify(SECRET, request["ticket"], request["run_id"])
+        self.assertEqual(found.client, "tester")
+        # Signed for exactly the bytes that were sent, and those are the canonical encoding.
+        runner_ticket.check_request(found, request["sent"])
+        self.assertEqual(request["sent"], runner_ticket.canonical_request(request["run"]))
+
+    def test_the_request_sent_is_the_canonical_one_whatever_the_options(self):
+        runner = self.fake()
+        runner.script[("POST", "")] = stream(exited(0))
+        (self.repo / ".vapula").mkdir(exist_ok=True)
+        (self.repo / ".vapula" / "run.toml").write_text(
+            'image = "run-python:local"\nrequires = ["python"]\ncpus = 2\ntimeout = 90.5\nnetwork = "none"\n'
+            '[cache]\nnuget = "/home/worker/.nuget/packages"\na = "/home/worker/a"\n[outputs]\npaths = ["Résultats/**"]\n')
+        for arguments in (("--", "sh", "-c", "echo 'é 中 \U0001f600' \"q\""), ("--cpus", "3", "--timeout", "7", "--", "true"),
+                          ("--cpus", "1.5", "--", "true")):
+            done = self.run_cli(*arguments)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            request = runner.requests[-1]
+            self.assertEqual(request["sent"], runner_ticket.canonical_request(request["run"]))
+            runner_ticket.check_request(runner_ticket.verify(SECRET, request["ticket"], request["run_id"]),
+                                        request["sent"])
+        self.assertIn(b'"cpus":3,', runner.requests[-2]["sent"])        # --cpus 3 is the number 3, not 3.0
+        self.assertIn(b'"cpus":1.5,', runner.requests[-1]["sent"])
+        self.assertIn('"outputs":["Résultats/**"]'.encode(), runner.requests[0]["sent"])
+
+    def test_a_command_word_that_is_not_text_is_refused_before_anything_is_sent(self):
+        runner = self.fake()
+        done = self.run_cli("--requires", "python", "--", "printf", b"\xff\xfe")
+        self.assertEqual(done.returncode, 64, done.stderr)
+        self.assertIn(b"the run request cannot be sent: a run request must be valid Unicode", done.stderr)
+        self.assertEqual(runner.connections, 0)
+
+    def test_the_canonical_request_is_the_runners_byte_for_byte(self):
+        """bin/vapula repeats the runner's encoding; one difference and the runner would refuse every run."""
+        full = {"command": ["dotnet", "test", "--filter", "Name~é中\U0001f600"], "image": "gitea.example/fleet/run-dotnet8:latest",
+                "workdir": "src/Tests", "cpus": 8, "memory": "4g", "timeout": 1800, "network": "none",
+                "caches": {"nuget": "/home/worker/.nuget/packages", "a.b": "/home/worker/a", "Z": "/z", "é": "/é"},
+                "outputs": ["TestResults/**", "coverage.xml"], "detach": True}
+        requests = [
+            {"command": ["true"]}, full, dict(reversed(list(full.items()))),
+            {**full, "caches": dict(reversed(list(full["caches"].items())))},
+            # Floats and whole numbers.
+            *({"command": ["true"], "cpus": cpus, "timeout": timeout} for cpus, timeout in (
+                (4, 60), (4.0, 60.0), (0.5, 0.1), (2.5, 1e-7), (1e15, 2.0 ** 53 - 1), (2.0 ** 53, 1e22),
+                (1.5e300, 5e-324), (-0.0, -3.0), (10 ** 30, -7), (1 / 3, 2 / 3), (True, False))),
+            # A key left out, and the same key holding what the runner would default to: two requests.
+            {"command": ["true"], "detach": False}, {"command": ["true"], "network": "default"},
+            {"command": ["true"], "outputs": []}, {"command": ["true"], "caches": {}},
+            {"command": ["true"], "workdir": ""}, {"command": ["true"], "image": ""}, {"command": ["true"], "x": None},
+            # Text: what JSON must escape, what it need not, and every plane of Unicode.
+            {"command": ["a\"b\\c/d", "\n\r\t\b\f\x00\x1f\x7f\x80\x9f", "<>&'\u2028\u2029\ufeff\uffff", "\U00010000\U0010ffff",
+                         "e\u0301", "\u00e9", " lead and trail ", ""]},
+            {"\u00e9": 1, "e": 2, "E": 3, "\U0001f600": 4, "\uffff": 5, "": 6, " ": 7, "\x00": 8, "a\"b": 9},
+            # Nesting, as deep as it goes, and lists in objects in lists.
+            {"a": {"b": {"c": [1, [2.0, [3.5, {"d": [], "c": {}}]]]}}, "command": ("a", ("b",))},
+            {},
+        ]
+        seen = set()
+        for request in requests:
+            mine = cli.canonical_request(request)
+            self.assertEqual(mine, runner_ticket.canonical_request(request), request)
+            self.assertEqual(json.loads(mine), json.loads(json.dumps(request)))
+            seen.add(mine)
+        # Key order is not part of a request; everything else above is.
+        self.assertEqual(len(seen), len(requests) - 3)
+        self.assertEqual(cli.canonical_request({"b": [1.0, "é"], "a": None}), '{"a":null,"b":[1,"é"]}'.encode())
+        deep = {}
+        for _ in range(16):
+            deep = {"a": deep}
+        for bad in (None, [], "text", {"x": float("nan")}, {"x": float("inf")}, {1: "a"}, {"x": b"b"}, {"x": {1, 2}},
+                    {"x": "\ud800"}, {"\udfff": 1}, deep):
+            for encode in (cli.canonical_request, runner_ticket.canonical_request):
+                with self.assertRaises(ValueError):
+                    encode(bad)
 
     def test_a_client_env_others_can_read_is_refused_when_it_holds_the_secret(self):
         runner = self.fake()
@@ -893,7 +978,8 @@ class OutputsTests(ClientCase):
         self.assertEqual((self.repo / "out" / "deep" / "r.txt").read_text(), "result\n")
         fetch, = runner.of("GET", "/outputs")
         self.assertEqual(fetch["run_id"], runner.of("POST")[0]["run_id"])
-        runner_ticket.verify(SECRET, fetch["ticket"], fetch["run_id"])
+        # A ticket of the kind that cannot start a run: the request is not needed to fetch what it made.
+        self.assertEqual(runner_ticket.verify(SECRET, fetch["ticket"], fetch["run_id"]).request, "")
         self.assertEqual(sorted(path.name for path in self.tmp.iterdir()), ["home", "outside", "tree"])   # no temp files
 
     def test_a_run_that_declared_none_or_has_none_fetches_nothing(self):

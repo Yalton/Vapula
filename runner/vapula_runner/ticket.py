@@ -1,25 +1,40 @@
 """Run tickets: what lets a client talk to a runner's data port about one run.
 
-A ticket is an HMAC-SHA256 over the run id, the client's name and an expiry
-time, keyed with a secret only the signer and that runner hold
+A ticket is an HMAC-SHA256 over the run id, the client's name, an expiry
+time and, for the ticket that starts the run, a SHA-256 of the run request,
+keyed with a secret only the signer and that runner hold
 (docs/compute-offload.md, "Shape" and "Runner"). The controller's router
-signs tickets with `sign`; the runner checks them with `verify`.
+signs tickets with `sign`; the runner checks them with `verify` and, before
+it starts a run, `check_request`.
 
 This module is shared with the controller, so it imports nothing but the
 standard library and nothing else from the runner. It works on Python 3.9.
 
 The text of a ticket (ASCII letters, digits, `.`, `-` and `_` only):
 
-    v1.<expires>.<client>.<mac>
+    v2.<expires>.<client>.<request>.<mac>
 
     expires   whole seconds since the Unix epoch, decimal, no leading zero
     client    the client's name, UTF-8, base64url without padding
+    request   SHA-256 of the run request, base64url without padding (43
+              characters), or `-` for a ticket that cannot start a run
     mac       HMAC-SHA256, base64url without padding, keyed with the secret
               (its UTF-8 bytes), over the bytes
-                  "vapula-run-ticket" NUL "v1" NUL <run id> NUL <client> NUL <expires>
+                  "vapula-run-ticket" NUL "v2" NUL <run id> NUL <client> NUL <expires> NUL <request>
+              with <request> as it is written in the ticket
 
 The run id is not in the text: it is in the address the ticket is presented
 at, and a ticket presented for any other run id does not verify.
+
+The run request is hashed as the bytes that travel: what the `Vapula-Run`
+header holds once its base64url is decoded. The runner hashes what it
+received and never encodes a request again, so the only two parties that
+must agree on an encoding are the signer and the sender. They agree by both
+using `canonical_request`, which runner/README.md ("The canonical run
+request") defines; bin/vapula repeats it.
+
+Format v1 (no request field) is refused: its MAC was made over "v1" and can
+never be a v2 MAC.
 
 A ticket is a bearer credential until it expires. Never log one, and never
 put the secret or a ticket into an error message; nothing here does.
@@ -31,11 +46,12 @@ import base64
 import binascii
 import hashlib
 import hmac
+import json
 import re
 import time
 from typing import NamedTuple, Optional
 
-VERSION = "v1"
+VERSION = "v2"
 DEFAULT_LIFETIME = 300      # seconds a signer should give a ticket: "a few minutes"
 MAX_LIFETIME = 600          # a ticket that expires further ahead than this is refused
 MAX_LENGTH = 512            # characters in a ticket's text
@@ -47,10 +63,16 @@ _SECRET = re.compile(r"[!-~]{32,256}")
 _RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _CLIENT = re.compile(r"[!-~]{1,%d}" % MAX_CLIENT_LENGTH)
 _EXPIRES = re.compile(r"[1-9][0-9]{0,11}")
+_DIGEST = re.compile(r"[A-Za-z0-9_-]{43}")       # SHA-256, base64url without padding
+_NO_REQUEST = "-"
 _CONTEXT = b"vapula-run-ticket"
+_MAX_REQUEST_DEPTH = 16     # lists and objects inside one another in a run request
+_EXACT_FLOAT = 2 ** 53      # below this every whole float is one whole number
 
 # Why a ticket was refused; safe to log and to tell the caller.
 MALFORMED, BAD_SIGNATURE, EXPIRED, TOO_FAR_AHEAD = "malformed", "bad signature", "expired", "expires too far ahead"
+NOT_FOR_START = "not signed to start a run"
+OTHER_REQUEST = "signed for another run request"
 
 
 class TicketError(ValueError):
@@ -65,6 +87,7 @@ class Ticket(NamedTuple):
     run_id: str
     client: str
     expires: int
+    request: str = ""       # the request field of a ticket that can start a run, else ""
 
 
 def check_secret(secret: object) -> bytes:
@@ -77,8 +100,57 @@ def check_secret(secret: object) -> bytes:
     return secret.encode("ascii")
 
 
-def _mac(key: bytes, run_id: str, client: str, expires: int) -> str:
-    message = b"\0".join([_CONTEXT, VERSION.encode(), run_id.encode(), client.encode(), str(expires).encode()])
+def _plain(value: object, depth: int) -> object:
+    """*value* as canonical_request writes it: checked, and whole floats as whole numbers."""
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError("a run request cannot hold a number that is not finite")
+        return int(value) if value == int(value) and abs(value) < _EXACT_FLOAT else value
+    if depth >= _MAX_REQUEST_DEPTH:
+        raise ValueError("a run request cannot be nested that deep")
+    if isinstance(value, (list, tuple)):
+        return [_plain(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        if not all(isinstance(key, str) for key in value):
+            raise ValueError("the keys of a run request must be strings")
+        return {key: _plain(item, depth + 1) for key, item in value.items()}
+    raise ValueError("a run request holds only objects, lists, strings, numbers, true, false and null")
+
+
+def canonical_request(request: dict) -> bytes:
+    """The one encoding of a run request: the bytes a client sends and a signer hashes.
+
+    runner/README.md, "The canonical run request", is the definition: JSON in
+    UTF-8 with no white space, object keys in order of their code points,
+    only the escapes JSON requires, and a float that is a whole number below
+    2**53 written as that whole number. Nothing is added or left out: a key
+    that is absent and a key that holds the runner's default are two
+    requests. Raises ValueError for what cannot be encoded.
+    """
+    if not isinstance(request, dict):
+        raise ValueError("a run request must be an object")
+    try:
+        text = json.dumps(_plain(request, 0), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                          allow_nan=False)
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("a run request must be valid Unicode") from None
+
+
+def request_digest(request: bytes) -> str:
+    """The request field of a ticket for the run request with exactly these bytes."""
+    if not isinstance(request, (bytes, bytearray)):
+        raise ValueError("a run request is hashed as the bytes that are sent")
+    return base64.urlsafe_b64encode(hashlib.sha256(request).digest()).rstrip(b"=").decode()
+
+
+def _mac(key: bytes, run_id: str, client: str, expires: int, request: str) -> str:
+    message = b"\0".join([_CONTEXT, VERSION.encode(), run_id.encode(), client.encode(), str(expires).encode(),
+                          request.encode()])
     digest = hmac.new(key, message, hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
 
@@ -87,11 +159,17 @@ def _encode(text: str) -> str:
     return base64.urlsafe_b64encode(text.encode()).rstrip(b"=").decode()
 
 
-def sign(secret: str, run_id: str, client: str, expires: int) -> str:
+def sign(secret: str, run_id: str, client: str, expires: int, request: Optional[bytes] = None) -> str:
     """A ticket letting *client* use run *run_id* until *expires* (seconds since the epoch).
 
-    Raises ValueError for a secret, run id, client name or expiry that cannot
-    be signed. Signers should use `time.time() + DEFAULT_LIFETIME`.
+    *request* is the run request exactly as it will be sent, the bytes of
+    `canonical_request`: the ticket then starts that run with that request
+    and no other. Without it the ticket cannot start a run; it reads the
+    run's status and outputs and cancels it, which is all a ticket issued
+    again for a run already started needs to do.
+
+    Raises ValueError for a secret, run id, client name, expiry or request
+    that cannot be signed. Signers should use `time.time() + DEFAULT_LIFETIME`.
     """
     key = check_secret(secret)
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
@@ -100,7 +178,8 @@ def sign(secret: str, run_id: str, client: str, expires: int) -> str:
         raise ValueError("client name must be 1 to %d printable ASCII characters without spaces" % MAX_CLIENT_LENGTH)
     if isinstance(expires, bool) or not isinstance(expires, int) or not _EXPIRES.fullmatch(str(expires)):
         raise ValueError("expiry must be a positive whole number of seconds since the epoch")
-    return ".".join([VERSION, str(expires), _encode(client), _mac(key, run_id, client, expires)])
+    covered = _NO_REQUEST if request is None else request_digest(request)
+    return ".".join([VERSION, str(expires), _encode(client), covered, _mac(key, run_id, client, expires, covered)])
 
 
 def verify(secret: str, ticket: str, run_id: str, *, now: Optional[float] = None,
@@ -108,7 +187,8 @@ def verify(secret: str, ticket: str, run_id: str, *, now: Optional[float] = None
     """Check *ticket* for *run_id* and return what it says, or raise TicketError.
 
     The signature is compared in constant time and checked before the expiry,
-    so only the holder of a genuine ticket learns that it has expired.
+    so only the holder of a genuine ticket learns that it has expired. This
+    does not look at a run request: a start also needs `check_request`.
     """
     key = check_secret(secret)
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
@@ -116,7 +196,10 @@ def verify(secret: str, ticket: str, run_id: str, *, now: Optional[float] = None
     if not isinstance(ticket, str) or len(ticket) > MAX_LENGTH:
         raise TicketError(MALFORMED)
     parts = ticket.split(".")
-    if len(parts) != 4 or parts[0] != VERSION or not _EXPIRES.fullmatch(parts[1]):
+    if len(parts) != 5 or parts[0] != VERSION or not _EXPIRES.fullmatch(parts[1]):
+        raise TicketError(MALFORMED)
+    covered = parts[3]
+    if covered != _NO_REQUEST and not _DIGEST.fullmatch(covered):
         raise TicketError(MALFORMED)
     expires = int(parts[1])
     try:
@@ -126,12 +209,24 @@ def verify(secret: str, ticket: str, run_id: str, *, now: Optional[float] = None
     # One client name has one spelling, so one signature has one ticket text.
     if not _CLIENT.fullmatch(client) or _encode(client) != parts[2]:
         raise TicketError(MALFORMED)
-    expected = _mac(key, run_id, client, expires)
-    if not hmac.compare_digest(expected.encode(), parts[3].encode("utf-8", "replace")):
+    expected = _mac(key, run_id, client, expires, covered)
+    if not hmac.compare_digest(expected.encode(), parts[4].encode("utf-8", "replace")):
         raise TicketError(BAD_SIGNATURE)
     moment = time.time() if now is None else now
     if moment >= expires:
         raise TicketError(EXPIRED)
     if expires - moment > max_lifetime:
         raise TicketError(TOO_FAR_AHEAD)
-    return Ticket(run_id, client, expires)
+    return Ticket(run_id, client, expires, "" if covered == _NO_REQUEST else covered)
+
+
+def check_request(found: Ticket, request: bytes) -> None:
+    """Raise TicketError unless the verified ticket *found* was signed for exactly the bytes *request*.
+
+    *request* is the run request as it was received. The comparison takes
+    constant time, and the message names neither digest.
+    """
+    if not found.request:
+        raise TicketError(NOT_FOR_START)
+    if not hmac.compare_digest(found.request.encode(), request_digest(request).encode()):
+        raise TicketError(OTHER_REQUEST)

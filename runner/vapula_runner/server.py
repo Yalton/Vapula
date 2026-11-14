@@ -9,9 +9,10 @@ keep the two in step. Standard library only.
     GET  /v1/runs/<run id>/outputs    the declared outputs, as a tar
     POST /v1/runs/<run id>/cancel     stop the run
 
-Every request carries a ticket for its run id (ticket.py). What a request may
-ask for is fixed here and by the configuration: a request never supplies a
-docker flag, a mount, a network name or a volume name.
+Every request carries a ticket for its run id (ticket.py), and the ticket
+that starts a run was signed for that run request and no other. What a
+request may ask for is fixed here and by the configuration: a request never
+supplies a docker flag, a mount, a network name or a volume name.
 """
 
 from __future__ import annotations
@@ -1152,11 +1153,24 @@ class Handler(BaseHTTPRequestHandler):
         length = self._length()
         if length > config.max_snapshot_bytes:
             raise Refused(413, f"the snapshot is larger than {config.max_snapshot_bytes} bytes")
+        malformed = Refused(400, f"the {RUN_HEADER} header must be base64url of a JSON object")
         try:
             encoded = self.headers.get(RUN_HEADER, "")
-            raw = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8"))
-        except (binascii.Error, ValueError, RecursionError):      # RecursionError: JSON nested too deep
-            raise Refused(400, f"the {RUN_HEADER} header must be base64url of a JSON object") from None
+            sent = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        except (binascii.Error, ValueError):
+            raise malformed from None
+        # The ticket was signed for one request. The bytes that arrived are hashed as they
+        # are, before anything reads them, so there is no second encoding to disagree with.
+        try:
+            tickets.check_request(found, sent)
+        except tickets.TicketError as error:
+            log.warning("%s run %s client %s: request refused (%s)", self.client_address[0], found.run_id,
+                        found.client, error.reason)
+            raise Refused(403, str(error)) from None
+        try:
+            raw = json.loads(sent.decode("utf-8"))
+        except (ValueError, RecursionError):      # RecursionError: JSON nested too deep
+            raise malformed from None
         request = check_request(config, raw)
         record = service.reserve(found, request)
         try:

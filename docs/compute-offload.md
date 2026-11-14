@@ -249,8 +249,9 @@ needs only Python and Docker.
 For each run it:
 
 1. Accepts the snapshot on its data port, checking the controller's ticket
-   (HMAC over run id, client, expiry, with a per-runner secret; valid for
-   one run and a few minutes).
+   (HMAC over run id, client, expiry and a SHA-256 of the run request, with
+   a per-runner secret; valid for one run, that one request, and a few
+   minutes). The format is in `runner/README.md`, "Tickets".
 2. Unpacks it into a fresh directory under its work root.
 3. Starts one container with the same hardening the fleet uses today
    (`controller/fleet/isolation.py`, `_hardening_args`): unprivileged user,
@@ -351,7 +352,11 @@ arbitrary commands on pool hosts. The controls are:
 - Runners use their own token type and can only register, heartbeat and
   report. A runner token cannot submit jobs or runs.
 - An image allowlist on the controller. A repository file names an image;
-  it cannot name container flags.
+  it cannot name container flags. The router signs each ticket for the run
+  request it approved (image, command, limits, network, caches, outputs),
+  and the runner refuses to start any other request with that ticket, so
+  what the controller allowed is what runs. The runner's own allowlist and
+  limits still apply beneath it. The ticket does not cover the snapshot.
 - The container hardening and network rule above. A run cannot see the
   host's files, other runs, Docker, or local services.
 - Every run is recorded with client, command, host and exit status.
