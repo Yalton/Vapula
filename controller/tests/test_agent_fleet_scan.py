@@ -3299,14 +3299,19 @@ class DispatchCiPrecheckTests(unittest.TestCase):
 
     VALID = "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
 
-    def _dispatch(self, workflow, root=None):
+    def _dispatch(self, workflow, root=None, repo_info=None):
         """Dispatch against one repo whose only workflow is *workflow*
         (bytes text, or an exception the file fetch raises). *root* maps
         top-level file names to their text, or is an exception the root
-        listing raises."""
+        listing raises. *repo_info* is the repository Gitea returns, or an
+        exception that fetch raises."""
         comments = []
 
         def fake_gitea(path, token, method="GET", payload=None):
+            if path == "/repos/o/noci":
+                if isinstance(repo_info, Exception):
+                    raise repo_info
+                return repo_info if repo_info is not None else {"has_actions": True}
             if path.endswith("/issues/1/comments") and method == "POST":
                 comments.append(payload["body"])
                 return {}
@@ -3345,6 +3350,22 @@ class DispatchCiPrecheckTests(unittest.TestCase):
         ready_claim.assert_called_once()
         set_labels.assert_not_called()
         self.assertEqual(comments, [])
+
+    def test_a_repo_with_actions_turned_off_is_held(self):
+        # agents/tally (vap-9hdt): a valid workflow, but Actions was off, so nothing ran.
+        ready_claim, set_labels, comments = self._dispatch(self.VALID, repo_info={"has_actions": False})
+        set_labels.assert_called_once_with("fleet-9", ["tier:local", scan.STUCK_LABEL])
+        self.assertEqual(len(comments), 1)
+        self.assertIn("Actions turned off", comments[0])
+        self.assertIn("enable Actions", comments[0])
+
+    def test_an_unknown_actions_setting_never_holds_work(self):
+        for info in (RuntimeError("GET ... -> 502"), {}):
+            with self.subTest(info=info):
+                ready_claim, set_labels, comments = self._dispatch(self.VALID, repo_info=info)
+                ready_claim.assert_called_once()
+                set_labels.assert_not_called()
+                self.assertEqual(comments, [])
 
     def test_a_workflow_with_literal_backslash_n_is_held_with_an_actionable_comment(self):
         # yalt/agent-testbed PR #15: ci.yml held "\n" bytes, so Gitea ran nothing.
