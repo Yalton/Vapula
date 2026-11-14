@@ -11,29 +11,34 @@ controller; see docs/job-api.md), read from $VAPULA_TOKEN or, failing that,
 http://127.0.0.1:8800. Standard library only, Python 3.9+, so it runs on
 macOS as it is.
 
-`vapula run` (docs/compute-offload.md, "Client: vapula run"; the wire protocol
-is runner/README.md) sends the git working tree it is called in, as it is on
-disk, to a compute runner, runs COMMAND there in the same relative directory,
-writes the command's output to standard output as it arrives, copies the
-outputs the repository declares back into the tree, and exits with the
-command's exit status. It does not use the token or VAPULA_URL. Until the
-router exists it talks to one runner, named in the environment or client.env:
+`vapula run` (docs/compute-offload.md, "Client: vapula run") sends the git
+working tree it is called in, as it is on disk, to a pool host, runs COMMAND
+there in the same relative directory, writes the command's output to standard
+output as it arrives, copies the outputs the repository declares back into
+the tree, and exits with the command's exit status. It asks Vapula for the
+host (POST /api/v1/compute/runs, docs/job-api.md "Compute offload"), with the
+same token and address as every other subcommand, and Vapula answers with
+the host's data port and a ticket for this one run; the tree and the output
+then travel between this machine and that host (runner/README.md is the wire
+protocol). The token needs may_run_compute. This machine holds no runner's
+address and no runner's secret. One more setting, in the environment or
+client.env:
 
-    VAPULA_RUN_URL=http://192.168.1.20:8787   the runner's data port (required)
-    VAPULA_RUN_SECRET=...                     that runner's ticket secret (required, except for --dry-run)
-    VAPULA_RUN_HOST=mlbox                     its name, for --host and messages (default: the URL's host)
-    VAPULA_RUN_LABELS=python,dotnet8          its labels; when set, --requires is checked against them
-    VAPULA_RUN_CLIENT=name                    this client's name in tickets (default: user@machine)
     VAPULA_RUN_MAX_SNAPSHOT=1g                largest snapshot, compressed (default 1g; b, k, m or g)
 
-A client.env that holds VAPULA_RUN_SECRET must be readable by its owner only
-(chmod 600), or `vapula run` refuses it. The secret is never printed.
+The ticket is good for five minutes from Vapula's answer. That covers the
+start of the upload, whatever the run then takes. Declared outputs are
+fetched with the same ticket, so a run that ends later than that cannot have
+its outputs copied back until Vapula can issue a second ticket (vap-oq6f.24);
+the run's exit status then becomes 70 if it was 0. Neither the token nor the
+ticket is ever printed or put on a command line.
 
 Exit codes of `vapula run` that are not the command's, each with one line
 starting "vapula run:" on standard error: 64 the call or the tree is refused
 before anything is sent (usage, not a git tree, snapshot over the limit),
-78 the configuration or .vapula/run.toml is unusable, 69 the runner cannot be
-reached, 70 the runner failed or refused, 75 no host is free within --wait,
+78 the configuration or .vapula/run.toml is unusable, 69 Vapula or the runner
+cannot be reached, 70 the runner failed, refused or was lost, 75 no host is
+free within --wait,
 124 the run reached its time limit, 130 interrupted (143 after SIGTERM). A
 command that itself exits with one of these is passed through unchanged, and
 then no "vapula run:" line is printed.
@@ -43,12 +48,10 @@ from __future__ import annotations
 
 import argparse
 import base64
-import getpass
 import gzip
-import hashlib
-import hmac
 import http.client
 import json
+import math
 import os
 import re
 import secrets
@@ -168,21 +171,26 @@ EX_CONFIG = 78          # client.env or .vapula/run.toml is unusable
 EX_TIMEOUT = 124        # ... and timeout(1)'s
 
 RUN_FILE = ".vapula/run.toml"
-RUN_SETTINGS = ("VAPULA_RUN_URL", "VAPULA_RUN_SECRET", "VAPULA_RUN_HOST", "VAPULA_RUN_LABELS",
-                "VAPULA_RUN_CLIENT", "VAPULA_RUN_MAX_SNAPSHOT")
+DEFAULT_CPUS = 4                    # the spec's; Vapula counts a run's cores, so the request always says
+MAX_ROUTER_WAIT = 600               # seconds; the longest Vapula holds a request that waits for a host
+QUEUE_NOTE_SECONDS = 2              # a request unanswered this long is waiting for a host: say so, once
+ROUTER_GRACE = 30                   # seconds beyond the wait for Vapula to answer
+MAX_ROUTER_ANSWER = 1 << 20
+# Why Vapula failed a run whose runner went away (controller/vapula/compute.py): exit 70.
+RUNNER_GONE = ("runner lost", "runner does not have the run")
 DEFAULT_MAX_SNAPSHOT = 1 << 30      # compressed bytes; the spec's 1 GB and the runner's own limit
-TICKET_LIFETIME = 300               # seconds; ticket.DEFAULT_LIFETIME in the runner
 CONNECT_TIMEOUT = 10                # seconds to connect to the runner
 SEND_TIMEOUT = 60                   # seconds one write of the upload may block
 ANSWER_TIMEOUT = 900                # seconds for the runner to unpack the snapshot and answer
 STALL_TIMEOUT = 120                 # seconds of silence (the runner sends a frame every 20) before a run counts as lost
-CANCEL_TIMEOUT = 3                  # seconds, in all, an interrupted client waits for the runner to confirm
+CANCEL_TIMEOUT = 3                  # seconds an interrupted client waits for Vapula to confirm the stop
 MAX_FRAME = 16 << 20                # bytes in one frame of the output stream
 MAX_REQUEST_HEADER = 60000          # the runner takes one header line of about 64 kB
 MAX_OUTPUT_MEMBERS = 200000
 OUTPUTS_UNPACKED_FACTOR = 8         # outputs may unpack to this many times the snapshot limit
 _MAX_EXTENDED_HEADER = 1 << 20
-_SECRET = re.compile(r"[!-~]{32,256}")
+_RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+_TICKET = re.compile(r"[!-~]{1,512}")
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _SIZE = re.compile(r"([1-9][0-9]*)([bkmg]?)")
 _UNITS = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
@@ -195,6 +203,7 @@ class RunError(CliError):
         super().__init__(message)
         self.code = code
         self.detail = list(detail)
+        self.lost = False       # whether the runner went silent, so that its run's end is unknown here
 
 
 class _Stop(KeyboardInterrupt):
@@ -234,41 +243,7 @@ def _note(message):
     print(f"vapula run: {message}", file=sys.stderr, flush=True)
 
 
-# --- settings and the repository file -------------------------------------------
-
-def run_settings():
-    """The VAPULA_RUN_* settings: the environment first, then the client config.
-
-    The file is read as client_setting reads it. If it holds the ticket secret
-    it must be readable by its owner only; then it is refused whatever else is
-    asked of it, so a loose file is noticed on the first use.
-    """
-    path = Path(os.environ.get("VAPULA_CLIENT_CONFIG") or "~/.config/vapula/client.env").expanduser()
-    found, loose = {}, False
-    try:
-        with open(path, "rb") as handle:
-            loose = bool(os.fstat(handle.fileno()).st_mode & 0o077)
-            lines = handle.read().decode("utf-8").splitlines()
-    except FileNotFoundError:
-        lines = []
-    except (OSError, UnicodeDecodeError) as error:
-        raise RunError(EX_CONFIG, f"cannot read {path}: {getattr(error, 'strerror', None) or 'it is not UTF-8 text'}") \
-            from None
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, rest = line.partition("=")
-        if key.strip() in RUN_SETTINGS:
-            found[key.strip()] = rest.strip()
-    if loose and found.get("VAPULA_RUN_SECRET"):
-        raise RunError(EX_CONFIG, f"{path} holds VAPULA_RUN_SECRET and must be readable by its owner only "
-                                  f"(chmod 600 {path})")
-    for name in RUN_SETTINGS:
-        if os.environ.get(name):
-            found[name] = os.environ[name].strip()
-    return {name: value for name, value in found.items() if value}
-
+# --- the repository file ----------------------------------------------------------
 
 class _Toml:
     """The part of TOML a repository file needs, for Python 3.9 and 3.10, which have no tomllib.
@@ -546,38 +521,6 @@ def labels(names, bad):
     return sorted(set(names))
 
 
-def run_target(settings, pin, requires):
-    """(name, host, port, url) of the runner to use: the one configured host, if it will do.
-
-    The router makes this choice later. Until then a pinned name that is not
-    the configured host, or a required label it is known to lack, ends as "no
-    host" does: 75.
-    """
-    url = settings.get("VAPULA_RUN_URL", "")
-    if not url:
-        raise RunError(EX_CONFIG, "no runner is configured: set VAPULA_RUN_URL and VAPULA_RUN_SECRET in "
-                                  "~/.config/vapula/client.env")
-    try:
-        parts = urllib.parse.urlsplit(url)
-        port = parts.port
-        usable = (parts.scheme == "http" and parts.hostname and parts.path in ("", "/") and not parts.query
-                  and not parts.fragment and parts.username is None and parts.password is None)
-    except ValueError:
-        usable = False
-    if not usable:
-        raise RunError(EX_CONFIG, "VAPULA_RUN_URL must be the runner's data port as http://HOST:PORT")
-    name = settings.get("VAPULA_RUN_HOST") or parts.hostname
-    if pin and pin != name:
-        raise RunError(EX_NO_HOST, f"no host named {_show(pin)} is configured (the configured host is {_show(name)})")
-    if settings.get("VAPULA_RUN_LABELS"):
-        have = {label.strip() for label in settings["VAPULA_RUN_LABELS"].split(",")}
-        missing = [label for label in requires if label not in have]
-        if missing:
-            raise RunError(EX_NO_HOST, f"host {_show(name)} lacks the required label"
-                                       f"{'s' if len(missing) > 1 else ''} {', '.join(missing)}")
-    return name, parts.hostname, port or 80, f"http://{parts.netloc}"
-
-
 # --- the snapshot -----------------------------------------------------------------
 
 def _git(directory, *arguments):
@@ -751,7 +694,7 @@ def write_snapshot(top, entries, directory, sink, limit):
     return members, content
 
 
-# --- talking to the runner ----------------------------------------------------------
+# --- the run request ------------------------------------------------------------------
 
 def canonical_request(request):
     """The one encoding of a run request, as canonical_request() in runner/vapula_runner/ticket.py makes it.
@@ -759,7 +702,8 @@ def canonical_request(request):
     runner/README.md, "The canonical run request": JSON in UTF-8 without white
     space, keys in order of their code points, only the escapes JSON requires,
     and a whole float below 2**53 written as the whole number. These bytes
-    are what is sent and what the ticket is signed for.
+    are what is sent, to Vapula and then to the runner, and what the ticket
+    is signed for.
     """
     def plain(value, depth):
         if value is None or isinstance(value, (bool, str, int)):
@@ -787,50 +731,217 @@ def canonical_request(request):
         raise ValueError("a run request must be valid Unicode") from None
 
 
-def sign_ticket(secret, run_id, client, expires, request=None):
-    """A run ticket (format v2), as sign() in runner/vapula_runner/ticket.py makes it.
+# --- Vapula: the router ------------------------------------------------------------
 
-    *request* is the run request as the bytes that are sent; the ticket then
-    starts that request and no other. Without it the ticket cannot start a
-    run, only follow one.
+class _Router:
+    """Vapula's compute routes (docs/job-api.md, "Compute offload"), with the job API token.
+
+    The address and the token are the ones every subcommand uses. The token
+    goes in the Authorization header and nowhere else, and no redirect is
+    followed, so it reaches the configured address only.
     """
-    def encode(data):
-        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
-    covered = "-" if request is None else encode(hashlib.sha256(request).digest())
-    message = b"\0".join([b"vapula-run-ticket", b"v2", run_id.encode(), client.encode(), str(expires).encode(),
-                          covered.encode()])
-    mac = hmac.new(secret.encode("ascii"), message, hashlib.sha256).digest()
-    return ".".join(["v2", str(expires), encode(client.encode()), covered, encode(mac)])
-
-
-def client_name(settings):
-    name = settings.get("VAPULA_RUN_CLIENT")
-    if not name:
+    def __init__(self):
+        base = client_setting("VAPULA_URL", DEFAULT_URL).strip() or DEFAULT_URL
         try:
-            user = getpass.getuser()
-        except Exception:       # no name for this uid
-            user = "unknown"
-        name = f"{user}@{socket.gethostname() or 'unknown'}"
-    return re.sub(r"[^!-~]", "-", name)[:128]
+            parts = urllib.parse.urlsplit(base)
+            port = parts.port
+            usable = (parts.scheme in ("http", "https") and parts.hostname and not parts.query
+                      and not parts.fragment and parts.username is None and parts.password is None)
+        except ValueError:
+            usable = False
+        if not usable:
+            raise RunError(EX_CONFIG, "VAPULA_URL must be Vapula's address as http://HOST:PORT")
+        self.secure = parts.scheme == "https"
+        self.host, self.port = parts.hostname, port or (443 if self.secure else 80)
+        self.prefix = parts.path.rstrip("/") + "/api/v1/compute"
+        try:
+            self._token = token()
+        except CliError as error:
+            raise RunError(EX_CONFIG, str(error)) from None
+        if not self._token.isascii() or not self._token.isprintable() or " " in self._token:
+            raise RunError(EX_CONFIG, "the job API token is not a token: it holds a space or a control character")
+        self.run_id = ""            # the run Vapula created for this call, once it has answered
 
+    def call(self, method, path, body=None, timeout=TIMEOUT, waiting=None):
+        """(status, the answer's JSON object or {}). RunError 69 when Vapula gives no answer.
+
+        *waiting* is called once if the answer has not begun after QUEUE_NOTE_SECONDS.
+        """
+        kind = http.client.HTTPSConnection if self.secure else http.client.HTTPConnection
+        connection = kind(self.host, self.port, timeout=min(CONNECT_TIMEOUT, timeout))
+        headers = {"Authorization": f"Bearer {self._token}", "Accept": "application/json", "Connection": "close"}
+        if method == "POST":        # Vapula takes a POST as JSON only, a body or none
+            headers["Content-Type"] = "application/json"
+            if body is None:
+                headers["Content-Length"] = "0"
+        try:
+            connection.connect()
+            connection.sock.settimeout(timeout)
+            connection.request(method, self.prefix + path, body=body, headers=headers)
+            if waiting is not None and not select.select([connection.sock], [], [], QUEUE_NOTE_SECONDS)[0]:
+                waiting()
+            response = connection.getresponse()
+            data = response.read(MAX_ROUTER_ANSWER + 1)
+        except (OSError, http.client.HTTPException) as error:
+            # The system's words for it; never the request, which holds the token.
+            raise RunError(EX_UNREACHABLE, f"cannot reach Vapula at {self.host} port {self.port}: "
+                                           f"{getattr(error, 'strerror', None) or type(error).__name__}") from None
+        finally:
+            connection.close()
+        try:
+            answer = json.loads(data) if len(data) <= MAX_ROUTER_ANSWER else None
+        except (ValueError, RecursionError):
+            answer = None
+        return response.status, answer if isinstance(answer, dict) else {}
+
+    def pool(self):
+        """GET /pool: the hosts and the queue length, or RunError."""
+        status, answer = self.call("GET", "/pool")
+        if status != 200 or not isinstance(answer.get("hosts"), list):
+            raise self._refused(status, answer, 0)
+        return answer
+
+    def _refused(self, status, answer, wait):
+        """The RunError for an answer that gave no run: which reserved exit code, and one line why."""
+        said = answer.get("error")
+        said = f": {_show(said)[:300]}" if isinstance(said, str) and said else ""
+        if status == 503 and answer.get("reason") == "no host free":
+            return RunError(EX_NO_HOST, f"no host free within {wait:g} seconds")
+        if status == 429:
+            return RunError(EX_NO_HOST, f"Vapula takes no run from this client for now (HTTP 429{said})")
+        if status == 409:
+            return RunError(EX_NO_HOST, f"the run was stopped while it waited for a host (HTTP 409{said})")
+        if status in (400, 403):
+            return RunError(EX_USAGE, f"Vapula refused the run (HTTP {status}{said})")
+        if status == 401:
+            return RunError(EX_CONFIG, "Vapula does not accept this job API token (HTTP 401)")
+        if status == 404:
+            return RunError(EX_UNREACHABLE, f"Vapula at {self.host} port {self.port} has no compute routes "
+                                            "(HTTP 404): compute offload is off there")
+        return RunError(EX_UNREACHABLE, f"Vapula at {self.host} port {self.port} answered HTTP {status}{said}")
+
+    def create(self, request, requires, wait, pin, repo):
+        """POST /runs: ask for a host for *request* (its canonical bytes). The answer's
+        (run id, host name, data port host, data port, ticket, ticket's expiry), or RunError.
+
+        The request travels as the very bytes that are later sent to the runner:
+        Vapula signs the ticket for the canonical encoding of the object it reads.
+        """
+        more = {"requires": requires, "wait": wait}
+        if pin:
+            more["host"] = pin
+        if repo:
+            more["repo"] = repo
+        body = b'{"request":' + request + b"," + json.dumps(more).encode()[1:]
+
+        def waiting():
+            queued = ""
+            try:
+                found = self.call("GET", "/pool", timeout=5)[1].get("queue")
+                if isinstance(found, int) and not isinstance(found, bool) and found > 0:
+                    queued = f" ({found} run{'s' if found != 1 else ''} queued, this one among them)"
+            except RunError:
+                pass
+            _note(f"waiting for a free host, up to {wait:g} seconds{queued}")
+
+        status, answer = self.call("POST", "/runs", body, timeout=wait + ROUTER_GRACE,
+                                   waiting=waiting if wait > 0 else None)
+        run = answer.get("run")
+        run_id = run.get("id") if isinstance(run, dict) else None
+        if isinstance(run_id, str) and _RUN_ID.fullmatch(run_id) and status == 201:
+            self.run_id = run_id
+        if status != 201:
+            raise self._refused(status, answer, wait)
+        name, ticket, expires = answer.get("host"), answer.get("ticket"), answer.get("ticket_expires")
+        try:
+            parts = urllib.parse.urlsplit(answer.get("data_url") or "")
+            port = parts.port
+            usable = (parts.scheme == "http" and parts.hostname and port and parts.path in ("", "/")
+                      and not parts.query and not parts.fragment and parts.username is None
+                      and parts.password is None)
+        except (ValueError, TypeError, AttributeError):
+            usable = False
+        # Said without the answer's text: the ticket is in it.
+        if not (self.run_id and usable and isinstance(name, str) and name and isinstance(ticket, str)
+                and _TICKET.fullmatch(ticket) and isinstance(expires, int) and not isinstance(expires, bool)):
+            raise RunError(EX_UNREACHABLE, f"Vapula at {self.host} port {self.port} gave the run no usable host, "
+                                           "data port and ticket")
+        return self.run_id, name, parts.hostname, port, ticket, expires
+
+    def stop(self, run_id, timeout=CANCEL_TIMEOUT):
+        """POST /runs/<id>/stop: whether Vapula confirmed. A queued run ends at once; a running
+        one is stopped by its runner at its next heartbeat. Never raises."""
+        try:
+            return self.call("POST", f"/runs/{run_id}/stop", timeout=timeout)[0] == 200
+        except RunError:
+            return False
+
+    def failure(self, run_id, timeout=5):
+        """Why Vapula says the run failed, if it does and can be asked: "" otherwise."""
+        try:
+            status, answer = self.call("GET", f"/runs/{run_id}", timeout=timeout)
+        except RunError:
+            return ""
+        reason = answer.get("failure_reason")
+        return reason if status == 200 and answer.get("state") == "failed" and isinstance(reason, str) else ""
+
+
+def would_choose(pool, cpus, requires, pin):
+    """The host Vapula would give a run now, by its rules (docs/job-api.md), or None; for --dry-run."""
+    def number(host, key):
+        value = host.get(key)
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    fit = [host for host in pool.get("hosts", ()) if isinstance(host, dict) and isinstance(host.get("name"), str)
+           and host.get("enabled") and host.get("live") and isinstance(host.get("labels"), list)
+           and set(requires) <= {label for label in host["labels"] if isinstance(label, str)}
+           and (not pin or host["name"] == pin) and (number(host, "free_cores") or 0) >= math.ceil(cpus)]
+    if not fit:
+        return None
+    return min(fit, key=lambda host: (float("inf") if number(host, "pressure") is None else number(host, "pressure"),
+                                      -number(host, "free_cores"), host["name"]))
+
+
+def repo_hint(top):
+    """A note of which repository this is, for Vapula's record of the run: owner/name from
+    the origin remote, else the tree's directory name. Never the remote's host or credentials."""
+    name = os.path.basename(top)
+    try:
+        done = subprocess.run(["git", "config", "--get", "remote.origin.url"], cwd=top, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=10)
+        url = done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        url = ""
+    if url:
+        path = urllib.parse.urlsplit(url).path if "://" in url else url.rpartition(":")[2]
+        words = [word for word in path.split("/") if word]
+        if words:
+            words[-1] = words[-1][:-4] if words[-1].endswith(".git") else words[-1]
+            name = "/".join(words[-2:])
+    return name if name.isprintable() and 0 < len(name) <= 200 else ""
+
+
+# --- talking to the runner ----------------------------------------------------------
 
 class _Runner:
     """One run on one runner: the upload and stream connection, and the side requests."""
 
-    def __init__(self, name, host, port, secret, client, run_id):
+    def __init__(self, name, host, port, ticket, expires, run_id):
         self.name, self.host, self.port = name, host, port
-        self.secret, self.client, self.run_id = secret, client, run_id
+        self.ticket, self.expires, self.run_id = ticket, expires, run_id
         self.connection = None      # the upload and stream connection, while it is open,
         self.socket = None          # its socket (http.client lets go of it once the answer has begun)
         self.response = None        # and the answer being read from it
-        self.known = False          # whether the runner may have heard of the run
+        self.settled = False        # whether the run has ended, or is detached: nothing left to stop
 
-    def authorization(self, request=None):
-        # A fresh ticket each time: most runs outlast their first. Only the one that
-        # starts the run is signed for a request, and for the very bytes that are sent.
-        return "Vapula-Ticket " + sign_ticket(self.secret, self.run_id, self.client,
-                                              int(time.time()) + TICKET_LIFETIME, request)
+    def authorization(self):
+        # The one ticket Vapula gave for this run. It was signed for the request, starts
+        # the run, and serves status, outputs and cancel for as long as it lasts.
+        return "Vapula-Ticket " + self.ticket
+
+    def expired(self):
+        return time.time() >= self.expires - 2
 
     def close(self):
         # The socket is only closed once the response that reads from it is.
@@ -852,12 +963,12 @@ class _Runner:
         except OSError as error:
             raise RunError(EX_UNREACHABLE, f"cannot reach runner {_show(self.name)} at {self.host} port {self.port}: "
                                            f"{getattr(error, 'strerror', None) or error}") from None
-        self.connection, self.socket, self.known = connection, connection.sock, True
+        self.connection, self.socket = connection, connection.sock
         self.socket.settimeout(SEND_TIMEOUT)
         broken = False
         try:
             connection.putrequest("POST", f"/v1/runs/{self.run_id}", skip_accept_encoding=True)
-            connection.putheader("Authorization", self.authorization(request))
+            connection.putheader("Authorization", self.authorization())
             connection.putheader("Vapula-Run", base64.urlsafe_b64encode(request).rstrip(b"=").decode())
             connection.putheader("Content-Type", "application/gzip")
             connection.putheader("Content-Length", str(size))
@@ -893,18 +1004,6 @@ class _Runner:
             connection.close()
             raise
 
-    def cancel(self):
-        """Ask the runner to cancel the run; whether it confirmed within CANCEL_TIMEOUT."""
-        try:
-            connection, response = self.ask("POST", "/cancel", CANCEL_TIMEOUT / 2)
-        except (OSError, http.client.HTTPException):
-            return False
-        try:
-            return response.status == 202
-        finally:
-            connection.close()
-
-
 def _refusal(response):
     """The one-line reason in a refusal's JSON body."""
     try:
@@ -937,7 +1036,9 @@ def follow(runner, response):
     final frame, or one that is not the protocol.
     """
     def lost(why):
-        return RunError(EX_RUNNER, f"runner {_show(runner.name)} {why}; the run's result is unknown")
+        error = RunError(EX_RUNNER, f"runner {_show(runner.name)} {why}; the run's result is unknown")
+        error.lost = True       # Vapula may know more: see _attend
+        return error
 
     def exactly(count):
         data = response.read(count) if count else b""
@@ -1151,7 +1252,6 @@ def run(args):
     command = args.remote
     if not command or not command[0]:
         _run_usage("a command is needed after --")
-    settings = run_settings()
     top, directory = working_tree()
     repository = load_run_file(top)
     described = repository or {"image": "", "requires": [], "cpus": None, "timeout": None, "network": "",
@@ -1165,22 +1265,22 @@ def run(args):
         requires = labels([name.strip() for name in args.requires.split(",") if name.strip()], bad_option)
     if repository is None and not requires:
         raise RunError(EX_USAGE, f"this tree has no {RUN_FILE}, so --requires is needed")
-    name, host, port, url = run_target(settings, args.host, requires)
     limit = DEFAULT_MAX_SNAPSHOT
-    if settings.get("VAPULA_RUN_MAX_SNAPSHOT"):
-        size = _SIZE.fullmatch(settings["VAPULA_RUN_MAX_SNAPSHOT"].lower())
+    wanted = client_setting("VAPULA_RUN_MAX_SNAPSHOT")
+    if wanted:
+        size = _SIZE.fullmatch(wanted.lower())
         if not size:
             raise RunError(EX_CONFIG, "VAPULA_RUN_MAX_SNAPSHOT must be a size such as 1g or 500m")
         limit = int(size.group(1)) * _UNITS[size.group(2)]
 
-    request = {"command": command}
+    # cpus is always said: Vapula counts the cores of every run and holds a client to its cap.
+    request = {"command": command, "cpus": args.cpus or described["cpus"] or DEFAULT_CPUS}
     if described["image"]:
         request["image"] = described["image"]
     if directory:
         request["workdir"] = directory
-    for key, chosen in (("cpus", args.cpus or described["cpus"]), ("timeout", args.timeout or described["timeout"])):
-        if chosen:
-            request[key] = chosen
+    if args.timeout or described["timeout"]:
+        request["timeout"] = args.timeout or described["timeout"]
     if described["network"]:
         request["network"] = described["network"]
     if described["cache"]:
@@ -1198,19 +1298,19 @@ def run(args):
     if len(sent) * 4 > MAX_REQUEST_HEADER * 3:      # base64 makes four characters of three bytes
         raise RunError(EX_USAGE, "the command line is too long to send; put it in a script in the tree")
 
-    secret = settings.get("VAPULA_RUN_SECRET", "")
-    if not args.dry_run and not _SECRET.fullmatch(secret):
-        raise RunError(EX_CONFIG, "VAPULA_RUN_SECRET is not set" if not secret else
-                       "VAPULA_RUN_SECRET must be 32 to 256 printable ASCII characters without spaces")
-    client = client_name(settings)
-    runner = _Runner(name, host, port, secret, client, f"r{int(time.time()):x}-{secrets.token_hex(6)}")
-
-    state = {"stopping": False}
+    router = _Router()
+    if client_setting("VAPULA_RUN_SECRET"):
+        # From before runs went through Vapula. Named, never shown.
+        _note("VAPULA_RUN_SECRET is set and no longer used: remove it, a client holds no runner's secret")
+    wait = min(args.wait, MAX_ROUTER_WAIT)
+    if wait < args.wait:
+        _note(f"--wait is held to {MAX_ROUTER_WAIT} seconds, the longest Vapula keeps a request waiting")
+    session = {"stopping": False, "runner": None}
 
     def stop(number, frame):
-        if state["stopping"]:       # the second signal: leave at once
+        if session["stopping"]:     # the second signal: leave at once
             os._exit(128 + number)
-        state["stopping"] = True
+        session["stopping"] = True
         raise _Stop(number)
 
     restore = {}
@@ -1230,33 +1330,54 @@ def run(args):
             if len(left_out) > 10:
                 _note(f"not in the snapshot: {len(left_out) - 10} more like these")
             if args.dry_run:
-                print(f"host: {_show(name)} ({url})")
+                pool = router.pool()
+                host = would_choose(pool, request["cpus"], requires, args.host)
+                queued = pool.get("queue") if isinstance(pool.get("queue"), int) else 0
+                if host is None:
+                    print(f"host: none free now ({queued} queued)")
+                else:
+                    print(f"host: {_show(host['name'])} ({host.get('free_cores')} of {host.get('cores')} cores free)")
                 print(f"image: {_show(described['image']) or '(the default image of the runner)'}")
                 print(f"snapshot: {size} bytes compressed, {members} members, {content} bytes of files")
                 print(f"directory: {_show(directory) or '.'}")
                 return 0
-            return _attend(args, runner, sent, snapshot, size, top, described["outputs"], limit)
+            deadline = time.monotonic() + wait
+            run_id, name, host, port, ticket, expires = router.create(sent, requires, wait, args.host,
+                                                                      repo_hint(top))
+            runner = session["runner"] = _Runner(name, host, port, ticket, expires, run_id)
+            try:
+                return _attend(args, router, runner, sent, snapshot, size, top, described["outputs"], limit, deadline)
+            except RunError:
+                if not runner.settled:
+                    # This client has given the run up. Vapula is told, so that the run's cores
+                    # are free again now and a runner that still holds it stops it.
+                    runner.close()
+                    router.stop(run_id)
+                raise
     except _Stop as stopped:
-        state["stopping"] = True
+        session["stopping"] = True
         sys.stderr.flush()
-        if runner.known and not args.detach:
-            _note(f"interrupted; cancelling run {runner.run_id} on {_show(name)}")
-            confirmed = runner.cancel()
-            runner.close()          # this alone cancels an attached run, if the runner is alive at all
-            if not confirmed:
-                _note(f"runner {_show(name)} did not confirm the cancel; the closed connection cancels the run "
-                      "when the runner notices it")
-        runner.close()
+        runner, run_id = session["runner"], router.run_id
+        if runner is not None:
+            runner.close()          # this alone cancels an attached run at once, if its runner is alive
+        if run_id and not (runner is not None and runner.settled):
+            # Through Vapula: it needs no ticket, so it works however long the run has
+            # gone on, and for a run that has not reached its runner yet.
+            where = f" on {_show(runner.name)}" if runner is not None else ""
+            _note(f"interrupted; stopping run {run_id}{where}")
+            if not router.stop(run_id):
+                _note("Vapula did not confirm the stop; the closed connection cancels the run when its "
+                      "runner notices it")
         return 128 + stopped.number
     finally:
-        runner.close()
+        if session["runner"] is not None:
+            session["runner"].close()
         for number, handler in restore.items():
             signal.signal(number, handler)
 
 
-def _attend(args, runner, request, snapshot, size, top, outputs, limit):
+def _attend(args, router, runner, request, snapshot, size, top, outputs, limit, deadline):
     """Start the run with *request*, its canonical bytes, and see it through; returns the exit code."""
-    deadline = time.monotonic() + args.wait
     while True:
         response = runner.start(request, snapshot, size)
         if response.status != 503:
@@ -1268,17 +1389,27 @@ def _attend(args, runner, request, snapshot, size, top, outputs, limit):
             pause = 5
         runner.close()
         left = deadline - time.monotonic()
-        if left <= 0:
+        if left <= 0 or runner.expired():
             raise RunError(EX_NO_HOST, f"no host free within {args.wait:g} seconds: runner {_show(runner.name)} "
                                        f"answered {reason}")
         time.sleep(min(pause, left))
     if args.detach and response.status == 202:
+        runner.settled = True
         runner.close()
         print(runner.run_id, flush=True)
         return 0
     if response.status != 200 or args.detach:
         raise RunError(EX_RUNNER, f"runner {_show(runner.name)} refused the run: {_refusal(response)}")
-    final = follow(runner, response)
+    try:
+        final = follow(runner, response)
+    except RunError as error:
+        runner.close()
+        # The stream broke off. If Vapula has already seen the runner go, say that: it is the cause.
+        gone = router.failure(runner.run_id) if error.lost else ""
+        if gone in RUNNER_GONE:
+            raise RunError(EX_RUNNER, f"run {runner.run_id} on {_show(runner.name)} failed: {gone}") from None
+        raise
+    runner.settled = True
     runner.close()
 
     status, outcome = final.get("exit_status"), final.get("outcome")
@@ -1299,6 +1430,10 @@ def _attend(args, runner, request, snapshot, size, top, outputs, limit):
             _note(f"output not copied back: {_show(str(line))[:300]}")
         if packed.get("error"):
             problem = _show(str(packed["error"]))[:300]
+        elif packed.get("available") and runner.expired():
+            # Fetching needs a ticket that is valid now, and this client can no longer make one.
+            problem = (f"the run outlasted its ticket, and Vapula cannot issue another yet (vap-oq6f.24); "
+                       f"runner {_show(runner.name)} keeps them for a while")
         elif packed.get("available"):
             try:
                 fetch_outputs(runner, top, outputs, limit)
@@ -1331,17 +1466,17 @@ def main(argv=None):
     running.add_argument("--requires", metavar="LABEL[,LABEL]",
                          help="host labels needed (overrides .vapula/run.toml)")
     running.add_argument("--cpus", type=_positive, metavar="N",
-                         help="cores to request (default: .vapula/run.toml, else the runner's, 4)")
+                         help="cores to request (default: .vapula/run.toml, else 4)")
     running.add_argument("--timeout", type=_positive, metavar="SECONDS",
                          help="wall-clock cap (default: .vapula/run.toml, else the runner's, 3600)")
     running.add_argument("--wait", type=_not_negative, default=120, metavar="SECONDS",
-                         help="how long to wait for a free host (default 120)")
-    running.add_argument("--host", metavar="NAME", help="pin to one host")
+                         help="how long to wait for a free host (default 120, at most 600)")
+    running.add_argument("--host", metavar="NAME", help="pin to one pool host, by its name in Vapula")
     running.add_argument("--clean", action="store_true",
                          help="ignore and replace any kept build directory for this tree")
     running.add_argument("--detach", action="store_true", help="print the run id and return; do not stream")
     running.add_argument("--dry-run", action="store_true",
-                         help="print the chosen host, image and snapshot size; run nothing")
+                         help="print the host Vapula would choose now, the image and the snapshot size; run nothing")
     running.error = _run_usage
     if argv[:1] == ["run"]:
         parser.error = _run_usage       # an option run does not have is reported by the outer parser
