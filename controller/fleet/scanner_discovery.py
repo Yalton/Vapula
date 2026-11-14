@@ -63,6 +63,12 @@ DUPLICATE_TITLE_WORDS = 3  # an equal title shorter than this ("Fix tests") says
 DUPLICATE_OVERLAP = 0.6  # shared title words over all title words, with a shared file name
 
 
+# A name in code: dotted (tally.totals.totals_by_category), with an underscore, or called.
+_IDENTIFIER = re.compile(r"(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(\()?")
+IDENTIFIER_LENGTH = 3  # the last part of a name; shorter ("e.g", "i.e") is prose
+_OPTION = re.compile(r"(?<![\w-])--[a-z][\w-]*")  # --json and --csv are two pieces of work
+
+
 def _traits(title, text):
     words = [word for word in _TITLE_WORD.findall(title.lower()) if word not in _FILLER]
     both = f"{title}\n{text}"
@@ -71,12 +77,43 @@ def _traits(title, text):
             {quote for quote in quotes if len(quote.split()) >= 3})
 
 
+def _named(title):
+    """(file paths, identifiers and command-line options) a title names, lower case. An
+    identifier is kept by its last part, so `tally.totals.totals_by_category` and
+    `totals_by_category()` are one."""
+    paths = {match.group(0).lower() for match in _FILE_NAME.finditer(title)}
+    names = {option.lower() for option in _OPTION.findall(title)}
+    for match in _IDENTIFIER.finditer(_FILE_NAME.sub(" ", title)):
+        name, called = match.groups()
+        last = name.rsplit(".", 1)[-1].lower()
+        if ("." in name or "_" in name or called) and len(last.strip("_")) >= IDENTIFIER_LENGTH:
+            names.add(last)
+    return paths, names
+
+
+def _same_path(one, other):
+    """tally/query.py is query.py and src/tally/query.py, never scripts/query.py."""
+    short, full = sorted((one, other), key=len)
+    return full == short or full.endswith("/" + short)
+
+
+def _title_covers(title, other_title):
+    """Whether *other_title* names every file, identifier and option *title* names, with
+    at least one file and one of the others (vap-j0fp). A title that names something the other does
+    not may be about more, so it is never folded into it."""
+    paths, names = _named(title)
+    other_paths, other_names = _named(other_title)
+    return bool(paths and names and names <= other_names
+                and all(any(_same_path(path, other) for other in other_paths) for path in paths))
+
+
 def duplicate_of(row, peers):
     """The first of *peers* (bead rows) that likely reports the same problem as *row*, or None.
 
     The same problem means: an equal title of at least DUPLICATE_TITLE_WORDS words whose
     file names do not contradict; or a shared file name together with either mostly the
-    same title words or the same quoted text of three words or more.
+    same title words or the same quoted text of three words or more; or a title whose
+    files and code identifiers, at least one of each, are all named in the peer's title.
     """
     words, files, quotes = _traits(row["title"], row.get("body") or "")
     for peer in peers:
@@ -89,6 +126,8 @@ def duplicate_of(row, peers):
         union = set(words) | set(other_words)
         if shared_file and (quotes & other_quotes
                             or len(set(words) & set(other_words)) >= DUPLICATE_OVERLAP * len(union)):
+            return peer
+        if _title_covers(row["title"], peer.get("title") or ""):
             return peer
     return None
 

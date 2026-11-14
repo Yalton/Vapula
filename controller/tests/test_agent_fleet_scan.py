@@ -363,6 +363,67 @@ class DiscoveryIntakeTests(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertIsNone(duplicate_of(row, [peer, {"id": "t-2", "title": "Fix the tests", "description": ""}]))
 
+    # vap-j0fp: two workers under one epic each filed a follow-up for the same stand-in
+    # in tally/query.py; both were created and both were worked.
+    QUERY = {"id": "tally2-fos.5", "status": "open",
+             "title": "Switch tally/query.py to shared Expense and totals_by_category",
+             "description": "tally2-fos.3 was built before tally/ledger.py and tally/totals.py existed. Once "
+                            "they land: replace query._totals_by_category with "
+                            "tally.totals.totals_by_category, and in tests/test_query.py replace the local "
+                            "Expense dataclass with tally.ledger.Expense. Then run python -m pytest -q."}
+    QUERY_AGAIN = {"title": "Make tally/query.py use tally.totals.totals_by_category",
+                   "body": "tally/query.py has a private _totals_by_category stand-in, with a comment saying "
+                           "tally/totals.py was not on its branch yet. Now that tally2-fos.2 adds "
+                           "tally/totals.py, delete the stand-in and have top_categories call "
+                           "tally.totals.totals_by_category. Results do not change, because top_categories "
+                           "re-sorts. Run python -m pytest -q."}
+
+    def test_titles_that_name_the_same_file_and_identifier_are_one_problem(self):
+        duplicate_of = scan.scanner_discovery.duplicate_of
+        self.assertEqual(duplicate_of(self.QUERY_AGAIN, [self.QUERY])["id"], "tally2-fos.5")
+        body = self.QUERY_AGAIN["body"]
+        same = [
+            # the identifier written as a call, the file without its directory
+            "query.py: call totals_by_category()",
+            # the open bead's title names more than this one does, never the other way round
+            "tally/query.py should use totals_by_category"]
+        different = [
+            # the same file, another function
+            "Make tally/query.py use tally.ledger.parse_amount",
+            # the same identifier, another file
+            "Make tally/report.py use tally.totals.totals_by_category",
+            # the same file name in another directory
+            "Make scripts/query.py use tally.totals.totals_by_category",
+            # this title names something the open bead's does not: it may be about more
+            "Make tally/query.py use totals_by_category and parse_amount",
+            # the same file, and the identifier only in the description
+            "Tidy the imports of tally/query.py",
+            # the identifier with no file
+            "Use tally.totals.totals_by_category everywhere"]
+        for title in same:
+            with self.subTest(title=title):
+                self.assertEqual(duplicate_of({"title": title, "body": body}, [self.QUERY])["id"], "tally2-fos.5")
+        for title in different:
+            with self.subTest(title=title):
+                self.assertIsNone(duplicate_of({"title": title, "body": body}, [self.QUERY]))
+
+    def test_beads_that_share_only_a_common_file_are_different_problems(self):
+        duplicate_of = scan.scanner_discovery.duplicate_of
+        pairs = [
+            ("README.md does not mention the tally command", "Add the install steps to README.md.",
+             "README.md has a broken link to the changelog", "Fix the link in README.md."),
+            ("pyproject.toml pins an old setuptools", "Raise build_requires in pyproject.toml.",
+             "pyproject.toml has no project.scripts entry", "Add project.scripts to pyproject.toml."),
+            # one file and one function, two options
+            ("Add --csv to build_parser in tally/cli.py", "",
+             "tally/cli.py: build_parser should accept --json for reports", ""),
+            # words such as "e.g." are not identifiers
+            ("README.md, e.g. the usage part, is stale", "", "README.md lacks examples, e.g. for totals", "")]
+        for title, body, other, description in pairs:
+            with self.subTest(title=title):
+                self.assertIsNone(duplicate_of({"title": title, "body": body},
+                                               [{"id": "t-1", "title": other, "description": description}]))
+
     def test_bead_run_discovery_is_kept_when_the_server_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / scan.DISCOVERIES_FILE
