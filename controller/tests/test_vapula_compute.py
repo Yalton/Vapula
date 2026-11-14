@@ -23,6 +23,7 @@ from vapula.store import ComputeDisabled, ComputeLimit, Store
 from test_vapula_jobapi import OTHER_TOKEN, TOKEN, client, sha
 
 RUNNER_TOKEN = "vaprun_test-runner-token"
+TICKET_SECRET, OTHER_TICKET_SECRET = "5" * 64, "6" * 64
 
 
 def schema(path):
@@ -57,6 +58,10 @@ class ComputeConfigTests(unittest.TestCase):
     def load(self):
         self.path.write_text(json.dumps(self.data))
         return config.load(self.path)
+
+    @staticmethod
+    def runner(**changes):
+        return {"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN), "ticket_secret": TICKET_SECRET, **changes}
 
     def test_compute_is_off_and_the_scope_ungranted_unless_set(self):
         cfg = self.load()
@@ -96,22 +101,26 @@ class ComputeConfigTests(unittest.TestCase):
                 with self.assertRaises(config.ConfigError):
                     self.load()
         self.data["api_clients"] = [good]
-        runner = {"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN)}
+        runner = {"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN), "ticket_secret": TICKET_SECRET}
+        other = {"name": "mediahost", "token_sha256": sha("x"), "ticket_secret": OTHER_TICKET_SECRET}
+        self.data["compute"] = {"runners": [runner, other]}
+        self.load()  # the two entries the cases below break are sound
         for bad in ([], {"enabled": "yes"}, {"enabled": True, "extra": 1}, {"runners": {}},
                     {"runners": ["mlbox"]}, {"runners": [{**runner, "name": "ML Box"}]},
                     {"runners": [{**runner, "token_sha256": "abc"}]}, {"runners": [{**runner, "scopes": []}]},
                     {"runners": [runner, runner]},
-                    {"runners": [runner, {**runner, "name": "mediahost"}]},
-                    {"runners": [runner, {**runner, "token_sha256": sha("x")}]}):
+                    {"runners": [runner, {**other, "token_sha256": sha(RUNNER_TOKEN)}]},
+                    {"runners": [runner, {**other, "name": "mlbox"}]},
+                    {"runners": [runner, {**other, "ticket_secret": TICKET_SECRET}]}):
             with self.subTest(bad=bad):
                 self.data["compute"] = bad
                 with self.assertRaises(config.ConfigError):
                     self.load()
 
     def test_a_runner_token_is_found_only_as_a_runner_and_only_while_compute_is_on(self):
-        self.data["compute"] = {"enabled": True, "runners": [{"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN)}]}
+        self.data["compute"] = {"enabled": True, "runners": [self.runner()]}
         cfg = self.load()
-        self.assertEqual(cfg.compute.runner(RUNNER_TOKEN), ComputeRunner("mlbox", sha(RUNNER_TOKEN)))
+        self.assertEqual(cfg.compute.runner(RUNNER_TOKEN), ComputeRunner("mlbox", sha(RUNNER_TOKEN), TICKET_SECRET))
         self.assertIsNone(cfg.api_client(RUNNER_TOKEN))  # never a job API client
         for bad in ("", None, TOKEN, RUNNER_TOKEN + "x", sha(RUNNER_TOKEN)):
             self.assertIsNone(cfg.compute.runner(bad))
@@ -119,13 +128,60 @@ class ComputeConfigTests(unittest.TestCase):
         self.assertIsNone(self.load().compute.runner(RUNNER_TOKEN))
 
     def test_a_runner_may_not_share_a_token_with_a_client_or_principal(self):
-        self.data["compute"] = {"runners": [{"name": "mlbox", "token_sha256": sha(TOKEN)}]}
-        with self.assertRaises(config.ConfigError):
+        self.data["compute"] = {"runners": [self.runner(token_sha256=sha(TOKEN))]}
+        with self.assertRaisesRegex(config.ConfigError, "shares a token"):
             self.load()
-        self.data["compute"] = {"runners": [{"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN)}]}
+        self.data["compute"] = {"runners": [self.runner()]}
         self.data["coordination"] = {"principals": [{"id": "codex", "token_sha256": sha(RUNNER_TOKEN),
                                                      "repos": ["yalt/*"], "scopes": ["register"]}]}
-        with self.assertRaises(config.ConfigError):
+        with self.assertRaisesRegex(config.ConfigError, "shares a token"):
+            self.load()
+
+    def test_a_runner_carries_its_ticket_secret_and_never_shows_it(self):
+        self.data["compute"] = {"enabled": True, "runners": [self.runner()]}
+        cfg = self.load()
+        self.assertEqual(cfg.compute.runner(RUNNER_TOKEN).ticket_secret, TICKET_SECRET)
+        for shown in (repr(cfg.compute.runners[0]), repr(cfg.compute), repr(cfg), str(cfg.compute.runners[0])):
+            self.assertNotIn(TICKET_SECRET, shown)
+
+    def test_a_runner_entry_without_a_ticket_secret_refuses_startup_and_names_the_fix(self):
+        """What master wrote before the secret existed: name and token_sha256 only."""
+        for entry in (self.runner(ticket_secret=None), self.runner(ticket_secret="")):
+            with self.subTest(entry=entry):
+                self.data["compute"] = {"runners": [{k: v for k, v in entry.items() if v is not None}]}
+                with self.assertRaisesRegex(
+                        config.ConfigError,
+                        "compute runner mlbox: ticket_secret missing; run: python3 -m vapula.apitoken --runner mlbox"):
+                    self.load()
+
+    def test_a_malformed_ticket_secret_refuses_startup_without_being_quoted(self):
+        for bad in ("short-secret", "x" * 31, "x" * 257, "has a space " + "x" * 32, "x" * 40 + "\n", 12345,
+                    ["x" * 40], True):
+            with self.subTest(bad=bad):
+                self.data["compute"] = {"runners": [self.runner(ticket_secret=bad)]}
+                with self.assertRaises(config.ConfigError) as caught:
+                    self.load()
+                self.assertIn("compute runner mlbox: ticket_secret must be 32-256 printable characters",
+                              str(caught.exception))
+                self.assertNotIn(str(bad), str(caught.exception))
+        self.data["compute"] = {"runners": [self.runner(ticket_secret="!" * 32)]}
+        self.assertEqual(self.load().compute.runners[0].ticket_secret, "!" * 32)
+
+    def test_a_ticket_secret_may_not_be_a_token_or_shared_and_the_refusal_does_not_quote_it(self):
+        other = {"name": "mediahost", "token_sha256": sha("x"), "ticket_secret": OTHER_TICKET_SECRET}
+        secret_token = "vaprun_" + "t" * 40  # a bearer token pasted in as the secret would sit in the clear
+        for runners in ([self.runner(), {**other, "ticket_secret": TICKET_SECRET}],
+                        [self.runner(token_sha256=sha(secret_token), ticket_secret=secret_token)],
+                        [self.runner(ticket_secret=secret_token), {**other, "token_sha256": sha(secret_token)}]):
+            with self.subTest(runners=runners):
+                self.data["compute"] = {"runners": runners}
+                with self.assertRaises(config.ConfigError) as caught:
+                    self.load()
+                for secret in (TICKET_SECRET, OTHER_TICKET_SECRET, secret_token):
+                    self.assertNotIn(secret, str(caught.exception))
+        self.data["api_clients"][0]["token_sha256"] = sha(secret_token)
+        self.data["compute"] = {"runners": [self.runner(ticket_secret=secret_token)]}
+        with self.assertRaisesRegex(config.ConfigError, "ticket_secret is a bearer token"):
             self.load()
 
 
@@ -304,7 +360,7 @@ class ComputeApiInertTests(unittest.TestCase):
                      config.hash_password("pw"), 2,
                      api_clients=(client(may_run_compute=True), client("other", OTHER_TOKEN)),
                      public_url="http://devhost:8800",
-                     compute=ComputeConfig(compute, (ComputeRunner("mlbox", sha(RUNNER_TOKEN)),)))
+                     compute=ComputeConfig(compute, (ComputeRunner("mlbox", sha(RUNNER_TOKEN), TICKET_SECRET),)))
         engine = MagicMock()
         engine.running_count.return_value = 0
         engine.capacity.decide.return_value = ("local", "")
@@ -437,7 +493,13 @@ class ComputeTokenCliTests(unittest.TestCase):
         self.assertNotIn(token, raw)
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         data = json.loads(raw)
-        self.assertEqual(data["compute"], {"runners": [{"name": "mlbox", "token_sha256": sha(token)}]})
+        secret = data["compute"]["runners"][0]["ticket_secret"]
+        self.assertEqual(data["compute"], {"runners": [{"name": "mlbox", "token_sha256": sha(token),
+                                                        "ticket_secret": secret}]})
+        self.assertRegex(secret, r"\A[0-9a-f]{64}\Z")  # 256 random bits
+        self.assertEqual(out.count(secret), 1)  # printed once, next to the token
+        self.assertEqual(out.strip().splitlines()[-3:], [secret, "runner token (shown once; for the runner on "
+                                                         "that host only):", token])
         cfg = config.load(self.path)
         self.assertFalse(cfg.compute.enabled)  # minting a runner does not turn the feature on
         self.assertIsNone(cfg.compute.runner(token))
@@ -446,18 +508,64 @@ class ComputeTokenCliTests(unittest.TestCase):
         self.path.write_text(json.dumps(data))
         cfg = config.load(self.path)
         self.assertEqual(cfg.compute.runner(token).name, "mlbox")
+        self.assertEqual(cfg.compute.runner(token).ticket_secret, secret)
         self.assertIsNone(cfg.api_client(token))  # a runner can never submit jobs
         self.assertIsNone(cfg.compute.runner(client_token))  # nor a client act as a runner
-        replaced = self.run_cli("--runner", "mlbox").strip().splitlines()[-1]
+        out = self.run_cli("--runner", "mlbox")
+        replaced = out.strip().splitlines()[-1]
         cfg = config.load(self.path)
         self.assertIsNone(cfg.compute.runner(token))
         self.assertEqual(cfg.compute.runner(replaced).name, "mlbox")
+        new_secret = cfg.compute.runner(replaced).ticket_secret
+        self.assertNotEqual(new_secret, secret)  # a replaced token takes a new ticket secret with it
+        self.assertIn(new_secret, out)
+        self.assertNotIn(secret, out)
         self.assertTrue(cfg.compute.enabled)  # the owner's setting is kept
         self.assertEqual(cfg.api_client(client_token).name, "ancilla")  # clients untouched
         self.assertIn("revoked", self.run_cli("--runner", "mlbox", "--revoke"))
         self.assertEqual(config.load(self.path).compute.runners, ())
         with self.assertRaises(SystemExit):
             self.run_cli("--runner", "mlbox", "--revoke")
+
+    def legacy(self, *names):
+        """Runner entries as master wrote them before the ticket secret: name and token_sha256 only."""
+        data = json.loads(self.path.read_text())
+        data["compute"] = {"runners": [{"name": name, "token_sha256": sha("vaprun_old-" + name)} for name in names]}
+        self.path.write_text(json.dumps(data))
+
+    def test_minting_again_repairs_a_runner_entry_written_before_the_ticket_secret(self):
+        self.legacy("mlbox")
+        with self.assertRaisesRegex(config.ConfigError, "apitoken --runner mlbox"):
+            config.load(self.path)
+        with self.assertRaisesRegex(SystemExit, "apitoken --runner mlbox"):  # nothing else can be minted meanwhile
+            self.mint("ancilla", "--contact", "local", "--repo", "yalt/*")
+        token = self.mint("--runner", "mlbox")
+        runner = config.load(self.path).compute.runners[0]
+        self.assertEqual((runner.name, runner.token_sha256), ("mlbox", sha(token)))
+        self.assertRegex(runner.ticket_secret, r"\A[0-9a-f]{64}\Z")
+
+    def test_two_runner_entries_from_before_the_ticket_secret_are_repaired_one_at_a_time(self):
+        """Each is refused by config.load until minted again, so the save is checked without the others."""
+        self.legacy("mlbox", "mediahost")
+        out = self.run_cli("--runner", "mlbox")
+        self.assertIn("mediahost", out)  # the owner is told which runner still needs minting
+        self.assertIn("python3 -m vapula.apitoken --runner mediahost", out)
+        data = json.loads(self.path.read_text())
+        self.assertEqual(data["compute"]["runners"][1], {"name": "mediahost", "token_sha256": sha("vaprun_old-mediahost")})
+        with self.assertRaisesRegex(config.ConfigError, "apitoken --runner mediahost"):
+            config.load(self.path)  # still refused: the second runner has no secret yet
+        out = self.run_cli("--runner", "mediahost")
+        self.assertNotIn("still", out)
+        self.assertEqual([r.name for r in config.load(self.path).compute.runners], ["mlbox", "mediahost"])
+
+    def test_a_runner_mint_is_still_refused_for_any_other_fault_in_the_config(self):
+        data = json.loads(self.path.read_text())
+        data["compute"] = {"enabled": "yes"}
+        self.path.write_text(json.dumps(data))
+        before = self.path.read_text()
+        with self.assertRaisesRegex(SystemExit, "refused, nothing changed"):
+            self.run_cli("--runner", "mlbox")
+        self.assertEqual(self.path.read_text(), before)
 
     def test_a_bad_runner_name_or_a_client_name_beside_it_changes_nothing(self):
         before = self.path.read_text()

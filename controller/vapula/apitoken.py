@@ -17,6 +17,9 @@ without rotating anything: its job MCP may then start projects (handoff_project)
 host NAME; with --revoke it removes it. A runner token is its own type: it can only
 register its host, heartbeat and report results, never submit jobs or runs. It does
 nothing until config.json has "compute": {"enabled": true} (experimental).
+Each mint also makes that runner's ticket secret, printed once with the token and kept
+in config.json (the controller signs tickets with it, the runner checks them); a
+replaced token always takes a new secret with it, so give the runner both.
 """
 
 from __future__ import annotations
@@ -84,7 +87,8 @@ def grant_project_handoff(name, path):
 
 
 def runner_token(name, path, *, revoke=False):
-    """Mint, replace or revoke the compute runner token for pool host *name*; return what to print."""
+    """Mint, replace or revoke the compute runner token and ticket secret for pool host *name*;
+    return what to print."""
     if not config.CLIENT_NAME.match(name):
         raise SystemExit("runner name must be 1-40 of a-z, 0-9 and -")
     path = Path(path)
@@ -101,16 +105,29 @@ def runner_token(name, path, *, revoke=False):
         entry = {"name": name}
         runners.append(entry)
     token, entry["token_sha256"] = config.new_runner_token()
-    _checked_save(path, data)
-    return (f"updated compute runner {name} in {path}; restart vapula.service to apply\n"
-            "runner token (shown once; for the runner on that host only):\n" + token)
+    secret = entry["ticket_secret"] = config.new_ticket_secret()
+    # Entries written before the ticket secret existed are refused by config.load until minted
+    # again. With two of them neither mint could pass a check of the whole file, so this one is
+    # checked without the others; they stay as they were and the owner is told to mint them next.
+    stale = [r for r in runners if isinstance(r, dict) and r is not entry and not r.get("ticket_secret")]
+    check = {**data, "compute": {**data["compute"], "runners": [r for r in runners
+                                                                 if not any(r is s for s in stale)]}}
+    _checked_save(path, data, check=check)
+    lines = [f"updated compute runner {name} in {path}; restart vapula.service to apply"]
+    for other in stale:
+        lines.append(f"compute runner {other.get('name')} still has no ticket secret and vapula.service will "
+                     f"not start until it has; run: python3 -m vapula.apitoken --runner {other.get('name')}")
+    lines += ["ticket secret (shown once; the runner on that host checks tickets with it):", secret,
+              "runner token (shown once; for the runner on that host only):", token]
+    return "\n".join(lines)
 
 
-def _checked_save(path, data):
-    """Write *data* only if config.load accepts it: a bad entry must not lock the service out."""
+def _checked_save(path, data, *, check=None):
+    """Write *data* only if config.load accepts it (or *check*, a copy of it without entries
+    known to be refused already): a bad entry must not lock the service out."""
     probe = path.with_name(f".{path.name}.check")
     try:
-        _save(probe, data)
+        _save(probe, data if check is None else check)
         config.load(probe, agent_ids=_agent_ids())
     except (config.ConfigError, fleet_settings.SettingsError) as exc:
         raise SystemExit(f"refused, nothing changed: {exc}") from None
@@ -157,7 +174,7 @@ def main(argv=None, path=None) -> None:
     parser.add_argument("--max-compute-runs-per-hour", type=int, default=None,
                         help=f"compute runs it may create per hour (default {config.MAX_COMPUTE_RUNS_PER_HOUR})")
     parser.add_argument("--runner", metavar="NAME", default=None,
-                        help="mint the compute runner token for pool host NAME instead of a client's "
+                        help="mint the compute runner token and ticket secret for pool host NAME instead of a client's "
                              "(--revoke removes it)")
     parser.add_argument("--callback-host", action="append", default=None,
                         help="host or host:port callbacks may go to (repeatable; none: no callbacks)")
