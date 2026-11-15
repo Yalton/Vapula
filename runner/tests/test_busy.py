@@ -125,13 +125,11 @@ def test_a_lock_on_another_file_with_the_same_number_elsewhere_is_not_this_one(l
     listing = tmp_path / "locks"
     monkeypatch.setattr(busy, "LOCKS", str(listing))
     ours = f"{os.major(found.st_dev):02x}:{os.minor(found.st_dev):02x}:{found.st_ino}"
-    other = os.getpid() + 1                 # any process but this one, which may itself be number 1
-    listing.write_text(f"1: FLOCK  ADVISORY  WRITE {other} ff:fe:{found.st_ino} 0 EOF\n"
-                       f"2: -> FLOCK  ADVISORY  WRITE {other} {ours} 0 EOF\n"
-                       f"3: FLOCK  ADVISORY  WRITE {os.getpid()} {ours} 0 EOF\n"
-                       "4: nonsense\n")
+    listing.write_text(f"1: FLOCK  ADVISORY  WRITE 1 ff:fe:{found.st_ino} 0 EOF\n"
+                       f"2: -> FLOCK  ADVISORY  WRITE 1 {ours} 0 EOF\n"
+                       "3: nonsense\n")
     assert busy.held(str(lock)) == ""
-    listing.write_text(f"1: POSIX  ADVISORY  READ {other} {ours} 0 EOF\n")
+    listing.write_text(f"1: POSIX  ADVISORY  READ 1 {ours} 0 EOF\n")
     assert "holds" in busy.held(str(lock))
 
 

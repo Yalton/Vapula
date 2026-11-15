@@ -101,7 +101,8 @@ def held(path: str) -> str:
             where = (int(parts[0], 16), int(parts[1], 16), int(parts[2]))
         except (IndexError, ValueError):
             continue
-        if where[2] == found.st_ino and where[:2] in devices and fields[4] != str(os.getpid()):
+        if where[2] == found.st_ino and where[:2] in devices:
+            # Whoever holds it: the runner takes no lock on these files, so it is never itself.
             return _shown(f"another process holds the lock file {path}")[:MAX_REASON]
     return ""
 
