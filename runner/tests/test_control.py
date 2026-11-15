@@ -91,6 +91,10 @@ class Runs:
         self.cancelled = []
         self.listener = None
         self.slots = Kept()
+        self.busy = ""              # why the host is busy elsewhere, as Service.busy_elsewhere says it
+
+    def busy_elsewhere(self):
+        return self.busy
 
     def live_run_ids(self):
         return list(self.live)
@@ -228,8 +232,10 @@ def test_it_registers_then_heartbeats_every_interval(tmp_path):
     assert path == "/hosts/register" and beat_path == "/hosts/heartbeat"
     assert sent == {"labels": ["linux", "python"], "cores": 6, "memory_mb": control.memory_mb(),
                     "version": __version__, "data_url": "http://127.0.0.1:8787",
-                    "max_runs": 2, "max_run_cpus": 6, "max_run_memory_bytes": 8 << 30, "warm_slots": True}
-    assert beat == {"pressure": 2.5, "running_runs": [], "disk": {"warm_bytes": 0, "cache_bytes": 0}, "slots": []}
+                    "max_runs": 2, "max_run_cpus": 6, "max_run_memory_bytes": 8 << 30, "warm_slots": True,
+                    "busy": False, "busy_reason": ""}
+    assert beat == {"pressure": 2.5, "running_runs": [], "disk": {"warm_bytes": 0, "cache_bytes": 0}, "slots": [],
+                    "busy": False, "busy_reason": ""}
     clock.at += 3
     assert loop.step() == 2 and len(script.calls) == 2       # nothing is due yet
     clock.at += 2
@@ -241,7 +247,8 @@ def test_it_registers_then_heartbeats_every_interval(tmp_path):
     assert script.of("/hosts/heartbeat")[-1] == {"pressure": 2.5, "running_runs": ["r1", "r2"],
                                                  "disk": {"warm_bytes": 3 << 30, "cache_bytes": 0},
                                                  "slots": [{"key": "0123456789abcdef" * 2, "free": True},
-                                                           {"key": "f" * 32, "free": False}]}
+                                                           {"key": "f" * 32, "free": False}],
+                                                 "busy": False, "busy_reason": ""}
 
 
 @pytest.mark.parametrize("changes, cores, one_run", [
@@ -276,7 +283,8 @@ def test_the_pressure_is_null_where_the_kernel_gives_none(tmp_path):
                            pressure=lambda: control.cpu_pressure(str(tmp_path / "no-such-file")))
     loop.step()
     assert script.of("/hosts/heartbeat") == [{"pressure": None, "running_runs": [],
-                                              "disk": {"warm_bytes": 0, "cache_bytes": 0}, "slots": []}]
+                                              "disk": {"warm_bytes": 0, "cache_bytes": 0}, "slots": [],
+                                              "busy": False, "busy_reason": ""}]
     assert script.of("/hosts/register")[0]["cores"] == os.cpu_count()       # no max_cpus: every core
 
 
@@ -887,9 +895,10 @@ def test_an_older_controller_is_registered_with_and_heartbeated_without_the_new_
         assert loop.step() == 5
         clock.at += 5
         assert loop.step() == 5
-    first, second = script.of("/hosts/register")
-    assert first["warm_slots"] is True and "warm_slots" not in second
-    assert {key: value for key, value in first.items() if key != "warm_slots"} == second
+    first, middle, last = script.of("/hosts/register")
+    assert first["warm_slots"] is True and "busy" in first
+    assert middle["warm_slots"] is True and "busy" not in middle and "busy_reason" not in middle
+    assert {key: value for key, value in middle.items() if key != "warm_slots"} == last
     # Not one refused heartbeat: the registration already said what the controller knows.
     assert script.of("/hosts/heartbeat") == [{"pressure": 2.5, "running_runs": [],
                                               "disk": {"warm_bytes": 0, "cache_bytes": 0}}] * 2
@@ -901,7 +910,7 @@ def test_a_registration_refused_either_way_is_a_failure_with_the_first_reason(tm
     script.answers["/hosts/register"] = (400, {"error": "labels must be a list"})
     with caplog.at_level(logging.WARNING, logger="vapula_runner"):
         loop.step()
-    assert len(script.of("/hosts/register")) == 2 and script.of("/hosts/heartbeat") == []
+    assert len(script.of("/hosts/register")) == 3 and script.of("/hosts/heartbeat") == []
     assert any("labels must be a list" in line for line in caplog.messages)
 
 
@@ -916,7 +925,9 @@ def test_a_controller_replaced_by_an_older_one_gets_its_heartbeats_without_slots
             clock.at += 5
             assert loop.step() == 5         # no heartbeat is lost
     beats = script.of("/hosts/heartbeat")
-    assert ["slots" in beat for beat in beats] == [True, True, False, False, False]
+    # The refused one is tried without the newest keys, then without the slots, and then stays so.
+    assert ["slots" in beat for beat in beats] == [True, True, True, False, False, False]
+    assert ["busy" in beat for beat in beats] == [True, True, False, False, False, False]
     assert len(script.of("/hosts/register")) == 1
     assert len([line for line in caplog.messages if "refused a heartbeat that lists warm slots" in line]) == 1
 
@@ -940,8 +951,132 @@ def test_a_heartbeat_refused_with_and_without_slots_fails_and_slots_are_tried_ag
     script.answers["/hosts/heartbeat"] = (400, {"error": "pressure must be a number"})
     clock.at += 5
     loop.step()
-    assert ["slots" in beat for beat in script.of("/hosts/heartbeat")] == [True, True, False]
+    assert ["slots" in beat for beat in script.of("/hosts/heartbeat")] == [True, True, True, False]
+    assert ["busy" in beat for beat in script.of("/hosts/heartbeat")] == [True, True, False, False]
     script.answers["/hosts/heartbeat"] = (200, {"stop": []})
     clock.at += 60
     loop.step()
     assert "slots" in script.of("/hosts/heartbeat")[-1]
+
+
+# --- busy elsewhere, and a controller from before it (vap-oq6f.54) ------------
+
+def before_busy(script):
+    """Make *script* a controller that knows warm slots and refuses the keys that say a host is
+    busy elsewhere, as one from before vap-oq6f.54 does."""
+    def register(payload):
+        if "busy" in payload or "busy_reason" in payload:
+            return 400, {"error": "body has unknown key 'busy'", "field": "body"}
+        return 200, {"name": "testbox", "enabled": True, "heartbeat_seconds": 5}
+
+    def heartbeat(payload):
+        if "busy" in payload or "busy_reason" in payload:
+            return 400, {"error": "body has unknown key 'busy'", "field": "body"}
+        return 200, {"stop": []}
+    script.answers["/hosts/register"], script.answers["/hosts/heartbeat"] = register, heartbeat
+
+
+def test_the_registration_and_every_heartbeat_say_whether_the_host_is_busy_elsewhere(tmp_path, caplog):
+    loop, script, runs, clock = make(tmp_path)
+    runs.busy = "another process holds the lock file /home/bench/sundering-eval/lock"
+    with caplog.at_level(logging.INFO, logger="vapula_runner"):
+        loop.step()
+        assert script.of("/hosts/register")[-1]["busy"] is True
+        assert script.of("/hosts/register")[-1]["busy_reason"] == runs.busy
+        assert (script.of("/hosts/heartbeat")[-1]["busy"], script.of("/hosts/heartbeat")[-1]["busy_reason"]) == \
+            (True, runs.busy)
+        clock.at += 5
+        loop.step()
+        runs.busy = ""
+        clock.at += 5
+        loop.step()
+    assert [(beat["busy"], beat["busy_reason"]) for beat in script.of("/hosts/heartbeat")] == \
+        [(True, "another process holds the lock file /home/bench/sundering-eval/lock")] * 2 + [(False, "")]
+    # Said in the log when it changes, not with every heartbeat.
+    assert len([line for line in caplog.messages if "is busy with other work" in line]) == 1
+    assert len([line for line in caplog.messages if "no longer busy" in line]) == 1
+
+
+def test_the_reason_sent_is_one_line_within_the_controllers_limit(tmp_path):
+    loop, script, runs, _ = make(tmp_path)
+    runs.busy = "lock\n" + "x" * 500
+    loop.step()
+    sent = script.of("/hosts/heartbeat")[-1]["busy_reason"]
+    assert sent.isprintable() and len(sent) <= 200 and sent.startswith("lock?x")
+
+
+def test_a_run_refused_for_being_busy_is_told_to_the_controller_at_once(tmp_path):
+    loop, script, runs, clock = make(tmp_path)
+    assert loop.step() == 5
+    clock.at += 1
+    assert loop.step() == 4 and len(script.of("/hosts/heartbeat")) == 1
+    runs.busy = "another process holds the lock file /x"
+    runs.busy_noticed()                     # the data port refused a run for it
+    assert loop.step() == 5                 # not in four seconds: now
+    assert script.of("/hosts/heartbeat")[-1]["busy"] is True
+    runs.busy_noticed()                     # the controller knows already: nothing more is sent
+    clock.at += 1
+    assert loop.step() == 4 and len(script.of("/hosts/heartbeat")) == 2
+
+
+def test_a_controller_from_before_busy_is_told_the_rest_and_the_runner_goes_on(tmp_path, caplog):
+    loop, script, runs, clock = make(tmp_path)
+    runs.slots.listed = [{"key": "0123456789abcdef" * 2, "free": True}]
+    runs.busy = "another process holds the lock file /x"
+    before_busy(script)
+    with caplog.at_level(logging.WARNING, logger="vapula_runner"):
+        assert loop.step() == 5
+        clock.at += 5
+        assert loop.step() == 5
+    first, second = script.of("/hosts/register")
+    assert first["busy"] is True and second["warm_slots"] is True and "busy" not in second
+    # Not one refused heartbeat, and the slots are still listed.
+    assert script.of("/hosts/heartbeat") == [{"pressure": 2.5, "running_runs": [],
+                                              "disk": {"warm_bytes": 0, "cache_bytes": 0},
+                                              "slots": runs.slots.listed}] * 2
+    assert len([line for line in caplog.messages if "does not know that a host can be busy" in line]) == 1
+
+
+def test_a_controller_replaced_by_one_from_before_busy_loses_no_heartbeat(tmp_path, caplog):
+    loop, script, runs, clock = make(tmp_path)
+    assert loop.step() == 5
+    before_busy(script)
+    with caplog.at_level(logging.WARNING, logger="vapula_runner"):
+        for _ in range(3):
+            clock.at += 5
+            assert loop.step() == 5
+    beats = script.of("/hosts/heartbeat")
+    assert ["busy" in beat for beat in beats] == [True, True, False, False, False]
+    assert all("slots" in beat for beat in beats)
+    assert len(script.of("/hosts/register")) == 1
+    assert len([line for line in caplog.messages if "refused a heartbeat that says whether" in line]) == 1
+
+
+def test_a_controller_that_is_replaced_by_a_newer_one_is_told_everything_again_without_a_restart(tmp_path):
+    loop, script, runs, clock = make(tmp_path)
+    before_busy(script)
+    loop.step()
+    for _ in range(3):
+        clock.at += 5
+        loop.step()
+    assert not any("busy" in beat for beat in script.of("/hosts/heartbeat"))
+    tried = len(script.calls)
+    # Still the older one when the full form is next tried: one refused call, and no heartbeat lost.
+    clock.at += control.RETRY_NEWER_SECONDS
+    assert loop.step() == 5
+    assert ["busy" in payload for _, payload, _ in script.calls[tried:]] == [True, False]
+    # The controller is upgraded. The runner was not restarted and nothing told it to register.
+    script.answers["/hosts/register"] = (200, {"name": "testbox", "enabled": True, "heartbeat_seconds": 5})
+    script.answers["/hosts/heartbeat"] = (200, {"stop": []})
+    clock.at += 5
+    loop.step()
+    assert "busy" not in script.of("/hosts/heartbeat")[-1]      # not before the next try is due
+    runs.busy = "another process holds the lock file /x"
+    clock.at += control.RETRY_NEWER_SECONDS
+    loop.step()
+    assert script.of("/hosts/heartbeat")[-1]["busy"] is True
+    # It registers again, so the controller also learns what only a registration says.
+    clock.at += 5
+    loop.step()
+    assert len(script.of("/hosts/register")) == 3 and script.of("/hosts/register")[-1]["busy"] is True
+    assert script.of("/hosts/heartbeat")[-1]["busy"] is True

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -53,6 +54,12 @@ MAX_COMPUTE_RUNS = 2
 MAX_COMPUTE_CORES = 8
 MAX_COMPUTE_RUNS_PER_HOUR = 60
 COMPUTE_IMAGE = re.compile(r"[!-~]{1,255}")  # an image name on compute.images, as a run request spells it
+# The CPU pressure above which a pool host is not given a run (docs/compute-offload.md, "Choosing
+# a host"): the percent of the last ten seconds in which some task on the host waited for a CPU,
+# as its runner reads it from /proc/pressure/cpu. It is a share of time, not a count of waiting
+# tasks, so it means the same on a host of 8 cores and one of 32 and is not divided by the cores.
+# 20 is the value the warm-slot rule already used; it has not been measured on a pool host.
+COMPUTE_HIGH_PRESSURE = 20.0
 COMPUTE_LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")  # a host label, as vapula.compute reads one
 MAX_COMPUTE_EXCLUSIVE_LABELS = 32
 RUNNER_TOKEN_PREFIX = "vaprun_"  # a pool host's runner token; never an API client's
@@ -197,6 +204,8 @@ class ComputeRunner:
     # Signs the tickets that let a client reach this runner's data port, so it is kept as is
     # (config.json is 0600) and the runner holds the same value; never in a repr.
     ticket_secret: str = field(repr=False)
+    # This host's own CPU pressure threshold, in place of compute.high_pressure; None: that one.
+    high_pressure: float | None = None
 
 
 @dataclass(frozen=True)
@@ -212,6 +221,9 @@ class ComputeConfig:
     # requires one is alone on its host for as long as it runs. A run that does not require one
     # may still use a host that carries it.
     exclusive_labels: tuple[str, ...] = ()
+    # A host whose CPU pressure is above this is given no run (COMPUTE_HIGH_PRESSURE above says
+    # what is measured); a run waits for one below it. 100 is never exceeded: the rule is off.
+    high_pressure: float = COMPUTE_HIGH_PRESSURE
 
     def runner(self, token):
         """The runner holding bearer *token*, or None; always None while compute is off."""
@@ -358,8 +370,19 @@ def _api_client(raw, contact_ids) -> ApiClient:
 
 
 def _compute(raw) -> ComputeConfig:
-    if not isinstance(raw, dict) or set(raw) - {"enabled", "runners", "images", "exclusive_labels"}:
-        raise ConfigError("compute must contain only enabled, runners, images and exclusive_labels")
+    if not isinstance(raw, dict) or set(raw) - {"enabled", "runners", "images", "exclusive_labels",
+                                                "high_pressure"}:
+        raise ConfigError("compute must contain only enabled, runners, images, exclusive_labels "
+                          "and high_pressure")
+
+    def pressure(value, where):
+        if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                or not 0 <= value <= 100):
+            raise ConfigError(f"{where} must be a number from 0 to 100 (percent of time some task "
+                              "waits for a CPU)")
+        return float(value)
+
+    high_pressure = pressure(raw.get("high_pressure", COMPUTE_HIGH_PRESSURE), "compute.high_pressure")
     exclusive = raw.get("exclusive_labels", [])
     if (not isinstance(exclusive, list) or len(exclusive) > MAX_COMPUTE_EXCLUSIVE_LABELS
             or any(not isinstance(label, str) or not COMPUTE_LABEL.fullmatch(label) for label in exclusive)
@@ -379,8 +402,9 @@ def _compute(raw) -> ComputeConfig:
         raise ConfigError("compute.runners must be a list")
     runners = []
     for entry in raw_runners:
-        if not isinstance(entry, dict) or set(entry) - {"name", "token_sha256", "ticket_secret"}:
-            raise ConfigError("compute runner must have only name, token_sha256 and ticket_secret")
+        if not isinstance(entry, dict) or set(entry) - {"name", "token_sha256", "ticket_secret", "high_pressure"}:
+            raise ConfigError("compute runner must have only name, token_sha256, ticket_secret "
+                              "and high_pressure")
         name, digest = entry.get("name"), entry.get("token_sha256")
         if not isinstance(name, str) or not CLIENT_NAME.fullmatch(name):
             raise ConfigError("compute runner name must be 1-40 lowercase letters, numbers or hyphens")
@@ -394,13 +418,16 @@ def _compute(raw) -> ComputeConfig:
                               f"run: python3 -m vapula.apitoken --runner {name}")
         if not isinstance(secret, str) or not SECRET.fullmatch(secret):
             raise ConfigError(f"compute runner {name}: ticket_secret must be 32-256 printable characters")
-        runners.append(ComputeRunner(name, digest, secret))
+        own = None
+        if "high_pressure" in entry:
+            own = pressure(entry["high_pressure"], f"compute runner {name}: high_pressure")
+        runners.append(ComputeRunner(name, digest, secret, own))
     if len({r.name for r in runners}) != len(runners) or len({r.token_sha256 for r in runners}) != len(runners):
         raise ConfigError("duplicate compute runner or token")
     # One secret per runner: a shared one would let a ticket for one host open another.
     if len({r.ticket_secret for r in runners}) != len(runners):
         raise ConfigError("two compute runners share a ticket_secret")
-    return ComputeConfig(enabled, tuple(runners), tuple(images), tuple(sorted(exclusive)))
+    return ComputeConfig(enabled, tuple(runners), tuple(images), tuple(sorted(exclusive)), high_pressure)
 
 
 def _coordination(raw) -> CoordinationConfig:

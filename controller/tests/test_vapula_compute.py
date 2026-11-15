@@ -11,13 +11,13 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import broker_client
-from vapula import __main__ as entry, apitoken, config, mcp, server
+from vapula import __main__ as entry, apitoken, compute_admin, config, mcp, server
 from vapula.config import ComputeConfig, ComputeRunner, Config, Contact
 from vapula.store import ComputeDisabled, ComputeLimit, Store
 from test_vapula_jobapi import OTHER_TOKEN, TOKEN, client, sha
@@ -277,6 +277,27 @@ class ComputeSchemaTests(unittest.TestCase):
             self.assertLessEqual(set(columns), {row[1] for row in db.execute(f"PRAGMA table_info({table})")})
 
 
+    def test_tables_from_before_a_host_could_say_not_now_gain_the_columns_and_old_rows_are_not_busy(self):
+        """vap-oq6f.54: a host recorded before the columns existed is not busy and has no reason."""
+        from vapula import store_schema
+        earlier = {table: {name: decl for name, decl in columns.items()
+                           if name not in ("busy", "busy_reason", "disabled_reason")}
+                   for table, columns in store_schema.COMPUTE_MIGRATIONS.items()}
+        with patch("vapula.store_schema.COMPUTE_MIGRATIONS", earlier):
+            Store(self.path, compute=True).close()
+        db = sqlite3.connect(self.path)
+        self.addCleanup(db.close)
+        self.assertNotIn("busy", {row[1] for row in db.execute("PRAGMA table_info(compute_hosts)")})
+        with db:
+            db.execute("INSERT INTO compute_hosts (name, cores, enabled, registered_at) VALUES ('oldbox', 8, 0, 1.0)")
+        for _ in range(2):
+            store = Store(self.path, compute=True)
+            self.addCleanup(store.close)
+            host = store.compute_host("oldbox")
+            self.assertEqual((host["enabled"], host["disabled_reason"], host["busy"], host["busy_reason"]),
+                             (False, "", False, ""))
+
+
 class ComputeStoreTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -300,7 +321,8 @@ class ComputeStoreTests(unittest.TestCase):
                                 "last_heartbeat_at": 1000.0, "pressure": None, "running_runs": [],
                                 "enabled": True, "registered_at": 1000.0, "disk": {},
                                 "max_runs": None, "max_run_cpus": None, "max_run_memory_bytes": None,
-                                "warm_slots": False, "slots": []})
+                                "warm_slots": False, "slots": [],
+                                "busy": False, "busy_reason": "", "disabled_reason": ""})
         self.clock.at = 1010.0
         self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=12.5, running_runs=["r-1"],
                                                      disk={"warm_bytes": 7}, clock=self.clock))
@@ -346,6 +368,38 @@ class ComputeStoreTests(unittest.TestCase):
         self.assertEqual(self.store.compute_host("mlbox")["slots"], [])
         self.register()
         self.assertFalse(self.store.compute_host("mlbox")["warm_slots"])
+
+    def test_a_host_is_busy_as_its_last_word_says_and_disabled_with_the_owners_reason(self):
+        """vap-oq6f.54, vap-oq6f.31."""
+        self.register(busy=True, busy_reason="another process holds the lock file /x")
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["busy"], host["busy_reason"]), (True, "another process holds the lock file /x"))
+        # Not kept from an earlier heartbeat: each one says how things are now, and one that does
+        # not say (an older runner) is not busy.
+        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], clock=self.clock)
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["busy"], host["busy_reason"]), (False, ""))
+        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], busy=True, busy_reason="lock",
+                                     clock=self.clock)
+        self.assertEqual(self.store.compute_host("mlbox")["busy_reason"], "lock")
+        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], busy=False, busy_reason="lock",
+                                     clock=self.clock)
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["busy"], host["busy_reason"]), (False, ""))
+        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], busy=True, busy_reason="lock",
+                                     clock=self.clock)
+        self.register()         # registering without saying is not busy either
+        self.assertFalse(self.store.compute_host("mlbox")["busy"])
+        # The owner's switch, with the owner's words, which a heartbeat and a registration keep.
+        self.assertTrue(self.store.compute_set_host_enabled("mlbox", False, "benchmarks until Friday"))
+        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], clock=self.clock)
+        self.register()
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["enabled"], host["disabled_reason"]), (False, "benchmarks until Friday"))
+        self.assertTrue(self.store.compute_set_host_enabled("mlbox", True, "ignored"))
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["enabled"], host["disabled_reason"]), (True, ""))
+        self.assertFalse(self.store.compute_set_host_enabled("nobody", False, "x"))
 
     def test_a_run_is_recorded_from_queue_to_exit_status(self):
         run_id = self.store.compute_create_run("ancilla", ["dotnet", "test"], cores=8, labels=["dotnet8"],
@@ -732,6 +786,132 @@ class ComputeTokenCliTests(unittest.TestCase):
         with self.assertRaises(SystemExit), patch("sys.stderr", io.StringIO()):
             self.run_cli("ancilla", "--runner", "mlbox")
         self.assertEqual(self.path.read_text(), before)
+
+
+class ComputeAdminCliTests(unittest.TestCase):
+    """python3 -m vapula.compute_admin (vap-oq6f.31): the owner, on the controller's machine,
+    takes a pool host out of host choice and puts it back, in the database the service uses."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.config_path = Path(self.dir.name) / "config.json"
+        self.db_path = Path(self.dir.name) / "vapula.db"
+        self.write_config(enabled=True)
+        self.clock = Clock()
+        self.store = Store(self.db_path, compute=True)      # the running service's
+        self.addCleanup(self.store.close)
+        for name in ("mlbox", "mediahost"):
+            self.store.compute_register_host(name, labels=["python"], cores=16, memory_mb=64000,
+                                             runner_version="0.1", data_url=f"http://{name}:8787",
+                                             clock=self.clock)
+
+    def write_config(self, **settings):
+        runners = [{"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN), "ticket_secret": TICKET_SECRET},
+                   {"name": "mediahost", "token_sha256": sha("vaprun_other"), "ticket_secret": OTHER_TICKET_SECRET,
+                    "high_pressure": 50},
+                   {"name": "newbox", "token_sha256": sha("vaprun_new"), "ticket_secret": "7" * 64}]
+        self.config_path.write_text(json.dumps({"compute": {"runners": runners, **settings}}))
+
+    def cli(self, *argv, **more):
+        """(what it printed, the refusal it exited with or "")."""
+        out, refusal = io.StringIO(), ""
+        more = {"config_path": self.config_path, "db_path": self.db_path, "clock": self.clock, **more}
+        try:
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                compute_admin.main(list(argv), **more)
+        except SystemExit as exc:
+            refusal = str(exc.code)
+            self.assertNotIn(refusal, ("0", "None"))
+        return out.getvalue(), refusal
+
+    def host(self, name="mlbox"):
+        host = self.store.compute_host(name)
+        return host["enabled"], host["disabled_reason"]
+
+    def test_disable_and_enable_change_the_database_the_service_reads(self):
+        out, refusal = self.cli("disable", "mlbox", "--reason", "benchmarks until Friday")
+        self.assertEqual(refusal, "")
+        self.assertIn("mlbox", out)
+        self.assertIn("disabled", out)
+        self.assertEqual(self.host(), (False, "benchmarks until Friday"))
+        self.assertEqual(self.host("mediahost"), (True, ""))
+        # The runner goes on heartbeating and registering; neither undoes the owner's switch.
+        self.store.compute_heartbeat("mlbox", pressure=0.0, running_runs=[], clock=self.clock)
+        self.assertEqual(self.host(), (False, "benchmarks until Friday"))
+        out, refusal = self.cli("enable", "mlbox")
+        self.assertEqual((refusal, self.host()), ("", (True, "")))
+        self.assertIn("enabled", out)
+
+    def test_doing_it_twice_is_said_and_harmless_and_a_new_reason_replaces_the_old(self):
+        self.assertIn("already enabled", self.cli("enable", "mlbox")[0])
+        self.cli("disable", "mlbox")
+        self.assertEqual(self.host(), (False, ""))
+        self.assertEqual(self.cli("disable", "mlbox", "--reason", "now with a reason")[1], "")
+        self.assertEqual(self.host(), (False, "now with a reason"))
+
+    def test_runs_on_the_host_are_left_to_finish(self):
+        run_id = self.store.compute_create_run("ancilla", ["x"], cores=4, clock=self.clock)
+        self.store.compute_start_run(run_id, "mlbox", clock=self.clock)
+        out, _ = self.cli("disable", "mlbox")
+        self.assertIn("1 run", out)
+        self.assertEqual(self.store.compute_run(run_id)["state"], "running")
+
+    def test_an_unknown_host_changes_nothing_and_the_refusal_names_the_hosts(self):
+        out, refusal = self.cli("disable", "nobody")
+        self.assertIn("mediahost, mlbox", refusal)
+        _, refusal = self.cli("disable", "newbox")      # has a runner token, and has never registered
+        self.assertIn("has not registered", refusal)
+        self.assertEqual(self.store.compute_host("newbox"), None)
+        self.assertEqual((self.host(), self.host("mediahost")), ((True, ""), (True, "")))
+
+    def test_a_reason_is_one_short_printable_line(self):
+        for bad in ("a\nb", "x" * 201, "tab\there"):
+            with self.subTest(bad=bad):
+                self.assertIn("--reason", self.cli("disable", "mlbox", "--reason", bad)[1])
+        self.assertEqual(self.host(), (True, ""))
+        self.assertNotEqual(self.cli("enable", "mlbox", "--reason", "x")[1], "")    # enabling takes none
+
+    def test_with_compute_off_or_no_database_it_refuses_and_creates_nothing(self):
+        self.write_config(enabled=False)
+        before = schema(self.db_path)
+        self.assertIn("compute.enabled", self.cli("disable", "mlbox")[1])
+        self.assertIn("compute.enabled", self.cli("list")[1])
+        self.assertEqual(schema(self.db_path), before)
+        self.write_config(enabled=True)
+        missing = Path(self.dir.name) / "elsewhere" / "vapula.db"
+        self.assertIn("no database", self.cli("disable", "mlbox", db_path=missing)[1])
+        self.assertFalse(missing.parent.exists())
+        self.assertIn("config", self.cli("list", config_path=Path(self.dir.name) / "no-config.json")[1])
+
+    def test_the_defaults_are_the_services_own_files(self):
+        with patch.dict(os.environ, {"VAPULA_DB": str(self.db_path), "VAPULA_CONFIG": str(self.config_path)}):
+            out, refusal = self.cli("disable", "mediahost", config_path=None, db_path=None)
+        self.assertEqual((refusal, self.host("mediahost")), ("", (False, "")))
+
+    def test_list_shows_each_host_with_its_state_and_the_reason(self):
+        self.clock.at += 5
+        self.store.compute_heartbeat("mlbox", pressure=3.5, running_runs=[], busy=True,
+                                     busy_reason="another process holds the lock file /home/b/sundering-eval/lock",
+                                     clock=self.clock)
+        out, refusal = self.cli("list")
+        self.assertEqual(refusal, "")
+        rows = {line.split()[0]: line for line in out.splitlines()[1:]}
+        self.assertEqual(set(rows), {"mlbox", "mediahost"})
+        self.assertRegex(rows["mlbox"], r"busy .*another process holds the lock file /home/b/sundering-eval/lock")
+        self.assertRegex(rows["mediahost"], r"^mediahost +open\b")
+        self.cli("disable", "mlbox", "--reason", "benchmarks until Friday")
+        self.store.compute_heartbeat("mediahost", pressure=45.0, running_runs=[], clock=self.clock)
+        rows = {line.split()[0]: line for line in self.cli("list")[0].splitlines()[1:]}
+        self.assertRegex(rows["mlbox"], r"disabled .*benchmarks until Friday")      # the owner's word comes first
+        self.assertRegex(rows["mediahost"], r"^mediahost +open\b")                               # its own threshold is 50
+        self.store.compute_heartbeat("mediahost", pressure=55.0, running_runs=[], clock=self.clock)
+        self.assertRegex(self.cli("list")[0], r"mediahost +loaded .*55.*50")
+        self.clock.at += 60
+        self.assertRegex(self.cli("list")[0], r"mediahost +silent\b")
+        # A host whose runner is no longer in config.json is given no run whatever its row says.
+        self.config_path.write_text(json.dumps({"compute": {"enabled": True, "runners": []}}))
+        self.assertRegex(self.cli("list")[0], r"mediahost +no runner\b")
 
 
 if __name__ == "__main__":

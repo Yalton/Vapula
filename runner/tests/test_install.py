@@ -221,6 +221,15 @@ def test_secrets_are_required_and_complete(host):
     assert not host.config.exists() and not host.calls("systemctl")
 
 
+def test_set_takes_a_list_so_the_lock_files_of_other_work_can_be_named(host):
+    """vap-oq6f.54: busy_locks needs no flag of its own."""
+    done = host.install("--set", 'busy_locks=["/home/bench/sundering-eval/lock", "/run/lock/other"]')
+    assert done.returncode == 0, said(done)
+    assert json.loads(host.config.read_text())["busy_locks"] == ["/home/bench/sundering-eval/lock", "/run/lock/other"]
+    done = host.install("--set", "busy_locks=~/sundering-eval/lock")
+    assert done.returncode == 2 and "busy_locks" in done.stderr
+
+
 def test_a_configuration_the_runner_would_refuse_is_not_written(host):
     done = host.install("--set", "max_runs=0")
     assert done.returncode == 2 and "max_runs" in done.stderr

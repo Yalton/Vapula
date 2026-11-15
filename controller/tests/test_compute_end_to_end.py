@@ -16,7 +16,10 @@ and test_vapula_run.py load it; the controller's deploy ships no tests.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import fcntl
+import io
 import json
 import os
 import signal
@@ -33,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "runner"))
 
 from fleet import broker_client  # noqa: E402
-from vapula import config, server  # noqa: E402
+from vapula import compute_admin, config, server  # noqa: E402
 from vapula.config import ComputeConfig, ComputeRunner, Config, Contact  # noqa: E402
 from vapula.store import Store  # noqa: E402
 from vapula_runner import control as runner_control  # noqa: E402
@@ -104,14 +107,18 @@ class EndToEnd(ClientCase):
             # 0: whether a run keeps its build directories must not hang on how full this machine's
             # disk is (the CI runner has less free than the default floor of 10 GiB).
             prune_min_free_bytes=0)
-        pressure = changes.pop("pressure", None)       # a fixed CPU pressure to report, not this machine's
+        # The CPU pressure to report: a number, or a function that gives one. Never this machine's
+        # own: a host above the router's threshold is given no run, and the machine the tests run
+        # on may well be above it.
+        pressure = changes.pop("pressure", 0.0)
         values.update(changes)
         settings = runner_server.Config(**values)
         port = runner_server.DataServer(settings, docker=docker)
         thread = threading.Thread(target=port.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         loop = runner_control.Control(settings, port.service, runner_control.data_url(port.server_address),
-                                      heartbeat=0.2, **({} if pressure is None else {"pressure": lambda: pressure}))
+                                      heartbeat=0.2,
+                                      pressure=pressure if callable(pressure) else lambda: pressure)
         loop.start()
 
         def stop():
@@ -265,6 +272,122 @@ class EndToEnd(ClientCase):
         run = self.recorded(record.run_id, "cancelled")
         self.assertEqual(run["host"], "testbox")
         self.until(lambda: self.router("/pool")["hosts"][0]["free_cores"] == 4, "the run's cores being free again")
+
+    def pool(self):
+        return {host["name"]: host for host in self.router("/pool")["hosts"]}
+
+    def test_a_host_whose_lock_file_is_held_is_given_no_run_until_it_is_released(self):
+        """vap-oq6f.54, each part the real one: the runner tests the lock file its configuration
+        names, says so in its heartbeat, and the router sends the run to the other host."""
+        lock = self.tmp / "other-work.lock"
+        lock.write_text("")
+        docker = self.fake_docker("exit:0")
+        port, _ = self.start_runner(docker, pressure=0.0, busy_locks=[str(lock), str(self.tmp / "no-such-lock")])
+        other, _ = self.start_runner(docker, "otherbox", pressure=9.0)
+        self.assertEqual((self.pool()["testbox"]["busy"], self.pool()["testbox"]["busy_reason"]), (False, ""))
+        with open(lock) as held:
+            fcntl.flock(held, fcntl.LOCK_EX)        # as the other work's own tools take it
+            self.until(lambda: self.pool()["testbox"]["busy"], "the host saying it is busy")
+            self.assertIn(str(lock), self.pool()["testbox"]["busy_reason"])
+            dry = self.run_cli("--requires", "python", "--dry-run", "--", "true")
+            self.assertEqual(dry.stdout.decode().splitlines()[0], "host: otherbox (4 of 4 cores free)")
+            done = self.run_cli("--requires", "python", "--", "true")
+            self.assertEqual((done.returncode, done.stderr), (0, b""))
+            self.assertEqual((len(port.service._records), len(other.service._records)), (0, 1))
+            # Named outright, the busy host is waited for and not used.
+            done = self.run_cli("--requires", "python", "--host", "testbox", "--wait", "1", "--", "true")
+            self.assertEqual(done.returncode, 75, done.stderr)
+            self.assertIn(b"no host free within 1 seconds", done.stderr)
+            self.assertEqual(len(port.service._records), 0)
+        self.until(lambda: not self.pool()["testbox"]["busy"], "the host saying it is no longer busy")
+        done = self.run_cli("--requires", "python", "--", "true")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual((len(port.service._records), len(other.service._records)), (1, 1))
+        self.check_nothing_secret(done.stdout + done.stderr + dry.stdout + dry.stderr)
+
+    def test_a_run_that_reaches_a_host_just_after_its_lock_was_taken_goes_to_another_host(self):
+        """The router chose the host on a heartbeat from before the lock was held. The runner
+        refuses the run at its data port and tells the router at once; the client gives the run
+        back and is given the other host."""
+        lock = self.tmp / "other-work.lock"
+        lock.write_text("")
+        docker = self.fake_docker("exit:0")
+        port, _ = self.start_runner(docker, pressure=0.0, busy_locks=[str(lock)])
+        other, _ = self.start_runner(docker, "otherbox", pressure=9.0)
+        held = open(lock)
+        self.addCleanup(held.close)
+        refuse = port.service.refuse_if_busy
+
+        def taken_just_now():
+            fcntl.flock(held, fcntl.LOCK_EX)
+            refuse()
+
+        port.service.refuse_if_busy = taken_just_now
+        done = self.run_cli("--requires", "python", "--wait", "60", "--", "true")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(b"vapula run: testbox is busy with other work and took no run", done.stderr)
+        self.assertEqual((len(port.service._records), len(other.service._records)), (0, 1))
+        newest, first = self.router("/runs")["runs"]
+        self.assertEqual((newest["host"], first["host"], first["stop_requested"] or first["state"] == "cancelled"),
+                         ("otherbox", "testbox", True))
+        self.recorded(newest["id"], "finished")
+        self.recorded(first["id"], "cancelled")         # the run given back ends at the host's next heartbeat
+        self.assertTrue(self.pool()["testbox"]["busy"])
+        self.assertFalse(list((self.tmp / "work-testbox").glob("vrun-*")))
+        self.check_nothing_secret(done.stdout + done.stderr)
+
+    def test_the_owner_disables_a_host_in_the_services_database_and_enables_it_again(self):
+        """vap-oq6f.31: python3 -m vapula.compute_admin, on the database the running service reads."""
+        docker = self.fake_docker("exit:0")
+        port, _ = self.start_runner(docker, pressure=0.0)
+        other, _ = self.start_runner(docker, "otherbox", pressure=9.0)
+        settings = self.tmp / "config.json"
+        settings.write_text(json.dumps({"compute": {"enabled": True, "runners": [{"name": name} for name in RUNNERS]}}))
+
+        def admin(*arguments):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                compute_admin.main(list(arguments), config_path=settings, db_path=self.tmp / "m.db")
+            return out.getvalue()
+
+        self.assertIn("testbox is disabled (benchmark week)", admin("disable", "testbox", "--reason", "benchmark week"))
+        host = self.pool()["testbox"]
+        self.assertEqual((host["enabled"], host["disabled_reason"], host["live"]), (False, "benchmark week", True))
+        self.assertRegex(admin("list"), r"testbox +disabled +0 +0 +benchmark week")
+        done = self.run_cli("--requires", "python", "--", "true")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual((len(port.service._records), len(other.service._records)), (0, 1))
+        done = self.run_cli("--requires", "python", "--host", "testbox", "--wait", "30", "--", "true")
+        self.assertEqual((done.returncode, done.stderr),
+                         (75, b"vapula run: no pool host can take this run: testbox is not an enabled pool host\n"))
+        admin("enable", "testbox")
+        self.assertEqual((self.pool()["testbox"]["enabled"], self.pool()["testbox"]["disabled_reason"]), (True, ""))
+        done = self.run_cli("--requires", "python", "--", "true")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual((len(port.service._records), len(other.service._records)), (1, 1))
+
+    def test_a_run_waits_while_every_host_is_above_the_pressure_threshold(self):
+        """vap-oq6f.32: neither host is full, both are short of CPU; the run starts on neither."""
+        docker = self.fake_docker("exit:0")
+        said = {"testbox": 35.0, "otherbox": 60.0}
+        ports = {name: self.start_runner(docker, name, pressure=lambda name=name: said[name])[0] for name in RUNNERS}
+        self.until(lambda: all(host["over_pressure"] for host in self.pool().values()), "both hosts reading as loaded")
+        done = self.run_cli("--requires", "python", "--wait", "2", "--", "true")
+        self.assertEqual(done.returncode, 75, done.stderr)
+        self.assertIn(b"vapula run: no host free within 2 seconds\n", done.stderr)
+        self.assertEqual([len(port.service._records) for port in ports.values()], [0, 0])
+        dry = self.run_cli("--requires", "python", "--dry-run", "--", "true")
+        self.assertEqual(dry.stdout.decode().splitlines()[0], "host: none free now (0 queued)")
+        # One host calms down: the run goes there, and never to the one still above the threshold.
+        said["otherbox"] = 12.0
+        self.until(lambda: not self.pool()["otherbox"]["over_pressure"], "otherbox reading as calm")
+        done = self.run_cli("--requires", "python", "--", "true")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual({name: len(port.service._records) for name, port in ports.items()},
+                         {"testbox": 0, "otherbox": 1})
+        # Named outright, the loaded host takes the run: that is how one is looked into.
+        done = self.run_cli("--requires", "python", "--host", "testbox", "--", "true")
+        self.assertEqual((done.returncode, len(ports["testbox"].service._records)), (0, 1), done.stderr)
 
     def short_tickets(self, seconds):
         """Tickets that last *seconds*, not five minutes, and every fresh one the router then signs."""

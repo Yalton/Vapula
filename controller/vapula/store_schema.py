@@ -438,10 +438,15 @@ CREATE INDEX IF NOT EXISTS compute_runs_state ON compute_runs (state, queued_at)
 # slots its last heartbeat listed, [{"key": 32 hex digits, "free": bool}], emptied when it
 # registers. compute_runs.warm_key: the key of the slot the run's tree has ('' for a run without
 # `warm`), by which the router knows which slots the runs it placed are using.
+# A host that is not to be given runs now (vap-oq6f.54, vap-oq6f.31). compute_hosts: busy, 1 while
+# its runner says the host is busy with work Vapula did not start (NULL: it does not say, an older
+# runner, and then not busy), as of its last heartbeat or registration; busy_reason, the runner's
+# one line on why; disabled_reason, the owner's words for why enabled is 0 ('' when enabled).
 COMPUTE_MIGRATIONS = {
     "compute_hosts": {"disk_json": "TEXT NOT NULL DEFAULT '{}'", "max_runs": "INTEGER", "max_run_cpus": "REAL",
                       "max_run_memory_bytes": "INTEGER", "warm_slots": "INTEGER",
-                      "slots_json": "TEXT NOT NULL DEFAULT '[]'"},
+                      "slots_json": "TEXT NOT NULL DEFAULT '[]'", "busy": "INTEGER",
+                      "busy_reason": "TEXT NOT NULL DEFAULT ''", "disabled_reason": "TEXT NOT NULL DEFAULT ''"},
     "compute_runs": {"queue_until": "REAL", "pinned_host": "TEXT NOT NULL DEFAULT ''",
                      "stop_requested_at": "REAL", "timings_json": "TEXT NOT NULL DEFAULT '{}'",
                      "cpus": "REAL", "memory_bytes": "INTEGER", "warm_key": "TEXT NOT NULL DEFAULT ''"},

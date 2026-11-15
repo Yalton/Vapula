@@ -182,6 +182,10 @@ ROUTER_GRACE = 30                   # seconds beyond the wait for Vapula to answ
 MAX_ROUTER_ANSWER = 1 << 20
 # Why Vapula failed a run whose runner went away (controller/vapula/compute.py): exit 70.
 RUNNER_GONE = ("runner lost", "runner does not have the run")
+HOST_BUSY = "host busy"             # a runner's word, in a 503, for a host that is doing other work now
+MAX_OTHER_HOSTS = 3                 # times one run asks Vapula for a host again after one said that
+LIMIT_PAUSE = 2                     # seconds between tries while Vapula still counts the run given up
+MAX_LIMIT_TRIES = 5                 # ... and how many: past one heartbeat of the host that refused
 DEFAULT_MAX_SNAPSHOT = 1 << 30      # compressed bytes; the spec's 1 GB and the runner's own limit
 CONNECT_TIMEOUT = 10                # seconds to connect to the runner
 SEND_TIMEOUT = 60                   # seconds one write of the upload may block
@@ -203,11 +207,21 @@ _UNITS = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
 class RunError(CliError):
     """`vapula run` ends with *code* and this one line on standard error; *detail* lines follow it."""
 
+    status = 0      # the HTTP status of the answer that refused, when Vapula's answer was the cause
+
     def __init__(self, code, message, detail=()):
         super().__init__(message)
         self.code = code
         self.detail = list(detail)
         self.lost = False       # whether the runner went silent, so that its run's end is unknown here
+
+
+class _HostBusy(Exception):
+    """The runner Vapula chose took no run: its host is busy with work Vapula did not start."""
+
+    def __init__(self, reason, pause):
+        super().__init__(reason)
+        self.reason, self.pause = reason, pause
 
 
 class _Stop(KeyboardInterrupt):
@@ -864,6 +878,11 @@ class _Router:
 
     def _refused(self, status, answer, wait):
         """The RunError for an answer that gave no run: which reserved exit code, and one line why."""
+        error = self._refusal(status, answer, wait)
+        error.status = status
+        return error
+
+    def _refusal(self, status, answer, wait):
         said = answer.get("error")
         said = f": {_show(said)[:300]}" if isinstance(said, str) and said else ""
         if status == 503 and answer.get("reason") == "no host free":
@@ -978,7 +997,11 @@ def would_choose(pool, cpus, requires, pin, warm=False):
     holds an exclusive one. With *warm* (the request has warm paths), a host whose runner does
     not take warm requests is passed over while one that does could take the run, and a host
     that holds this tree's slot free (`slot`, which the pool says when asked for the tree) is
-    preferred unless its CPU pressure is above the pool's `high_pressure`."""
+    preferred. A host that says it is busy with other work (`busy`) is given nothing, pinned or
+    not; one Vapula marks as above its CPU pressure threshold (`over_pressure`) is given only a
+    run pinned to it. The threshold is compared by Vapula, per host. An older Vapula marks no
+    host: every host is then ranked, and a slot is not preferred on a host whose pressure is
+    above the pool's `high_pressure`, as that Vapula chooses."""
     def number(host, key):
         value = host.get(key)
         return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
@@ -998,7 +1021,8 @@ def would_choose(pool, cpus, requires, pin, warm=False):
     def takes(host):
         # Whether it could take such a run at all, whatever it is doing now.
         most = number(host, "max_run_cpus")
-        return (host.get("enabled") and host.get("live") and isinstance(host.get("labels"), list)
+        return (host.get("enabled") and host.get("live") and host.get("busy") is not True
+                and isinstance(host.get("labels"), list)
                 and set(requires) <= {label for label in host["labels"] if isinstance(label, str)}
                 and (not pin or host["name"] == pin) and (number(host, "cores") or 0) >= math.ceil(cpus)
                 and (most is None or cpus <= most))
@@ -1008,7 +1032,7 @@ def would_choose(pool, cpus, requires, pin, warm=False):
     if warm and any(host.get("warm_slots") is True for host in able):
         able = [host for host in able if host.get("warm_slots") is True]
     fit = [host for host in able if (number(host, "free_cores") or 0) >= math.ceil(cpus)
-           and room(host) and shared(host)]
+           and room(host) and shared(host) and (pin or host.get("over_pressure") is not True)]
     if not fit:
         return None
     high = number(pool, "high_pressure")
@@ -1016,7 +1040,7 @@ def would_choose(pool, cpus, requires, pin, warm=False):
     def kept(host):
         pressure = number(host, "pressure")
         return (warm and host.get("slot") is True and host.get("warm_slots") is True
-                and (pressure is None or high is None or pressure <= high))
+                and ("over_pressure" in host or pressure is None or high is None or pressure <= high))
 
     return min(fit, key=lambda host: (not kept(host),
                                       float("inf") if number(host, "pressure") is None else number(host, "pressure"),
@@ -1129,13 +1153,20 @@ class _Runner:
             connection.close()
             raise
 
+def _refused(response):
+    """(the one-line reason in a refusal's JSON body, its fixed word for this code to act on or "")."""
+    try:
+        answer = json.loads(response.read(1 << 16))
+        reason, word = answer.get("error"), answer.get("reason")
+    except (ValueError, AttributeError, OSError, http.client.HTTPException):
+        reason = word = None
+    return (f"HTTP {response.status}: {_show(str(reason or response.reason))[:300]}",
+            word if isinstance(word, str) else "")
+
+
 def _refusal(response):
     """The one-line reason in a refusal's JSON body."""
-    try:
-        reason = json.loads(response.read(1 << 16)).get("error")
-    except (ValueError, AttributeError, OSError, http.client.HTTPException):
-        reason = None
-    return f"HTTP {response.status}: {_show(str(reason or response.reason))[:300]}"
+    return _refused(response)[0]
 
 
 def _write_output(data):
@@ -1506,18 +1537,47 @@ def run(args):
                 print(f"directory: {_show(directory) or '.'}")
                 return 0
             deadline = time.monotonic() + wait
-            run_id, name, host, port, ticket, expires = router.create(sent, requires, wait, args.host,
-                                                                      repo_hint(top))
-            runner = session["runner"] = _Runner(name, host, port, ticket, expires, run_id)
-            try:
-                return _attend(args, router, runner, sent, snapshot, size, top, described["outputs"], limit, deadline)
-            except RunError:
-                if not runner.settled:
-                    # This client has given the run up. Vapula is told, so that the run's cores
-                    # are free again now and a runner that still holds it stops it.
+            given_up = 0        # runs given back because their host said it is busy with other work
+            while True:
+                left = wait if not given_up else max(0, math.floor(deadline - time.monotonic()))
+                tries = 0
+                while True:
+                    try:
+                        run_id, name, host, port, ticket, expires = router.create(sent, requires, left, args.host,
+                                                                                  repo_hint(top))
+                        break
+                    except RunError as error:
+                        # Vapula ends the run given up when its host next heartbeats; until then
+                        # it may still count towards this client's runs at once.
+                        tries += 1
+                        if not given_up or error.status != 429 or tries > MAX_LIMIT_TRIES \
+                                or deadline - time.monotonic() <= LIMIT_PAUSE:
+                            raise
+                        time.sleep(LIMIT_PAUSE)
+                runner = session["runner"] = _Runner(name, host, port, ticket, expires, run_id)
+                try:
+                    return _attend(args, router, runner, sent, snapshot, size, top, described["outputs"], limit,
+                                   deadline)
+                except _HostBusy as busy:
+                    # The runner never took the run. Vapula is told, so that its cores are free.
                     runner.close()
                     router.stop(run_id)
-                raise
+                    given_up += 1
+                    left = deadline - time.monotonic()
+                    if given_up > MAX_OTHER_HOSTS or left <= 0:
+                        raise RunError(EX_NO_HOST, f"no host free within {args.wait:g} seconds: runner "
+                                                   f"{_show(name)} is busy with other work and answered "
+                                                   f"{busy.reason}") from None
+                    _note(f"{_show(name)} is busy with other work and took no run ({busy.reason}); "
+                          "asking Vapula for a host again")
+                    time.sleep(min(busy.pause, left))
+                except RunError:
+                    if not runner.settled:
+                        # This client has given the run up. Vapula is told, so that the run's cores
+                        # are free again now and a runner that still holds it stops it.
+                        runner.close()
+                        router.stop(run_id)
+                    raise
     except _Stop as stopped:
         session["stopping"] = True
         sys.stderr.flush()
@@ -1546,12 +1606,16 @@ def _attend(args, router, runner, request, snapshot, size, top, outputs, limit, 
         response = runner.start(request, snapshot, size)
         if response.status != 503:
             break
-        reason = _refusal(response)
+        reason, word = _refused(response)
         try:
             pause = min(max(float(response.getheader("Retry-After") or 5), 0.2), 10)
         except ValueError:
             pause = 5
         runner.close()
+        if word == HOST_BUSY:
+            # Not a full host that a run is about to leave: other work has the host, for as long
+            # as that takes. The caller gives this run back and asks Vapula for a host again.
+            raise _HostBusy(reason, pause)
         left = deadline - time.monotonic()
         if left <= 0 or runner.expired():
             raise RunError(EX_NO_HOST, f"no host free within {args.wait:g} seconds: runner {_show(runner.name)} "
