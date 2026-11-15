@@ -55,7 +55,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Generator, Iterator, Sequence
+from typing import Generator, Iterator, Optional, Sequence
 
 DOCKER = ("docker",)
 
@@ -105,6 +105,7 @@ _EMPTY_WORKSPACE = (
 _CONTROL_TIMEOUT = 60       # one docker command that should answer at once
 _CLEAN_TIMEOUT = 600        # the helper that empties a workspace as the run user
 _MARKER_BYTES = 4096        # more than a marker ever holds
+_CANCEL_POLL = 0.1          # how often a docker command that can be cancelled looks whether it was
 _KILL_WAIT = 5              # for the output of a docker command that was killed at its time limit
 MARKER_TEMP = ".vapula-runner.tmp"      # the marker while it is written; see create_run_dir()
 _DRAIN_SECONDS = 10         # how long a killed container's output is awaited
@@ -511,9 +512,17 @@ def _remove_tree(path: Path) -> None:
         pass
 
 
-def _docker_call(docker: Sequence[str], args: Sequence[str], timeout: float) -> subprocess.CompletedProcess:
+class Interrupted(subprocess.SubprocessError):
+    """A docker command was ended because the run it was for was cancelled."""
+
+
+def _docker_call(docker: Sequence[str], args: Sequence[str], timeout: float,
+                 cancelled: Optional[threading.Event] = None) -> subprocess.CompletedProcess:
     """One docker command that is not a run's own, with its output, in at most *timeout* seconds
-    and a little: subprocess.TimeoutExpired when it takes longer.
+    and a little: subprocess.TimeoutExpired when it takes longer. With *cancelled*, the command
+    is also ended as soon as that event is set (looked at every _CANCEL_POLL seconds), and
+    Interrupted is raised. Ending `docker run` does not stop its container: the caller removes
+    that by name.
 
     The command gets a session of its own, and at the time limit its whole process group is
     killed, so a child it started goes with it. A child that left the group may still hold the
@@ -522,7 +531,22 @@ def _docker_call(docker: Sequence[str], args: Sequence[str], timeout: float) -> 
     process = subprocess.Popen([*docker, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
     try:
-        out, err = process.communicate(timeout=timeout)
+        if cancelled is None:
+            out, err = process.communicate(timeout=timeout)
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                if cancelled.is_set():
+                    raise Interrupted("the run was cancelled")
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+                try:
+                    # communicate() may be called again after its time limit: nothing read is lost.
+                    out, err = process.communicate(timeout=min(left, _CANCEL_POLL))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
     except BaseException:
         try:
             os.killpg(process.pid, signal.SIGKILL)

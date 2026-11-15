@@ -12,14 +12,16 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
 import pytest
 
 from test_execute import IMAGE, needs_run_image
-from test_server import FakeDocker, Port, directory, frames, member, snapshot, symlink
+from test_server import FakeDocker, Port, directory, frames, make_port, member, snapshot, symlink  # noqa: F401
 from vapula_runner import execute as ex
 from vapula_runner import server as srv
 from vapula_runner import warm
@@ -732,6 +734,123 @@ def test_a_cancelled_or_failed_run_does_not_keep_what_it_built(port, docker):
     docker.mode("create-fails")
     port.run("r3", {"warm": WARM})
     assert port.wait("r3").warm["kept"] is False and list(docker.state.glob("labels-vrun-warm-*")) == []
+
+
+# --- a cancel while the slot is prepared ------------------------------------------
+
+def preparing(port, docker, run_id="r1"):
+    """A run whose slot's helper container does not end: (the thread of its request, its answer)."""
+    docker.mode("prepare-hangs")
+    answer = []
+    thread = threading.Thread(target=lambda: answer.append(port.run(run_id, {"warm": WARM})))
+    thread.start()
+    assert wait_for(lambda: (docker.state / f"container-vrun-{run_id}_warm").exists()), "the helper never started"
+    return thread, answer
+
+
+def no_slot_is_left(port, docker) -> bool:
+    return (list(docker.state.glob("labels-vrun-warm-*")) == [] and port.service.slots.held() == {}
+            and port.service.slots._slots() == {})
+
+
+def test_a_cancel_while_the_slot_is_prepared_removes_the_helper_at_once_and_keeps_no_slot(port, docker):
+    thread, answer = preparing(port, docker)
+    began = time.monotonic()
+    assert port.service.cancel_run("r1")
+    record = port.wait("r1")
+    thread.join(20)
+    # Not at the end of the helper's time limit, which is the run's create timeout (15 minutes).
+    assert time.monotonic() - began < 15
+    assert (record.outcome, record.exit_status) == ("cancelled", 137)
+    assert record.warm == {"state": "cold", "kept": False, "bytes": None,
+                           "reason": "the run was cancelled while its slot was prepared"}
+    assert final_frame(answer[0][1])["warm"] == record.warm
+    # The helper was removed by name; the run's own container was never made.
+    assert ["rm", "--force", "vrun-r1_warm"] in docker.calls() and docker.containers() == []
+    assert "create" not in docker.verbs() and "start" not in docker.verbs()
+    assert no_slot_is_left(port, docker) and record.clean is True
+    # The tree's next run gets a new slot, as after any run that was cut off.
+    docker.mode("exit:0")
+    assert final_frame(port.run("r2", {"warm": WARM})[1])["warm"]["state"] == "new"
+
+
+def test_a_cancel_while_a_new_path_is_added_to_an_old_slot_deletes_the_slot(port, docker):
+    assert final_frame(port.run("r1", {"warm": WARM})[1])["warm"]["kept"] is True
+    docker.mode("prepare-hangs")
+    answer = []
+    request = {"warm": {**WARM, "paths": ["obj", "build"]}}
+    thread = threading.Thread(target=lambda: answer.append(port.run("r2", request)))
+    thread.start()
+    assert wait_for(lambda: (docker.state / "container-vrun-r2_warm").exists())
+    assert port.service.cancel_run("r2")
+    record = port.wait("r2")
+    thread.join(20)
+    assert record.warm["kept"] is False and "cancelled" in record.warm["reason"]
+    assert no_slot_is_left(port, docker) and docker.containers() == []
+
+
+def test_a_runner_that_stops_while_a_slot_is_prepared_does_not_wait_for_the_helper(tmp_path, docker):
+    port = Port(tmp_path, docker.argv)
+    stopped = False
+    try:
+        thread, _ = preparing(port, docker)
+        began = time.monotonic()
+        port.stop()             # as SIGTERM does: every run is cancelled and waited for
+        stopped = True
+        thread.join(20)
+        assert time.monotonic() - began < 15
+        assert docker.containers() == [] and list(docker.state.glob("labels-vrun-warm-*")) == []
+        assert port.left_behind() == []
+    finally:
+        if not stopped:
+            port.service.cancel_run("r1")
+            port.stop()
+
+
+def test_a_client_that_disconnects_while_the_slot_is_prepared_cancels_the_run(make_port, docker):
+    import socket
+    from test_server import SMALL, head
+    port = make_port(keepalive=0.1)         # the runner notices a client that is gone at its next keep-alive
+    docker.mode("prepare-hangs")
+    connection = socket.create_connection(("127.0.0.1", port.port), timeout=10)
+    connection.sendall(head(port, "r1", len(SMALL), {"command": ["pytest", "-q"], "warm": WARM}) + SMALL)
+    assert wait_for(lambda: (docker.state / "container-vrun-r1_warm").exists())
+    connection.close()
+    record = port.wait("r1")
+    assert record.warm["kept"] is False and "cancelled" in record.warm["reason"]
+    assert docker.containers() == [] and no_slot_is_left(port, docker)
+
+
+def test_a_run_cancelled_before_its_slot_is_asked_for_starts_no_helper(bench):
+    cancelled = threading.Event()
+    cancelled.set()
+    lease, info = bench.slots.acquire("r1", "alice", "run-a", bench.workspace,
+                                      warm.WarmRequest(("obj",), "fleet/demo", "t1"), cancelled=cancelled)
+    assert lease is None and info["reason"] == "the run was cancelled while its slot was prepared"
+    assert "run:prepare" not in bench.docker.verbs() and bench.docker.volumes == {} and bench.slots.held() == {}
+
+
+def test_a_docker_command_is_ended_with_its_process_group_as_soon_as_it_is_cancelled(tmp_path):
+    script = tmp_path / "slow.py"
+    script.write_text("import os, subprocess, sys, time\n"
+                      "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                      "open(sys.argv[1], 'w').write(f'{os.getpid()} {child.pid}')\ntime.sleep(120)\n")
+    cancelled = threading.Event()
+    threading.Thread(target=lambda: wait_for(lambda: (tmp_path / "pids").exists()
+                                             and len((tmp_path / "pids").read_text().split()) == 2)
+                     and cancelled.set()).start()
+    began = time.monotonic()
+    with pytest.raises(ex.Interrupted):
+        ex._docker_call([sys.executable, str(script)], [str(tmp_path / "pids")], 100, cancelled)
+    assert time.monotonic() - began < 30
+    for pid in map(int, (tmp_path / "pids").read_text().split()):
+        assert wait_for(lambda: not os.path.exists(f"/proc/{pid}") or
+                        open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z")
+    # Without a cancel it is as before: the answer, or the time limit.
+    done = ex._docker_call([sys.executable, "-c"], ["print('ok')"], 30, threading.Event())
+    assert (done.returncode, done.stdout) == (0, "ok\n")
+    with pytest.raises(subprocess.TimeoutExpired):
+        ex._docker_call([sys.executable, "-c"], ["import time; time.sleep(60)"], 0.3, threading.Event())
 
 
 def test_the_warm_limits_are_configuration(tmp_path):

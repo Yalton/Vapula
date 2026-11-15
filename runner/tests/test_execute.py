@@ -93,6 +93,12 @@ elif args[0] == "ps":
 elif args[0] == "run":
     if mode == "init-fails" and "chown" in args:
         sys.exit("chown: not permitted")
+    if mode == "prepare-hangs" and "du" not in args and "--name" in args:
+        # A helper container that does not end (its image is being pulled, Docker is slow): it
+        # is there until it is removed by name, whatever becomes of this client.
+        (state / ("container-" + named())).touch()
+        while not (state / ("killed-" + named())).exists():
+            time.sleep(0.02)
     if "du" in args:                        # the helper that measures a warm slot, in kilobytes
         print(os.environ.get("FAKE_DOCKER_DU", "8") + "\t/warm")
 '''

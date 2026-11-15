@@ -711,6 +711,19 @@ every decision of a pass is made under that lock.
 **One run per slot.** A second run for a tree whose slot is held runs cold
 at once, in a fresh directory, and its result says so.
 
+**A cancel while the slot is prepared.** A new slot, or a new warm path of
+an old one, is prepared by a helper container (`vrun-<run id>_warm`) that
+may take as long as pulling the image (the run's create timeout, 15
+minutes). A cancel, a client that goes away or the daemon stopping does not
+wait for it: within a fraction of a second the `docker run` is ended with
+its process group, the helper is removed by name, and the slot is deleted,
+as after any run that was cut off. The run ends `cancelled` and its result
+says `the run was cancelled while its slot was prepared`. A helper the
+runner could not remove (it died, or Docker made the container only after
+the removal) carries the run's and the runner's labels, and the crash
+sweeper removes it once the run is over. The helper that measures a slot
+after a run (`_measure`, at most 2 minutes) is not interrupted.
+
 **Never a failed run for a slot.** Whatever goes wrong with a slot (Docker
 does not answer, a volume cannot be made or removed, an older Docker), the
 run goes ahead cold and `warm.reason` says why. A slot that should have

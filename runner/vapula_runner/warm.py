@@ -81,6 +81,7 @@ CLOCK_TOLERANCE = 60.0              # how far the clock may move against the mon
 MAX_PRUNED = 16                     # volumes one pass deletes at most, whatever the reason
 MAX_PRUNE_FAILURES = 3              # removals that may fail in one pass before it is given up
 MAX_LISTED = 4096                   # volumes one pass looks at
+CANCELLED = "the run was cancelled while its slot was prepared"
 CLOCK_BEHIND = "this host's clock is earlier than the latest use of a slot"
 MAX_BYTES = 1 << 62                 # the most the heartbeat may report (the controller's limit)
 
@@ -284,6 +285,10 @@ class Slots:
         self._passing = threading.Lock()    # one pruning pass at a time
         self._total = 0                     # the slots' bytes as last summed; read without the lock
         self._call = call or (lambda args, timeout: ex._docker_call(self.docker, args, timeout))
+        # The same, ended early when the run's cancel event is set. A stand-in given as *call*
+        # is not interrupted: tests that need that give a stand-in docker program instead.
+        self._call_for_run = (lambda args, timeout, cancelled: call(args, timeout)) if call else (
+            lambda args, timeout, cancelled: ex._docker_call(self.docker, args, timeout, cancelled))
         self._remove_container = remove_container or (lambda name: ex.remove_container(self.docker, name))
         self._dir = self.work_root / STATE_DIR
         self._lock = threading.Lock()       # the table below, and every decision that reads it and then acts
@@ -352,10 +357,14 @@ class Slots:
 
     # - docker
 
-    def _docker(self, args: Sequence[str], timeout: float = ex._CONTROL_TIMEOUT) -> Optional[subprocess.CompletedProcess]:
-        """One docker command; None when Docker could not be run or did not answer in time."""
+    def _docker(self, args: Sequence[str], timeout: float = ex._CONTROL_TIMEOUT,
+                cancelled: Optional[threading.Event] = None) -> Optional[subprocess.CompletedProcess]:
+        """One docker command; None when Docker could not be run, did not answer in time, or
+        the command was ended because *cancelled* was set."""
         try:
-            return self._call(args, timeout)
+            return self._call(args, timeout) if cancelled is None else self._call_for_run(args, timeout, cancelled)
+        except ex.Interrupted:
+            return None
         except (OSError, subprocess.SubprocessError) as error:
             log.warning("warm: docker %s did not answer (%s)", " ".join(args[:2]), type(error).__name__)
             return None
@@ -432,15 +441,20 @@ class Slots:
         found = done.stdout.strip() if done is not None and done.returncode == 0 else ""
         return found if re.fullmatch(r"[A-Za-z0-9:]{1,100}", found) else ""
 
-    def _helper(self, run_id: str, suffix: str, flags: Sequence[str], timeout: float) -> Optional[subprocess.CompletedProcess]:
-        """One helper container of a run, removed again whatever became of it."""
+    def _helper(self, run_id: str, suffix: str, flags: Sequence[str], timeout: float,
+                cancelled: Optional[threading.Event] = None) -> Optional[subprocess.CompletedProcess]:
+        """One helper container of a run, removed again whatever became of it. With *cancelled*
+        it is not waited for once that event is set: the command is ended, the container
+        removed by name, and None returned."""
         name = f"{ex.container_name(run_id)}_{suffix}"
         done = self._docker(["run", "--rm", "--name", name, *ex.labels(run_id, "helper", self.instance),
                              "--network", "none", "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
-                             *ex._HELPER_LIMITS, *flags], timeout)
+                             *ex._HELPER_LIMITS, *flags], timeout, cancelled)
         if done is None:
-            # Killed at its time limit, or never run: `docker run` going away does not stop the
-            # container. One that ended took itself away (--rm).
+            # Killed at its time limit or at a cancel, or never run: `docker run` going away
+            # does not stop the container. One that ended took itself away (--rm). A container
+            # Docker makes only after this removal (the command was ended just as it asked for
+            # one) is never started; it carries the run's labels and the sweeper takes it.
             error = self._remove_container(name)
             if error:
                 log.warning("warm: %s", error)
@@ -480,9 +494,14 @@ class Slots:
     # - a run's hold on a slot
 
     def acquire(self, run_id: str, client: str, image: str, workspace: Path, wanted: WarmRequest,
-                files: Sequence[tuple] = (), create_timeout: float = 900) -> Tuple[Optional[Lease], dict]:
+                files: Sequence[tuple] = (), create_timeout: float = 900,
+                cancelled: Optional[threading.Event] = None) -> Tuple[Optional[Lease], dict]:
         """A slot for this run's tree, and what to tell the client: (lease, info). No lease is
-        a cold run; info["reason"] says why. Never raises for what Docker does."""
+        a cold run; info["reason"] says why. Never raises for what Docker does.
+
+        *cancelled* is the run's cancel event. The helper that makes the slot's directories may
+        take as long as pulling the image takes; once the event is set it is not waited for,
+        and the slot is deleted, as after any run that was cut off."""
         def cold(reason: str) -> Tuple[None, dict]:
             log.info("run %s: runs cold: %s", run_id, reason)
             return None, {"state": "cold", "kept": False, "bytes": None, "reason": reason}
@@ -544,7 +563,12 @@ class Slots:
         try:
             missing = [name for name in wanted_dirs if name not in entry.get("dirs", [])]
             if missing:
-                done = self._helper(run_id, "warm", self.prepare_argv(volume, image, missing), create_timeout)
+                done = None
+                if cancelled is None or not cancelled.is_set():
+                    done = self._helper(run_id, "warm", self.prepare_argv(volume, image, missing), create_timeout,
+                                        cancelled)
+                if cancelled is not None and cancelled.is_set():
+                    raise RuntimeError(CANCELLED)
                 if done is None or done.returncode != 0:
                     raise RuntimeError("the slot's directories could not be made")
                 entry["dirs"] = sorted(set(entry.get("dirs", [])) | set(missing))

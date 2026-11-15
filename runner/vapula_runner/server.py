@@ -1074,7 +1074,8 @@ class Service:
         spec = record.run.spec
         try:
             return self.slots.acquire(record.run_id, record.client, spec.image, Path(spec.workspace),
-                                      record.request.warm, record.files, spec.create_timeout)
+                                      record.request.warm, record.files, spec.create_timeout,
+                                      record.cancelled)
         except Exception:       # a slot is an optimisation: without one the run is cold, never failed
             log.exception("run %s: its warm slot could not be had", record.run_id)
             return None, {"state": "cold", "kept": False, "bytes": None, "reason": "the slot could not be had"}
