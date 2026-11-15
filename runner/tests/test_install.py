@@ -58,6 +58,10 @@ class Host:
         self.log.write_text("")
         for name in ("docker", "systemctl", "loginctl", "ufw", "iptables", "iptables-restore"):
             self.stub(name, STUB)
+        if os.geteuid() == 0:
+            # CI runs the tests as root, and install and uninstall refuse root. The script asks
+            # `id` who it is, so here an ordinary account answers; the root steps are --dry-run.
+            self.stub("id", '#!/bin/sh\ncase "$*" in -u) echo 1000 ;; -un) echo tester ;; *) exec /usr/bin/id "$@" ;; esac\n')
         self.secrets = tmp_path / "secrets"
         self.secrets.write_text(f"# for this host only\nticket_secret={SECRET}\nrunner_token={TOKEN}\n")
         self.secrets.chmod(0o600)
