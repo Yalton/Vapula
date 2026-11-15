@@ -18,7 +18,9 @@ PROGRAM=install.sh
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # The runner's account. The user unit (systemd/vapula-runner.service) names the
-# first two with %h, so they are not options.
+# first two with %h, so they are not options. A system unit (the fence) runs
+# this script with no HOME at all; the root steps use none of these paths.
+HOME=${HOME:-/nonexistent}
 CODE_DIR="$HOME/vapula-runner"
 CONFIG_DIR="$HOME/.config/vapula-runner"
 CONFIG="$CONFIG_DIR/config.json"

@@ -532,6 +532,18 @@ def test_root_install_refuses_what_it_cannot_read(host, arguments):
     assert "+ " not in done.stdout
 
 
+def test_fence_apply_runs_with_no_home_as_a_system_unit_starts_it(host, tmp_path):
+    # Found on the first real install (mediahost, 2026-11-15): systemd starts a system unit with no
+    # HOME, the script named its paths from $HOME under `set -u`, and the fence never came up.
+    conf = tmp_path / "fence.conf"
+    conf.write_text("user=nobody\nport=8787\nfence=1\n")
+    env = {"PATH": f"{host.bin}:/usr/bin:/bin", "STUB_LOG": str(host.log), "STUB_DIR": str(host.dir), "LC_ALL": "C"}
+    done = subprocess.run(["bash", str(SCRIPT), "fence-apply", "--dry-run", "--conf", str(conf)],
+                          capture_output=True, text=True, env=env, timeout=120, cwd="/")
+    assert done.returncode == 0, said(done)
+    assert "unbound variable" not in done.stderr and "VAPULA-RUN-FWD" in done.stdout
+
+
 def test_fence_apply_reads_its_settings_and_refuses_a_bad_file(host, tmp_path):
     conf = tmp_path / "fence.conf"
     conf.write_text("# a comment\nuser=nobody\nport=8787\nfence=1\nallow=10.1.2.3:8081\ndns=10.0.0.2\nufw_from=10.0.0.0/8\n")
