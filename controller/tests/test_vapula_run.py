@@ -86,6 +86,9 @@ def load_cli():
 
 
 cli = load_cli()
+# What `vapula run` asks Vapula for at a time, here: a client that waits longer asks again (vap-oq6f.63).
+SPAN_SECONDS = 0.4
+SPAN = {"VAPULA_RUN_WAIT_SPAN": str(SPAN_SECONDS)}
 
 
 def git(repo, *arguments):
@@ -801,11 +804,14 @@ class TicketAndConfigTests(ClientCase):
                           ("ssh://git@gitea.example:2222/o/r", "o/r")):
             git(self.repo, "remote", "set-url", "origin", url)
             self.assertEqual(cli.repo_hint(str(self.repo)), hint)
-        # Vapula keeps a request waiting ten minutes at most; a longer --wait is held to that, and said.
+        # Vapula keeps one request waiting ten minutes at most: a longer --wait is asked for in spans of that.
         done = self.run_cli("--requires", "python", "--wait", "5000", "--", "true")
+        self.assertEqual((done.returncode, runner.router.requests[-1]["body"]["wait"], done.stderr), (0, 600, b""))
+        # Four hours is the longest a run waits; a longer --wait is held to that, and said.
+        done = self.run_cli("--requires", "python", "--wait", "20000", "--", "true")
         self.assertEqual((done.returncode, runner.router.requests[-1]["body"]["wait"]), (0, 600))
-        self.assertEqual(done.stderr, b"vapula run: --wait is held to 600 seconds, the longest Vapula keeps "
-                                      b"a request waiting\n")
+        self.assertEqual(done.stderr, b"vapula run: --wait is held to 14400 seconds, the longest a run waits "
+                                      b"for a host\n")
 
     def test_an_answer_from_vapula_that_names_no_usable_host_is_69_and_starts_nothing(self):
         runner = self.fake()
@@ -1184,24 +1190,62 @@ class RunTests(ClientCase):
         self.assertIn(b"/home/b/sundering-eval/lock", done.stderr)
         self.check_nothing_secret(done.stderr)
 
-    def test_75_when_every_host_vapula_gives_says_it_is_busy(self):
+    def test_75_when_every_host_vapula_gives_says_it_is_busy_until_the_wait_is_over(self):
         runner = self.fake()
         runner.script[("POST", "")] = answer_json(503, {"error": "this host is busy with other work",
                                                         "reason": "host busy"}, [("Retry-After", "0.2")])
         began = time.monotonic()
-        done = self.run_cli("--requires", "python", "--wait", "60", "--", "true")
+        done = self.run_cli("--requires", "python", "--wait", "2", "--", "true")
         self.assertEqual(done.returncode, 75, done.stderr)
-        self.assertIn(b"no host free", done.stderr.splitlines()[-1])
-        self.assertIn(b"busy with other work", done.stderr.splitlines()[-1])
-        self.assertLess(time.monotonic() - began, 30)     # a bounded number of asks, not the whole wait
+        self.assertRegex(done.stderr.splitlines()[-1].decode(),
+                         r"^vapula run: no host free within 2 seconds: runner testbox is busy with other work")
+        self.assertTrue(2 <= time.monotonic() - began < 20)
         names = [request["name"] for request in runner.router.requests]
-        self.assertEqual(names, ["create", "stop"] * 4)                     # the first host and three more
-        self.assertEqual(len({request["run_id"] for request in runner.of("POST")}), 4)
+        self.assertGreaterEqual(len(names), 4)
+        self.assertEqual(names, ["create", "stop"] * (len(names) // 2))     # every run given up frees its cores
+        self.assertEqual(len({request["run_id"] for request in runner.of("POST")}), len(names) // 2)
+        # The answers come many to the minute; what is said of them does not.
+        self.assertEqual(done.stderr.count(b"is busy with other work and took no run"), 1, done.stderr)
         # And never past the wait.
         runner.router.requests.clear()
         done = self.run_cli("--requires", "python", "--wait", "0", "--", "true")
         self.assertEqual(done.returncode, 75, done.stderr)
         self.assertEqual([request["name"] for request in runner.router.requests], ["create", "stop"])
+
+    def test_a_long_wait_is_not_ended_by_how_many_hosts_said_they_are_busy(self):
+        """vap-oq6f.63: the hosts are held by other work for an hour or two, and a run that may
+        wait that long asks on, less often after the first few answers, until one takes it."""
+        runner = self.fake()
+        calls = []
+
+        def busy_six_times(handler, request):
+            calls.append(1)
+            (answer_json(503, {"error": "busy", "reason": "host busy"}, [("Retry-After", "0.05")])
+             if len(calls) <= 6 else stream(frame(b"O", b"ran\n"), exited(0)))(handler, request)
+
+        runner.script[("POST", "")] = busy_six_times
+        done = self.run_cli("--requires", "python", "--wait", "60", "--", "true", env=self.environment(**SPAN))
+        self.assertEqual((done.returncode, done.stdout), (0, b"ran\n"), done.stderr)
+        self.assertEqual([request["name"] for request in runner.router.requests], ["create", "stop"] * 6 + ["create"])
+
+    def test_a_full_host_whose_ticket_runs_out_is_given_up_and_vapula_is_asked_again(self):
+        """A ticket lasts minutes and the wait may last hours: the run on a host that stayed full
+        is given back while there is time, not ended with 75."""
+        runner = self.fake()
+        runner.router.lifetime = 3      # the client counts a ticket as over two seconds early
+        calls = []
+
+        def full_then_free(handler, request):
+            calls.append(request["run_id"])
+            (answer_json(503, {"error": "this runner is at its limit of 2 runs"}, [("Retry-After", "0.2")])
+             if len(set(calls)) == 1 else stream(frame(b"O", b"ran\n"), exited(0)))(handler, request)
+
+        runner.script[("POST", "")] = full_then_free
+        done = self.run_cli("--requires", "python", "--wait", "60", "--", "true")
+        self.assertEqual((done.returncode, done.stdout), (0, b"ran\n"), done.stderr)
+        self.assertEqual([request["name"] for request in runner.router.requests], ["create", "stop", "create"])
+        self.assertEqual(runner.router.of("stop")[0]["run_id"], calls[0])
+        self.assertIn(b"vapula run: testbox stayed full and took no run", done.stderr)
 
     def test_asking_again_waits_out_a_limit_the_run_given_up_still_counts_towards(self):
         """Vapula ends the run that was given up when the host next heartbeats; until then it is
@@ -1433,6 +1477,179 @@ class RunTests(ClientCase):
         self.assertEqual(done.stdout.decode(), request["run_id"] + "\n")
         self.assertEqual(request["run"], {"command": ["sleep", "60"], "cpus": 4, "detach": True})
         self.assertEqual([asked["name"] for asked in runner.router.requests], ["create"])       # it goes on: no stop
+
+
+class LongWaitTests(ClientCase):
+    """vap-oq6f.63: Vapula holds one request ten minutes at most, and `--wait` may be hours: the
+    client keeps one deadline and asks again, a span at a time. Here a span is a fraction of a second."""
+
+    def waiting(self, *arguments, **more):
+        return self.run_cli("--requires", "python", *arguments, "--", "true", env=self.environment(**SPAN, **more))
+
+    def test_a_wait_longer_than_one_span_asks_again_and_runs_when_a_host_comes_free(self):
+        runner = self.fake()
+        runner.script[("POST", "")] = stream(frame(b"O", b"ran\n"), exited(0))
+        runner.router.hosts[0].update(busy=True, busy_reason="another process holds the lock file /srv/lock")
+        asks = []
+
+        def create(handler, request):
+            asks.append(1)
+            (no_host() if len(asks) <= 3 else runner.router.answer_create)(handler, request)
+
+        runner.router.script["create"] = create
+        done = self.waiting("--wait", "60")
+        self.assertEqual((done.returncode, done.stdout), (0, b"ran\n"), done.stderr)
+        waits = [request["body"]["wait"] for request in runner.router.of("create")]
+        self.assertEqual(waits, [SPAN_SECONDS] * 4)                     # never more than a span at a time
+        self.assertEqual(len({request["raw"] for request in runner.router.of("create")}), 1)
+        self.assertEqual(runner.router.of("stop"), [])                  # Vapula ended each of them itself
+        lines = done.stderr.decode().splitlines()
+        self.assertTrue(lines, "nothing was said while it waited")
+        for line in lines:
+            self.assertRegex(line, r"^vapula run: still no free host after \d+ of 60 seconds "
+                                   r"\(testbox: busy with other work: another process holds the lock file /srv/lock\)$")
+
+    def test_75_with_the_whole_wait_when_it_runs_out(self):
+        runner = self.fake()
+        runner.router.script["create"] = no_host()
+        runner.router.script["pool"] = answer_json(500, {"error": "no"})    # no reason to give: the time alone
+        began = time.monotonic()
+        done = self.waiting("--wait", "1.5")
+        took = time.monotonic() - began
+        self.assertEqual(done.returncode, 75, done.stderr)
+        lines = done.stderr.decode().splitlines()
+        self.assertEqual(lines[-1], "vapula run: no host free within 1.5 seconds")
+        for line in lines[:-1]:
+            self.assertRegex(line, r"^vapula run: still no free host after \d+ of 1\.5 seconds$")
+        self.assertGreaterEqual(took, 1.5)
+        waits = [request["body"]["wait"] for request in runner.router.of("create")]
+        self.assertGreaterEqual(len(waits), 2)
+        self.assertEqual(waits[0], SPAN_SECONDS)
+        self.assertTrue(all(0 <= wait <= SPAN_SECONDS for wait in waits), waits)
+        self.assertLessEqual(len(waits), 1.5 / SPAN_SECONDS + 1)        # a span each, not a spin
+        self.assertEqual((runner.connections, runner.router.of("stop")), (0, []))
+
+    def test_the_last_span_is_what_is_left_of_the_wait(self):
+        runner = self.fake()
+        held = []
+
+        def hold(handler, request):         # as the router: it answers when the wait it was given is over
+            held.append(request["body"]["wait"])
+            time.sleep(request["body"]["wait"])
+            no_host()(handler, request)
+
+        runner.router.script["create"] = hold
+        done = self.waiting("--wait", "1.2")
+        self.assertEqual((done.returncode, done.stderr.splitlines()[-1]),
+                         (75, b"vapula run: no host free within 1.2 seconds"))
+        self.assertEqual(held[:2], [SPAN_SECONDS, SPAN_SECONDS])
+        self.assertLess(held[-1], SPAN_SECONDS)
+        self.assertLessEqual(sum(held), 1.2 + 0.01)                     # all it asked for is within the wait
+
+    def test_a_refusal_that_waiting_does_not_mend_is_not_asked_again(self):
+        runner = self.fake()
+        for status, body, code in (
+                (503, {"error": "no enabled pool host has the labels gpu", "reason": "no host can take the run"}, 75),
+                (503, {"error": "restarting"}, 69), (429, {"error": "at its concurrent run limit"}, 75),
+                (409, {"error": "the run was stopped while it was queued"}, 75), (400, {"error": "bad"}, 64),
+                (403, {"error": "not allowed"}, 64), (401, {"error": "who"}, 78), (404, {"error": "not found"}, 69)):
+            runner.router.requests.clear()
+            runner.router.script["create"] = answer_json(status, body)
+            began = time.monotonic()
+            done = self.waiting("--wait", "30")
+            self.assertEqual(done.returncode, code, (status, done.stderr))
+            self.assertEqual([request["name"] for request in runner.router.requests], ["create"], status)
+            self.assertEqual(done.stderr.count(b"\n"), 1, done.stderr)
+            self.assertLess(time.monotonic() - began, 20)
+        # And a Vapula that is not there.
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            self.configure(unused.getsockname()[1])     # bound and not listening: nothing answers there
+            done = self.waiting("--wait", "30")
+        self.assertEqual((done.returncode, done.stderr.count(b"\n")), (69, 1), done.stderr)
+
+    def test_a_stop_signal_between_two_asks_leaves_at_once_with_nothing_to_stop(self):
+        for number, code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            runner = self.fake()
+            runner.router.script["create"] = no_host()
+            process = subprocess.Popen([sys.executable, str(CLI), "run", "--requires", "python", "--wait", "120",
+                                        "--", "true"], cwd=str(self.repo), env=self.environment(**SPAN),
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+            deadline = time.monotonic() + 20
+            while len(runner.router.of("create")) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertGreaterEqual(len(runner.router.of("create")), 2)
+            began = time.monotonic()
+            process.send_signal(number)
+            output, errors = process.communicate(timeout=20)
+            self.assertEqual(process.returncode, code, errors)
+            self.assertLess(time.monotonic() - began, 5)
+            # Vapula ended each run when its span was over, and none is known here: nothing to stop.
+            self.assertEqual((runner.router.of("stop"), runner.connections), ([], 0))
+            self.assertNotIn(b"interrupted", errors)
+            self.assertNotIn(b"Traceback", errors)
+
+    def test_a_stop_signal_in_a_later_span_hangs_up_on_vapula(self):
+        runner = self.fake()
+        gone, release, asks = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def create(handler, request):
+            asks.append(1)
+            if len(asks) == 1:
+                return no_host()(handler, request)
+            while not release.is_set():     # as the router: it holds the request, and notices the client leaving
+                try:
+                    if handler.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b"":
+                        return gone.set()
+                except BlockingIOError:
+                    release.wait(0.02)
+
+        runner.router.script["create"] = create
+        process = subprocess.Popen([sys.executable, str(CLI), "run", "--requires", "python", "--wait", "120",
+                                    "--", "true"], cwd=str(self.repo), env=self.environment(**SPAN),
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        deadline = time.monotonic() + 20
+        while len(asks) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        process.send_signal(signal.SIGTERM)
+        output, errors = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 143, errors)
+        self.assertTrue(gone.wait(10), "the request to Vapula was not hung up")
+        self.assertEqual((runner.router.of("stop"), runner.connections), ([], 0))
+        self.assertNotIn(b"interrupted", errors)
+
+    def test_the_span_can_only_be_made_shorter_and_dry_run_and_detach_do_not_wait(self):
+        runner = self.fake()
+        runner.script[("POST", "")] = answer_json(202, {"run_id": "x"})
+        done = self.run_cli("--requires", "python", "--wait", "9000", "--detach", "--", "true",
+                            env=self.environment(VAPULA_RUN_WAIT_SPAN="5000"))
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual(runner.router.of("create")[0]["body"]["wait"], 600)
+        self.assertRegex(done.stdout.decode(), r"^r-[0-9a-f]{32}\n$")
+        runner.router.requests.clear()
+        done = self.run_cli("--requires", "python", "--wait", "9000", "--dry-run", "--", "true")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual([request["name"] for request in runner.router.requests], ["pool"])
+
+    def test_what_is_said_while_waiting_is_at_most_a_line_a_minute(self):
+        now, errors = [1000.0], io.StringIO()
+        with patch.object(sys, "stderr", errors):
+            sparse = cli._Sparse(60, clock=lambda: now[0])
+            self.assertTrue(sparse.due())
+            sparse.note("one")
+            for later in (1, 30, 59.9):
+                now[0] = 1000 + later
+                self.assertFalse(sparse.due())
+                sparse.note("too soon")
+            now[0] = 1060
+            sparse.note("two")
+        self.assertEqual(errors.getvalue(), "vapula run: one\nvapula run: two\n")
+        self.assertEqual((cli.MAX_WAIT, cli.MAX_ROUTER_WAIT, cli.WAIT_NOTE_SECONDS), (14400, 600, 60))
 
 
 class InterruptTests(ClientCase):
