@@ -24,8 +24,10 @@ What a run creates, and how a sweeper finds it after a crash:
   work root: two runners on one host, each with its own work root, can tell
   their containers apart, and the sweeper (sweep.py) lists its own only;
 - cache volumes named `vrun-cache-...`, labelled `vapula.runner=1` and
-  `vapula.runner.kind=cache`; these are the only thing meant to outlive a
-  run, and the sweeper never lists or removes a volume;
+  `vapula.runner.kind=cache`, and warm slots named `vrun-warm-...` with
+  `vapula.runner.kind=warm` and the instance (warm.py makes and removes
+  those; here they are only mounted); these are the only things meant to
+  outlive a run, and the sweeper never lists or removes a volume;
 - the run directory `<work root>/vrun-<run id>`, which holds the marker file
   `.vapula-runner` beside the `workspace` directory the container sees.
 
@@ -63,6 +65,7 @@ KIND_LABEL = "vapula.runner.kind"
 INSTANCE_LABEL = "vapula.runner.instance"
 NAME_PREFIX = "vrun-"
 CACHE_PREFIX = "vrun-cache-"
+WARM_PREFIX = "vrun-warm-"
 RUN_DIR_MARKER = ".vapula-runner"
 
 # The user every run image is built for (runner/images/README.md), the same
@@ -84,6 +87,11 @@ _NETWORK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _MEMORY = re.compile(r"[1-9][0-9]*[bkmg]?")
 _VOLUME = re.compile(re.escape(CACHE_PREFIX) + r"[a-z0-9][a-z0-9_.-]*")
 _CACHE_TARGET = re.compile(r"(/[A-Za-z0-9._-]+)+")
+_WARM_VOLUME = re.compile(re.escape(WARM_PREFIX) + r"[a-z0-9][a-z0-9_.-]*")
+_WARM_SUBDIR = re.compile(r"[a-z0-9]{1,64}")
+# A warm path goes into a --mount value, whose fields are separated by commas: nothing but
+# these characters is ever let into one.
+_WARM_TARGET = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 
 # Everything a helper container may be given; it does one small fixed job.
 _HELPER_LIMITS = ("--pids-limit", "64", "--memory", "256m", "--cpus", "1")
@@ -122,6 +130,15 @@ class CacheVolume:
 
 
 @dataclass(frozen=True)
+class WarmMount:
+    """One kept build directory: a directory of a warm slot's volume, mounted over a directory
+    of the workspace (warm.py)."""
+    volume: str     # vrun-warm-...
+    subdir: str     # a directory directly in the volume; never a path
+    target: str     # relative to the workspace; an existing, real, empty directory there
+
+
+@dataclass(frozen=True)
 class RunSpec:
     run_id: str
     workspace: Path                 # from create_run_dir(), snapshot already unpacked
@@ -133,6 +150,7 @@ class RunSpec:
     timeout: float = 3600           # seconds of wall clock once the container starts
     network: str = "bridge"         # a Docker network name, or "none"
     caches: Sequence[CacheVolume] = ()
+    warm: Sequence[WarmMount] = ()  # from warm.Slots.acquire(), never from a request as it is
     pids_limit: int = 256
     # The container's group. It must own the workspace files, so by default it
     # is the group the runner itself runs as (1000 on the fleet's hosts).
@@ -291,6 +309,42 @@ def validate(spec: RunSpec) -> None:
             raise SpecError(f"cache {cache.volume} at {target} is declared twice")
         volumes.add(cache.volume)
         targets.add(target)
+    _validate_warm(spec, workspace)
+
+
+def _validate_warm(spec: RunSpec, workspace: Path) -> None:
+    """The warm mounts of a spec: names that are safe on a command line, and mount points that
+    are real directories of the workspace. Docker makes a missing mount point itself, as root,
+    in the workspace on the host, where the runner could not delete it again."""
+    seen: list = []
+    for mount in spec.warm:
+        if not isinstance(mount.volume, str) or not _WARM_VOLUME.fullmatch(mount.volume):
+            raise SpecError(f"warm volume {mount.volume!r} is not named {WARM_PREFIX}...")
+        if not isinstance(mount.subdir, str) or not _WARM_SUBDIR.fullmatch(mount.subdir):
+            raise SpecError(f"warm directory {mount.subdir!r} is not a plain name")
+        target = mount.target
+        if not isinstance(target, str) or not _WARM_TARGET.fullmatch(target) \
+                or any(part in (".", "..") for part in target.split("/")):
+            raise SpecError(f"warm path {target!r} is not a plain relative path")
+        parts = target.split("/")
+        for other in seen:
+            if parts[:len(other)] == other or other[:len(parts)] == parts:
+                raise SpecError(f"warm path {target!r} is declared twice or lies inside another")
+        seen.append(parts)
+        at = workspace
+        for part in parts:
+            at = at / part
+            try:
+                real = stat.S_ISDIR(os.lstat(at).st_mode)
+            except OSError:
+                real = False
+            if not real:
+                raise SpecError(f"warm path {target!r} is not a real directory of the workspace")
+    if spec.warm:
+        inside = PurePosixPath(workdir_in_container(workspace, spec.workdir)).relative_to(WORKSPACE_MOUNT).parts
+        for parts in seen:
+            if len(inside) > len(parts) and list(inside[:len(parts)]) == parts:
+                raise SpecError(f"working directory {spec.workdir!r} is inside the warm path {'/'.join(parts)!r}")
 
 
 def _gid(spec: RunSpec) -> int:
@@ -314,6 +368,21 @@ def _cache_mounts(caches: Sequence[CacheVolume]) -> list[str]:
         flags += ["--tmpfs", f"{directory}:{_HOME_TMPFS}"]
     for cache in caches:
         flags += ["--mount", f"type=volume,src={cache.volume},dst={cache.target}"]
+    return flags
+
+
+def _warm_mounts(warm: Sequence[WarmMount]) -> list[str]:
+    """Mount flags for the kept build directories, each over its directory of the workspace.
+
+    `volume-subpath` (Docker 26 and later) mounts one directory of the volume; Docker resolves
+    it inside the volume, and it is always a directory the runner's helper made directly in the
+    volume's top, which no run can reach to replace. `volume-nocopy`: nothing of the image is
+    ever copied into a slot.
+    """
+    flags: list[str] = []
+    for mount in warm:
+        flags += ["--mount", f"type=volume,src={mount.volume},dst={WORKSPACE_MOUNT}/{mount.target},"
+                             f"volume-subpath={mount.subdir},volume-nocopy"]
     return flags
 
 
@@ -345,6 +414,7 @@ def create_argv(spec: RunSpec) -> list[str]:
         "--tmpfs", f"{RUN_HOME}:{_HOME_TMPFS}",
         *_cache_mounts(spec.caches),
         "--mount", f"type=bind,src={spec.workspace},dst={WORKSPACE_MOUNT}",
+        *_warm_mounts(spec.warm),
         "--workdir", workdir_in_container(Path(spec.workspace), spec.workdir),
         spec.image, *spec.command,
     ]

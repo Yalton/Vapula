@@ -460,7 +460,7 @@ A client sees and stops only its own runs; any other run id reads as 404. Times 
 
 | Field | Meaning |
 | --- | --- |
-| `request` | Required. The run request exactly as the client will send it to the runner in `Vapula-Run` (`runner/README.md`, "Wire protocol"). The ticket is signed for the canonical encoding of this object as it stands: nothing is filled in, and the runner refuses a request that differs by one byte. `command` (a non-empty list of strings) and `cpus` (above 0; a part of a core counts as a whole one) are required here. `image`, when present, must be on `compute.images`. The other keys are the runner's to check. At most 45000 bytes encoded. |
+| `request` | Required. The run request exactly as the client will send it to the runner in `Vapula-Run` (`runner/README.md`, "Wire protocol"). The ticket is signed for the canonical encoding of this object as it stands: nothing is filled in, and the runner refuses a request that differs by one byte. `command` (a non-empty list of strings) and `cpus` (above 0; a part of a core counts as a whole one) are required here. `image`, when present, must be on `compute.images`. The other keys are the runner's to check; `warm` (build directories kept between runs, `runner/README.md`, "Warm slots") is one of them, and a runner from before warm slots refuses it. At most 45000 bytes encoded. |
 | `requires` | Host labels the run needs. Default none. |
 | `wait` | Seconds to queue for a host, 0 to 600. Default 0. The request is held open while it queues. |
 | `host` | Run on this pool host only. |
