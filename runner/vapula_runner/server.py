@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import select
+import shutil
 import socket
 import socketserver
 import stat
@@ -140,6 +141,11 @@ class Config:
     warm_max_slots: int = 3                 # per repository on this runner; 0: no warm slots, every run is cold
     warm_max_slot_bytes: int = 5 * GIB      # a slot larger than this after a run is deleted
     warm_budget_bytes: int = 40 * GIB       # all slots together; the least recently used go first
+    # The pruner (prune.py): how often it looks, how long a slot may go unused (spec: 14 days),
+    # and the free space under the work root below which the start of a run asks for a pass now.
+    prune_interval: float = 3600            # spec: hourly
+    prune_unused_seconds: float = 14 * 86400
+    prune_min_free_bytes: int = 10 * GIB    # mine, not measured; 0: a run never asks for a pass
     # The controller (control.py). Both empty: the runner stands alone and talks to nobody.
     controller_url: str = ""                # Vapula's address, such as http://192.168.1.10:8800
     runner_token: str = field(default="", repr=False)
@@ -196,6 +202,9 @@ class Config:
         number("retain_seconds", 0)
         number("sweep_interval", 1)
         number("sweep_min_age", 0)
+        number("prune_interval", 1)
+        number("prune_unused_seconds", 60)
+        number("prune_min_free_bytes", 0, whole=True)
         for name in ("default_memory", "max_memory"):
             need(isinstance(getattr(self, name), str) and bool(_SIZE.fullmatch(getattr(self, name))),
                  f"{name} must be a size such as 8g")
@@ -837,6 +846,9 @@ class Service:
         # Told of every run that ends, started or not (control.py reports them to the controller).
         # Called before the run stops counting as live, and must not block.
         self.listener: Optional[Callable[[Record], None]] = None
+        # Called, at the start of a run, when the work root's disk is short (prune.py asks for a
+        # pruning pass). Must not block: the run does not wait for it.
+        self.disk_short: Optional[Callable[[], None]] = None
         self._load_journal()
         self._clear_outputs()       # no record survives a restart, so nothing can fetch these
         self._stop = threading.Event()
@@ -994,6 +1006,7 @@ class Service:
                  record.run_id, record.client, request.image, request.cpus, request.memory, request.network,
                  request.detach)
         lease = None
+        self._check_disk()
         try:
             with run:
                 record.executed_at = time.monotonic()
@@ -1043,6 +1056,18 @@ class Service:
             log.info("run %s client %s: %s exit=%s outcome=%s clean=%s%s", record.run_id, record.client,
                      record.state, record.exit_status, record.outcome, record.clean,
                      f" error={record.error!r}" if record.error else "")
+
+    def _check_disk(self) -> None:
+        """Ask for a pruning pass when the disk the work root is on is short. The run goes on
+        at once, whatever this finds and whatever the pass then does."""
+        asked, least = self.disk_short, self.config.prune_min_free_bytes
+        if asked is None or least <= 0:
+            return
+        try:
+            if shutil.disk_usage(self.work_root).free < least:
+                asked()
+        except Exception:       # a run never fails, or waits, for this
+            log.warning("the free space under the work root could not be read, or the pruner not asked")
 
     def _acquire_slot(self, record: Record) -> tuple:
         """The warm slot of the run's tree, if it can be had: (lease or None, what to tell the client)."""

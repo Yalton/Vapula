@@ -322,8 +322,11 @@ class Control:
                 if why:
                     return f"register: {why}"
             listed = self.running_runs()
-            status, answer, why = self._call("/hosts/heartbeat", {"pressure": self._pressure(),
-                                                                  "running_runs": listed})
+            status, answer, why = self._call("/hosts/heartbeat", {
+                "pressure": self._pressure(), "running_runs": listed,
+                # What the slots held when last measured; never asks Docker and never waits.
+                # Cache volumes are not measured yet.
+                "disk": {"warm_bytes": self.service.slots.total_bytes(), "cache_bytes": 0}})
             if status == 409 and attempt == 1:      # the controller does not know this host: register again
                 self._registered = False
                 continue

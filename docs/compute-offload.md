@@ -352,8 +352,8 @@ runner differs from the paragraphs above:
   records of it are missing, and when it cannot be measured.
 - **Slots belong to one runner.** Two runners on one host do not share or
   count each other's slots.
-- The total budget counts warm slots only until pruning is built; cache
-  volumes are not measured yet.
+- The total budget counts warm slots only; cache volumes are not measured
+  yet.
 - Docker 26 or later on the host; on an older one runs are cold.
 - The three defaults are still the guesses below: nothing has been
   measured.
@@ -376,6 +376,25 @@ Each heartbeat reports the host's warm and cache disk use, so
 `compute_pool` and `GET /pool` show it per host. `vapula pool prune
 [--host NAME] [--all]` prunes on demand; `--all` removes every slot and
 cache.
+
+**As built** (`runner/README.md`, "Warm slots", has the detail). Built for
+warm slots: the hourly pass and the pass asked for when a run starts with
+the work root's disk short (`prune_min_free_bytes`, which the run does not
+wait for), deletion after 14 days without use, the budget, and the warm
+disk use in each heartbeat. Not built: any of it for cache volumes (the
+heartbeat says 0 for them), images, and `vapula pool prune`. Where the
+runner is more careful than the list above:
+
+- A pass deletes only volumes Docker lists under this runner's own labels,
+  never one a run holds, and at most 16 in one pass.
+- The host's clock is not believed at once: nothing is deleted for its age
+  in the pass at start-up, within 10 minutes of the clock being set, or
+  while the clock is earlier than the latest recorded use.
+- A volume with the runner's labels and no record of it (the runner died
+  while making it, or its records were lost) is deleted after an hour, not
+  at once.
+- "Disk is short" is measured where the work root is, which need not be
+  where Docker keeps its volumes.
 
 ### Leaving no mess
 

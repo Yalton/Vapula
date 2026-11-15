@@ -69,6 +69,16 @@ class Script:
         return [path for path, _, _ in self.calls]
 
 
+class Kept:
+    """The Service's warm slots, as far as a heartbeat asks."""
+
+    def __init__(self):
+        self.bytes = 0
+
+    def total_bytes(self):
+        return self.bytes
+
+
 class Runs:
     """A Service stand-in: which runs are live, and which were cancelled."""
 
@@ -76,6 +86,7 @@ class Runs:
         self.live = []
         self.cancelled = []
         self.listener = None
+        self.slots = Kept()
 
     def live_run_ids(self):
         return list(self.live)
@@ -214,14 +225,16 @@ def test_it_registers_then_heartbeats_every_interval(tmp_path):
     assert sent == {"labels": ["linux", "python"], "cores": 6, "memory_mb": control.memory_mb(),
                     "version": __version__, "data_url": "http://127.0.0.1:8787",
                     "max_runs": 2, "max_run_cpus": 6, "max_run_memory_bytes": 8 << 30}
-    assert beat == {"pressure": 2.5, "running_runs": []}
+    assert beat == {"pressure": 2.5, "running_runs": [], "disk": {"warm_bytes": 0, "cache_bytes": 0}}
     clock.at += 3
     assert loop.step() == 2 and len(script.calls) == 2       # nothing is due yet
     clock.at += 2
     runs.live = ["r1", "r2"]
+    runs.slots.bytes = 3 << 30          # what the warm slots hold goes with every heartbeat
     assert loop.step() == 5
     assert script.paths()[2:] == ["/hosts/heartbeat"]
-    assert script.of("/hosts/heartbeat")[-1] == {"pressure": 2.5, "running_runs": ["r1", "r2"]}
+    assert script.of("/hosts/heartbeat")[-1] == {"pressure": 2.5, "running_runs": ["r1", "r2"],
+                                                 "disk": {"warm_bytes": 3 << 30, "cache_bytes": 0}}
 
 
 @pytest.mark.parametrize("changes, cores, one_run", [
@@ -255,7 +268,8 @@ def test_the_pressure_is_null_where_the_kernel_gives_none(tmp_path):
     loop = control.Control(settings, Runs(), "http://127.0.0.1:8787", controller=script, clock=Clock(),
                            pressure=lambda: control.cpu_pressure(str(tmp_path / "no-such-file")))
     loop.step()
-    assert script.of("/hosts/heartbeat") == [{"pressure": None, "running_runs": []}]
+    assert script.of("/hosts/heartbeat") == [{"pressure": None, "running_runs": [],
+                                              "disk": {"warm_bytes": 0, "cache_bytes": 0}}]
     assert script.of("/hosts/register")[0]["cores"] == os.cpu_count()       # no max_cpus: every core
 
 

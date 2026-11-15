@@ -237,6 +237,7 @@ class Bench:
         self.work_root.mkdir(exist_ok=True)
         self.docker = Docker()
         self.now = 1_000_000.0
+        self.mono = 50.0                # the monotonic clock; `later` moves both
         self.limits = limits
         self.workspace = tmp_path / "ws"
         self.workspace.mkdir(exist_ok=True)
@@ -244,9 +245,14 @@ class Bench:
         self.slots = self.restart()
 
     def restart(self) -> warm.Slots:
-        self.slots = warm.Slots(self.work_root, clock=lambda: self.now, call=self.docker,
-                                remove_container=lambda name: "", **self.limits)
+        self.slots = warm.Slots(self.work_root, clock=lambda: self.now, monotonic=lambda: self.mono,
+                                call=self.docker, remove_container=lambda name: "", **self.limits)
         return self.slots
+
+    def later(self, seconds: float) -> None:
+        """Time passes, on the wall clock and on the monotonic one alike."""
+        self.now += seconds
+        self.mono += seconds
 
     def acquire(self, tree="t1", client="alice", repo="fleet/demo", paths=("obj",), clean=False, image="run-a",
                 files=()):

@@ -13,11 +13,12 @@ the data port.
 | `vapula_runner/control.py` | the control loop: registers with the controller, heartbeats, stops runs on its word, reports results |
 | `vapula_runner/warm.py` | warm slots: build directories kept between runs of one tree, and their bounds |
 | `vapula_runner/sweep.py` | the crash sweeper: removes containers and run directories that no live run owns |
+| `vapula_runner/prune.py` | the pruner: deletes warm slots unused for two weeks, on a timer |
 | `vapula_runner/__main__.py` | the daemon |
 | `images/` | the run images |
 
-Not here yet: pruning of slots, caches and images by age, the install
-script and the firewall rule for the run network.
+Not here yet: pruning of cache volumes and images, the install script and
+the firewall rule for the run network.
 
 Tickets are signed by the controller, which holds each runner's secret
 (`compute.runners`). A client machine holds a job API token and no runner's
@@ -101,7 +102,10 @@ are open to change once step 1 has been measured.
 | `max_caches` | 8 | Most cache volumes one request may name. |
 | `warm_max_slots` | 3 (spec, not measured) | Warm slots kept per repository on this runner; the least recently used free one is evicted for a new tree. 0 switches warm slots off: every run is cold. |
 | `warm_max_slot_bytes` | 5368709120 (spec, not measured) | Most bytes one slot may hold after a run. A slot found larger is deleted and the run's result says so. |
-| `warm_budget_bytes` | 42949672960 (spec, not measured) | Most bytes all slots of this runner may hold together; over it, the least recently used free slots are deleted. Cache volumes are not counted yet (pruning, not built). |
+| `warm_budget_bytes` | 42949672960 (spec, not measured) | Most bytes all slots of this runner may hold together; over it, the least recently used free slots are deleted. Cache volumes are not counted yet. |
+| `prune_interval` | 3600 (spec: hourly) | Seconds between two passes of the pruner, at least 1. The first pass runs when the daemon starts. |
+| `prune_unused_seconds` | 1209600 (spec: 14 days) | A warm slot not used for longer than this is deleted by the pruner. At least 60. |
+| `prune_min_free_bytes` | 10737418240 (mine, not measured) | When a run starts and the file system of `work_root` has less free than this, a pruning pass is asked for now. The run does not wait for it. 0: never asked. |
 | `header_timeout` | 10 | Seconds for a request's first line and headers, in all. |
 | `body_idle_timeout` | 30 | Seconds an upload may send nothing. |
 | `upload_timeout` | 900 | Seconds for a whole upload. |
@@ -138,9 +142,11 @@ thread of its own, against the controller's `/api/v1/compute` routes
   update the controller first.
 - Every 5 seconds (the controller's answer to registering may say 1 to 15)
   it sends a heartbeat: the CPU pressure of the host (`some avg10` of
-  `/proc/pressure/cpu`, or null where the kernel has none) and the ids of
-  its runs. A run is listed from its accepted upload until its result has
-  been reported.
+  `/proc/pressure/cpu`, or null where the kernel has none), the ids of
+  its runs, and `disk`: `warm_bytes`, what its warm slots held when each was
+  last measured (the sum of the runner's records; Docker is not asked), and
+  `cache_bytes`, always 0 until cache volumes are measured. A run is listed
+  from its accepted upload until its result has been reported.
 - The heartbeat's answer lists runs to stop. Each is cancelled as
   `POST .../cancel` cancels it. An id the runner does not know, or of a run
   that has ended, is ignored.
@@ -655,6 +661,53 @@ result says so. `warm_budget_bytes` (40 GB) over all slots: least recently
 used first. All three are the design's starting guesses and have not been
 measured against any real build.
 
+**Pruning.** `prune.py` runs a pass when the daemon starts, every
+`prune_interval` seconds (an hour), and when a run starts with less than
+`prune_min_free_bytes` free under the work root (asked for at most once a
+minute; the run never waits for it and cannot fail by it). A pass:
+
+- deletes a slot whose last use (the end of the last run that kept it) is
+  more than `prune_unused_seconds` (14 days) ago;
+- deletes a volume that carries this runner's labels and has no usable
+  record, once passes have seen it so for an hour. Such a volume would be
+  replaced, not used, by the next run of its tree;
+- forgets a record whose volume is gone (asked of Docker again by name);
+- deletes least recently used slots while all are over `warm_budget_bytes`.
+
+What a pass can touch is what `docker volume ls` returns for the three
+labels `vapula.runner=1`, `vapula.runner.kind=warm` and this runner's
+`vapula.runner.instance`, and is named `vrun-warm-*`; before each removal
+the volume's labels are read again. So it never removes a cache volume
+(`vrun-cache-*`), an image, another runner's slot or anything unlabelled,
+whatever the records say. It never removes a slot a run holds: a slot is
+made (volume, record and the run's hold) in one stretch under one lock, and
+every decision of a pass is made under that lock.
+
+- **At most 16 volumes go in one pass**, the longest unused first; the rest
+  wait for the next. A pass ends after 3 removals Docker fails.
+- **The clock.** Age is counted by the host's wall clock, which is all a
+  record that outlives the process can hold. No slot is judged by age until
+  the wall clock has kept step (within a minute) with the monotonic clock
+  for 10 minutes of this process, so not in the pass at start-up and not
+  after the clock was set; nor while the clock is earlier than the latest
+  use on record. So a host that boots with a wrong clock that is then
+  corrected prunes nothing by it. A clock that stays years ahead is not
+  told from a host that was away for years: then 16 slots go per pass. If
+  the clock was once ahead and a slot was used then, no slot goes by age
+  until that slot is used again or evicted; the log says so once.
+- **Lost records.** `state.json` is written to a temporary name, synced
+  and renamed, so it is whole or the old one. If it is missing or unreadable
+  every slot is a volume without a record: nothing goes for an hour, a tree
+  that runs in that hour gets a new slot which stays, and then the others
+  go, 16 a pass.
+- **A Docker that fails or hangs** costs passes and nothing else: without
+  the listing a pass touches nothing and forgets nothing, and the next comes
+  after a minute. Every docker call is bounded (60 seconds) and killed with
+  its process group at the limit. The pruner has a thread of its own and
+  SIGTERM stops a pass before its next removal.
+- Not built: pruning of cache volumes and of images, and `vapula pool
+  prune`. The 16, the hour and the 10 minutes are mine and not measured.
+
 **One run per slot.** A second run for a tree whose slot is held runs cold
 at once, in a fresh directory, and its result says so.
 
@@ -716,7 +769,11 @@ trusted.
 - `<work_root>/warm/`: what the runner knows of its slots (`state.json`)
   and, per slot, the list of the last snapshot's files
   (`<volume>.files.json`). Made with the first warm run. Deleting it is
-  safe: every slot is then replaced at its next run.
+  safe: every slot is then replaced at its next run, and the pruner deletes
+  those that have no next run after an hour ("Warm slots", pruning).
+- Warm slots stay until their tree's next run replaces them, the repository
+  or the host is over its bounds, or they have not been used for
+  `prune_unused_seconds` (14 days). Cache volumes are not pruned yet.
 - No Docker log of a run's output: the container runs with
   `--log-driver none`, and the output exists only in the stream to the
   client.
@@ -802,6 +859,9 @@ with a work root of its own, so it sees no other container of the machine.
 `tests/test_warm.py` is the warm slots, with a stand-in for Docker and a
 clock the tests move; its `test_real_*` tests make volumes that carry the
 instance label of the test's own work root, check first that none was
-there, and remove only those. The whole path, client to router to runner and
+there, and remove only those. `tests/test_prune.py` is the pruner, the same
+way; its `test_real_*` test makes its own volumes, among them one labelled
+for another runner and one cache volume, and checks that only its own old
+slot goes. The whole path, client to router to runner and
 the result back on the router, is `controller/tests/test_compute_end_to_end.py`:
 it needs the controller, so it lives with the controller's tests.

@@ -32,6 +32,12 @@ Bounds: `warm_max_slots` slots per repository (the least recently used free one 
 `warm_max_slot_bytes` per slot (measured after each run; over it the slot is deleted),
 `warm_budget_bytes` for all of them together. One run holds a slot at a time; a second run for
 the same tree runs cold and does not wait.
+
+Pruning (`Slots.prune`, run on a timer by prune.py). A slot not used for `prune_unused_seconds`
+is deleted, a volume with this runner's labels that has no usable record is deleted once a pass
+has seen it so for UNRECORDED_MIN_AGE seconds, a record whose volume is gone is forgotten, and
+the budget is applied. Every decision is made under the lock that `acquire` makes a slot under,
+and the volume's labels are read again just before it is removed.
 """
 
 from __future__ import annotations
@@ -45,7 +51,7 @@ import stat
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -67,6 +73,16 @@ STATE_DIR = "warm"                  # in the work root; made when the first slot
 MEASURE_TIMEOUT = 120               # seconds the helper that measures a slot may take
 PREPARE_SCRIPT = 'cd /warm && for d in "$@"; do mkdir -p "$d" && chown ' \
                  f'{ex.RUN_UID}:{ex.RUN_UID} "$d" || exit 1; done'
+
+# Pruning. All four numbers are mine, chosen and not measured.
+UNRECORDED_MIN_AGE = 3600.0         # seconds a volume without a usable record is seen before it is deleted
+CLOCK_SETTLE = 600.0                # seconds this host's clock must have run steadily before age counts
+CLOCK_TOLERANCE = 60.0              # how far the clock may move against the monotonic one and count as steady
+MAX_PRUNED = 16                     # volumes one pass deletes at most, whatever the reason
+MAX_PRUNE_FAILURES = 3              # removals that may fail in one pass before it is given up
+MAX_LISTED = 4096                   # volumes one pass looks at
+CLOCK_BEHIND = "this host's clock is earlier than the latest use of a slot"
+MAX_BYTES = 1 << 62                 # the most the heartbeat may report (the controller's limit)
 
 _TREE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _KEYS = {"paths", "repo", "tree", "clean"}
@@ -220,10 +236,29 @@ class Lease:
     why: str = ""                       # why an earlier slot of the tree was replaced, if one was
 
 
+@dataclass
+class Pruned:
+    """What one pass of Slots.prune did."""
+    listed: bool = True                                 # False: Docker gave no listing (or a pass was under way); nothing was touched
+    removed: List[str] = field(default_factory=list)    # volumes deleted
+    forgotten: List[str] = field(default_factory=list)  # records dropped because their volume was gone
+    failures: int = 0                                   # removals, or questions to Docker, that failed
+    by_age: bool = True                                 # False: no slot was judged by its age in this pass
+    why: str = ""                                       # ... and why not
+    more: bool = False                                  # the pass stopped at MAX_PRUNED; the rest is for the next
+
+
+def _moment(value: object) -> bool:
+    """Whether *value* is a time a record may hold: a finite number, and not true or false."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value \
+        and abs(value) != float("inf")
+
+
 class Slots:
     """The warm slots of one runner: which exist, which run holds which, and their bounds.
 
-    *clock* is seconds since the epoch; tests move it. *call*(args, timeout) runs one docker
+    *clock* is seconds since the epoch and *monotonic* seconds that only go forward; tests move
+    both. *call*(args, timeout) runs one docker
     command and returns a CompletedProcess, and *remove_container*(name) removes a helper that
     did not end by itself; tests replace both. Nothing here raises for what
     Docker does: a slot that cannot be had is a cold run with the reason, never a failed one.
@@ -234,7 +269,7 @@ class Slots:
 
     def __init__(self, work_root: Path, *, docker: Sequence[str] = ex.DOCKER, max_slots: int = 3,
                  max_slot_bytes: int = 5 << 30, budget_bytes: int = 40 << 30,
-                 clock: Callable[[], float] = time.time,
+                 clock: Callable[[], float] = time.time, monotonic: Callable[[], float] = time.monotonic,
                  call: Optional[Callable[[Sequence[str], float], subprocess.CompletedProcess]] = None,
                  remove_container: Optional[Callable[[str], str]] = None):
         self.work_root = Path(work_root)
@@ -242,6 +277,12 @@ class Slots:
         self.docker = list(docker)
         self.max_slots, self.max_slot_bytes, self.budget_bytes = max_slots, max_slot_bytes, budget_bytes
         self._clock = clock
+        self._monotonic = monotonic
+        self.unrecorded_age = UNRECORDED_MIN_AGE
+        self._unrecorded: Dict[str, float] = {}     # volume without a usable record -> when a pass first saw it
+        self._steady: Optional[Tuple[float, float]] = None  # the clocks' difference, and since when it holds
+        self._passing = threading.Lock()    # one pruning pass at a time
+        self._total = 0                     # the slots' bytes as last summed; read without the lock
         self._call = call or (lambda args, timeout: ex._docker_call(self.docker, args, timeout))
         self._remove_container = remove_container or (lambda name: ex.remove_container(self.docker, name))
         self._dir = self.work_root / STATE_DIR
@@ -273,7 +314,26 @@ class Slots:
             os.fsync(handle.fileno())
         os.replace(scratch, self._dir / name)
 
+    def _sum(self) -> int:
+        """The bytes all recorded slots hold, as measured after their last runs. What a damaged
+        record says (a negative size, a size that is no whole number) counts as nothing."""
+        return min(MAX_BYTES, sum(entry["bytes"] for entry in self._slots().values()
+                                  if isinstance(entry.get("bytes"), int) and not isinstance(entry["bytes"], bool)
+                                  and 0 <= entry["bytes"] <= MAX_BYTES))
+
+    def total_bytes(self) -> int:
+        """The bytes this runner's slots hold, for the heartbeat. Never waits and never asks
+        Docker: `acquire` holds the lock across docker calls, and a heartbeat must not wait for
+        those. When the lock is taken, this is the sum as of the last change to the records."""
+        if self._lock.acquire(blocking=False):
+            try:
+                self._total = self._sum()
+            finally:
+                self._lock.release()
+        return self._total
+
     def _save(self) -> None:
+        self._total = self._sum()
         try:
             self._write("state.json", {"version": 1, "slots": self._slots()})
         except OSError as error:
@@ -359,8 +419,9 @@ class Slots:
                 if entry is not None:
                     entry["spoiled"] = True
                     self._save()
-                log.warning("warm: slot %s could not be removed%s", volume,
-                            f" ({done.stderr.strip()[:200]})" if done is not None else "")
+                said = "".join(char if char.isprintable() else "?" for char in done.stderr.strip())[:200] \
+                    if done is not None else ""
+                log.warning("warm: slot %s could not be removed%s", volume, f" ({said})" if said else "")
                 return False
         self._forget(volume)
         self._save()
@@ -576,22 +637,153 @@ class Slots:
             log.info("run %s: slot %s was deleted: %s", lease.run_id, volume, info["reason"])
         return info
 
+    def _over_budget(self) -> Optional[str]:
+        """The slot to evict next because the slots are over the host's budget together: the
+        least recently used one no run holds. None when they are within it; "" when they are
+        over it and every slot is held."""
+        total = self._sum()
+        if total <= self.budget_bytes:
+            return None
+        free = sorted((name for name in self._slots() if name not in self._held), key=self._last_used)
+        if free:
+            log.info("warm: slot %s is evicted: the slots hold %d bytes, over the budget of %d",
+                     free[0], total, self.budget_bytes)
+        return free[0] if free else ""
+
     def _within_budget(self, just_used: str) -> bool:
         """Evict least recently used free slots while they are over the host's budget together.
         Whether *just_used* survived."""
-        def total() -> int:
-            return sum(entry.get("bytes", 0) for entry in self._slots().values()
-                       if isinstance(entry.get("bytes"), int))
-
-        while total() > self.budget_bytes:
-            free = sorted((name for name in self._slots() if name not in self._held), key=self._last_used)
-            if not free:
-                break
-            log.info("warm: slot %s is evicted: the slots hold %d bytes, over the budget of %d",
-                     free[0], total(), self.budget_bytes)
-            if not self._remove(free[0]):
-                break       # still over; the next release tries again
+        while True:
+            victim = self._over_budget()
+            if not victim or not self._remove(victim):
+                break       # within it, all held, or still over: the next release tries again
         return just_used in self._slots() and not self._slots()[just_used].get("spoiled")
+
+    # - pruning (prune.py runs it on a timer)
+
+    def _clock_steady(self, now: float, seen_at: float) -> bool:
+        """Whether this host's clock has kept step with the monotonic one for CLOCK_SETTLE
+        seconds of this process. A clock that was set (at boot, by hand, by a time server
+        correcting a large error) starts the count again: until then no slot is old."""
+        offset = now - seen_at
+        if self._steady is None or abs(offset - self._steady[0]) > CLOCK_TOLERANCE:
+            self._steady = (offset, seen_at)
+        return seen_at - self._steady[1] >= CLOCK_SETTLE
+
+    def prune(self, max_age: float, stop: Optional[Callable[[], bool]] = None) -> Pruned:
+        """One pruning pass over this runner's slots. Never raises for what Docker does.
+
+        Deleted: a slot whose last use is more than *max_age* seconds ago; a volume with this
+        runner's labels and no usable record, once a pass has seen it so for `unrecorded_age`
+        seconds (the next run of its tree would replace it, not use it); and least recently
+        used slots while all are over the budget together. Forgotten: a record whose volume
+        is gone. At most MAX_PRUNED volumes go in one pass, and *stop*() is asked before each.
+
+        What is never deleted. A volume that is not in Docker's listing by this runner's
+        instance label and kind=warm, or not named `vrun-warm-*`: so no cache volume, no
+        volume of another runner, nothing unlabelled. A slot a run holds. A slot being made:
+        `acquire` creates the volume, writes its record and takes the hold in one stretch
+        under the lock, and every decision here is made under that lock, so a volume this
+        pass listed has, by the time it is judged, either its record and its hold or neither;
+        the wait of `unrecorded_age` is a second line behind that. Each removal reads the
+        volume's labels again first (`_remove`).
+
+        The clock. Age is judged by the wall clock, which is all a record that outlives the
+        process can hold. No slot is judged by age when that clock is earlier than the latest
+        use on record (it went back), nor until it has run steadily for CLOCK_SETTLE seconds
+        of this process (so not in the pass at start-up, and not just after it was set). A
+        clock that stays years ahead is not noticed; MAX_PRUNED per pass is what bounds that.
+
+        Lost records. With `state.json` missing or unreadable every slot is a volume without
+        a record: nothing goes in the pass that first sees them, and they go after
+        `unrecorded_age`, MAX_PRUNED a pass, unless a run has taken (and so replaced) them.
+        """
+        done = Pruned()
+        if not self._passing.acquire(blocking=False):
+            done.listed, done.by_age, done.why = False, False, "a pass is under way"
+            return done
+        try:
+            self._prune(max_age, stop or (lambda: False), done)
+        except Exception:       # a fault here is this pass's alone
+            log.exception("warm: the pruning pass failed")
+            done.failures += 1
+        finally:
+            self._passing.release()
+        return done
+
+    def _prune(self, max_age: float, stop: Callable[[], bool], done: Pruned) -> None:
+        listed = self._listed()         # not under the lock: it only says where to look
+        if listed is None:
+            done.listed, done.by_age, done.why = False, False, "Docker did not list the slots"
+            return
+        names = set(listed[:MAX_LISTED])
+        now, seen_at = self._clock(), self._monotonic()
+        steady = self._clock_steady(now, seen_at)
+        with self._lock:
+            used = {name: entry.get("last_used") for name, entry in self._slots().items()}
+            self._unrecorded = {name: first for name, first in self._unrecorded.items() if name in names}
+        known = [moment for moment in used.values() if _moment(moment)]
+        if not steady:
+            done.by_age, done.why = False, f"this host's clock has not run steadily for {CLOCK_SETTLE:g} seconds yet"
+        elif known and now < max(known):
+            done.by_age, done.why = False, CLOCK_BEHIND
+        # Longest unused first, so that what a pass has room for is what is oldest.
+        order = sorted(names | set(used), key=lambda name: (used[name] if _moment(used.get(name)) else 0, name))
+        for volume in order:
+            if stop() or done.failures >= MAX_PRUNE_FAILURES:
+                return
+            with self._lock:
+                entry = self._slots().get(volume)
+                if volume in self._held:
+                    self._unrecorded.pop(volume, None)
+                    continue
+                if volume not in names:
+                    # A record without a listed volume. Asked again by name: the slot may have
+                    # been made after the listing.
+                    labels = self._labels(volume) if entry is not None else {"": ""}
+                    if labels is None:
+                        done.failures += 1
+                    elif not labels:
+                        self._forget(volume)
+                        self._save()
+                        done.forgotten.append(volume)
+                    continue
+                reason = self._due(volume, entry, now, seen_at, max_age if done.by_age else None)
+                if not reason:
+                    continue
+                if len(done.removed) >= MAX_PRUNED:
+                    done.more = True
+                    continue
+                log.info("warm: slot %s is pruned: %s", volume, reason)
+                if self._remove(volume):
+                    self._unrecorded.pop(volume, None)
+                    done.removed.append(volume)
+                else:
+                    done.failures += 1
+        while not stop() and done.failures < MAX_PRUNE_FAILURES:
+            with self._lock:
+                victim = self._over_budget()
+                if not victim:
+                    return
+                if len(done.removed) >= MAX_PRUNED:
+                    done.more = True
+                    return
+                if self._remove(victim):
+                    done.removed.append(victim)
+                else:
+                    done.failures += 1
+
+    def _due(self, volume: str, entry: Optional[dict], now: float, seen_at: float, max_age: Optional[float]) -> str:
+        """Why a listed slot no run holds is to be deleted in this pass, or "". Under the lock."""
+        if entry is None or not _moment(entry.get("last_used")):
+            first = self._unrecorded.setdefault(volume, seen_at)
+            if seen_at - first >= self.unrecorded_age:
+                return f"it has had no usable record for {self.unrecorded_age:g} seconds"
+            return ""
+        self._unrecorded.pop(volume, None)
+        if max_age is not None and now - entry["last_used"] > max_age:
+            return f"it was not used for {max_age:g} seconds"
+        return ""
 
     def held(self) -> Dict[str, str]:
         with self._lock:
