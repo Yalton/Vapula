@@ -2302,6 +2302,8 @@ class Store:
         row["labels"] = json.loads(row.pop("labels_json"))
         row["running_runs"] = json.loads(row.pop("running_runs_json"))
         row["disk"] = json.loads(row.pop("disk_json"))
+        row["slots"] = json.loads(row.pop("slots_json"))
+        row["warm_slots"] = bool(row["warm_slots"])
         row["enabled"] = bool(row["enabled"])
         return row
 
@@ -2314,42 +2316,51 @@ class Store:
         return row
 
     def compute_register_host(self, name, *, labels, cores, memory_mb, runner_version, data_url,
-                              max_runs=None, max_run_cpus=None, max_run_memory_bytes=None, clock=time.time):
+                              max_runs=None, max_run_cpus=None, max_run_memory_bytes=None, warm_slots=None,
+                              clock=time.time):
         """A runner announces its host: a new row, or its facts replaced. Registering counts as a
         heartbeat. The owner's enabled flag and the first registration time are kept.
 
         *cores* is what the host gives the pool over all its runs. *max_runs*, *max_run_cpus* and
         *max_run_memory_bytes* are the runs it holds at once and the most one run may ask for;
-        None (a runner that does not say) is stored as no limit, also over an earlier value."""
+        None (a runner that does not say) is stored as no limit, also over an earlier value.
+        *warm_slots*: whether the runner takes a request with `warm`; None (it does not say) is
+        stored as not, also over an earlier value. The slots its heartbeats listed are forgotten:
+        a runner that registers has just started, or the controller had lost it."""
         self._compute_on()
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             at = clock()
             db.execute("INSERT INTO compute_hosts (name, labels_json, cores, memory_mb, runner_version, data_url, "
-                       "max_runs, max_run_cpus, max_run_memory_bytes, last_heartbeat_at, registered_at) "
-                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                       "max_runs, max_run_cpus, max_run_memory_bytes, warm_slots, last_heartbeat_at, "
+                       "registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                        "ON CONFLICT (name) DO UPDATE SET labels_json = excluded.labels_json, "
                        "cores = excluded.cores, memory_mb = excluded.memory_mb, "
                        "runner_version = excluded.runner_version, data_url = excluded.data_url, "
                        "max_runs = excluded.max_runs, max_run_cpus = excluded.max_run_cpus, "
                        "max_run_memory_bytes = excluded.max_run_memory_bytes, "
+                       "warm_slots = excluded.warm_slots, slots_json = '[]', "
                        "last_heartbeat_at = excluded.last_heartbeat_at",
                        (name, json.dumps(sorted(set(labels))), int(cores), int(memory_mb), runner_version,
                         data_url, None if max_runs is None else int(max_runs),
                         None if max_run_cpus is None else float(max_run_cpus),
-                        None if max_run_memory_bytes is None else int(max_run_memory_bytes), at, at))
+                        None if max_run_memory_bytes is None else int(max_run_memory_bytes),
+                        1 if warm_slots else None, at, at))
 
-    def compute_heartbeat(self, name, *, pressure, running_runs, disk=None, clock=time.time):
-        """Note a host's heartbeat, CPU pressure and the runs it says it is running, and its warm
-        and cache disk use when *disk* (an object) is given. False for a host that never registered."""
+    def compute_heartbeat(self, name, *, pressure, running_runs, disk=None, slots=None, clock=time.time):
+        """Note a host's heartbeat, CPU pressure and the runs it says it is running, its warm
+        and cache disk use when *disk* (an object) is given, and the warm slots it holds when
+        *slots* (a list) is given. False for a host that never registered."""
         self._compute_on()
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             changed = db.execute("UPDATE compute_hosts SET last_heartbeat_at = ?, pressure = ?, "
-                                 "running_runs_json = ?, disk_json = COALESCE(?, disk_json) WHERE name = ?",
+                                 "running_runs_json = ?, disk_json = COALESCE(?, disk_json), "
+                                 "slots_json = COALESCE(?, slots_json) WHERE name = ?",
                                  (clock(), None if pressure is None else float(pressure),
                                   json.dumps(list(running_runs)),
-                                  None if disk is None else json.dumps(disk), name)).rowcount
+                                  None if disk is None else json.dumps(disk),
+                                  None if slots is None else json.dumps(list(slots)), name)).rowcount
         return changed == 1
 
     def compute_set_host_enabled(self, name, enabled):
@@ -2371,12 +2382,13 @@ class Store:
 
     def compute_create_run(self, client, command, *, cores, labels=(), repo_hint="", max_concurrent=None,
                            max_per_hour=None, queue_until=None, pinned_host="", cpus=None, memory_bytes=None,
-                           clock=time.time):
+                           warm_key="", clock=time.time):
         """Queue a run for API client *client* and return its id. *command* is the argv.
         *queue_until*: when it stops waiting for a host (None: no deadline). *pinned_host*: the
         one host it may run on ('' any). *cpus*: the cpus as asked, of which *cores* is the whole
         number counted (None: the same). *memory_bytes*: the memory asked for, when the request
-        names one. The id is 128 random bits, in the runner's run-id alphabet.
+        names one. *warm_key*: the key of its tree's warm slot ('' for a run without one). The id
+        is 128 random bits, in the runner's run-id alphabet.
 
         Raises ComputeLimit when the client already has *max_concurrent* runs queued or running,
         or has created *max_per_hour* runs in the last hour. A run that ended without ever having
@@ -2414,11 +2426,11 @@ class Store:
                 if unplaced >= COMPUTE_ATTEMPTS_PER_WINDOW:
                     raise ComputeLimit("attempts", unplaced, COMPUTE_ATTEMPTS_PER_WINDOW)
             db.execute("INSERT INTO compute_runs (id, client, repo_hint, command_json, labels_json, cores, "
-                       "queued_at, queue_until, pinned_host, cpus, memory_bytes) "
-                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       "queued_at, queue_until, pinned_host, cpus, memory_bytes, warm_key) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (run_id, client, repo_hint, json.dumps(command), json.dumps(sorted(set(labels))),
                         int(cores), at, queue_until, pinned_host, None if cpus is None else float(cpus),
-                        None if memory_bytes is None else int(memory_bytes)))
+                        None if memory_bytes is None else int(memory_bytes), warm_key))
         return run_id
 
     def compute_start_run(self, run_id, host, *, clock=time.time):

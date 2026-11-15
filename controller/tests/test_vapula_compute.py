@@ -299,7 +299,8 @@ class ComputeStoreTests(unittest.TestCase):
                                 "runner_version": "0.1", "data_url": "http://mlbox:8810",
                                 "last_heartbeat_at": 1000.0, "pressure": None, "running_runs": [],
                                 "enabled": True, "registered_at": 1000.0, "disk": {},
-                                "max_runs": None, "max_run_cpus": None, "max_run_memory_bytes": None})
+                                "max_runs": None, "max_run_cpus": None, "max_run_memory_bytes": None,
+                                "warm_slots": False, "slots": []})
         self.clock.at = 1010.0
         self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=12.5, running_runs=["r-1"],
                                                      disk={"warm_bytes": 7}, clock=self.clock))
@@ -328,6 +329,23 @@ class ComputeStoreTests(unittest.TestCase):
         self.register()
         host = self.store.compute_host("mlbox")
         self.assertEqual((host["max_runs"], host["max_run_cpus"], host["max_run_memory_bytes"]), (None, None, None))
+        # Whether it takes warm requests likewise. The slots are what its last heartbeat listed:
+        # kept by a heartbeat that lists none, forgotten when the runner registers.
+        self.register(warm_slots=True)
+        slots = [{"key": "0123456789abcdef", "free": True}]
+        self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], slots=slots,
+                                                     clock=self.clock))
+        self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], clock=self.clock))
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["warm_slots"], host["slots"]), (True, slots))
+        self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], slots=[],
+                                                     clock=self.clock))
+        self.assertEqual(self.store.compute_host("mlbox")["slots"], [])
+        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], slots=slots, clock=self.clock)
+        self.register(warm_slots=True)
+        self.assertEqual(self.store.compute_host("mlbox")["slots"], [])
+        self.register()
+        self.assertFalse(self.store.compute_host("mlbox")["warm_slots"])
 
     def test_a_run_is_recorded_from_queue_to_exit_status(self):
         run_id = self.store.compute_create_run("ancilla", ["dotnet", "test"], cores=8, labels=["dotnet8"],
@@ -337,7 +355,9 @@ class ComputeStoreTests(unittest.TestCase):
             "labels": ["dotnet8"], "cores": 8, "host": "", "state": "queued", "queued_at": 1000.0,
             "started_at": None, "finished_at": None, "exit_status": None, "failure_reason": "",
             "queue_until": None, "pinned_host": "", "stop_requested_at": None, "timings": {},
-            "cpus": None, "memory_bytes": None})
+            "cpus": None, "memory_bytes": None, "warm_key": ""})
+        self.assertEqual(self.store.compute_run(self.store.compute_create_run(
+            "ancilla", ["x"], cores=1, warm_key="0123456789abcdef", clock=self.clock))["warm_key"], "0123456789abcdef")
         sized = self.store.compute_run(self.store.compute_create_run(
             "ancilla", ["x"], cores=3, cpus=2.5, memory_bytes=4 << 30, clock=self.clock))
         self.assertEqual((sized["cores"], sized["cpus"], sized["memory_bytes"]), (3, 2.5, 4 << 30))

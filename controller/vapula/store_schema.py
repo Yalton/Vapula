@@ -433,12 +433,18 @@ CREATE INDEX IF NOT EXISTS compute_runs_state ON compute_runs (state, queued_at)
 # max_run_memory_bytes, the most one run may ask for. compute_hosts.cores stays what it was: the
 # cores the host gives the pool over all its runs. compute_runs: cpus, the request's cpus as
 # asked (cores is that rounded up); memory_bytes, its memory when the request names one.
+# Warm slots in host choice (vap-oq6f.45). compute_hosts: warm_slots, 1 when the runner registered
+# that it takes a request with `warm` (NULL: it did not say, an older runner); slots_json, the
+# slots its last heartbeat listed, [{"key": 16 hex digits, "free": bool}], emptied when it
+# registers. compute_runs.warm_key: the key of the slot the run's tree has ('' for a run without
+# `warm`), by which the router knows which slots the runs it placed are using.
 COMPUTE_MIGRATIONS = {
     "compute_hosts": {"disk_json": "TEXT NOT NULL DEFAULT '{}'", "max_runs": "INTEGER", "max_run_cpus": "REAL",
-                      "max_run_memory_bytes": "INTEGER"},
+                      "max_run_memory_bytes": "INTEGER", "warm_slots": "INTEGER",
+                      "slots_json": "TEXT NOT NULL DEFAULT '[]'"},
     "compute_runs": {"queue_until": "REAL", "pinned_host": "TEXT NOT NULL DEFAULT ''",
                      "stop_requested_at": "REAL", "timings_json": "TEXT NOT NULL DEFAULT '{}'",
-                     "cpus": "REAL", "memory_bytes": "INTEGER"},
+                     "cpus": "REAL", "memory_bytes": "INTEGER", "warm_key": "TEXT NOT NULL DEFAULT ''"},
 }
 
 

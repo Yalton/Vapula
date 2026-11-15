@@ -338,6 +338,14 @@ runner differs from the paragraphs above:
   mounted into the run before the command starts, so it must be known by
   name. A snapshot that holds files under a warm path is refused, and
   outputs beneath a warm path are not copied back.
+- **The router follows the slot** (`vap-oq6f.45`; `controller/docs/job-api.md`,
+  "Warm slots in host choice"). Runners list their slots in the heartbeat
+  (at most 64, by key, with whether a run holds each); the router computes
+  the same key for the request it signs and prefers a host that lists it
+  free, unless that host's CPU pressure is above 20, a constant that is a
+  guess until `vap-oq6f.32` measures one. It is a preference among the
+  hosts that fit: a run never waits for its slot. A runner from before warm
+  slots is not sent a request with `warm` while another host could take it.
 - **Per client means per token.** The slot's key is the authenticated
   client name of the ticket with the repository and the tree, so two
   agents with different tokens in one working tree have two slots, each

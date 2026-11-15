@@ -31,6 +31,7 @@ from vapula.http_errors import BadInput  # noqa: E402
 from vapula.store import Store  # noqa: E402
 from vapula_runner import server as runner_server  # noqa: E402
 from vapula_runner import ticket as runner_ticket  # noqa: E402
+from vapula_runner import warm as runner_warm  # noqa: E402
 from test_vapula_jobapi import OTHER_TOKEN, TOKEN, client, sha  # noqa: E402
 
 PLAIN_TOKEN = "vap_test-token-three"
@@ -314,6 +315,7 @@ class RegistrationTests(RouterCase):
                     {**good, "max_runs": 0}, {**good, "max_runs": 1.5}, {**good, "max_runs": True},
                     {**good, "max_run_cpus": 0}, {**good, "max_run_cpus": "4"}, {**good, "max_run_cpus": float("inf")},
                     {**good, "max_run_memory_bytes": 0}, {**good, "max_run_memory_bytes": "8g"},
+                    {**good, "warm_slots": 1}, {**good, "warm_slots": "yes"},
                     {key: value for key, value in good.items() if key != "cores"}):
             with self.subTest(bad=bad):
                 self.assertEqual(self.call("POST", "/hosts/register", bad, token=MLBOX_TOKEN)[0], 400)
@@ -323,6 +325,19 @@ class RegistrationTests(RouterCase):
                     {"pressure": 0, "running_runs": "r-1"}, {"pressure": 0, "running_runs": ["R_1"]},
                     {"pressure": 0, "running_runs": [], "disk": {"other": 1}},
                     {"pressure": 0, "running_runs": [], "disk": {"warm_bytes": -1}},
+                    {"pressure": 0, "running_runs": [], "slots": {}},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 16, "free": True}] * 2},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "%016x" % n, "free": True}
+                                                                  for n in range(65)]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 15, "free": True}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 17, "free": True}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "A" * 16, "free": True}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 16 + "\n", "free": True}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": 16, "free": True}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 16, "free": 1}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 16}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 16, "free": True, "host": "mediahost"}]},
+                    {"pressure": 0, "running_runs": [], "slots": ["0" * 16]},
                     {"pressure": 0, "running_runs": [], "extra": 1}):
             with self.subTest(bad=bad):
                 raw = json.dumps(bad).encode()
@@ -623,6 +638,250 @@ class RunnerLimitTests(RouterCase):
         # A queued run above the host's limit for one run holds no slot back from those behind it.
         self.assertIsNone(self.router._place(self.run_row(big)))
         self.assertEqual(self.router._place(self.run_row(second))["name"], "mlbox")
+
+
+WARM = {"paths": ["obj"], "repo": "fleet/demo", "tree": "t1"}
+
+
+def key_of(client="ancilla", repo="fleet/demo", tree="t1"):
+    return run_ticket.slot_key(client, repo, tree)
+
+
+class WarmChoiceTests(RouterCase):
+    """Step 4 of "Choosing a host" (vap-oq6f.45): the host that holds the tree's warm slot free is
+    preferred among the hosts that fit, and is nothing more than preferred."""
+    KEY = "0123456789abcdef"
+
+    def host(self, name, held=None, **facts):
+        """A host row; *held* is whether its slot KEY is free (None: it does not hold it)."""
+        slots = [] if held is None else [{"key": self.KEY, "free": held}]
+        return {"name": name, "enabled": True, "last_heartbeat_at": self.clock(), "labels": ["python"],
+                "cores": 16, "pressure": 1.0, "max_runs": None, "max_run_cpus": None,
+                "max_run_memory_bytes": None, "warm_slots": True, "slots": slots, **facts}
+
+    def choose(self, hosts, free=None, key=KEY, **more):
+        free = free or {host["name"]: host["cores"] for host in hosts}
+        chosen = compute.choose_host(hosts, free, now=self.clock(), key=key, **{"cores": 4, **more})
+        return chosen and chosen["name"]
+
+    def test_the_key_is_one_function_shared_by_both_sides(self):
+        """The slot's name on the runner and the router's key for it are one function, in the file
+        the controller carries a byte-for-byte copy of (TicketTests checks the copy)."""
+        self.assertIs(runner_warm.slot_key, runner_ticket.slot_key)
+        self.assertNotIn("def slot_key", Path(runner_warm.__file__).read_text())
+        self.assertNotIn("def slot_key", Path(compute.__file__).read_text().replace("def slot_key(client, warm)", ""))
+        for client_name, repo, tree in (("ancilla", "fleet/demo", "t1"), ("é", "a b", "x" * 64), ("a", "b", "c")):
+            self.assertEqual(run_ticket.slot_key(client_name, repo, tree),
+                             runner_warm.slot_key(client_name, repo, tree))
+        self.assertEqual(key_of(), "af2893df266cfc77")     # fixed: a change here orphans every slot there is
+        self.assertTrue(compute._SLOT_KEY.fullmatch(key_of()))
+        self.assertEqual((compute.MAX_SLOTS, runner_warm.KEY_LENGTH), (runner_warm.MAX_REPORTED, 16))
+
+    def test_the_router_computes_the_key_from_the_authenticated_client_and_the_request(self):
+        ancilla = self.cfg.api_clients[0]
+        self.assertEqual(self.router.slot_key(ancilla, WARM), key_of())
+        for no_key in (None, [], "t1", {}, {"repo": "fleet/demo"}, {"repo": "fleet/demo", "tree": 1},
+                       {"repo": "", "tree": "t1"}, {"repo": ["fleet/demo"], "tree": "t1"}):
+            self.assertEqual(self.router.slot_key(ancilla, no_key), "", no_key)
+        self.register()
+        run_id = self.start(request=self.request(warm=WARM))["run"]["id"]
+        other = self.start(OTHER_TOKEN, request=self.request(warm=WARM))["run"]["id"]
+        plain = self.start()["run"]["id"]
+        self.assertEqual([self.run_row(run)["warm_key"] for run in (run_id, other, plain)],
+                         [key_of(), key_of("other"), ""])
+        self.assertNotEqual(key_of(), key_of("other"))
+        # The key is the router's own business: no answer to a client carries it.
+        self.assertNotIn(key_of(), json.dumps([self.call("GET", f"/runs/{run_id}"), self.call("GET", "/runs")]))
+
+    def test_the_host_that_holds_the_slot_free_is_preferred_to_one_with_less_pressure(self):
+        hosts = [self.host("a", pressure=0.0), self.host("b", held=True, pressure=5.0)]
+        self.assertEqual(self.choose(hosts), "b")
+        self.assertEqual(self.choose(hosts, key=""), "a")                # a run without `warm`
+        self.assertEqual(self.choose(hosts, key="f" * 16), "a")          # another tree
+        both = [self.host("a", held=True, pressure=5.0), self.host("b", held=True, pressure=3.0)]
+        self.assertEqual(self.choose(both), "b")                         # among holders, the usual order
+
+    def test_not_when_its_cpu_pressure_is_high(self):
+        limit = compute.HIGH_PRESSURE
+        self.assertEqual(self.choose([self.host("a", pressure=limit - 1), self.host("b", held=True, pressure=limit)]),
+                         "b")
+        self.assertEqual(self.choose([self.host("a", pressure=limit + 1),
+                                      self.host("b", held=True, pressure=limit + 0.5)]), "b")   # by pressure alone
+        self.assertEqual(self.choose([self.host("a", pressure=50.0), self.host("b", held=True, pressure=limit + 1)]),
+                         "b")
+        self.assertEqual(self.choose([self.host("a", pressure=limit + 0.5),
+                                      self.host("b", held=True, pressure=limit + 1)]), "a")
+        # A host whose kernel reports no pressure is not known to be busy: its slot still counts.
+        self.assertEqual(self.choose([self.host("a", pressure=0.0), self.host("b", held=True, pressure=None)]), "b")
+
+    def test_a_slot_another_run_uses_is_not_free(self):
+        hosts = [self.host("a", pressure=0.0), self.host("b", held=False, pressure=5.0)]
+        self.assertEqual(self.choose(hosts), "a")                        # the runner says a run holds it
+        hosts[1] = self.host("b", held=True, pressure=5.0)
+        self.assertEqual(self.choose(hosts, busy={"b": {self.KEY}}), "a")    # the router gave it to a run just now
+        self.assertEqual(self.choose(hosts, busy={"a": {self.KEY}, "b": {"f" * 16}}), "b")
+
+    def test_the_slot_never_brings_in_a_host_that_a_rule_dropped(self):
+        other = self.host("a", pressure=9.0)
+        for why, holder, more in (
+                ("disabled", self.host("b", held=True, enabled=False), {}),
+                ("not heard from", self.host("b", held=True, last_heartbeat_at=self.clock() - 16), {}),
+                ("lacks a label", self.host("b", held=True, labels=[]), {"labels": ["python"]}),
+                ("too few free cores", self.host("b", held=True), {"free": {"a": 16, "b": 3}}),
+                ("no run slot left", self.host("b", held=True, max_runs=1), {"slots": {"b": 0}}),
+                ("above its limit for one run", self.host("b", held=True, max_run_cpus=2), {}),
+                ("above its memory limit", self.host("b", held=True, max_run_memory_bytes=1 << 30),
+                 {"memory": 2 << 30}),
+                ("holds an exclusive run", self.host("b", held=True), {"locked": {"b"}}),
+                ("has a run, and this one is exclusive", self.host("b", held=True),
+                 {"exclusive": True, "running": {"b": 1}}),
+                ("not the pinned host", self.host("b", held=True), {"pinned": "a"})):
+            with self.subTest(why=why):
+                self.assertEqual(self.choose([other, holder], **more), "a")
+        self.assertIsNone(self.choose([self.host("b", held=True)], free={"b": 3}))
+
+    def test_a_host_that_did_not_register_warm_slots_is_not_believed_to_hold_one(self):
+        hosts = [self.host("a", pressure=0.0, warm_slots=False), self.host("b", held=True, pressure=5.0,
+                                                                           warm_slots=False)]
+        self.assertEqual(self.choose(hosts), "a")
+
+    # -- through the API
+    def pool_of_two(self, **mediahost):
+        self.register(cores=8, warm_slots=True)
+        self.register(MEDIABOX_TOKEN, cores=8, warm_slots=True)
+        self.beat(pressure=0.0, slots=[])
+        self.beat(MEDIABOX_TOKEN, **{"pressure": 5.0, "slots": [{"key": key_of(), "free": True}], **mediahost})
+
+    def warm_run(self, token=TOKEN, **body):
+        return self.submit(token, request=self.request(warm=WARM), **body)
+
+    def test_a_run_goes_to_the_host_that_holds_its_trees_slot(self):
+        self.pool_of_two()
+        self.assertEqual(self.start()["host"], "mlbox")                      # no `warm`: by pressure
+        self.assertEqual(self.warm_run()[1]["host"], "mediahost")
+        # The same repository and tree of another client is another slot.
+        self.assertEqual(self.warm_run(OTHER_TOKEN)[1]["host"], "mlbox")
+
+    def test_a_second_run_of_the_tree_does_not_wait_for_the_slot_and_starts_elsewhere(self):
+        self.pool_of_two()
+        first = self.warm_run()[1]
+        self.assertEqual(first["host"], "mediahost")
+        # The heartbeat still lists the slot as free (it is seconds old); the router knows better.
+        self.assertTrue(self.store.compute_host("mediahost")["slots"][0]["free"])
+        status, second = self.warm_run(wait=60)
+        self.assertEqual((status, second["host"], self.pauses), (201, "mlbox", []))
+        self.report(first["run"]["id"], MEDIABOX_TOKEN)
+        self.report(second["run"]["id"])
+        self.assertEqual(self.warm_run()[1]["host"], "mediahost")             # free again
+
+    def test_a_run_never_waits_for_a_full_host_that_has_its_slot(self):
+        self.pool_of_two()
+        self.start(request=self.request(cpus=8), host="mediahost")
+        status, answer = self.warm_run(wait=60)
+        self.assertEqual((status, answer["host"], self.pauses), (201, "mlbox", []))
+
+    def test_a_host_under_high_pressure_is_not_preferred_for_its_slot(self):
+        self.pool_of_two(pressure=compute.HIGH_PRESSURE + 1)
+        self.assertEqual(self.warm_run()[1]["host"], "mlbox")
+
+    def test_queued_runs_are_placed_on_paper_with_their_slots_too(self):
+        self.pool_of_two()
+        self.start(request=self.request(cpus=8), host="mlbox")
+        blocker = self.start(request=self.request(cpus=8), host="mediahost")["run"]["id"]
+        first = self.store.compute_create_run("ancilla", ["x"], cores=4, queue_until=self.clock() + 60,
+                                              warm_key=key_of(), clock=self.clock)
+        second = self.store.compute_create_run("ancilla", ["x"], cores=4, queue_until=self.clock() + 60,
+                                               warm_key=key_of(), clock=self.clock)
+        self.register(cores=16, warm_slots=True)        # mlbox gains room, with less pressure than mediahost
+        self.beat(pressure=0.0, slots=[])
+        self.report(blocker, MEDIABOX_TOKEN)
+        # The first in line takes the slot on mediahost; the one behind it is not promised the same slot.
+        self.assertEqual(self.router._place(self.run_row(first))["name"], "mediahost")
+        self.assertEqual(self.router._place(self.run_row(second))["name"], "mlbox")
+
+    def test_a_runner_speaks_of_its_own_slots_only(self):
+        self.pool_of_two()
+        # mlbox claims the slot too, at any pressure it likes: all it gains is the runs it could
+        # have been given anyway. Nothing it sends changes what is known of mediahost.
+        before = self.store.compute_host("mediahost")
+        self.beat(pressure=0.0, slots=[{"key": key_of(), "free": True}])
+        self.assertEqual(self.store.compute_host("mediahost"), before)
+        self.assertEqual(self.store.compute_host("mlbox")["slots"], [{"key": key_of(), "free": True}])
+        self.assertEqual(self.call("POST", "/hosts/heartbeat", {"pressure": 0, "running_runs": [], "name": "mediahost",
+                                                                "slots": []}, token=MLBOX_TOKEN)[0], 400)
+
+    def test_the_slots_are_stored_as_sent_within_the_bound_and_kept_by_a_heartbeat_without_them(self):
+        self.register(warm_slots=True)
+        slots = [{"key": "%016x" % n, "free": bool(n % 2)} for n in range(64, 0, -1)]
+        self.beat(slots=slots)
+        self.assertEqual(self.store.compute_host("mlbox")["slots"], sorted(slots, key=lambda slot: slot["key"]))
+        self.beat()                                         # an older runner, or one told to leave them out
+        self.assertEqual(len(self.store.compute_host("mlbox")["slots"]), 64)
+        self.beat(slots=[])
+        self.assertEqual(self.store.compute_host("mlbox")["slots"], [])
+        self.beat(slots=slots[:1])
+        self.register(warm_slots=True)                      # the runner restarted: what it held is asked anew
+        self.assertEqual(self.store.compute_host("mlbox")["slots"], [])
+
+    # -- runners from before warm slots
+    def test_a_warm_request_is_not_sent_to_a_runner_from_before_warm_slots_while_another_takes_it(self):
+        self.register(cores=8)                              # says nothing of warm slots: an older runner
+        self.register(MEDIABOX_TOKEN, cores=8, warm_slots=True)
+        self.beat(pressure=0.0)
+        self.beat(MEDIABOX_TOKEN, pressure=15.0, slots=[])
+        self.assertEqual((self.store.compute_host("mlbox")["warm_slots"],
+                          self.store.compute_host("mediahost")["warm_slots"]), (False, True))
+        self.assertEqual(self.start()["host"], "mlbox")                      # no `warm`: as ever
+        first = self.warm_run()[1]
+        self.assertEqual(first["host"], "mediahost")
+        self.start(request=self.request(cpus=4), host="mediahost")           # mediahost is full now
+        status, answer = self.warm_run()
+        self.assertEqual((status, answer["reason"]), (503, compute.NO_HOST))  # it waits; mlbox would refuse it
+        self.report(first["run"]["id"], MEDIABOX_TOKEN)
+        self.assertEqual(self.warm_run()[1]["host"], "mediahost")
+
+    def test_when_no_runner_takes_warm_requests_the_run_is_placed_all_the_same(self):
+        self.register(cores=8)
+        self.register(MEDIABOX_TOKEN, cores=8, warm_slots=False)
+        self.beat(pressure=0.0)
+        self.beat(MEDIABOX_TOKEN, pressure=5.0)
+        status, answer = self.warm_run()
+        self.assertEqual((status, answer["host"]), (201, "mlbox"))          # that runner answers 400 to the client
+        self.report(answer["run"]["id"], state="failed", reason="not started: the request was refused")
+        # Nor is it held for a host that takes them but is not there to be given a run.
+        self.register(MEDIABOX_TOKEN, cores=8, warm_slots=True)
+        self.clock.at += 20
+        self.beat(pressure=0.0)
+        status, answer = self.warm_run()
+        self.assertEqual((status, answer["host"]), (201, "mlbox"))
+        self.report(answer["run"]["id"], state="failed", reason="not started: the request was refused")
+        # Once it is heard from, it is the one. A client that names the older host gets that host.
+        self.beat(pressure=0.0)
+        self.beat(MEDIABOX_TOKEN, pressure=15.0)
+        self.assertEqual(self.warm_run()[1]["host"], "mediahost")
+        self.assertEqual(self.warm_run(host="mlbox")[1]["host"], "mlbox")
+
+    def test_the_pool_says_which_hosts_take_warm_requests_and_hold_the_asked_trees_slot(self):
+        self.pool_of_two()
+        status, pool = self.call("GET", "/pool")
+        self.assertEqual((status, pool["high_pressure"]), (200, compute.HIGH_PRESSURE))
+        self.assertEqual([(host["name"], host["warm_slots"], "slot" in host) for host in pool["hosts"]],
+                         [("mediahost", True, False), ("mlbox", True, False)])
+        self.assertNotIn(key_of(), json.dumps(pool))        # no slot key is shown to any client
+
+        def asked(token=TOKEN, repo="fleet/demo", tree="t1"):
+            status, pool = self.call("GET", f"/pool?repo={repo.replace('/', '%2F')}&tree={tree}", token=token)
+            self.assertEqual(status, 200, pool)
+            self.assertNotIn(key_of(), json.dumps(pool))
+            return {host["name"]: host["slot"] for host in pool["hosts"]}
+
+        self.assertEqual(asked(), {"mediahost": True, "mlbox": False})
+        self.assertEqual(asked(OTHER_TOKEN), {"mediahost": False, "mlbox": False})    # their tree is another slot
+        self.assertEqual(asked(tree="t2"), {"mediahost": False, "mlbox": False})
+        self.warm_run()
+        self.assertEqual(asked(), {"mediahost": False, "mlbox": False})               # a run is using it
+        self.assertEqual(self.call("GET", "/pool?repo=" + "x" * 201 + "&tree=t1")[0], 400)
+        self.assertEqual(self.call("GET", "/pool?tree=t1")[1]["hosts"][0].get("slot"), None)
 
 
 class TicketTests(RouterCase):
@@ -1397,14 +1656,15 @@ class ClientRunTests(RouterCase):
         self.store.compute_create_run("other", ["x"], cores=64, queue_until=self.clock() + 60, clock=self.clock)
         status, pool = self.call("GET", "/pool")
         self.assertEqual(status, 200)
-        self.assertEqual(pool, {"queue": 1, "exclusive_labels": [], "hosts": [
+        self.assertEqual(pool, {"queue": 1, "exclusive_labels": [], "high_pressure": compute.HIGH_PRESSURE, "hosts": [
             {"name": "mediahost", "labels": ["dotnet8"], "cores": 8, "free_cores": 8, "memory_mb": 64000,
              "pressure": None, "running": 0, "exclusive": False, "max_runs": 2, "max_run_cpus": 4.0,
-             "max_run_memory_bytes": 8 << 30, "enabled": True, "live": True, "runner_version": "0.1", "disk": {}},
+             "max_run_memory_bytes": 8 << 30, "enabled": True, "live": True, "runner_version": "0.1", "disk": {},
+             "warm_slots": False},
             {"name": "mlbox", "labels": ["python"], "cores": 16, "free_cores": 12, "memory_mb": 64000,
              "pressure": 2.5, "running": 1, "exclusive": False, "max_runs": None, "max_run_cpus": None,
              "max_run_memory_bytes": None, "enabled": True, "live": True, "runner_version": "0.1",
-             "disk": {"warm_bytes": 5, "cache_bytes": 6}}]})
+             "disk": {"warm_bytes": 5, "cache_bytes": 6}, "warm_slots": False}]})
         self.assertNotIn(theirs, json.dumps(pool))
 
 

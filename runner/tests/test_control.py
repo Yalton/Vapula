@@ -74,9 +74,13 @@ class Kept:
 
     def __init__(self):
         self.bytes = 0
+        self.listed = []
 
     def total_bytes(self):
         return self.bytes
+
+    def reported(self):
+        return list(self.listed)
 
 
 class Runs:
@@ -224,17 +228,20 @@ def test_it_registers_then_heartbeats_every_interval(tmp_path):
     assert path == "/hosts/register" and beat_path == "/hosts/heartbeat"
     assert sent == {"labels": ["linux", "python"], "cores": 6, "memory_mb": control.memory_mb(),
                     "version": __version__, "data_url": "http://127.0.0.1:8787",
-                    "max_runs": 2, "max_run_cpus": 6, "max_run_memory_bytes": 8 << 30}
-    assert beat == {"pressure": 2.5, "running_runs": [], "disk": {"warm_bytes": 0, "cache_bytes": 0}}
+                    "max_runs": 2, "max_run_cpus": 6, "max_run_memory_bytes": 8 << 30, "warm_slots": True}
+    assert beat == {"pressure": 2.5, "running_runs": [], "disk": {"warm_bytes": 0, "cache_bytes": 0}, "slots": []}
     clock.at += 3
     assert loop.step() == 2 and len(script.calls) == 2       # nothing is due yet
     clock.at += 2
     runs.live = ["r1", "r2"]
     runs.slots.bytes = 3 << 30          # what the warm slots hold goes with every heartbeat
+    runs.slots.listed = [{"key": "0123456789abcdef", "free": True}, {"key": "f" * 16, "free": False}]
     assert loop.step() == 5
     assert script.paths()[2:] == ["/hosts/heartbeat"]
     assert script.of("/hosts/heartbeat")[-1] == {"pressure": 2.5, "running_runs": ["r1", "r2"],
-                                                 "disk": {"warm_bytes": 3 << 30, "cache_bytes": 0}}
+                                                 "disk": {"warm_bytes": 3 << 30, "cache_bytes": 0},
+                                                 "slots": [{"key": "0123456789abcdef", "free": True},
+                                                           {"key": "f" * 16, "free": False}]}
 
 
 @pytest.mark.parametrize("changes, cores, one_run", [
@@ -269,7 +276,7 @@ def test_the_pressure_is_null_where_the_kernel_gives_none(tmp_path):
                            pressure=lambda: control.cpu_pressure(str(tmp_path / "no-such-file")))
     loop.step()
     assert script.of("/hosts/heartbeat") == [{"pressure": None, "running_runs": [],
-                                              "disk": {"warm_bytes": 0, "cache_bytes": 0}}]
+                                              "disk": {"warm_bytes": 0, "cache_bytes": 0}, "slots": []}]
     assert script.of("/hosts/register")[0]["cores"] == os.cpu_count()       # no max_cpus: every core
 
 
@@ -853,3 +860,88 @@ def test_the_daemon_without_a_controller_stands_alone_and_calls_nobody(tmp_path)
         process.stderr.close()
     assert "controller" not in rest and "stopped" in rest
     assert list((tmp_path / "docker-state").glob("container-*")) == []
+
+
+# --- warm slots and a controller from before them (vap-oq6f.45) ---------------
+
+def older(script):
+    """Make *script* a controller that refuses the keys it does not know, as one from before
+    warm slots were reported does."""
+    def register(payload):
+        if "warm_slots" in payload:
+            return 400, {"error": "body has unknown key 'warm_slots'", "field": "body"}
+        return 200, {"name": "testbox", "enabled": True, "heartbeat_seconds": 5}
+
+    def heartbeat(payload):
+        if "slots" in payload:
+            return 400, {"error": "body has unknown key 'slots'", "field": "body"}
+        return 200, {"stop": []}
+    script.answers["/hosts/register"], script.answers["/hosts/heartbeat"] = register, heartbeat
+
+
+def test_an_older_controller_is_registered_with_and_heartbeated_without_the_new_fields(tmp_path, caplog):
+    loop, script, runs, clock = make(tmp_path)
+    runs.slots.listed = [{"key": "0123456789abcdef", "free": True}]
+    older(script)
+    with caplog.at_level(logging.WARNING, logger="vapula_runner"):
+        assert loop.step() == 5
+        clock.at += 5
+        assert loop.step() == 5
+    first, second = script.of("/hosts/register")
+    assert first["warm_slots"] is True and "warm_slots" not in second
+    assert {key: value for key, value in first.items() if key != "warm_slots"} == second
+    # Not one refused heartbeat: the registration already said what the controller knows.
+    assert script.of("/hosts/heartbeat") == [{"pressure": 2.5, "running_runs": [],
+                                              "disk": {"warm_bytes": 0, "cache_bytes": 0}}] * 2
+    assert len([line for line in caplog.messages if "does not know warm slots" in line]) == 1
+
+
+def test_a_registration_refused_either_way_is_a_failure_with_the_first_reason(tmp_path, caplog):
+    loop, script, _, _ = make(tmp_path)
+    script.answers["/hosts/register"] = (400, {"error": "labels must be a list"})
+    with caplog.at_level(logging.WARNING, logger="vapula_runner"):
+        loop.step()
+    assert len(script.of("/hosts/register")) == 2 and script.of("/hosts/heartbeat") == []
+    assert any("labels must be a list" in line for line in caplog.messages)
+
+
+def test_a_controller_replaced_by_an_older_one_gets_its_heartbeats_without_slots(tmp_path, caplog):
+    loop, script, runs, clock = make(tmp_path)
+    runs.slots.listed = [{"key": "0123456789abcdef", "free": True}]
+    assert loop.step() == 5
+    assert script.of("/hosts/heartbeat")[-1]["slots"] == runs.slots.listed
+    older(script)                           # the host stays registered there: no 409, no new registration
+    with caplog.at_level(logging.WARNING, logger="vapula_runner"):
+        for _ in range(3):
+            clock.at += 5
+            assert loop.step() == 5         # no heartbeat is lost
+    beats = script.of("/hosts/heartbeat")
+    assert ["slots" in beat for beat in beats] == [True, True, False, False, False]
+    assert len(script.of("/hosts/register")) == 1
+    assert len([line for line in caplog.messages if "refused a heartbeat that lists warm slots" in line]) == 1
+
+
+def test_after_registering_again_the_slots_are_offered_again(tmp_path):
+    loop, script, runs, clock = make(tmp_path)
+    older(script)
+    loop.step()
+    script.answers["/hosts/register"] = (200, {"name": "testbox", "enabled": True, "heartbeat_seconds": 5})
+    script.answers["/hosts/heartbeat"] = lambda payload: (409, {"error": "register first"}) \
+        if "slots" not in payload else (200, {"stop": []})
+    clock.at += 5
+    assert loop.step() == 5                 # 409: registers again, this time with a controller that knows
+    assert script.of("/hosts/register")[-1]["warm_slots"] is True
+    assert "slots" in script.of("/hosts/heartbeat")[-1]
+
+
+def test_a_heartbeat_refused_with_and_without_slots_fails_and_slots_are_tried_again(tmp_path):
+    loop, script, _, clock = make(tmp_path)
+    loop.step()
+    script.answers["/hosts/heartbeat"] = (400, {"error": "pressure must be a number"})
+    clock.at += 5
+    loop.step()
+    assert ["slots" in beat for beat in script.of("/hosts/heartbeat")] == [True, True, False]
+    script.answers["/hosts/heartbeat"] = (200, {"stop": []})
+    clock.at += 60
+    loop.step()
+    assert "slots" in script.of("/hosts/heartbeat")[-1]

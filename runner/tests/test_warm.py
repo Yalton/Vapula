@@ -843,9 +843,15 @@ def test_a_docker_command_is_ended_with_its_process_group_as_soon_as_it_is_cance
     with pytest.raises(ex.Interrupted):
         ex._docker_call([sys.executable, str(script)], [str(tmp_path / "pids")], 100, cancelled)
     assert time.monotonic() - began < 30
+
+    def ended(pid: int) -> bool:
+        try:
+            return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z"
+        except OSError:
+            return True         # gone, also between two looks
+
     for pid in map(int, (tmp_path / "pids").read_text().split()):
-        assert wait_for(lambda: not os.path.exists(f"/proc/{pid}") or
-                        open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z")
+        assert wait_for(lambda: ended(pid))
     # Without a cancel it is as before: the answer, or the time limit.
     done = ex._docker_call([sys.executable, "-c"], ["print('ok')"], 30, threading.Event())
     assert (done.returncode, done.stdout) == (0, "ok\n")
@@ -966,3 +972,49 @@ def test_real_edit_made_during_a_run_is_seen_as_newer_than_what_that_run_built(r
     edited = member("in.txt", b"two\n", mtime=1_600_000_500)
     assert real_run(real, build, files=[edited], paths=("obj",))[0] == "rebuilt\ntwo\n"
     assert real_run(real, build, files=[edited], paths=("obj",))[0] == "up-to-date\ntwo\n"
+
+
+# --- what a heartbeat lists (vap-oq6f.45) -------------------------------------
+
+def test_the_slots_are_listed_for_the_heartbeat_by_key_with_whether_a_run_holds_them(bench):
+    assert bench.slots.reported() == []
+    bench.run(tree="t1")
+    bench.later(60)
+    lease, _ = bench.acquire(tree="t2")
+    key = {tree: warm.slot_key("alice", "fleet/demo", tree) for tree in ("t1", "t2")}
+    assert bench.volume("t2").endswith(key["t2"]) and len(key["t2"]) == 16
+    # The most lately used first; one a run holds is not free, and is free again once released.
+    assert bench.slots.reported() == [{"key": key["t2"], "free": False}, {"key": key["t1"], "free": True}]
+    bench.slots.release(lease, True)
+    assert bench.slots.reported() == [{"key": key["t2"], "free": True}, {"key": key["t1"], "free": True}]
+    bench.slots.release(bench.acquire(tree="t1")[0], False)     # a run that was cut off: the slot is deleted
+    assert bench.slots.reported() == [{"key": key["t2"], "free": True}]
+    assert bench.restart().reported() == [{"key": key["t2"], "free": True}]
+
+
+def test_the_list_never_waits_for_a_slot_that_is_being_made_and_never_asks_docker(bench):
+    lease, _ = bench.acquire(tree="t1")
+    calls = len(bench.docker.calls)
+    listed = bench.slots.reported()
+    with bench.slots._lock:                 # as while `acquire` waits for a helper container
+        answered = []
+        thread = threading.Thread(target=lambda: answered.append(bench.slots.reported()))
+        thread.start()
+        thread.join(5)
+        assert answered == [listed] == [[{"key": warm.slot_key("alice", "fleet/demo", "t1"), "free": False}]]
+    assert len(bench.docker.calls) == calls
+    listed[0]["free"] = True                # the caller's copy: the next list is not changed by it
+    assert bench.slots.reported()[0]["free"] is False
+    bench.slots.release(lease, True)
+
+
+def test_at_most_64_slots_are_listed_the_most_lately_used(tmp_path):
+    bench = Bench(tmp_path, max_slots=100)
+    for number in range(70):
+        bench.run(tree=f"t{number}")
+        bench.later(1)
+    listed = bench.slots.reported()
+    assert len(listed) == warm.MAX_REPORTED == 64
+    assert [entry["key"] for entry in listed] == [warm.slot_key("alice", "fleet/demo", f"t{number}")
+                                                  for number in range(69, 5, -1)]
+    assert all(set(entry) == {"key", "free"} and entry["free"] is True for entry in listed)

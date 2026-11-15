@@ -851,9 +851,13 @@ class _Router:
             answer = None
         return response.status, answer if isinstance(answer, dict) else {}
 
-    def pool(self):
-        """GET /pool: the hosts and the queue length, or RunError."""
-        status, answer = self.call("GET", "/pool")
+    def pool(self, warm=None):
+        """GET /pool: the hosts and the queue length, or RunError. With *warm* (the request's
+        warm object), each host also says whether it holds that tree's warm slot free."""
+        asked = ""
+        if warm:
+            asked = "?" + urllib.parse.urlencode({"repo": warm["repo"], "tree": warm["tree"]})
+        status, answer = self.call("GET", "/pool" + asked)
         if status != 200 or not isinstance(answer.get("hosts"), list):
             raise self._refused(status, answer, 0)
         return answer
@@ -966,12 +970,15 @@ class _Router:
         return reason if status == 200 and answer.get("state") == "failed" and isinstance(reason, str) else ""
 
 
-def would_choose(pool, cpus, requires, pin):
+def would_choose(pool, cpus, requires, pin, warm=False):
     """The host Vapula would give a run now, by its rules (docs/job-api.md), or None; for --dry-run.
 
     The memory limit of one run is not looked at: this client never names a memory. A run that
     requires an exclusive label takes a host with no run on it, and no run goes to a host that
-    holds an exclusive one."""
+    holds an exclusive one. With *warm* (the request has warm paths), a host whose runner does
+    not take warm requests is passed over while one that does could take the run, and a host
+    that holds this tree's slot free (`slot`, which the pool says when asked for the tree) is
+    preferred unless its CPU pressure is above the pool's `high_pressure`."""
     def number(host, key):
         value = host.get(key)
         return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
@@ -988,14 +995,31 @@ def would_choose(pool, cpus, requires, pin):
     def shared(host):
         return host.get("exclusive") is not True and not (whole and (number(host, "running") or 0) > 0)
 
-    fit = [host for host in pool.get("hosts", ()) if isinstance(host, dict) and isinstance(host.get("name"), str)
-           and host.get("enabled") and host.get("live") and isinstance(host.get("labels"), list)
-           and set(requires) <= {label for label in host["labels"] if isinstance(label, str)}
-           and (not pin or host["name"] == pin) and (number(host, "free_cores") or 0) >= math.ceil(cpus)
+    def takes(host):
+        # Whether it could take such a run at all, whatever it is doing now.
+        most = number(host, "max_run_cpus")
+        return (host.get("enabled") and host.get("live") and isinstance(host.get("labels"), list)
+                and set(requires) <= {label for label in host["labels"] if isinstance(label, str)}
+                and (not pin or host["name"] == pin) and (number(host, "cores") or 0) >= math.ceil(cpus)
+                and (most is None or cpus <= most))
+
+    able = [host for host in pool.get("hosts", ()) if isinstance(host, dict) and isinstance(host.get("name"), str)
+            and takes(host)]
+    if warm and any(host.get("warm_slots") is True for host in able):
+        able = [host for host in able if host.get("warm_slots") is True]
+    fit = [host for host in able if (number(host, "free_cores") or 0) >= math.ceil(cpus)
            and room(host) and shared(host)]
     if not fit:
         return None
-    return min(fit, key=lambda host: (float("inf") if number(host, "pressure") is None else number(host, "pressure"),
+    high = number(pool, "high_pressure")
+
+    def kept(host):
+        pressure = number(host, "pressure")
+        return (warm and host.get("slot") is True and host.get("warm_slots") is True
+                and (pressure is None or high is None or pressure <= high))
+
+    return min(fit, key=lambda host: (not kept(host),
+                                      float("inf") if number(host, "pressure") is None else number(host, "pressure"),
                                       -number(host, "free_cores"), host["name"]))
 
 
@@ -1464,13 +1488,15 @@ def run(args):
             if len(left_out) > 10:
                 _note(f"not in the snapshot: {len(left_out) - 10} more like these")
             if args.dry_run:
-                pool = router.pool()
-                host = would_choose(pool, request["cpus"], requires, args.host)
+                pool = router.pool(request.get("warm"))
+                host = would_choose(pool, request["cpus"], requires, args.host, "warm" in request)
                 queued = pool.get("queue") if isinstance(pool.get("queue"), int) else 0
                 if host is None:
                     print(f"host: none free now ({queued} queued)")
                 else:
-                    print(f"host: {_show(host['name'])} ({host.get('free_cores')} of {host.get('cores')} cores free)")
+                    slot = ", holds this tree's kept build directories" if host.get("slot") is True else ""
+                    print(f"host: {_show(host['name'])} ({host.get('free_cores')} of {host.get('cores')} "
+                          f"cores free{slot})")
                 print(f"image: {_show(described['image']) or '(the default image of the runner)'}")
                 print(f"snapshot: {size} bytes compressed, {members} members, {content} bytes of files")
                 print(f"directory: {_show(directory) or '.'}")

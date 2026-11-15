@@ -139,14 +139,27 @@ thread of its own, against the controller's `/api/v1/compute` routes
   was registered, as `max_cpus`, and the controller sent runs this runner
   then refused. The controller knows the runner by its token. A controller
   from before these fields refuses a registration that has them (400):
-  update the controller first.
+  update the controller first. It also registers `warm_slots: true`: that it
+  takes a request with `warm`. A controller from before that field refuses
+  it too (400); the registration is then sent once more without it, one
+  warning is logged, and the heartbeats leave `slots` out until the runner
+  registers again.
 - Every 5 seconds (the controller's answer to registering may say 1 to 15)
   it sends a heartbeat: the CPU pressure of the host (`some avg10` of
   `/proc/pressure/cpu`, or null where the kernel has none), the ids of
   its runs, and `disk`: `warm_bytes`, what its warm slots held when each was
   last measured (the sum of the runner's records; Docker is not asked), and
   `cache_bytes`, always 0 until cache volumes are measured. A run is listed
-  from its accepted upload until its result has been reported.
+  from its accepted upload until its result has been reported. It also
+  sends `slots`: the warm slots it holds, each `{"key", "free"}` with the 16
+  hex digits that end the slot's volume name and whether no run holds it;
+  the 64 most lately used when there are more. The controller's router
+  prefers this host for the next run of a tree whose slot is listed free
+  (`controller/docs/job-api.md`, "Warm slots in host choice"). The list
+  comes from the runner's records without asking Docker and without waiting
+  for a slot that is being made. A heartbeat refused with 400 is sent again
+  without `slots` at once (a controller replaced by an older one), so no
+  heartbeat is lost to it.
 - The heartbeat's answer lists runs to stop. Each is cancelled as
   `POST .../cancel` cancels it. An id the runner does not know, or of a run
   that has ended, is ignored.
@@ -730,8 +743,13 @@ run goes ahead cold and `warm.reason` says why. A slot that should have
 been deleted and could not be is never used as it is.
 
 **Runners from before this step** refuse a request with `warm` (400,
-unknown key). Bring every runner of a pool to this version before a
-repository adds `[warm]` to its file.
+unknown key). A runner registers that it takes such requests
+(`warm_slots`), and the controller's router does not give one to a runner
+that did not say so while another host that is heard from and could take
+the run did: the run waits for that host. In a pool where no runner says
+so, the run is still placed and refused; bring at least the runners a
+repository's labels select to this version before it adds `[warm]` to its
+file.
 
 ## What is and is not protected in transit
 

@@ -39,6 +39,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -222,7 +223,8 @@ class FakeRouter:
             def answer(self):
                 self.close_connection = True
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                route = re.fullmatch(r"/api/v1/compute/(runs|pool)(?:/([^/]+))?(/stop|/ticket)?", self.path)
+                route = re.fullmatch(r"/api/v1/compute/(runs|pool)(?:/([^/]+))?(/stop|/ticket)?",
+                                     self.path.partition("?")[0])
                 name = {("POST", "runs", False, None): "create", ("POST", "runs", True, "/stop"): "stop",
                         ("POST", "runs", True, "/ticket"): "ticket",
                         ("GET", "runs", True, None): "view", ("GET", "pool", False, None): "pool"}.get(
@@ -1196,6 +1198,51 @@ class RunTests(ClientCase):
         self.assertEqual(({request["name"] for request in runner.router.requests}, runner.connections), ({"pool"}, 0))
         runner.router.script["pool"] = answer_json(404, {"error": "not found"})
         self.assertEqual(self.run_cli("--requires", "python", "--dry-run", "--", "true").returncode, 69)
+
+    def test_dry_run_for_a_tree_with_warm_paths_follows_the_slot_as_vapula_does(self):
+        runner = self.fake()
+        self.write(".vapula/run.toml", '[warm]\npaths = ["obj"]\n')
+        box = {**runner.router.hosts[0], "warm_slots": True, "slot": False}
+        runner.router.pool_facts = {"high_pressure": 20.0}
+
+        def first_line(*arguments):
+            done = self.run_cli("--requires", "python", *arguments, "--dry-run", "--", "true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout.decode().splitlines()[0]
+
+        kept = ", holds this tree's kept build directories"
+        runner.router.hosts = [{**box, "name": "calm", "pressure": 0.1}, {**box, "name": "warm", "pressure": 9.0,
+                                                                         "slot": True}]
+        self.assertEqual(first_line(), f"host: warm (12 of 16 cores free{kept})")
+        # The pool was asked about this tree: the repository and the tree's name, as the request carries them.
+        asked = urllib.parse.parse_qs(urllib.parse.urlsplit(runner.router.requests[-1]["path"]).query)
+        self.assertEqual(set(asked), {"repo", "tree"})
+        self.assertRegex(asked["tree"][0], r"^[A-Za-z0-9._-]{1,64}$")
+        self.assertEqual(first_line("--host", "calm"), "host: calm (12 of 16 cores free)")
+        runner.router.hosts[1]["pressure"] = 20.5                   # high: the slot does not count
+        self.assertEqual(first_line(), "host: calm (12 of 16 cores free)")
+        runner.router.hosts[1].update(pressure=None)                # none reported: not known to be busy
+        self.assertEqual(first_line(), f"host: warm (12 of 16 cores free{kept})")
+        runner.router.hosts[1].update(pressure=9.0, free_cores=1)   # full: the run does not wait for it
+        self.assertEqual(first_line(), "host: calm (12 of 16 cores free)")
+        # A runner from before warm slots is passed over while another could take the run, even a full one.
+        runner.router.hosts = [{**box, "name": "older", "pressure": 0.0, "warm_slots": False},
+                               {**box, "name": "newer", "pressure": 9.0}]
+        self.assertEqual(first_line(), "host: newer (12 of 16 cores free)")
+        runner.router.hosts[1]["free_cores"] = 1
+        self.assertEqual(first_line(), "host: none free now (0 queued)")
+        runner.router.hosts[1]["live"] = False
+        self.assertEqual(first_line(), "host: older (12 of 16 cores free)")
+        # An older Vapula says nothing of slots: the choice is the one it always was.
+        runner.router.pool_facts = {}
+        runner.router.hosts = [{key: value for key, value in {**box, "name": name, "pressure": pressure}.items()
+                                if key not in ("warm_slots", "slot")} for name, pressure in (("a", 2.0), ("b", 1.0))]
+        self.assertEqual(first_line(), "host: b (12 of 16 cores free)")
+        self.assertEqual(runner.connections, 0)
+        # Without warm paths the pool is asked as before.
+        self.write(".vapula/run.toml", "")
+        first_line()
+        self.assertEqual(runner.router.requests[-1]["path"], "/api/v1/compute/pool")
 
     def test_detach_prints_the_run_id_and_returns(self):
         runner = self.fake()

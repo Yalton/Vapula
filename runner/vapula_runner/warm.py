@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import execute as ex
+from . import ticket
 
 log = logging.getLogger("vapula_runner")
 
@@ -81,6 +82,9 @@ CLOCK_TOLERANCE = 60.0              # how far the clock may move against the mon
 MAX_PRUNED = 16                     # volumes one pass deletes at most, whatever the reason
 MAX_PRUNE_FAILURES = 3              # removals that may fail in one pass before it is given up
 MAX_LISTED = 4096                   # volumes one pass looks at
+MAX_REPORTED = 64           # slots one heartbeat lists (the controller's limit): the most lately used
+KEY_LENGTH = 16             # hex digits of a slot's key, the end of its volume's name
+_KEY = re.compile(r"[0-9a-f]{%d}" % KEY_LENGTH)
 CANCELLED = "the run was cancelled while its slot was prepared"
 CLOCK_BEHIND = "this host's clock is earlier than the latest use of a slot"
 MAX_BYTES = 1 << 62                 # the most the heartbeat may report (the controller's limit)
@@ -146,11 +150,10 @@ def repo_slug(repo: str) -> str:
     return slug or "repo"
 
 
-def slot_key(client: str, repo: str, tree: str) -> str:
-    """What names one tree's slot: a hash over the client (from the ticket), the repository and
-    the tree's identity (both from the request). The controller computes the same for the
-    router's affinity; keep the two in step."""
-    return hashlib.sha256(json.dumps([client, repo, tree], separators=(",", ":")).encode()).hexdigest()[:16]
+# What names one tree's slot: a hash over the client (from the ticket), the repository and the
+# tree's identity (both from the request). It lives in ticket.py, the module the controller
+# carries a copy of, because the router computes the same key to prefer a host that holds it.
+slot_key = ticket.slot_key
 
 
 def volume_name(repo: str, key: str) -> str:
@@ -284,6 +287,7 @@ class Slots:
         self._steady: Optional[Tuple[float, float]] = None  # the clocks' difference, and since when it holds
         self._passing = threading.Lock()    # one pruning pass at a time
         self._total = 0                     # the slots' bytes as last summed; read without the lock
+        self._shown: List[dict] = []        # the slots as last listed for a heartbeat; likewise
         self._call = call or (lambda args, timeout: ex._docker_call(self.docker, args, timeout))
         # The same, ended early when the run's cancel event is set. A stand-in given as *call*
         # is not interrupted: tests that need that give a stand-in docker program instead.
@@ -337,8 +341,29 @@ class Slots:
                 self._lock.release()
         return self._total
 
+    def _list(self) -> List[dict]:
+        """The slots as a heartbeat lists them, the most lately used first, at most
+        MAX_REPORTED: {"key": the slot's key, "free": whether no run holds it}."""
+        slots = self._slots()
+        names = sorted(slots, key=self._last_used, reverse=True)[:MAX_REPORTED]
+        return [{"key": name[-KEY_LENGTH:], "free": name not in self._held} for name in names
+                if _KEY.fullmatch(name[-KEY_LENGTH:])]
+
+    def reported(self) -> List[dict]:
+        """The slots this runner holds, for the heartbeat: which trees would start warm here.
+        Like `total_bytes`, it never waits and never asks Docker. When the lock is taken (a
+        slot is being made, measured or removed) it is the list as of the last change to the
+        records, in which a slot that has been given to a run is already not free."""
+        if self._lock.acquire(blocking=False):
+            try:
+                self._shown = self._list()
+            finally:
+                self._lock.release()
+        return [dict(entry) for entry in self._shown]
+
     def _save(self) -> None:
         self._total = self._sum()
+        self._shown = self._list()
         try:
             self._write("state.json", {"version": 1, "slots": self._slots()})
         except OSError as error:
