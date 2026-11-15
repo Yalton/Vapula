@@ -1,0 +1,23 @@
+# The Vapula compute runner, as a systemd user unit of the account that runs it
+# (in the docker group, lingering). runner/install.sh renders this file: it puts
+# the interpreter it has checked into ExecStart and, for an install without the
+# fence (--no-fence), drops the ExecStartPre line. Do not copy it into place by
+# hand without doing the same.
+[Unit]
+Description=Vapula compute runner
+Documentation=file://%h/vapula-runner/README.md
+
+[Service]
+WorkingDirectory=%h/vapula-runner
+# The fence keeps run containers off private networks (install.sh root-install).
+# The root unit vapula-runner-fence.service makes this file once its rules are
+# in place; until then the runner does not start, and systemd tries again.
+ExecStartPre=/bin/sh -c 'test -e /run/vapula-runner/fence-vaprun0 || { echo "waiting for vapula-runner-fence.service: the fence for run containers is not in place" >&2; exit 1; }'
+ExecStart=@PYTHON@ -u -m vapula_runner --config %h/.config/vapula-runner/config.json
+Restart=on-failure
+RestartSec=5
+# A stop cancels every run and waits for its container and directory to go.
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

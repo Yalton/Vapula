@@ -16,9 +16,9 @@ the data port.
 | `vapula_runner/prune.py` | the pruner: deletes warm slots unused for two weeks, on a timer |
 | `vapula_runner/__main__.py` | the daemon |
 | `images/` | the run images |
+| `install.sh`, `systemd/vapula-runner.service` | the install on a pool host: the unit, the configuration, the fence for the run network, the data port; and the uninstall ("Installing on a pool host") |
 
-Not here yet: pruning of cache volumes and images, the install script and
-the firewall rule for the run network.
+Not here yet: pruning of cache volumes and images.
 
 Tickets are signed by the controller, which holds each runner's secret
 (`compute.runners`). A client machine holds a job API token and no runner's
@@ -36,6 +36,13 @@ secret: `vapula run` asks the controller for a host and is given a ticket.
   directories deep has its outputs reported as not packed (never a crash),
   and its directory is emptied by the clean-up helper container instead of
   by the daemon.
+  **Debian 12's `/usr/bin/python3` is 3.11.2 and cannot run it**: the daemon
+  exits at import with "the runner needs tarfile extraction filters". Such
+  a host needs another interpreter and no other change to the system:
+  `uv python install 3.12`, then start the runner with the path
+  `uv python find 3.12` prints. `./install.sh check-python` says whether an
+  interpreter will do, and `install.sh install` checks before it enables
+  the unit and finds the uv one by itself.
 
 ## Running it
 
@@ -48,6 +55,198 @@ user that owns the work root and may use Docker. It logs to standard error.
 On SIGTERM or SIGINT it stops listening, cancels every run and waits for
 each to remove its container and directory; then, if it has a controller,
 it reports those runs' results for at most 5 seconds, and exits.
+
+`python3` here must be 3.12 or later, or 3.11.4, 3.10.12, 3.9.17 or a later
+patch release of those ("Requirements" has the route for a host whose
+system Python is older).
+
+The data port must be reachable from every machine that runs `vapula run`,
+and from nowhere else if you can help it. A host firewall that drops it
+(ufw, when active, does) shows as `vapula run` exiting 69 with `cannot
+reach runner NAME ... timed out` and a hint about the firewall, while the
+runner itself answers on the host. Check from a client machine, where any
+HTTP status is an answer and a timeout is a firewall:
+
+```sh
+curl -sS -m 5 -o /dev/null -w '%{http_code}\n' http://<HOST'S LAN ADDRESS>:8787/
+```
+
+On a pool host, do not start it by hand: use the install below, which also
+puts the fence around the run containers' network.
+
+## Installing on a pool host
+
+Experimental, like the rest of compute offload. `install.sh` installs the
+runner as **one systemd user unit** of an ordinary account that is in the
+`docker` group, and removes it again without a trace. Every command takes
+`--dry-run`, which prints what it would do and changes nothing;
+`./install.sh --help` lists the options.
+
+Why a user unit and not a system unit: the daemon needs Docker and nothing
+of root, so its code, configuration, work root and unit all live in one
+account's home, an interpreter installed by `uv` for that account is used
+where it is, and installing, upgrading and removing the runner need no
+root at all. It is also how every other Vapula service runs. The cost is
+that the account must linger (or the runner stops at logout), which is one
+of the root steps. What does need root is kept apart in three commands the
+owner runs himself with `sudo`: `root-install`, `root-check`,
+`root-uninstall`.
+
+| What | Where |
+|---|---|
+| code | `~/vapula-runner/` (this directory without `tests/`) |
+| configuration, mode 600 | `~/.config/vapula-runner/config.json` |
+| work root | `~/.local/share/vapula-runner/work/` |
+| unit | `~/.config/systemd/user/vapula-runner.service` |
+| run network | the Docker network `vapula-run`, bridge `vaprun0`, labelled `vapula.runner=1` |
+| root's side | `/etc/vapula-runner/fence.conf`, `/usr/local/lib/vapula-runner/install.sh` (root's own copy of the script), `/etc/systemd/system/vapula-runner-fence.service`, `/run/vapula-runner/` |
+
+### 1. As the runner's account
+
+Build or pull the run images first (`images/README.md`; `--build-images`
+builds each `--image` named `NAME:local` from `images/NAME`). The secrets
+are the two that `python3 -m vapula.apitoken --runner NAME` printed on the
+controller. They are read from a file (mode 600) or from standard input,
+as `ticket_secret=...` and `runner_token=...` lines or as that command's
+output unchanged; they are never taken from the command line or the
+environment, and never printed, also not by `--dry-run`.
+
+```sh
+./install.sh install \
+    --host <THIS HOST'S LAN ADDRESS> --port 8787 \
+    --image run-python:local --image run-dotnet8:local --default-image run-python:local \
+    --label linux --label python --label dotnet8 \
+    --controller-url http://<CONTROLLER'S LAN ADDRESS>:8800 \
+    --set max_runs=1 --set max_cpus=4 --set pool_cpus=4 \
+    --secrets-file ~/runner-secrets        # or --secrets-stdin; delete the file afterwards
+```
+
+`--set KEY=VALUE` takes any other key of the configuration file, the value
+as JSON. In order, the command: finds an interpreter that can run the
+runner (`python3`, else `uv python find 3.12`, or `--python PATH`) and
+stops with the reason if there is none; copies the code; writes the
+configuration after checking it with the runner's own rules; makes the
+work root and the run network; renders the unit with that interpreter;
+enables and starts it. Nothing is enabled when the interpreter or the
+configuration is refused.
+
+Run again without a `--secrets` option it replaces the code and the unit
+and keeps the configuration (an upgrade). `--secrets-from-config` rewrites
+the configuration from the options, keeping the secrets it has: that is
+how a host that was set up by hand is moved onto the run network.
+
+### 2. As root: the fence, the data port, lingering
+
+```sh
+sudo ./install.sh root-install --user <ACCOUNT> --port 8787 \
+    --allow-from 192.168.1.0/24 \
+    --allow 192.168.1.30:3142          # only if runs need a package cache or registry on the home network
+sudo /usr/local/lib/vapula-runner/install.sh root-check
+```
+
+**The fence** (`docs/compute-offload.md`, "Network"). Runs with network
+access are attached to `vapula-run` (`docker_network` in the
+configuration), never to Docker's default bridge. For packets that come in
+from its bridge `vaprun0`, two iptables chains decide:
+
+- `VAPULA-RUN-FWD`, jumped to from Docker's `DOCKER-USER` chain (packets to
+  another machine): each `--allow ADDRESS:PORT` returns (one address or
+  range, one TCP port), each allowed name server returns for port 53, then
+  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and
+  `169.254.0.0/16` are rejected. Everything else, the internet, goes on to
+  Docker's own rules untouched.
+- `VAPULA-RUN-IN`, jumped to from `INPUT` (packets to this host itself, on
+  any of its addresses): the same allowances, then everything is rejected.
+  A run cannot reach the runner's own data port, the controller if it is
+  on this host, or anything else that listens here.
+
+The network is made with traffic between containers switched off, so two
+runs do not see each other, and without IPv6, which the fence does not
+cover. Runs with `network = "none"` and the runner's helper containers have
+no network at all.
+
+Names must still resolve. Docker's resolver asks the host's name servers
+from inside the container's network when they are not on the loopback, and
+at home that is usually the router. `--allow-dns auto` (the default)
+therefore allows port 53, and nothing else, to each private name server in
+the file Docker reads (`/etc/resolv.conf`, or systemd-resolved's
+`/run/systemd/resolve/resolv.conf`), and says which. `--allow-dns none`
+allows none, and `--allow-dns A,B` names them. The addresses are fixed at
+`root-install`: run it again if the name servers change.
+
+**Lasting.** iptables rules do not survive a reboot. `root-install` writes
+the settings to `/etc/vapula-runner/fence.conf`, copies the script to
+`/usr/local/lib/vapula-runner/` (owned by root, so that root never runs a
+file the runner's account can write) and enables
+`vapula-runner-fence.service`, which applies them at boot and each time
+Docker starts or restarts. The chains are replaced in one step
+(`iptables-restore --noflush`), so applying again never leaves a moment
+without them. Once they are in place the unit makes
+`/run/vapula-runner/fence-vaprun0`, and **the runner's unit does not start
+until that file is there** (`ExecStartPre`; systemd tries again every 5
+seconds). After a reboot the runner therefore waits for the fence, and a
+host where it cannot be applied (no iptables, or a Docker that does not
+filter with iptables and so has no `DOCKER-USER` chain) runs no runner
+rather than an unfenced one. Something that flushes the firewall afterwards
+(`iptables -F`, a firewalld reload) removes the fence without the runner
+noticing: `root-check` shows it, and `sudo systemctl restart
+vapula-runner-fence` puts it back.
+
+`install --no-fence` and `root-install --no-fence` leave all of this out:
+runs then stay on Docker's default bridge and can reach the home network.
+For a host where the fence cannot be had, and only with repositories you
+trust.
+
+**The data port.** When ufw is active it drops the data port, so
+`root-install` adds `ufw allow from RANGE to any port PORT proto tcp` for
+each `--allow-from`, and refuses to go on without one (`--no-data-port-rule`
+if you keep that rule yourself). Name the machines that may run code on the
+pool: the workstations, the controller, the worker network. When ufw is
+absent or inactive nothing is added and the command prints the equivalent
+rule for firewalld, nftables and iptables. ufw filters what comes in to the
+host; it does not touch the fence, and the fence does not touch it.
+
+**Lingering.** `loginctl enable-linger ACCOUNT`, so the unit starts at boot
+and outlives the account's sessions.
+
+### 3. Check
+
+```sh
+systemctl --user status vapula-runner        # active (running)
+journalctl --user -u vapula-runner -n 20     # "listening on ...", "registering as a pool host"
+sudo /usr/local/lib/vapula-runner/install.sh root-check
+```
+
+Then from a client, with `ADDRESS` something on the home network such as
+the controller: a run lands on the host, the home network is closed to it,
+and the internet is open.
+
+```sh
+vapula run --host NAME -- true
+vapula run --host NAME -- python3 -c "import urllib.request as u; u.urlopen('http://ADDRESS:8800/', timeout=5)"   # must fail
+vapula run --host NAME -- python3 -c "import urllib.request as u; print(u.urlopen('https://pypi.org/simple/', timeout=20).status)"   # 200
+```
+
+### Removing it
+
+```sh
+~/vapula-runner/install.sh uninstall                          # as the runner's account, first
+sudo /usr/local/lib/vapula-runner/install.sh root-uninstall   # then the owner
+./install.sh check-clean                                      # from the repository: exit 0 when nothing is left
+```
+
+`uninstall` stops and removes the unit (a clean stop cancels the runs),
+then removes every container and volume labelled `vapula.runner=1`, the run
+network, the images the configuration allowed (`--keep-images` leaves
+them), the work root, the configuration and the code. It removes the
+labelled containers and volumes of every runner on the host, so it is not
+for a host that holds two. `root-uninstall` removes the fence, its unit and
+files, and the ufw rules `root-install` added; it refuses while the
+runner's unit is still installed, because a runner without the fence is
+the one state this must not leave. Lingering is left as it was found or
+set. `check-clean` lists what is left and is the answer to "is this host
+clean": files, labelled containers and volumes, the run network. Images
+carry no label, so look at `docker image ls` once.
 
 ## Configuration file
 
@@ -84,7 +283,7 @@ are open to change once step 1 has been measured.
 | Key | Default | Meaning |
 |---|---|---|
 | `default_image` | none | Used when a request names no image; must be in `images`. |
-| `docker_network` | `bridge` | The Docker network a run with network access is attached to. `host` is refused. The firewall rule of the spec's "Network" section belongs to this network and is not installed by this step. |
+| `docker_network` | `bridge` | The Docker network a run with network access is attached to. `host` is refused. `install.sh` sets it to `vapula-run`, the network its fence covers ("Installing on a pool host"); on the default `bridge` nothing keeps a run off the home network. |
 | `max_runs` | 2 | Runs at once, counted from the accepted upload until the run's directory is gone. Registered with the controller, which sends no run to a host that has this many. |
 | `max_connections` | 32 | Connections at once; one more is closed at once. Must be above `max_runs`. |
 | `max_connections_per_address` | 8 (mine) | Connections at once from one source address; one more is closed at once. At most `max_connections`. Machines behind one address translation share it. |
@@ -212,14 +411,19 @@ letters, digits and `-`).
    }
    ```
 
-3. On the host, the runner's configuration file (mode 600), then start the
-   daemon:
+3. On the host, install the runner with `install.sh` ("Installing on a
+   pool host"): the host needs Docker and a Python of 3.12 or later, or
+   3.11.4, 3.10.12, 3.9.17 or a later patch release (on Debian 12, whose
+   3.11.2 is too old, `uv python install 3.12` first). It writes the
+   runner's configuration file (mode 600), which then looks like this,
+   and starts the daemon:
 
    ```json
    {
      "host": "<THIS HOST'S LAN ADDRESS>",
      "port": 8787,
-     "work_root": "/var/lib/vapula-runner",
+     "work_root": "/home/<ACCOUNT>/.local/share/vapula-runner/work",
+     "docker_network": "vapula-run",
      "ticket_secret": "<THIS HOST'S TICKET SECRET, AS IN compute.runners>",
      "images": ["<REGISTRY>/run-python:latest"],
      "default_image": "<REGISTRY>/run-python:latest",
@@ -234,8 +438,9 @@ The controller counts cores: without `pool_cpus`, `max_cpus` is both the
 most one run may ask for and the number of cores the host gives to the pool.
 `vapula run` asks for 4 when nothing says otherwise, and a request above a
 host's `max_cpus` is not sent to it. The data
-port must be reachable from the client machines, and the controller from the
-host. A client needs a job API token with `may_run_compute`
+port must be reachable from the client machines (a host firewall such as
+ufw must allow it: `root-install --allow-from`, and "Running it" has the
+check), and the controller from the host. A client needs a job API token with `may_run_compute`
 (`python3 -m vapula.apitoken NAME --may-run-compute`), in `VAPULA_TOKEN` or
 `~/.config/vapula/token`, and `VAPULA_URL` if the controller is not at the
 default address; that is all of its configuration.
@@ -957,7 +1162,12 @@ not swept: look once after the upgrade, with no run under way, with
 cd runner && python -m pytest tests -q -p no:cacheprovider
 ```
 
-The unit tests use a stand-in `docker` and listen on 127.0.0.1 only. The
+The unit tests use a stand-in `docker` and listen on 127.0.0.1 only.
+`tests/test_install.py` is `install.sh`: it runs the script with a
+temporary home and stand-ins for docker, systemctl, loginctl, ufw and
+iptables, and the root steps only with `--dry-run`. Whether the fence
+holds on a real host is not something a test here can say; "Installing on
+a pool host", step 3, is that check. The
 tests named `test_real_*` start containers from `run-python:local` (or
 `$RUNNER_TEST_IMAGE`) and skip when that image is not present.
 `tests/test_control.py` is the control loop, against a scripted controller

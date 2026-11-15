@@ -28,6 +28,7 @@ start at boot without a login), plus Docker containers.
 | Web search | Compose project `fleet-search`: mcp-searxng in front of your SearXNG (`FLEET_SEARXNG_URL`), MCP at `172.17.0.1:8791/mcp`; optional |
 | Gitea catalog | `fleet-catalog.service`, read-only Gitea search for workers at `172.17.0.1:8792` |
 | Shared Beads server | `beads-dolt.service` and `beads-backup.timer`; optional ([beads.md](beads.md#shared-server)) |
+| Compute pool | experimental and off by default: the runner on each pool host, user unit `vapula-runner` there ([Compute pool](#compute-pool-experimental)) |
 | Local model | your OpenAI-compatible server (`FLEET_OPENCODE_BASE_URL`), not installed by Vapula |
 | Model proxy | whatever listens at `FLEET_BROKER_UPSTREAM` (default `172.17.0.1:8787`) for frontier traffic, not installed by Vapula |
 
@@ -1002,6 +1003,185 @@ lost piece.
 - A restart keeps merged pieces. Fleet workers keep running and are watched
   again, but OpenCode workers are interrupted: their pieces restart, and an
   interrupted lead run is run again.
+
+## Compute pool (experimental)
+
+**This whole section is experimental.** Compute offload is off by default,
+its interfaces may change, and nothing else in Vapula depends on it. It lets
+a client run a command (`vapula run -- COMMAND`) on an idle machine of a
+pool instead of on its own. Design: [compute-offload.md](compute-offload.md).
+The runner's install, configuration and wire protocol:
+[runner/README.md](../runner/README.md). The controller's side:
+`controller/docs/job-api.md`, "Compute offload".
+
+A pool host runs one thing, the runner, as a systemd user unit of an
+ordinary account in the `docker` group. In this section `NAME` is the
+host's name in the pool, and commands under "on the host" run there as
+that account.
+
+### Turning it on
+
+In the controller's `config.json` (`~/.config/vapula/config.json` on
+`$HOST`), then `systemctl --user restart vapula`:
+
+```json
+"compute": {
+  "enabled": true,
+  "images": ["run-python:local", "run-dotnet8:local"],
+  "exclusive_labels": [],
+  "runners": []
+}
+```
+
+`images` is the allowlist a run request's image must be on; each runner
+keeps its own as well. `runners` is written by the next step, not by hand.
+While `enabled` is false every compute route answers as an unknown one and
+no runner token is accepted. A client that may use the pool needs the
+scope: `python3 -m vapula.apitoken CLIENT --may-run-compute`.
+
+### Minting a runner token
+
+On `$HOST`, in `~/agent-fleet/controller`:
+
+```sh
+python3 -m vapula.apitoken --runner NAME      # prints the ticket secret and the runner token, once
+systemctl --user restart vapula
+```
+
+It writes the host's entry into `compute.runners`. Run again it replaces
+both values, and the host then needs the new pair. `--runner NAME --revoke`
+removes the host. Carry the two values to the host in a file only its
+account can read (`chmod 600`), or pipe the command's output straight into
+the install's `--secrets-stdin`; do not put them on a command line.
+
+### Adding a host
+
+The host needs Docker and a Python that is 3.12 or later, or 3.11.4,
+3.10.12, 3.9.17 or a later patch release of those. Debian 12's Python
+3.11.2 is too old: `uv python install 3.12` for the runner's account, and
+the install finds it. Copy `runner/` to the host, then, in it:
+
+```sh
+# on the host, as the runner's account
+./install.sh install --build-images \
+    --host <THE HOST'S LAN ADDRESS> --port 8787 \
+    --image run-python:local --image run-dotnet8:local --default-image run-python:local \
+    --label linux --label python --label dotnet8 \
+    --controller-url http://<THE CONTROLLER'S LAN ADDRESS>:8800 \
+    --set max_runs=1 --set max_cpus=4 --set pool_cpus=4 \
+    --secrets-file ~/runner-secrets && rm ~/runner-secrets
+
+# on the host, as root (the only steps that need it)
+sudo ./install.sh root-install --user <THE ACCOUNT> --port 8787 --allow-from <CLIENTS' RANGE, such as 192.168.1.0/24>
+sudo /usr/local/lib/vapula-runner/install.sh root-check
+```
+
+Add `--dry-run` to either to see what it would do first. The root step puts
+a fence around the run containers' network (they reach the internet, and
+nothing on a private address except a package cache or registry named with
+`--allow ADDRESS:PORT` and the host's name servers on port 53), opens the
+data port in ufw when ufw is active, and turns on lingering. The runner
+does not start until the fence is in place. What each step does, and where
+everything is put: `runner/README.md`, "Installing on a pool host".
+
+Check that it worked:
+
+```sh
+systemctl --user status vapula-runner; journalctl --user -u vapula-runner -n 20      # on the host
+curl -sS -m 5 -o /dev/null -w '%{http_code}\n' http://<THE HOST'S LAN ADDRESS>:8787/   # on a client: any status; a timeout is the host's firewall
+vapula run --dry-run --host NAME -- true      # on a client: the pool lists the host and would choose it
+vapula run --host NAME -- true                # exits 0
+```
+
+The data port must be reachable from every machine that runs `vapula run`
+(workstations, the controller, the worker network) and should be from
+nowhere else. `vapula run` exiting 69 with `cannot reach runner NAME ...
+timed out` while the runner is active on the host is a host firewall
+dropping the port: run `root-install` again with the right `--allow-from`,
+or add the rule to the firewall you use.
+
+Then check the fence, once per host, with `ADDRESS` any machine of the home
+network (the controller will do):
+
+```sh
+vapula run --host NAME -- python3 -c "import urllib.request as u; u.urlopen('http://ADDRESS:8800/', timeout=5)"                     # must fail
+vapula run --host NAME -- python3 -c "import urllib.request as u; print(u.urlopen('https://pypi.org/simple/', timeout=20).status)"   # 200
+```
+
+### Labels and exclusive labels
+
+A host's `labels` (the install's `--label`) say what it offers, and a run
+goes only to a host that has every label it requires (`vapula run
+--requires`, or `requires` in the repository's `.vapula/run.toml`). To
+change them, run the install again with the new set and
+`--secrets-from-config`.
+
+`compute.exclusive_labels` on the controller names labels that take a whole
+host, such as `gpu`: a run that requires one is given only a host with no
+run on it, and that host is given nothing else until it ends. Runs that do
+not require the label may still use the host when no exclusive run is
+there. The list is read at each host choice, after the restart that loads
+the changed `config.json`.
+
+### Budgets
+
+- **Per client**, on the controller: `python3 -m vapula.apitoken CLIENT
+  --max-compute-runs N --max-compute-cores N --max-compute-runs-per-hour N`
+  (defaults 2, 8 and 60).
+- **Per host**, in the runner's configuration (`--set`): `max_runs` (runs
+  at once), `max_cpus` (the most one run may ask for), `pool_cpus` (cores
+  the host gives the pool over all its runs), `default_memory` and
+  `max_memory`, `max_timeout`.
+- **Disk**, per host: `warm_max_slots` (kept build directories per
+  repository, default 3), `warm_max_slot_bytes` (5 GB each) and
+  `warm_budget_bytes` (40 GB together). Over a bound, the least recently
+  used free slot is deleted. The defaults are guesses, not measurements.
+
+`GET /api/v1/compute/pool` (what `vapula run --dry-run` reads) shows each
+host's cores, free cores, running runs and warm disk use.
+
+### Pruning
+
+The runner prunes by itself: warm slots unused for 14 days
+(`prune_unused_seconds`) every hour (`prune_interval`), and at once when a
+run starts with less than 10 GB free (`prune_min_free_bytes`). Containers
+and run directories a crash left are removed when the runner starts and
+every five minutes. Not built yet: pruning of cache volumes (`vrun-cache-*`)
+and of images, and `vapula pool prune`. Until then, to empty a host's warm
+slots and caches by hand, with no run under way:
+
+```sh
+# on the host
+systemctl --user stop vapula-runner
+docker volume ls -q --filter label=vapula.runner=1 | xargs -r docker volume rm
+rm -rf ~/.local/share/vapula-runner/work/warm
+systemctl --user start vapula-runner
+```
+
+### Checking that a host is clean
+
+Between runs a host holds only what the list below shows. With no run
+under way:
+
+```sh
+# on the host
+docker ps -a --filter label=vapula.runner=1              # nothing
+ls ~/.local/share/vapula-runner/work                     # outputs  started.log  warm: no vrun-* directory
+docker volume ls --filter label=vapula.runner=1          # only vrun-warm-* and vrun-cache-* volumes
+```
+
+To take a host out of the pool and leave nothing of the runner on it:
+
+```sh
+~/vapula-runner/install.sh uninstall                          # on the host, as the runner's account
+sudo /usr/local/lib/vapula-runner/install.sh root-uninstall   # on the host, as root
+runner/install.sh check-clean                                 # from a copy of the repository: exit 0, "Nothing of the runner is left"
+python3 -m vapula.apitoken --runner NAME --revoke             # on $HOST, then restart vapula
+```
+
+`check-clean` lists any file, labelled container or volume, or run network
+that remains. Images carry no label; `uninstall` removes the ones the
+runner's configuration allowed, and `docker image ls` shows the rest.
 
 ## Live-check sandbox (Sysbox)
 
