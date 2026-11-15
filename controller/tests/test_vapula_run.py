@@ -1263,6 +1263,68 @@ class RunTests(ClientCase):
         self.assertEqual(first_line(), "host: a" + free)
         self.assertEqual(runner.connections, 0)
 
+    def test_dry_run_passes_over_a_host_whose_cores_other_work_is_using_and_says_why(self):
+        """vap-oq6f.58: next to no CPU pressure on mlbox, and ten of its twelve cores in use."""
+        runner = self.fake()
+        box = {**runner.router.hosts[0], "busy": False, "busy_reason": "", "high_pressure": 20.0,
+               "over_pressure": False, "running": 0}
+        runner.router.pool_facts = {"high_pressure": 20.0, "idle_slack": 0.5}
+
+        def lines(*arguments):
+            done = self.run_cli("--requires", "python", *arguments, "--dry-run", "--", "true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            said = done.stdout.decode().splitlines()
+            return said[:[line.startswith("image: ") for line in said].index(True)]
+
+        mlbox = {**box, "name": "mlbox", "cores": 12, "free_cores": 12, "pressure": 0.45, "host_cores": 12,
+                 "cores_in_use_elsewhere": 9.6, "idle_cores": 2.4}
+        mediahost = {**box, "name": "mediahost", "pressure": 3.0, "host_cores": 16, "cores_in_use_elsewhere": 0.2,
+                    "idle_cores": 11.8}
+        why = "passed over: mlbox (9.6 of 12 cores are in use by other work, 2.4 idle)"
+        runner.router.hosts = [mlbox, mediahost]
+        self.assertEqual(lines("--cpus", "4"), ["host: mediahost (12 of 16 cores free, 11.8 of 16 idle)", why])
+        self.assertEqual(lines("--cpus", "4", "--host", "mlbox"), ["host: none free now (0 queued)", why])    # a pin obeys it
+        self.assertEqual(lines("--cpus", "2", "--host", "mlbox"), ["host: mlbox (12 of 12 cores free, 2.4 of 12 idle)"])
+        # A host that fits and is only ranked lower was not passed over, and is not listed.
+        self.assertEqual(lines("--cpus", "2"), ["host: mlbox (12 of 12 cores free, 2.4 of 12 idle)"])
+        # Vapula leaves half a core of slack, and says how much: the client compares with that.
+        runner.router.hosts = [{**mlbox, "cores_in_use_elsewhere": 8.5, "idle_cores": 3.5}]
+        self.assertEqual(lines("--cpus", "4")[0], "host: mlbox (12 of 12 cores free, 3.5 of 12 idle)")
+        runner.router.hosts = [{**mlbox, "cores_in_use_elsewhere": 8.6, "idle_cores": 3.4}]
+        self.assertEqual(lines("--cpus", "4"), ["host: none free now (0 queued)",
+                                                "passed over: mlbox (8.6 of 12 cores are in use by other work, 3.4 idle)"])
+        # With pool runs on the host, those are part of why nothing is idle.
+        runner.router.hosts = [{**mlbox, "free_cores": 8, "running": 1, "cores_in_use_elsewhere": 6.0, "idle_cores": 2.0}]
+        self.assertEqual(lines("--cpus", "4")[1], "passed over: mlbox (6 of 12 cores are in use by other work and "
+                                                  "4 by pool runs, 2 idle)")
+        # A runner that does not say (an older one) has every core idle, and an older Vapula says nothing at all.
+        runner.router.hosts = [{**mlbox, "host_cores": None, "cores_in_use_elsewhere": None, "idle_cores": None},
+                               mediahost]
+        self.assertEqual(lines("--cpus", "4"), ["host: mlbox (12 of 12 cores free)"])
+        runner.router.pool_facts = {}
+        runner.router.hosts = [{key: value for key, value in mlbox.items()
+                                if key not in ("host_cores", "cores_in_use_elsewhere", "idle_cores")}]
+        self.assertEqual(lines("--cpus", "4"), ["host: mlbox (12 of 12 cores free)"])
+        # The other reasons a host is given nothing now are said the same way.
+        runner.router.pool_facts = {"high_pressure": 20.0, "idle_slack": 0.5}
+        runner.router.hosts = [
+            {**box, "name": "a-locked", "busy": True, "busy_reason": "another process holds the lock file /x"},
+            {**box, "name": "b-loaded", "pressure": 25.0, "over_pressure": True},
+            {**box, "name": "c-full", "free_cores": 2},
+            {**box, "name": "d-off", "enabled": False, "disabled_reason": "benchmark week"},
+            {**box, "name": "e-stale", "live": False},
+            {**box, "name": "f-limit", "running": 2, "max_runs": 2},
+            {**box, "name": "g-other", "labels": ["dotnet8"]}]         # could never take it: not listed
+        self.assertEqual(lines("--cpus", "4"), [
+            "host: none free now (0 queued)",
+            "passed over: a-locked (busy with other work: another process holds the lock file /x)",
+            "passed over: b-loaded (CPU pressure 25 is above 20)",
+            "passed over: c-full (2 of 16 pool cores free)",
+            "passed over: d-off (disabled: benchmark week)",
+            "passed over: e-stale (no heartbeat lately)",
+            "passed over: f-limit (it has 2 runs, as many as it takes)"])
+        self.assertEqual(runner.connections, 0)
+
     def test_dry_run_prints_the_host_vapula_would_choose_the_image_and_size_and_runs_nothing(self):
         runner = self.fake()
         self.write("untracked.txt", "x" * 5000)

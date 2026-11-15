@@ -111,6 +111,10 @@ class EndToEnd(ClientCase):
         # own: a host above the router's threshold is given no run, and the machine the tests run
         # on may well be above it.
         pressure = changes.pop("pressure", 0.0)
+        # The cores in use by other work, as cores.Elsewhere.sample gives them: (the host's cores,
+        # how many are in use), or a function that gives that. Never this machine's own either:
+        # by default the runner says nothing of them, which the router reads as every core idle.
+        cores = changes.pop("cores", None)
         values.update(changes)
         settings = runner_server.Config(**values)
         port = runner_server.DataServer(settings, docker=docker)
@@ -118,7 +122,8 @@ class EndToEnd(ClientCase):
         thread.start()
         loop = runner_control.Control(settings, port.service, runner_control.data_url(port.server_address),
                                       heartbeat=0.2,
-                                      pressure=pressure if callable(pressure) else lambda: pressure)
+                                      pressure=pressure if callable(pressure) else lambda: pressure,
+                                      cores=cores if callable(cores) else lambda: cores)
         loop.start()
 
         def stop():
@@ -353,7 +358,7 @@ class EndToEnd(ClientCase):
         self.assertIn("testbox is disabled (benchmark week)", admin("disable", "testbox", "--reason", "benchmark week"))
         host = self.pool()["testbox"]
         self.assertEqual((host["enabled"], host["disabled_reason"], host["live"]), (False, "benchmark week", True))
-        self.assertRegex(admin("list"), r"testbox +disabled +0 +0 +benchmark week")
+        self.assertRegex(admin("list"), r"testbox +disabled +0 +0 +- +benchmark week")
         done = self.run_cli("--requires", "python", "--", "true")
         self.assertEqual((done.returncode, done.stderr), (0, b""))
         self.assertEqual((len(port.service._records), len(other.service._records)), (0, 1))
@@ -388,6 +393,49 @@ class EndToEnd(ClientCase):
         # Named outright, the loaded host takes the run: that is how one is looked into.
         done = self.run_cli("--requires", "python", "--host", "testbox", "--", "true")
         self.assertEqual((done.returncode, len(ports["testbox"].service._records)), (0, 1), done.stderr)
+
+    def test_a_run_waits_while_other_work_uses_the_cores_of_every_host(self):
+        """vap-oq6f.58: neither host is full or short of CPU by its pressure; their cores are in
+        use by work the runner did not start, and the run starts on top of neither."""
+        docker = self.fake_docker("exit:0")
+        said = {"testbox": (12, 9.6), "otherbox": (16, 14.0)}
+        ports = {name: self.start_runner(docker, name, pressure=0.45, cores=lambda name=name: said[name])[0]
+                 for name in RUNNERS}
+        self.until(lambda: all(host["idle_cores"] is not None for host in self.pool().values()),
+                   "both hosts saying how many cores are idle")
+        pool = self.pool()
+        self.assertEqual({name: (host["host_cores"], host["cores_in_use_elsewhere"], host["idle_cores"],
+                                 host["over_pressure"]) for name, host in pool.items()},
+                         {"testbox": (12, 9.6, 2.4, False), "otherbox": (16, 14.0, 2.0, False)})
+        done = self.run_cli("--requires", "python", "--cpus", "3", "--wait", "2", "--", "true")
+        self.assertEqual(done.returncode, 75, done.stderr)
+        self.assertIn(b"vapula run: no host free within 2 seconds\n", done.stderr)
+        self.assertEqual([len(port.service._records) for port in ports.values()], [0, 0])
+        dry = self.run_cli("--requires", "python", "--cpus", "3", "--dry-run", "--", "true")
+        self.assertEqual(dry.stdout.decode().splitlines()[:3], [
+            "host: none free now (0 queued)",
+            "passed over: otherbox (14 of 16 cores are in use by other work, 2 idle)",
+            "passed over: testbox (9.6 of 12 cores are in use by other work, 2.4 idle)"])
+        # Named outright the host is still not disturbed: a pin obeys this, unlike the pressure threshold.
+        done = self.run_cli("--requires", "python", "--cpus", "3", "--host", "testbox", "--wait", "1", "--", "true")
+        self.assertEqual((done.returncode, len(ports["testbox"].service._records)), (75, 0), done.stderr)
+        # A run that fits in what is idle goes to the host with room for it.
+        done = self.run_cli("--requires", "python", "--cpus", "2", "--host", "testbox", "--", "true")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        # The other work on otherbox ends: the run goes there, and never to the host still in use.
+        said["otherbox"] = (16, 0.2)
+        self.until(lambda: self.pool()["otherbox"]["idle_cores"] > 10, "otherbox reading as idle")
+        done = self.run_cli("--requires", "python", "--cpus", "3", "--", "true")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual({name: len(port.service._records) for name, port in ports.items()},
+                         {"testbox": 1, "otherbox": 1})
+        self.until(lambda: not self.pool()["testbox"]["running"], "the run on testbox to be reported as ended")
+        settings = self.tmp / "config.json"
+        settings.write_text(json.dumps({"compute": {"enabled": True, "runners": [{"name": name} for name in RUNNERS]}}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            compute_admin.main(["list"], config_path=settings, db_path=self.tmp / "m.db")
+        self.assertRegex(out.getvalue(), r"testbox +open +0 +0\.45 +2\.4/12 +9\.6 of 12 cores are in use by other work")
 
     def short_tickets(self, seconds):
         """Tickets that last *seconds*, not five minutes, and every fresh one the router then signs."""

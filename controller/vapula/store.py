@@ -2318,7 +2318,8 @@ class Store:
 
     def compute_register_host(self, name, *, labels, cores, memory_mb, runner_version, data_url,
                               max_runs=None, max_run_cpus=None, max_run_memory_bytes=None, warm_slots=None,
-                              busy=None, busy_reason="", clock=time.time):
+                              busy=None, busy_reason="", host_cores=None, cores_in_use_elsewhere=None,
+                              clock=time.time):
         """A runner announces its host: a new row, or its facts replaced. Registering counts as a
         heartbeat. The owner's enabled flag and the first registration time are kept.
 
@@ -2329,14 +2330,18 @@ class Store:
         stored as not, also over an earlier value. The slots its heartbeats listed are forgotten:
         a runner that registers has just started, or the controller had lost it.
         *busy*: whether the runner says the host is busy with other work, and *busy_reason* why;
-        None (it does not say) is stored as not busy, also over an earlier value."""
+        None (it does not say) is stored as not busy, also over an earlier value.
+        *host_cores*: all the cores of the host, and *cores_in_use_elsewhere*: how many of them
+        work that is not the runner's own runs is using; None (it does not say) is stored as not
+        known, also over an earlier value."""
         self._compute_on()
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             at = clock()
             db.execute("INSERT INTO compute_hosts (name, labels_json, cores, memory_mb, runner_version, data_url, "
                        "max_runs, max_run_cpus, max_run_memory_bytes, warm_slots, busy, busy_reason, "
-                       "last_heartbeat_at, registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                       "host_cores, cores_in_use_elsewhere, "
+                       "last_heartbeat_at, registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                        "ON CONFLICT (name) DO UPDATE SET labels_json = excluded.labels_json, "
                        "cores = excluded.cores, memory_mb = excluded.memory_mb, "
                        "runner_version = excluded.runner_version, data_url = excluded.data_url, "
@@ -2344,34 +2349,41 @@ class Store:
                        "max_run_memory_bytes = excluded.max_run_memory_bytes, "
                        "warm_slots = excluded.warm_slots, slots_json = '[]', "
                        "busy = excluded.busy, busy_reason = excluded.busy_reason, "
+                       "host_cores = excluded.host_cores, "
+                       "cores_in_use_elsewhere = excluded.cores_in_use_elsewhere, "
                        "last_heartbeat_at = excluded.last_heartbeat_at",
                        (name, json.dumps(sorted(set(labels))), int(cores), int(memory_mb), runner_version,
                         data_url, None if max_runs is None else int(max_runs),
                         None if max_run_cpus is None else float(max_run_cpus),
                         None if max_run_memory_bytes is None else int(max_run_memory_bytes),
                         1 if warm_slots else None, None if busy is None else int(bool(busy)),
-                        busy_reason if busy else "", at, at))
+                        busy_reason if busy else "", None if host_cores is None else int(host_cores),
+                        None if cores_in_use_elsewhere is None else float(cores_in_use_elsewhere), at, at))
 
     def compute_heartbeat(self, name, *, pressure, running_runs, disk=None, slots=None, busy=None,
-                          busy_reason="", clock=time.time):
+                          busy_reason="", host_cores=None, cores_in_use_elsewhere=None, clock=time.time):
         """Note a host's heartbeat, CPU pressure and the runs it says it is running, its warm
         and cache disk use when *disk* (an object) is given, and the warm slots it holds when
         *slots* (a list) is given. *busy* is whether it says the host is busy with other work
         now, and *busy_reason* why: unlike the disk and the slots it is not kept from an earlier
-        heartbeat, so None (a runner that does not say) is not busy. False for a host that never
-        registered."""
+        heartbeat, so None (a runner that does not say) is not busy. The same holds for
+        *host_cores* and *cores_in_use_elsewhere*, all the host's cores and how many of them other
+        work is using: None is not known, whatever an earlier heartbeat said. False for a host
+        that never registered."""
         self._compute_on()
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             changed = db.execute("UPDATE compute_hosts SET last_heartbeat_at = ?, pressure = ?, "
                                  "running_runs_json = ?, disk_json = COALESCE(?, disk_json), "
-                                 "slots_json = COALESCE(?, slots_json), busy = ?, busy_reason = ? "
-                                 "WHERE name = ?",
+                                 "slots_json = COALESCE(?, slots_json), busy = ?, busy_reason = ?, "
+                                 "host_cores = ?, cores_in_use_elsewhere = ? WHERE name = ?",
                                  (clock(), None if pressure is None else float(pressure),
                                   json.dumps(list(running_runs)),
                                   None if disk is None else json.dumps(disk),
                                   None if slots is None else json.dumps(list(slots)),
                                   None if busy is None else int(bool(busy)), busy_reason if busy else "",
+                                  None if host_cores is None else int(host_cores),
+                                  None if cores_in_use_elsewhere is None else float(cores_in_use_elsewhere),
                                   name)).rowcount
         return changed == 1
 

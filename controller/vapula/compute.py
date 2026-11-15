@@ -104,6 +104,12 @@ _SLOT_KEY = re.compile(r"[0-9a-f]{32}")         # ticket.slot_key
 # vap-oq6f.32; no pool host has been measured.
 HIGH_PRESSURE = COMPUTE_HIGH_PRESSURE
 MAX_BUSY_REASON = 200           # of a runner's one line on why its host is busy elsewhere
+# Other work of up to this many cores keeps no run off a host: a run of N cores is given to a
+# host with N - IDLE_SLACK cores idle. No host is ever wholly idle (its own daemons, the runner
+# taking a snapshot), and without the slack a host that gives the pool all its cores could never
+# be filled: its last run would always find a tenth of a core missing.
+IDLE_SLACK = 0.5
+MAX_HOST_CORES = 4096
 # A size as the runner reads a request's memory (runner/vapula_runner/server.py, _SIZE).
 _SIZE = re.compile(r"([1-9][0-9]*)([bkmg]?)")
 _UNITS = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
@@ -168,6 +174,20 @@ def _busy(body):
         raise BadInput("busy", "busy must be true or false")
     reason = _line(body.get("busy_reason", ""), "busy_reason", MAX_BUSY_REASON)
     return busy, reason if busy else ""
+
+
+def _in_use(body):
+    """(host_cores, cores_in_use_elsewhere) as a runner's registration or heartbeat says them: all
+    the cores of its host, and how many of them work that is not its own runs is using (averaged
+    over about thirty seconds, runner/vapula_runner/cores.py). None for each one it does not say:
+    a runner from before vap-oq6f.58, one whose kernel does not tell, or one that has only just
+    started and has no figure yet. The router then takes every core of the host as idle."""
+    cores, used = body.get("host_cores"), body.get("cores_in_use_elsewhere")
+    if cores is not None:
+        cores = _whole(cores, "host_cores", 1, MAX_HOST_CORES)
+    if used is not None:
+        used = _number(used, "cores_in_use_elsewhere", 0, MAX_HOST_CORES)
+    return cores, used
 
 
 def data_url(value):
@@ -252,6 +272,27 @@ def calm(host, high=HIGH_PRESSURE):
     return host["pressure"] is None or host["pressure"] <= high
 
 
+def idle_cores(host, promised=0):
+    """The cores idle on the whole of *host*: all its cores, less those in use by work that is not
+    the pool's (as its runner measured), less *promised*, the cores of the pool runs the router
+    has given it. Never below 0. None when the runner does not say how many cores the host has or
+    how many are in use: an older runner, and then nothing is known to be in use.
+
+    The runner takes what its own runs used off its figure, so a pool run is counted once, here,
+    for the cores it may use and whether or not it is using them yet."""
+    total, used = host.get("host_cores"), host.get("cores_in_use_elsewhere")
+    if total is None or used is None:
+        return None
+    return max(0.0, round(total - used - promised, 2))
+
+
+def room(host, cores, promised=0):
+    """Whether *host* has *cores* cores idle for one more run, within IDLE_SLACK. A host whose
+    idle cores are not known has room."""
+    idle = idle_cores(host, promised)
+    return idle is None or idle + IDLE_SLACK >= cores
+
+
 def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, memory=None, slots=None,
                 exclusive=False, running=None, locked=(), key="", busy=None, high=HIGH_PRESSURE, highs=None):
     """The host for a run of *cores* cores needing *labels*, or None (spec, "Choosing a host").
@@ -265,6 +306,8 @@ def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, mem
     are busy with other work, and could take the run at all (`takes`: labels, the pin, and the
     runner's limits for one run); drop those with fewer free cores than asked or no run slot
     left; drop those holding an exclusive run, and for an exclusive run those holding any run;
+    drop those without *cores* cores idle on the whole host (`room`: all its cores, less those
+    other work is using, less those of the pool runs it has), pinned or not;
     drop those whose CPU pressure is above the threshold (*high*, or the host's own in *highs*,
     which maps a name to one), unless the run is pinned; prefer a host that holds the run's warm
     slot free; then take the lowest CPU pressure (a host that has reported none yet ranks last);
@@ -275,6 +318,13 @@ def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, mem
     host that is already short of CPU. A pinned run is the exception: its client named the host,
     which is how a loaded host is looked into, so the threshold does not keep it out. Being
     disabled or busy with other work does: those are the owner's and the host's own word.
+
+    The idle cores are what keeps a run off a host that other people are using (vap-oq6f.58).
+    The pressure does not: it is the time tasks spend waiting for a CPU, and ten threads on twelve
+    cores wait for nothing. A pinned run obeys the idle cores too. The rule is there so that a
+    run does not slow down work the pool does not own, and naming the host does not make that
+    work matter less; a client that wants to look into a loaded host can ask for fewer cores.
+    A host whose runner does not say how many cores are in use has all of them idle.
 
     *key* is the key of the warm slot of the run's tree ("" for a run without `warm`) and *busy*
     maps a host's name to the slot keys its running runs use. The slot is a preference among the
@@ -295,6 +345,7 @@ def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, mem
     fit = [host for host in able
            if free.get(host["name"], 0) >= cores and slots.get(host["name"], 1) >= 1
            and host["name"] not in locked and not (exclusive and running.get(host["name"], 0))
+           and room(host, cores, host["cores"] - free[host["name"]])
            and (pinned or calm(host, highs.get(host["name"], high)))]
     if not fit:
         return None
@@ -416,13 +467,20 @@ class Router:
                            "busy": host["busy"], "busy_reason": host["busy_reason"],
                            "high_pressure": highs.get(host["name"], high),
                            "over_pressure": not calm(host, highs.get(host["name"], high)),
+                           # ... and how many cores are idle on the whole host: all of them
+                           # (host_cores, not the `cores` it gives the pool), less those other
+                           # work is using, less those of its pool runs. A run of N cores needs
+                           # N - idle_slack of them. null: its runner does not say.
+                           "host_cores": host["host_cores"],
+                           "cores_in_use_elsewhere": host["cores_in_use_elsewhere"],
+                           "idle_cores": idle_cores(host, host["cores"] - free[host["name"]]),
                            "live": now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS,
                            "runner_version": host["runner_version"], "disk": host["disk"],
                            "warm_slots": host["warm_slots"],
                            **({"slot": holds(host, key, busy.get(host["name"], ()))} if key else {})}
                           for host in hosts],
                 "exclusive_labels": list(self.config().compute.exclusive_labels),
-                "high_pressure": high,
+                "high_pressure": high, "idle_slack": IDLE_SLACK,
                 "queue": len(self.store.compute_runs(states=("queued",), limit=EVERY_RUN))}
 
     def _place(self, run):
@@ -479,7 +537,8 @@ class Router:
         """Why no host could ever take such a run, or "" when one could.
 
         Judged against the hosts that are registered, enabled and in compute.runners at this
-        moment, whether or not they are heard from, full, busy with other work or short of CPU:
+        moment, whether or not they are heard from, full, busy with other work, short of CPU or
+        with their cores in use by other work:
         those are the hosts a run can wait for. A host that registers, is enabled or is given more
         room later is not waited for; the client asks again. Whether the run is exclusive changes
         nothing here: a host that is busy now can be empty later, so an exclusive run waits for it
@@ -505,7 +564,7 @@ class Router:
     def register(self, runner, payload):
         body = _object(payload, "body", ("name", "labels", "cores", "memory_mb", "version", "data_url",
                                          "max_runs", "max_run_cpus", "max_run_memory_bytes", "warm_slots",
-                                         "busy", "busy_reason"),
+                                         "busy", "busy_reason", "host_cores", "cores_in_use_elsewhere"),
                        ("labels", "cores", "memory_mb", "version", "data_url"))
         if body.get("name", runner.name) != runner.name:
             raise Refused(403, "a runner registers only the host its token was minted for")
@@ -527,6 +586,7 @@ class Router:
                 raise BadInput("warm_slots", "warm_slots must be true or false")
             facts["warm_slots"] = body["warm_slots"]
         facts["busy"], facts["busy_reason"] = _busy(body)
+        facts["host_cores"], facts["cores_in_use_elsewhere"] = _in_use(body)
         with self._lock:
             self.store.compute_register_host(runner.name, clock=self.clock, **facts)
             host = self.store.compute_host(runner.name)
@@ -535,9 +595,11 @@ class Router:
                 "heartbeat_seconds": HEARTBEAT_FRESH_SECONDS // 3}
 
     def heartbeat(self, runner, payload):
-        body = _object(payload, "body", ("pressure", "running_runs", "disk", "slots", "busy", "busy_reason"),
+        body = _object(payload, "body", ("pressure", "running_runs", "disk", "slots", "busy", "busy_reason",
+                                         "host_cores", "cores_in_use_elsewhere"),
                        ("pressure", "running_runs"))
         busy, busy_reason = _busy(body)
+        host_cores, in_use = _in_use(body)
         pressure = None if body["pressure"] is None else _number(body["pressure"], "pressure", 0, 1000)
         listed = body["running_runs"]
         if (not isinstance(listed, list) or len(listed) > MAX_RUNNING_RUNS
@@ -566,6 +628,7 @@ class Router:
         with self._lock:
             if not self.store.compute_heartbeat(runner.name, pressure=pressure, running_runs=sorted(listed),
                                                 disk=disk, slots=slots, busy=busy, busy_reason=busy_reason,
+                                                host_cores=host_cores, cores_in_use_elsewhere=in_use,
                                                 clock=self.clock):
                 raise Refused(409, "this host is not registered; register first")
             now = self.clock()

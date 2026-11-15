@@ -1001,10 +1001,28 @@ def would_choose(pool, cpus, requires, pin, warm=False):
     not; one Vapula marks as above its CPU pressure threshold (`over_pressure`) is given only a
     run pinned to it. The threshold is compared by Vapula, per host. An older Vapula marks no
     host: every host is then ranked, and a slot is not preferred on a host whose pressure is
-    above the pool's `high_pressure`, as that Vapula chooses."""
-    def number(host, key):
-        value = host.get(key)
-        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    above the pool's `high_pressure`, as that Vapula chooses. A host without as many cores idle
+    as the run asks for (`idle_cores`: all its cores, less those other work is using, less those
+    of its pool runs; within the pool's `idle_slack`) is given nothing, pinned or not. A host
+    that says no `idle_cores` (an older runner, or an older Vapula) has every core idle."""
+    return _choice(pool, cpus, requires, pin, warm)[0]
+
+
+def _number(found, key):
+    value = found.get(key)
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _idle(pool, host, cores):
+    """Whether *host* has *cores* cores idle, as far as the pool says."""
+    idle = _number(host, "idle_cores")
+    return idle is None or idle + (_number(pool, "idle_slack") or 0) >= cores
+
+
+def _choice(pool, cpus, requires, pin, warm=False):
+    """(the host `would_choose` gives, [(name, why) of each host that could take such a run and
+    is given none now]). A host that is only ranked below the chosen one is not in the list."""
+    number = _number
 
     def room(host):
         # A limit the host's runner did not say is no limit.
@@ -1032,9 +1050,49 @@ def would_choose(pool, cpus, requires, pin, warm=False):
     if warm and any(host.get("warm_slots") is True for host in able):
         able = [host for host in able if host.get("warm_slots") is True]
     fit = [host for host in able if (number(host, "free_cores") or 0) >= math.ceil(cpus)
-           and room(host) and shared(host) and (pin or host.get("over_pressure") is not True)]
+           and room(host) and shared(host) and _idle(pool, host, math.ceil(cpus))
+           and (pin or host.get("over_pressure") is not True)]
+
+    def why_not(host):
+        if not host.get("enabled"):
+            reason = host.get("disabled_reason")
+            return "disabled" + (f": {_show(reason)}" if isinstance(reason, str) and reason else "")
+        if not host.get("live"):
+            return "no heartbeat lately"
+        if host.get("busy") is True:
+            reason = host.get("busy_reason")
+            return "busy with other work" + (f": {_show(reason)}" if isinstance(reason, str) and reason else "")
+        if warm and host not in able:
+            return "its runner keeps no build directories, and another host's does"
+        free, cores, runs = number(host, "free_cores") or 0, number(host, "cores"), number(host, "running") or 0
+        if free < math.ceil(cpus):
+            return f"{free:g} of {cores:g} pool cores free"
+        if not room(host):
+            return f"it has {runs:g} run{'s' if runs != 1 else ''}, as many as it takes"
+        if not shared(host):
+            return "it holds a run that takes the whole host" if host.get("exclusive") is True \
+                else "the run takes a whole host, and this one has a run on it"
+        if not _idle(pool, host, math.ceil(cpus)):
+            used, promised = number(host, "cores_in_use_elsewhere"), cores - free
+            return (f"{used:g} of {number(host, 'host_cores'):g} cores are in use by other work"
+                    f"{f' and {promised:g} by pool runs' if promised > 0 else ''}, "
+                    f"{number(host, 'idle_cores'):g} idle") if used is not None and number(host, "host_cores") \
+                else f"{number(host, 'idle_cores'):g} cores idle"
+        pressure, limit = number(host, "pressure"), number(host, "high_pressure")
+        return f"CPU pressure {pressure:g} is above {limit:g}" if pressure is not None and limit is not None \
+            else "CPU pressure is above its threshold"
+
+    def could(host):
+        # Whether it could ever take such a run: its labels, the pin and its sizes.
+        most = number(host, "max_run_cpus")
+        return (isinstance(host, dict) and isinstance(host.get("name"), str) and isinstance(host.get("labels"), list)
+                and set(requires) <= {label for label in host["labels"] if isinstance(label, str)}
+                and (not pin or host["name"] == pin) and (number(host, "cores") or 0) >= math.ceil(cpus)
+                and (most is None or cpus <= most))
+
+    passed = [(host["name"], why_not(host)) for host in pool.get("hosts", ()) if could(host) and host not in fit]
     if not fit:
-        return None
+        return None, passed
     high = number(pool, "high_pressure")
 
     def kept(host):
@@ -1044,7 +1102,7 @@ def would_choose(pool, cpus, requires, pin, warm=False):
 
     return min(fit, key=lambda host: (not kept(host),
                                       float("inf") if number(host, "pressure") is None else number(host, "pressure"),
-                                      -number(host, "free_cores"), host["name"]))
+                                      -number(host, "free_cores"), host["name"])), passed
 
 
 def repo_hint(top):
@@ -1524,14 +1582,20 @@ def run(args):
                 _note(f"not in the snapshot: {len(left_out) - 10} more like these")
             if args.dry_run:
                 pool = router.pool(request.get("warm"))
-                host = would_choose(pool, request["cpus"], requires, args.host, "warm" in request)
+                host, passed = _choice(pool, request["cpus"], requires, args.host, "warm" in request)
                 queued = pool.get("queue") if isinstance(pool.get("queue"), int) else 0
                 if host is None:
                     print(f"host: none free now ({queued} queued)")
                 else:
                     slot = ", holds this tree's kept build directories" if host.get("slot") is True else ""
+                    # Of the cores it gives the pool, and of all it has: those no other work
+                    # is using. Only a host whose runner says so has the second figure.
+                    idle = f", {_number(host, 'idle_cores'):g} of {_number(host, 'host_cores'):g} idle" \
+                        if _number(host, "idle_cores") is not None and _number(host, "host_cores") else ""
                     print(f"host: {_show(host['name'])} ({host.get('free_cores')} of {host.get('cores')} "
-                          f"cores free{slot})")
+                          f"cores free{idle}{slot})")
+                for name, why in passed:
+                    print(f"passed over: {_show(name)} ({why})")
                 print(f"image: {_show(described['image']) or '(the default image of the runner)'}")
                 print(f"snapshot: {size} bytes compressed, {members} members, {content} bytes of files")
                 print(f"directory: {_show(directory) or '.'}")
