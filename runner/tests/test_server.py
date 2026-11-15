@@ -360,8 +360,11 @@ def test_pack_reports_a_tree_too_deep_to_walk_and_leaves_no_file(tmp_path, monke
 # --- configuration -----------------------------------------------------------
 
 def config(tmp_path, **changes) -> srv.Config:
+    # prune_min_free_bytes 0: whether a warm run is warm must not hang on how full the disk of
+    # the machine the tests run on is. The tests of that key set it.
     values = dict(host="127.0.0.1", port=0, work_root=str(tmp_path / "work"), ticket_secret=SECRET,
-                  images=["run-python:local", "run-dotnet8:local"], default_image="run-python:local", max_cpus=16)
+                  images=["run-python:local", "run-dotnet8:local"], default_image="run-python:local", max_cpus=16,
+                  prune_min_free_bytes=0)
     values.update(changes)
     return srv.Config(**values)
 

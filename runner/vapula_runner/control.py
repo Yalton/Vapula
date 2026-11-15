@@ -42,6 +42,7 @@ MAX_HEARTBEAT_SECONDS = 15.0    # the controller forgets a host that is silent f
 BACKOFF_CAP_SECONDS = 15.0      # the longest pause between tries while the controller does not answer
 MAX_UNREPORTED = 256            # results kept for a controller that is away; the oldest goes first
 MAX_LISTED_RUNS = 256           # the most run ids one heartbeat may carry (the controller's limit)
+MAX_LISTED_SLOTS = 64           # the most warm slots one heartbeat may carry (the controller's limit)
 MAX_ANSWER_BYTES = 64 << 10
 MAX_REASON = 500                # the controller's limit on a failure reason
 SHUTDOWN_REPORT_SECONDS = 5.0   # how long a stopping runner tries to report what is still unreported
@@ -218,6 +219,7 @@ class Control:
         self._lock = threading.Lock()
         self._unreported: "OrderedDict[str, dict]" = OrderedDict()
         self._registered = False
+        self._older = False                 # the controller is from before warm slots were reported
         self._beat_failures = 0
         self._report_failures = 0
         self._next_beat = clock()
@@ -297,11 +299,23 @@ class Control:
         # Two different numbers of cores: what the host gives the pool over all its runs, and
         # the most one run may ask for. With the limits of one run and the number of runs at
         # once, the controller sends here only what this runner will take.
-        status, answer, why = self._call("/hosts/register", {
-            "labels": sorted(set(self.config.labels)), "cores": self.config.pool_cores,
-            "memory_mb": memory_mb(), "version": __version__, "data_url": self.address,
-            "max_runs": self.config.max_runs, "max_run_cpus": self.config.cpu_limit,
-            "max_run_memory_bytes": self.config.memory_limit})
+        facts = {"labels": sorted(set(self.config.labels)), "cores": self.config.pool_cores,
+                 "memory_mb": memory_mb(), "version": __version__, "data_url": self.address,
+                 "max_runs": self.config.max_runs, "max_run_cpus": self.config.cpu_limit,
+                 "max_run_memory_bytes": self.config.memory_limit}
+        # That this runner takes a request with `warm`: the router sends such a request to a
+        # runner that does not say so only when no host says it. A controller from before this
+        # refuses a key it does not know (400); it is then told what it knows, and the
+        # heartbeats leave the slots out.
+        status, answer, why = self._call("/hosts/register", {**facts, "warm_slots": True})
+        self._older = False
+        if status == 400:
+            status, answer, again = self._call("/hosts/register", facts)
+            if again:
+                return why      # refused either way: the first refusal says more
+            why, self._older = "", True
+            log.warning("the controller does not know warm slots (it refused warm_slots at registration); "
+                        "it is not told which slots this host holds until this runner registers again")
         if why:
             return why
         self._registered = True
@@ -322,8 +336,24 @@ class Control:
                 if why:
                     return f"register: {why}"
             listed = self.running_runs()
-            status, answer, why = self._call("/hosts/heartbeat", {"pressure": self._pressure(),
-                                                                  "running_runs": listed})
+            beat = {"pressure": self._pressure(), "running_runs": listed,
+                    # What the slots held when last measured; never asks Docker and never waits.
+                    # Cache volumes are not measured yet.
+                    "disk": {"warm_bytes": self.service.slots.total_bytes(), "cache_bytes": 0}}
+            status, answer, why = 400, None, ""
+            if not self._older:
+                # Which trees would start warm here, for the router's choice of host.
+                status, answer, why = self._call("/hosts/heartbeat", {
+                    **beat, "slots": self.service.slots.reported()[:MAX_LISTED_SLOTS]})
+            if status == 400:
+                # A controller that was replaced by an older one while this runner ran refuses
+                # `slots`. Without it the heartbeat is the one every controller takes.
+                first = why
+                status, answer, why = self._call("/hosts/heartbeat", beat)
+                if not why and not self._older:
+                    self._older = True
+                    log.warning("the controller refused a heartbeat that lists warm slots (%s) and took one "
+                                "without; they are left out until this runner registers again", first)
             if status == 409 and attempt == 1:      # the controller does not know this host: register again
                 self._registered = False
                 continue

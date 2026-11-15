@@ -55,7 +55,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Generator, Iterator, Sequence
+from typing import Generator, Iterator, Optional, Sequence
 
 DOCKER = ("docker",)
 
@@ -87,7 +87,8 @@ _NETWORK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _MEMORY = re.compile(r"[1-9][0-9]*[bkmg]?")
 _VOLUME = re.compile(re.escape(CACHE_PREFIX) + r"[a-z0-9][a-z0-9_.-]*")
 _CACHE_TARGET = re.compile(r"(/[A-Za-z0-9._-]+)+")
-_WARM_VOLUME = re.compile(re.escape(WARM_PREFIX) + r"[a-z0-9][a-z0-9_.-]*")
+# At most 40 characters of the repository's name, a hyphen and the 32 of the key (warm.volume_name).
+_WARM_VOLUME = re.compile(re.escape(WARM_PREFIX) + r"[a-z0-9][a-z0-9_.-]{0,99}")
 _WARM_SUBDIR = re.compile(r"[a-z0-9]{1,64}")
 # A warm path goes into a --mount value, whose fields are separated by commas: nothing but
 # these characters is ever let into one.
@@ -105,6 +106,7 @@ _EMPTY_WORKSPACE = (
 _CONTROL_TIMEOUT = 60       # one docker command that should answer at once
 _CLEAN_TIMEOUT = 600        # the helper that empties a workspace as the run user
 _MARKER_BYTES = 4096        # more than a marker ever holds
+_CANCEL_POLL = 0.1          # how often a docker command that can be cancelled looks whether it was
 _KILL_WAIT = 5              # for the output of a docker command that was killed at its time limit
 MARKER_TEMP = ".vapula-runner.tmp"      # the marker while it is written; see create_run_dir()
 _DRAIN_SECONDS = 10         # how long a killed container's output is awaited
@@ -511,9 +513,17 @@ def _remove_tree(path: Path) -> None:
         pass
 
 
-def _docker_call(docker: Sequence[str], args: Sequence[str], timeout: float) -> subprocess.CompletedProcess:
+class Interrupted(subprocess.SubprocessError):
+    """A docker command was ended because the run it was for was cancelled."""
+
+
+def _docker_call(docker: Sequence[str], args: Sequence[str], timeout: float,
+                 cancelled: Optional[threading.Event] = None) -> subprocess.CompletedProcess:
     """One docker command that is not a run's own, with its output, in at most *timeout* seconds
-    and a little: subprocess.TimeoutExpired when it takes longer.
+    and a little: subprocess.TimeoutExpired when it takes longer. With *cancelled*, the command
+    is also ended as soon as that event is set (looked at every _CANCEL_POLL seconds), and
+    Interrupted is raised. Ending `docker run` does not stop its container: the caller removes
+    that by name.
 
     The command gets a session of its own, and at the time limit its whole process group is
     killed, so a child it started goes with it. A child that left the group may still hold the
@@ -522,7 +532,22 @@ def _docker_call(docker: Sequence[str], args: Sequence[str], timeout: float) -> 
     process = subprocess.Popen([*docker, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
     try:
-        out, err = process.communicate(timeout=timeout)
+        if cancelled is None:
+            out, err = process.communicate(timeout=timeout)
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                if cancelled.is_set():
+                    raise Interrupted("the run was cancelled")
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+                try:
+                    # communicate() may be called again after its time limit: nothing read is lost.
+                    out, err = process.communicate(timeout=min(left, _CANCEL_POLL))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
     except BaseException:
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -626,6 +651,10 @@ class Run:
                 if found.stdout.strip() != "1":
                     raise RunnerError(f"volume {cache.volume} exists but is not the runner's")
                 continue
+            if "no such volume" not in found.stderr.lower():
+                # Docker did not say whether there is one. Nothing is made, prepared or removed
+                # under a name that may be somebody else's volume.
+                raise RunnerError(f"cannot inspect volume {cache.volume}: {found.stderr.strip()[:200]}")
             made = self._call(["volume", "create", *labels(None, "cache"), cache.volume], _CONTROL_TIMEOUT)
             if made.returncode != 0:
                 raise RunnerError(f"cannot create volume {cache.volume}: {made.stderr.strip()}")
@@ -636,8 +665,13 @@ class Run:
             except subprocess.TimeoutExpired:
                 failure = "timed out"
             if failure:
-                # Left in place it would be found next time and used unwritable.
-                self._call(["volume", "rm", cache.volume], _CONTROL_TIMEOUT)
+                # Left in place it would be found next time and used unwritable. Only a volume
+                # this call made (there was none, and the create worked) is removed, and only
+                # if it still carries the runner's label just before.
+                again = self._call(["volume", "inspect", "--format", f'{{{{index .Labels "{LABEL}"}}}}',
+                                    cache.volume], _CONTROL_TIMEOUT)
+                if again.returncode == 0 and again.stdout.strip() == "1":
+                    self._call(["volume", "rm", cache.volume], _CONTROL_TIMEOUT)
                 raise RunnerError(f"cannot prepare volume {cache.volume}: {failure}")
 
     def _kill(self) -> None:

@@ -324,6 +324,36 @@ def test_a_live_run_keeps_its_container_its_helpers_and_its_directory(port, dock
     assert "vrun-r1" not in left(port)
 
 
+def test_the_slot_helpers_a_crashed_runner_left_are_removed_and_those_of_a_live_run_never(port, docker):
+    """`vrun-<run id>_warm` makes a warm slot's directories and `vrun-<run id>_measure` measures
+    it (warm.py). Both carry the run's and the instance's labels, so a runner that died while
+    one ran, or that was cancelled just as Docker made one, leaves them to the sweeper."""
+    instance = ex.instance_id(port.work_root)
+    detached(port, docker, "live")
+    for run_id in ("live", "dead", "gone"):
+        docker.add(f"vrun-{run_id}_warm", run_id, instance, kind="helper")
+        docker.add(f"vrun-{run_id}_measure", run_id, instance, kind="helper")
+    orphan(port, docker, "dead")                # its directory and container are there as well
+    docker.add("vrun-other_warm", "other", ex.instance_id(port.work_root.parent / "another"), kind="helper")
+    docker.clear()
+    found = sweeper(port)
+    done = found.sweep()
+    assert sorted(done.containers) == ["vrun-dead", "vrun-dead_measure", "vrun-dead_warm", "vrun-gone_measure",
+                                       "vrun-gone_warm"]
+    assert done.directories == ["dead"] and done.failures == []
+    for _ in range(3):
+        found._clock.at += 1000                 # however long the live run's helpers take
+        done = found.sweep()
+        assert (done.containers, done.directories) == ([], [])
+    assert docker.containers() == ["vrun-live", "vrun-live_measure", "vrun-live_warm", "vrun-other_warm"]
+    # Slots are volumes, and the sweeper never touches a volume: the pruner has those.
+    assert not any(call[0] == "volume" for call in docker.calls())
+    assert not (docker.state / "volume-touched").exists()
+    cancel(port, "live")
+    for name in ("vrun-live_warm", "vrun-live_measure", "vrun-other_warm"):
+        (docker.state / f"container-{name}").unlink(missing_ok=True)
+
+
 def test_a_finished_runs_kept_outputs_and_state_survive_every_sweep(port, docker):
     assert port.run("r1", {"outputs": ["results/**"]})[0] == 200
     kept = list(port.service.outputs_dir.iterdir())

@@ -12,14 +12,16 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
 import pytest
 
 from test_execute import IMAGE, needs_run_image
-from test_server import FakeDocker, Port, directory, frames, member, snapshot, symlink
+from test_server import FakeDocker, Port, directory, frames, make_port, member, snapshot, symlink  # noqa: F401
 from vapula_runner import execute as ex
 from vapula_runner import server as srv
 from vapula_runner import warm
@@ -67,10 +69,13 @@ def test_a_slot_is_named_for_its_repository_and_keyed_by_client_repository_and_t
     assert name.startswith("vrun-warm-fleet-sundering-") and ex._WARM_VOLUME.fullmatch(name)
     keys = {warm.slot_key(*who) for who in [("alice", "r", "t1"), ("bob", "r", "t1"), ("alice", "r2", "t1"),
                                             ("alice", "r", "t2"), ("alice", 'r","t1', ""), ("alice\0r", "", "t1")]}
-    assert len(keys) == 6 and all(len(key) == 16 for key in keys)
+    assert len(keys) == 6 and all(len(key) == 32 for key in keys)
     # Whatever a repository calls itself, the name stays one Docker takes, and is never empty.
     for repo in ("../../etc", "a,b=c", "é", "-", "x" * 200, "UPPER case"):
-        assert ex._WARM_VOLUME.fullmatch(warm.volume_name(repo, "0" * 16)), repo
+        assert ex._WARM_VOLUME.fullmatch(warm.volume_name(repo, "0" * 32)), repo
+        assert len(warm.volume_name(repo, "0" * 32)) <= 83      # far inside what Docker and a file name take
+    # 128 bits: the key is all that separates one client's slot from another's on a runner.
+    assert warm.KEY_LENGTH == 32 and not ex._WARM_VOLUME.fullmatch("vrun-warm-" + "x" * 300)
     assert warm.subdir("obj") != warm.subdir("bin") and ex._WARM_SUBDIR.fullmatch(warm.subdir("obj"))
 
 
@@ -180,6 +185,7 @@ class Docker:
         self.image_id = "sha256:" + "11" * 32
         self.version = "29.9.1"
         self.failing: set = set()       # verbs that fail, such as "volume rm"
+        self.stuck: set = set()         # volumes that cannot be removed (a container still uses them)
         self.down = False
         self.removed: list = []
 
@@ -207,6 +213,8 @@ class Docker:
         if verb == "volume rm":
             if args[-1] not in self.volumes:
                 return done(1, err=f"Error response from daemon: get {args[-1]}: no such volume")
+            if args[-1] in self.stuck:
+                return done(1, err=f"Error response from daemon: remove {args[-1]}: volume is in use")
             del self.volumes[args[-1]]
             self.removed.append(args[-1])
             return done()
@@ -237,6 +245,7 @@ class Bench:
         self.work_root.mkdir(exist_ok=True)
         self.docker = Docker()
         self.now = 1_000_000.0
+        self.mono = 50.0                # the monotonic clock; `later` moves both
         self.limits = limits
         self.workspace = tmp_path / "ws"
         self.workspace.mkdir(exist_ok=True)
@@ -244,9 +253,14 @@ class Bench:
         self.slots = self.restart()
 
     def restart(self) -> warm.Slots:
-        self.slots = warm.Slots(self.work_root, clock=lambda: self.now, call=self.docker,
-                                remove_container=lambda name: "", **self.limits)
+        self.slots = warm.Slots(self.work_root, clock=lambda: self.now, monotonic=lambda: self.mono,
+                                call=self.docker, remove_container=lambda name: "", **self.limits)
         return self.slots
+
+    def later(self, seconds: float) -> None:
+        """Time passes, on the wall clock and on the monotonic one alike."""
+        self.now += seconds
+        self.mono += seconds
 
     def acquire(self, tree="t1", client="alice", repo="fleet/demo", paths=("obj",), clean=False, image="run-a",
                 files=()):
@@ -728,12 +742,138 @@ def test_a_cancelled_or_failed_run_does_not_keep_what_it_built(port, docker):
     assert port.wait("r3").warm["kept"] is False and list(docker.state.glob("labels-vrun-warm-*")) == []
 
 
+# --- a cancel while the slot is prepared ------------------------------------------
+
+def preparing(port, docker, run_id="r1"):
+    """A run whose slot's helper container does not end: (the thread of its request, its answer)."""
+    docker.mode("prepare-hangs")
+    answer = []
+    thread = threading.Thread(target=lambda: answer.append(port.run(run_id, {"warm": WARM})))
+    thread.start()
+    assert wait_for(lambda: (docker.state / f"container-vrun-{run_id}_warm").exists()), "the helper never started"
+    return thread, answer
+
+
+def no_slot_is_left(port, docker) -> bool:
+    return (list(docker.state.glob("labels-vrun-warm-*")) == [] and port.service.slots.held() == {}
+            and port.service.slots._slots() == {})
+
+
+def test_a_cancel_while_the_slot_is_prepared_removes_the_helper_at_once_and_keeps_no_slot(port, docker):
+    thread, answer = preparing(port, docker)
+    began = time.monotonic()
+    assert port.service.cancel_run("r1")
+    record = port.wait("r1")
+    thread.join(20)
+    # Not at the end of the helper's time limit, which is the run's create timeout (15 minutes).
+    assert time.monotonic() - began < 15
+    assert (record.outcome, record.exit_status) == ("cancelled", 137)
+    assert record.warm == {"state": "cold", "kept": False, "bytes": None,
+                           "reason": "the run was cancelled while its slot was prepared"}
+    assert final_frame(answer[0][1])["warm"] == record.warm
+    # The helper was removed by name; the run's own container was never made.
+    assert ["rm", "--force", "vrun-r1_warm"] in docker.calls() and docker.containers() == []
+    assert "create" not in docker.verbs() and "start" not in docker.verbs()
+    assert no_slot_is_left(port, docker) and record.clean is True
+    # The tree's next run gets a new slot, as after any run that was cut off.
+    docker.mode("exit:0")
+    assert final_frame(port.run("r2", {"warm": WARM})[1])["warm"]["state"] == "new"
+
+
+def test_a_cancel_while_a_new_path_is_added_to_an_old_slot_deletes_the_slot(port, docker):
+    assert final_frame(port.run("r1", {"warm": WARM})[1])["warm"]["kept"] is True
+    docker.mode("prepare-hangs")
+    answer = []
+    request = {"warm": {**WARM, "paths": ["obj", "build"]}}
+    thread = threading.Thread(target=lambda: answer.append(port.run("r2", request)))
+    thread.start()
+    assert wait_for(lambda: (docker.state / "container-vrun-r2_warm").exists())
+    assert port.service.cancel_run("r2")
+    record = port.wait("r2")
+    thread.join(20)
+    assert record.warm["kept"] is False and "cancelled" in record.warm["reason"]
+    assert no_slot_is_left(port, docker) and docker.containers() == []
+
+
+def test_a_runner_that_stops_while_a_slot_is_prepared_does_not_wait_for_the_helper(tmp_path, docker):
+    port = Port(tmp_path, docker.argv)
+    stopped = False
+    try:
+        thread, _ = preparing(port, docker)
+        began = time.monotonic()
+        port.stop()             # as SIGTERM does: every run is cancelled and waited for
+        stopped = True
+        thread.join(20)
+        assert time.monotonic() - began < 15
+        assert docker.containers() == [] and list(docker.state.glob("labels-vrun-warm-*")) == []
+        assert port.left_behind() == []
+    finally:
+        if not stopped:
+            port.service.cancel_run("r1")
+            port.stop()
+
+
+def test_a_client_that_disconnects_while_the_slot_is_prepared_cancels_the_run(make_port, docker):
+    import socket
+    from test_server import SMALL, head
+    port = make_port(keepalive=0.1)         # the runner notices a client that is gone at its next keep-alive
+    docker.mode("prepare-hangs")
+    connection = socket.create_connection(("127.0.0.1", port.port), timeout=10)
+    connection.sendall(head(port, "r1", len(SMALL), {"command": ["pytest", "-q"], "warm": WARM}) + SMALL)
+    assert wait_for(lambda: (docker.state / "container-vrun-r1_warm").exists())
+    connection.close()
+    record = port.wait("r1")
+    assert record.warm["kept"] is False and "cancelled" in record.warm["reason"]
+    assert docker.containers() == [] and no_slot_is_left(port, docker)
+
+
+def test_a_run_cancelled_before_its_slot_is_asked_for_starts_no_helper(bench):
+    cancelled = threading.Event()
+    cancelled.set()
+    lease, info = bench.slots.acquire("r1", "alice", "run-a", bench.workspace,
+                                      warm.WarmRequest(("obj",), "fleet/demo", "t1"), cancelled=cancelled)
+    assert lease is None and info["reason"] == "the run was cancelled while its slot was prepared"
+    assert "run:prepare" not in bench.docker.verbs() and bench.docker.volumes == {} and bench.slots.held() == {}
+
+
+def test_a_docker_command_is_ended_with_its_process_group_as_soon_as_it_is_cancelled(tmp_path):
+    script = tmp_path / "slow.py"
+    script.write_text("import os, subprocess, sys, time\n"
+                      "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                      "open(sys.argv[1], 'w').write(f'{os.getpid()} {child.pid}')\ntime.sleep(120)\n")
+    cancelled = threading.Event()
+    threading.Thread(target=lambda: wait_for(lambda: (tmp_path / "pids").exists()
+                                             and len((tmp_path / "pids").read_text().split()) == 2)
+                     and cancelled.set()).start()
+    began = time.monotonic()
+    with pytest.raises(ex.Interrupted):
+        ex._docker_call([sys.executable, str(script)], [str(tmp_path / "pids")], 100, cancelled)
+    assert time.monotonic() - began < 30
+
+    def ended(pid: int) -> bool:
+        try:
+            return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z"
+        except OSError:
+            return True         # gone, also between two looks
+
+    for pid in map(int, (tmp_path / "pids").read_text().split()):
+        assert wait_for(lambda: ended(pid))
+    # Without a cancel it is as before: the answer, or the time limit.
+    done = ex._docker_call([sys.executable, "-c"], ["print('ok')"], 30, threading.Event())
+    assert (done.returncode, done.stdout) == (0, "ok\n")
+    with pytest.raises(subprocess.TimeoutExpired):
+        ex._docker_call([sys.executable, "-c"], ["import time; time.sleep(60)"], 0.3, threading.Event())
+
+
 def test_the_warm_limits_are_configuration(tmp_path):
     from test_server import config
     found = config(tmp_path)
     assert (found.warm_max_slots, found.warm_max_slot_bytes, found.warm_budget_bytes) == (3, 5 << 30, 40 << 30)
     assert config(tmp_path, warm_max_slots=0).warm_max_slots == 0
-    for bad in ({"warm_max_slots": -1}, {"warm_max_slots": 1.5}, {"warm_max_slot_bytes": 0}, {"warm_budget_bytes": "40g"}):
+    assert found.warm_max_total_slots == 64 and config(tmp_path, warm_max_total_slots=5).warm_max_total_slots == 5
+    assert srv.Service(config(tmp_path, warm_max_total_slots=7)).slots.max_total_slots == 7
+    for bad in ({"warm_max_slots": -1}, {"warm_max_slots": 1.5}, {"warm_max_slot_bytes": 0}, {"warm_budget_bytes": "40g"},
+                {"warm_max_total_slots": 0}, {"warm_max_total_slots": 2.5}, {"warm_max_total_slots": True}):
         with pytest.raises(srv.ConfigError):
             config(tmp_path, **bad)
 
@@ -841,3 +981,321 @@ def test_real_edit_made_during_a_run_is_seen_as_newer_than_what_that_run_built(r
     edited = member("in.txt", b"two\n", mtime=1_600_000_500)
     assert real_run(real, build, files=[edited], paths=("obj",))[0] == "rebuilt\ntwo\n"
     assert real_run(real, build, files=[edited], paths=("obj",))[0] == "up-to-date\ntwo\n"
+
+
+# --- what a heartbeat lists (vap-oq6f.45) -------------------------------------
+
+def test_the_slots_are_listed_for_the_heartbeat_by_key_with_whether_a_run_holds_them(bench):
+    assert bench.slots.reported() == []
+    bench.run(tree="t1")
+    bench.later(60)
+    lease, _ = bench.acquire(tree="t2")
+    key = {tree: warm.slot_key("alice", "fleet/demo", tree) for tree in ("t1", "t2")}
+    assert bench.volume("t2").endswith(key["t2"]) and len(key["t2"]) == 32
+    # The most lately used first; one a run holds is not free, and is free again once released.
+    assert bench.slots.reported() == [{"key": key["t2"], "free": False}, {"key": key["t1"], "free": True}]
+    bench.slots.release(lease, True)
+    assert bench.slots.reported() == [{"key": key["t2"], "free": True}, {"key": key["t1"], "free": True}]
+    bench.slots.release(bench.acquire(tree="t1")[0], False)     # a run that was cut off: the slot is deleted
+    assert bench.slots.reported() == [{"key": key["t2"], "free": True}]
+    assert bench.restart().reported() == [{"key": key["t2"], "free": True}]
+
+
+def test_the_list_never_waits_for_a_slot_that_is_being_made_and_never_asks_docker(bench):
+    lease, _ = bench.acquire(tree="t1")
+    calls = len(bench.docker.calls)
+    listed = bench.slots.reported()
+    with bench.slots._lock:                 # as while `acquire` waits for a helper container
+        answered = []
+        thread = threading.Thread(target=lambda: answered.append(bench.slots.reported()))
+        thread.start()
+        thread.join(5)
+        assert answered == [listed] == [[{"key": warm.slot_key("alice", "fleet/demo", "t1"), "free": False}]]
+    assert len(bench.docker.calls) == calls
+    listed[0]["free"] = True                # the caller's copy: the next list is not changed by it
+    assert bench.slots.reported()[0]["free"] is False
+    bench.slots.release(lease, True)
+
+
+def test_at_most_64_slots_are_listed_the_most_lately_used(tmp_path):
+    bench = Bench(tmp_path, max_slots=100)
+    for number in range(70):
+        bench.run(tree=f"t{number}")
+        bench.later(1)
+    listed = bench.slots.reported()
+    assert len(listed) == warm.MAX_REPORTED == 64
+    assert [entry["key"] for entry in listed] == [warm.slot_key("alice", "fleet/demo", f"t{number}")
+                                                  for number in range(69, 5, -1)]
+    assert all(set(entry) == {"key", "free"} and entry["free"] is True for entry in listed)
+
+
+# --- found in review ------------------------------------------------------------
+
+def slot_records(bench) -> dict:
+    return json.loads((bench.work_root / "warm" / "state.json").read_text())["slots"]
+
+
+def damage(bench, volume: str, **changes) -> None:
+    """Change what the records on disk say of *volume*, as a runner that died left them."""
+    path = bench.work_root / "warm" / "state.json"
+    found = json.loads(path.read_text())
+    found["slots"][volume].update(changes)
+    path.write_text(json.dumps(found))
+
+
+def two_files(bench, **times) -> list:
+    files = []
+    for path in ("a.c", "b.c"):
+        (bench.workspace / path).write_text(path)
+        os.utime(bench.workspace / path, (times.get(path[0], 100),) * 2)
+        files.append((path, times.get(path[0], 100), 3))
+    return files
+
+
+def test_a_clock_stepped_back_between_kept_runs_never_stamps_a_change_older_than_what_was_built(bench):
+    assert bench.run(files=two_files(bench), seconds=50)["kept"] is True
+    ended = bench.now                       # everything the first run built is no later than this
+    bench.now -= 3600                       # the host's clock is set back an hour
+    lease, _ = bench.acquire(files=two_files(bench))        # nothing changed: nothing is rebuilt
+    bench.now += 10
+    assert bench.slots.release(lease, True)["kept"] is True
+    assert slot_records(bench)[bench.volume()]["last_end"] >= ended     # the end of a run never moves back
+    lease, _ = bench.acquire(files=two_files(bench, b=90))  # b.c was edited
+    first = lease.files["b.c"][2]
+    assert first > ended and (bench.workspace / "b.c").stat().st_mtime == pytest.approx(first, abs=1e-5)
+    assert lease.files["a.c"] == [100, 3, 100]
+    bench.now += 10
+    assert bench.slots.release(lease, True)["kept"] is True
+    # And each later change is later again, whatever the clock says meanwhile.
+    second = bench.acquire(files=two_files(bench, b=80))[0].files["b.c"][2]
+    assert second > first and bench.now < ended
+
+
+def test_a_file_changed_while_the_tree_ran_cold_on_another_host_is_seen_as_changed_on_return(bench):
+    assert bench.run(files=two_files(bench), seconds=50)["kept"] is True
+    ended = bench.now
+    # The next run of the tree went to another host, cold, with b.c edited; this runner never
+    # saw that snapshot. The client's clock is behind: the edit carries a time before the build.
+    bench.later(600)
+    lease, info = bench.acquire(files=two_files(bench, b=120))
+    assert info["state"] == "warm" and lease.files["a.c"] == [100, 3, 100]
+    assert lease.files["b.c"] == [120, 3, bench.now] and bench.now > ended
+    assert (bench.workspace / "b.c").stat().st_mtime == bench.now
+
+
+def test_the_image_recorded_for_a_slot_is_the_one_found_before_the_run_not_after_it(bench):
+    before = bench.docker.image_id
+    lease, _ = bench.acquire()
+    assert lease.image_id == before
+    bench.docker.image_id = "sha256:" + "22" * 32       # the tag is moved to another image during the run
+    seen = len(bench.docker.calls)
+    assert bench.slots.release(lease, True)["kept"] is True
+    assert "image inspect" not in bench.docker.verbs()[seen:]
+    assert slot_records(bench)[bench.volume()]["image_id"] == before
+    # What the run built was built with the first image: the next run does not take it for the second's.
+    lease, info = bench.acquire()
+    assert lease.fresh and info["reason"] == "the run image changed"
+
+
+def test_an_image_docker_cannot_name_before_the_run_means_the_slot_is_not_kept(bench):
+    bench.docker.image_id = ""
+    lease, _ = bench.acquire()
+    assert lease is not None and lease.image_id == ""
+    info = bench.slots.release(lease, True)
+    assert info["kept"] is False and bench.docker.volumes == {}
+
+
+@pytest.mark.parametrize("wrong", [{"dirs": 5}, {"dirs": None}, {"dirs": {"a": 1}}, {"last_end": "soon"}])
+def test_a_damaged_record_never_leaves_its_slot_held(bench, wrong):
+    bench.run()
+    damage(bench, bench.volume(), **wrong)
+    bench.restart()
+    lease, info = bench.acquire()
+    assert bench.slots.held() == ({} if lease is None else {bench.volume(): lease.run_id})
+    if lease is None:
+        # Not trusted, and gone: the next run of the tree starts a new slot.
+        assert info["state"] == "cold" and bench.docker.volumes == {}
+        lease, info = bench.acquire()
+        assert lease.fresh
+    bench.slots.release(lease, True)
+    assert bench.slots.held() == {}
+
+
+def test_a_fault_while_a_slot_is_prepared_drops_the_hold_whatever_it_is(bench, monkeypatch):
+    class Stop(BaseException):
+        pass
+
+    def stamp(*arguments):
+        raise Stop()
+    monkeypatch.setattr(warm, "stamp", stamp)
+    with pytest.raises(Stop):
+        bench.acquire()
+    assert bench.slots.held() == {}
+    monkeypatch.undo()
+    assert bench.acquire()[0].fresh         # what was left is replaced, not used
+
+
+def test_at_start_up_the_slots_a_dead_runner_left_in_use_or_unremoved_are_deleted(tmp_path):
+    bench = Bench(tmp_path, max_slots=10)
+    bench.docker.kilobytes[bench.volume("kept")] = 1 << 10
+    bench.run(tree="kept")
+    for tree in ("cut", "stuck", "other"):
+        bench.docker.kilobytes[bench.volume(tree)] = 1 << 10
+        bench.run(tree=tree)
+    bench.acquire(tree="cut")                   # the runner dies while this run holds the slot
+    damage(bench, bench.volume("stuck"), spoiled=True)
+    damage(bench, bench.volume("other"), busy="r9")
+    bench.docker.volumes[bench.volume("other")] = {"vapula.runner": "1", "vapula.runner.kind": "warm",
+                                                   "vapula.runner.instance": "another-runner"}
+    slots = bench.restart()
+    assert slots.total_bytes() == 4 << 20       # what the records say before anything is looked at
+    assert sorted(slots.recover()) == sorted([bench.volume("cut"), bench.volume("stuck")])
+    # Each removal read the labels first: a volume that is not this runner's stays, whatever the records say.
+    assert set(bench.docker.volumes) == {bench.volume("kept"), bench.volume("other")}
+    assert bench.docker.removed[-2:] != [] and bench.volume("other") not in bench.docker.removed
+    assert set(slot_records(bench)) == {bench.volume("kept"), bench.volume("other")}
+    assert slots.total_bytes() == 2 << 20 and slots.held() == {}
+    assert slots.recover() == []                # nothing left that this runner may remove
+    assert bench.acquire(tree="kept")[1]["state"] == "warm"
+
+
+def test_start_up_does_not_wait_long_for_a_docker_that_does_not_answer(bench):
+    for number in range(8):
+        bench.run(tree=f"t{number}", repo=f"fleet/r{number}")
+    for number in range(8):
+        damage(bench, bench.volume(f"t{number}", repo=f"fleet/r{number}"), busy="r0")
+    slots = bench.restart()
+    bench.docker.down = True
+    bench.docker.calls.clear()
+    assert slots.recover() == [] and len(bench.docker.calls) <= 3
+    bench.docker.down = False
+    assert len(bench.docker.volumes) == 8       # still there, still not trusted
+    assert bench.acquire(tree="t0", repo="fleet/r0")[0].fresh
+
+
+def test_the_runner_keeps_at_most_its_cap_of_slots_whatever_the_repositories_are_called(tmp_path):
+    bench = Bench(tmp_path, max_total_slots=5)
+    for number in range(9):
+        assert bench.run(tree="t", repo=f"client-text-{number}")["kept"] is True
+        bench.later(1)
+    assert sorted(bench.docker.volumes) == sorted(bench.volume("t", repo=f"client-text-{number}")
+                                                  for number in range(4, 9))
+    assert len(slot_records(bench)) == 5
+    # The least recently used free one goes; one a run holds never does.
+    held, _ = bench.acquire(tree="t", repo="client-text-4")
+    bench.run(tree="t", repo="one-more")
+    assert bench.volume("t", repo="client-text-4") in bench.docker.volumes
+    assert bench.volume("t", repo="client-text-5") not in bench.docker.volumes
+    bench.slots.release(held, True)
+
+
+def test_with_every_slot_of_the_runner_held_a_run_for_a_new_tree_is_cold(tmp_path):
+    bench = Bench(tmp_path, max_total_slots=2)
+    leases = [bench.acquire(tree="t", repo=f"r{number}")[0] for number in range(2)]
+    lease, info = bench.acquire(tree="t", repo="r2")
+    assert lease is None and info == {"state": "cold", "kept": False, "bytes": None,
+                                      "reason": "all 2 warm slots of this runner are in use"}
+    assert bench.acquire(tree="t2", repo="r0")[0] is None       # the cap of the runner, not of one repository
+    assert len(bench.docker.volumes) == 2 and bench.docker.removed == []
+    for held in leases:
+        bench.slots.release(held, True)
+    assert bench.acquire(tree="t", repo="r2")[0].fresh
+
+
+def test_far_more_volumes_than_the_cap_are_brought_down_a_few_at_a_time_and_meanwhile_runs_are_cold(tmp_path):
+    bench = Bench(tmp_path, max_total_slots=64)
+    labels = {"vapula.runner": "1", "vapula.runner.kind": "warm", "vapula.runner.instance": bench.slots.instance}
+    for number in range(4200):                  # as after lost records, or a cap that was lowered
+        bench.docker.volumes[f"vrun-warm-r{number}-{number:032x}"] = dict(labels)
+    lease, info = bench.acquire()
+    assert lease is None and info["reason"] == "this runner holds more warm slots than it may keep"
+    assert len(bench.docker.removed) == warm.MAX_PRUNED and len(bench.docker.volumes) == 4200 - warm.MAX_PRUNED
+    bench.docker.volumes = dict(list(bench.docker.volumes.items())[:70])
+    assert bench.acquire()[0].fresh and len(bench.docker.volumes) == 64
+
+
+def test_a_slot_that_cannot_be_removed_does_not_keep_the_cap_from_the_next_one(tmp_path):
+    bench = Bench(tmp_path, max_total_slots=3)
+    for number in range(3):
+        bench.run(tree="t", repo=f"r{number}")
+        bench.later(1)
+    bench.docker.stuck.add(bench.volume("t", repo="r0"))
+    assert bench.run(tree="t", repo="r3")["kept"] is True
+    assert bench.volume("t", repo="r1") not in bench.docker.volumes
+    assert slot_records(bench)[bench.volume("t", repo="r0")]["spoiled"] is True
+
+
+def test_a_slot_that_cannot_be_removed_does_not_keep_the_budget_from_the_next_one(tmp_path):
+    bench = Bench(tmp_path, budget_bytes=5 << 20)
+    for number in range(2):
+        bench.docker.kilobytes[bench.volume("t", repo=f"r{number}")] = 2 << 10
+        bench.run(tree="t", repo=f"r{number}")
+        bench.later(1)
+    bench.docker.stuck.add(bench.volume("t", repo="r0"))
+    bench.docker.kilobytes[bench.volume("t", repo="r2")] = 2 << 10
+    assert bench.run(tree="t", repo="r2")["kept"] is True      # r0 could not go, so r1 went, and r2 stays
+    assert set(bench.docker.volumes) == {bench.volume("t", repo="r0"), bench.volume("t", repo="r2")}
+
+
+# --- a short disk under Docker's own directory ------------------------------------------
+
+def test_a_warm_run_is_cold_while_the_disk_docker_keeps_its_volumes_on_is_short(tmp_path, docker, monkeypatch):
+    from types import SimpleNamespace
+    root = tmp_path / "docker-root"
+    root.mkdir()
+    monkeypatch.setenv("FAKE_DOCKER_ROOT", str(root))
+    port = Port(tmp_path, docker.argv, prune_min_free_bytes=1 << 40)
+    try:
+        assert port.service.docker_root is None
+        assert port.service.find_docker_root() == root and port.service.docker_root == root
+        assert [call for call in docker.calls() if call[0] == "info"] == [["info", "--format", "{{.DockerRootDir}}"]]
+        free = {str(root): 1 << 50, str(port.service.work_root): 1 << 50}
+        monkeypatch.setattr(srv.shutil, "disk_usage", lambda path: SimpleNamespace(free=free[str(path)]))
+        asked = []
+        port.service.disk_short = lambda: asked.append(1)
+        assert final_frame(port.run("r1", {"warm": WARM})[1])["warm"]["state"] == "new" and asked == []
+        free[str(root)] = (1 << 40) - 1
+        status, data = port.run("r2", {"warm": WARM})
+        final = final_frame(data)
+        assert (status, final["exit_status"], asked) == (200, 0, [1])       # the run itself goes on
+        assert final["warm"] == {"state": "cold", "kept": False, "bytes": None,
+                                 "reason": "this host is short of disk space for kept build directories"}
+        assert not any("volume-subpath" in word for call in docker.calls() if "vrun-r2" in call for word in call)
+        assert port.service.slots.held() == {} and len(_slot_volumes(docker)) == 1     # the slot is left as it was
+        assert port.run("r3")[0] == 200 and asked == [1, 1]                # a run without warm paths: only asks
+        # The work root's disk alone being short asks for a pass and costs the run nothing:
+        # slots are not kept there.
+        free[str(root)], free[str(port.service.work_root)] = 1 << 50, 0
+        assert final_frame(port.run("r4", {"warm": WARM})[1])["warm"]["state"] == "warm" and asked == [1, 1, 1]
+    finally:
+        port.stop()
+
+
+def _slot_volumes(docker) -> list:
+    return sorted(path.name for path in docker.state.glob("volume-vrun-warm-*"))
+
+
+@pytest.mark.parametrize("said, mode", [("relative/path", "exit:0"), ("", "exit:0"), ("/no/such/directory/anywhere", "exit:0"),
+                                        ("/var/lib/docker", "info-fails"), ("/a\n/b", "exit:0")])
+def test_without_a_local_directory_from_docker_the_work_roots_disk_decides(tmp_path, docker, monkeypatch, said, mode):
+    from types import SimpleNamespace
+    monkeypatch.setenv("FAKE_DOCKER_ROOT", said)
+    monkeypatch.setenv("FAKE_DOCKER_MODE", mode)
+    port = Port(tmp_path, docker.argv, prune_min_free_bytes=1 << 40)
+    try:
+        assert port.service.find_docker_root() is None and port.service.docker_root is None
+        monkeypatch.setenv("FAKE_DOCKER_MODE", "exit:0")
+        monkeypatch.setattr(srv.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
+        final = final_frame(port.run("r1", {"warm": WARM})[1])
+        assert final["warm"]["state"] == "cold" and "short of disk space" in final["warm"]["reason"]
+    finally:
+        port.stop()
+
+
+def test_a_disk_that_cannot_be_read_never_costs_a_run_its_slot(tmp_path, docker, monkeypatch):
+    port = Port(tmp_path, docker.argv, prune_min_free_bytes=1 << 40)
+    try:
+        monkeypatch.setattr(srv.shutil, "disk_usage", lambda path: (_ for _ in ()).throw(OSError(5, "I/O")))
+        assert final_frame(port.run("r1", {"warm": WARM})[1])["warm"]["state"] == "new"
+    finally:
+        port.stop()

@@ -328,8 +328,10 @@ slots would be pointless.
 
 **Staleness.** Leftover build output can make a test pass that would fail
 on a clean build. `vapula run --clean` discards the slot before the run.
-The controller's verify step always runs clean. A slot is also discarded
-when the run image changes.
+The controller's verify step is meant to always run clean; that is not
+built yet (it belongs to the verify step itself, vap-oq6f.15), so until
+then nothing but `--clean` and the rules below discards a slot. A slot is
+also discarded when the run image changes.
 
 **As built** (`runner/README.md`, "Warm slots", has the detail). Where the
 runner differs from the paragraphs above:
@@ -338,6 +340,14 @@ runner differs from the paragraphs above:
   mounted into the run before the command starts, so it must be known by
   name. A snapshot that holds files under a warm path is refused, and
   outputs beneath a warm path are not copied back.
+- **The router follows the slot** (`vap-oq6f.45`; `controller/docs/job-api.md`,
+  "Warm slots in host choice"). Runners list their slots in the heartbeat
+  (at most 64, by key, with whether a run holds each); the router computes
+  the same key for the request it signs and prefers a host that lists it
+  free, unless that host's CPU pressure is above 20, a constant that is a
+  guess until `vap-oq6f.32` measures one. It is a preference among the
+  hosts that fit: a run never waits for its slot. A runner from before warm
+  slots is not sent a request with `warm` while another host could take it.
 - **Per client means per token.** The slot's key is the authenticated
   client name of the ticket with the repository and the tree, so two
   agents with different tokens in one working tree have two slots, each
@@ -352,8 +362,8 @@ runner differs from the paragraphs above:
   records of it are missing, and when it cannot be measured.
 - **Slots belong to one runner.** Two runners on one host do not share or
   count each other's slots.
-- The total budget counts warm slots only until pruning is built; cache
-  volumes are not measured yet.
+- The total budget counts warm slots only; cache volumes are not measured
+  yet.
 - Docker 26 or later on the host; on an older one runs are cold.
 - The three defaults are still the guesses below: nothing has been
   measured.
@@ -376,6 +386,26 @@ Each heartbeat reports the host's warm and cache disk use, so
 `compute_pool` and `GET /pool` show it per host. `vapula pool prune
 [--host NAME] [--all]` prunes on demand; `--all` removes every slot and
 cache.
+
+**As built** (`runner/README.md`, "Warm slots", has the detail). Built for
+warm slots: the hourly pass and the pass asked for when a run starts with
+the work root's disk, or the one Docker keeps its data on, short
+(`prune_min_free_bytes`, which the run does not wait for; with Docker's
+disk that short the run gets no warm slot), deletion after 14 days without use, the budget, and the warm
+disk use in each heartbeat. Not built: any of it for cache volumes (the
+heartbeat says 0 for them), images, and `vapula pool prune`. Where the
+runner is more careful than the list above:
+
+- A pass deletes only volumes Docker lists under this runner's own labels,
+  never one a run holds, and at most 16 in one pass.
+- The host's clock is not believed at once: nothing is deleted for its age
+  in the pass at start-up, within 10 minutes of the clock being set, or
+  while the clock is earlier than the latest recorded use.
+- A volume with the runner's labels and no record of it (the runner died
+  while making it, or its records were lost) is deleted after an hour, not
+  at once.
+- "Disk is short" is measured where the work root is, which need not be
+  where Docker keeps its volumes.
 
 ### Leaving no mess
 

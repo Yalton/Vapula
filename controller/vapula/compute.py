@@ -93,6 +93,13 @@ _LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
 _HOST_NAME = re.compile(r"[a-z0-9-]{1,40}")
 _RUN_ID = re.compile(RUN_ID)
 _DISK_KEYS = ("warm_bytes", "cache_bytes")
+MAX_SLOTS = 64                  # warm slots one heartbeat may list (runner/vapula_runner/warm.py, MAX_REPORTED)
+_SLOT_KEY = re.compile(r"[0-9a-f]{32}")         # ticket.slot_key
+# The CPU pressure (percent of the last ten seconds in which some task waited for a CPU) above
+# which a host is not preferred for the warm slot it holds: the build would start warm and then
+# wait for a CPU. A guess, not measured on any pool host; vap-oq6f.32 is to decide a threshold
+# from measurements and should then use this same constant.
+HIGH_PRESSURE = 20.0
 # A size as the runner reads a request's memory (runner/vapula_runner/server.py, _SIZE).
 _SIZE = re.compile(r"([1-9][0-9]*)([bkmg]?)")
 _UNITS = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
@@ -212,8 +219,22 @@ def live(host, now):
     return host["enabled"] and now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS
 
 
+def holds(host, key, busy=()):
+    """Whether *host* holds the warm slot *key* with no run on it: its runner takes warm
+    requests, its last heartbeat listed the slot as free, and no run the router gave the host
+    since is using it (*busy*: the keys of those runs, which a heartbeat may not show yet)."""
+    return bool(key) and bool(host.get("warm_slots")) and key not in busy and any(
+        slot["key"] == key and slot["free"] for slot in host.get("slots") or ())
+
+
+def calm(host):
+    """Whether *host*'s CPU pressure is not high. A host that reports none (a kernel without
+    pressure information) is not known to be busy, and counts as calm."""
+    return host["pressure"] is None or host["pressure"] <= HIGH_PRESSURE
+
+
 def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, memory=None, slots=None,
-                exclusive=False, running=None, locked=()):
+                exclusive=False, running=None, locked=(), key="", busy=None):
     """The host for a run of *cores* cores needing *labels*, or None (spec, "Choosing a host").
 
     *hosts* are compute_hosts rows, *free* maps a host's name to its free cores (cores minus
@@ -224,18 +245,33 @@ def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, mem
     keep hosts that are enabled, heartbeated within HEARTBEAT_FRESH_SECONDS and could take the
     run at all (`takes`: labels, the pin, and the runner's limits for one run); drop those with
     fewer free cores than asked or no run slot left; drop those holding an exclusive run, and
-    for an exclusive run those holding any run; take the lowest CPU pressure (a host that has
+    for an exclusive run those holding any run; prefer a host that holds the run's warm slot
+    free, unless its CPU pressure is high; then take the lowest CPU pressure (a host that has
     reported none yet ranks last); break ties by most free cores, then by name.
+
+    *key* is the key of the warm slot of the run's tree ("" for a run without `warm`) and *busy*
+    maps a host's name to the slot keys its running runs use. The slot is a preference among the
+    hosts that fit and nothing else: it never brings in a host a rule above dropped, and a run
+    never waits for the host that has its slot while another host fits (it starts cold there).
+
+    A run with `warm` is not given to a host whose runner did not register that it takes one
+    (a runner from before warm slots refuses such a request) while some host that is live and
+    could take the run did register it: the run waits for that one, as for any busy host. When
+    no such host did, the run is placed as any other and that runner refuses it.
     """
-    slots, running = slots or {}, running or {}
-    fit = [host for host in hosts
-           if live(host, now)
-           and takes(host, cores=cores, labels=labels, pinned=pinned, cpus=cpus, memory=memory)
-           and free.get(host["name"], 0) >= cores and slots.get(host["name"], 1) >= 1
+    slots, running, busy = slots or {}, running or {}, busy or {}
+    able = [host for host in hosts
+            if live(host, now)
+            and takes(host, cores=cores, labels=labels, pinned=pinned, cpus=cpus, memory=memory)]
+    if key and any(host.get("warm_slots") for host in able):
+        able = [host for host in able if host.get("warm_slots")]
+    fit = [host for host in able
+           if free.get(host["name"], 0) >= cores and slots.get(host["name"], 1) >= 1
            and host["name"] not in locked and not (exclusive and running.get(host["name"], 0))]
     if not fit:
         return None
-    return min(fit, key=lambda host: (math.inf if host["pressure"] is None else host["pressure"],
+    return min(fit, key=lambda host: (not (calm(host) and holds(host, key, busy.get(host["name"], ()))),
+                                      math.inf if host["pressure"] is None else host["pressure"],
                                       -free[host["name"]], host["name"]))
 
 
@@ -304,28 +340,32 @@ class Router:
 
     def _capacity(self, hosts):
         """What each of *hosts* has left: ({name: free cores}, {name: free run slots}, {name: runs},
-        {names of hosts holding an exclusive run}).
+        {names of hosts holding an exclusive run}, {name: the warm slot keys its runs use}).
 
         Counted from the router's own record: every run it gave the host that has not ended,
         whether or not it has reached the runner yet. A heartbeat's running_runs is seconds old
         and misses a run still on its way, so it is not what is counted. A host whose runner
         registered no max_runs is not in the slots: it has no such limit.
         """
-        promised, running, locked = Counter(), Counter(), set()
+        promised, running, locked, busy = Counter(), Counter(), set(), {}
         for run in self.store.compute_runs(states=("running",), limit=EVERY_RUN):
             promised[run["host"]] += run["cores"]
             running[run["host"]] += 1
+            if run["warm_key"]:
+                busy.setdefault(run["host"], set()).add(run["warm_key"])
             if self._exclusive(run["labels"]):
                 locked.add(run["host"])
         free = {host["name"]: host["cores"] - promised[host["name"]] for host in hosts}
         slots = {host["name"]: host["max_runs"] - running[host["name"]] for host in hosts
                  if host["max_runs"] is not None}
-        return free, slots, running, locked
+        return free, slots, running, locked, busy
 
-    def pool(self):
+    def pool(self, key=""):
+        """GET /pool. *key*: the warm slot key of a tree the client asks about ("" none); each
+        host then says under `slot` whether it holds that slot with no run on it."""
         now, known = self.clock(), self._signable()
         hosts = self.store.compute_hosts()
-        free, _, running, locked = self._capacity(hosts)
+        free, _, running, locked, busy = self._capacity(hosts)
         return {"hosts": [{"name": host["name"], "labels": host["labels"], "cores": host["cores"],
                            "free_cores": max(free[host["name"]], 0), "memory_mb": host["memory_mb"],
                            "pressure": host["pressure"], "running": running[host["name"]],
@@ -334,9 +374,12 @@ class Router:
                            "max_run_memory_bytes": host["max_run_memory_bytes"],
                            "enabled": host["enabled"] and host["name"] in known,
                            "live": now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS,
-                           "runner_version": host["runner_version"], "disk": host["disk"]}
+                           "runner_version": host["runner_version"], "disk": host["disk"],
+                           "warm_slots": host["warm_slots"],
+                           **({"slot": holds(host, key, busy.get(host["name"], ()))} if key else {})}
                           for host in hosts],
                 "exclusive_labels": list(self.config().compute.exclusive_labels),
+                "high_pressure": HIGH_PRESSURE,
                 "queue": len(self.store.compute_runs(states=("queued",), limit=EVERY_RUN))}
 
     def _place(self, run):
@@ -353,7 +396,7 @@ class Router:
         """
         now, known = self.clock(), self._signable()
         hosts = [host for host in self.store.compute_hosts() if host["name"] in known]
-        free, slots, running, locked = self._capacity(hosts)
+        free, slots, running, locked, busy = self._capacity(hosts)
         held = set()    # hosts kept for an earlier exclusive run that waits for one to empty
         empty = {host["name"] for host in hosts if not running[host["name"]]}   # before anything on paper
 
@@ -362,7 +405,8 @@ class Router:
                                cores=wanted["cores"], labels=wanted["labels"],
                                pinned=wanted["pinned_host"], now=now, cpus=wanted["cpus"],
                                memory=wanted["memory_bytes"], slots=slots,
-                               exclusive=self._exclusive(wanted["labels"]), running=running, locked=locked)
+                               exclusive=self._exclusive(wanted["labels"]), running=running, locked=locked,
+                               key=wanted["warm_key"], busy=busy)
 
         for other in reversed(self.store.compute_runs(states=("queued",), limit=EVERY_RUN)):
             if other["id"] == run["id"]:
@@ -377,6 +421,8 @@ class Router:
                     slots[taken["name"]] -= 1
                 if self._exclusive(other["labels"]):
                     locked.add(taken["name"])
+                if other["warm_key"]:
+                    busy.setdefault(taken["name"], set()).add(other["warm_key"])
             elif self._exclusive(other["labels"]):
                 could = [host for host in hosts if host["name"] not in held and live(host, now)
                          and takes(host, cores=other["cores"], labels=other["labels"],
@@ -413,7 +459,7 @@ class Router:
     # -- runner side
     def register(self, runner, payload):
         body = _object(payload, "body", ("name", "labels", "cores", "memory_mb", "version", "data_url",
-                                         "max_runs", "max_run_cpus", "max_run_memory_bytes"),
+                                         "max_runs", "max_run_cpus", "max_run_memory_bytes", "warm_slots"),
                        ("labels", "cores", "memory_mb", "version", "data_url"))
         if body.get("name", runner.name) != runner.name:
             raise Refused(403, "a runner registers only the host its token was minted for")
@@ -428,6 +474,12 @@ class Router:
             facts["max_run_cpus"] = _number(body["max_run_cpus"], "max_run_cpus", 0.01, 4096)
         if body.get("max_run_memory_bytes") is not None:
             facts["max_run_memory_bytes"] = _whole(body["max_run_memory_bytes"], "max_run_memory_bytes", 1, 2 ** 62)
+        # Whether it takes a request with `warm`. A runner from before warm slots does not say,
+        # and is sent such a request only when no host says it does.
+        if body.get("warm_slots") is not None:
+            if not isinstance(body["warm_slots"], bool):
+                raise BadInput("warm_slots", "warm_slots must be true or false")
+            facts["warm_slots"] = body["warm_slots"]
         with self._lock:
             self.store.compute_register_host(runner.name, clock=self.clock, **facts)
             host = self.store.compute_host(runner.name)
@@ -436,7 +488,8 @@ class Router:
                 "heartbeat_seconds": HEARTBEAT_FRESH_SECONDS // 3}
 
     def heartbeat(self, runner, payload):
-        body = _object(payload, "body", ("pressure", "running_runs", "disk"), ("pressure", "running_runs"))
+        body = _object(payload, "body", ("pressure", "running_runs", "disk", "slots"),
+                       ("pressure", "running_runs"))
         pressure = None if body["pressure"] is None else _number(body["pressure"], "pressure", 0, 1000)
         listed = body["running_runs"]
         if (not isinstance(listed, list) or len(listed) > MAX_RUNNING_RUNS
@@ -446,10 +499,25 @@ class Router:
         if body.get("disk") is not None:
             disk = {key: _whole(value, f"disk.{key}", 0, 2 ** 62)
                     for key, value in _object(body["disk"], "disk", _DISK_KEYS).items()}
+        # The warm slots the runner holds: what it says of itself, kept with its own row and
+        # read for its own host only. Nothing in it names another host or a run.
+        slots = None
+        if body.get("slots") is not None:
+            said, slots = body["slots"], {}
+            if not isinstance(said, list) or len(said) > MAX_SLOTS:
+                raise BadInput("slots", f"slots must be a list of at most {MAX_SLOTS} warm slots")
+            for slot in said:
+                slot = _object(slot, "slots", ("key", "free"), ("key", "free"))
+                if (not isinstance(slot["key"], str) or not _SLOT_KEY.fullmatch(slot["key"])
+                        or not isinstance(slot["free"], bool) or slot["key"] in slots):
+                    raise BadInput("slots", "a slot is {\"key\": 32 hex digits, \"free\": true or false}, "
+                                            "each key once")
+                slots[slot["key"]] = slot["free"]
+            slots = [{"key": key, "free": slots[key]} for key in sorted(slots)]
         listed, stop, ended = set(listed), [], False
         with self._lock:
             if not self.store.compute_heartbeat(runner.name, pressure=pressure, running_runs=sorted(listed),
-                                                disk=disk, clock=self.clock):
+                                                disk=disk, slots=slots, clock=self.clock):
                 raise Refused(409, "this host is not registered; register first")
             now = self.clock()
             mine = [run for run in self.store.compute_runs(states=("running",), limit=EVERY_RUN)
@@ -527,14 +595,17 @@ class Router:
 
     def approve(self, client, payload):
         """Check a POST /runs body against what *client* may ask for: (request, labels, wait,
-        pinned host, repository hint, cores, cpus, memory in bytes or None). Nothing is chosen or
-        stored before this passes.
+        pinned host, repository hint, cores, cpus, memory in bytes or None, warm slot key).
+        Nothing is chosen or stored before this passes.
 
         The request is approved as it stands and signed as it stands: no default is filled in,
         since the runner refuses a request that differs by one byte from the one signed. What
         the router does not rely on (workdir, timeout, network, caches, outputs, detach) is left
         to the runner's own checks, which hold beneath every ticket. A memory that reads as a
-        size is used in host choice; one that does not is the runner's to refuse.
+        size is used in host choice; one that does not is the runner's to refuse. The same holds
+        for `warm`: with a repository and a tree that are text, the key of the tree's slot is
+        computed as the runner will compute it, from this client's name as the ticket will carry
+        it; any other `warm` gives no key and is the runner's to refuse.
         """
         body = _object(payload, "body", ("request", "requires", "wait", "host", "repo"), ("request",))
         request = body["request"]
@@ -570,7 +641,16 @@ class Router:
         if cores > client.max_compute_cores:
             raise Refused(403, f"request.cpus is above this client's max_compute_cores "
                                f"({client.max_compute_cores})")
-        return request, labels, wait, pinned, repo, cores, cpus, memory
+        return request, labels, wait, pinned, repo, cores, cpus, memory, self.slot_key(client, request.get("warm"))
+
+    @staticmethod
+    def slot_key(client, warm):
+        """The key of the warm slot a run of *client* with the request's `warm` object *warm*
+        has on any runner, or "" when there is none to name."""
+        if isinstance(warm, dict) and isinstance(warm.get("repo"), str) and isinstance(warm.get("tree"), str) \
+                and warm["repo"] and warm["tree"]:
+            return ticket.slot_key(client.name, warm["repo"], warm["tree"])
+        return ""
 
     def create(self, client, payload, connected=None):
         """POST /runs: (status, body, headers). 201 with host, data URL and ticket; else why not.
@@ -580,13 +660,14 @@ class Router:
         waiting request is one of its client's live runs, so max_compute_runs bounds how many
         threads a client can hold. *connected*() says whether the client is still there.
         """
-        request, labels, wait, pinned, repo, cores, cpus, memory = self.approve(client, payload)
+        request, labels, wait, pinned, repo, cores, cpus, memory, key = self.approve(client, payload)
         deadline = self.clock() + wait
         try:
             run_id = self.store.compute_create_run(
                 client.name, request["command"], cores=cores, labels=labels, repo_hint=repo,
                 max_concurrent=client.max_compute_runs, max_per_hour=client.max_compute_runs_per_hour,
-                queue_until=deadline, pinned_host=pinned, cpus=cpus, memory_bytes=memory, clock=self.clock)
+                queue_until=deadline, pinned_host=pinned, cpus=cpus, memory_bytes=memory, warm_key=key,
+                clock=self.clock)
         except ComputeLimit as exc:
             if exc.limit == "attempts":
                 # Not a cap the owner sets: what keeps a client that asks in a loop from filling
@@ -784,7 +865,12 @@ class ComputeRoutes:
         return self._json(200, answer, {"Cache-Control": "no-store"})
 
     def _compute_pool(self, client, payload=None, query=None):
-        return self._json(200, self.compute_router.pool())
+        """The pool; with ?repo= and ?tree= (a request's warm.repo and warm.tree), also which
+        hosts hold that tree's warm slot for this client."""
+        asked = {name: ((query or {}).get(name) or [""])[0] for name in ("repo", "tree")}
+        if any(len(value) > 200 for value in asked.values()):
+            return self._json(400, {"error": "repo and tree must be at most 200 characters"})
+        return self._json(200, self.compute_router.pool(self.compute_router.slot_key(client, asked)))
 
     # -- runner routes
     def _compute_register(self, runner, payload=None, query=None):

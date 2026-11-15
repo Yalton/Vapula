@@ -100,14 +100,18 @@ class EndToEnd(ClientCase):
         values = dict(
             host="127.0.0.1", port=0, work_root=str(self.tmp / f"work-{name}"), ticket_secret=secret,
             images=[IMAGE], default_image=IMAGE, max_cpus=4, default_cpus=1, default_memory="512m",
-            controller_url=self.url, runner_token=token, labels=["python", "linux"], controller_timeout=5)
+            controller_url=self.url, runner_token=token, labels=["python", "linux"], controller_timeout=5,
+            # 0: whether a run keeps its build directories must not hang on how full this machine's
+            # disk is (the CI runner has less free than the default floor of 10 GiB).
+            prune_min_free_bytes=0)
+        pressure = changes.pop("pressure", None)       # a fixed CPU pressure to report, not this machine's
         values.update(changes)
         settings = runner_server.Config(**values)
         port = runner_server.DataServer(settings, docker=docker)
         thread = threading.Thread(target=port.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         loop = runner_control.Control(settings, port.service, runner_control.data_url(port.server_address),
-                                      heartbeat=0.2)
+                                      heartbeat=0.2, **({} if pressure is None else {"pressure": lambda: pressure}))
         loop.start()
 
         def stop():
@@ -168,6 +172,40 @@ class EndToEnd(ClientCase):
                       b"run of this size", done.stderr)
         self.assertLess(time.monotonic() - began, 60)
         self.assertEqual(len(port.service._records), 1)
+
+    def test_the_next_run_of_a_tree_goes_to_the_host_that_kept_its_build_directories(self):
+        """The runner names the slot, lists it in its heartbeats, and the router finds the same
+        key for the next request of that tree: each part the real one (vap-oq6f.45)."""
+        docker = self.fake_docker("exit:0")
+        port, _ = self.start_runner(docker, pressure=5.0)
+        other, _ = self.start_runner(docker, "otherbox", pressure=0.0)
+        store = self.app.store
+        self.assertTrue(all(host["warm_slots"] for host in store.compute_hosts()))
+        self.write(".vapula/run.toml", '[warm]\npaths = ["obj"]\n')
+        # By pressure the first run would go to otherbox; the client names testbox.
+        done = self.run_cli("--requires", "python", "--host", "testbox", "--", "true")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        first, = store.compute_runs()
+        self.assertRegex(first["warm_key"], r"^[0-9a-f]{32}$")
+        (volume, _), = port.service.slots._slots().items()
+        self.assertTrue(volume.endswith("-" + first["warm_key"]), volume)       # one key on both sides
+        self.until(lambda: store.compute_host("testbox")["slots"] == [{"key": first["warm_key"], "free": True}],
+                   "the slot being listed as free in a heartbeat")
+        self.assertEqual(store.compute_host("otherbox")["slots"], [])
+        dry = self.run_cli("--requires", "python", "--dry-run", "--", "true")
+        self.assertEqual(dry.stdout.decode().splitlines()[0],
+                         "host: testbox (4 of 4 cores free, holds this tree's kept build directories)")
+        # The next run of the tree follows its slot to the busier host, and starts warm there.
+        done = self.run_cli("--requires", "python", "--", "true")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual([run["host"] for run in store.compute_runs()], ["testbox", "testbox"])
+        self.assertEqual(len(other.service._records), 0)
+        # A run of another tree, and one without warm paths, go by pressure as before.
+        self.write(".vapula/run.toml", "")
+        done = self.run_cli("--requires", "python", "--", "true")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(store.compute_runs()[0]["host"], "otherbox")
+        self.check_nothing_secret(done.stdout + done.stderr + dry.stdout + dry.stderr)
 
     def test_two_runners_of_one_run_each_take_two_runs_and_the_third_waits_and_is_told_no_host(self):
         """vap-oq6f.34. Each host has cores to spare and a runner that holds one run. The router

@@ -39,6 +39,8 @@ def given(flag):
     return [args[index + 1] for index, word in enumerate(args[:-1]) if word == flag]
 
 if args[:2] == ["volume", "inspect"]:
+    if mode == "inspect-fails":
+        sys.exit("Error response from daemon: the daemon is busy")
     if not (state / ("volume-" + args[-1])).exists():
         sys.exit("Error response from daemon: get " + args[-1] + ": no such volume")
     if "json" in given("--format")[0]:      # the labels, as warm.py asks for them
@@ -60,6 +62,10 @@ elif args[:2] == ["volume", "ls"]:
         labels = json.loads(path.read_text())
         if all(labels.get(key) == value for key, value in wanted):
             print(path.name[len("labels-"):])
+elif args[:1] == ["info"]:
+    if mode == "info-fails":
+        sys.exit("Cannot connect to the Docker daemon")
+    print(os.environ.get("FAKE_DOCKER_ROOT", "/var/lib/docker"))
 elif args[:1] == ["version"]:
     print(os.environ.get("FAKE_DOCKER_VERSION", "29.9.1"))
 elif args[:2] == ["image", "inspect"]:
@@ -93,6 +99,17 @@ elif args[0] == "ps":
 elif args[0] == "run":
     if mode == "init-fails" and "chown" in args:
         sys.exit("chown: not permitted")
+    if mode == "init-fails-foreign" and "chown" in args:
+        # The helper fails, and by now the volume of that name is somebody else's.
+        volume = next(word for word in args if word.startswith("type=volume")).split("src=")[1].split(",")[0]
+        (state / ("volume-" + volume)).write_text("")
+        sys.exit("chown: not permitted")
+    if mode == "prepare-hangs" and "du" not in args and "--name" in args:
+        # A helper container that does not end (its image is being pulled, Docker is slow): it
+        # is there until it is removed by name, whatever becomes of this client.
+        (state / ("container-" + named())).touch()
+        while not (state / ("killed-" + named())).exists():
+            time.sleep(0.02)
     if "du" in args:                        # the helper that measures a warm slot, in kilobytes
         print(os.environ.get("FAKE_DOCKER_DU", "8") + "\t/warm")
 '''
@@ -702,3 +719,26 @@ def test_real_consumer_that_stops_reading_leaves_no_container(real):
 def test_real_missing_image_is_a_runner_error(real):
     with pytest.raises(ex.RunnerError, match="cannot create the container"):
         list(ex.execute(real.spec(["true"], image="vapula-runner-test/no-such-image:none", create_timeout=60)))
+
+
+# --- a cache volume is removed only by the call that made it (review of warm slots) ----------
+
+def test_a_cache_volume_docker_would_not_describe_is_neither_made_nor_removed(fake, monkeypatch):
+    (fake.state / "volume-vrun-cache-pip").write_text("")       # there, and not the runner's
+    monkeypatch.setenv("FAKE_DOCKER_MODE", "inspect-fails")
+    spec = fake.spec(caches=[ex.CacheVolume("vrun-cache-pip", "/home/worker/.cache/pip")])
+    with pytest.raises(ex.RunnerError, match="cannot inspect volume vrun-cache-pip"):
+        list(ex.execute(spec, docker=fake.docker))
+    assert fake.verbs()[:1] == ["volume inspect"]
+    assert not {"volume create", "volume rm", "run", "create"} & set(fake.verbs())
+    assert (fake.state / "volume-vrun-cache-pip").exists()
+
+
+def test_a_cache_volume_that_is_no_longer_the_runners_is_not_removed_after_a_failed_helper(fake, monkeypatch):
+    monkeypatch.setenv("FAKE_DOCKER_MODE", "init-fails-foreign")
+    spec = fake.spec(caches=[ex.CacheVolume("vrun-cache-pip", "/home/worker/.cache/pip")])
+    with pytest.raises(ex.RunnerError, match="cannot prepare volume vrun-cache-pip"):
+        list(ex.execute(spec, docker=fake.docker))
+    assert "volume rm" not in fake.verbs() and (fake.state / "volume-vrun-cache-pip").exists()
+    # The labels were read again just before the removal that did not happen.
+    assert fake.verbs()[:4] == ["volume inspect", "volume create", "run", "volume inspect"]

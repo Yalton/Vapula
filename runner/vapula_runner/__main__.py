@@ -6,7 +6,9 @@ and runner_token) it also registers there, heartbeats and reports each run's
 result (control.py); without one it stands alone and calls nobody. Either way
 the sweeper (sweep.py) removes, now and every few minutes, the containers and
 run directories of this work root that no live run owns: what a crash left.
-On SIGTERM or SIGINT it stops listening and sweeping, cancels every run, waits
+The pruner (prune.py) deletes, now and every hour, the warm slots nobody has
+used for two weeks.
+On SIGTERM or SIGINT it stops listening, sweeping and pruning, cancels every run, waits
 for each to remove its container and directory, and then reports their
 results if the controller answers within a few seconds.
 """
@@ -20,6 +22,7 @@ import sys
 import threading
 
 from .control import Control, data_url
+from .prune import Pruner
 from .server import ConfigError, DataServer, load_config
 from .sweep import Sweeper
 
@@ -56,13 +59,21 @@ def main(argv=None) -> int:
                  control.address)
     else:
         log.info("no controller configured: standing alone")
+    # Before any run is admitted (the port is bound, and nothing is read from it until
+    # serve_forever below): what a runner that died left of its slots, and where Docker keeps them.
+    server.service.slots.recover()
+    server.service.find_docker_root()
     # In a thread of its own: a Docker that hangs holds up neither the data port nor the stop.
     sweeper = Sweeper(server.service, on_lost=control.run_lost if control is not None else None)
     sweeper.start()
+    pruner = Pruner(server.service)
+    server.service.disk_short = pruner.ask
+    pruner.start()
     try:
         server.serve_forever()
     finally:
         sweeper.close()         # before the runs are cancelled: their own clean-up takes them
+        pruner.close()          # ... and no slot is deleted while they release theirs
         server.close()          # every run is cancelled and cleaned up, and its result noted
         if control is not None:
             control.close()     # ... and reported, if the controller answers in time

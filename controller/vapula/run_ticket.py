@@ -9,6 +9,7 @@ it starts a run, `check_request`.
 
 This module is shared with the controller, so it imports nothing but the
 standard library and nothing else from the runner. It works on Python 3.9.
+It also holds `slot_key`, the one other thing both sides must compute alike.
 
 The text of a ticket (ASCII letters, digits, `.`, `-` and `_` only):
 
@@ -88,6 +89,15 @@ class Ticket(NamedTuple):
     client: str
     expires: int
     request: str = ""       # the request field of a ticket that can start a run, else ""
+
+
+def slot_key(client: str, repo: str, tree: str) -> str:
+    """What names one working tree's warm slot (docs/compute-offload.md, "Warm build
+    directories"): 32 hex digits (128 bits) of a hash over the client's name (from the ticket) and the
+    repository and tree of the request's `warm` object. The runner names the slot's volume with
+    it and lists it in its heartbeats; the controller's router computes it for the run it signs,
+    to prefer a host that holds the slot. Both use this one function."""
+    return hashlib.sha256(json.dumps([client, repo, tree], separators=(",", ":")).encode()).hexdigest()[:32]
 
 
 def check_secret(secret: object) -> bytes:
