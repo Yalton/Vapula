@@ -7,27 +7,27 @@ holds one of them, the runner takes no new run and says so to the controller (co
 sends its runs elsewhere. Runs already going are not touched.
 
 The file is expected to exist all the time, so that it exists says nothing: only a lock held on
-it does. The test is a shared, non-blocking flock that is released at once:
+it does. The test reads the kernel's list of locks, /proc/locks, and looks for the file there. It
+takes no lock itself:
 
-- It fails only against an exclusive lock, which is what flock(1) and a plain flock(fd, LOCK_EX)
-  take. A process that holds the file shared is not seen as work.
-- Being shared, two tests in the same instant (the heartbeat and a run request, or two runners on
-  one host) never see each other.
-- For the instant it is held, a tool that takes the lock without waiting (flock -n) may be told
-  the file is locked. Nothing can be done about that with flock; the instant is as short as two
-  system calls.
+- A tool that takes the lock without waiting (flock -n) is never told the file is locked because
+  of the test. An earlier form of the test took a shared lock for an instant and could do that.
+- Any lock another process holds on the file counts, exclusive or shared, flock(2) or fcntl(2).
+  A process only waiting for the lock does not.
+- The list is this host's: a runner inside a container sees only the locks of its own process
+  namespace, so the runner must run where the other work does.
 
 A file that is missing, or lies in a directory that is missing, is not busy. One that is there and
-cannot be opened or tested counts as busy, and the reason says why: a host that cannot tell
-whether its other work is running does not start a run on top of it.
+cannot be looked at, or a list of locks that cannot be read, counts as busy, and the reason says
+why: a host that cannot tell whether its other work is running does not start a run on top of it.
 
 Standard library only.
 """
 
 from __future__ import annotations
 
-import fcntl
 import os
+import re
 from typing import Sequence
 
 MAX_LOCKS = 16          # lock files one runner may name
@@ -46,28 +46,64 @@ def check_paths(paths: object) -> bool:
         for path in paths)
 
 
-def held(path: str) -> str:
-    """Why the lock file *path* makes this host busy, or "" when it does not: nobody holds it
-    exclusively, or it is not there."""
+LOCKS = "/proc/locks"
+MOUNTS = "/proc/self/mountinfo"
+
+
+def _devices(path: str, found: os.stat_result) -> set:
+    """The device numbers, as (major, minor), under which the kernel may list a lock on *path*:
+    the one stat gives, and the one of the file system it is mounted from. They differ where a
+    file system gives each subvolume a device number of its own (btrfs)."""
+    devices = {(os.major(found.st_dev), os.minor(found.st_dev))}
     try:
-        # Nothing is written and nothing is created. O_NONBLOCK: a path that turns out to be a
-        # FIFO must not hold the heartbeat up.
-        handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+        real, best = os.path.realpath(path), ""
+        with open(MOUNTS, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) < 5:
+                    continue
+                # Octal escapes stand for the space, tab, newline and backslash of a mount point.
+                point = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), fields[4])
+                under = real == point or real.startswith(point.rstrip("/") + "/")
+                major, _, minor = fields[2].partition(":")
+                if under and len(point) >= len(best) and major.isdigit() and minor.isdigit():
+                    best = point
+                    mounted = (int(major), int(minor))
+        if best:
+            devices.add(mounted)
+    except OSError:
+        pass                # the device stat gave is still looked for
+    return devices
+
+
+def held(path: str) -> str:
+    """Why the lock file *path* makes this host busy, or "" when it does not: no process holds a
+    lock on it, or it is not there. Takes no lock and opens nothing but the kernel's lists."""
+    try:
+        found = os.stat(path)
     except (FileNotFoundError, NotADirectoryError):
         return ""
     except OSError as error:
-        return _shown(f"cannot open the lock file {path}: {error.strerror}")[:MAX_REASON]
+        return _shown(f"cannot look at the lock file {path}: {error.strerror}")[:MAX_REASON]
+    devices = _devices(path, found)
     try:
+        with open(LOCKS, encoding="ascii", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError as error:
+        return _shown(f"cannot test the lock file {path}: {LOCKS}: {error.strerror}")[:MAX_REASON]
+    for line in lines:
+        # "12: FLOCK  ADVISORY  WRITE 4242 fd:00:5805624 0 EOF"; a waiter has "->" after the number.
+        fields = line.split()
+        if len(fields) < 6 or fields[1] == "->":
+            continue
+        parts = fields[5].split(":")
         try:
-            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
+            where = (int(parts[0], 16), int(parts[1], 16), int(parts[2]))
+        except (IndexError, ValueError):
+            continue
+        if where[2] == found.st_ino and where[:2] in devices and fields[4] != str(os.getpid()):
             return _shown(f"another process holds the lock file {path}")[:MAX_REASON]
-        except OSError as error:
-            return _shown(f"cannot test the lock file {path}: {error.strerror}")[:MAX_REASON]
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        return ""
-    finally:
-        os.close(handle)
+    return ""
 
 
 def reason(paths: Sequence[str]) -> str:

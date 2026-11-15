@@ -407,12 +407,14 @@ runs off it while that work goes on, name the lock file the work takes:
 "busy_locks": ["/home/<ACCOUNT>/sundering-eval/lock"]
 ```
 
-Before each heartbeat, and when a run request arrives, the runner tests
-each file: it opens it read-only, asks for a shared `flock` without
-waiting, and gives it up at once. It never holds the lock for longer than
-that, and never writes or creates the file.
+Before each heartbeat, and when a run request arrives, the runner looks
+each file up in the kernel's list of locks (`/proc/locks`). It takes no
+lock itself and never opens, writes or creates the file, so a tool that
+takes the lock without waiting (`flock -n`) is never refused because of
+the runner.
 
-- Another process holds the file exclusively: the host is busy. The runner
+- Another process holds a lock on the file, exclusive or shared: the host
+  is busy. The runner
   says so to the controller (`busy`, with the path in `busy_reason`), which
   sends it no run, also not one that names the host. A run that arrives
   all the same, chosen on a heartbeat from before the lock was taken, is
@@ -421,16 +423,16 @@ that, and never writes or creates the file.
 - The file does not exist, or its directory does not: not busy. So is a
   file that exists and that nobody holds, which is how such lock files
   spend most of their time.
-- The file exists and cannot be opened or tested (the runner's account may
-  not read it, a link that leads nowhere useful): busy, with the reason,
-  since the runner cannot tell. Give the runner's account read access.
+- The file exists and cannot be looked at (a directory the runner's
+  account may not enter, a link that leads nowhere useful), or the list of
+  locks cannot be read: busy, with the reason, since the runner cannot
+  tell.
 - Runs that are already going are not touched: they finish, can be read
   and cancelled, and report their results.
 
-The test is a shared lock so that two tests of one file never see each
-other. It follows that work which itself takes the file shared is not
-seen; `flock FILE command`, the default of flock(1) and what sundering's
-tools do, takes it exclusively. The runner logs one line when the host
+A process that only waits for the lock does not count. The list is the
+host's own: a runner in a container would see only the locks of its own
+process namespace, so the runner must run where the other work does. The runner logs one line when the host
 becomes busy and one when it no longer is.
 
 For a host that should take no run for a while whatever runs on it, the

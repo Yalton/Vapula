@@ -80,18 +80,65 @@ def test_a_missing_lock_file_or_directory_is_not_busy(tmp_path, lock):
     assert busy.reason([]) == ""
 
 
-def test_the_test_holds_nothing_afterwards(lock):
+def test_the_test_takes_no_lock_so_a_tool_that_does_not_wait_never_loses_to_it(lock, monkeypatch):
+    # sundering's tools take their lock with `flock -n` and report the box busy when refused: a test
+    # that held the file, even shared and for an instant, could make an idle box look busy to them.
+    def refuse(*_):
+        raise AssertionError("the test must not take a lock")
+
+    monkeypatch.setattr(fcntl, "flock", refuse)
+    monkeypatch.setattr(fcntl, "lockf", refuse)
+    opened = []
+    real = os.open
+    monkeypatch.setattr(os, "open", lambda path, *more, **kw: opened.append(path) or real(path, *more, **kw))
     assert busy.held(str(lock)) == ""
-    # Were the test's own lock still held, this exclusive one would be refused.
-    with open(lock) as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert str(lock) not in [str(path) for path in opened]
 
 
-def test_the_test_is_a_shared_lock_so_two_tests_never_see_each_other(lock, hold):
-    # Two runners on one host, or the heartbeat and a run request of one runner, may test the same
-    # file in the same instant: a process holding it shared, as the test itself does, is not work.
-    hold(lock, "shared")
+def test_a_lock_held_shared_is_work_too_and_two_tests_never_see_each_other(lock, hold):
+    # The test takes nothing, so the heartbeat and a run request, or two runners on one host, cannot
+    # see each other; and work that holds the file shared is seen (vap-oq6f.60).
+    assert busy.held(str(lock)) == "" and busy.held(str(lock)) == ""
+    holder = hold(lock, "shared")
+    assert "holds" in busy.held(str(lock))
+    holder.release()
     assert busy.held(str(lock)) == ""
+
+
+def test_a_process_waiting_for_the_lock_is_not_a_holder(lock, hold):
+    holder = hold(lock)
+    waiter = subprocess.Popen([sys.executable, "-c", HOLD, str(lock), "exclusive"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        assert "holds" in busy.held(str(lock))
+        waiter.stdin.close()            # it ends as soon as it gets the lock
+        holder.release()
+        waiter.wait(10)
+        assert busy.held(str(lock)) == ""
+    finally:
+        waiter.kill()
+        waiter.stdout.close()
+
+
+def test_a_lock_on_another_file_with_the_same_number_elsewhere_is_not_this_one(lock, tmp_path, monkeypatch):
+    found = os.stat(lock)
+    listing = tmp_path / "locks"
+    monkeypatch.setattr(busy, "LOCKS", str(listing))
+    ours = f"{os.major(found.st_dev):02x}:{os.minor(found.st_dev):02x}:{found.st_ino}"
+    other = os.getpid() + 1                 # any process but this one, which may itself be number 1
+    listing.write_text(f"1: FLOCK  ADVISORY  WRITE {other} ff:fe:{found.st_ino} 0 EOF\n"
+                       f"2: -> FLOCK  ADVISORY  WRITE {other} {ours} 0 EOF\n"
+                       f"3: FLOCK  ADVISORY  WRITE {os.getpid()} {ours} 0 EOF\n"
+                       "4: nonsense\n")
+    assert busy.held(str(lock)) == ""
+    listing.write_text(f"1: POSIX  ADVISORY  READ {other} {ours} 0 EOF\n")
+    assert "holds" in busy.held(str(lock))
+
+
+def test_a_list_of_locks_that_cannot_be_read_counts_as_busy(lock, tmp_path, monkeypatch):
+    monkeypatch.setattr(busy, "LOCKS", str(tmp_path / "no-such-list"))
+    why = busy.held(str(lock))
+    assert why and "cannot test" in why
 
 
 def test_any_one_held_lock_of_several_is_enough_and_is_the_one_named(tmp_path, lock, hold):
@@ -102,7 +149,7 @@ def test_any_one_held_lock_of_several_is_enough_and_is_the_one_named(tmp_path, l
     assert str(other) in why and str(lock) not in why
 
 
-def test_a_lock_file_that_cannot_be_opened_counts_as_busy_and_says_so(tmp_path):
+def test_a_lock_file_that_cannot_be_looked_at_counts_as_busy_and_says_so(tmp_path):
     # Not a matter of permissions (the tests may run as root): a link that leads to itself.
     loop = tmp_path / "loop"
     os.symlink(loop, loop)

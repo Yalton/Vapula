@@ -244,9 +244,11 @@ none of them touches a run that is already there:
 
 - **The host says it is busy with other work** (`vap-oq6f.54`). The
   runner's configuration may name lock files (`busy_locks`). Before each
-  heartbeat, and when a run request arrives, the runner tests each with a
-  non-blocking shared `flock` that it gives up at once. A file another
-  process holds exclusively means the host is busy; a file that does not
+  heartbeat, and when a run request arrives, the runner looks each up in
+  the kernel's list of locks (`/proc/locks`) and takes no lock itself, so a
+  tool that takes its lock without waiting is never refused because of
+  the runner. A file another process holds a lock on, exclusive or shared,
+  means the host is busy; a file that does not
   exist means it is not, and so does one that merely exists. The runner
   says so in its registration and heartbeats (`busy`, `busy_reason`), and
   the router gives such a host no run, pinned or not. A run that reaches
