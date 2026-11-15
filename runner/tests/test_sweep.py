@@ -801,7 +801,7 @@ def test_the_control_loop_reports_a_lost_run_as_failed_and_never_over_a_result_i
     settings = config(tmp_path, controller_url=URL, runner_token=TOKEN)
     script = Script()
     loop = control.Control(settings, Runs(), "http://127.0.0.1:8787", controller=script, clock=Clock(),
-                           pressure=lambda: None)
+                           pressure=lambda: None, cores=lambda: None)
     loop.run_ended(record("r1"))
     loop.run_lost("r1", sweep.LOST_REASON)                          # its own result stands
     loop.run_lost("r2", sweep.LOST_REASON + "\nsecond line")

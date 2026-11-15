@@ -442,11 +442,17 @@ CREATE INDEX IF NOT EXISTS compute_runs_state ON compute_runs (state, queued_at)
 # its runner says the host is busy with work Vapula did not start (NULL: it does not say, an older
 # runner, and then not busy), as of its last heartbeat or registration; busy_reason, the runner's
 # one line on why; disabled_reason, the owner's words for why enabled is 0 ('' when enabled).
+# Cores in use by other work (vap-oq6f.58). compute_hosts: host_cores, all the cores of the host
+# (cores is only what it gives the pool); cores_in_use_elsewhere, how many of them work that is
+# not the runner's own runs was using, as of its last heartbeat or registration. Each NULL when
+# its runner did not say (an older runner, or a kernel that does not tell), and then every core
+# counts as idle.
 COMPUTE_MIGRATIONS = {
     "compute_hosts": {"disk_json": "TEXT NOT NULL DEFAULT '{}'", "max_runs": "INTEGER", "max_run_cpus": "REAL",
                       "max_run_memory_bytes": "INTEGER", "warm_slots": "INTEGER",
                       "slots_json": "TEXT NOT NULL DEFAULT '[]'", "busy": "INTEGER",
-                      "busy_reason": "TEXT NOT NULL DEFAULT ''", "disabled_reason": "TEXT NOT NULL DEFAULT ''"},
+                      "busy_reason": "TEXT NOT NULL DEFAULT ''", "disabled_reason": "TEXT NOT NULL DEFAULT ''",
+                      "host_cores": "INTEGER", "cores_in_use_elsewhere": "REAL"},
     "compute_runs": {"queue_until": "REAL", "pinned_host": "TEXT NOT NULL DEFAULT ''",
                      "stop_requested_at": "REAL", "timings_json": "TEXT NOT NULL DEFAULT '{}'",
                      "cpus": "REAL", "memory_bytes": "INTEGER", "warm_key": "TEXT NOT NULL DEFAULT ''"},

@@ -160,6 +160,9 @@ class RunSpec:
     create_timeout: float = 900     # covers pulling the image
 
 
+_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")     # a container's full id, as `docker create` prints it
+
+
 def container_name(run_id: str) -> str:
     return NAME_PREFIX + run_id
 
@@ -602,6 +605,10 @@ class Run:
         self.exit_status: int | None = None
         self.outcome: str | None = None     # EXITED, TIMED_OUT or CANCELLED once output() ends
         self.cleanup_errors: list[str] = []
+        # The id of the run's container while its command runs, as `docker create` printed it;
+        # None before and after, and when docker printed no id. By it cores.py finds the
+        # container's cgroup and so what the run used of the host's cores.
+        self.container_id: str | None = None
         self._docker = list(docker)
         self._containers: list[str] = []    # every name handed to docker, for removal
         self._process: subprocess.Popen | None = None
@@ -708,6 +715,9 @@ class Run:
                     raise RunnerError(f"creating the container for {self.spec.image} timed out") from None
                 if created.returncode != 0:
                     raise RunnerError(f"cannot create the container: {created.stderr.strip()}")
+                printed = (created.stdout or "").strip().splitlines()[-1:]
+                if printed and _CONTAINER_ID.fullmatch(printed[0].strip()):
+                    self.container_id = printed[0].strip()
             if not self._cancel.is_set():
                 yield from self._stream(name)
             else:
@@ -716,6 +726,7 @@ class Run:
         except OSError as error:
             raise RunnerError(f"cannot run docker: {error}") from error
         finally:
+            self.container_id = None        # the command is over, however it ended
             if not finished:
                 try:
                     self.close()

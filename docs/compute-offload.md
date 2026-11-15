@@ -185,7 +185,8 @@ A new controller module beside `job_api.py`. It owns two tables added to
 - `compute_hosts`: name, labels, cores (what the host gives the pool),
   memory, runner version, data URL, last heartbeat, last pressure reading,
   running runs, enabled flag (and the owner's reason when it is off),
-  whether its runner says the host is busy with other work (and why), and
+  whether its runner says the host is busy with other work (and why), all
+  the cores the host has and how many of them other work is using, and
   what its runner takes: runs at once, and the most cpus and memory of one
   run.
 - `compute_runs`: id, client, repository hint, command, requested labels,
@@ -205,12 +206,16 @@ A new controller module beside `job_api.py`. It owns two tables added to
    the router's own record, not from the last heartbeat.
 3. Drop hosts holding an exclusive run, and, if the request is exclusive,
    hosts with any run.
-4. Drop hosts whose CPU pressure is above the threshold, unless the run
+4. Drop hosts that do not have as many cores idle as the run asks for:
+   all the host's cores, less those in use by work Vapula did not start,
+   less those of the pool runs it already has (see "Staying out of the way
+   of other work"). This holds for a run that names the host too.
+5. Drop hosts whose CPU pressure is above the threshold, unless the run
    names the host (`--host`).
-5. Of the rest, prefer a host that holds a free warm slot for this tree
+6. Of the rest, prefer a host that holds a free warm slot for this tree
    (see "Warm build directories"); then take the lowest CPU pressure; break
    ties by most free cores.
-6. If none remain, queue the request in arrival order until `--wait`
+7. If none remain, queue the request in arrival order until `--wait`
    expires, then answer 75. A request that no enabled host could ever take
    (labels no host has, or a size above every host's limits) is not queued:
    it is answered at once, also 75.
@@ -239,7 +244,7 @@ exclusive, and a runner standing alone has no such rule.
 
 ### Staying out of the way of other work
 
-A pool host is somebody's machine first. Three things keep runs off it, and
+A pool host is somebody's machine first. Four things keep runs off it, and
 none of them touches a run that is already there:
 
 - **The host says it is busy with other work** (`vap-oq6f.54`). The
@@ -265,16 +270,68 @@ none of them touches a run that is already there:
   pinned or not, and is not waited for. There is no route and no client
   command for it: the job API has no owner scope, and who else may switch
   a host off is not decided.
+- **Other work is using the host's cores** (`vap-oq6f.58`). A run of N
+  cores is given only to a host with N cores idle, counted over the whole
+  host: all its cores, less those in use by work that is not the pool's,
+  less those of the pool runs it already has. This is the rule that keeps
+  a run off a host where somebody's benchmark, test run or transcode is
+  going on and holds no lock. When no host has the room the run waits in
+  the queue as for a full pool, up to `--wait`. A run that names its host
+  with `--host` obeys it as well: the point is not to slow down work the
+  pool does not own, and naming the host does not make that work matter
+  less. To look into a host that is in use, ask for fewer cores.
 - **The host is short of CPU** (`vap-oq6f.32`). Runners report pressure
-  from `/proc/pressure/cpu`, so a host that is busy with something Vapula
-  did not start and that holds no lock (a game on a Steam rig, a media
-  transcode) is seen. A host above the threshold is dropped, not ranked
+  from `/proc/pressure/cpu`: the time tasks spend waiting for a CPU, which
+  says a host has more to do than it has cores. A host above the threshold is dropped, not ranked
   last: when every host that fits is above it, the run waits in the queue
   as it does for a full pool, up to `--wait`, and is not started on a host
   that is already short. A run that names its host with `--host` is the one
   exception: naming a loaded host is how one is looked into.
 
-What is measured is the `some avg10` line: the percent of the last ten
+**Cores in use.** The runner reads the first line of `/proc/stat` with
+every heartbeat: the time all cores together spent busy (user, nice,
+system, irq, softirq and steal; not idle, and not waiting for a disk) out
+of all the time there was. That share times the number of cores is the
+cores in use on the host. From it the runner takes what its own runs used,
+and reports the rest as `cores_in_use_elsewhere`, with `host_cores`, all
+the cores the host has (`cores` stays what it gives the pool).
+
+- What a run *used* is taken off, read from its container's cgroup
+  (`cpu.stat`, `usage_usec`), not what it *may* use. A run that is allowed
+  four cores and is using none yet would otherwise hide four cores of
+  somebody else's work, and a second run would be started on top of that
+  work. The router counts a pool run once, on its side, for the cores it
+  may use: so a pool run working at its limit on an otherwise idle host
+  leaves `cores_in_use_elsewhere` near zero and does not make the host
+  look busy to the router that put it there.
+- Where the container's count cannot be read (cgroup v1, or a layout other
+  than Docker's two under cgroup v2), and for the one span in which a run
+  ended and its cgroup went with it, the run is taken off for the cores it
+  is allowed. That errs towards a host looking idle; the other way round a
+  pool run would count as other work and close the host to the pool.
+- The runner's own process (unpacking a snapshot, packing outputs) is
+  taken off as well. Its helper containers are not: they are short and
+  held to one core.
+- The figure is the mean over the last 30 seconds, each span between two
+  heartbeats weighted by its length, so one spike or one quiet second does
+  not flip a host. A job that starts on a host therefore shows in full
+  after 30 seconds, and a sixth of it after the first heartbeat. A span in
+  which a counter went backwards is left out. Until a runner has two
+  samples it sends `host_cores` alone.
+- Other work of up to half a core is let pass (`idle_slack` in the pool
+  listing): a run of N cores is given to a host with N minus 0.5 idle. No
+  host is wholly idle, and without it a host that gives the pool all its
+  cores could never be filled.
+
+This is the check that matters for a host other people use. On 2026-11-15
+mlbox (12 cores) reported a pressure of 0.45 while a ten-thread test run
+was going on there, and 3.56 a minute after it ended: ten threads on twelve
+cores wait for nothing, so the pressure stayed near zero while the host was
+almost fully used, and a pool run of four cores would have been started on
+top of it. By the cores in use the same host reads about ten of twelve in
+use and two idle.
+
+**Pressure.** What is measured is the `some avg10` line: the percent of the last ten
 seconds in which at least one task waited for a CPU. It is a share of time
 between 0 and 100, not a load figure that grows with the number of tasks,
 so the threshold is compared as it is on hosts of any size and is not
@@ -284,14 +341,20 @@ may be set per host (`high_pressure` in the host's entry of
 `compute.runners`). The default is a guess; no pool host has been measured.
 
 Each state shows in `GET /pool` (`enabled` and `disabled_reason`, `busy`
-and `busy_reason`, `over_pressure` and `high_pressure`) and in `python3 -m
-vapula.compute_admin list`.
+and `busy_reason`, `host_cores`, `cores_in_use_elsewhere` and `idle_cores`,
+`over_pressure` and `high_pressure`) and in `python3 -m
+vapula.compute_admin list`, which has a column for the idle cores and says
+how many cores other work is using. `vapula run --dry-run` prints, under
+the host it would be given, one `passed over:` line for each host that
+could take the run and is given none now, with the reason.
 
-A runner from before `busy` says nothing of it and is read as not busy. A
-controller from before it refuses a registration or heartbeat that has it
-(400); the runner then sends the form that controller knows, logs one
-warning, and tries the full form again every five minutes and when it
-registers anew.
+A runner from before `busy` says nothing of it and is read as not busy; one
+from before `cores_in_use_elsewhere`, or on a kernel whose `/proc/stat`
+cannot be read, says nothing of its cores and every one of them counts as
+idle, as before. A controller from before a key refuses a registration or
+heartbeat that has it (400); the runner then sends the form that
+controller knows, logs one warning, and tries the full form again every
+five minutes and when it registers anew.
 
 ### API
 
@@ -304,9 +367,9 @@ Under `/api/v1/compute`, added to the route table in `job_api.py`:
 | `POST /runs/{id}/stop` | client | cancel |
 | `POST /runs/{id}/ticket` | client | a fresh ticket for its own run: status, outputs and cancel on the runner, never a start |
 | `GET /runs` | client | this client's recent runs |
-| `GET /pool` | client | hosts, labels, free cores, pressure, whether each is disabled, busy elsewhere or above its pressure threshold, queue length |
+| `GET /pool` | client | hosts, labels, free cores, idle cores, pressure, whether each is disabled, busy elsewhere, in use by other work or above its pressure threshold, queue length |
 | `POST /hosts/register` | runner | announce name, labels, cores, version, data URL, and the runs and run size it takes |
-| `POST /hosts/heartbeat` | runner | pressure, running runs, whether the host is busy with other work; answers runs to stop |
+| `POST /hosts/heartbeat` | runner | pressure, running runs, whether the host is busy with other work, its cores and how many other work is using; answers runs to stop |
 | `POST /runs/{id}/result` | runner | exit status, timings, failure reason |
 
 ### MCP tools

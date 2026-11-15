@@ -1111,6 +1111,18 @@ def test_a_client_that_disconnects_cancels_its_run(port, docker):
     assert "kill" in docker.verbs() and port.left_behind() == [] and docker.containers() == []
 
 
+def test_the_service_lists_the_containers_of_its_runs_while_their_commands_run(port, docker, monkeypatch):
+    """For cores.py: whose CPU time is the runner's own runs', and how many cores each may use."""
+    monkeypatch.setenv("FAKE_DOCKER_CONTAINER_ID", "9d" * 32)
+    assert port.service.own_containers() == []
+    docker.mode("hang")
+    connection = attach(port, "r1", {"cpus": 1.5})
+    assert port.service.own_containers() == [("r1", 1.5, "9d" * 32)]
+    connection.close()
+    port.wait("r1")
+    assert port.service.own_containers() == []
+
+
 def test_a_client_that_dies_without_closing_is_noticed_at_the_next_write(make_port, docker):
     port = make_port(keepalive=0.2)
     docker.mode("hang")

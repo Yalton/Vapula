@@ -1684,8 +1684,11 @@ class ClientRunTests(RouterCase):
         status, pool = self.call("GET", "/pool")
         self.assertEqual(status, 200)
         not_now = {"disabled_reason": "", "busy": False, "busy_reason": "", "high_pressure": compute.HIGH_PRESSURE,
-                   "over_pressure": False}
-        self.assertEqual(pool, {"queue": 1, "exclusive_labels": [], "high_pressure": compute.HIGH_PRESSURE, "hosts": [
+                   "over_pressure": False,
+                   # Neither runner says how many cores other work is using: not known, and no limit.
+                   "host_cores": None, "cores_in_use_elsewhere": None, "idle_cores": None}
+        self.assertEqual(pool, {"queue": 1, "exclusive_labels": [], "high_pressure": compute.HIGH_PRESSURE,
+                                "idle_slack": compute.IDLE_SLACK, "hosts": [
             {"name": "mediahost", "labels": ["dotnet8"], "cores": 8, "free_cores": 8, "memory_mb": 64000,
              "pressure": None, "running": 0, "exclusive": False, "max_runs": 2, "max_run_cpus": 4.0,
              "max_run_memory_bytes": 8 << 30, "enabled": True, "live": True, "runner_version": "0.1", "disk": {},
@@ -2070,6 +2073,194 @@ class PressureTests(RouterCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(config.ConfigError):
                     load(bad)
+
+
+class IdleCoreTests(RouterCase):
+    """A run of N cores is given only to a host with N cores idle (vap-oq6f.58): all the host's
+    cores, less those in use by work Vapula did not start, less those of the pool runs it has.
+    CPU pressure does not say this: ten threads on twelve cores wait for nothing."""
+
+    def host(self, name, **facts):
+        return {"name": name, "enabled": True, "last_heartbeat_at": self.clock(), "labels": ["python"],
+                "cores": 12, "pressure": 0.0, **facts}
+
+    def choose(self, hosts, free=None, **more):
+        free = free or {host["name"]: host["cores"] for host in hosts}
+        chosen = compute.choose_host(hosts, free, now=self.clock(), **{"cores": 4, **more})
+        return chosen and chosen["name"]
+
+    def pool(self):
+        return {host["name"]: host for host in self.call("GET", "/pool")[1]["hosts"]}
+
+    def mlbox(self, in_use, **more):
+        """mlbox heartbeats as on 2026-11-15: twelve cores, next to no pressure, *in_use* cores busy."""
+        return self.beat(pressure=0.45, host_cores=12, cores_in_use_elsewhere=in_use, **more)
+
+    def two(self):
+        self.register(cores=12)
+        self.register(MEDIABOX_TOKEN, cores=16)
+        self.mlbox(0.0)
+        self.beat(MEDIABOX_TOKEN, pressure=3.0, host_cores=16, cores_in_use_elsewhere=0.0)
+
+    def test_the_rule_on_the_pure_function(self):
+        used = self.host("a", host_cores=12, cores_in_use_elsewhere=10.0)
+        free = self.host("b", pressure=9.0, cores=16, host_cores=16, cores_in_use_elsewhere=1.0)
+        self.assertEqual(self.choose([used, free]), "b")       # a has the lower pressure, and no room
+        self.assertIsNone(self.choose([used]))
+        self.assertEqual(self.choose([used], cores=2), "a")    # two cores are idle there
+        self.assertIsNone(self.choose([used], cores=3))
+        # The cores of the pool runs the host already has are not idle either.
+        some = self.host("a", host_cores=12, cores_in_use_elsewhere=4.0)
+        self.assertEqual(self.choose([some], free={"a": 8}), "a")      # 12 - 4 - 4 = 4
+        self.assertIsNone(self.choose([some], free={"a": 4}))           # 12 - 4 - 8 = 0, though the pool has 4 left
+        # Other work of under half a core is the system's own noise, and keeps no run out.
+        self.assertEqual(self.choose([self.host("a", host_cores=12, cores_in_use_elsewhere=8.5)]), "a")
+        self.assertIsNone(self.choose([self.host("a", host_cores=12, cores_in_use_elsewhere=8.51)]))
+        # It is the host's cores that count, not the fewer it gives the pool.
+        self.assertEqual(self.choose([self.host("a", cores=8, host_cores=32, cores_in_use_elsewhere=20.0)]), "a")
+        self.assertIsNone(self.choose([self.host("a", cores=8, host_cores=32, cores_in_use_elsewhere=29.0)]))
+
+    def test_a_runner_that_says_nothing_has_every_core_idle(self):
+        # A runner from before the keys: its row has no such value, or none at all.
+        for facts in ({}, {"host_cores": None, "cores_in_use_elsewhere": None},
+                      {"host_cores": 12, "cores_in_use_elsewhere": None},      # no figure yet: a first sample
+                      {"host_cores": None, "cores_in_use_elsewhere": 11.0}):
+            with self.subTest(facts=facts):
+                self.assertEqual(self.choose([self.host("a", **facts)]), "a")
+                self.assertIsNone(compute.idle_cores(self.host("a", **facts)))
+        self.assertEqual(compute.idle_cores(self.host("a", host_cores=12, cores_in_use_elsewhere=9.6)), 2.4)
+        self.assertEqual(compute.idle_cores(self.host("a", host_cores=12, cores_in_use_elsewhere=9.6), 2), 0.4)
+        self.assertEqual(compute.idle_cores(self.host("a", host_cores=12, cores_in_use_elsewhere=9.6), 4), 0.0)
+
+    def test_a_pinned_run_obeys_it_on_the_pure_function(self):
+        hosts = [self.host("a", host_cores=12, cores_in_use_elsewhere=10.0), self.host("b")]
+        self.assertIsNone(self.choose(hosts, pinned="a"))
+        self.assertEqual(self.choose(hosts, pinned="a", cores=2), "a")
+
+    def test_a_host_whose_cores_are_in_use_is_passed_over_and_the_pool_says_why(self):
+        self.two()
+        self.mlbox(9.6)                     # ten threads of somebody's test run; pressure 0.45
+        for _ in range(2):
+            self.assertEqual(self.start()["host"], "mediahost")      # mlbox has the lower pressure, and no room
+        pool = self.pool()
+        self.assertEqual({key: pool["mlbox"][key] for key in ("cores", "free_cores", "host_cores",
+                                                               "cores_in_use_elsewhere", "idle_cores",
+                                                               "over_pressure", "busy")},
+                         {"cores": 12, "free_cores": 12, "host_cores": 12, "cores_in_use_elsewhere": 9.6,
+                          "idle_cores": 2.4, "over_pressure": False, "busy": False})
+        self.assertEqual((pool["mediahost"]["host_cores"], pool["mediahost"]["cores_in_use_elsewhere"],
+                          pool["mediahost"]["idle_cores"]), (16, 0.0, 8.0))
+        self.assertEqual(self.call("GET", "/pool")[1]["idle_slack"], 0.5)
+        # A run small enough for what is idle there is taken.
+        self.assertEqual(self.start(request=self.request(cpus=2), host="mlbox")["host"], "mlbox")
+        self.assertEqual(self.pool()["mlbox"]["idle_cores"], 0.4)
+
+    def test_with_no_room_on_any_host_the_run_queues_for_the_wait_as_for_a_full_pool(self):
+        self.register(cores=12)
+        self.register(MEDIABOX_TOKEN, cores=16)
+        beats = lambda: (self.mlbox(9.6), self.beat(MEDIABOX_TOKEN, host_cores=16, cores_in_use_elsewhere=13.0))  # noqa: E731
+        beats()
+        self.while_queued = beats
+        status, headers, payload = self.call("POST", "/runs", {"request": self.request(), "wait": 5}, raw=True)
+        answer = json.loads(payload)
+        self.assertEqual((status, answer["reason"], headers["Retry-After"], self.pauses),
+                         (503, "no host free", "30", [1.0] * 5))
+        self.assertEqual(self.run_row(answer["run"]["id"])["host"], "")
+        # Without a wait it is answered at once, and as a busy pool, not as a run nobody takes.
+        status, answer = self.submit()
+        self.assertEqual((status, answer["reason"]), (503, "no host free"))
+
+    def test_a_waiting_run_starts_when_the_other_work_ends(self):
+        self.register(cores=12)
+        beats = [lambda: self.mlbox(9.6)] * 3
+        self.mlbox(9.6)
+        self.while_queued = lambda: beats.pop(0)() if beats else self.mlbox(0.3)
+        status, answer = self.submit(wait=30)
+        self.assertEqual((status, answer["host"], self.pauses), (201, "mlbox", [1.0] * 4))
+
+    def test_a_pinned_run_waits_for_its_host_and_is_not_started_on_top_of_other_work(self):
+        self.two()
+        self.mlbox(9.6)
+        self.while_queued = lambda: self.mlbox(9.6)
+        status, answer = self.submit(host="mlbox", wait=2)
+        self.assertEqual((status, answer["reason"], self.pauses), (503, "no host free", [1.0] * 2))
+        self.assertEqual(self.run_row(answer["run"]["id"])["host"], "")
+        self.mlbox(1.0)
+        self.assertEqual(self.start(host="mlbox")["host"], "mlbox")
+
+    def test_the_pool_runs_a_host_has_count_against_its_idle_cores(self):
+        self.register(cores=12)             # every core is the pool's
+        self.mlbox(3.6)
+        first, second = self.start(), self.start()
+        # 12 - 3.6 - 8 leaves 0.4: the pool has four cores free there, and the host has not.
+        self.assertEqual((self.pool()["mlbox"]["free_cores"], self.pool()["mlbox"]["idle_cores"]), (4, 0.4))
+        self.assertEqual(self.submit()[0], 503)
+        # Queued runs are placed on paper with it too: the one ahead takes what comes free.
+        self.report(first["run"]["id"])
+        ahead = self.store.compute_create_run("other", ["x"], cores=4, queue_until=self.clock() + 60,
+                                              clock=self.clock)
+        self.assertEqual(self.submit()[0], 503)
+        self.store.compute_end_run(ahead, "cancelled", clock=self.clock)
+        self.assertEqual(self.start()["host"], "mlbox")
+        self.assertEqual(self.run_row(second["run"]["id"])["state"], "running")     # no run was stopped for it
+
+    def test_an_older_runner_says_nothing_and_is_given_runs_as_before(self):
+        self.register()
+        self.beat()
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["host_cores"], host["cores_in_use_elsewhere"]), (None, None))
+        self.assertEqual((self.pool()["mlbox"]["idle_cores"], self.start()["host"]), (None, "mlbox"))
+        self.mlbox(11.0)
+        self.assertEqual(self.submit()[0], 503)
+        # The runner is replaced by an older one: a heartbeat without the keys says nothing, and
+        # what an earlier one said is not kept.
+        self.beat()
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["host_cores"], host["cores_in_use_elsewhere"]), (None, None))
+        self.assertEqual(self.start()["host"], "mlbox")
+        self.mlbox(11.0)
+        self.register()
+        self.assertIsNone(self.store.compute_host("mlbox")["cores_in_use_elsewhere"])
+
+    def test_a_registration_may_say_it_too(self):
+        self.register(host_cores=12, cores_in_use_elsewhere=9.5)
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["cores"], host["host_cores"], host["cores_in_use_elsewhere"]), (16, 12, 9.5))
+        self.assertEqual(self.submit()[0], 503)
+        self.register(host_cores=12)        # a runner that has just started: its cores, and no figure yet
+        self.assertEqual(self.start()["host"], "mlbox")
+
+    def test_malformed_figures_are_refused(self):
+        self.register()
+        good = {"labels": ["python"], "cores": 16, "memory_mb": 64000, "version": "0.1",
+                "data_url": "http://mlbox.lan:8787"}
+        for bad in ({"host_cores": 0}, {"host_cores": "12"}, {"host_cores": 1.5}, {"host_cores": True},
+                    {"host_cores": 5000}, {"cores_in_use_elsewhere": -0.1}, {"cores_in_use_elsewhere": "9"},
+                    {"cores_in_use_elsewhere": True}, {"cores_in_use_elsewhere": float("inf")},
+                    {"cores_in_use_elsewhere": 5000}, {"idle_cores": 3}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.call("POST", "/hosts/register", {**good, **bad}, token=MLBOX_TOKEN)[0], 400)
+                self.assertEqual(self.call("POST", "/hosts/heartbeat", {"pressure": 0, "running_runs": [], **bad},
+                                           token=MLBOX_TOKEN)[0], 400)
+        self.assertEqual(self.store.compute_host("mlbox")["host_cores"], None)
+
+    def test_a_database_from_before_the_columns_gains_them(self):
+        path = Path(self.dir.name) / "old.db"
+        old = Store(path, compute=True)
+        old.compute_register_host("mlbox", labels=[], cores=4, memory_mb=1, runner_version="0", data_url="",
+                                  clock=self.clock)
+        old.close()
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            db.execute("ALTER TABLE compute_hosts DROP COLUMN host_cores")
+            db.execute("ALTER TABLE compute_hosts DROP COLUMN cores_in_use_elsewhere")
+        again = Store(path, compute=True)
+        self.addCleanup(again.close)
+        host = again.compute_host("mlbox")
+        self.assertEqual((host["host_cores"], host["cores_in_use_elsewhere"]), (None, None))
+        self.assertTrue(again.compute_heartbeat("mlbox", pressure=0, running_runs=[], host_cores=12,
+                                                cores_in_use_elsewhere=2.5, clock=self.clock))
+        self.assertEqual(again.compute_host("mlbox")["cores_in_use_elsewhere"], 2.5)
 
 
 class DocsTests(unittest.TestCase):

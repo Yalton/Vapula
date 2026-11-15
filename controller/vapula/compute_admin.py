@@ -17,7 +17,12 @@ time it chooses.
 
 `list` shows each host and why it is or is not given runs now: disabled (by this command), no
 runner (its entry left config.json), silent (no heartbeat lately), busy (its runner says the host
-is doing other work), loaded (its CPU pressure is above its threshold), or open.
+is doing other work), in use (other work is using its cores: not one is idle for a run), loaded
+(its CPU pressure is above its threshold), or open. IDLE is the cores idle on the whole host of
+all it has: those not in use by other work nor promised to a pool run. A run of N cores is given
+only to a host with N idle, so an open host may still be passed over for a run that is larger
+than what is idle there; its line then says how many cores other work is using. `-`: its runner
+does not say (an older runner), and every core counts as idle.
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ from collections import Counter
 from pathlib import Path
 
 from vapula import config
-from vapula.compute import HEARTBEAT_FRESH_SECONDS, _HOST_NAME
+from vapula.compute import HEARTBEAT_FRESH_SECONDS, IDLE_SLACK, _HOST_NAME, idle_cores, room
 from vapula.store import Store
 
 MAX_REASON = 200
@@ -55,8 +60,17 @@ def _number(value, default):
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
 
 
-def _state(host, now, known, high):
-    """(one word for why *host* is or is not given runs now, the words that go with it)."""
+def _in_use(host, promised):
+    """What is using the cores of *host*, in words, or "" when no other work to speak of is."""
+    if idle_cores(host, promised) is None or host["cores_in_use_elsewhere"] <= IDLE_SLACK:
+        return ""
+    return (f"{host['cores_in_use_elsewhere']:g} of {host['host_cores']} cores are in use by other work"
+            f"{f' and {promised:g} by pool runs' if promised else ''}")
+
+
+def _state(host, now, known, high, promised=0):
+    """(one word for why *host* is or is not given runs now, the words that go with it).
+    *promised*: the cores of the pool runs the host has."""
     if not host["enabled"]:
         return "disabled", host["disabled_reason"]
     if host["name"] not in known:
@@ -65,9 +79,11 @@ def _state(host, now, known, high):
         return "silent", f"no heartbeat for {int(now - host['last_heartbeat_at'])} seconds"
     if host["busy"]:
         return "busy", host["busy_reason"]
+    if not room(host, 1, promised):         # not even a run of one core
+        return "in use", _in_use(host, promised)
     if host["pressure"] is not None and host["pressure"] > high:
         return "loaded", f"CPU pressure {host['pressure']:g} is above {high:g}"
-    return "open", ""
+    return "open", _in_use(host, promised)
 
 
 def listing(store, settings, now):
@@ -76,16 +92,21 @@ def listing(store, settings, now):
     known = {entry.get("name") for entry in runners}
     high = _number(settings.get("high_pressure"), config.COMPUTE_HIGH_PRESSURE)
     highs = {entry.get("name"): _number(entry.get("high_pressure"), high) for entry in runners}
-    running = Counter(run["host"] for run in store.compute_runs(states=("running",), limit=100000))
-    rows = [("HOST", "STATE", "RUNS", "PRESSURE", "WHY")]
+    running, promised = Counter(), Counter()
+    for run in store.compute_runs(states=("running",), limit=100000):
+        running[run["host"]] += 1
+        promised[run["host"]] += run["cores"]
+    rows = [("HOST", "STATE", "RUNS", "PRESSURE", "IDLE", "WHY")]
     for host in store.compute_hosts():
-        state, why = _state(host, now, known, highs.get(host["name"], high))
+        state, why = _state(host, now, known, highs.get(host["name"], high), promised[host["name"]])
+        idle = idle_cores(host, promised[host["name"]])
         rows.append((host["name"], state, str(running[host["name"]]),
-                     "-" if host["pressure"] is None else f"{host['pressure']:g}", why))
+                     "-" if host["pressure"] is None else f"{host['pressure']:g}",
+                     "-" if idle is None else f"{idle:g}/{host['host_cores']}", why))
     if len(rows) == 1:
         return ["no pool host has registered"]
-    widths = [max(len(row[column]) for row in rows) for column in range(4)]
-    return ["  ".join([*(cell.ljust(width) for cell, width in zip(row, widths)), row[4]]).rstrip()
+    widths = [max(len(row[column]) for row in rows) for column in range(5)]
+    return ["  ".join([*(cell.ljust(width) for cell, width in zip(row, widths)), row[5]]).rstrip()
             for row in rows]
 
 

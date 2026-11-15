@@ -1142,9 +1142,36 @@ It takes effect at the next host choice, with no restart. A disabled host
 is given no run, also not one that names it (`vapula run --host NAME`
 answers 75, `NAME is not an enabled pool host`), and stays disabled when
 its runner or the controller restarts. `list` shows each host as disabled,
-no runner, silent, busy, loaded or open, with the reason.
+no runner, silent, busy, in use, loaded or open, with the reason, and its
+idle cores under `IDLE`.
 
-**CPU pressure.** A host whose CPU pressure (`some avg10` of
+**Cores in use by other work.** A run of N cores is given only to a host
+with N cores idle over the whole host: all its cores, less those that work
+Vapula did not start is using, less those of the pool runs it has. This is
+what keeps runs off mlbox and mediahost while somebody's benchmark or test
+run is going on there without a lock file; nothing is configured for it.
+The runner measures the cores in use from `/proc/stat` over the last 30
+seconds and takes off what its own runs used, so a pool run does not make
+its host look busy. When no host has the room, runs wait up to their
+`--wait`; `vapula run --host NAME` waits too, and is not started on top of
+the other work (ask for fewer `--cpus` to get onto a host that is in
+use). To see why a host is passed over:
+
+```sh
+python3 -m vapula.compute_admin list            # IDLE: idle cores of all the host has; WHY: cores in use by other work
+vapula run --dry-run --cpus 4 -- true           # "passed over: NAME (9.6 of 12 cores are in use by other work, 2.4 idle)"
+```
+
+`IDLE` is `-` for a host whose runner does not report it (a runner from
+before this, or a host without a readable `/proc/stat`): every core of it
+counts as idle, as before, so update the runner on a host other people use.
+A host given to the pool with all its cores is still filled: other work of
+up to half a core is let pass.
+
+**CPU pressure.** Pressure says a host has more to do than it has cores,
+not that its cores are in use: on 2026-11-15 mlbox read 0.45 with ten of
+its twelve cores busy. The rule above is the one that keeps runs off a host
+in use; this one is kept for a host that is oversubscribed. A host whose CPU pressure (`some avg10` of
 `/proc/pressure/cpu`, a percent of time) is above `compute.high_pressure`
 (default 20) is given no run; when every host that fits is above it, runs
 wait up to their `--wait` and are not started on a loaded host. `vapula run
@@ -1184,8 +1211,9 @@ the changed `config.json`.
   used free slot is deleted. The defaults are guesses, not measurements.
 
 `GET /api/v1/compute/pool` (what `vapula run --dry-run` reads) shows each
-host's cores, free cores, running runs and warm disk use, and whether it
-is disabled, busy with other work or above its pressure threshold.
+host's cores, free cores, idle cores, running runs and warm disk use, and
+whether it is disabled, busy with other work, in use by other work or
+above its pressure threshold.
 
 ### Pruning
 

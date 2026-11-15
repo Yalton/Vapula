@@ -322,7 +322,8 @@ class ComputeStoreTests(unittest.TestCase):
                                 "enabled": True, "registered_at": 1000.0, "disk": {},
                                 "max_runs": None, "max_run_cpus": None, "max_run_memory_bytes": None,
                                 "warm_slots": False, "slots": [],
-                                "busy": False, "busy_reason": "", "disabled_reason": ""})
+                                "busy": False, "busy_reason": "", "disabled_reason": "",
+                                "host_cores": None, "cores_in_use_elsewhere": None})
         self.clock.at = 1010.0
         self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=12.5, running_runs=["r-1"],
                                                      disk={"warm_bytes": 7}, clock=self.clock))
@@ -912,6 +913,35 @@ class ComputeAdminCliTests(unittest.TestCase):
         # A host whose runner is no longer in config.json is given no run whatever its row says.
         self.config_path.write_text(json.dumps({"compute": {"enabled": True, "runners": []}}))
         self.assertRegex(self.cli("list")[0], r"mediahost +no runner\b")
+
+    def test_list_shows_the_idle_cores_and_a_host_whose_cores_other_work_is_using(self):
+        """vap-oq6f.58: next to no CPU pressure, and almost every core in use."""
+        self.clock.at += 5
+        self.store.compute_heartbeat("mlbox", pressure=0.45, running_runs=[], host_cores=12,
+                                     cores_in_use_elsewhere=9.6, clock=self.clock)
+        self.store.compute_heartbeat("mediahost", pressure=0.0, running_runs=[], clock=self.clock)
+        out, refusal = self.cli("list")
+        self.assertEqual(refusal, "")
+        heading, *lines = out.splitlines()
+        self.assertEqual(heading.split(), ["HOST", "STATE", "RUNS", "PRESSURE", "IDLE", "WHY"])
+        rows = {line.split()[0]: line for line in lines}
+        # Still open, for a run that fits in what is idle; the line says how much that is.
+        self.assertRegex(rows["mlbox"], r"^mlbox +open +0 +0\.45 +2\.4/12 +9\.6 of 12 cores are in use by other work$")
+        self.assertRegex(rows["mediahost"], r"^mediahost +open +0 +0 +-$")        # its runner does not say
+        # With a pool run of two cores on it there is not one core left: no run of any size.
+        run_id = self.store.compute_create_run("ancilla", ["x"], cores=2, clock=self.clock)
+        self.store.compute_start_run(run_id, "mlbox", clock=self.clock)
+        rows = {line.split()[0]: line for line in self.cli("list")[0].splitlines()[1:]}
+        self.assertRegex(rows["mlbox"], r"^mlbox +in use +1 +0\.45 +0\.4/12 +9\.6 of 12 cores are in use by other "
+                                        r"work and 2 by pool runs$")
+        # Being busy by the runner's own word, and the owner's switch, come first.
+        self.store.compute_heartbeat("mlbox", pressure=0.45, running_runs=[], host_cores=12,
+                                     cores_in_use_elsewhere=9.6, busy=True, busy_reason="a lock", clock=self.clock)
+        self.assertRegex(self.cli("list")[0], r"mlbox +busy +1 +0\.45 +0\.4/12 +a lock")
+        # Noise of under half a core is not a reason, and is not given as one.
+        self.store.compute_heartbeat("mediahost", pressure=0.0, running_runs=[], host_cores=16,
+                                     cores_in_use_elsewhere=0.3, clock=self.clock)
+        self.assertRegex(self.cli("list")[0], r"(?m)^mediahost +open +0 +0 +15\.7/16$")
 
 
 if __name__ == "__main__":
