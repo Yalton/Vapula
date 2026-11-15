@@ -122,7 +122,8 @@ environment, and never printed, also not by `--dry-run`.
 ```
 
 `--set KEY=VALUE` takes any other key of the configuration file, the value
-as JSON. In order, the command: finds an interpreter that can run the
+as JSON; a list is written so, quoted for the shell: `--set
+'busy_locks=["/home/bench/sundering-eval/lock"]'`. In order, the command: finds an interpreter that can run the
 runner (`python3`, else `uv python find 3.12`, or `--python PATH`) and
 stops with the reason if there is none; copies the code; writes the
 configuration after checking it with the runner's own rules; makes the
@@ -303,6 +304,7 @@ are open to change once step 1 has been measured.
 | `warm_max_slot_bytes` | 5368709120 (spec, not measured) | Most bytes one slot may hold after a run. A slot found larger is deleted and the run's result says so. |
 | `warm_budget_bytes` | 42949672960 (spec, not measured) | Most bytes all slots of this runner may hold together; over it, the least recently used free slots are deleted. Cache volumes are not counted yet. |
 | `warm_max_total_slots` | 64 (mine, not measured) | Most warm slots this runner keeps over all repositories together, at least 1. A new tree evicts the least recently used free one; if runs hold them all, the run is cold. |
+| `busy_locks` | none | Lock files of other work on this host: a list of at most 16 absolute paths (no `~`). While another process holds one of them with an exclusive `flock`, the runner takes no new run and tells the controller the host is busy. See "Other work on the host". |
 | `prune_interval` | 3600 (spec: hourly) | Seconds between two passes of the pruner, at least 1. The first pass runs when the daemon starts. |
 | `prune_unused_seconds` | 1209600 (spec: 14 days) | A warm slot not used for longer than this is deleted by the pruner. At least 60. |
 | `prune_min_free_bytes` | 10737418240 (mine, not measured) | When a run starts and the file system of `work_root`, or the one Docker keeps its data on, has less free than this, a pruning pass is asked for now. The run does not wait for it. While Docker's is that short, a run that asks for a warm slot runs cold. 0: never asked, never cold for this. |
@@ -360,6 +362,15 @@ thread of its own, against the controller's `/api/v1/compute` routes
   for a slot that is being made. A heartbeat refused with 400 is sent again
   without `slots` at once (a controller replaced by an older one), so no
   heartbeat is lost to it.
+- Registration and every heartbeat also say whether the host is busy with
+  other work: `busy`, and `busy_reason` when it is ("Other work on the
+  host"). A controller from before those fields refuses them (400). The
+  runner then sends what that controller knows (first without them, then
+  also without `warm_slots` and `slots`), logs one warning, and tries the
+  full form again every five minutes and whenever it registers; when the
+  controller takes more than before, the runner registers again so that it
+  is known for what it is. Until then that controller does not know the
+  host is busy, and only the refusal at the data port keeps runs off it.
 - The heartbeat's answer lists runs to stop. Each is cancelled as
   `POST .../cancel` cancels it. An id the runner does not know, or of a run
   that has ended, is ignored.
@@ -386,6 +397,45 @@ shutdown allows, they are lost. The controller then ends those runs by its
 own rules: "runner lost" when no heartbeat comes for 30 seconds, or "runner
 does not have the run" when the restarted runner's heartbeats no longer
 list them.
+
+### Other work on the host
+
+A pool host is usually somebody's machine for something else. To keep new
+runs off it while that work goes on, name the lock file the work takes:
+
+```json
+"busy_locks": ["/home/<ACCOUNT>/sundering-eval/lock"]
+```
+
+Before each heartbeat, and when a run request arrives, the runner tests
+each file: it opens it read-only, asks for a shared `flock` without
+waiting, and gives it up at once. It never holds the lock for longer than
+that, and never writes or creates the file.
+
+- Another process holds the file exclusively: the host is busy. The runner
+  says so to the controller (`busy`, with the path in `busy_reason`), which
+  sends it no run, also not one that names the host. A run that arrives
+  all the same, chosen on a heartbeat from before the lock was taken, is
+  refused with 503 and `"reason": "host busy"`; the runner heartbeats at
+  once, and `vapula run` asks the controller for another host.
+- The file does not exist, or its directory does not: not busy. So is a
+  file that exists and that nobody holds, which is how such lock files
+  spend most of their time.
+- The file exists and cannot be opened or tested (the runner's account may
+  not read it, a link that leads nowhere useful): busy, with the reason,
+  since the runner cannot tell. Give the runner's account read access.
+- Runs that are already going are not touched: they finish, can be read
+  and cancelled, and report their results.
+
+The test is a shared lock so that two tests of one file never see each
+other. It follows that work which itself takes the file shared is not
+seen; `flock FILE command`, the default of flock(1) and what sundering's
+tools do, takes it exclusively. The runner logs one line when the host
+becomes busy and one when it no longer is.
+
+For a host that should take no run for a while whatever runs on it, the
+owner disables it on the controller instead: `python3 -m
+vapula.compute_admin disable NAME --reason "..."`, and `enable NAME`.
 
 ### Adding a host to the pool
 
@@ -629,6 +679,7 @@ Answers before the run starts:
 | 409 | The run id has already been used. | - |
 | 411, 413 | No `Content-Length`; snapshot too large, compressed or unpacked, or too many members. | 413 after the upload began: yes |
 | 503 | The runner is at `max_runs` or stopping. `Retry-After` is set. Same ticket and run id may be tried again. In the pool this is rare: the controller counts the runs it sent and sends no more than `max_runs`. | no |
+| 503 with `"reason": "host busy"` in the body | The host is busy with other work (`busy_locks`), for as long as that takes. Nothing was kept of the request. A client in the pool gives the run back to the controller and asks it for a host again. | no |
 
 A refusal sent while the client is still uploading may reach it as a reset
 connection instead; the runner reads up to 16 MB of the rest to make that
@@ -688,6 +739,7 @@ What a client should exit with (`docs/compute-offload.md`, "Exit codes"):
 | `E` frame, or the stream ends without a final frame | 70 |
 | cannot connect | 69 |
 | 503 until `--wait` runs out | 75 |
+| 503 `host busy` from each host the controller gave, the first and three more, or until `--wait` runs out | 75 |
 | any other refusal | not the command's status; 70 with the reason is suggested |
 
 **Cancelling by disconnecting.** While attached, the client sends nothing

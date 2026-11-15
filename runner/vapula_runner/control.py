@@ -47,6 +47,14 @@ MAX_ANSWER_BYTES = 64 << 10
 MAX_REASON = 500                # the controller's limit on a failure reason
 SHUTDOWN_REPORT_SECONDS = 5.0   # how long a stopping runner tries to report what is still unreported
 PRESSURE_FILE = "/proc/pressure/cpu"
+MAX_BUSY_REASON = 200           # the controller's limit on why a host is busy elsewhere
+# What a controller is known to take. One from before a key refuses it (400), and is then told
+# what it does know: everything, everything but whether the host is busy elsewhere (a controller
+# from before vap-oq6f.54), or neither that nor the warm slots (one from before vap-oq6f.45).
+FULL, NOT_BUSY, BARE = 2, 1, 0
+# How often a controller that refused the newer keys is offered them again. It may have been
+# replaced by a newer one since, and nothing else tells a runner so: the host stays registered.
+RETRY_NEWER_SECONDS = 300.0
 
 
 class ControllerError(Exception):
@@ -219,7 +227,11 @@ class Control:
         self._lock = threading.Lock()
         self._unreported: "OrderedDict[str, dict]" = OrderedDict()
         self._registered = False
-        self._older = False                 # the controller is from before warm slots were reported
+        self._knows = FULL                  # what the controller takes, as far as its answers say
+        self._retry_newer = clock()         # when a controller that takes less is next offered everything
+        self._said_busy: Optional[str] = None   # the reason last sent to a controller that took it
+        self._was_busy = ""                 # ... and the one last found, for the log
+        self._beat_asked = False            # a heartbeat is wanted now (a run was refused for being busy)
         self._beat_failures = 0
         self._report_failures = 0
         self._next_beat = clock()
@@ -229,6 +241,7 @@ class Control:
         self._closing = threading.Event()
         self._thread: Optional[threading.Thread] = None
         service.listener = self.run_ended
+        service.busy_noticed = self.beat_soon
 
     # - called by the runs' own threads: never waits on the controller
 
@@ -243,6 +256,15 @@ class Control:
         this replaces only its own guess ("runner lost") or ends a run it still takes for running."""
         self._note(run_id, {"state": "failed", "reason": _line(reason, MAX_REASON) or "the run was lost",
                             "timings": {}}, replace=False)
+
+    def beat_soon(self) -> None:
+        """The data port refused a run because the host is busy elsewhere. If the controller has
+        not been told that yet, tell it with a heartbeat now and not when the next one is due, so
+        that it sends no further run here. Never waits."""
+        if self._said_busy:
+            return
+        self._beat_asked = True
+        self._wake.set()
 
     def _note(self, run_id: str, result: dict, replace: bool = True) -> None:
         with self._lock:
@@ -294,6 +316,22 @@ class Control:
         said = answer.get("error") if answer is not None else None
         return status, answer, f"HTTP {status}" + (f": {self._shown(said)}" if isinstance(said, str) else "")
 
+    def _busy(self) -> str:
+        """Why this host takes no new run because of other work on it, as one line, or "". The
+        change is said in the log once, not with every heartbeat."""
+        try:
+            why = _line(self.service.busy_elsewhere(), MAX_BUSY_REASON)
+        except Exception:       # whatever the test of a lock file does, the heartbeat goes on
+            log.exception("could not tell whether this host is busy with other work; it counts as busy")
+            why = "the runner could not test its lock files"
+        if why != self._was_busy:
+            if why:
+                log.info("this host is busy with other work (%s): no new run is taken until it is not", why)
+            else:
+                log.info("this host is no longer busy with other work: runs are taken again")
+            self._was_busy = why
+        return why
+
     def _register(self) -> str:
         """Announce this host. "" when the controller took it, else why not."""
         # Two different numbers of cores: what the host gives the pool over all its runs, and
@@ -303,21 +341,31 @@ class Control:
                  "memory_mb": memory_mb(), "version": __version__, "data_url": self.address,
                  "max_runs": self.config.max_runs, "max_run_cpus": self.config.cpu_limit,
                  "max_run_memory_bytes": self.config.memory_limit}
-        # That this runner takes a request with `warm`: the router sends such a request to a
-        # runner that does not say so only when no host says it. A controller from before this
-        # refuses a key it does not know (400); it is then told what it knows, and the
-        # heartbeats leave the slots out.
-        status, answer, why = self._call("/hosts/register", {**facts, "warm_slots": True})
-        self._older = False
-        if status == 400:
-            status, answer, again = self._call("/hosts/register", facts)
-            if again:
-                return why      # refused either way: the first refusal says more
-            why, self._older = "", True
-            log.warning("the controller does not know warm slots (it refused warm_slots at registration); "
-                        "it is not told which slots this host holds until this runner registers again")
+        busy = self._busy()
+        # warm_slots: that this runner takes a request with `warm`; the router sends such a
+        # request to a runner that does not say so only when no host says it. busy: that the host
+        # is doing other work now and no run should be sent here. A controller from before a key
+        # refuses it (400); it is then told what it knows, and the heartbeats leave the rest out.
+        forms = ((FULL, {**facts, "warm_slots": True, "busy": bool(busy), "busy_reason": busy}),
+                 (NOT_BUSY, {**facts, "warm_slots": True}), (BARE, facts))
+        first = ""
+        for knows, body in forms:
+            status, answer, why = self._call("/hosts/register", body)
+            if status != 400:
+                break
+            first = first or why
         if why:
-            return why
+            return first or why     # refused every way: the first refusal says more
+        self._knows, self._retry_newer = knows, self._clock() + RETRY_NEWER_SECONDS
+        self._said_busy = busy if knows == FULL else None
+        if knows == BARE:
+            log.warning("the controller does not know warm slots (it refused warm_slots at registration); "
+                        "it is not told which slots this host holds, nor when the host is busy with other "
+                        "work, until it takes them: it is asked again every %g seconds", RETRY_NEWER_SECONDS)
+        elif knows == NOT_BUSY:
+            log.warning("the controller does not know that a host can be busy with other work (it refused "
+                        "busy at registration); this runner still refuses a run itself while it is, and "
+                        "offers the controller the key again every %g seconds", RETRY_NEWER_SECONDS)
         self._registered = True
         if self._fixed_interval is None:
             seconds = answer.get("heartbeat_seconds")
@@ -336,29 +384,48 @@ class Control:
                 if why:
                     return f"register: {why}"
             listed = self.running_runs()
+            busy = self._busy()
             beat = {"pressure": self._pressure(), "running_runs": listed,
                     # What the slots held when last measured; never asks Docker and never waits.
                     # Cache volumes are not measured yet.
                     "disk": {"warm_bytes": self.service.slots.total_bytes(), "cache_bytes": 0}}
-            status, answer, why = 400, None, ""
-            if not self._older:
-                # Which trees would start warm here, for the router's choice of host.
-                status, answer, why = self._call("/hosts/heartbeat", {
-                    **beat, "slots": self.service.slots.reported()[:MAX_LISTED_SLOTS]})
-            if status == 400:
+            # A controller that took less than everything is offered everything again from time
+            # to time: it may have been replaced by a newer one, which says nothing of it.
+            again = self._knows < FULL and self._clock() >= self._retry_newer
+            first = ""
+            for knows in range(FULL if again else self._knows, BARE - 1, -1):
+                body = dict(beat)
+                if knows >= NOT_BUSY:
+                    # Which trees would start warm here, for the router's choice of host.
+                    body["slots"] = self.service.slots.reported()[:MAX_LISTED_SLOTS]
+                if knows >= FULL:
+                    body["busy"], body["busy_reason"] = bool(busy), busy
+                status, answer, why = self._call("/hosts/heartbeat", body)
+                if status != 400:
+                    break
                 # A controller that was replaced by an older one while this runner ran refuses
-                # `slots`. Without it the heartbeat is the one every controller takes.
-                first = why
-                status, answer, why = self._call("/hosts/heartbeat", beat)
-                if not why and not self._older:
-                    self._older = True
-                    log.warning("the controller refused a heartbeat that lists warm slots (%s) and took one "
-                                "without; they are left out until this runner registers again", first)
+                # the keys it does not know. Without them the heartbeat is one it takes.
+                first = first or why
+            if again:
+                self._retry_newer = self._clock() + RETRY_NEWER_SECONDS
             if status == 409 and attempt == 1:      # the controller does not know this host: register again
                 self._registered = False
                 continue
             if why:
-                return f"heartbeat: {why}"
+                return f"heartbeat: {first or why}"
+            if knows < self._knows:
+                log.warning("the controller refused a heartbeat that %s (%s) and took one without; that is "
+                            "left out, and offered again every %g seconds",
+                            "lists warm slots" if knows == BARE else "says whether the host is busy with other work",
+                            first, RETRY_NEWER_SECONDS)
+                self._retry_newer = self._clock() + RETRY_NEWER_SECONDS
+            elif knows > self._knows:
+                # A newer controller is there now. What only a registration says (that this
+                # runner takes warm requests) it has not heard: register again at the next beat.
+                log.info("the controller now takes what it refused before; registering again")
+                self._registered = False
+            self._knows = knows
+            self._said_busy = busy if knows == FULL else None
             stop = answer.get("stop")
             for run_id in stop if isinstance(stop, list) else ():
                 if not isinstance(run_id, str) or run_id in self._stopped:
@@ -395,7 +462,10 @@ class Control:
     def step(self) -> float:
         """Do what is due now; the seconds until something is due again."""
         now = self._clock()
-        if now >= self._next_beat:
+        # Asked for by the data port (beat_soon): at once, unless the controller is not answering
+        # and the pauses between tries are what protect it.
+        asked, self._beat_asked = self._beat_asked and not self._beat_failures, False
+        if now >= self._next_beat or asked:
             why = self._heartbeat()
             if why:
                 self._beat_failures += 1

@@ -43,6 +43,7 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlsplit
 
+from . import busy
 from . import execute as ex
 from . import ticket as tickets
 from . import warm as warmth
@@ -64,6 +65,7 @@ STREAM_TYPE = "application/vnd.vapula.run-stream"
 FRAME_OUTPUT, FRAME_EXIT, FRAME_ERROR, FRAME_KEEPALIVE = b"O", b"X", b"E", b"K"
 _FRAME = struct.Struct("!cI")
 
+BUSY_REASON = "host busy"   # "reason" in the 503 that refuses a run while the host is busy elsewhere
 RUNNER_FAILED = 70          # the client's exit code for an E frame (docs/compute-offload.md)
 
 GIB = 1 << 30
@@ -155,6 +157,9 @@ class Config:
     runner_token: str = field(default="", repr=False)
     labels: Sequence[str] = ()              # what this host offers: the labels a run may require
     controller_timeout: float = 5           # seconds one call to the controller may take, in all
+    # Other work on this host (busy.py): lock files that work takes with flock. While another
+    # process holds one, no new run is taken here and the controller is told the host is busy.
+    busy_locks: Sequence[str] = ()          # absolute paths; a file that is missing is not busy
 
     def __post_init__(self):
         def need(condition: bool, message: str) -> None:
@@ -229,6 +234,8 @@ class Config:
             f"labels must be a list of at most {_MAX_LABELS} labels (a lower-case letter or digit, "
             "then up to 39 of a-z 0-9 _ . -)")
         number("controller_timeout", 0.001)
+        need(busy.check_paths(self.busy_locks),
+             f"busy_locks must be a list of at most {busy.MAX_LOCKS} absolute paths of lock files")
 
     @property
     def cpu_limit(self) -> float:
@@ -650,11 +657,12 @@ def pack_outputs(workspace: Path, patterns: Sequence[str], destination: Path, *,
 class Refused(Exception):
     """A request is refused with an HTTP status and a one-line reason for the client."""
 
-    def __init__(self, status: int, message: str, drain: bool = True):
+    def __init__(self, status: int, message: str, drain: bool = True, reason: str = ""):
         super().__init__(message)
         self.status = status
         self.message = message
         self.drain = drain      # whether to read some of an unread upload before answering
+        self.reason = reason    # a fixed word for the client's code to act on ("reason" in the answer)
 
 
 @dataclass(frozen=True)
@@ -857,6 +865,9 @@ class Service:
         # Called, at the start of a run, when the work root's disk is short (prune.py asks for a
         # pruning pass). Must not block: the run does not wait for it.
         self.disk_short: Optional[Callable[[], None]] = None
+        # Called when a run is refused because the host is busy elsewhere (control.py then tells
+        # the controller at once, and not at the next heartbeat). Must not block.
+        self.busy_noticed: Optional[Callable[[], None]] = None
         self._load_journal()
         self._clear_outputs()       # no record survives a restart, so nothing can fetch these
         self._stop = threading.Event()
@@ -896,6 +907,28 @@ class Service:
                 path.unlink()
             except OSError as error:
                 log.warning("cannot remove %s: %s", path, error.strerror)
+
+    # - other work on this host
+
+    def busy_elsewhere(self) -> str:
+        """Why this host takes no new run now because of work the runner did not start (a lock
+        file of `busy_locks` is held by another process), or "". Asked afresh each time: before
+        every heartbeat and when a run arrives. It holds no lock when it returns."""
+        return busy.reason(self.config.busy_locks) if self.config.busy_locks else ""
+
+    def refuse_if_busy(self) -> None:
+        """Refuse a new run (503, reason BUSY_REASON) while the host is busy elsewhere."""
+        why = self.busy_elsewhere()
+        if not why:
+            return
+        noticed = self.busy_noticed
+        if noticed is not None:
+            try:
+                noticed()
+            except Exception:
+                log.exception("telling the control loop that the host is busy failed")
+        raise Refused(503, f"this host is busy with other work and takes no new run now: {why}",
+                      reason=BUSY_REASON)
 
     # - the life of a run
 
@@ -1357,7 +1390,8 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    def _refuse(self, status: int, message: str, extra: Sequence[tuple] = (), drain: bool = True) -> None:
+    def _refuse(self, status: int, message: str, extra: Sequence[tuple] = (), drain: bool = True,
+                reason: str = "") -> None:
         """Answer a refusal. Some of an unread upload is read first, or the client,
         still writing, would see a reset connection instead of the reason.
 
@@ -1379,7 +1413,7 @@ class Handler(BaseHTTPRequestHandler):
                     left -= len(data)
             except OSError:
                 pass
-        self._json(status, {"error": message}, extra)
+        self._json(status, {"error": message, **({"reason": reason} if reason else {})}, extra)
 
     def _length(self, quiet: bool = False) -> int:
         text = self.headers.get("Content-Length", "")
@@ -1431,7 +1465,7 @@ class Handler(BaseHTTPRequestHandler):
             extra = [("WWW-Authenticate", TICKET_SCHEME)] if refusal.status == 401 else []
             if refusal.status == 503:
                 extra.append(("Retry-After", "5"))
-            self._refuse(refusal.status, refusal.message, extra, refusal.drain)
+            self._refuse(refusal.status, refusal.message, extra, refusal.drain, refusal.reason)
 
     def _start(self, service: Service, found: tickets.Ticket) -> None:
         config = service.config
@@ -1457,6 +1491,9 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):      # RecursionError: JSON nested too deep
             raise malformed from None
         request = check_request(config, raw)
+        # Only now, for a request that would otherwise start: what this host is doing is told to
+        # nobody without a ticket. Nothing has been reserved or written yet.
+        service.refuse_if_busy()
         record = service.reserve(found, request)
         try:
             spec = service.prepare(record, found.expires)
