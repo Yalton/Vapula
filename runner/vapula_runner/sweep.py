@@ -24,13 +24,17 @@ What it never touches:
   are beyond its reach.
 - Another runner's containers. It lists by its own instance label, which is
   a hash of the work root, and a work root has one runner (the Service holds
-  a lock on it). Containers of a runner older than the instance label carry
-  no such label and are not swept.
+  a lock on it). One container is removed by name and not from that listing:
+  `vrun-<run id>`, when the run's marked directory is in this work root and
+  the container carries a runner's label and the label of that run. That is
+  what a runner from before the instance label leaves. A container of that
+  name without those labels is not removed, and neither is the directory.
 - Anything outside the work root. Only direct children of the work root
   that are real directories are looked at, each is checked again to resolve
   to itself, and the removal is `execute.reclaim`, which is the clean-up of
   an ordinary run: it follows no link and deletes only a directory that
-  holds this runner's marker.
+  holds this runner's marker. A directory without a marker is removed only
+  when it holds nothing but what a runner that died while making it leaves.
 
 A leftover found in the first pass is removed at once: after a crash, one
 sweep clears it. One first seen in a later pass is removed only when it has
@@ -38,7 +42,9 @@ been seen for `sweep_min_age` seconds. The table already makes that safe; the
 wait is a second line, for the case that something creates a container or a
 directory of this work root without going through the Service.
 
-Every docker call is bounded in time, a pass gives up after a few failures,
+The containers of every leftover are removed before any directory, so a
+directory that will not go away never keeps a container alive. Every docker
+call is bounded in time, a pass gives up after a few failures of Docker,
 and nothing here runs on a thread that serves the data port, so a Docker
 that hangs or fails costs sweeps and nothing else.
 """
@@ -70,6 +76,7 @@ LOST_REASON = "the runner stopped during the run; what the run left was removed 
 
 # A container name as Docker allows one; a name that is not is never put on a command line.
 _CONTAINER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}")
+_LABELS = '{{.Label "' + ex.LABEL + '"}}\t{{.Label "' + ex.RUN_LABEL + '"}}'
 _FORMAT = '{{.Names}}\t{{.Label "' + ex.RUN_LABEL + '"}}\t{{.Image}}'
 
 
@@ -107,6 +114,7 @@ class Sweeper:
         self._first = True                      # until one pass has had a listing from Docker
         self._seen: Dict[str, float] = {}       # leftover -> when a pass first saw it as one
         self._reported: set = set()
+        self._stuck: set = set()                # run ids whose directory would not go in the last pass
         self._warned: set = set()
         self._secrets = [text for text in (service.config.ticket_secret, service.config.runner_token) if text]
         self._stop = threading.Event()
@@ -132,11 +140,10 @@ class Sweeper:
         """(name, run id or "", image) of every container with this runner's labels, or None
         when Docker gave no usable answer in time."""
         try:
-            listed = subprocess.run(
-                [*self.docker, "ps", "--all", "--no-trunc", "--filter", f"label={ex.LABEL}=1",
-                 "--filter", f"label={ex.INSTANCE_LABEL}={self.instance}", "--format", _FORMAT],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-                timeout=LIST_TIMEOUT, check=False)
+            listed = ex._docker_call(
+                self.docker, ["ps", "--all", "--no-trunc", "--filter", f"label={ex.LABEL}=1",
+                              "--filter", f"label={ex.INSTANCE_LABEL}={self.instance}", "--format", _FORMAT],
+                LIST_TIMEOUT)
         except subprocess.TimeoutExpired:
             log.warning("sweep: docker did not list the containers within %d seconds; nothing was swept",
                         LIST_TIMEOUT)
@@ -216,31 +223,57 @@ class Sweeper:
             by_run.setdefault(run_id, []).append((name, image))
         live = set(self.service.live_run_ids())
         leftovers = {run_id for run_id in set(by_run) | set(directories) if run_id not in live}
-        # A leftover that is gone, or whose run id is live again, starts its wait anew if it returns.
         # What the first pass finds was there before this runner sweeps: it is due at once, and
         # stays due in later passes if this one fails on it or ends before it gets there.
         self._seen = {key: self._seen.get(key, now - self.min_age if first else now) for key in leftovers}
-        for run_id in sorted(leftovers):
-            if self._stop.is_set() or len(done.failures) >= MAX_FAILURES:
+        due = [run_id for run_id in sorted(leftovers) if self._due(run_id, now)]
+        # The containers of every leftover first: one may still be running a command whose time
+        # limit died with the runner that started it, and no directory that will not go away
+        # may keep the pass from reaching it. Only Docker failing ends a pass early.
+        quiet, failed = [], 0
+        for run_id in due:
+            if self._stop.is_set() or failed >= MAX_FAILURES:
                 break
-            if not self._due(run_id, now):
-                continue
+            names = [name for name, _ in by_run.get(run_id, [])]
             if run_id == "":
                 # Labelled as this runner's and of no run: no run can be live in it.
-                for name, _ in by_run[run_id]:
-                    self._remove_container(name, done)
+                failed += [self._remove_container(name, done) for name in names].count(False)
                 continue
             kind = self.service.sweep_claim(run_id)
             if kind is None:
                 self._seen[run_id] = now        # live after all (or the runner is stopping)
                 continue
             try:
-                self._reclaim(run_id, kind, by_run.get(run_id, []), directories.get(run_id), done)
+                gone = [self._remove_container(name, done) for name in names]
+            finally:
+                self.service.sweep_release(run_id)
+            failed += gone.count(False)
+            if all(gone) and run_id in directories:
+                quiet.append(run_id)    # else a container may still be alive in the directory
+        # Then the directories, those that would not go last time after the others.
+        stuck = set()
+        for run_id in sorted(quiet, key=lambda run_id: (run_id in self._stuck, run_id)):
+            if self._stop.is_set() or failed >= MAX_FAILURES:
+                if run_id in self._stuck:
+                    stuck.add(run_id)   # not tried in this pass: still to come last
+                continue
+            kind = self.service.sweep_claim(run_id)     # asked again: a run of this id may have come
+            if kind is None:
+                self._seen[run_id] = now
+                continue
+            before = len(done.failures)
+            try:
+                images = [image for _, image in by_run.get(run_id, [])]
+                if self._reclaim(run_id, kind, images, directories[run_id], done) is False:
+                    failed += 1         # Docker did not answer
             except Exception:       # one run's leftovers never end the pass
                 log.exception("sweep: run %s: removing what it left failed", run_id)
                 done.failures.append(f"run {run_id}: unexpected failure")
             finally:
                 self.service.sweep_release(run_id)
+            if len(done.failures) > before:
+                stuck.add(run_id)
+        self._stuck = stuck
         if done.containers or done.directories:
             log.warning("sweep: removed what no live run owned: containers %s; run directories of %s",
                         self._shown(" ".join(done.containers) or "none", 500),
@@ -256,50 +289,105 @@ class Sweeper:
         done.containers.append(name)
         return True
 
-    def _image(self, marker: Optional[dict], containers: Sequence[tuple]) -> str:
+    def _named(self, name: str) -> Optional[str]:
+        """Whose the container called *name* (`vrun-<run id>`) is: "absent" when there is none,
+        "ours" when it carries a runner's label and the label of that run, "other" when it does
+        not, and None when Docker did not say.
+
+        The instance label is not asked for here. This is asked only for a run whose directory
+        is in this work root, and a container made by a runner from before the instance label
+        carries the other two: with its directory here, it is this runner's own leftover.
+        """
+        try:
+            listed = ex._docker_call(self.docker, ["ps", "--all", "--no-trunc", "--filter", f"name=^{name}$",
+                                                   "--format", _LABELS], LIST_TIMEOUT)
+        except (OSError, subprocess.SubprocessError) as error:
+            log.warning("sweep: docker did not say whose container %s is (%s)", name, self._shown(error))
+            return None
+        if listed.returncode != 0:
+            log.warning("sweep: docker did not say whose container %s is (%s)", name,
+                        self._shown(listed.stderr.strip() or f"exit status {listed.returncode}"))
+            return None
+        lines = [line for line in listed.stdout.split("\n") if line.strip("\r") != ""]
+        if not lines:
+            return "absent"
+        ours = all(line.rstrip("\r").split("\t") == ["1", name[len(ex.NAME_PREFIX):]] for line in lines)
+        return "ours" if ours else "other"
+
+    def _image(self, marker: Optional[dict], images: Sequence[str]) -> str:
         """The image the clean helper may run in: the run's own if this runner still allows it,
         else the default image. Never an image off the allowlist."""
         allowed = set(self.service.config.images)
-        wanted = [marker.get("image") if marker else None, *(image for _, image in containers),
-                  self.service.config.default_image]
+        wanted = [marker.get("image") if marker else None, *images, self.service.config.default_image]
         return next((image for image in wanted if isinstance(image, str) and image in allowed), "")
 
-    def _reclaim(self, run_id: str, kind: str, containers: Sequence[tuple], directory: Optional[Path],
-                 done: Swept) -> None:
-        """Remove the leftovers of claimed *run_id*: its containers first, then its directory."""
-        gone = [self._remove_container(name, done) for name, _ in containers]
-        if not all(gone):
-            return      # a container may still be alive in the directory: next pass
-        if directory is None:
-            return
+    def _reclaim(self, run_id: str, kind: str, images: Sequence[str], directory: Path,
+                 done: Swept) -> Optional[bool]:
+        """Remove the directory of claimed *run_id*, whose listed containers are gone. False
+        when Docker did not answer; what could not be removed is in done.failures."""
         if not self._inside(directory):
             self._warn_once("outside " + run_id, "sweep: %s is not a directory of the work root any more; left alone",
                             self._shown(directory))
-            return
+            return None
+        # The removal below removes the container `vrun-<run id>` by name, and deletes files a
+        # container of that name may be using. So the name must be free or this runner's.
+        name = ex.container_name(run_id)
+        whose = self._named(name)
+        if whose is None:
+            done.failures.append(f"run {run_id}: docker did not say whose container {name} is")
+            return False
+        if whose == "other":
+            self._warn_once("foreign " + run_id, "sweep: a container named %s does not carry this runner's labels; "
+                            "it and %s are left alone", name, self._shown(directory))
+            return None
         marker = ex.read_marker(directory)
         if marker is None or marker.get(ex.RUN_LABEL) != run_id:
-            # Not labelled as this run's. An empty one is what a crash between making the
-            # directory and writing its marker leaves; rmdir removes nothing else.
-            try:
-                os.rmdir(directory)
-            except OSError:
+            if whose == "absent" and self._remove_unmarked(directory):
+                done.directories.append(run_id)
+            else:
                 self._warn_once("unmarked " + run_id, "sweep: %s holds no marker of this runner and is not empty; "
                                 "left alone", self._shown(directory))
-                return
-            done.directories.append(run_id)
-            return
-        errors = ex.reclaim(self.work_root, run_id, self._image(marker, containers), docker=self.docker)
+            return None
+        errors = ex.reclaim(self.work_root, run_id, self._image(marker, images), docker=self.docker)
         if errors or os.path.lexists(directory):
             for error in errors or [f"run directory {directory} could not be removed"]:
                 done.failures.append(self._shown(error))
                 log.warning("sweep: run %s: %s", run_id, self._shown(error))
-            return
+            return None if not any(error.startswith("container ") for error in errors) else False
         done.directories.append(run_id)
         self._lost(run_id, kind, marker, done)
+        return None
+
+    def _remove_unmarked(self, directory: Path) -> bool:
+        """Remove a run directory without a marker if it is what a runner that died while making
+        it leaves, and nothing more: no entry but a marker file (whole, torn or still under its
+        temporary name) and an empty `workspace`. Such a directory never held a run's files.
+        Anything else in it, and a marker that is not a plain file, leaves it alone."""
+        try:
+            entries = os.listdir(directory)
+            for entry in entries:
+                mode = os.lstat(directory / entry).st_mode
+                if entry in (ex.RUN_DIR_MARKER, ex.MARKER_TEMP):
+                    if not stat.S_ISREG(mode):
+                        return False
+                elif entry != "workspace" or not stat.S_ISDIR(mode) or os.listdir(directory / entry):
+                    return False
+            for entry in entries:
+                if entry == "workspace":
+                    os.rmdir(directory / entry)
+                else:
+                    os.unlink(directory / entry)
+            os.rmdir(directory)
+        except OSError:
+            return False
+        return True
 
     def _lost(self, run_id: str, kind: str, marker: dict, done: Swept) -> None:
         """Tell the controller of a run an earlier process of this runner held when it died."""
         created = marker.get("created")
+        # By the wall clock, which is all a marker has: a clock set back between the two
+        # processes makes a lost run look like one of this process, and it is then not reported
+        # here. The controller has failed such a run as "runner lost" by itself.
         earlier = (kind == "unknown" and isinstance(created, int) and not isinstance(created, bool)
                    and created < int(self.service.started_at))
         if not earlier or self.on_lost is None or run_id in self._reported:

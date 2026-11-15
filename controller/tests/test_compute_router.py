@@ -1052,6 +1052,24 @@ class ExclusiveTests(RouterCase):
         pinned = self.queue("ancilla", pinned_host="mlbox")
         self.assertEqual([self.place(run) for run in (gone, pinned)], [None, "mlbox"])
 
+    def test_two_waiting_exclusive_runs_close_a_second_host_only_while_none_is_empty(self):
+        self.register(MEDIABOX_TOKEN, labels=["python", "gpu"], cores=8)
+        first, second = (self.start(request=self.request(cpus=1), host=name)["run"]["id"]
+                         for name in ("mlbox", "mediahost"))
+        one, two = self.queue("other", labels=["gpu"]), self.queue("other", labels=["gpu"])
+        small = self.queue("ancilla")
+        self.beat(running=[first])
+        self.beat(MEDIABOX_TOKEN, running=[second])
+        # Both hosts are busy: each waiting exclusive run has one held back, so both empty.
+        self.assertEqual([self.place(run) for run in (one, two, small)], [None, None, None])
+        # One empties. The first exclusive run has it on paper; the second holds nothing back
+        # while a host it could take stands empty, so the other host goes on taking runs.
+        self.report(first)
+        self.assertEqual([self.place(run) for run in (one, two, small)], ["mlbox", None, "mediahost"])
+        # Once the first has started there, no host is empty and the second holds one again.
+        self.assertTrue(self.store.compute_start_run(one, "mlbox", clock=self.clock))
+        self.assertEqual([self.place(run) for run in (two, small)], [None, None])
+
     def test_which_labels_are_exclusive_is_read_from_the_configuration_as_it_is_now(self):
         holder = self.start(requires=["gpu"])["run"]["id"]
         self.assertEqual(self.submit(request=self.request(cpus=1))[0], 503)

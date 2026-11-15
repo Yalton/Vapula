@@ -468,6 +468,20 @@ class ComputeStoreTests(unittest.TestCase):
             attempt()
         self.assertEqual(raised.exception.limit, "hourly")
 
+    def test_a_request_that_waited_longer_than_the_window_counts_from_when_it_ended(self):
+        caps = {"max_concurrent": 20, "max_per_hour": 30}
+        waiting = [self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock, **caps)
+                   for _ in range(10)]
+        self.clock.at += 90                 # each waited a minute and a half for a host
+        for run_id in waiting:
+            self.store.compute_end_run(run_id, "failed", failure_reason="no host free", clock=self.clock)
+        self.clock.at += 1
+        with self.assertRaises(ComputeLimit) as raised:
+            self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock, **caps)
+        self.assertEqual((raised.exception.limit, raised.exception.count), ("attempts", 10))
+        self.clock.at += 60                 # a minute after they ended, not after they were asked
+        self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock, **caps)
+
 
 class ComputeApiInertTests(unittest.TestCase):
     """The HTTP and MCP surface while compute is off: no compute route or tool. On or off, a runner

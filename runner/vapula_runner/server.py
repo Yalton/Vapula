@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import fcntl
 import gzip
 import ipaddress
@@ -782,10 +783,14 @@ class Service:
         self._root_lock: Optional[int] = os.open(self.work_root, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(self._root_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as error:
             os.close(self._root_lock)
-            raise ConfigError(f"another runner is using the work root {self.work_root}; "
-                              "each runner needs a work root of its own") from None
+            if error.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise ConfigError(f"another runner is using the work root {self.work_root}; "
+                                  "each runner needs a work root of its own") from None
+            # Not held by anyone: this file system gives no such lock (some network mounts).
+            raise ConfigError(f"the work root {self.work_root} cannot be locked ({error.strerror}); "
+                              "it must be on a local file system") from None
         self.started_at = time.time()
         self.outputs_dir = self.work_root / "outputs"
         self.outputs_dir.mkdir(mode=0o700, exist_ok=True)
@@ -1048,11 +1053,17 @@ class Service:
         for record in records:
             record.cancel()
         deadline = time.monotonic() + wait
+        stopped = True
         for record in records:
             if not record.done.wait(max(0.0, deadline - time.monotonic())):
                 log.error("run %s did not stop in time", record.run_id)
+                stopped = False
         for record in records:
             self.discard_outputs(record)
+        if not stopped:
+            # A run is still cleaning up in this process. The work root stays this runner's until
+            # the process ends, so that no other runner sweeps under it.
+            return
         with self._lock:
             held, self._root_lock = self._root_lock, None
         if held is not None:

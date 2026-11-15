@@ -347,12 +347,15 @@ class Router:
         with one exception: an earlier exclusive run that finds no empty host holds one back, the
         live host it could take that has the fewest runs (then by name). The runs behind it are
         not offered that host, so it empties; otherwise a host that always has some run on it
-        would never be free for a run that needs it whole.
+        would never be free for a run that needs it whole. It holds none back while a host it
+        could take has no run on it and is only promised, on paper, to a run ahead in the queue:
+        the pool has an empty host then, and closing a second one would cost more than it gains.
         """
         now, known = self.clock(), self._signable()
         hosts = [host for host in self.store.compute_hosts() if host["name"] in known]
         free, slots, running, locked = self._capacity(hosts)
         held = set()    # hosts kept for an earlier exclusive run that waits for one to empty
+        empty = {host["name"] for host in hosts if not running[host["name"]]}   # before anything on paper
 
         def choose(wanted):
             return choose_host([host for host in hosts if host["name"] not in held], free,
@@ -378,7 +381,7 @@ class Router:
                 could = [host for host in hosts if host["name"] not in held and live(host, now)
                          and takes(host, cores=other["cores"], labels=other["labels"],
                                    pinned=other["pinned_host"], cpus=other["cpus"], memory=other["memory_bytes"])]
-                if could:
+                if could and not any(host["name"] in empty for host in could):
                     held.add(min(could, key=lambda host: (running[host["name"]], host["name"]))["name"])
         return choose(run)
 

@@ -2406,7 +2406,9 @@ class Store:
                 if recent >= max_per_hour:
                     raise ComputeLimit("hourly", recent, max_per_hour)
             if max_concurrent is not None or max_per_hour is not None:
-                unplaced = db.execute("SELECT COUNT(*) FROM compute_runs WHERE client = ? AND queued_at > ? "
+                # By when each ended, not when it was asked: one that waited longer than the
+                # window for a host and got none is an attempt all the same.
+                unplaced = db.execute("SELECT COUNT(*) FROM compute_runs WHERE client = ? AND finished_at > ? "
                                       "AND started_at IS NULL AND state != 'queued'",
                                       (client, at - COMPUTE_ATTEMPT_SECONDS)).fetchone()[0]
                 if unplaced >= COMPUTE_ATTEMPTS_PER_WINDOW:

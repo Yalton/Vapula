@@ -70,7 +70,7 @@ Required:
 |---|---|
 | `host` | The one address the data port listens on, as an IP address of this machine. There is no default. A wildcard (`0.0.0.0`, `::`) and a host name are refused. |
 | `port` | The data port. |
-| `work_root` | Absolute path of the directory the runner keeps everything in. |
+| `work_root` | Absolute path of the directory the runner keeps everything in. On a local file system: the runner locks it (`flock`) and does not start on one that gives no lock, as some network mounts do. One runner per work root. |
 | `ticket_secret` | 32 to 256 printable ASCII characters without spaces; the same rule as the controller's `ComputeRunner.ticket_secret`. One secret per runner. |
 | `images` | The image allowlist. A request for any other image is refused. An empty list refuses every run. |
 
@@ -595,6 +595,10 @@ that carries this runner's instance label and every `vrun-<run id>`
 directory in the work root, unless a live run owns it. After a crash, the
 first pass of the restarted runner removes the container and the directory.
 
+- **Containers first.** A pass removes the containers of every leftover
+  before any directory, so a directory that cannot be deleted never keeps
+  a container running. Directories that would not go in the last pass are
+  tried after the others.
 - **What counts as live** is the runner's own table of runs, asked again
   under its lock just before each removal. While the sweeper removes the
   leftovers of a run id, a request with that run id is answered 409. A run
@@ -604,15 +608,24 @@ first pass of the restarted runner removes the container and the directory.
   real directory named `vrun-<run id>`; every volume (the sweeper never runs
   `docker volume`, so cache volumes stay); containers without this runner's
   instance label, so another runner's on the same host, and anything not
-  labelled at all.
+  labelled at all. One exception, by name: the container `vrun-<run id>` of
+  a run whose marked directory is in this work root is removed with that
+  directory when it carries `vapula.runner=1` and that run's
+  `vapula.runner.run`, with or without an instance label. A container of
+  that name without those labels is left alone, and so is the directory.
 - **One runner per work root.** The daemon holds a lock on the work root
   and a second daemon given the same one exits with `another runner is using
-  the work root`. Two runners on one host need two work roots, and then
+  the work root`. A daemon that stops while one of its runs is still
+  cleaning up keeps the lock until the process ends. Two runners on one host need two work roots, and then
   have two instances.
 - **Nothing outside the work root.** A link named `vrun-...` in the work
   root is left alone and logged once. A directory is deleted only when it
   resolves to itself directly in the work root and holds the runner's marker
-  for that run id; one without a marker is removed only if it is empty. The
+  for that run id. The marker is written under a temporary name and
+  renamed, so it is whole or absent. A directory without one is removed only
+  if it holds nothing but a marker file (torn, or still under its temporary
+  name) and an empty `workspace`: what a runner that died while making it
+  leaves. The
   deletion is the same code as at the end of a run: it follows no link, and
   files only the run user can delete are deleted by the `_clean` helper
   container, in the run's own image if `images` still allows it and else in
@@ -620,7 +633,9 @@ first pass of the restarted runner removes the container and the directory.
 - **A Docker that fails or hangs** costs sweeps and nothing else. The
   listing has 30 seconds and each removal its own limit; without a listing
   the pass touches nothing and the next one comes after 30 seconds; a pass
-  ends after three failed removals. The sweeper has a thread of its own, so
+  ends after three failures of Docker (a directory that will not go is not
+  one). A docker command that runs over its limit is killed with every
+  process it started. The sweeper has a thread of its own, so
   the data port and the control loop go on, and SIGTERM does not wait for
   it. What it logs never includes the ticket secret or the runner token.
 - **The controller is told.** In the pool, a run whose directory was made
@@ -629,9 +644,12 @@ first pass of the restarted runner removes the container and the directory.
   has usually failed such a run as `runner lost` already; the run stays
   failed and takes the runner's reason.
 
-Containers started by a runner from before the instance label existed do
-not carry it and are not swept. Remove those by hand once, with no run
-under way: `docker ps -a --filter label=vapula.runner=1`.
+A run container started by a runner from before the instance label existed
+is removed with its run directory, as above. What such a runner left
+without a run directory in this work root (a helper container, or a
+container whose directory is already gone) carries no instance label and is
+not swept: look once after the upgrade, with no run under way, with
+`docker ps -a --filter label=vapula.runner=1`.
 
 ## Tests
 

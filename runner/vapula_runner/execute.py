@@ -46,6 +46,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import stat
 import subprocess
 import threading
@@ -96,6 +97,8 @@ _EMPTY_WORKSPACE = (
 _CONTROL_TIMEOUT = 60       # one docker command that should answer at once
 _CLEAN_TIMEOUT = 600        # the helper that empties a workspace as the run user
 _MARKER_BYTES = 4096        # more than a marker ever holds
+_KILL_WAIT = 5              # for the output of a docker command that was killed at its time limit
+MARKER_TEMP = ".vapula-runner.tmp"      # the marker while it is written; see create_run_dir()
 _DRAIN_SECONDS = 10         # how long a killed container's output is awaited
 
 
@@ -179,7 +182,10 @@ def create_run_dir(work_root: str | Path, run_id: str, image: str = "") -> Path:
     marker = {LABEL: 1, RUN_LABEL: run_id, "created": int(time.time())}
     if image:
         marker["image"] = image
-    (run_dir / RUN_DIR_MARKER).write_text(json.dumps(marker) + "\n")
+    # Written under another name and renamed: a runner that dies here leaves a complete marker
+    # or none, never a torn one. The sweeper removes a directory that holds no more than this.
+    (run_dir / MARKER_TEMP).write_text(json.dumps(marker) + "\n")
+    os.replace(run_dir / MARKER_TEMP, run_dir / RUN_DIR_MARKER)
     workspace = run_dir / "workspace"
     workspace.mkdir(mode=0o770)
     return workspace
@@ -187,9 +193,11 @@ def create_run_dir(work_root: str | Path, run_id: str, image: str = "") -> Path:
 
 def read_marker(run_dir: str | Path) -> dict | None:
     """The marker of a run directory, or None when *run_dir* does not hold one: no regular
-    file of that name (a link is not followed), or not what create_run_dir() writes."""
+    file of that name (a link is not followed, a pipe is not waited for), or not what
+    create_run_dir() writes."""
     try:
-        descriptor = os.open(os.path.join(str(run_dir), RUN_DIR_MARKER), os.O_RDONLY | os.O_NOFOLLOW)
+        descriptor = os.open(os.path.join(str(run_dir), RUN_DIR_MARKER),
+                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
     try:
@@ -434,8 +442,36 @@ def _remove_tree(path: Path) -> None:
 
 
 def _docker_call(docker: Sequence[str], args: Sequence[str], timeout: float) -> subprocess.CompletedProcess:
-    return subprocess.run([*docker, *args], stdin=subprocess.DEVNULL, capture_output=True,
-                          text=True, errors="replace", timeout=timeout, check=False)
+    """One docker command that is not a run's own, with its output, in at most *timeout* seconds
+    and a little: subprocess.TimeoutExpired when it takes longer.
+
+    The command gets a session of its own, and at the time limit its whole process group is
+    killed, so a child it started goes with it. A child that left the group may still hold the
+    output open; that is waited for _KILL_WAIT seconds and no longer.
+    """
+    process = subprocess.Popen([*docker, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            process.kill()
+        try:
+            process.communicate(timeout=_KILL_WAIT)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            for pipe in (process.stdout, process.stderr):
+                try:
+                    pipe.close()
+                except (OSError, ValueError):
+                    pass
+            try:
+                process.wait(_KILL_WAIT)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    return subprocess.CompletedProcess(process.args, process.returncode, out, err)
 
 
 def remove_container(docker: Sequence[str], name: str) -> str:

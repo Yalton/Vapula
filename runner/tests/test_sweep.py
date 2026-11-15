@@ -10,6 +10,7 @@ cannot see any other container of the machine.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -83,13 +84,19 @@ elif args[0] == "ps" and "--format" in args:
         time.sleep(60)
     if mode == "ps-fails":
         sys.exit("Cannot connect to the Docker daemon " + said())
-    wanted = [word[len("label="):].split("=", 1) for word in options("--filter")]
+    wanted = [word[len("label="):].split("=", 1) for word in options("--filter") if word.startswith("label=")]
+    names = [word[len("name=^"):-1] for word in options("--filter") if word.startswith("name=^")]
     for path in sorted(state.glob("container-*")):
         found = json.loads(path.read_text() or "{}")
         labels = found.get("labels", {})
+        name = path.name[len("container-"):]
+        if names and name not in names:
+            continue
         if all(labels.get(key) == value for key, value in wanted):
-            print("\t".join([path.name[len("container-"):], labels.get("vapula.runner.run", ""),
-                             found.get("image", "")]))
+            if options("--format")[0].startswith("{{.Names}}"):
+                print("\t".join([name, labels.get("vapula.runner.run", ""), found.get("image", "")]))
+            else:       # the labels of one container, asked by name
+                print(labels.get("vapula.runner", "") + "\t" + labels.get("vapula.runner.run", ""))
     if mode == "ps-garbage":
         print("not a name!\tr1\timage")
         print("-rf\t\t")
@@ -487,8 +494,9 @@ def test_a_directory_that_is_replaced_by_a_link_after_the_listing_is_left_alone(
     claim = port.service.sweep_claim
 
     def swap(run_id):
-        shutil.rmtree(run_dir)
-        run_dir.symlink_to(target)
+        if not run_dir.is_symlink():
+            shutil.rmtree(run_dir)
+            run_dir.symlink_to(target)
         return claim(run_id)
 
     monkeypatch.setattr(port.service, "sweep_claim", swap)
@@ -902,3 +910,279 @@ def test_real_runner_death_leaves_a_container_and_a_directory_that_one_sweep_rem
             service.stop(0)
         subprocess.run(["docker", "rm", "--force", name], capture_output=True, timeout=60)
         subprocess.run(["docker", "volume", "rm", "--force", volume], capture_output=True, timeout=60)
+
+
+# --- after the review --------------------------------------------------------
+
+def test_directories_that_can_never_be_removed_do_not_keep_a_later_runs_container_alive(
+        make_port, docker, monkeypatch):
+    """Three leftovers whose directory cannot go (files of the run user, no image for the helper)
+    must not end the pass before the container of a fourth, which may still be running."""
+    port = make_port(images=["run-python:local"], default_image="")
+    for run_id in ("r1", "r2", "r3"):
+        run_dir = orphan(port, docker, run_id, image="gone:latest")
+        (run_dir / "workspace" / "held").write_text("the run user's\n")
+    orphan(port, docker, "r4")
+    orphan(port, docker, "r5", container=False)
+    found = sweeper(port)
+    with monkeypatch.context() as patched:
+        held_back(patched)
+        for _ in range(3):                      # in every pass, not only the first
+            done = found.sweep()
+            assert docker.containers() == []
+            assert "vrun-r4" not in left(port) and "vrun-r5" not in left(port)
+            assert len(done.failures) == 3
+            found._clock.at += 100
+    assert sorted(done.containers) == [] and left(port) == ["outputs", "started.log", "vrun-r1", "vrun-r2", "vrun-r3"]
+    assert sorted(found.sweep().directories) == ["r1", "r2", "r3"]
+
+
+def test_containers_are_removed_for_every_leftover_before_any_directory(port, docker, monkeypatch):
+    for run_id in ("r1", "r2", "r3"):
+        orphan(port, docker, run_id)
+    seen = []
+    reclaim = ex.reclaim
+
+    def noting(work_root, run_id, *args, **options):
+        seen.append((run_id, docker.containers()))
+        return reclaim(work_root, run_id, *args, **options)
+
+    monkeypatch.setattr(ex, "reclaim", noting)
+    assert sorted(sweeper(port).sweep().directories) == ["r1", "r2", "r3"]
+    assert seen == [("r1", []), ("r2", []), ("r3", [])]
+
+
+def test_a_container_of_a_runs_name_without_this_runners_labels_is_not_removed_and_keeps_its_directory(
+        port, docker, caplog):
+    foreign = orphan(port, docker, "old", container=False)
+    docker.add("vrun-old", labelled=False)                          # somebody else's, of the same name
+    wrong = orphan(port, docker, "r2", container=False)
+    docker.add("vrun-r2", "r3")                                     # labelled, but as another run's
+    (port.work_root / "vrun-r4").mkdir()                            # an empty directory, and a foreign container
+    docker.add("vrun-r4", labelled=False)
+    found = sweeper(port)
+    with caplog.at_level(logging.WARNING, logger="vapula_runner"):
+        for _ in range(2):
+            done = found.sweep()
+            assert (done.containers, done.directories, done.failures) == ([], [], [])
+    assert docker.containers() == ["vrun-old", "vrun-r2", "vrun-r4"]
+    assert foreign.exists() and wrong.exists() and (port.work_root / "vrun-r4").exists()
+    assert not any(call[0] in ("rm", "run", "kill") for call in docker.calls())
+    assert caplog.text.count("a container named vrun-old does not carry this runner's labels") == 1
+    for name in ("vrun-old", "vrun-r2", "vrun-r4"):
+        (docker.state / f"container-{name}").unlink()
+    assert sorted(found.sweep().directories) == ["old", "r2", "r4"]  # the name is free: the directories go
+
+
+def test_a_container_from_before_the_instance_label_goes_with_its_marked_directory(port, docker):
+    """Labelled as a runner's and as this run's, without an instance: with the run's marked
+    directory in this work root it is this runner's own leftover."""
+    orphan(port, docker, "r1", container=False)
+    docker.add("vrun-r1", "r1")                                     # no instance label
+    docker.add("vrun-r2", "r2")                                     # the same, but no directory here: not ours
+    done = sweeper(port).sweep()
+    assert done.directories == ["r1"] and docker.containers() == ["vrun-r2"] and "vrun-r1" not in left(port)
+    (docker.state / "container-vrun-r2").unlink()
+
+
+def test_a_docker_that_does_not_say_whose_a_container_is_leaves_the_directory(port, docker, monkeypatch):
+    orphan(port, docker, "r1", container=False)
+    found = sweeper(port)
+    named = found._named
+    monkeypatch.setattr(found, "_named", lambda name: None)
+    done = found.sweep()
+    assert done.directories == [] and len(done.failures) == 1 and "vrun-r1" in left(port)
+    monkeypatch.setattr(found, "_named", named)
+    assert found.sweep().directories == ["r1"]
+
+
+def test_a_link_put_in_a_run_directorys_place_just_before_the_removal_is_not_followed(
+        port, docker, tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    target = ex.create_run_dir(outside, "r1").parent
+    (target / "workspace" / "precious.txt").write_text("precious\n")
+    run_dir = orphan(port, docker, "r1", container=False)
+    read = ex.read_marker
+
+    def swap(directory):                        # after the sweeper's own check of the path
+        marker = read(directory)
+        shutil.rmtree(run_dir)
+        run_dir.symlink_to(target)
+        return marker
+
+    monkeypatch.setattr(ex, "read_marker", swap)
+    done = sweeper(port).sweep()
+    assert done.directories == [] and done.failures != []
+    assert (target / "workspace" / "precious.txt").read_text() == "precious\n" and run_dir.is_symlink()
+    assert (target / ex.RUN_DIR_MARKER).exists()
+    run_dir.unlink()
+
+
+def test_a_marker_that_is_a_link_a_pipe_or_too_long_is_no_marker_and_never_waited_for(port, docker, tmp_path):
+    real = ex.create_run_dir(tmp_path / "elsewhere", "r1").parent / ex.RUN_DIR_MARKER
+    link = orphan(port, docker, "r1", container=False)
+    (link / ex.RUN_DIR_MARKER).unlink()
+    (link / ex.RUN_DIR_MARKER).symlink_to(real)
+    pipe = orphan(port, docker, "r2", container=False)
+    (pipe / ex.RUN_DIR_MARKER).unlink()
+    os.mkfifo(pipe / ex.RUN_DIR_MARKER)
+    long = orphan(port, docker, "r3", container=False)
+    marker = json.loads((long / ex.RUN_DIR_MARKER).read_text())
+    (long / ex.RUN_DIR_MARKER).write_text(json.dumps({**marker, "padding": "x" * 100000}))
+    began = time.monotonic()
+    assert [ex.read_marker(path) for path in (link, pipe, long)] == [None, None, None]
+    done = sweeper(port).sweep()
+    assert time.monotonic() - began < 10
+    assert done.directories == [] and left(port) == ["outputs", "started.log", "vrun-r1", "vrun-r2", "vrun-r3"]
+    assert real.exists()
+    for path in (link, pipe, long):
+        shutil.rmtree(path)
+
+
+def test_the_marker_is_complete_or_absent_and_what_a_crash_before_it_left_is_removed(port, docker, monkeypatch):
+    replace, seen = os.replace, []
+
+    def crash(source, target):
+        seen.append((json.loads(Path(source).read_text()), os.path.lexists(target)))
+        raise OSError(errno.EIO, "the runner died here")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ex.os, "replace", crash)
+        with pytest.raises(OSError):
+            ex.create_run_dir(port.work_root, "r1", "run-python:local")
+    (written, existed), = seen
+    assert written["vapula.runner.run"] == "r1" and existed is False       # written whole, under another name
+    torn = port.work_root / "vrun-r1"
+    assert ex.read_marker(torn) is None and [path.name for path in torn.iterdir()] == [ex.RUN_DIR_MARKER + ".tmp"]
+    # What a runner from before the rename could leave: an empty marker, and an empty workspace.
+    empty = port.work_root / "vrun-r2"
+    (empty / "workspace").mkdir(parents=True)
+    (empty / ex.RUN_DIR_MARKER).write_text("")
+    # Anything more than that is not the sweeper's to judge.
+    more = port.work_root / "vrun-r3"
+    (more / "workspace").mkdir(parents=True)
+    (more / ex.RUN_DIR_MARKER).write_text("{")
+    (more / "workspace" / "data.txt").write_text("whose?\n")
+    other = port.work_root / "vrun-r4"
+    other.mkdir()
+    (other / ex.RUN_DIR_MARKER).symlink_to(more / "workspace" / "data.txt")
+    done = sweeper(port).sweep()
+    assert sorted(done.directories) == ["r1", "r2"]
+    assert left(port) == ["outputs", "started.log", "vrun-r3", "vrun-r4"]
+    assert (more / "workspace" / "data.txt").read_text() == "whose?\n"
+    assert replace is os.replace
+    shutil.rmtree(more)
+    shutil.rmtree(other)
+    assert ex.read_marker(ex.create_run_dir(port.work_root, "r5").parent)["vapula.runner.run"] == "r5"
+    shutil.rmtree(port.work_root / "vrun-r5")
+
+
+HOLDER = r"""
+import os, sys, time
+child = os.fork()
+if child == 0:
+    if sys.argv[1] == "own-session":
+        os.setsid()                             # out of reach of a kill of docker's process group
+    open(sys.argv[2], "w").write(str(os.getpid()))
+    time.sleep(60)                              # holding docker's stdout and stderr open
+    os._exit(0)
+time.sleep(60)
+"""
+
+
+def _dead(pid: int) -> bool:
+    """Gone, or killed and not yet reaped (nothing reaps an orphan where pytest is process 1)."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError):
+        return True
+
+
+@pytest.mark.parametrize("how", ["same-group", "own-session"])
+def test_a_docker_whose_child_holds_its_output_open_costs_one_time_limit(tmp_path, monkeypatch, how):
+    script, noted = tmp_path / "holder.py", tmp_path / "child"
+    script.write_text(HOLDER)
+    monkeypatch.setattr(ex, "_KILL_WAIT", 0.5)
+    began = time.monotonic()
+    child = None
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            ex._docker_call([sys.executable, str(script), how, str(noted)], ["ps"], 1)
+        assert time.monotonic() - began < 10
+        child = int(noted.read_text())
+        if how == "same-group":                 # killed with docker
+            assert wait_until(lambda: _dead(child), 5)
+    finally:
+        if child is None and noted.exists():
+            child = int(noted.read_text())
+        if child is not None:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_the_listing_is_bounded_in_the_same_way(port, docker, tmp_path, monkeypatch):
+    script, noted = tmp_path / "holder.py", tmp_path / "child"
+    script.write_text(HOLDER)
+    orphan(port, docker, "r1")
+    monkeypatch.setattr(sweep, "LIST_TIMEOUT", 1)
+    began = time.monotonic()
+    try:
+        done = sweep.Sweeper(port.service, docker=[sys.executable, str(script), "same-group", str(noted)]).sweep()
+        assert done.listed is False and time.monotonic() - began < 10 and "vrun-r1" in left(port)
+    finally:
+        if noted.exists():
+            try:
+                os.kill(int(noted.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    assert sweeper(port).sweep().directories == ["r1"]
+
+
+def test_a_runner_whose_run_did_not_stop_in_time_keeps_the_work_root(tmp_path, docker):
+    from test_control import record
+
+    service = srv.Service(config(tmp_path), docker=docker.argv)
+    stuck = record("r1")                        # a run still cleaning up: never done
+    service._records["r1"] = stuck
+    service.stop(0)
+    try:
+        with pytest.raises(srv.ConfigError, match="another runner is using the work root"):
+            srv.Service(config(tmp_path), docker=docker.argv)
+    finally:
+        held = service._root_lock
+        assert held is not None
+        os.close(held)                          # what the end of the process does
+    srv.Service(config(tmp_path), docker=docker.argv).stop(0)
+
+
+def test_a_work_root_that_cannot_be_locked_is_said_to_be_that(tmp_path, docker, monkeypatch):
+    def refuse(descriptor, how):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(srv.fcntl, "flock", refuse)
+    with pytest.raises(srv.ConfigError, match="cannot be locked .No locks available.*local file system") as refused:
+        srv.Service(config(tmp_path), docker=docker.argv)
+    assert "another runner" not in str(refused.value)
+
+
+@needs_run_image
+def test_real_docker_lists_by_both_labels_and_tells_whose_a_named_container_is(tmp_path):
+    """Two containers made here and never started, labelled with values no other has."""
+    unique = uuid.uuid4().hex[:12]
+    mine, other, bare = f"vrun-t-{unique}-a", f"vrun-t-{unique}-b", f"vrun-t-{unique}-c"
+    service = srv.Service(config(tmp_path, images=[IMAGE], default_image=IMAGE))
+    found = sweep.Sweeper(service)
+    try:
+        _docker("create", "--name", mine, *ex.labels(f"t-{unique}-a", "run", found.instance), IMAGE, "true")
+        _docker("create", "--name", other, *ex.labels(f"t-{unique}-b", "run", "0" * 16 + unique), IMAGE, "true")
+        _docker("create", "--name", bare, "--label", f"vapula.test={unique}", IMAGE, "true")
+        assert found._containers() == [(mine, f"t-{unique}-a", IMAGE)]
+        # By name, the instance is not asked for: a runner's label and this run's are.
+        assert [found._named(name) for name in (mine, other, bare, f"vrun-t-{unique}-d")] == \
+            ["ours", "ours", "other", "absent"]
+    finally:
+        service.stop(0)
+        for name in (mine, other, bare):
+            subprocess.run(["docker", "rm", "--force", name], capture_output=True, timeout=60)

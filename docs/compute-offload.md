@@ -222,7 +222,11 @@ only requiring it asks for the host whole. An exclusive request that finds
 its hosts busy queues like any other and is not answered "no host can take
 the run". While it waits, the host it could take that has the fewest runs
 is kept from the runs queued behind it, so that it empties; without that, a
-host that always has some small run on it would never be free.
+host that always has some small run on it would never be free. No host is
+kept back while one it could take has no run on it and is only promised to a
+run ahead in the queue. A waiting exclusive run can so close one host to
+other runs for as long as it waits; who may require such a label is not
+restricted yet.
 
 The rule is the router's. A runner does not know which labels are
 exclusive, and a runner standing alone has no such rule.
