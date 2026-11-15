@@ -107,7 +107,13 @@ class ComputeConfigTests(unittest.TestCase):
         self.load()  # the two entries the cases below break are sound
         self.data["compute"] = {"images": ["gitea.example/fleet/run-python:latest", "run-python:local"]}
         self.assertEqual(self.load().compute.images, ("gitea.example/fleet/run-python:latest", "run-python:local"))
+        self.assertEqual(self.load().compute.exclusive_labels, ())
+        self.data["compute"] = {"exclusive_labels": ["gpu", "big.box"]}
+        self.assertEqual(self.load().compute.exclusive_labels, ("big.box", "gpu"))
         for bad in ([], {"enabled": "yes"}, {"enabled": True, "extra": 1}, {"runners": {}},
+                    {"exclusive_labels": "gpu"}, {"exclusive_labels": ["GPU"]}, {"exclusive_labels": ["gpu", "gpu"]},
+                    {"exclusive_labels": [""]}, {"exclusive_labels": [7]}, {"exclusive_labels": [["gpu"]]},
+                    {"exclusive_labels": [f"l{n}" for n in range(33)]},
                     {"images": "run-python"}, {"images": ["a", "a"]}, {"images": [""]}, {"images": ["a b"]},
                     {"images": [7]}, {"images": [["a"]]},
                     {"runners": ["mlbox"]}, {"runners": [{**runner, "name": "ML Box"}]},
@@ -410,15 +416,71 @@ class ComputeStoreTests(unittest.TestCase):
         self.assertEqual((raised.exception.limit, raised.exception.count, raised.exception.cap),
                          ("concurrent", 2, 2))
         create("other")  # another client's runs do not count
-        self.store.compute_end_run(first, "cancelled", clock=self.clock)
-        create()  # the third this hour
-        self.store.compute_end_run(second, "cancelled", clock=self.clock)
+        for run_id in (first, second):
+            self.store.compute_start_run(run_id, "mlbox", clock=self.clock)
+            self.store.compute_end_run(run_id, "finished", exit_status=0, clock=self.clock)
+        third = create()  # the third this hour: one still queued counts
         with self.assertRaises(ComputeLimit) as raised:
             create()
         self.assertEqual((raised.exception.limit, raised.exception.count, raised.exception.cap), ("hourly", 3, 3))
         self.assertEqual(len(self.store.compute_runs(client="ancilla")), 3)  # a refused run is not recorded
+        self.store.compute_end_run(third, "cancelled", clock=self.clock)     # it never had a host
+        create()
         self.clock.at += 3601
         create()
+
+    def test_a_run_that_never_had_a_host_is_not_in_the_hour_but_such_runs_are_bounded(self):
+        def attempt(who="ancilla", reason="no host free", **caps):
+            caps = caps or {"max_concurrent": 2, "max_per_hour": 3}
+            run_id = self.store.compute_create_run(who, ["true"], cores=1, clock=self.clock, **caps)
+            if reason:
+                self.store.compute_end_run(run_id, "failed", failure_reason=reason, clock=self.clock)
+            else:
+                self.store.compute_end_run(run_id, "cancelled", clock=self.clock)
+            return run_id
+
+        for reason in ("no host free", "no host can take the run", "") * 3 + ("no host free",):
+            attempt(reason=reason)          # ten, three times the hourly cap, and none of them counts
+            self.clock.at += 1
+        with self.assertRaises(ComputeLimit) as raised:
+            attempt()
+        self.assertEqual((raised.exception.limit, raised.exception.count, raised.exception.cap), ("attempts", 10, 10))
+        attempt("other")                    # each client has its own count
+        self.assertEqual(len(self.store.compute_runs(client="ancilla")), 10)
+        # A caller that names no cap (the store's own tests, a tool) is not held to this either.
+        self.store.compute_end_run(self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock),
+                                   "cancelled", clock=self.clock)
+        self.clock.at += 50                 # the first of them is now 60 seconds old; the newest is not
+        with self.assertRaises(ComputeLimit):
+            attempt()
+        self.clock.at += 11
+        started = self.store.compute_create_run("ancilla", ["true"], cores=1, max_concurrent=2, max_per_hour=3,
+                                                clock=self.clock)
+        self.assertTrue(self.store.compute_start_run(started, "mlbox", clock=self.clock))
+        # A run that was given a host is in the hour whatever became of it, and is no attempt.
+        self.store.compute_end_run(started, "failed", failure_reason="runner lost", clock=self.clock)
+        for _ in range(2):
+            run_id = self.store.compute_create_run("ancilla", ["true"], cores=1, max_concurrent=2, max_per_hour=3,
+                                                   clock=self.clock)
+            self.store.compute_start_run(run_id, "mlbox", clock=self.clock)
+            self.store.compute_end_run(run_id, "cancelled", clock=self.clock)
+        with self.assertRaises(ComputeLimit) as raised:
+            attempt()
+        self.assertEqual(raised.exception.limit, "hourly")
+
+    def test_a_request_that_waited_longer_than_the_window_counts_from_when_it_ended(self):
+        caps = {"max_concurrent": 20, "max_per_hour": 30}
+        waiting = [self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock, **caps)
+                   for _ in range(10)]
+        self.clock.at += 90                 # each waited a minute and a half for a host
+        for run_id in waiting:
+            self.store.compute_end_run(run_id, "failed", failure_reason="no host free", clock=self.clock)
+        self.clock.at += 1
+        with self.assertRaises(ComputeLimit) as raised:
+            self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock, **caps)
+        self.assertEqual((raised.exception.limit, raised.exception.count), ("attempts", 10))
+        self.clock.at += 60                 # a minute after they ended, not after they were asked
+        self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock, **caps)
 
 
 class ComputeApiInertTests(unittest.TestCase):

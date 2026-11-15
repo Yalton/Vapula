@@ -891,6 +891,193 @@ class ApprovalTests(RouterCase):
         self.beat()
         self.start(request=self.request(cpus=1))
 
+    def test_requests_that_never_got_a_host_do_not_use_up_the_hour_but_are_bounded(self):
+        """vap-oq6f.9: a client asking a busy pool again and again keeps its runs per hour."""
+        self.app.cfg = self.cfg = self.make_config(max_compute_runs=2, max_compute_runs_per_hour=3)
+        self.register(cores=4)
+        holder = self.start(OTHER_TOKEN)["run"]["id"]                         # the pool is full
+        for body in ({}, {"requires": ["gpu"]}, {"wait": 1}) * 3:              # busy, never, busy after a wait
+            status, answer = self.submit(**body)
+            self.assertEqual((status, answer["run"]["host"]), (503, ""), answer)
+            self.beat(running=[holder])
+        queued = self.store.compute_create_run("ancilla", ["q"], cores=4, queue_until=self.clock() + 60,
+                                               clock=self.clock)
+        self.assertEqual(self.call("POST", f"/runs/{queued}/stop")[1]["state"], "cancelled")   # stopped while queued
+        # Ten of them within a minute, and the eleventh is not taken, with no run recorded for it.
+        status, headers, payload = self.call("POST", "/runs", {"request": self.request()}, raw=True)
+        answer = json.loads(payload)
+        self.assertEqual((status, headers["Retry-After"], answer["limit"]), (429, "60", "attempts"), answer)
+        self.assertIn("10 requests end without a host within 60 seconds", answer["error"])
+        self.assertEqual(len(self.store.compute_runs(client="ancilla")), 10)
+        self.assertEqual(self.submit(OTHER_TOKEN)[0], 503)                    # another client's own count
+        self.clock.at += 61
+        self.beat(running=[holder])
+        self.report(holder)
+        # None of the ten was a run of this hour: the cap of three is whole.
+        for _ in range(3):
+            self.report(self.start()["run"]["id"])
+        status, answer = self.submit()
+        self.assertEqual((status, answer["limit"]), (429, "hourly"))
+
+
+class ExclusiveTests(RouterCase):
+    """vap-oq6f.9: a run that requires a label in compute.exclusive_labels takes the whole host."""
+
+    def setUp(self):
+        super().setUp()
+        self.app.cfg = self.cfg = dataclasses.replace(
+            self.cfg, compute=dataclasses.replace(self.cfg.compute, exclusive_labels=("gpu",)))
+        self.register(labels=["python", "gpu"])
+        self.actions = []
+
+    def while_queued(self):
+        self.beat()
+        if self.actions:
+            self.actions.pop(0)()
+
+    def host(self, name, **facts):
+        return {"name": name, "enabled": True, "last_heartbeat_at": self.clock(), "labels": ["python", "gpu"],
+                "cores": 16, "pressure": 1.0, **facts}
+
+    def choose(self, hosts, **more):
+        free = {host["name"]: host["cores"] for host in hosts}
+        chosen = compute.choose_host(hosts, free, cores=4, now=self.clock(), **more)
+        return chosen and chosen["name"]
+
+    def queue(self, who, cores=1, labels=(), **more):
+        self.clock.at += 1
+        return self.store.compute_create_run(who, ["q"], cores=cores, cpus=cores, labels=labels,
+                                             queue_until=self.clock() + 500, clock=self.clock, **more)
+
+    def place(self, run_id):
+        host = self.router._place(self.run_row(run_id))
+        return host and host["name"]
+
+    def test_the_rule_on_the_pure_function(self):
+        hosts = [self.host("a", pressure=0.0), self.host("b")]
+        self.assertEqual(self.choose(hosts, exclusive=True, running={"a": 1}), "b")     # a holds a run
+        self.assertEqual(self.choose(hosts, exclusive=True, running={"a": 0, "b": 0}), "a")
+        self.assertIsNone(self.choose(hosts, exclusive=True, running={"a": 1, "b": 2}))
+        self.assertEqual(self.choose(hosts, running={"a": 1}, locked={"a"}), "b")       # a is taken whole
+        self.assertIsNone(self.choose(hosts, running={"a": 1, "b": 1}, locked={"a", "b"}))
+        self.assertEqual(self.choose(hosts, running={"a": 3, "b": 3}), "a")             # an ordinary run shares
+
+    def test_an_exclusive_run_takes_an_empty_host_and_the_host_then_takes_nothing_else(self):
+        whole = self.start(requires=["gpu"])
+        self.assertEqual(whole["host"], "mlbox")
+        pool = self.call("GET", "/pool")[1]
+        self.assertEqual((pool["exclusive_labels"], pool["hosts"][0]["exclusive"], pool["hosts"][0]["free_cores"]),
+                         (["gpu"], True, 12))
+        # Twelve cores are free on paper, and neither an ordinary run nor another exclusive one gets them.
+        for body in ({}, {"requires": ["python"]}, {"requires": ["gpu"]}):
+            status, answer = self.submit(request=self.request(cpus=1), **body)
+            self.assertEqual((status, answer["reason"]), (503, "no host free"), answer)
+        self.report(whole["run"]["id"])
+        self.assertEqual(self.call("GET", "/pool")[1]["hosts"][0]["exclusive"], False)
+        self.assertEqual(self.start(request=self.request(cpus=1))["host"], "mlbox")
+
+    def test_a_run_that_does_not_require_the_label_may_use_a_host_that_has_it(self):
+        first = self.start(requires=["python"])
+        second = self.start()
+        self.assertEqual((first["host"], second["host"]), ("mlbox", "mlbox"))
+        self.assertEqual(self.call("GET", "/pool")[1]["hosts"][0]["exclusive"], False)
+
+    def test_an_exclusive_run_goes_past_a_busy_host_to_an_empty_one(self):
+        self.register(MEDIABOX_TOKEN, labels=["gpu"], cores=8)
+        self.beat(MEDIABOX_TOKEN, pressure=50.0)                               # the worse host by every other rule
+        self.beat()
+        self.assertEqual(self.start(request=self.request(cpus=1))["host"], "mlbox")     # mlbox has one run
+        self.assertEqual(self.start(requires=["gpu"])["host"], "mediahost")
+        self.assertEqual(self.start(request=self.request(cpus=1))["host"], "mlbox")     # mediahost takes nothing
+
+    def test_an_exclusive_request_on_a_busy_host_waits_and_is_not_refused_at_once(self):
+        holder = self.start(request=self.request(cpus=1))["run"]["id"]
+        status, answer = self.submit(requires=["gpu"], wait=3)
+        self.assertEqual((status, answer["reason"], self.pauses), (503, "no host free", [1.0] * 3), answer)
+        self.pauses.clear()
+        self.actions = [lambda: None, lambda: self.report(holder)]
+        began = self.clock()
+        answer = self.start(requires=["gpu"], wait=120)                        # the host empties while it waits
+        self.assertEqual((answer["host"], self.clock() - began), ("mlbox", 2))
+
+    def test_no_host_can_take_the_run_is_still_judged_whatever_the_host_is_doing(self):
+        self.start(requires=["gpu"])                                           # the only gpu host is taken whole
+        status, answer = self.submit(requires=["gpu"], wait=2)
+        self.assertEqual((status, answer["reason"], self.pauses), (503, "no host free", [1.0, 1.0]))
+        self.pauses.clear()
+        for body in ({"requires": ["gpu", "dotnet8"]}, {"requires": ["gpu"], "request": self.request(cpus=8),
+                                                        "host": "mediahost"}):
+            status, answer = self.submit(wait=600, **body)
+            self.assertEqual((status, answer["reason"], self.pauses), (503, "no host can take the run", []), answer)
+
+    def test_queued_runs_are_placed_on_paper_with_exclusive_runs_too(self):
+        holder = self.start(request=self.request(cpus=1))["run"]["id"]
+        whole = self.queue("other", labels=["gpu"])
+        small = self.queue("ancilla")
+        later = self.queue("ancilla", labels=["gpu"])
+        self.beat(running=[holder])
+        # The exclusive run waits for the host to empty, and holds it back from those behind it,
+        # though fifteen cores are free: otherwise it would never empty.
+        self.assertEqual([self.place(run) for run in (whole, small, later)], [None] * 3)
+        self.assertEqual(self.submit(request=self.request(cpus=1))[0], 503)    # a newcomer does not jump in
+        self.report(holder)
+        self.assertEqual([self.place(run) for run in (whole, small, later)], ["mlbox", None, None])
+        self.assertTrue(self.store.compute_start_run(whole, "mlbox", clock=self.clock))
+        self.assertEqual([self.place(run) for run in (small, later)], [None, None])
+        self.report(whole)
+        # In arrival order again: the ordinary run first, so the second exclusive one waits for it.
+        self.assertEqual([self.place(run) for run in (small, later)], ["mlbox", None])
+
+    def test_an_ordinary_run_placed_on_paper_keeps_an_exclusive_run_behind_it_off_the_host(self):
+        self.register(cores=4, labels=["python", "gpu"])
+        holder = self.start()["run"]["id"]                                     # all four cores
+        small = self.queue("other", cores=2)
+        whole = self.queue("ancilla", labels=["gpu"])
+        self.beat(running=[holder])
+        self.report(holder)
+        self.assertEqual([self.place(run) for run in (small, whole)], ["mlbox", None])
+
+    def test_a_waiting_exclusive_run_holds_back_one_host_only_and_only_one_it_could_take(self):
+        self.register(MEDIABOX_TOKEN, labels=["python"], cores=8)
+        first, second = (self.start(request=self.request(cpus=1), host=name)["run"]["id"]
+                         for name in ("mlbox", "mediahost"))
+        whole = self.queue("other", labels=["gpu"])                            # only mlbox has the label
+        small = self.queue("ancilla")
+        self.beat(running=[first])
+        self.beat(MEDIABOX_TOKEN, running=[second])
+        self.assertEqual([self.place(run) for run in (whole, small)], [None, "mediahost"])
+        # One whose wait is over, or that no live host could take, holds nothing back.
+        self.store.compute_end_run(whole, "cancelled", clock=self.clock)
+        gone = self.queue("other", labels=["gpu"], pinned_host="mediahost")
+        pinned = self.queue("ancilla", pinned_host="mlbox")
+        self.assertEqual([self.place(run) for run in (gone, pinned)], [None, "mlbox"])
+
+    def test_two_waiting_exclusive_runs_close_a_second_host_only_while_none_is_empty(self):
+        self.register(MEDIABOX_TOKEN, labels=["python", "gpu"], cores=8)
+        first, second = (self.start(request=self.request(cpus=1), host=name)["run"]["id"]
+                         for name in ("mlbox", "mediahost"))
+        one, two = self.queue("other", labels=["gpu"]), self.queue("other", labels=["gpu"])
+        small = self.queue("ancilla")
+        self.beat(running=[first])
+        self.beat(MEDIABOX_TOKEN, running=[second])
+        # Both hosts are busy: each waiting exclusive run has one held back, so both empty.
+        self.assertEqual([self.place(run) for run in (one, two, small)], [None, None, None])
+        # One empties. The first exclusive run has it on paper; the second holds nothing back
+        # while a host it could take stands empty, so the other host goes on taking runs.
+        self.report(first)
+        self.assertEqual([self.place(run) for run in (one, two, small)], ["mlbox", None, "mediahost"])
+        # Once the first has started there, no host is empty and the second holds one again.
+        self.assertTrue(self.store.compute_start_run(one, "mlbox", clock=self.clock))
+        self.assertEqual([self.place(run) for run in (two, small)], [None, None])
+
+    def test_which_labels_are_exclusive_is_read_from_the_configuration_as_it_is_now(self):
+        holder = self.start(requires=["gpu"])["run"]["id"]
+        self.assertEqual(self.submit(request=self.request(cpus=1))[0], 503)
+        self.app.cfg = dataclasses.replace(
+            self.cfg, compute=dataclasses.replace(self.cfg.compute, exclusive_labels=()))
+        self.assertEqual(self.start(request=self.request(cpus=1))["host"], "mlbox")
+        self.assertEqual(self.run_row(holder)["state"], "running")
+
 
 class QueueTests(RouterCase):
     def setUp(self):
@@ -1210,12 +1397,12 @@ class ClientRunTests(RouterCase):
         self.store.compute_create_run("other", ["x"], cores=64, queue_until=self.clock() + 60, clock=self.clock)
         status, pool = self.call("GET", "/pool")
         self.assertEqual(status, 200)
-        self.assertEqual(pool, {"queue": 1, "hosts": [
+        self.assertEqual(pool, {"queue": 1, "exclusive_labels": [], "hosts": [
             {"name": "mediahost", "labels": ["dotnet8"], "cores": 8, "free_cores": 8, "memory_mb": 64000,
-             "pressure": None, "running": 0, "max_runs": 2, "max_run_cpus": 4.0,
+             "pressure": None, "running": 0, "exclusive": False, "max_runs": 2, "max_run_cpus": 4.0,
              "max_run_memory_bytes": 8 << 30, "enabled": True, "live": True, "runner_version": "0.1", "disk": {}},
             {"name": "mlbox", "labels": ["python"], "cores": 16, "free_cores": 12, "memory_mb": 64000,
-             "pressure": 2.5, "running": 1, "max_runs": None, "max_run_cpus": None,
+             "pressure": 2.5, "running": 1, "exclusive": False, "max_runs": None, "max_run_cpus": None,
              "max_run_memory_bytes": None, "enabled": True, "live": True, "runner_version": "0.1",
              "disk": {"warm_bytes": 5, "cache_bytes": 6}}]})
         self.assertNotIn(theirs, json.dumps(pool))

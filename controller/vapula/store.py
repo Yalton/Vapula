@@ -122,7 +122,8 @@ class ComputeDisabled(RuntimeError):
 
 
 class ComputeLimit(Exception):
-    """An API client is at one of its compute caps. *limit* names it: 'concurrent' or 'hourly'."""
+    """An API client is at one of its compute caps. *limit* names it: 'concurrent', 'hourly', or
+    'attempts' (requests in the last minute that ended without a host)."""
 
     def __init__(self, limit, count, cap):
         super().__init__(f"{count} runs, {limit} limit {cap}")
@@ -133,6 +134,11 @@ class ComputeLimit(Exception):
 COMPUTE_LIVE = ("queued", "running")
 COMPUTE_ENDED = ("finished", "failed", "cancelled")
 COMPUTE_HOUR_SECONDS = 3600
+# Requests that ended without ever having a host (no host free, no host can take the run, stopped
+# or abandoned while queued) do not count towards a client's runs per hour. They are held to this
+# many in any COMPUTE_ATTEMPT_SECONDS instead, so a client asking in a loop cannot fill the table.
+COMPUTE_ATTEMPT_SECONDS = 60
+COMPUTE_ATTEMPTS_PER_WINDOW = 10
 
 # How often Store.wait looks again with no write seen: a write from another
 # process (another Store on the same file) wakes nobody here.
@@ -2373,8 +2379,12 @@ class Store:
         names one. The id is 128 random bits, in the runner's run-id alphabet.
 
         Raises ComputeLimit when the client already has *max_concurrent* runs queued or running,
-        or has created *max_per_hour* runs in the last hour. One write transaction holds the
-        counts and the insert, so two concurrent requests cannot both pass a cap."""
+        or has created *max_per_hour* runs in the last hour. A run that ended without ever having
+        a host is not one of those: what the hour counts is runs given a host and runs still
+        queued. With either cap given, the client is also held to COMPUTE_ATTEMPTS_PER_WINDOW
+        runs that ended without a host in any COMPUTE_ATTEMPT_SECONDS ('attempts'). One write
+        transaction holds the counts and the insert, so two concurrent requests cannot both pass
+        a cap."""
         self._compute_on()
         command = list(command)
         if not command or any(not isinstance(part, str) for part in command):
@@ -2390,10 +2400,19 @@ class Store:
                 if live >= max_concurrent:
                     raise ComputeLimit("concurrent", live, max_concurrent)
             if max_per_hour is not None:
-                recent = db.execute("SELECT COUNT(*) FROM compute_runs WHERE client = ? AND queued_at > ?",
+                recent = db.execute("SELECT COUNT(*) FROM compute_runs WHERE client = ? AND queued_at > ? "
+                                    "AND (started_at IS NOT NULL OR state = 'queued')",
                                     (client, at - COMPUTE_HOUR_SECONDS)).fetchone()[0]
                 if recent >= max_per_hour:
                     raise ComputeLimit("hourly", recent, max_per_hour)
+            if max_concurrent is not None or max_per_hour is not None:
+                # By when each ended, not when it was asked: one that waited longer than the
+                # window for a host and got none is an attempt all the same.
+                unplaced = db.execute("SELECT COUNT(*) FROM compute_runs WHERE client = ? AND finished_at > ? "
+                                      "AND started_at IS NULL AND state != 'queued'",
+                                      (client, at - COMPUTE_ATTEMPT_SECONDS)).fetchone()[0]
+                if unplaced >= COMPUTE_ATTEMPTS_PER_WINDOW:
+                    raise ComputeLimit("attempts", unplaced, COMPUTE_ATTEMPTS_PER_WINDOW)
             db.execute("INSERT INTO compute_runs (id, client, repo_hint, command_json, labels_json, cores, "
                        "queued_at, queue_until, pinned_host, cpus, memory_bytes) "
                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

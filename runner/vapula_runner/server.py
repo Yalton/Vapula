@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
+import fcntl
 import gzip
 import ipaddress
 import json
@@ -128,6 +130,10 @@ class Config:
     keepalive: float = 20                   # seconds of silence before a keep-alive frame
     ticket_max_lifetime: float = tickets.MAX_LIFETIME
     retain_seconds: float = 900             # how long a finished run's state and outputs are kept
+    # The crash sweeper (sweep.py): how often it looks for what no live run owns, and how long a
+    # leftover first seen after start-up must have been seen before it is removed.
+    sweep_interval: float = 300
+    sweep_min_age: float = 60
     # The controller (control.py). Both empty: the runner stands alone and talks to nobody.
     controller_url: str = ""                # Vapula's address, such as http://192.168.1.10:8800
     runner_token: str = field(default="", repr=False)
@@ -179,6 +185,8 @@ class Config:
                      "upload_timeout", "send_timeout", "outputs_timeout", "keepalive", "ticket_max_lifetime"):
             number(name, 0.001)
         number("retain_seconds", 0)
+        number("sweep_interval", 1)
+        number("sweep_min_age", 0)
         for name in ("default_memory", "max_memory"):
             need(isinstance(getattr(self, name), str) and bool(_SIZE.fullmatch(getattr(self, name))),
                  f"{name} must be a size such as 8g")
@@ -769,6 +777,21 @@ class Service:
         self.docker = list(docker)
         self.work_root = Path(config.work_root).resolve()
         self.work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # One runner per work root, held for the life of this Service. Everything below takes
+        # the work root for its own: the outputs are cleared here, and the sweeper removes every
+        # run directory and every container of this work root that is not in this table.
+        self._root_lock: Optional[int] = os.open(self.work_root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(self._root_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            os.close(self._root_lock)
+            if error.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise ConfigError(f"another runner is using the work root {self.work_root}; "
+                                  "each runner needs a work root of its own") from None
+            # Not held by anyone: this file system gives no such lock (some network mounts).
+            raise ConfigError(f"the work root {self.work_root} cannot be locked ({error.strerror}); "
+                              "it must be on a local file system") from None
+        self.started_at = time.time()
         self.outputs_dir = self.work_root / "outputs"
         self.outputs_dir.mkdir(mode=0o700, exist_ok=True)
         self._journal = self.work_root / "started.log"
@@ -776,6 +799,7 @@ class Service:
         self._records: Dict[str, Record] = {}
         self._active = 0
         self._stopping = False
+        self._sweeping: set = set()     # run ids whose leftovers the sweeper is removing now
         # Run ids a ticket has started, until that ticket expires. Kept on disk
         # too, so a restart does not let a still-valid ticket start a run again.
         self._started: Dict[str, int] = {}
@@ -829,6 +853,8 @@ class Service:
         with self._lock:
             if found.run_id in self._records or found.run_id in self._started:
                 raise Refused(409, "this run id has already been used on this runner")
+            if found.run_id in self._sweeping:
+                raise Refused(409, "what an earlier run of this id left is being removed from this runner")
             if self._stopping:
                 raise Refused(503, "the runner is stopping")
             if self._active >= self.config.max_runs:
@@ -842,7 +868,7 @@ class Service:
         """Make the run's directory and record that its ticket has started a run."""
         request = record.request
         try:
-            workspace = ex.create_run_dir(self.work_root, record.run_id)
+            workspace = ex.create_run_dir(self.work_root, record.run_id, request.image)
         except FileExistsError:
             raise Refused(409, "a directory for this run id is already on this runner") from None
         spec = ex.RunSpec(run_id=record.run_id, workspace=workspace, image=request.image,
@@ -874,6 +900,32 @@ class Service:
         """The runs this runner holds that have not ended, oldest first."""
         with self._lock:
             return [record.run_id for record in self._records.values() if not record.done.is_set()]
+
+    # - the sweeper's view of the table (sweep.py)
+
+    def sweep_claim(self, run_id: str) -> Optional[str]:
+        """Take *run_id* for the sweeper, or None when its container and directory are not the
+        sweeper's to touch: the run is live here (from its accepted request until its own
+        clean-up is over), the runner is stopping, or the id is already being swept.
+
+        Otherwise "ended" (a run of this process that is over) or "unknown" (no run of this
+        process: what a crash left). Until `sweep_release`, no run of this id is accepted, so
+        nothing can create the container or the directory while they are being removed. The
+        table and its lock are the only truth about what is live; a listing of Docker or of the
+        work root is always older than this answer.
+        """
+        with self._lock:
+            if self._stopping or run_id in self._sweeping:
+                return None
+            record = self._records.get(run_id)
+            if record is not None and not record.done.is_set():
+                return None
+            self._sweeping.add(run_id)
+            return "unknown" if record is None else "ended"
+
+    def sweep_release(self, run_id: str) -> None:
+        with self._lock:
+            self._sweeping.discard(run_id)
 
     def cancel_run(self, run_id: str) -> bool:
         """Cancel a run on the controller's word. False, and nothing done, for a run this runner
@@ -1001,11 +1053,21 @@ class Service:
         for record in records:
             record.cancel()
         deadline = time.monotonic() + wait
+        stopped = True
         for record in records:
             if not record.done.wait(max(0.0, deadline - time.monotonic())):
                 log.error("run %s did not stop in time", record.run_id)
+                stopped = False
         for record in records:
             self.discard_outputs(record)
+        if not stopped:
+            # A run is still cleaning up in this process. The work root stays this runner's until
+            # the process ends, so that no other runner sweeps under it.
+            return
+        with self._lock:
+            held, self._root_lock = self._root_lock, None
+        if held is not None:
+            os.close(held)      # the work root is free for the next runner
 
 
 # --- the HTTP side -----------------------------------------------------------

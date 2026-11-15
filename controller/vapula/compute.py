@@ -38,6 +38,7 @@ from urllib.parse import urlsplit
 from vapula import run_ticket as ticket
 from vapula.config import ApiClient, ComputeRunner
 from vapula.http_errors import BadInput
+from vapula.store import COMPUTE_ATTEMPT_SECONDS as ATTEMPT_WINDOW_SECONDS
 from vapula.store import ComputeLimit
 
 PREFIX = "/api/v1/compute"
@@ -206,22 +207,32 @@ def takes(host, *, cores, labels=(), pinned="", cpus=None, memory=None):
     return most is None or memory is None or memory <= most
 
 
-def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, memory=None, slots=None):
+def live(host, now):
+    """Whether *host* is one a run can be given now: enabled and heard from lately."""
+    return host["enabled"] and now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS
+
+
+def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, memory=None, slots=None,
+                exclusive=False, running=None, locked=()):
     """The host for a run of *cores* cores needing *labels*, or None (spec, "Choosing a host").
 
     *hosts* are compute_hosts rows, *free* maps a host's name to its free cores (cores minus
     those promised to running runs) and *slots* maps it to the runs it can still take (its
-    runner's max_runs minus its running runs; a host not in it has no such limit). In order: keep
-    hosts that are enabled, heartbeated within HEARTBEAT_FRESH_SECONDS and could take the run at
-    all (`takes`: labels, the pin, and the runner's limits for one run); drop those with fewer
-    free cores than asked or no run slot left; take the lowest CPU pressure (a host that has
+    runner's max_runs minus its running runs; a host not in it has no such limit). *exclusive*
+    says the run takes its whole host (it requires an exclusive label), *running* maps a host's
+    name to the runs it holds and *locked* names the hosts holding an exclusive run. In order:
+    keep hosts that are enabled, heartbeated within HEARTBEAT_FRESH_SECONDS and could take the
+    run at all (`takes`: labels, the pin, and the runner's limits for one run); drop those with
+    fewer free cores than asked or no run slot left; drop those holding an exclusive run, and
+    for an exclusive run those holding any run; take the lowest CPU pressure (a host that has
     reported none yet ranks last); break ties by most free cores, then by name.
     """
-    slots = slots or {}
+    slots, running = slots or {}, running or {}
     fit = [host for host in hosts
-           if host["enabled"] and now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS
+           if live(host, now)
            and takes(host, cores=cores, labels=labels, pinned=pinned, cpus=cpus, memory=memory)
-           and free.get(host["name"], 0) >= cores and slots.get(host["name"], 1) >= 1]
+           and free.get(host["name"], 0) >= cores and slots.get(host["name"], 1) >= 1
+           and host["name"] not in locked and not (exclusive and running.get(host["name"], 0))]
     if not fit:
         return None
     return min(fit, key=lambda host: (math.inf if host["pressure"] is None else host["pressure"],
@@ -285,52 +296,73 @@ class Router:
         """Host names that have a runner in the configuration, and so a secret to sign with."""
         return {runner.name: runner for runner in self.config().compute.runners}
 
+    def _exclusive(self, labels):
+        """Whether a run requiring *labels* takes its whole host: one of them is in
+        compute.exclusive_labels now. Read from the configuration each time, so a label made
+        exclusive applies to the runs already there, and one no longer exclusive frees its host."""
+        return bool(set(labels) & set(self.config().compute.exclusive_labels))
+
     def _capacity(self, hosts):
-        """What each of *hosts* has left: ({name: free cores}, {name: free run slots}, {name: runs}).
+        """What each of *hosts* has left: ({name: free cores}, {name: free run slots}, {name: runs},
+        {names of hosts holding an exclusive run}).
 
         Counted from the router's own record: every run it gave the host that has not ended,
         whether or not it has reached the runner yet. A heartbeat's running_runs is seconds old
         and misses a run still on its way, so it is not what is counted. A host whose runner
         registered no max_runs is not in the slots: it has no such limit.
         """
-        promised, running = Counter(), Counter()
+        promised, running, locked = Counter(), Counter(), set()
         for run in self.store.compute_runs(states=("running",), limit=EVERY_RUN):
             promised[run["host"]] += run["cores"]
             running[run["host"]] += 1
+            if self._exclusive(run["labels"]):
+                locked.add(run["host"])
         free = {host["name"]: host["cores"] - promised[host["name"]] for host in hosts}
         slots = {host["name"]: host["max_runs"] - running[host["name"]] for host in hosts
                  if host["max_runs"] is not None}
-        return free, slots, running
+        return free, slots, running, locked
 
     def pool(self):
         now, known = self.clock(), self._signable()
         hosts = self.store.compute_hosts()
-        free, _, running = self._capacity(hosts)
+        free, _, running, locked = self._capacity(hosts)
         return {"hosts": [{"name": host["name"], "labels": host["labels"], "cores": host["cores"],
                            "free_cores": max(free[host["name"]], 0), "memory_mb": host["memory_mb"],
                            "pressure": host["pressure"], "running": running[host["name"]],
+                           "exclusive": host["name"] in locked,
                            "max_runs": host["max_runs"], "max_run_cpus": host["max_run_cpus"],
                            "max_run_memory_bytes": host["max_run_memory_bytes"],
                            "enabled": host["enabled"] and host["name"] in known,
                            "live": now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS,
                            "runner_version": host["runner_version"], "disk": host["disk"]}
                           for host in hosts],
+                "exclusive_labels": list(self.config().compute.exclusive_labels),
                 "queue": len(self.store.compute_runs(states=("queued",), limit=EVERY_RUN))}
 
     def _place(self, run):
         """The host queued *run* may start on now, or None.
 
         Arrival order: the queued runs that came before it are placed first, on paper, and what
-        they would take is not offered to this one. A run that fits nowhere holds nothing back.
+        they would take is not offered to this one. A run that fits nowhere holds nothing back,
+        with one exception: an earlier exclusive run that finds no empty host holds one back, the
+        live host it could take that has the fewest runs (then by name). The runs behind it are
+        not offered that host, so it empties; otherwise a host that always has some run on it
+        would never be free for a run that needs it whole. It holds none back while a host it
+        could take has no run on it and is only promised, on paper, to a run ahead in the queue:
+        the pool has an empty host then, and closing a second one would cost more than it gains.
         """
         now, known = self.clock(), self._signable()
         hosts = [host for host in self.store.compute_hosts() if host["name"] in known]
-        free, slots, _ = self._capacity(hosts)
+        free, slots, running, locked = self._capacity(hosts)
+        held = set()    # hosts kept for an earlier exclusive run that waits for one to empty
+        empty = {host["name"] for host in hosts if not running[host["name"]]}   # before anything on paper
 
         def choose(wanted):
-            return choose_host(hosts, free, cores=wanted["cores"], labels=wanted["labels"],
+            return choose_host([host for host in hosts if host["name"] not in held], free,
+                               cores=wanted["cores"], labels=wanted["labels"],
                                pinned=wanted["pinned_host"], now=now, cpus=wanted["cpus"],
-                               memory=wanted["memory_bytes"], slots=slots)
+                               memory=wanted["memory_bytes"], slots=slots,
+                               exclusive=self._exclusive(wanted["labels"]), running=running, locked=locked)
 
         for other in reversed(self.store.compute_runs(states=("queued",), limit=EVERY_RUN)):
             if other["id"] == run["id"]:
@@ -340,8 +372,17 @@ class Router:
             taken = choose(other)
             if taken is not None:
                 free[taken["name"]] -= other["cores"]
+                running[taken["name"]] += 1
                 if taken["name"] in slots:
                     slots[taken["name"]] -= 1
+                if self._exclusive(other["labels"]):
+                    locked.add(taken["name"])
+            elif self._exclusive(other["labels"]):
+                could = [host for host in hosts if host["name"] not in held and live(host, now)
+                         and takes(host, cores=other["cores"], labels=other["labels"],
+                                   pinned=other["pinned_host"], cpus=other["cpus"], memory=other["memory_bytes"])]
+                if could and not any(host["name"] in empty for host in could):
+                    held.add(min(could, key=lambda host: (running[host["name"]], host["name"]))["name"])
         return choose(run)
 
     def _unplaceable(self, *, cores, labels, pinned, cpus, memory):
@@ -350,7 +391,8 @@ class Router:
         Judged against the hosts that are registered, enabled and in compute.runners at this
         moment, whether or not they are heard from or busy: those are the hosts a run can wait
         for. A host that registers, is enabled or is given more room later is not waited for; the
-        client asks again.
+        client asks again. Whether the run is exclusive changes nothing here: a host that is busy
+        now can be empty later, so an exclusive run waits for it like any other.
         """
         known = self._signable()
         hosts = [host for host in self.store.compute_hosts() if host["enabled"] and host["name"] in known]
@@ -546,6 +588,12 @@ class Router:
                 max_concurrent=client.max_compute_runs, max_per_hour=client.max_compute_runs_per_hour,
                 queue_until=deadline, pinned_host=pinned, cpus=cpus, memory_bytes=memory, clock=self.clock)
         except ComputeLimit as exc:
+            if exc.limit == "attempts":
+                # Not a cap the owner sets: what keeps a client that asks in a loop from filling
+                # the table with runs that never had a host, now that those are not in its hour.
+                raise Refused(429, f"this client has had {exc.cap} requests end without a host within "
+                                   f"{ATTEMPT_WINDOW_SECONDS} seconds; ask less often",
+                              {"Retry-After": str(LIMIT_RETRY_SECONDS)}, limit=exc.limit) from None
             which = {"concurrent": "max_compute_runs", "hourly": "max_compute_runs_per_hour"}[exc.limit]
             raise Refused(429, f"this client is at its {exc.limit} run limit ({which} {exc.cap})",
                           {"Retry-After": str(LIMIT_RETRY_SECONDS)}, limit=exc.limit) from None

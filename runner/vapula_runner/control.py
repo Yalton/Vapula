@@ -232,9 +232,21 @@ class Control:
 
     def run_ended(self, record: Record) -> None:
         """Note a run's result for the controller. Memory only; returns at once."""
-        result = result_of(record)
+        self._note(record.run_id, result_of(record))
+
+    def run_lost(self, run_id: str, reason: str) -> None:
+        """Note, for the controller, a run this process never held and whose leftovers the
+        sweeper removed: it failed with the runner that held it. Memory only; returns at once.
+        A result already waiting for that run stands. The controller keeps a result it has, so
+        this replaces only its own guess ("runner lost") or ends a run it still takes for running."""
+        self._note(run_id, {"state": "failed", "reason": _line(reason, MAX_REASON) or "the run was lost",
+                            "timings": {}}, replace=False)
+
+    def _note(self, run_id: str, result: dict, replace: bool = True) -> None:
         with self._lock:
-            self._unreported[record.run_id] = result
+            if not replace and run_id in self._unreported:
+                return
+            self._unreported[run_id] = result
             dropped = []
             while len(self._unreported) > MAX_UNREPORTED:
                 dropped.append(self._unreported.popitem(last=False)[0])

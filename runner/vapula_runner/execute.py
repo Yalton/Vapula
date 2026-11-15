@@ -19,11 +19,19 @@ between the last output and the clean-up.
 What a run creates, and how a sweeper finds it after a crash:
 
 - containers named `vrun-<run id>` (and short-lived `vrun-<run id>_...`
-  helpers), labelled `vapula.runner=1` and `vapula.runner.run=<run id>`;
+  helpers), labelled `vapula.runner=1`, `vapula.runner.run=<run id>` and
+  `vapula.runner.instance=<instance>`, where the instance is a hash of the
+  work root: two runners on one host, each with its own work root, can tell
+  their containers apart, and the sweeper (sweep.py) lists its own only;
 - cache volumes named `vrun-cache-...`, labelled `vapula.runner=1` and
-  `vapula.runner.kind=cache`; these are the only thing meant to outlive a run;
+  `vapula.runner.kind=cache`; these are the only thing meant to outlive a
+  run, and the sweeper never lists or removes a volume;
 - the run directory `<work root>/vrun-<run id>`, which holds the marker file
   `.vapula-runner` beside the `workspace` directory the container sees.
+
+`reclaim()` removes what a run left when nothing of this process holds it any
+more. It is the sweeper's, and goes through the same `Run.close()` as a run
+that ends in the ordinary way.
 
 The container boundary is copied from `_hardening_args` in
 controller/fleet/isolation.py; the runner must not import the controller, so
@@ -32,11 +40,13 @@ keep the two in step by hand.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import select
 import shutil
+import signal
 import stat
 import subprocess
 import threading
@@ -50,6 +60,7 @@ DOCKER = ("docker",)
 LABEL = "vapula.runner"
 RUN_LABEL = "vapula.runner.run"
 KIND_LABEL = "vapula.runner.kind"
+INSTANCE_LABEL = "vapula.runner.instance"
 NAME_PREFIX = "vrun-"
 CACHE_PREFIX = "vrun-cache-"
 RUN_DIR_MARKER = ".vapula-runner"
@@ -84,6 +95,10 @@ _EMPTY_WORKSPACE = (
 )
 
 _CONTROL_TIMEOUT = 60       # one docker command that should answer at once
+_CLEAN_TIMEOUT = 600        # the helper that empties a workspace as the run user
+_MARKER_BYTES = 4096        # more than a marker ever holds
+_KILL_WAIT = 5              # for the output of a docker command that was killed at its time limit
+MARKER_TEMP = ".vapula-runner.tmp"      # the marker while it is written; see create_run_dir()
 _DRAIN_SECONDS = 10         # how long a killed container's output is awaited
 
 
@@ -129,30 +144,71 @@ def container_name(run_id: str) -> str:
     return NAME_PREFIX + run_id
 
 
-def labels(run_id: str | None, kind: str) -> list[str]:
-    """`--label` flags for anything a run creates."""
+def instance_id(work_root: str | Path) -> str:
+    """What tells one runner's containers from another's on the same host: a hash of the
+    resolved work root, since a work root belongs to one runner (server.Service locks it)."""
+    return hashlib.sha256(os.fsencode(str(Path(work_root).resolve()))).hexdigest()[:16]
+
+
+def labels(run_id: str | None, kind: str, instance: str = "") -> list[str]:
+    """`--label` flags for anything a run creates. *instance* is for containers only: a cache
+    volume belongs to the host, not to one work root."""
     found = ["--label", f"{LABEL}=1", "--label", f"{KIND_LABEL}={kind}"]
     if run_id is not None:
         found += ["--label", f"{RUN_LABEL}={run_id}"]
+    if instance:
+        found += ["--label", f"{INSTANCE_LABEL}={instance}"]
     return found
 
 
-def create_run_dir(work_root: str | Path, run_id: str) -> Path:
+def _instance(spec: "RunSpec") -> str:
+    """The instance of the runner whose work root holds the spec's run directory."""
+    return instance_id(Path(spec.workspace).parent.parent)
+
+
+def create_run_dir(work_root: str | Path, run_id: str, image: str = "") -> Path:
     """Make the labelled directory for one run and return its empty workspace.
 
     The run directory is `<work root>/vrun-<run id>`; its marker file is the
     directory's label. Only the `workspace` inside it is shown to the
-    container, so the marker is never part of the tree a command sees.
+    container, so the marker is never part of the tree a command sees, and a
+    run cannot change it. *image* is noted in the marker for the sweeper,
+    which may need a container of that image to delete what the run wrote.
     """
     if not _RUN_ID.fullmatch(run_id):
         raise SpecError(f"run id {run_id!r} is not lower-case letters, digits and dashes")
     run_dir = Path(work_root).resolve() / container_name(run_id)
     run_dir.mkdir(mode=0o700, parents=True)
-    (run_dir / RUN_DIR_MARKER).write_text(
-        json.dumps({LABEL: 1, RUN_LABEL: run_id, "created": int(time.time())}) + "\n")
+    marker = {LABEL: 1, RUN_LABEL: run_id, "created": int(time.time())}
+    if image:
+        marker["image"] = image
+    # Written under another name and renamed: a runner that dies here leaves a complete marker
+    # or none, never a torn one. The sweeper removes a directory that holds no more than this.
+    (run_dir / MARKER_TEMP).write_text(json.dumps(marker) + "\n")
+    os.replace(run_dir / MARKER_TEMP, run_dir / RUN_DIR_MARKER)
     workspace = run_dir / "workspace"
     workspace.mkdir(mode=0o770)
     return workspace
+
+
+def read_marker(run_dir: str | Path) -> dict | None:
+    """The marker of a run directory, or None when *run_dir* does not hold one: no regular
+    file of that name (a link is not followed, a pipe is not waited for), or not what
+    create_run_dir() writes."""
+    try:
+        descriptor = os.open(os.path.join(str(run_dir), RUN_DIR_MARKER),
+                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        found = json.loads(os.read(descriptor, _MARKER_BYTES).decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    finally:
+        os.close(descriptor)
+    return found if isinstance(found, dict) and found.get(LABEL) == 1 else None
 
 
 def _run_dir(spec: RunSpec) -> Path | None:
@@ -270,7 +326,7 @@ def create_argv(spec: RunSpec) -> list[str]:
     """
     return [
         "create", "--rm", "--name", container_name(spec.run_id),
-        *labels(spec.run_id, "run"),
+        *labels(spec.run_id, "run", _instance(spec)),
         "--network", spec.network,
         # UID is the unprivileged image user; GID is the group that owns the
         # unpacked workspace, made group-writable just before this.
@@ -302,7 +358,7 @@ def volume_init_argv(spec: RunSpec, volume: str, name: str) -> list[str]:
     nothing else, has no network, and sees only the empty volume.
     """
     return [
-        "run", "--rm", "--name", name, *labels(spec.run_id, "helper"),
+        "run", "--rm", "--name", name, *labels(spec.run_id, "helper", _instance(spec)),
         "--network", "none", "--user", "0:0",
         "--cap-drop", "ALL", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges",
         *_HELPER_LIMITS,
@@ -319,7 +375,7 @@ def workspace_clean_argv(spec: RunSpec, name: str) -> list[str]:
     is involved.
     """
     return [
-        "run", "--rm", "--name", name, *labels(spec.run_id, "helper"),
+        "run", "--rm", "--name", name, *labels(spec.run_id, "helper", _instance(spec)),
         "--network", "none", "--user", f"{RUN_UID}:{_gid(spec)}",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         *_HELPER_LIMITS,
@@ -385,6 +441,59 @@ def _remove_tree(path: Path) -> None:
         pass
 
 
+def _docker_call(docker: Sequence[str], args: Sequence[str], timeout: float) -> subprocess.CompletedProcess:
+    """One docker command that is not a run's own, with its output, in at most *timeout* seconds
+    and a little: subprocess.TimeoutExpired when it takes longer.
+
+    The command gets a session of its own, and at the time limit its whole process group is
+    killed, so a child it started goes with it. A child that left the group may still hold the
+    output open; that is waited for _KILL_WAIT seconds and no longer.
+    """
+    process = subprocess.Popen([*docker, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            process.kill()
+        try:
+            process.communicate(timeout=_KILL_WAIT)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            for pipe in (process.stdout, process.stderr):
+                try:
+                    pipe.close()
+                except (OSError, ValueError):
+                    pass
+            try:
+                process.wait(_KILL_WAIT)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    return subprocess.CompletedProcess(process.args, process.returncode, out, err)
+
+
+def remove_container(docker: Sequence[str], name: str) -> str:
+    """Force-remove one container and wait until Docker no longer lists it: "" or what failed.
+
+    Every docker call is bounded, so a Docker that does not answer costs one
+    time limit and is reported, never waited for.
+    """
+    try:
+        _docker_call(docker, ["rm", "--force", name], _CONTROL_TIMEOUT)
+        # --rm may still be removing it; "already in progress" is not gone yet.
+        for _ in range(50):
+            listed = _docker_call(docker, ["ps", "--all", "--quiet", "--filter", f"name=^{name}$"],
+                                  _CONTROL_TIMEOUT)
+            if listed.returncode == 0 and not listed.stdout.strip():
+                return ""
+            time.sleep(0.2)
+        return f"container {name} could not be removed: {listed.stderr.strip() or 'still listed'}"
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"container {name} could not be removed: {error}"
+
+
 class Run:
     """One run, from its container to the removal of everything it created.
 
@@ -430,8 +539,7 @@ class Run:
                     pass
 
     def _call(self, args: Sequence[str], timeout: float) -> subprocess.CompletedProcess:
-        return subprocess.run([*self._docker, *args], stdin=subprocess.DEVNULL, capture_output=True,
-                              text=True, errors="replace", timeout=timeout, check=False)
+        return _docker_call(self._docker, args, timeout)
 
     def _helper(self, suffix: str) -> str:
         # "_" cannot be in a run id, so a helper never has the name of another
@@ -586,18 +694,7 @@ class Run:
 
     def _remove_container(self, name: str) -> str:
         """Force-remove one container and wait until Docker no longer lists it."""
-        try:
-            self._call(["rm", "--force", name], _CONTROL_TIMEOUT)
-            # --rm may still be removing it; "already in progress" is not gone yet.
-            for _ in range(50):
-                listed = self._call(["ps", "--all", "--quiet", "--filter", f"name=^{name}$"],
-                                    _CONTROL_TIMEOUT)
-                if listed.returncode == 0 and not listed.stdout.strip():
-                    return ""
-                time.sleep(0.2)
-            return f"container {name} could not be removed: {listed.stderr.strip() or 'still listed'}"
-        except (OSError, subprocess.SubprocessError) as error:
-            return f"container {name} could not be removed: {error}"
+        return remove_container(self._docker, name)
 
     def _remove_run_dir(self, run_dir: Path, quiet: bool = True) -> str:
         """Delete the run directory. *quiet* says every container of the run is gone."""
@@ -610,7 +707,7 @@ class Run:
                 # What is left belongs to the run user.
                 cleaner = self._helper("clean")
                 try:
-                    self._call(workspace_clean_argv(self.spec, cleaner), 600)
+                    self._call(workspace_clean_argv(self.spec, cleaner), _CLEAN_TIMEOUT)
                 except (OSError, subprocess.SubprocessError):
                     pass
                 error = self._remove_container(cleaner)
@@ -620,6 +717,39 @@ class Run:
         if os.path.lexists(run_dir):
             return f"run directory {run_dir} could not be removed"
         return ""
+
+
+def reclaim(work_root: str | Path, run_id: str, image: str = "", *, docker: Sequence[str] = DOCKER) -> list[str]:
+    """Remove what a run that nothing holds any more left behind: its container, its helper
+    containers and its run directory. Returns what could not be removed; empty when all is gone.
+
+    For the sweeper, which calls it only for a run that is not live in this
+    process and whose work root is this runner's. It is `Run.close()` on a
+    run that was never started here, so a tree the run user owns, a tree too
+    deep to name and a link in the workspace are met by the same code as at
+    the end of an ordinary run, and the directory is deleted only if it is the
+    one create_run_dir() labelled for this run id.
+
+    *image* is what the clean helper runs in when files of the run user are
+    left; without one there is no helper, and such files stay and are reported.
+    """
+    if not _RUN_ID.fullmatch(run_id):
+        return [f"run id {run_id!r} is not a run id"]
+    name = container_name(run_id)
+    workspace = Path(work_root) / name / "workspace"
+    run = Run(RunSpec(run_id=run_id, workspace=workspace, image=image or "none", command=("true",)), docker=docker)
+    # close() removes the names listed here. The run's own name also stands for "a container
+    # of this run may have written files as the run user", which is what lets the helper run.
+    run._containers = [name] if image else []
+    if not image:
+        error = remove_container(run._docker, name)
+        if error:
+            run.cleanup_errors.append(error)
+    try:
+        run.close()
+    except CleanupError:
+        pass        # each leftover is in cleanup_errors
+    return list(run.cleanup_errors)
 
 
 def execute(spec: RunSpec, *, docker: Sequence[str] = DOCKER) -> Generator[bytes, None, int]:

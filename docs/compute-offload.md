@@ -209,9 +209,27 @@ A new controller module beside `job_api.py`. It owns two tables added to
    (labels no host has, or a size above every host's limits) is not queued:
    it is answered at once, also 75.
 
-A host label may be marked exclusive in configuration (for example `gpu`):
-a run that requires it takes the whole host. This replaces the hand-rolled
-`flock` box lock in sundering's `tools/remote-bot-eval`.
+A host label may be marked exclusive in configuration (for example `gpu`,
+in `compute.exclusive_labels` on the controller): a run that requires it
+takes the whole host. It is given only a host with no run on it, and while
+it runs that host is given nothing else, whatever cores it has free. This
+replaces the hand-rolled `flock` box lock in sundering's
+`tools/remote-bot-eval`.
+
+A run that does not require the label may still use a host that carries it,
+whenever no exclusive run is there: the label says what the host has, and
+only requiring it asks for the host whole. An exclusive request that finds
+its hosts busy queues like any other and is not answered "no host can take
+the run". While it waits, the host it could take that has the fewest runs
+is kept from the runs queued behind it, so that it empties; without that, a
+host that always has some small run on it would never be free. No host is
+kept back while one it could take has no run on it and is only promised to a
+run ahead in the queue. A waiting exclusive run can so close one host to
+other runs for as long as it waits; who may require such a label is not
+restricted yet.
+
+The rule is the router's. A runner does not know which labels are
+exclusive, and a runner standing alone has no such rule.
 
 Runners report pressure from `/proc/pressure/cpu`, so a pool host that is
 busy with something Vapula did not start (a game on a Steam rig, a media
@@ -321,7 +339,10 @@ short:
 - warm slots and cache volumes unused for 14 days;
 - least recently used slots and caches while the host is over its budget;
 - containers and workspace directories carrying the runner's label that do
-  not belong to a live run (the crash case; also done at start-up);
+  not belong to a live run (the crash case; also done at start-up). This
+  part is built: the sweeper runs at start-up and every five minutes, never
+  touches volumes, and tells two runners on one host apart by a label made
+  from the work root (`runner/README.md`, "The crash sweeper");
 - run images unused for 30 days.
 
 Each heartbeat reports the host's warm and cache disk use, so
@@ -359,7 +380,12 @@ arbitrary commands on pool hosts. The controls are:
 
 - A new boolean scope on `ApiClient`, `may_run_compute`, checked on every
   compute route. Off by default.
-- Per-client limits: concurrent runs, cores per run, runs per hour.
+- Per-client limits: concurrent runs, cores per run, runs per hour. A
+  request that ended without ever having a host (no host free, no host can
+  take the run, stopped while it queued) is not one of the hour's runs, so
+  asking a busy pool again does not use the hour up. Such requests are held
+  to ten a minute per client instead, and each one that waits is one of the
+  client's concurrent runs while it waits.
 - Runners use their own token type and can only register, heartbeat and
   report. A runner token cannot submit jobs or runs.
 - An image allowlist on the controller. A repository file names an image;
@@ -406,6 +432,9 @@ often workers offload on their own before building a gate for them.
 
 - **Runner dies mid-run**: heartbeat stops; after 30 seconds the router
   marks the run failed with reason `runner lost` and the client exits 70.
+  When the runner starts again, its first sweep removes the run's container
+  and directory and reports the run as failed: the run the router gave up
+  stays failed, with the runner's reason in place of `runner lost`.
 - **Client dies mid-run**: the runner notices the closed stream and cancels,
   unless the run was detached.
 - **Controller restarts mid-run**: the stream is direct, so the run
