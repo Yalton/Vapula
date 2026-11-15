@@ -100,7 +100,10 @@ class EndToEnd(ClientCase):
         values = dict(
             host="127.0.0.1", port=0, work_root=str(self.tmp / f"work-{name}"), ticket_secret=secret,
             images=[IMAGE], default_image=IMAGE, max_cpus=4, default_cpus=1, default_memory="512m",
-            controller_url=self.url, runner_token=token, labels=["python", "linux"], controller_timeout=5)
+            controller_url=self.url, runner_token=token, labels=["python", "linux"], controller_timeout=5,
+            # 0: whether a run keeps its build directories must not hang on how full this machine's
+            # disk is (the CI runner has less free than the default floor of 10 GiB).
+            prune_min_free_bytes=0)
         pressure = changes.pop("pressure", None)       # a fixed CPU pressure to report, not this machine's
         values.update(changes)
         settings = runner_server.Config(**values)
