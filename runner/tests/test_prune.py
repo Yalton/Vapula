@@ -373,18 +373,59 @@ def test_a_docker_that_does_not_answer_leaves_everything(bench):
     assert done.forgotten == [] and done.removed == [] and bench.volume("t0") in state(bench)
 
 
-def test_a_pass_gives_up_after_a_few_removals_that_fail_and_no_such_slot_is_used_as_it_is(bench, caplog):
+def test_slots_that_cannot_be_removed_do_not_keep_a_pass_from_the_others(bench, caplog):
     many(bench, 6)
     bench.later(30 * DAY)
-    bench.docker.failing.add("volume rm")
+    stuck = [bench.volume(f"t{number}") for number in range(3)]     # the three longest unused
+    bench.docker.stuck |= set(stuck)
     bench.docker.calls.clear()
     with caplog.at_level(logging.WARNING, logger="vapula_runner"):
         done = bench.slots.prune(TWO_WEEKS)
-    assert done.removed == [] and done.failures == warm.MAX_PRUNE_FAILURES == 3
-    assert bench.docker.verbs().count("volume rm") == 3 and len(bench.docker.volumes) == 6
-    bench.docker.failing.clear()
-    assert bench.acquire(tree="t0")[0].fresh        # replaced, not trusted
-    assert len(bench.slots.prune(TWO_WEEKS).removed) == 5
+    assert done.removed == [bench.volume(f"t{number}") for number in range(3, 6)] and done.failures == 3
+    assert bench.docker.verbs().count("volume rm") == 6 and sorted(bench.docker.volumes) == sorted(stuck)
+    # No such slot is used as it is, and the next pass tries it again without waiting two weeks.
+    assert all(state(bench)[name]["spoiled"] is True for name in stuck)
+    bench.docker.stuck.clear()
+    assert bench.acquire(tree="t0")[0].fresh
+    assert bench.slots.prune(TWO_WEEKS).removed == stuck[1:]
+
+
+def test_a_pass_tries_at_most_sixteen_removals_whether_they_work_or_not(bench):
+    many(bench, 20)
+    bench.later(30 * DAY)
+    bench.slots.prune(TWO_WEEKS)        # twenty runs moved the wall clock: it is watched anew from here
+    bench.later(warm.CLOCK_SETTLE)
+    bench.docker.stuck |= set(bench.docker.volumes)
+    bench.docker.calls.clear()
+    done = bench.slots.prune(TWO_WEEKS)
+    assert (done.removed, done.failures, done.more) == ([], warm.MAX_PRUNED, True)
+    assert bench.docker.verbs().count("volume rm") == warm.MAX_PRUNED == 16
+
+
+def test_a_slot_that_cannot_be_removed_does_not_keep_a_pass_from_the_budget(bench):
+    for tree in ("t1", "t2", "t3"):
+        bench.docker.kilobytes[bench.volume(tree)] = 3 << 10
+        bench.run(tree=tree)
+        bench.later(60)
+    bench.slots.budget_bytes = 7 << 20
+    bench.docker.stuck.add(bench.volume("t1"))      # the least recently used, first in line
+    done = bench.slots.prune(TWO_WEEKS)
+    assert done.removed == [bench.volume("t2")] and done.failures == 1 and bench.slots.total_bytes() == 6 << 20
+
+
+def test_a_slot_left_in_use_or_unremoved_goes_in_the_next_pass_not_after_two_weeks(bench):
+    many(bench, 3)
+    path = bench.work_root / "warm" / "state.json"
+    found = json.loads(path.read_text())
+    found["slots"][bench.volume("t0")]["busy"] = "r-of-a-dead-runner"
+    found["slots"][bench.volume("t1")]["spoiled"] = True
+    path.write_text(json.dumps(found))
+    slots = bench.restart()
+    lease, _ = bench.acquire(tree="t2")             # a live run: its slot says busy too, and is held
+    done = slots.prune(TWO_WEEKS)
+    assert sorted(done.removed) == sorted([bench.volume("t0"), bench.volume("t1")])
+    assert list(bench.docker.volumes) == [bench.volume("t2")]
+    bench.slots.release(lease, True)
 
 
 def test_what_docker_says_reaches_the_log_as_one_bounded_line(bench, caplog):
@@ -648,7 +689,7 @@ def test_with_prune_min_free_bytes_zero_a_run_never_asks(tmp_path, docker, monke
 
 
 def test_the_pruners_settings_are_configuration(tmp_path):
-    found = config(tmp_path)
+    found = srv.load_config(write_config(tmp_path))
     assert (found.prune_interval, found.prune_unused_seconds, found.prune_min_free_bytes) == (3600, 14 * 86400, 10 << 30)
     read = srv.load_config(write_config(tmp_path, prune_interval=600, prune_unused_seconds=86400,
                                         prune_min_free_bytes=0))
@@ -740,6 +781,55 @@ def test_the_daemon_lists_only_its_own_slots_at_start_deletes_nothing_and_stops_
     assert listed() == [["volume", "ls", "--quiet", "--filter", "label=vapula.runner=1", "--filter",
                          "label=vapula.runner.kind=warm", "--filter", f"label=vapula.runner.instance={instance}"]]
     assert (state / "volume-vrun-warm-demo-00000000000000aa").exists() and (state / "volume-vrun-cache-pip").exists()
+
+
+def test_the_daemon_deletes_what_a_dead_runner_left_of_its_slots_before_it_serves(tmp_path):
+    state, tools, work = tmp_path / "docker-state", tmp_path / "tools", tmp_path / "work"
+    for made in (state, tools, work, work / "warm"):
+        made.mkdir(mode=0o700)
+    (tools / "fake_docker.py").write_text(FAKE_DOCKER)
+    (tools / "docker").write_text(f"#!/bin/sh\nexec '{sys.executable}' '{tools / 'fake_docker.py'}' \"$@\"\n")
+    (tools / "docker").chmod(0o755)
+    instance = ex.instance_id(work.resolve())
+    mine = {"vapula.runner": "1", "vapula.runner.kind": "warm", "vapula.runner.instance": instance}
+    cut, kept = "vrun-warm-demo-" + "a" * 32, "vrun-warm-demo-" + "b" * 32
+    for name in (cut, kept):
+        (state / f"volume-{name}").write_text("1")
+        (state / f"labels-{name}").write_text(json.dumps(mine))
+    record = {"repo": "demo", "image": "run-python:local", "image_id": "sha256:" + "ab" * 32, "dirs": [],
+              "bytes": 1 << 20, "last_used": time.time(), "last_end": time.time()}
+    (work / "warm" / "state.json").write_text(json.dumps({"version": 1, "slots": {
+        cut: {**record, "key": "a" * 32, "busy": "r-of-the-dead-runner"}, kept: {**record, "key": "b" * 32}}}))
+    path = write_config(tmp_path, default_image="run-python:local", prune_interval=3600)
+    env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ.get('PATH', '')}", "FAKE_DOCKER_STATE": str(state)}
+    process = subprocess.Popen([sys.executable, "-m", "vapula_runner", "--config", str(path)], stderr=subprocess.PIPE,
+                               text=True, cwd=Path(srv.__file__).parent.parent, env=env)
+
+    def calls() -> list:
+        log = state / "log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    try:
+        assert "listening on 127.0.0.1 port " in process.stderr.readline()
+        assert until(lambda: any(call[:2] == ["volume", "ls"] for call in calls()), 20)     # the pruner's first pass
+        process.send_signal(signal.SIGTERM)
+        rest = process.stderr.read()
+        assert process.wait(timeout=20) == 0 and "stopped" in rest
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=20)
+        process.stderr.close()
+    seen = calls()
+    # The labels were read, the slot removed, and Docker asked once where it keeps its data,
+    # all before the pruner (started after them) first listed anything.
+    first = next(index for index, call in enumerate(seen) if call[:2] == ["volume", "ls"])
+    assert seen[:3] == [["volume", "inspect", "--format", "{{json .Labels}}", cut], ["volume", "rm", cut],
+                        ["info", "--format", "{{.DockerRootDir}}"]] and first >= 3
+    assert [call for call in seen if call[0] == "info"] == [["info", "--format", "{{.DockerRootDir}}"]]
+    assert not (state / f"volume-{cut}").exists() and (state / f"volume-{kept}").exists()
+    assert f"deleted 1 slots left in use by a runner that stopped ({cut})" in rest
+    assert set(json.loads((work / "warm" / "state.json").read_text())["slots"]) == {kept}
 
 
 # --- with real volumes ---------------------------------------------------------------------

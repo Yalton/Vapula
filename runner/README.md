@@ -103,9 +103,10 @@ are open to change once step 1 has been measured.
 | `warm_max_slots` | 3 (spec, not measured) | Warm slots kept per repository on this runner; the least recently used free one is evicted for a new tree. 0 switches warm slots off: every run is cold. |
 | `warm_max_slot_bytes` | 5368709120 (spec, not measured) | Most bytes one slot may hold after a run. A slot found larger is deleted and the run's result says so. |
 | `warm_budget_bytes` | 42949672960 (spec, not measured) | Most bytes all slots of this runner may hold together; over it, the least recently used free slots are deleted. Cache volumes are not counted yet. |
+| `warm_max_total_slots` | 64 (mine, not measured) | Most warm slots this runner keeps over all repositories together, at least 1. A new tree evicts the least recently used free one; if runs hold them all, the run is cold. |
 | `prune_interval` | 3600 (spec: hourly) | Seconds between two passes of the pruner, at least 1. The first pass runs when the daemon starts. |
 | `prune_unused_seconds` | 1209600 (spec: 14 days) | A warm slot not used for longer than this is deleted by the pruner. At least 60. |
-| `prune_min_free_bytes` | 10737418240 (mine, not measured) | When a run starts and the file system of `work_root` has less free than this, a pruning pass is asked for now. The run does not wait for it. 0: never asked. |
+| `prune_min_free_bytes` | 10737418240 (mine, not measured) | When a run starts and the file system of `work_root`, or the one Docker keeps its data on, has less free than this, a pruning pass is asked for now. The run does not wait for it. While Docker's is that short, a run that asks for a warm slot runs cold. 0: never asked, never cold for this. |
 | `header_timeout` | 10 | Seconds for a request's first line and headers, in all. |
 | `body_idle_timeout` | 30 | Seconds an upload may send nothing. |
 | `upload_timeout` | 900 | Seconds for a whole upload. |
@@ -151,7 +152,7 @@ thread of its own, against the controller's `/api/v1/compute` routes
   last measured (the sum of the runner's records; Docker is not asked), and
   `cache_bytes`, always 0 until cache volumes are measured. A run is listed
   from its accepted upload until its result has been reported. It also
-  sends `slots`: the warm slots it holds, each `{"key", "free"}` with the 16
+  sends `slots`: the warm slots it holds, each `{"key", "free"}` with the 32
   hex digits that end the slot's volume name and whether no run holds it;
   the 64 most lately used when there are more. The controller's router
   prefers this host for the next run of a tree whose slot is listed free
@@ -590,8 +591,9 @@ is the design; where what is built differs from it, this section says so.
 | `clean` | `true` deletes the tree's slot before the run (`vapula run --clean`). |
 
 **The slot.** One Docker volume per client, repository and tree:
-`vrun-warm-<repository>-<key>`, where the key is the first 16 hex digits of
-a SHA-256 over the client's name, `repo` and `tree`. The client's name is
+`vrun-warm-<repository>-<key>`, where the key is the first 32 hex digits
+(128 bits) of a SHA-256 over the client's name, `repo` and `tree`; the
+name is at most 83 characters. The client's name is
 the one in the ticket, never anything in the request, so a client can
 reach its own slots only: two agents with different tokens working in one
 tree have two slots, and each counts towards the repository's three. The
@@ -653,9 +655,35 @@ the list of the last snapshot's files, and before a warm run:
   the earlier run wrote;
 - a file that is the same keeps the time it had in the earlier run.
 
-What that does not catch is what a build on the client's own disk does not
-catch either: a file changed without its time or size changing, and output
-left behind by a source file that was deleted. `--clean` is for those.
+The time given is never earlier than the end of the slot's last kept run,
+nor than any time an earlier run gave a changed file, whatever the host's
+clock did in between: the end of a run on record never moves back.
+
+What that does not catch, and `--clean` is for:
+
+- a file changed without its time or size changing, and output left behind
+  by a source file that was deleted. A build on the client's own disk does
+  not catch these either;
+- **a symbolic link that now points elsewhere.** Only regular files are
+  compared and stamped. A link is unpacked with its new target, but if the
+  file it now points to did not change itself, nothing looks newer to a
+  build tool;
+- **a file whose mode changed and nothing else** (made executable, say): it
+  is unpacked with the new mode and keeps its old time;
+- **another command, other flags or another environment on the same
+  tree.** The slot belongs to the tree, not to the command. Build output
+  made with `-O0` is found again by a run with `-O2` unless the build
+  system itself keeps track of its flags;
+- **an image whose name was given to another image while a run was under
+  way.** The image ID recorded for a slot is the one Docker gave before
+  the run that built it, so the next run sees the change and replaces the
+  slot. But if the name moved between that question and the start of the
+  container, one run built with the newer image under the older one's ID,
+  and the slot is kept until the image changes again.
+
+The link and mode cases are not stamped because nothing a runner could
+stamp is clearly right: the file a link points to may be outside the
+workspace, or a directory, or shared with other links.
 
 A slot is used only when everything about it is known. It is deleted and
 made again, never trusted, when: the request says `clean`; the image named
@@ -668,19 +696,42 @@ finished. That is stricter than the design, which says nothing of it.
 
 **Bounds.** `warm_max_slots` per repository (default 3): a new tree evicts
 the least recently used slot that no run holds; if runs hold them all, the
-new run is cold. `warm_max_slot_bytes` (5 GB): measured after every run,
-once the run's container is gone; over it the slot is deleted and the
-result says so. `warm_budget_bytes` (40 GB) over all slots: least recently
-used first. All three are the design's starting guesses and have not been
-measured against any real build.
+new run is cold. `warm_max_total_slots` (64) over all repositories of the
+runner, in the same way: a repository's name is the client's text, so the
+bound per repository alone bounds nothing. `warm_max_slot_bytes` (5 GB):
+measured after every run, once the run's container is gone; over it the
+slot is deleted and the result says so. `warm_budget_bytes` (40 GB) over
+all slots: least recently used first. A slot that cannot be removed is
+passed over for the next least recently used one, and at most 16 removals
+are tried to make room for one run. The first three are the design's
+starting guesses and have not been measured against any real build.
+
+**Nothing bounds a slot while a run writes to it.** The size is measured
+after the run, so one run can fill the disk Docker keeps its volumes on.
+What there is: when a run starts and that disk (asked of Docker once at
+start-up, `docker info`; the work root's disk when Docker names no local
+directory) has less than `prune_min_free_bytes` free, the run gets no warm
+slot (`warm.reason`: "this host is short of disk space for kept build
+directories") and a pruning pass is asked for. A real cap needs a volume
+with a quota or a watchdog on the running slot, and is not built
+(vap-oq6f.52).
+
+**After a restart.** Before the daemon serves anything it deletes every
+slot its records say a run holds or that could not be removed: no run can
+hold one then, no run would use one as it is, and until it went it would
+count with the size of before its last run. At most 16, and it gives up
+after 3 removals that fail; the pruner's passes take the rest, without
+waiting for their age.
 
 **Pruning.** `prune.py` runs a pass when the daemon starts, every
 `prune_interval` seconds (an hour), and when a run starts with less than
-`prune_min_free_bytes` free under the work root (asked for at most once a
-minute; the run never waits for it and cannot fail by it). A pass:
+`prune_min_free_bytes` free under the work root or under Docker's data
+directory (asked for at most once a minute; the run never waits for it and cannot fail by it). A pass:
 
 - deletes a slot whose last use (the end of the last run that kept it) is
   more than `prune_unused_seconds` (14 days) ago;
+- deletes a slot that no run holds and whose record says a run holds it
+  (the run was cut off) or that it could not be removed, whatever its age;
 - deletes a volume that carries this runner's labels and has no usable
   record, once passes have seen it so for an hour. Such a volume would be
   replaced, not used, by the next run of its tree;
@@ -696,8 +747,11 @@ whatever the records say. It never removes a slot a run holds: a slot is
 made (volume, record and the run's hold) in one stretch under one lock, and
 every decision of a pass is made under that lock.
 
-- **At most 16 volumes go in one pass**, the longest unused first; the rest
-  wait for the next. A pass ends after 3 removals Docker fails.
+- **At most 16 removals are tried in one pass**, the longest unused first,
+  whether they work or not; the rest wait for the next. A slot that cannot
+  be removed (a container still uses it) is passed over, in the pass by age
+  and in the pass for the budget alike, and tried again in the next pass.
+  With a Docker that answers nothing, that is up to 16 calls of 60 seconds.
 - **The clock.** Age is counted by the host's wall clock, which is all a
   record that outlives the process can hold. No slot is judged by age until
   the wall clock has kept step (within a minute) with the monotonic clock
@@ -750,6 +804,29 @@ the run did: the run waits for that host. In a pool where no runner says
 so, the run is still placed and refused; bring at least the runners a
 repository's labels select to this version before it adds `[warm]` to its
 file.
+
+**Mixed versions, in the order that works.** Upgrade the controller first,
+then the runners, and **restart every runner after the controller was
+upgraded**. A runner that met a controller from before warm slots
+registered without `warm_slots` and sends no `slots`, and goes on so until
+it registers again: a restart of the runner, or of the controller (the
+runner's next heartbeat is answered 409 and it registers anew, offering
+both again; nothing else was needed for that in the code). Until then
+the controller takes it for an older runner. While only some hosts take
+warm requests:
+
+- a warm run may wait out its whole `wait` for the only host that takes
+  them, while other hosts stand idle;
+- if that host is disabled, or has not been heard from for 15 seconds, the
+  run is not held for it: it goes to an older runner, which refuses it
+  with 400, and nothing retries it without `warm`.
+
+**Slot keys were 16 hex digits before this version** and are 32 now, in
+the volume names, in heartbeats and on the controller. Both sides must be
+of this version or later: a controller of this version refuses a heartbeat
+with 16-digit keys (the runner then leaves `slots` out, as for an older
+controller), and a volume named with a 16-digit key is never found again
+and goes by age. No slot existed on any host when this changed.
 
 ## What is and is not protected in transit
 

@@ -94,7 +94,7 @@ _HOST_NAME = re.compile(r"[a-z0-9-]{1,40}")
 _RUN_ID = re.compile(RUN_ID)
 _DISK_KEYS = ("warm_bytes", "cache_bytes")
 MAX_SLOTS = 64                  # warm slots one heartbeat may list (runner/vapula_runner/warm.py, MAX_REPORTED)
-_SLOT_KEY = re.compile(r"[0-9a-f]{16}")         # ticket.slot_key
+_SLOT_KEY = re.compile(r"[0-9a-f]{32}")         # ticket.slot_key
 # The CPU pressure (percent of the last ten seconds in which some task waited for a CPU) above
 # which a host is not preferred for the warm slot it holds: the build would start warm and then
 # wait for a CPU. A guess, not measured on any pool host; vap-oq6f.32 is to decide a threshold
@@ -510,7 +510,7 @@ class Router:
                 slot = _object(slot, "slots", ("key", "free"), ("key", "free"))
                 if (not isinstance(slot["key"], str) or not _SLOT_KEY.fullmatch(slot["key"])
                         or not isinstance(slot["free"], bool) or slot["key"] in slots):
-                    raise BadInput("slots", "a slot is {\"key\": 16 hex digits, \"free\": true or false}, "
+                    raise BadInput("slots", "a slot is {\"key\": 32 hex digits, \"free\": true or false}, "
                                             "each key once")
                 slots[slot["key"]] = slot["free"]
             slots = [{"key": key, "free": slots[key]} for key in sorted(slots)]

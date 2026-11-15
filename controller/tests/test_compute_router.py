@@ -326,18 +326,19 @@ class RegistrationTests(RouterCase):
                     {"pressure": 0, "running_runs": [], "disk": {"other": 1}},
                     {"pressure": 0, "running_runs": [], "disk": {"warm_bytes": -1}},
                     {"pressure": 0, "running_runs": [], "slots": {}},
-                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 16, "free": True}] * 2},
-                    {"pressure": 0, "running_runs": [], "slots": [{"key": "%016x" % n, "free": True}
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 32, "free": True}] * 2},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "%032x" % n, "free": True}
                                                                   for n in range(65)]},
-                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 15, "free": True}]},
-                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 17, "free": True}]},
-                    {"pressure": 0, "running_runs": [], "slots": [{"key": "A" * 16, "free": True}]},
-                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 16 + "\n", "free": True}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 31, "free": True}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 16, "free": True}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 33, "free": True}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "A" * 32, "free": True}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 32 + "\n", "free": True}]},
                     {"pressure": 0, "running_runs": [], "slots": [{"key": 16, "free": True}]},
-                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 16, "free": 1}]},
-                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 16}]},
-                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 16, "free": True, "host": "mediahost"}]},
-                    {"pressure": 0, "running_runs": [], "slots": ["0" * 16]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 32, "free": 1}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 32}]},
+                    {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 32, "free": True, "host": "mediahost"}]},
+                    {"pressure": 0, "running_runs": [], "slots": ["0" * 32]},
                     {"pressure": 0, "running_runs": [], "extra": 1}):
             with self.subTest(bad=bad):
                 raw = json.dumps(bad).encode()
@@ -650,7 +651,7 @@ def key_of(client="ancilla", repo="fleet/demo", tree="t1"):
 class WarmChoiceTests(RouterCase):
     """Step 4 of "Choosing a host" (vap-oq6f.45): the host that holds the tree's warm slot free is
     preferred among the hosts that fit, and is nothing more than preferred."""
-    KEY = "0123456789abcdef"
+    KEY = "0123456789abcdef" * 2
 
     def host(self, name, held=None, **facts):
         """A host row; *held* is whether its slot KEY is free (None: it does not hold it)."""
@@ -673,9 +674,9 @@ class WarmChoiceTests(RouterCase):
         for client_name, repo, tree in (("ancilla", "fleet/demo", "t1"), ("é", "a b", "x" * 64), ("a", "b", "c")):
             self.assertEqual(run_ticket.slot_key(client_name, repo, tree),
                              runner_warm.slot_key(client_name, repo, tree))
-        self.assertEqual(key_of(), "af2893df266cfc77")     # fixed: a change here orphans every slot there is
+        self.assertEqual(key_of(), "af2893df266cfc7752f16f7d4a29e1b7")     # fixed: a change here orphans every slot there is
         self.assertTrue(compute._SLOT_KEY.fullmatch(key_of()))
-        self.assertEqual((compute.MAX_SLOTS, runner_warm.KEY_LENGTH), (runner_warm.MAX_REPORTED, 16))
+        self.assertEqual((compute.MAX_SLOTS, runner_warm.KEY_LENGTH), (runner_warm.MAX_REPORTED, 32))
 
     def test_the_router_computes_the_key_from_the_authenticated_client_and_the_request(self):
         ancilla = self.cfg.api_clients[0]
@@ -697,7 +698,7 @@ class WarmChoiceTests(RouterCase):
         hosts = [self.host("a", pressure=0.0), self.host("b", held=True, pressure=5.0)]
         self.assertEqual(self.choose(hosts), "b")
         self.assertEqual(self.choose(hosts, key=""), "a")                # a run without `warm`
-        self.assertEqual(self.choose(hosts, key="f" * 16), "a")          # another tree
+        self.assertEqual(self.choose(hosts, key="f" * 32), "a")          # another tree
         both = [self.host("a", held=True, pressure=5.0), self.host("b", held=True, pressure=3.0)]
         self.assertEqual(self.choose(both), "b")                         # among holders, the usual order
 
@@ -719,7 +720,7 @@ class WarmChoiceTests(RouterCase):
         self.assertEqual(self.choose(hosts), "a")                        # the runner says a run holds it
         hosts[1] = self.host("b", held=True, pressure=5.0)
         self.assertEqual(self.choose(hosts, busy={"b": {self.KEY}}), "a")    # the router gave it to a run just now
-        self.assertEqual(self.choose(hosts, busy={"a": {self.KEY}, "b": {"f" * 16}}), "b")
+        self.assertEqual(self.choose(hosts, busy={"a": {self.KEY}, "b": {"f" * 32}}), "b")
 
     def test_the_slot_never_brings_in_a_host_that_a_rule_dropped(self):
         other = self.host("a", pressure=9.0)
@@ -812,7 +813,7 @@ class WarmChoiceTests(RouterCase):
 
     def test_the_slots_are_stored_as_sent_within_the_bound_and_kept_by_a_heartbeat_without_them(self):
         self.register(warm_slots=True)
-        slots = [{"key": "%016x" % n, "free": bool(n % 2)} for n in range(64, 0, -1)]
+        slots = [{"key": "%032x" % n, "free": bool(n % 2)} for n in range(64, 0, -1)]
         self.beat(slots=slots)
         self.assertEqual(self.store.compute_host("mlbox")["slots"], sorted(slots, key=lambda slot: slot["key"]))
         self.beat()                                         # an older runner, or one told to leave them out
@@ -860,6 +861,27 @@ class WarmChoiceTests(RouterCase):
         self.beat(MEDIABOX_TOKEN, pressure=15.0)
         self.assertEqual(self.warm_run()[1]["host"], "mediahost")
         self.assertEqual(self.warm_run(host="mlbox")[1]["host"], "mlbox")
+
+    def test_the_only_host_that_takes_warm_requests_is_waited_for_when_full_and_passed_over_when_disabled(self):
+        self.register(cores=8)                              # an older runner
+        self.register(MEDIABOX_TOKEN, cores=8, warm_slots=True)
+        self.beat(pressure=0.0)
+        self.beat(MEDIABOX_TOKEN, pressure=0.0, slots=[])
+        holder = self.start(request=self.request(cpus=8), host="mediahost")["run"]["id"]     # full
+        # Both stay live through the wait.
+        self.while_queued = lambda: (self.beat(pressure=0.0),
+                                     self.beat(MEDIABOX_TOKEN, pressure=0.0, slots=[], running=[holder]))
+        began = self.clock()
+        status, answer = self.warm_run(wait=30)
+        self.assertEqual((status, answer["reason"], self.clock() - began), (503, compute.NO_HOST, 30))
+        self.assertEqual(self.run_row(answer["run"]["id"])["host"], "")     # never the older runner meanwhile
+        # Disabled by the owner, it is not waited for: the run is placed at once, on the runner
+        # that will refuse it (400 to the client), as when no runner takes warm requests.
+        self.store.compute_set_host_enabled("mediahost", False)
+        self.beat(pressure=0.0)
+        began = self.clock()
+        status, answer = self.warm_run(wait=30)
+        self.assertEqual((status, answer.get("host"), self.clock() - began), (201, "mlbox", 0))
 
     def test_the_pool_says_which_hosts_take_warm_requests_and_hold_the_asked_trees_slot(self):
         self.pool_of_two()

@@ -59,6 +59,10 @@ def main(argv=None) -> int:
                  control.address)
     else:
         log.info("no controller configured: standing alone")
+    # Before any run is admitted (the port is bound, and nothing is read from it until
+    # serve_forever below): what a runner that died left of its slots, and where Docker keeps them.
+    server.service.slots.recover()
+    server.service.find_docker_root()
     # In a thread of its own: a Docker that hangs holds up neither the data port nor the stop.
     sweeper = Sweeper(server.service, on_lost=control.run_lost if control is not None else None)
     sweeper.start()

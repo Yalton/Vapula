@@ -87,7 +87,8 @@ _NETWORK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _MEMORY = re.compile(r"[1-9][0-9]*[bkmg]?")
 _VOLUME = re.compile(re.escape(CACHE_PREFIX) + r"[a-z0-9][a-z0-9_.-]*")
 _CACHE_TARGET = re.compile(r"(/[A-Za-z0-9._-]+)+")
-_WARM_VOLUME = re.compile(re.escape(WARM_PREFIX) + r"[a-z0-9][a-z0-9_.-]*")
+# At most 40 characters of the repository's name, a hyphen and the 32 of the key (warm.volume_name).
+_WARM_VOLUME = re.compile(re.escape(WARM_PREFIX) + r"[a-z0-9][a-z0-9_.-]{0,99}")
 _WARM_SUBDIR = re.compile(r"[a-z0-9]{1,64}")
 # A warm path goes into a --mount value, whose fields are separated by commas: nothing but
 # these characters is ever let into one.
@@ -650,6 +651,10 @@ class Run:
                 if found.stdout.strip() != "1":
                     raise RunnerError(f"volume {cache.volume} exists but is not the runner's")
                 continue
+            if "no such volume" not in found.stderr.lower():
+                # Docker did not say whether there is one. Nothing is made, prepared or removed
+                # under a name that may be somebody else's volume.
+                raise RunnerError(f"cannot inspect volume {cache.volume}: {found.stderr.strip()[:200]}")
             made = self._call(["volume", "create", *labels(None, "cache"), cache.volume], _CONTROL_TIMEOUT)
             if made.returncode != 0:
                 raise RunnerError(f"cannot create volume {cache.volume}: {made.stderr.strip()}")
@@ -660,8 +665,13 @@ class Run:
             except subprocess.TimeoutExpired:
                 failure = "timed out"
             if failure:
-                # Left in place it would be found next time and used unwritable.
-                self._call(["volume", "rm", cache.volume], _CONTROL_TIMEOUT)
+                # Left in place it would be found next time and used unwritable. Only a volume
+                # this call made (there was none, and the create worked) is removed, and only
+                # if it still carries the runner's label just before.
+                again = self._call(["volume", "inspect", "--format", f'{{{{index .Labels "{LABEL}"}}}}',
+                                    cache.volume], _CONTROL_TIMEOUT)
+                if again.returncode == 0 and again.stdout.strip() == "1":
+                    self._call(["volume", "rm", cache.volume], _CONTROL_TIMEOUT)
                 raise RunnerError(f"cannot prepare volume {cache.volume}: {failure}")
 
     def _kill(self) -> None:

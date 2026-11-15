@@ -93,11 +93,11 @@ class Ticket(NamedTuple):
 
 def slot_key(client: str, repo: str, tree: str) -> str:
     """What names one working tree's warm slot (docs/compute-offload.md, "Warm build
-    directories"): 16 hex digits of a hash over the client's name (from the ticket) and the
+    directories"): 32 hex digits (128 bits) of a hash over the client's name (from the ticket) and the
     repository and tree of the request's `warm` object. The runner names the slot's volume with
     it and lists it in its heartbeats; the controller's router computes it for the run it signs,
     to prefer a host that holds the slot. Both use this one function."""
-    return hashlib.sha256(json.dumps([client, repo, tree], separators=(",", ":")).encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps([client, repo, tree], separators=(",", ":")).encode()).hexdigest()[:32]
 
 
 def check_secret(secret: object) -> bytes:

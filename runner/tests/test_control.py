@@ -235,13 +235,13 @@ def test_it_registers_then_heartbeats_every_interval(tmp_path):
     clock.at += 2
     runs.live = ["r1", "r2"]
     runs.slots.bytes = 3 << 30          # what the warm slots hold goes with every heartbeat
-    runs.slots.listed = [{"key": "0123456789abcdef", "free": True}, {"key": "f" * 16, "free": False}]
+    runs.slots.listed = [{"key": "0123456789abcdef" * 2, "free": True}, {"key": "f" * 32, "free": False}]
     assert loop.step() == 5
     assert script.paths()[2:] == ["/hosts/heartbeat"]
     assert script.of("/hosts/heartbeat")[-1] == {"pressure": 2.5, "running_runs": ["r1", "r2"],
                                                  "disk": {"warm_bytes": 3 << 30, "cache_bytes": 0},
-                                                 "slots": [{"key": "0123456789abcdef", "free": True},
-                                                           {"key": "f" * 16, "free": False}]}
+                                                 "slots": [{"key": "0123456789abcdef" * 2, "free": True},
+                                                           {"key": "f" * 32, "free": False}]}
 
 
 @pytest.mark.parametrize("changes, cores, one_run", [
@@ -881,7 +881,7 @@ def older(script):
 
 def test_an_older_controller_is_registered_with_and_heartbeated_without_the_new_fields(tmp_path, caplog):
     loop, script, runs, clock = make(tmp_path)
-    runs.slots.listed = [{"key": "0123456789abcdef", "free": True}]
+    runs.slots.listed = [{"key": "0123456789abcdef" * 2, "free": True}]
     older(script)
     with caplog.at_level(logging.WARNING, logger="vapula_runner"):
         assert loop.step() == 5
@@ -907,7 +907,7 @@ def test_a_registration_refused_either_way_is_a_failure_with_the_first_reason(tm
 
 def test_a_controller_replaced_by_an_older_one_gets_its_heartbeats_without_slots(tmp_path, caplog):
     loop, script, runs, clock = make(tmp_path)
-    runs.slots.listed = [{"key": "0123456789abcdef", "free": True}]
+    runs.slots.listed = [{"key": "0123456789abcdef" * 2, "free": True}]
     assert loop.step() == 5
     assert script.of("/hosts/heartbeat")[-1]["slots"] == runs.slots.listed
     older(script)                           # the host stays registered there: no 409, no new registration

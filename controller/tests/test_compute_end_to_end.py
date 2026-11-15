@@ -183,7 +183,7 @@ class EndToEnd(ClientCase):
         done = self.run_cli("--requires", "python", "--host", "testbox", "--", "true")
         self.assertEqual(done.returncode, 0, done.stderr)
         first, = store.compute_runs()
-        self.assertRegex(first["warm_key"], r"^[0-9a-f]{16}$")
+        self.assertRegex(first["warm_key"], r"^[0-9a-f]{32}$")
         (volume, _), = port.service.slots._slots().items()
         self.assertTrue(volume.endswith("-" + first["warm_key"]), volume)       # one key on both sides
         self.until(lambda: store.compute_host("testbox")["slots"] == [{"key": first["warm_key"], "free": True}],

@@ -435,7 +435,7 @@ CREATE INDEX IF NOT EXISTS compute_runs_state ON compute_runs (state, queued_at)
 # asked (cores is that rounded up); memory_bytes, its memory when the request names one.
 # Warm slots in host choice (vap-oq6f.45). compute_hosts: warm_slots, 1 when the runner registered
 # that it takes a request with `warm` (NULL: it did not say, an older runner); slots_json, the
-# slots its last heartbeat listed, [{"key": 16 hex digits, "free": bool}], emptied when it
+# slots its last heartbeat listed, [{"key": 32 hex digits, "free": bool}], emptied when it
 # registers. compute_runs.warm_key: the key of the slot the run's tree has ('' for a run without
 # `warm`), by which the router knows which slots the runs it placed are using.
 COMPUTE_MIGRATIONS = {

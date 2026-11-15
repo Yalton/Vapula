@@ -328,8 +328,10 @@ slots would be pointless.
 
 **Staleness.** Leftover build output can make a test pass that would fail
 on a clean build. `vapula run --clean` discards the slot before the run.
-The controller's verify step always runs clean. A slot is also discarded
-when the run image changes.
+The controller's verify step is meant to always run clean; that is not
+built yet (it belongs to the verify step itself, vap-oq6f.15), so until
+then nothing but `--clean` and the rules below discards a slot. A slot is
+also discarded when the run image changes.
 
 **As built** (`runner/README.md`, "Warm slots", has the detail). Where the
 runner differs from the paragraphs above:
@@ -387,8 +389,9 @@ cache.
 
 **As built** (`runner/README.md`, "Warm slots", has the detail). Built for
 warm slots: the hourly pass and the pass asked for when a run starts with
-the work root's disk short (`prune_min_free_bytes`, which the run does not
-wait for), deletion after 14 days without use, the budget, and the warm
+the work root's disk, or the one Docker keeps its data on, short
+(`prune_min_free_bytes`, which the run does not wait for; with Docker's
+disk that short the run gets no warm slot), deletion after 14 days without use, the budget, and the warm
 disk use in each heartbeat. Not built: any of it for cache volumes (the
 heartbeat says 0 for them), images, and `vapula pool prune`. Where the
 runner is more careful than the list above:

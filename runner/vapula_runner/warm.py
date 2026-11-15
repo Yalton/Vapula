@@ -83,7 +83,7 @@ MAX_PRUNED = 16                     # volumes one pass deletes at most, whatever
 MAX_PRUNE_FAILURES = 3              # removals that may fail in one pass before it is given up
 MAX_LISTED = 4096                   # volumes one pass looks at
 MAX_REPORTED = 64           # slots one heartbeat lists (the controller's limit): the most lately used
-KEY_LENGTH = 16             # hex digits of a slot's key, the end of its volume's name
+KEY_LENGTH = 32             # hex digits of a slot's key, the end of its volume's name
 _KEY = re.compile(r"[0-9a-f]{%d}" % KEY_LENGTH)
 CANCELLED = "the run was cancelled while its slot was prepared"
 CLOCK_BEHIND = "this host's clock is earlier than the latest use of a slot"
@@ -238,6 +238,8 @@ class Lease:
     files: dict                         # what stamp() returned: kept for the next run
     fresh: bool                         # made for this run; it held nothing before
     why: str = ""                       # why an earlier slot of the tree was replaced, if one was
+    image_id: str = ""                  # the image's ID as Docker gave it before the run; "" when it gave none
+    stamped: float = 0                  # the time this run's changed files were given
 
 
 @dataclass
@@ -247,6 +249,7 @@ class Pruned:
     removed: List[str] = field(default_factory=list)    # volumes deleted
     forgotten: List[str] = field(default_factory=list)  # records dropped because their volume was gone
     failures: int = 0                                   # removals, or questions to Docker, that failed
+    tried: int = 0                                      # removals tried, whether they worked or not
     by_age: bool = True                                 # False: no slot was judged by its age in this pass
     why: str = ""                                       # ... and why not
     more: bool = False                                  # the pass stopped at MAX_PRUNED; the rest is for the next
@@ -272,7 +275,7 @@ class Slots:
     """
 
     def __init__(self, work_root: Path, *, docker: Sequence[str] = ex.DOCKER, max_slots: int = 3,
-                 max_slot_bytes: int = 5 << 30, budget_bytes: int = 40 << 30,
+                 max_slot_bytes: int = 5 << 30, budget_bytes: int = 40 << 30, max_total_slots: int = 64,
                  clock: Callable[[], float] = time.time, monotonic: Callable[[], float] = time.monotonic,
                  call: Optional[Callable[[Sequence[str], float], subprocess.CompletedProcess]] = None,
                  remove_container: Optional[Callable[[str], str]] = None):
@@ -280,6 +283,7 @@ class Slots:
         self.instance = ex.instance_id(self.work_root)
         self.docker = list(docker)
         self.max_slots, self.max_slot_bytes, self.budget_bytes = max_slots, max_slot_bytes, budget_bytes
+        self.max_total_slots = max_total_slots      # of all repositories together: a repository's name is the client's text
         self._clock = clock
         self._monotonic = monotonic
         self.unrecorded_age = UNRECORDED_MIN_AGE
@@ -549,6 +553,9 @@ class Slots:
             if labels and not self._mine(labels):
                 return cold("a volume with the slot's name is not this runner's")
             entry = self._slots().get(volume)
+            # Which image the name stands for now, before the run: what the run builds is
+            # recorded as built with this one, even if the name is given to another meanwhile.
+            image_id = self._image_id(image)
             why = ""
             if labels:
                 if wanted.clean:
@@ -556,7 +563,7 @@ class Slots:
                 elif entry is None or entry.get("busy") or entry.get("spoiled"):
                     why = "its records are missing or a run in it was cut off"
                 elif labels.get(IMAGE_LABEL) != image or not entry.get("image_id") \
-                        or entry.get("image_id") != self._image_id(image):
+                        or entry.get("image_id") != image_id:
                     why = "the run image changed"
                 elif self._previous(volume) is None:
                     why = "its list of files is missing"
@@ -586,7 +593,10 @@ class Slots:
             self._held[volume] = run_id
             self._save()
         try:
-            missing = [name for name in wanted_dirs if name not in entry.get("dirs", [])]
+            had = entry.get("dirs")
+            if not isinstance(had, list) or not all(isinstance(name, str) for name in had):
+                raise RuntimeError("the slot's records are damaged")
+            missing = [name for name in wanted_dirs if name not in had]
             if missing:
                 done = None
                 if cancelled is None or not cancelled.is_set():
@@ -596,20 +606,30 @@ class Slots:
                     raise RuntimeError(CANCELLED)
                 if done is None or done.returncode != 0:
                     raise RuntimeError("the slot's directories could not be made")
-                entry["dirs"] = sorted(set(entry.get("dirs", [])) | set(missing))
-            # Later than the end of the earlier run even if this host's clock went back since.
-            # Only just later: a time ahead of the clock would be newer than what this run is
-            # about to build as well, and the changed files would be built again next time.
-            now = max(self._clock(), (floor if isinstance(floor, (int, float)) else 0) + STAMP_STEP)
+                entry["dirs"] = sorted(set(had) | set(missing))
+            # Later than the end of the earlier run, and than every time an earlier run gave a
+            # changed file, even if this host's clock went back since (`release` never lets
+            # last_end go back). Only just later: a time ahead of the clock would be newer than
+            # what this run is about to build as well, and the changed files would be built
+            # again next time.
+            now = max(self._clock(), (floor if _moment(floor) else 0) + STAMP_STEP)
             kept = stamp(workspace, files, previous, now)
-        except (OSError, RuntimeError, ValueError) as error:
-            reason = str(error) if isinstance(error, RuntimeError) else "the snapshot's files could not be stamped"
+        except BaseException as error:
+            # Whatever it was, a hold that no lease answers for would keep the tree cold, and
+            # its slot from every eviction, until the runner is restarted.
             with self._lock:
                 self._held.pop(volume, None)
                 self._remove(volume)
-            return cold(reason)
+            if not isinstance(error, Exception):
+                raise
+            if isinstance(error, RuntimeError):
+                return cold(str(error))
+            if isinstance(error, (OSError, ValueError)):
+                return cold("the snapshot's files could not be stamped")
+            log.exception("warm: slot %s could not be prepared", volume)
+            return cold("the slot could not be prepared")
         mounts = tuple(ex.WarmMount(volume, name, path) for name, path in zip(wanted_dirs, wanted.paths))
-        return (Lease(volume, run_id, image, mounts, kept, fresh, why),
+        return (Lease(volume, run_id, image, mounts, kept, fresh, why, image_id, now),
                 {"state": "new" if fresh else "warm", "kept": False, "bytes": None, "reason": why})
 
     def _previous(self, volume: str) -> Optional[dict]:
@@ -620,19 +640,35 @@ class Slots:
         return found if isinstance(found, dict) else None
 
     def _make_room(self, repo: str) -> str:
-        """Evict least recently used free slots of *repo* until one more fits. "" or why not."""
-        listed = self._listed(repo)
-        if listed is None:
-            return "Docker did not list the repository's slots"
-        while len(listed) >= self.max_slots:
-            free = sorted((name for name in listed if name not in self._held), key=self._last_used)
-            if not free:
-                return f"all {self.max_slots} slots of this repository are in use"
-            log.info("warm: slot %s is evicted: the repository has %d slots, the most it may have",
-                     free[0], len(listed))
-            if not self._remove(free[0]):
-                return "the least recently used slot could not be removed"
-            listed.remove(free[0])
+        """Evict least recently used free slots until one more fits: of *repo* while it has
+        its `max_slots`, then of any repository while the runner has its `max_total_slots`.
+        "" or why not. A slot that cannot be removed is passed over for the next one, and at
+        most MAX_PRUNED removals are tried for one run."""
+        tried = 0
+        for cap, of, listed in ((self.max_slots, "repository", self._listed(repo)),
+                                (self.max_total_slots, "runner", None)):
+            if listed is None:
+                listed = self._listed()         # after the repository's turn: what it removed is gone
+            if listed is None:
+                return f"Docker did not list the {of}'s slots"
+            failed: set = set()
+            while len(listed) >= cap:
+                free = sorted((name for name in listed if name not in self._held and name not in failed),
+                              key=self._last_used)
+                if not free:
+                    if failed:
+                        return "the least recently used slot could not be removed"
+                    return (f"all {cap} slots of this repository are in use" if of == "repository" else
+                            f"all {cap} warm slots of this runner are in use")
+                if tried >= MAX_PRUNED:
+                    return "this runner holds more warm slots than it may keep"
+                tried += 1
+                log.info("warm: slot %s is evicted: the %s has %d slots, the most it may have is %d",
+                         free[0], of, len(listed), cap)
+                if self._remove(free[0]):
+                    listed.remove(free[0])
+                else:
+                    failed.add(free[0])
         return ""
 
     def _last_used(self, volume: str) -> tuple:
@@ -648,7 +684,7 @@ class Slots:
                 "reason": why or lease.why}
         try:
             size = self.measure(volume, lease.run_id, lease.image) if keep else None
-            image_id = self._image_id(lease.image) if keep else ""
+            image_id = lease.image_id       # as found before the run, never asked again after it
             with self._lock:
                 self._held.pop(volume, None)
                 entry = self._slots().get(volume)
@@ -667,7 +703,12 @@ class Slots:
                         keep, info["reason"] = False, "the slot's records could not be kept"
                 if keep:
                     now = self._clock()
-                    entry.update(bytes=size, image_id=image_id, last_used=now, last_end=now)
+                    # The end of a run never moves back, whatever the clock did: the next run's
+                    # changed files are stamped later than it, and so later than all this run
+                    # built and than the time this run gave its own changed files.
+                    before = entry.get("last_end")
+                    ended = max(now, lease.stamped, before if _moment(before) else 0)
+                    entry.update(bytes=size, image_id=image_id, last_used=now, last_end=ended)
                     entry.pop("busy", None)
                     self._save()
                     keep = self._within_budget(volume)
@@ -686,14 +727,16 @@ class Slots:
             log.info("run %s: slot %s was deleted: %s", lease.run_id, volume, info["reason"])
         return info
 
-    def _over_budget(self) -> Optional[str]:
+    def _over_budget(self, failed: Sequence[str] = ()) -> Optional[str]:
         """The slot to evict next because the slots are over the host's budget together: the
-        least recently used one no run holds. None when they are within it; "" when they are
-        over it and every slot is held."""
+        least recently used one no run holds and that is not in *failed* (those that could
+        not be removed just now). None when they are within it; "" when they are over it and
+        there is no such slot."""
         total = self._sum()
         if total <= self.budget_bytes:
             return None
-        free = sorted((name for name in self._slots() if name not in self._held), key=self._last_used)
+        free = sorted((name for name in self._slots() if name not in self._held and name not in failed),
+                      key=self._last_used)
         if free:
             log.info("warm: slot %s is evicted: the slots hold %d bytes, over the budget of %d",
                      free[0], total, self.budget_bytes)
@@ -702,10 +745,13 @@ class Slots:
     def _within_budget(self, just_used: str) -> bool:
         """Evict least recently used free slots while they are over the host's budget together.
         Whether *just_used* survived."""
-        while True:
-            victim = self._over_budget()
-            if not victim or not self._remove(victim):
-                break       # within it, all held, or still over: the next release tries again
+        failed: List[str] = []
+        while len(failed) < MAX_PRUNE_FAILURES:
+            victim = self._over_budget(failed)
+            if not victim:
+                break       # within it, or nothing left that can go: the next release tries again
+            if not self._remove(victim):
+                failed.append(victim)       # passed over: the next least recently used one goes
         return just_used in self._slots() and not self._slots()[just_used].get("spoiled")
 
     # - pruning (prune.py runs it on a timer)
@@ -778,8 +824,9 @@ class Slots:
             done.by_age, done.why = False, CLOCK_BEHIND
         # Longest unused first, so that what a pass has room for is what is oldest.
         order = sorted(names | set(used), key=lambda name: (used[name] if _moment(used.get(name)) else 0, name))
+        unanswered = 0
         for volume in order:
-            if stop() or done.failures >= MAX_PRUNE_FAILURES:
+            if stop() or unanswered >= MAX_PRUNE_FAILURES:
                 return
             with self._lock:
                 entry = self._slots().get(volume)
@@ -792,6 +839,7 @@ class Slots:
                     labels = self._labels(volume) if entry is not None else {"": ""}
                     if labels is None:
                         done.failures += 1
+                        unanswered += 1
                     elif not labels:
                         self._forget(volume)
                         self._save()
@@ -800,30 +848,42 @@ class Slots:
                 reason = self._due(volume, entry, now, seen_at, max_age if done.by_age else None)
                 if not reason:
                     continue
-                if len(done.removed) >= MAX_PRUNED:
+                # A removal that fails counts toward the pass's bound like one that works, and
+                # the pass goes on to the next slot: one that cannot be removed (a container
+                # still uses it) must not shield the others.
+                if done.tried >= MAX_PRUNED:
                     done.more = True
                     continue
+                done.tried += 1
                 log.info("warm: slot %s is pruned: %s", volume, reason)
                 if self._remove(volume):
                     self._unrecorded.pop(volume, None)
                     done.removed.append(volume)
                 else:
                     done.failures += 1
-        while not stop() and done.failures < MAX_PRUNE_FAILURES:
+        failed: List[str] = []
+        while not stop():
             with self._lock:
-                victim = self._over_budget()
+                victim = self._over_budget(failed)
                 if not victim:
                     return
-                if len(done.removed) >= MAX_PRUNED:
+                if done.tried >= MAX_PRUNED:
                     done.more = True
                     return
+                done.tried += 1
                 if self._remove(victim):
                     done.removed.append(victim)
                 else:
                     done.failures += 1
+                    failed.append(victim)
 
     def _due(self, volume: str, entry: Optional[dict], now: float, seen_at: float, max_age: Optional[float]) -> str:
         """Why a listed slot no run holds is to be deleted in this pass, or "". Under the lock."""
+        if entry is not None and (entry.get("busy") or entry.get("spoiled")):
+            # No run holds it (the caller looked, under the lock that `acquire` and `release`
+            # set and clear both under), so the run that had it was cut off, or its removal
+            # failed. No run would use it as it is: it only takes room.
+            return "a run in it was cut off or it could not be removed"
         if entry is None or not _moment(entry.get("last_used")):
             first = self._unrecorded.setdefault(volume, seen_at)
             if seen_at - first >= self.unrecorded_age:
@@ -833,6 +893,35 @@ class Slots:
         if max_age is not None and now - entry["last_used"] > max_age:
             return f"it was not used for {max_age:g} seconds"
         return ""
+
+    def recover(self) -> List[str]:
+        """At start-up, before any run is admitted: delete the slots whose records say a run
+        holds them or that they could not be removed. No run of this process holds anything
+        yet, so those are what a runner that died left; no run would use them as they are, and
+        until they went they would count with the size of before their last run. Each removal
+        reads the volume's labels first, like every other. Returns the volumes deleted; gives
+        up after MAX_PRUNE_FAILURES removals that fail (a Docker that does not answer must
+        not hold up the start), and what is left goes in a pruning pass. Never raises."""
+        removed: List[str] = []
+        try:
+            with self._lock:
+                left = sorted(name for name, entry in self._slots().items()
+                              if (entry.get("busy") or entry.get("spoiled")) and name not in self._held)
+                failures = 0
+                for volume in left[:MAX_PRUNED]:
+                    if failures >= MAX_PRUNE_FAILURES:
+                        break
+                    if self._remove(volume):
+                        removed.append(volume)
+                    else:
+                        failures += 1
+                self._total, self._shown = self._sum(), self._list()
+        except Exception:
+            log.exception("warm: the slots a dead runner left could not be looked through")
+        if removed:
+            log.info("warm: deleted %d slots left in use by a runner that stopped (%s)", len(removed),
+                     ", ".join(removed))
+        return removed
 
     def held(self) -> Dict[str, str]:
         with self._lock:

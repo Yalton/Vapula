@@ -332,7 +332,7 @@ class ComputeStoreTests(unittest.TestCase):
         # Whether it takes warm requests likewise. The slots are what its last heartbeat listed:
         # kept by a heartbeat that lists none, forgotten when the runner registers.
         self.register(warm_slots=True)
-        slots = [{"key": "0123456789abcdef", "free": True}]
+        slots = [{"key": "0123456789abcdef" * 2, "free": True}]
         self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], slots=slots,
                                                      clock=self.clock))
         self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], clock=self.clock))
@@ -357,7 +357,7 @@ class ComputeStoreTests(unittest.TestCase):
             "queue_until": None, "pinned_host": "", "stop_requested_at": None, "timings": {},
             "cpus": None, "memory_bytes": None, "warm_key": ""})
         self.assertEqual(self.store.compute_run(self.store.compute_create_run(
-            "ancilla", ["x"], cores=1, warm_key="0123456789abcdef", clock=self.clock))["warm_key"], "0123456789abcdef")
+            "ancilla", ["x"], cores=1, warm_key="0123456789abcdef" * 2, clock=self.clock))["warm_key"], "0123456789abcdef" * 2)
         sized = self.store.compute_run(self.store.compute_create_run(
             "ancilla", ["x"], cores=3, cpus=2.5, memory_bytes=4 << 30, clock=self.clock))
         self.assertEqual((sized["cores"], sized["cpus"], sized["memory_bytes"]), (3, 2.5, 4 << 30))

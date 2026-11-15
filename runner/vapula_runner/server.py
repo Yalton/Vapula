@@ -49,6 +49,9 @@ from . import warm as warmth
 
 log = logging.getLogger("vapula_runner")
 
+_DOCKER_ROOT_TIMEOUT = 20       # the one question at start-up where Docker keeps its data
+_DISK_SHORT = "this host is short of disk space for kept build directories"
+
 if not hasattr(tarfile, "data_filter"):     # pragma: no cover - depends on the interpreter
     raise ImportError("the runner needs tarfile extraction filters: Python 3.12 or later, "
                       "or 3.11.4, 3.10.12, 3.9.17 and later patch releases")
@@ -141,6 +144,7 @@ class Config:
     warm_max_slots: int = 3                 # per repository on this runner; 0: no warm slots, every run is cold
     warm_max_slot_bytes: int = 5 * GIB      # a slot larger than this after a run is deleted
     warm_budget_bytes: int = 40 * GIB       # all slots together; the least recently used go first
+    warm_max_total_slots: int = 64          # of all repositories together on this runner; likewise
     # The pruner (prune.py): how often it looks, how long a slot may go unused (spec: 14 days),
     # and the free space under the work root below which the start of a run asks for a pass now.
     prune_interval: float = 3600            # spec: hourly
@@ -190,6 +194,7 @@ class Config:
         number("warm_max_slots", 0, whole=True)
         number("warm_max_slot_bytes", 1, whole=True)
         number("warm_budget_bytes", 1, whole=True)
+        number("warm_max_total_slots", 1, whole=True)
         # An attached run holds its connection; the rest are for status, outputs and cancelling.
         need(self.max_connections > self.max_runs, "max_connections must be above max_runs")
         need(self.max_connections_per_address <= self.max_connections,
@@ -839,7 +844,10 @@ class Service:
         self._stopping = False
         self._sweeping: set = set()     # run ids whose leftovers the sweeper is removing now
         self.slots = warmth.Slots(self.work_root, docker=self.docker, max_slots=config.warm_max_slots,
-                                  max_slot_bytes=config.warm_max_slot_bytes, budget_bytes=config.warm_budget_bytes)
+                                  max_slot_bytes=config.warm_max_slot_bytes, budget_bytes=config.warm_budget_bytes,
+                                  max_total_slots=config.warm_max_total_slots)
+        # The directory Docker keeps its volumes under, once `find_docker_root` has found it.
+        self.docker_root: Optional[Path] = None
         # Run ids a ticket has started, until that ticket expires. Kept on disk
         # too, so a restart does not let a still-valid ticket start a run again.
         self._started: Dict[str, int] = {}
@@ -1006,12 +1014,15 @@ class Service:
                  record.run_id, record.client, request.image, request.cpus, request.memory, request.network,
                  request.detach)
         lease = None
-        self._check_disk()
+        short = self._check_disk()
         try:
             with run:
                 record.executed_at = time.monotonic()
                 record.state = "running"
-                if request.warm is not None and not record.cancelled.is_set():
+                if request.warm is not None and short:
+                    log.info("run %s: runs cold: %s", record.run_id, _DISK_SHORT)
+                    record.warm = {"state": "cold", "kept": False, "bytes": None, "reason": _DISK_SHORT}
+                elif request.warm is not None and not record.cancelled.is_set():
                     lease, record.warm = self._acquire_slot(record)
                     if lease is not None:
                         run.spec = replace(run.spec, warm=lease.mounts)
@@ -1057,17 +1068,45 @@ class Service:
                      record.state, record.exit_status, record.outcome, record.clean,
                      f" error={record.error!r}" if record.error else "")
 
-    def _check_disk(self) -> None:
-        """Ask for a pruning pass when the disk the work root is on is short. The run goes on
-        at once, whatever this finds and whatever the pass then does."""
-        asked, least = self.disk_short, self.config.prune_min_free_bytes
-        if asked is None or least <= 0:
-            return
+    def find_docker_root(self) -> Optional[Path]:
+        """Ask Docker, once at start-up, where it keeps its data: the warm slots are volumes
+        there, and that may be another disk than the work root's. One bounded call. None (and
+        the work root's disk stands in) when Docker does not say, or names no directory of
+        this machine whose free space can be read. Never raises."""
         try:
-            if shutil.disk_usage(self.work_root).free < least:
-                asked()
-        except Exception:       # a run never fails, or waits, for this
-            log.warning("the free space under the work root could not be read, or the pruner not asked")
+            done = ex._docker_call(self.docker, ["info", "--format", "{{.DockerRootDir}}"], _DOCKER_ROOT_TIMEOUT)
+            said = done.stdout.strip() if done.returncode == 0 else ""
+            if said and "\n" not in said and len(said) < 4096 and os.path.isabs(said) and os.path.isdir(said):
+                shutil.disk_usage(said)
+                self.docker_root = Path(said)
+        except Exception as error:
+            log.warning("Docker did not say where it keeps its data (%s)", type(error).__name__)
+        if self.docker_root is None:
+            log.info("free space for warm slots is read under the work root: Docker named no local directory")
+        return self.docker_root
+
+    def _check_disk(self) -> bool:
+        """Ask for a pruning pass when the disk the work root is on, or the one Docker keeps
+        its volumes on, is short. Whether the second is short (the first stands in when it is
+        not known): a run then gets no warm slot, because nothing bounds what a run writes to
+        a slot while it runs. The run goes on at once, whatever this finds and whatever the
+        pass then does."""
+        least = self.config.prune_min_free_bytes
+        if least <= 0:
+            return False
+        short = []
+        for place in (self.work_root, self.docker_root or self.work_root):
+            try:
+                short.append(shutil.disk_usage(place).free < least)
+            except Exception:       # a run never fails, or waits, or loses its slot for this
+                log.warning("the free space under %s could not be read", place)
+                short.append(False)
+        if any(short) and self.disk_short is not None:
+            try:
+                self.disk_short()
+            except Exception:
+                log.warning("the pruner could not be asked for a pass")
+        return short[1]
 
     def _acquire_slot(self, record: Record) -> tuple:
         """The warm slot of the run's tree, if it can be had: (lease or None, what to tell the client)."""
