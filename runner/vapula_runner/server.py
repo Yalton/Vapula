@@ -985,6 +985,18 @@ class Service:
         with self._lock:
             return [record.run_id for record in self._records.values() if not record.done.is_set()]
 
+    def own_containers(self) -> List[tuple]:
+        """(run id, the cores it may use, its container's id) of every run whose command is
+        running now: what cores.py takes off the host's CPU use, since it is not other work."""
+        with self._lock:
+            records = [record for record in self._records.values() if not record.done.is_set()]
+        found = []
+        for record in records:
+            container = record.run.container_id if record.run is not None else None
+            if container:
+                found.append((record.run_id, record.request.cpus, container))
+        return found
+
     # - the sweeper's view of the table (sweep.py)
 
     def sweep_claim(self, run_id: str) -> Optional[str]:

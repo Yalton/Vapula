@@ -74,6 +74,7 @@ elif args[0] == "create":
     if mode == "create-fails":
         sys.exit("Error response from daemon: no such image")
     (state / ("container-" + named())).touch()
+    print(os.environ.get("FAKE_DOCKER_CONTAINER_ID", ""))    # the new container's id, as docker prints it
 elif args[0] == "start":
     name = args[-1]
     sys.stdout.write("out\n"); sys.stdout.flush()
@@ -304,6 +305,27 @@ def test_a_directory_that_is_not_a_run_directory_is_never_deleted(fake, tmp_path
 
 
 # --- one run, and every way out of it ---------------------------------------
+
+def test_the_containers_id_is_known_while_it_runs_and_no_longer(fake, monkeypatch):
+    """What `docker create` prints: by it the runner finds the container's cgroup, to tell what
+    its own runs use from the other work on the host (cores.py)."""
+    monkeypatch.setenv("FAKE_DOCKER_CONTAINER_ID", "5c" * 32)
+    with ex.Run(fake.spec(), docker=fake.docker) as run:
+        assert run.container_id is None
+        output = run.output()
+        next(output)
+        assert run.container_id == "5c" * 32
+        list(output)
+        assert run.container_id is None             # the command is over: nothing of it uses a core
+    for printed in ("", "not an id", "5c" * 31, "Warning: something\n" + "5C" * 32):
+        fake.workspace = ex.create_run_dir(fake.work_root, "r2")
+        monkeypatch.setenv("FAKE_DOCKER_CONTAINER_ID", printed)
+        with ex.Run(fake.spec(run_id="r2"), docker=fake.docker) as run:
+            output = run.output()
+            next(output)
+            assert run.container_id is None, printed
+            list(output)
+
 
 def test_a_run_yields_output_returns_the_status_and_removes_everything(fake, monkeypatch):
     monkeypatch.setenv("FAKE_DOCKER_MODE", "exit:3")

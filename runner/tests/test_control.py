@@ -123,6 +123,8 @@ def make(tmp_path, **options):
     """(control, controller script, runs, clock) with a controller configured."""
     settings = config(tmp_path, controller_url=URL, runner_token=TOKEN, labels=["python", "linux"], max_cpus=6)
     script, runs, clock = Script(), Runs(), Clock()
+    # Never this machine's own /proc/stat: a test says what the cores are doing, or nothing is said.
+    options.setdefault("cores", lambda: None)
     made = control.Control(settings, runs, "http://127.0.0.1:8787", controller=script, clock=clock,
                            pressure=lambda: 2.5, **options)
     return made, script, runs, clock
@@ -263,7 +265,7 @@ def test_the_cores_of_the_pool_and_the_limit_of_one_run_are_registered_as_two_va
                       max_memory="2g", **changes)
     script = Script()
     control.Control(settings, Runs(), "http://127.0.0.1:8787", controller=script, clock=Clock(),
-                    pressure=lambda: None).step()
+                    pressure=lambda: None, cores=lambda: None).step()
     sent = script.of("/hosts/register")[0]
     assert (sent["cores"], sent["max_run_cpus"], sent["max_runs"], sent["max_run_memory_bytes"]) == \
         (cores, one_run, 1, 2 << 30)
@@ -280,7 +282,8 @@ def test_the_pressure_is_null_where_the_kernel_gives_none(tmp_path):
     settings = config(tmp_path, controller_url=URL, runner_token=TOKEN)
     script = Script()
     loop = control.Control(settings, Runs(), "http://127.0.0.1:8787", controller=script, clock=Clock(),
-                           pressure=lambda: control.cpu_pressure(str(tmp_path / "no-such-file")))
+                           pressure=lambda: control.cpu_pressure(str(tmp_path / "no-such-file")),
+                           cores=lambda: None)
     loop.step()
     assert script.of("/hosts/heartbeat") == [{"pressure": None, "running_runs": [],
                                               "disk": {"warm_bytes": 0, "cache_bytes": 0}, "slots": [],
@@ -621,7 +624,7 @@ def test_no_failure_puts_the_token_in_an_error_or_the_log(controller, caplog, tm
     controller.script["/api/v1/compute/runs/r1/result"] = lambda handler: handler.connection.close()
     settings = config(tmp_path, controller_url=controller.url, runner_token=TOKEN, controller_timeout=2)
     with caplog.at_level(logging.DEBUG):
-        loop = control.Control(settings, Runs(), "http://127.0.0.1:8787", clock=Clock())
+        loop = control.Control(settings, Runs(), "http://127.0.0.1:8787", clock=Clock(), cores=lambda: None)
         loop.run_ended(record("r1"))
         loop.step()
         loop.flush(1)
@@ -635,6 +638,7 @@ def test_no_failure_puts_the_token_in_an_error_or_the_log(controller, caplog, tm
 def controlled(make_port, controller, **options):
     """A data port whose runs a real control loop reports to the fake controller."""
     made = make_port(controller_url=controller.url, runner_token=TOKEN, labels=["python"], controller_timeout=2)
+    options.setdefault("cores", lambda: None)       # not this machine's own load
     loop = control.Control(made.config, made.service, control.data_url(made.server.server_address), **options)
     return made, loop
 
@@ -1080,3 +1084,148 @@ def test_a_controller_that_is_replaced_by_a_newer_one_is_told_everything_again_w
     loop.step()
     assert len(script.of("/hosts/register")) == 3 and script.of("/hosts/register")[-1]["busy"] is True
     assert script.of("/hosts/heartbeat")[-1]["busy"] is True
+
+
+# --- cores in use by other work, and a controller from before them (vap-oq6f.58) ---
+
+def before_cores(script):
+    """Make *script* a controller that knows busy and warm slots and refuses the keys that say
+    how many cores other work is using, as one from before vap-oq6f.58 does."""
+    def refuses(payload):
+        return "host_cores" in payload or "cores_in_use_elsewhere" in payload
+
+    def register(payload):
+        if refuses(payload):
+            return 400, {"error": "body has unknown key 'cores_in_use_elsewhere'", "field": "body"}
+        return 200, {"name": "testbox", "enabled": True, "heartbeat_seconds": 5}
+
+    def heartbeat(payload):
+        if refuses(payload):
+            return 400, {"error": "body has unknown key 'cores_in_use_elsewhere'", "field": "body"}
+        return 200, {"stop": []}
+    script.answers["/hosts/register"], script.answers["/hosts/heartbeat"] = register, heartbeat
+
+
+def said(payload):
+    return payload.get("host_cores"), payload.get("cores_in_use_elsewhere")
+
+
+def test_the_registration_and_every_heartbeat_say_the_cores_in_use_by_other_work(tmp_path):
+    seen = [(12, None), (12, 7.5), (12, 0.0)]
+    loop, script, runs, clock = make(tmp_path, cores=lambda: seen.pop(0))
+    assert loop.step() == 5
+    # A first sample has nothing to compare: the host's cores, and no figure yet.
+    assert script.of("/hosts/register")[-1]["host_cores"] == 12
+    assert "cores_in_use_elsewhere" not in script.of("/hosts/register")[-1]
+    assert "cores_in_use_elsewhere" not in script.of("/hosts/heartbeat")[-1]
+    for _ in range(2):
+        clock.at += 5
+        assert loop.step() == 5
+    assert [said(beat) for beat in script.of("/hosts/heartbeat")] == [(12, None), (12, 7.5), (12, 0.0)]
+    # The cores the host gives the pool are still their own value: 6 of the 12 here.
+    assert script.of("/hosts/register")[-1]["cores"] == 6
+    assert len(script.of("/hosts/register")) == 1 and len(script.calls) == 4    # measured once a heartbeat
+
+
+def test_where_the_cores_cannot_be_measured_nothing_is_sent_and_a_fault_stops_no_heartbeat(tmp_path, caplog):
+    def broken():
+        raise OSError("no /proc here")
+
+    loop, script, _, clock = make(tmp_path, cores=broken)
+    with caplog.at_level(logging.ERROR, logger="vapula_runner"):
+        assert loop.step() == 5
+        clock.at += 5
+        assert loop.step() == 5
+    assert [said(beat) for beat in script.of("/hosts/heartbeat")] == [(None, None)] * 2
+    assert all("host_cores" not in beat for beat in script.of("/hosts/heartbeat"))
+    assert script.paths() == ["/hosts/register", "/hosts/heartbeat", "/hosts/heartbeat"]
+
+
+def test_the_default_measurement_is_of_the_services_own_containers(tmp_path, monkeypatch):
+    settings = config(tmp_path, controller_url=URL, runner_token=TOKEN)
+    runs, clock, made = Runs(), Clock(), []
+
+    class Meter:
+        def __init__(self, own_runs, **options):
+            made.append((own_runs, options))
+
+        def sample(self):
+            return 12, 3.25
+
+    runs.own_containers = lambda: [("r1", 4, "ab" * 32)]
+    monkeypatch.setattr(control, "Elsewhere", Meter)
+    script = Script()
+    loop = control.Control(settings, runs, "http://127.0.0.1:8787", controller=script, clock=clock)
+    assert made == [(runs.own_containers, {"clock": clock})]
+    loop.step()
+    assert said(script.of("/hosts/heartbeat")[-1]) == (12, 3.25)
+
+
+def test_a_controller_from_before_the_cores_is_told_the_rest_and_the_runner_goes_on(tmp_path, caplog):
+    loop, script, runs, clock = make(tmp_path, cores=lambda: (12, 7.5))
+    runs.slots.listed = [{"key": "0123456789abcdef" * 2, "free": True}]
+    runs.busy = "another process holds the lock file /x"
+    before_cores(script)
+    with caplog.at_level(logging.WARNING, logger="vapula_runner"):
+        assert loop.step() == 5
+        clock.at += 5
+        assert loop.step() == 5
+    first, second = script.of("/hosts/register")
+    assert said(first) == (12, 7.5) and said(second) == (None, None)
+    assert second["busy"] is True and second["warm_slots"] is True
+    assert {key: value for key, value in first.items() if key not in ("host_cores", "cores_in_use_elsewhere")} \
+        == second
+    # Not one refused heartbeat, and it still says the host is busy and lists the slots.
+    assert script.of("/hosts/heartbeat") == [{"pressure": 2.5, "running_runs": [],
+                                              "disk": {"warm_bytes": 0, "cache_bytes": 0},
+                                              "slots": runs.slots.listed, "busy": True,
+                                              "busy_reason": runs.busy}] * 2
+    assert len([line for line in caplog.messages if "does not know how many cores" in line]) == 1
+
+
+def test_a_controller_from_before_busy_or_warm_slots_is_still_registered_with(tmp_path):
+    for older_one, kept in ((before_busy, {"warm_slots"}), (older, set())):
+        loop, script, _, _ = make(tmp_path, cores=lambda: (12, 7.5))
+        older_one(script)
+        assert loop.step() == 5
+        last = script.of("/hosts/register")[-1]
+        assert {"warm_slots", "busy", "host_cores", "cores_in_use_elsewhere"} & set(last) == kept
+        assert said(script.of("/hosts/register")[0]) == (12, 7.5)
+        assert len(script.of("/hosts/heartbeat")) == 1
+        assert not {"busy", "host_cores", "cores_in_use_elsewhere"} & set(script.of("/hosts/heartbeat")[0])
+
+
+def test_a_controller_replaced_by_one_from_before_the_cores_loses_no_heartbeat(tmp_path, caplog):
+    loop, script, _, clock = make(tmp_path, cores=lambda: (12, 7.5))
+    assert loop.step() == 5
+    before_cores(script)
+    with caplog.at_level(logging.WARNING, logger="vapula_runner"):
+        for _ in range(3):
+            clock.at += 5
+            assert loop.step() == 5
+    beats = script.of("/hosts/heartbeat")
+    assert ["cores_in_use_elsewhere" in beat for beat in beats] == [True, True, False, False, False]
+    assert all("busy" in beat and "slots" in beat for beat in beats)
+    assert len(script.of("/hosts/register")) == 1
+    assert len([line for line in caplog.messages if "refused a heartbeat that says how many cores" in line]) == 1
+    # Offered again when the next try is due, and a controller that takes it is registered with again.
+    script.answers["/hosts/register"] = (200, {"name": "testbox", "enabled": True, "heartbeat_seconds": 5})
+    script.answers["/hosts/heartbeat"] = (200, {"stop": []})
+    clock.at += control.RETRY_NEWER_SECONDS
+    loop.step()
+    assert said(script.of("/hosts/heartbeat")[-1]) == (12, 7.5)
+    clock.at += 5
+    loop.step()
+    assert len(script.of("/hosts/register")) == 2 and said(script.of("/hosts/register")[-1]) == (12, 7.5)
+
+
+def test_a_runner_that_measured_nothing_at_registration_still_finds_out_what_the_controller_takes(tmp_path):
+    seen = [None, (12, 7.5), (12, 7.5), (12, 7.5)]
+    loop, script, _, clock = make(tmp_path, cores=lambda: seen.pop(0))
+    before_cores(script)
+    assert loop.step() == 5
+    assert len(script.of("/hosts/register")) == 1       # nothing to refuse: nothing was said
+    for _ in range(3):
+        clock.at += 5
+        assert loop.step() == 5                         # no heartbeat is lost
+    assert ["host_cores" in beat for beat in script.of("/hosts/heartbeat")] == [False, True, False, False, False]

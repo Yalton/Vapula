@@ -32,6 +32,7 @@ from typing import Callable, List, Optional, Tuple
 
 from . import __version__
 from . import execute as ex
+from .cores import Elsewhere
 from .server import Config, Record, Service, controller_address
 
 log = logging.getLogger("vapula_runner")
@@ -49,9 +50,13 @@ SHUTDOWN_REPORT_SECONDS = 5.0   # how long a stopping runner tries to report wha
 PRESSURE_FILE = "/proc/pressure/cpu"
 MAX_BUSY_REASON = 200           # the controller's limit on why a host is busy elsewhere
 # What a controller is known to take. One from before a key refuses it (400), and is then told
-# what it does know: everything, everything but whether the host is busy elsewhere (a controller
-# from before vap-oq6f.54), or neither that nor the warm slots (one from before vap-oq6f.45).
-FULL, NOT_BUSY, BARE = 2, 1, 0
+# what it does know: everything, everything but the cores in use by other work (a controller from
+# before vap-oq6f.58), not whether the host is busy elsewhere either (one from before
+# vap-oq6f.54), or none of these nor the warm slots (one from before vap-oq6f.45).
+FULL, NOT_CORES, NOT_BUSY, BARE = 3, 2, 1, 0
+# What a heartbeat of each kind says that the next one down does not, for the log.
+_SAYS = {FULL: "says how many cores are in use by other work",
+         NOT_CORES: "says whether the host is busy with other work", NOT_BUSY: "lists warm slots"}
 # How often a controller that refused the newer keys is offered them again. It may have been
 # replaced by a newer one since, and nothing else tells a runner so: the host stays registered.
 RETRY_NEWER_SECONDS = 300.0
@@ -213,7 +218,8 @@ class Control:
 
     def __init__(self, config: Config, service: Service, address: str, *,
                  controller: Optional[Controller] = None, clock: Callable[[], float] = time.monotonic,
-                 pressure: Callable[[], Optional[float]] = cpu_pressure, heartbeat: Optional[float] = None):
+                 pressure: Callable[[], Optional[float]] = cpu_pressure, heartbeat: Optional[float] = None,
+                 cores: Optional[Callable[[], Optional[Tuple[int, Optional[float]]]]] = None):
         self.config = config
         self.service = service
         self.address = address
@@ -222,6 +228,10 @@ class Control:
         self._token = config.runner_token
         self._clock = clock
         self._pressure = pressure
+        # (the host's cores, the cores in use by work that is not this runner's runs), or None
+        # where it cannot be measured: cores.py, sampled once with every heartbeat.
+        self._cores = cores or Elsewhere(service.own_containers, clock=clock).sample
+        self._in_use: dict = {}             # the last sample, as the keys a controller is sent
         self._fixed_interval = heartbeat
         self.interval = heartbeat or HEARTBEAT_SECONDS
         self._lock = threading.Lock()
@@ -332,6 +342,33 @@ class Control:
             self._was_busy = why
         return why
 
+    def _measure(self) -> dict:
+        """Sample the host's CPU use: {"host_cores": all its cores, "cores_in_use_elsewhere": how
+        many of them work that is not this runner's runs is using, over about the last thirty
+        seconds}. The second is missing until there are two samples to compare, and both where
+        the kernel does not say. The controller reads a missing figure as every core idle."""
+        try:
+            found = self._cores()
+        except Exception:       # whatever the measurement does, the heartbeat goes on
+            log.exception("could not measure the cores in use on this host; nothing is said of them")
+            found = None
+        if found is None:
+            return {}
+        cores, elsewhere = found
+        return {"host_cores": cores} if elsewhere is None else \
+            {"host_cores": cores, "cores_in_use_elsewhere": elsewhere}
+
+    @staticmethod
+    def _each(forms):
+        """*forms*, (what the controller must know, the body) from the most said to the least,
+        without a body that is the same as the one before it: a refusal of that one says nothing
+        new about this one."""
+        tried = None
+        for knows, body in forms:
+            if body != tried:
+                yield knows, body
+            tried = body
+
     def _register(self) -> str:
         """Announce this host. "" when the controller took it, else why not."""
         # Two different numbers of cores: what the host gives the pool over all its runs, and
@@ -344,12 +381,16 @@ class Control:
         busy = self._busy()
         # warm_slots: that this runner takes a request with `warm`; the router sends such a
         # request to a runner that does not say so only when no host says it. busy: that the host
-        # is doing other work now and no run should be sent here. A controller from before a key
-        # refuses it (400); it is then told what it knows, and the heartbeats leave the rest out.
-        forms = ((FULL, {**facts, "warm_slots": True, "busy": bool(busy), "busy_reason": busy}),
+        # is doing other work now and no run should be sent here. host_cores and
+        # cores_in_use_elsewhere: all the host's cores (not only those it gives the pool) and how
+        # many of them other work is using, so that no run is started on top of that work. A
+        # controller from before a key refuses it (400); it is then told what it knows, and the
+        # heartbeats leave the rest out.
+        said = {**facts, "warm_slots": True, "busy": bool(busy), "busy_reason": busy}
+        forms = ((FULL, {**said, **self._in_use}), (NOT_CORES, said),
                  (NOT_BUSY, {**facts, "warm_slots": True}), (BARE, facts))
         first = ""
-        for knows, body in forms:
+        for knows, body in self._each(forms):
             status, answer, why = self._call("/hosts/register", body)
             if status != 400:
                 break
@@ -357,8 +398,12 @@ class Control:
         if why:
             return first or why     # refused every way: the first refusal says more
         self._knows, self._retry_newer = knows, self._clock() + RETRY_NEWER_SECONDS
-        self._said_busy = busy if knows == FULL else None
-        if knows == BARE:
+        self._said_busy = busy if knows >= NOT_CORES else None
+        if knows == NOT_CORES:
+            log.warning("the controller does not know how many cores other work is using on a host (it "
+                        "refused host_cores at registration); it may send a run here while they are in "
+                        "use, and is offered the figure again every %g seconds", RETRY_NEWER_SECONDS)
+        elif knows == BARE:
             log.warning("the controller does not know warm slots (it refused warm_slots at registration); "
                         "it is not told which slots this host holds, nor when the host is busy with other "
                         "work, until it takes them: it is asked again every %g seconds", RETRY_NEWER_SECONDS)
@@ -378,6 +423,7 @@ class Control:
 
     def _heartbeat(self) -> str:
         """Register if needed, heartbeat, and cancel what the answer says to stop. "" or why not."""
+        self._in_use = self._measure()
         for attempt in (1, 2):
             if not self._registered:
                 why = self._register()
@@ -393,13 +439,18 @@ class Control:
             # to time: it may have been replaced by a newer one, which says nothing of it.
             again = self._knows < FULL and self._clock() >= self._retry_newer
             first = ""
+            forms = []
             for knows in range(FULL if again else self._knows, BARE - 1, -1):
                 body = dict(beat)
                 if knows >= NOT_BUSY:
                     # Which trees would start warm here, for the router's choice of host.
                     body["slots"] = self.service.slots.reported()[:MAX_LISTED_SLOTS]
-                if knows >= FULL:
+                if knows >= NOT_CORES:
                     body["busy"], body["busy_reason"] = bool(busy), busy
+                if knows >= FULL:
+                    body.update(self._in_use)
+                forms.append((knows, body))
+            for knows, body in self._each(forms):
                 status, answer, why = self._call("/hosts/heartbeat", body)
                 if status != 400:
                     break
@@ -415,9 +466,8 @@ class Control:
                 return f"heartbeat: {first or why}"
             if knows < self._knows:
                 log.warning("the controller refused a heartbeat that %s (%s) and took one without; that is "
-                            "left out, and offered again every %g seconds",
-                            "lists warm slots" if knows == BARE else "says whether the host is busy with other work",
-                            first, RETRY_NEWER_SECONDS)
+                            "left out, and offered again every %g seconds", _SAYS[knows + 1], first,
+                            RETRY_NEWER_SECONDS)
                 self._retry_newer = self._clock() + RETRY_NEWER_SECONDS
             elif knows > self._knows:
                 # A newer controller is there now. What only a registration says (that this
@@ -425,7 +475,7 @@ class Control:
                 log.info("the controller now takes what it refused before; registering again")
                 self._registered = False
             self._knows = knows
-            self._said_busy = busy if knows == FULL else None
+            self._said_busy = busy if knows >= NOT_CORES else None
             stop = answer.get("stop")
             for run_id in stop if isinstance(stop, list) else ():
                 if not isinstance(run_id, str) or run_id in self._stopped:

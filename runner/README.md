@@ -11,6 +11,7 @@ the data port.
 | `vapula_runner/server.py` | the data port: snapshot in, output stream out, outputs afterwards |
 | `vapula_runner/ticket.py` | run tickets and the canonical run request; the controller signs with a byte-for-byte copy, `controller/vapula/run_ticket.py` (its deploy ships no `runner/`), and `controller/tests/test_compute_router.py` fails when the two differ |
 | `vapula_runner/control.py` | the control loop: registers with the controller, heartbeats, stops runs on its word, reports results |
+| `vapula_runner/cores.py` | how many of the host's cores other work is using, from `/proc/stat` less what the runner's own runs used; sent with every heartbeat ("Other work on the host") |
 | `vapula_runner/warm.py` | warm slots: build directories kept between runs of one tree, and their bounds |
 | `vapula_runner/sweep.py` | the crash sweeper: removes containers and run directories that no live run owns |
 | `vapula_runner/prune.py` | the pruner: deletes warm slots unused for two weeks, on a timer |
@@ -371,6 +372,13 @@ thread of its own, against the controller's `/api/v1/compute` routes
   controller takes more than before, the runner registers again so that it
   is known for what it is. Until then that controller does not know the
   host is busy, and only the refusal at the data port keeps runs off it.
+- Registration and every heartbeat also say how many cores other work is
+  using: `host_cores`, all the cores the host has, and
+  `cores_in_use_elsewhere` ("Other work on the host"). The second is left
+  out until there are two samples to compare, and both where `/proc/stat`
+  cannot be read. A controller from before these fields refuses them (400)
+  and is sent the form before them, as above; it then gives the host runs
+  by its pool cores and its pressure alone.
 - The heartbeat's answer lists runs to stop. Each is cancelled as
   `POST .../cancel` cancels it. An id the runner does not know, or of a run
   that has ended, is ignored.
@@ -423,6 +431,33 @@ the runner.
 - The file does not exist, or its directory does not: not busy. So is a
   file that exists and that nobody holds, which is how such lock files
   spend most of their time.
+
+Work that holds no lock is seen by the cores it uses (`cores.py`). With
+every heartbeat the runner reads the first line of `/proc/stat`, takes the
+share of time the cores were busy since the heartbeat before (not idle, and
+not waiting for a disk), and multiplies by the number of cores. From that
+it takes what its own runs used, and sends the rest as
+`cores_in_use_elsewhere`: the mean over the last 30 seconds, so that one
+spike or one quiet second does not flip the host. The controller gives a
+run of N cores only to a host with N idle: `host_cores` less
+`cores_in_use_elsewhere` less the cores of the pool runs it has given the
+host. Nothing here is configured, and the runner refuses no run by it: the
+controller decides.
+
+- What a run used is read from its container's cgroup, `cpu.stat` under
+  `/sys/fs/cgroup/system.slice/docker-<id>.scope` (Docker with the systemd
+  cgroup driver) or `/sys/fs/cgroup/docker/<id>` (the cgroupfs driver),
+  both cgroup v2. It is what the run *used* that is taken off, not what it
+  may use, so a run that is idle does not hide other people's work, and a
+  run working at its limit does not make the host look busy to the
+  controller, which has already counted its cores.
+- Where that file is not found (cgroup v1, another layout), and for the
+  span in which a run ended, the run is taken off for the cores it is
+  allowed. The host may then look more idle than it is while a run of the
+  pool uses less than it may.
+- The runner's own CPU time is taken off too. Helper containers are not.
+- Not Linux, or no readable `/proc/stat`: nothing is sent, and the
+  controller takes every core as idle.
 - The file exists and cannot be looked at (a directory the runner's
   account may not enter, a link that leads nowhere useful), or the list of
   locks cannot be read: busy, with the reason, since the runner cannot
