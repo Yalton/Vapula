@@ -85,7 +85,7 @@ vapula run [options] -- COMMAND [ARGS...]
   --requires LABEL[,LABEL]   host labels needed (overrides the repository file)
   --cpus N                   cores to request (default: from the repository file, else 4)
   --timeout SECONDS          wall-clock cap (default 3600)
-  --wait SECONDS             how long to queue for a host (default 120)
+  --wait SECONDS             how long to queue for a host (default 120, at most 14400)
   --host NAME                pin to one host (for debugging)
   --clean                    ignore and replace any kept build directory for this tree
   --detach                   print the run id and return; do not stream
@@ -102,6 +102,23 @@ Behaviour:
 - Exits with the command's exit status.
 - Interrupting it (Ctrl-C, or the caller's own timeout killing it) cancels
   the run and removes the container, unless `--detach` was given.
+- `--wait` may be up to 14400 seconds (four hours); a larger figure is held
+  to that, with a note. The router holds one request for at most 600
+  seconds, so the client keeps one deadline and asks again in spans of at
+  most 600 seconds (the last one is what is left) until a host takes the
+  run or the deadline has passed; only then does it exit 75, with `no host
+  free within N seconds` naming the whole wait. Every other refusal ends
+  the wait at once, as before. Each span is a new queued run that the
+  router ends itself when the span is over, so between spans nothing is
+  queued, and a run that waits longer than one span gives up its place in
+  the arrival order every ten minutes: runs that asked later can be placed
+  before it. While it waits the client says so on standard error: `waiting
+  for a free host, up to N seconds` once, then at most one line a minute,
+  `still no free host after S of N seconds (HOST: why it is passed over;
+  ...)`, the reasons being those `--dry-run` prints, read from the pool
+  listing when the client asks again. Interrupting the wait hangs up on
+  the router, which cancels the queued run when it notices; nothing is
+  left queued.
 
 ### Exit codes that mean "not your command"
 
@@ -260,7 +277,12 @@ none of them touches a run that is already there:
   the runner in the seconds between the lock being taken and the next
   heartbeat is refused at the data port (503, `"reason": "host busy"`);
   the runner heartbeats at once, and `vapula run` gives the run back and
-  asks the router for a host again, at most three times within `--wait`.
+  asks the router for a host again: after the pause the runner names (at
+  most 10 seconds) the first three times, every 30 seconds after that,
+  until `--wait` is over. The number of such answers does not end the
+  wait, which may be hours long. A host that stays full until the run's
+  ticket is over (five minutes) is given back and asked about again in
+  the same way.
   This is what keeps runs off a host while sundering's timing benchmarks
   hold `~/sundering-eval/lock` there: on 2026-11-14 the first pool runs
   took four cores of two hosts in the middle of them.
@@ -632,7 +654,8 @@ often workers offload on their own before building a gate for them.
 - **Timeout**: the runner stops the container, the client exits 124 with a
   one-line reason, matching `timeout(1)`.
 - **Queue**: a queued request holds no resources; when `--wait` expires the
-  client exits 75.
+  client exits 75. A `--wait` above 600 seconds is several queued requests
+  one after the other (see the client's behaviour above).
 
 ## Build order
 

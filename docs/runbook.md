@@ -1155,7 +1155,10 @@ seconds and takes off what its own runs used, so a pool run does not make
 its host look busy. When no host has the room, runs wait up to their
 `--wait`; `vapula run --host NAME` waits too, and is not started on top of
 the other work (ask for fewer `--cpus` to get onto a host that is in
-use). To see why a host is passed over:
+use). Other work often holds a host for an hour or two: `--wait` takes up
+to 14400 seconds (four hours; the default is 120), and a run that waits
+says about once a minute how long it has waited and why each host is
+passed over. To see why a host is passed over:
 
 ```sh
 python3 -m vapula.compute_admin list            # IDLE: idle cores of all the host has; WHY: cores in use by other work
