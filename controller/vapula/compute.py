@@ -36,7 +36,7 @@ from urllib.parse import urlsplit
 # runner package where it runs; run_ticket.py is a copy of runner/vapula_runner/ticket.py, and
 # tests/test_compute_router.py fails unless the two files are the same bytes.
 from vapula import run_ticket as ticket
-from vapula.config import ApiClient, ComputeRunner
+from vapula.config import COMPUTE_HIGH_PRESSURE, ApiClient, ComputeRunner
 from vapula.http_errors import BadInput
 from vapula.store import COMPUTE_ATTEMPT_SECONDS as ATTEMPT_WINDOW_SECONDS
 from vapula.store import ComputeLimit
@@ -95,11 +95,15 @@ _RUN_ID = re.compile(RUN_ID)
 _DISK_KEYS = ("warm_bytes", "cache_bytes")
 MAX_SLOTS = 64                  # warm slots one heartbeat may list (runner/vapula_runner/warm.py, MAX_REPORTED)
 _SLOT_KEY = re.compile(r"[0-9a-f]{32}")         # ticket.slot_key
-# The CPU pressure (percent of the last ten seconds in which some task waited for a CPU) above
-# which a host is not preferred for the warm slot it holds: the build would start warm and then
-# wait for a CPU. A guess, not measured on any pool host; vap-oq6f.32 is to decide a threshold
-# from measurements and should then use this same constant.
-HIGH_PRESSURE = 20.0
+# The CPU pressure above which a host is given no run, unless config.json sets another
+# (compute.high_pressure, or high_pressure in one runner's entry). What is measured: the "some
+# avg10" line of the host's /proc/pressure/cpu, the percent of the last ten seconds in which at
+# least one task waited for a CPU. It is a share of time from 0 to 100, not a load figure that
+# grows with the number of tasks, so it is compared as it is on hosts of any size and is not
+# divided by the host's cores. The default is the guess the warm-slot rule used before
+# vap-oq6f.32; no pool host has been measured.
+HIGH_PRESSURE = COMPUTE_HIGH_PRESSURE
+MAX_BUSY_REASON = 200           # of a runner's one line on why its host is busy elsewhere
 # A size as the runner reads a request's memory (runner/vapula_runner/server.py, _SIZE).
 _SIZE = re.compile(r"([1-9][0-9]*)([bkmg]?)")
 _UNITS = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
@@ -152,6 +156,18 @@ def _line(value, field, limit):
     if not isinstance(value, str) or len(value) > limit or not value.isprintable():
         raise BadInput(field, f"{field} must be a printable string of at most {limit} characters")
     return value
+
+
+def _busy(body):
+    """(busy, reason) as a runner's registration or heartbeat says them: whether its host is busy
+    with work Vapula did not start, and its one line on why. (None, "") from a runner that does
+    not say (one from before vap-oq6f.54), which the router reads as not busy. The reason is the
+    runner's own words about its own host, shown with the pool and used for nothing."""
+    busy = body.get("busy")
+    if busy is not None and not isinstance(busy, bool):
+        raise BadInput("busy", "busy must be true or false")
+    reason = _line(body.get("busy_reason", ""), "busy_reason", MAX_BUSY_REASON)
+    return busy, reason if busy else ""
 
 
 def data_url(value):
@@ -215,8 +231,11 @@ def takes(host, *, cores, labels=(), pinned="", cpus=None, memory=None):
 
 
 def live(host, now):
-    """Whether *host* is one a run can be given now: enabled and heard from lately."""
-    return host["enabled"] and now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS
+    """Whether *host* is one a run can be given now: enabled by the owner, heard from lately, and
+    not busy with other work by its runner's own word. A row without that word (a runner from
+    before it, vap-oq6f.54) is not busy."""
+    return bool(host["enabled"] and now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS
+                and not host.get("busy"))
 
 
 def holds(host, key, busy=()):
@@ -227,14 +246,14 @@ def holds(host, key, busy=()):
         slot["key"] == key and slot["free"] for slot in host.get("slots") or ())
 
 
-def calm(host):
-    """Whether *host*'s CPU pressure is not high. A host that reports none (a kernel without
-    pressure information) is not known to be busy, and counts as calm."""
-    return host["pressure"] is None or host["pressure"] <= HIGH_PRESSURE
+def calm(host, high=HIGH_PRESSURE):
+    """Whether *host*'s CPU pressure is not above *high*. A host that reports none (a kernel
+    without pressure information) is not known to be busy, and counts as calm."""
+    return host["pressure"] is None or host["pressure"] <= high
 
 
 def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, memory=None, slots=None,
-                exclusive=False, running=None, locked=(), key="", busy=None):
+                exclusive=False, running=None, locked=(), key="", busy=None, high=HIGH_PRESSURE, highs=None):
     """The host for a run of *cores* cores needing *labels*, or None (spec, "Choosing a host").
 
     *hosts* are compute_hosts rows, *free* maps a host's name to its free cores (cores minus
@@ -242,12 +261,20 @@ def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, mem
     runner's max_runs minus its running runs; a host not in it has no such limit). *exclusive*
     says the run takes its whole host (it requires an exclusive label), *running* maps a host's
     name to the runs it holds and *locked* names the hosts holding an exclusive run. In order:
-    keep hosts that are enabled, heartbeated within HEARTBEAT_FRESH_SECONDS and could take the
-    run at all (`takes`: labels, the pin, and the runner's limits for one run); drop those with
-    fewer free cores than asked or no run slot left; drop those holding an exclusive run, and
-    for an exclusive run those holding any run; prefer a host that holds the run's warm slot
-    free, unless its CPU pressure is high; then take the lowest CPU pressure (a host that has
-    reported none yet ranks last); break ties by most free cores, then by name.
+    keep hosts that are enabled, heartbeated within HEARTBEAT_FRESH_SECONDS, do not say they
+    are busy with other work, and could take the run at all (`takes`: labels, the pin, and the
+    runner's limits for one run); drop those with fewer free cores than asked or no run slot
+    left; drop those holding an exclusive run, and for an exclusive run those holding any run;
+    drop those whose CPU pressure is above the threshold (*high*, or the host's own in *highs*,
+    which maps a name to one), unless the run is pinned; prefer a host that holds the run's warm
+    slot free; then take the lowest CPU pressure (a host that has reported none yet ranks last);
+    break ties by most free cores, then by name.
+
+    A host above the threshold is dropped, not ranked last (vap-oq6f.32): when no host is below
+    it the answer is None and the run waits, as it does for a full pool, and is not started on a
+    host that is already short of CPU. A pinned run is the exception: its client named the host,
+    which is how a loaded host is looked into, so the threshold does not keep it out. Being
+    disabled or busy with other work does: those are the owner's and the host's own word.
 
     *key* is the key of the warm slot of the run's tree ("" for a run without `warm`) and *busy*
     maps a host's name to the slot keys its running runs use. The slot is a preference among the
@@ -259,7 +286,7 @@ def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, mem
     could take the run did register it: the run waits for that one, as for any busy host. When
     no such host did, the run is placed as any other and that runner refuses it.
     """
-    slots, running, busy = slots or {}, running or {}, busy or {}
+    slots, running, busy, highs = slots or {}, running or {}, busy or {}, highs or {}
     able = [host for host in hosts
             if live(host, now)
             and takes(host, cores=cores, labels=labels, pinned=pinned, cpus=cpus, memory=memory)]
@@ -267,10 +294,11 @@ def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, mem
         able = [host for host in able if host.get("warm_slots")]
     fit = [host for host in able
            if free.get(host["name"], 0) >= cores and slots.get(host["name"], 1) >= 1
-           and host["name"] not in locked and not (exclusive and running.get(host["name"], 0))]
+           and host["name"] not in locked and not (exclusive and running.get(host["name"], 0))
+           and (pinned or calm(host, highs.get(host["name"], high)))]
     if not fit:
         return None
-    return min(fit, key=lambda host: (not (calm(host) and holds(host, key, busy.get(host["name"], ()))),
+    return min(fit, key=lambda host: (not holds(host, key, busy.get(host["name"], ())),
                                       math.inf if host["pressure"] is None else host["pressure"],
                                       -free[host["name"]], host["name"]))
 
@@ -338,6 +366,13 @@ class Router:
         exclusive applies to the runs already there, and one no longer exclusive frees its host."""
         return bool(set(labels) & set(self.config().compute.exclusive_labels))
 
+    def _highs(self):
+        """(the pool's CPU pressure threshold, {host name: its own}) from the configuration as it
+        is now: compute.high_pressure, and high_pressure of the runners that set one."""
+        settings = self.config().compute
+        return settings.high_pressure, {runner.name: runner.high_pressure for runner in settings.runners
+                                        if runner.high_pressure is not None}
+
     def _capacity(self, hosts):
         """What each of *hosts* has left: ({name: free cores}, {name: free run slots}, {name: runs},
         {names of hosts holding an exclusive run}, {name: the warm slot keys its runs use}).
@@ -366,6 +401,7 @@ class Router:
         now, known = self.clock(), self._signable()
         hosts = self.store.compute_hosts()
         free, _, running, locked, busy = self._capacity(hosts)
+        high, highs = self._highs()
         return {"hosts": [{"name": host["name"], "labels": host["labels"], "cores": host["cores"],
                            "free_cores": max(free[host["name"]], 0), "memory_mb": host["memory_mb"],
                            "pressure": host["pressure"], "running": running[host["name"]],
@@ -373,13 +409,20 @@ class Router:
                            "max_runs": host["max_runs"], "max_run_cpus": host["max_run_cpus"],
                            "max_run_memory_bytes": host["max_run_memory_bytes"],
                            "enabled": host["enabled"] and host["name"] in known,
+                           # Why it is not given runs now, when it is not: the owner's words for
+                           # disabling it, its runner's for being busy with other work, and
+                           # whether its CPU pressure is above its threshold.
+                           "disabled_reason": host["disabled_reason"],
+                           "busy": host["busy"], "busy_reason": host["busy_reason"],
+                           "high_pressure": highs.get(host["name"], high),
+                           "over_pressure": not calm(host, highs.get(host["name"], high)),
                            "live": now - host["last_heartbeat_at"] <= HEARTBEAT_FRESH_SECONDS,
                            "runner_version": host["runner_version"], "disk": host["disk"],
                            "warm_slots": host["warm_slots"],
                            **({"slot": holds(host, key, busy.get(host["name"], ()))} if key else {})}
                           for host in hosts],
                 "exclusive_labels": list(self.config().compute.exclusive_labels),
-                "high_pressure": HIGH_PRESSURE,
+                "high_pressure": high,
                 "queue": len(self.store.compute_runs(states=("queued",), limit=EVERY_RUN))}
 
     def _place(self, run):
@@ -397,6 +440,7 @@ class Router:
         now, known = self.clock(), self._signable()
         hosts = [host for host in self.store.compute_hosts() if host["name"] in known]
         free, slots, running, locked, busy = self._capacity(hosts)
+        high, highs = self._highs()
         held = set()    # hosts kept for an earlier exclusive run that waits for one to empty
         empty = {host["name"] for host in hosts if not running[host["name"]]}   # before anything on paper
 
@@ -406,7 +450,7 @@ class Router:
                                pinned=wanted["pinned_host"], now=now, cpus=wanted["cpus"],
                                memory=wanted["memory_bytes"], slots=slots,
                                exclusive=self._exclusive(wanted["labels"]), running=running, locked=locked,
-                               key=wanted["warm_key"], busy=busy)
+                               key=wanted["warm_key"], busy=busy, high=high, highs=highs)
 
         for other in reversed(self.store.compute_runs(states=("queued",), limit=EVERY_RUN)):
             if other["id"] == run["id"]:
@@ -435,10 +479,11 @@ class Router:
         """Why no host could ever take such a run, or "" when one could.
 
         Judged against the hosts that are registered, enabled and in compute.runners at this
-        moment, whether or not they are heard from or busy: those are the hosts a run can wait
-        for. A host that registers, is enabled or is given more room later is not waited for; the
-        client asks again. Whether the run is exclusive changes nothing here: a host that is busy
-        now can be empty later, so an exclusive run waits for it like any other.
+        moment, whether or not they are heard from, full, busy with other work or short of CPU:
+        those are the hosts a run can wait for. A host that registers, is enabled or is given more
+        room later is not waited for; the client asks again. Whether the run is exclusive changes
+        nothing here: a host that is busy now can be empty later, so an exclusive run waits for it
+        like any other.
         """
         known = self._signable()
         hosts = [host for host in self.store.compute_hosts() if host["enabled"] and host["name"] in known]
@@ -459,7 +504,8 @@ class Router:
     # -- runner side
     def register(self, runner, payload):
         body = _object(payload, "body", ("name", "labels", "cores", "memory_mb", "version", "data_url",
-                                         "max_runs", "max_run_cpus", "max_run_memory_bytes", "warm_slots"),
+                                         "max_runs", "max_run_cpus", "max_run_memory_bytes", "warm_slots",
+                                         "busy", "busy_reason"),
                        ("labels", "cores", "memory_mb", "version", "data_url"))
         if body.get("name", runner.name) != runner.name:
             raise Refused(403, "a runner registers only the host its token was minted for")
@@ -480,6 +526,7 @@ class Router:
             if not isinstance(body["warm_slots"], bool):
                 raise BadInput("warm_slots", "warm_slots must be true or false")
             facts["warm_slots"] = body["warm_slots"]
+        facts["busy"], facts["busy_reason"] = _busy(body)
         with self._lock:
             self.store.compute_register_host(runner.name, clock=self.clock, **facts)
             host = self.store.compute_host(runner.name)
@@ -488,8 +535,9 @@ class Router:
                 "heartbeat_seconds": HEARTBEAT_FRESH_SECONDS // 3}
 
     def heartbeat(self, runner, payload):
-        body = _object(payload, "body", ("pressure", "running_runs", "disk", "slots"),
+        body = _object(payload, "body", ("pressure", "running_runs", "disk", "slots", "busy", "busy_reason"),
                        ("pressure", "running_runs"))
+        busy, busy_reason = _busy(body)
         pressure = None if body["pressure"] is None else _number(body["pressure"], "pressure", 0, 1000)
         listed = body["running_runs"]
         if (not isinstance(listed, list) or len(listed) > MAX_RUNNING_RUNS
@@ -517,7 +565,8 @@ class Router:
         listed, stop, ended = set(listed), [], False
         with self._lock:
             if not self.store.compute_heartbeat(runner.name, pressure=pressure, running_runs=sorted(listed),
-                                                disk=disk, slots=slots, clock=self.clock):
+                                                disk=disk, slots=slots, busy=busy, busy_reason=busy_reason,
+                                                clock=self.clock):
                 raise Refused(409, "this host is not registered; register first")
             now = self.clock()
             mine = [run for run in self.store.compute_runs(states=("running",), limit=EVERY_RUN)

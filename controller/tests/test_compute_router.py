@@ -316,6 +316,8 @@ class RegistrationTests(RouterCase):
                     {**good, "max_run_cpus": 0}, {**good, "max_run_cpus": "4"}, {**good, "max_run_cpus": float("inf")},
                     {**good, "max_run_memory_bytes": 0}, {**good, "max_run_memory_bytes": "8g"},
                     {**good, "warm_slots": 1}, {**good, "warm_slots": "yes"},
+                    {**good, "busy": 1}, {**good, "busy": "yes"}, {**good, "busy": True, "busy_reason": 7},
+                    {**good, "busy": True, "busy_reason": "x" * 201}, {**good, "busy": True, "busy_reason": "a\nb"},
                     {key: value for key, value in good.items() if key != "cores"}):
             with self.subTest(bad=bad):
                 self.assertEqual(self.call("POST", "/hosts/register", bad, token=MLBOX_TOKEN)[0], 400)
@@ -339,6 +341,11 @@ class RegistrationTests(RouterCase):
                     {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 32}]},
                     {"pressure": 0, "running_runs": [], "slots": [{"key": "0" * 32, "free": True, "host": "mediahost"}]},
                     {"pressure": 0, "running_runs": [], "slots": ["0" * 32]},
+                    {"pressure": 0, "running_runs": [], "busy": 1},
+                    {"pressure": 0, "running_runs": [], "busy": "no"},
+                    {"pressure": 0, "running_runs": [], "busy": True, "busy_reason": ["lock"]},
+                    {"pressure": 0, "running_runs": [], "busy": True, "busy_reason": "x" * 201},
+                    {"pressure": 0, "running_runs": [], "busy": True, "busy_reason": "a\tb"},
                     {"pressure": 0, "running_runs": [], "extra": 1}):
             with self.subTest(bad=bad):
                 raw = json.dumps(bad).encode()
@@ -424,7 +431,7 @@ class HostChoiceTests(RouterCase):
         self.register(labels=["python"])
         self.register(MEDIABOX_TOKEN, labels=["python", "dotnet8"])
         self.beat(pressure=0.0)
-        self.beat(MEDIABOX_TOKEN, pressure=90.0)
+        self.beat(MEDIABOX_TOKEN, pressure=19.0)
         self.assertEqual(self.start(requires=["dotnet8"])["host"], "mediahost")
         self.assertEqual(self.start(host="mediahost")["host"], "mediahost")
         self.assertEqual(self.submit(requires=["gpu"])[0], 503)
@@ -438,9 +445,9 @@ class HostChoiceTests(RouterCase):
         self.register()
         self.register(MEDIABOX_TOKEN)
         self.beat(pressure=0.0)
-        self.beat(MEDIABOX_TOKEN, pressure=40.0)
+        self.beat(MEDIABOX_TOKEN, pressure=15.0)
         self.clock.at += 16
-        self.beat(MEDIABOX_TOKEN, pressure=40.0)
+        self.beat(MEDIABOX_TOKEN, pressure=15.0)
         pool = {host["name"]: host["live"] for host in self.call("GET", "/pool")[1]["hosts"]}
         self.assertEqual(pool, {"mediahost": True, "mlbox": False})
         self.assertEqual(self.start()["host"], "mediahost")  # mlbox is idle but silent for 16 s
@@ -451,7 +458,7 @@ class HostChoiceTests(RouterCase):
         self.register()
         self.register(MEDIABOX_TOKEN)
         self.beat(pressure=0.0)
-        self.beat(MEDIABOX_TOKEN, pressure=40.0)
+        self.beat(MEDIABOX_TOKEN, pressure=15.0)
         self.app.cfg = dataclasses.replace(
             self.cfg, compute=ComputeConfig(True, self.cfg.compute.runners[1:], (IMAGE,)))
         self.assertEqual(self.start()["host"], "mediahost")
@@ -504,7 +511,7 @@ class RunnerLimitTests(RouterCase):
                            rows[name]["max_run_memory_bytes"]) for name in ("mlbox", "mediahost")],
                          [(16, 1, 4.0, 8 << 30), (16, None, None, None)])
         self.beat(pressure=0.0)
-        self.beat(MEDIABOX_TOKEN, pressure=50.0)
+        self.beat(MEDIABOX_TOKEN, pressure=15.0)
         self.app.cfg = self.cfg = self.make_config(max_compute_runs=10)
         self.assertEqual(self.start()["host"], "mlbox")
         # The older runner is held to its cores alone: four runs of four cores, then none.
@@ -521,7 +528,7 @@ class RunnerLimitTests(RouterCase):
         self.register(**self.LIMITS)
         self.register(MEDIABOX_TOKEN, **self.LIMITS)
         self.beat(pressure=0.0)
-        self.beat(MEDIABOX_TOKEN, pressure=50.0)
+        self.beat(MEDIABOX_TOKEN, pressure=15.0)
         request = self.request(cpus=1)
         first = self.start(request=request)
         self.assertEqual(first["host"], "mlbox")
@@ -554,7 +561,7 @@ class RunnerLimitTests(RouterCase):
         self.register(max_runs=4, max_run_cpus=2, max_run_memory_bytes=4 << 30)
         self.register(MEDIABOX_TOKEN, max_runs=4, max_run_cpus=8, max_run_memory_bytes=16 << 30)
         self.beat(pressure=0.0)
-        self.beat(MEDIABOX_TOKEN, pressure=50.0)
+        self.beat(MEDIABOX_TOKEN, pressure=15.0)
         self.app.cfg = self.cfg = self.make_config(max_compute_runs=10)
         for request, host in ((self.request(cpus=2), "mlbox"), (self.request(cpus=2.5), "mediahost"),
                               (self.request(cpus=1, memory="4g"), "mlbox"),
@@ -706,12 +713,10 @@ class WarmChoiceTests(RouterCase):
         limit = compute.HIGH_PRESSURE
         self.assertEqual(self.choose([self.host("a", pressure=limit - 1), self.host("b", held=True, pressure=limit)]),
                          "b")
-        self.assertEqual(self.choose([self.host("a", pressure=limit + 1),
-                                      self.host("b", held=True, pressure=limit + 0.5)]), "b")   # by pressure alone
-        self.assertEqual(self.choose([self.host("a", pressure=50.0), self.host("b", held=True, pressure=limit + 1)]),
-                         "b")
-        self.assertEqual(self.choose([self.host("a", pressure=limit + 0.5),
-                                      self.host("b", held=True, pressure=limit + 1)]), "a")
+        # Above the threshold the host is not chosen at all (vap-oq6f.32), slot or no slot.
+        self.assertEqual(self.choose([self.host("a", pressure=limit - 1),
+                                      self.host("b", held=True, pressure=limit + 0.5)]), "a")
+        self.assertIsNone(self.choose([self.host("a", pressure=50.0), self.host("b", held=True, pressure=limit + 1)]))
         # A host whose kernel reports no pressure is not known to be busy: its slot still counts.
         self.assertEqual(self.choose([self.host("a", pressure=0.0), self.host("b", held=True, pressure=None)]), "b")
 
@@ -1265,7 +1270,7 @@ class ExclusiveTests(RouterCase):
 
     def test_an_exclusive_run_goes_past_a_busy_host_to_an_empty_one(self):
         self.register(MEDIABOX_TOKEN, labels=["gpu"], cores=8)
-        self.beat(MEDIABOX_TOKEN, pressure=50.0)                               # the worse host by every other rule
+        self.beat(MEDIABOX_TOKEN, pressure=15.0)                               # the worse host by every other rule
         self.beat()
         self.assertEqual(self.start(request=self.request(cpus=1))["host"], "mlbox")     # mlbox has one run
         self.assertEqual(self.start(requires=["gpu"])["host"], "mediahost")
@@ -1678,15 +1683,17 @@ class ClientRunTests(RouterCase):
         self.store.compute_create_run("other", ["x"], cores=64, queue_until=self.clock() + 60, clock=self.clock)
         status, pool = self.call("GET", "/pool")
         self.assertEqual(status, 200)
+        not_now = {"disabled_reason": "", "busy": False, "busy_reason": "", "high_pressure": compute.HIGH_PRESSURE,
+                   "over_pressure": False}
         self.assertEqual(pool, {"queue": 1, "exclusive_labels": [], "high_pressure": compute.HIGH_PRESSURE, "hosts": [
             {"name": "mediahost", "labels": ["dotnet8"], "cores": 8, "free_cores": 8, "memory_mb": 64000,
              "pressure": None, "running": 0, "exclusive": False, "max_runs": 2, "max_run_cpus": 4.0,
              "max_run_memory_bytes": 8 << 30, "enabled": True, "live": True, "runner_version": "0.1", "disk": {},
-             "warm_slots": False},
+             "warm_slots": False, **not_now},
             {"name": "mlbox", "labels": ["python"], "cores": 16, "free_cores": 12, "memory_mb": 64000,
              "pressure": 2.5, "running": 1, "exclusive": False, "max_runs": None, "max_run_cpus": None,
              "max_run_memory_bytes": None, "enabled": True, "live": True, "runner_version": "0.1",
-             "disk": {"warm_bytes": 5, "cache_bytes": 6}, "warm_slots": False}]})
+             "disk": {"warm_bytes": 5, "cache_bytes": 6}, "warm_slots": False, **not_now}]})
         self.assertNotIn(theirs, json.dumps(pool))
 
 
@@ -1818,6 +1825,251 @@ class ServedTests(RouterCase):
         answer = json.loads(response.read())
         self.assertEqual(response.status, 201)
         runner_ticket.verify(MLBOX_SECRET, answer["ticket"], answer["run"]["id"], now=self.clock())
+
+
+class NotNowTests(RouterCase):
+    """A host that says it is busy with other work, or that the owner disabled, is sent no run
+    (vap-oq6f.54, vap-oq6f.31). A busy host is waited for; a disabled one is not."""
+    LOCK = "another process holds the lock file /home/bench/sundering-eval/lock"
+
+    def host(self, name, **facts):
+        return {"name": name, "enabled": True, "last_heartbeat_at": self.clock(), "labels": ["python"],
+                "cores": 16, "pressure": 1.0, **facts}
+
+    def choose(self, hosts, **more):
+        free = {host["name"]: host["cores"] for host in hosts}
+        chosen = compute.choose_host(hosts, free, now=self.clock(), **{"cores": 4, **more})
+        return chosen and chosen["name"]
+
+    def pool(self):
+        return {host["name"]: host for host in self.call("GET", "/pool")[1]["hosts"]}
+
+    def two(self):
+        self.register(cores=8)
+        self.register(MEDIABOX_TOKEN, cores=8)
+        self.beat(pressure=0.0)
+        self.beat(MEDIABOX_TOKEN, pressure=5.0)
+
+    def test_the_rule_on_the_pure_function(self):
+        hosts = [self.host("a", pressure=0.0, busy=True, busy_reason=self.LOCK), self.host("b", pressure=9.0)]
+        self.assertEqual(self.choose(hosts), "b")
+        self.assertIsNone(self.choose(hosts[:1]))
+        self.assertIsNone(self.choose(hosts, pinned="a"))          # a pin does not override the host's own word
+        # A runner from before the key says nothing: its row has no such value, or none at all.
+        self.assertEqual(self.choose([self.host("a", pressure=0.0, busy=False), self.host("b")]), "a")
+        self.assertEqual(self.choose([self.host("a", pressure=0.0, busy=None), self.host("b")]), "a")
+        self.assertEqual(self.choose([self.host("a", pressure=0.0), self.host("b")]), "a")
+
+    def test_a_busy_host_is_sent_no_run_and_the_pool_says_why(self):
+        self.two()
+        self.beat(pressure=0.0, busy=True, busy_reason=self.LOCK)
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["busy"], host["busy_reason"]), (True, self.LOCK))
+        for _ in range(2):
+            self.assertEqual(self.start()["host"], "mediahost")      # mlbox has the lower pressure, and is busy
+        pool = self.pool()
+        self.assertEqual((pool["mlbox"]["busy"], pool["mlbox"]["busy_reason"], pool["mlbox"]["enabled"],
+                          pool["mlbox"]["live"]), (True, self.LOCK, True, True))
+        self.assertEqual((pool["mediahost"]["busy"], pool["mediahost"]["busy_reason"]), (False, ""))
+        # Not "no host can take the run": the host is only busy now, so the run waits its wait out.
+        status, answer = self.submit(wait=3)
+        self.assertEqual((status, answer["reason"], self.pauses), (503, "no host free", [1.0] * 3))
+        self.beat(pressure=0.0, busy=False, busy_reason="")
+        self.assertEqual(self.start()["host"], "mlbox")
+        self.assertEqual((self.pool()["mlbox"]["busy"], self.pool()["mlbox"]["busy_reason"]), (False, ""))
+
+    def test_a_run_waits_for_the_only_host_while_it_is_busy_and_starts_when_it_is_not(self):
+        self.register(cores=8, busy=True, busy_reason=self.LOCK)     # said at registration too
+        self.assertTrue(self.store.compute_host("mlbox")["busy"])
+        beats = [lambda: self.beat(busy=True, busy_reason=self.LOCK)] * 2 + [lambda: self.beat(busy=False)]
+        self.while_queued = lambda: beats.pop(0)() if beats else self.beat(busy=False)
+        status, answer = self.submit(wait=30)
+        self.assertEqual((status, answer["host"], self.pauses), (201, "mlbox", [1.0] * 3))
+
+    def test_a_pinned_run_obeys_a_busy_host_and_a_disabled_one(self):
+        self.two()
+        self.beat(busy=True, busy_reason=self.LOCK)
+        status, answer = self.submit(host="mlbox", wait=2)
+        self.assertEqual((status, answer["reason"], self.pauses), (503, "no host free", [1.0] * 2))
+        self.beat(busy=False)
+        self.store.compute_set_host_enabled("mlbox", False, "kept for the benchmark week")
+        status, answer = self.submit(host="mlbox", wait=30)
+        self.assertEqual((status, answer["reason"]), (503, "no host can take the run"))
+        self.assertIn("mlbox is not an enabled pool host", answer["error"])
+        self.assertEqual(self.pauses, [1.0] * 2)                    # answered at once: nothing to wait for
+
+    def test_a_runner_that_does_not_say_is_not_busy_and_one_that_stops_saying_is_not_either(self):
+        self.register()
+        self.beat()
+        host = self.store.compute_host("mlbox")
+        self.assertEqual((host["busy"], host["busy_reason"]), (False, ""))
+        self.assertEqual(self.pool()["mlbox"]["busy"], False)
+        self.assertEqual(self.start()["host"], "mlbox")
+        self.beat(busy=True, busy_reason=self.LOCK)
+        # The runner is replaced by an older one, whose heartbeats and registration have no such key.
+        self.beat()
+        self.assertEqual((self.store.compute_host("mlbox")["busy"], self.store.compute_host("mlbox")["busy_reason"]),
+                         (False, ""))
+        self.beat(busy=True, busy_reason=self.LOCK)
+        self.register()
+        self.assertFalse(self.store.compute_host("mlbox")["busy"])
+        self.assertEqual(self.start()["host"], "mlbox")
+
+    def test_a_reason_without_busy_is_not_kept(self):
+        self.register()
+        self.beat(busy=False, busy_reason="stale words")
+        self.assertEqual(self.store.compute_host("mlbox")["busy_reason"], "")
+        self.beat(busy=True)                                        # busy, and no reason given
+        self.assertEqual((self.store.compute_host("mlbox")["busy"], self.store.compute_host("mlbox")["busy_reason"]),
+                         (True, ""))
+
+    def test_runs_already_on_a_host_that_becomes_busy_are_not_stopped(self):
+        self.two()
+        run_id = self.start(host="mlbox")["run"]["id"]
+        self.assertEqual(self.beat(running=[run_id], busy=True, busy_reason=self.LOCK), {"stop": []})
+        self.assertEqual(self.run_row(run_id)["state"], "running")
+        self.assertEqual(self.report(run_id)[1]["state"], "finished")
+
+    def test_the_owner_disables_a_host_and_enables_it_again(self):
+        self.two()
+        self.assertTrue(self.store.compute_set_host_enabled("mlbox", False, "benchmarks until Friday"))
+        pool = self.pool()
+        self.assertEqual((pool["mlbox"]["enabled"], pool["mlbox"]["disabled_reason"]),
+                         (False, "benchmarks until Friday"))
+        self.assertEqual((pool["mediahost"]["enabled"], pool["mediahost"]["disabled_reason"]), (True, ""))
+        self.assertEqual(self.start()["host"], "mediahost")
+        self.assertEqual(self.register()["enabled"], False)         # registering again does not undo it
+        self.beat(pressure=0.0)
+        self.assertEqual(self.start()["host"], "mediahost")
+        self.assertTrue(self.store.compute_set_host_enabled("mlbox", True))
+        self.assertEqual((self.pool()["mlbox"]["enabled"], self.pool()["mlbox"]["disabled_reason"]), (True, ""))
+        self.assertEqual(self.start()["host"], "mlbox")
+
+    def test_a_waiting_exclusive_run_does_not_hold_back_a_busy_host(self):
+        self.app.cfg = dataclasses.replace(self.cfg, compute=dataclasses.replace(
+            self.cfg.compute, exclusive_labels=("python",)))
+        self.two()
+        self.beat(busy=True, busy_reason=self.LOCK)
+        holder = self.start(request=self.request(cpus=1))["run"]["id"]      # on mediahost, without the label
+        self.assertEqual(self.run_row(holder)["host"], "mediahost")
+        # An exclusive run waits for mediahost to empty; it must not "hold back" mlbox, which no
+        # run can use anyway, and leave mediahost open to the runs behind it.
+        waiting = self.store.compute_create_run("other", ["x"], cores=4, labels=["python"],
+                                                queue_until=self.clock() + 60, clock=self.clock)
+        self.assertEqual(self.submit(request=self.request(cpus=1))[0], 503)
+        self.assertEqual(self.run_row(waiting)["state"], "queued")
+
+
+class PressureTests(RouterCase):
+    """A host whose CPU pressure is above the threshold is not chosen (vap-oq6f.32): the run goes
+    to a host below it, or waits as for a full pool."""
+
+    def host(self, name, pressure, **facts):
+        return {"name": name, "enabled": True, "last_heartbeat_at": self.clock(), "labels": ["python"],
+                "cores": 16, "pressure": pressure, **facts}
+
+    def choose(self, hosts, **more):
+        free = {host["name"]: host["cores"] for host in hosts}
+        chosen = compute.choose_host(hosts, free, now=self.clock(), **{"cores": 4, **more})
+        return chosen and chosen["name"]
+
+    def with_compute(self, **changes):
+        self.app.cfg = dataclasses.replace(self.cfg, compute=dataclasses.replace(self.cfg.compute, **changes))
+
+    def test_the_default_threshold_is_twenty_percent(self):
+        self.assertEqual((compute.HIGH_PRESSURE, ComputeConfig().high_pressure), (20.0, 20.0))
+
+    def test_the_rule_on_the_pure_function(self):
+        self.assertEqual(self.choose([self.host("a", 20.5), self.host("b", 19.0)]), "b")
+        self.assertEqual(self.choose([self.host("a", 20.0), self.host("b", 20.1)]), "a")    # at it is not above it
+        self.assertIsNone(self.choose([self.host("a", 20.1), self.host("b", 99.0)]))        # all above: none
+        self.assertIsNone(self.choose([self.host("a", 20.1)]))
+        # A kernel that reports no pressure is not known to be busy.
+        self.assertEqual(self.choose([self.host("a", 30.0), self.host("b", None)]), "b")
+        # The threshold is the caller's, for the whole pool or for one host.
+        self.assertEqual(self.choose([self.host("a", 30.0), self.host("b", 45.0)], high=40.0), "a")
+        self.assertIsNone(self.choose([self.host("a", 30.0)], high=10.0))
+        self.assertEqual(self.choose([self.host("a", 30.0), self.host("b", 45.0)], highs={"b": 50.0}), "b")
+        self.assertEqual(self.choose([self.host("a", 5.0), self.host("b", 4.0)], highs={"b": 3.0}), "a")
+
+    def test_a_pinned_run_does_not_obey_the_threshold(self):
+        hosts = [self.host("a", 0.0), self.host("b", 90.0)]
+        self.assertEqual(self.choose(hosts, pinned="b"), "b")
+
+    def test_with_one_host_above_it_the_run_goes_to_the_other(self):
+        self.register(cores=8)
+        self.register(MEDIABOX_TOKEN, cores=8)
+        self.beat(pressure=20.5)
+        self.beat(MEDIABOX_TOKEN, pressure=19.5)
+        self.assertEqual([self.start()["host"] for _ in range(2)], ["mediahost"] * 2)
+        # mediahost is full now. The run waits for it, and is not started on the loaded host.
+        status, answer = self.submit(wait=2)
+        self.assertEqual((status, answer["reason"], self.pauses), (503, "no host free", [1.0] * 2))
+        pool = {host["name"]: host for host in self.call("GET", "/pool")[1]["hosts"]}
+        self.assertEqual((pool["mlbox"]["over_pressure"], pool["mediahost"]["over_pressure"]), (True, False))
+        self.assertEqual(self.start(host="mlbox")["host"], "mlbox")     # pinned: taken
+
+    def test_with_every_host_above_it_the_run_waits_as_for_a_full_pool(self):
+        self.register()
+        self.register(MEDIABOX_TOKEN)
+        self.beat(pressure=35.0)
+        self.beat(MEDIABOX_TOKEN, pressure=60.0)
+        self.while_queued = lambda: (self.beat(pressure=35.0), self.beat(MEDIABOX_TOKEN, pressure=60.0))
+        status, headers, payload = self.call("POST", "/runs", {"request": self.request(), "wait": 5}, raw=True)
+        answer = json.loads(payload)
+        self.assertEqual((status, answer["reason"], headers["Retry-After"], self.pauses),
+                         (503, "no host free", "30", [1.0] * 5))
+        self.assertEqual(self.run_row(answer["run"]["id"])["host"], "")
+        # Without a wait it is answered at once, and still as a busy pool, not as a run nobody takes.
+        status, answer = self.submit()
+        self.assertEqual((status, answer["reason"]), (503, "no host free"))
+
+    def test_a_waiting_run_starts_when_a_hosts_pressure_falls(self):
+        self.register()
+        beats = [lambda: self.beat(pressure=50.0)] * 3
+        self.beat(pressure=50.0)
+        self.while_queued = lambda: beats.pop(0)() if beats else self.beat(pressure=4.0)
+        status, answer = self.submit(wait=30)
+        self.assertEqual((status, answer["host"], self.pauses), (201, "mlbox", [1.0] * 4))
+
+    def test_the_threshold_is_a_controller_setting_and_one_host_may_have_its_own(self):
+        self.register()
+        self.register(MEDIABOX_TOKEN)
+        self.beat(pressure=30.0)
+        self.beat(MEDIABOX_TOKEN, pressure=33.0)
+        self.assertEqual(self.submit()[0], 503)
+        self.with_compute(high_pressure=32.0)
+        self.assertEqual(self.start()["host"], "mlbox")
+        runners = (self.cfg.compute.runners[0], dataclasses.replace(self.cfg.compute.runners[1], high_pressure=50.0))
+        self.with_compute(high_pressure=10.0, runners=runners)
+        self.assertEqual(self.start()["host"], "mediahost")
+        status, pool = self.call("GET", "/pool")
+        self.assertEqual(pool["high_pressure"], 10.0)
+        self.assertEqual({host["name"]: (host["high_pressure"], host["over_pressure"]) for host in pool["hosts"]},
+                         {"mlbox": (10.0, True), "mediahost": (50.0, False)})
+
+    def test_the_setting_is_read_from_the_configuration_file(self):
+        base = {"contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None,
+                              "modes": ["direct"]}], "password_scrypt": config.hash_password("pw")}
+        runner = {"name": "mlbox", "token_sha256": sha(MLBOX_TOKEN), "ticket_secret": MLBOX_SECRET}
+        path = Path(self.dir.name) / "config.json"
+
+        def load(compute_settings):
+            path.write_text(json.dumps({**base, "compute": compute_settings}))
+            return config.load(path).compute
+
+        self.assertEqual(load({}).high_pressure, 20.0)
+        self.assertEqual(load({"runners": [runner]}).runners[0].high_pressure, None)
+        found = load({"high_pressure": 35, "runners": [{**runner, "high_pressure": 12.5}]})
+        self.assertEqual((found.high_pressure, found.runners[0].high_pressure), (35.0, 12.5))
+        self.assertEqual(load({"high_pressure": 100}).high_pressure, 100.0)     # never above it: the rule is off
+        for bad in ({"high_pressure": -1}, {"high_pressure": 101}, {"high_pressure": "20"},
+                    {"high_pressure": True}, {"high_pressure": None}, {"high_pressure": float("nan")},
+                    {"runners": [{**runner, "high_pressure": -0.5}]}, {"runners": [{**runner, "high_pressure": 200}]},
+                    {"runners": [{**runner, "high_pressure": "low"}]}, {"runners": [{**runner, "high_pressure": False}]}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(config.ConfigError):
+                    load(bad)
 
 
 class DocsTests(unittest.TestCase):

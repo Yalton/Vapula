@@ -1156,6 +1156,113 @@ class RunTests(ClientCase):
         self.assertRegex(done.stderr.decode(), r"^vapula run: run r-[0-9a-f]{32} reached its time limit on testbox "
                                                r"and was stopped\n$")
 
+    def test_a_host_that_says_it_is_busy_with_other_work_is_given_up_and_vapula_is_asked_again(self):
+        """vap-oq6f.54: a runner whose host began other work after Vapula chose it refuses the run
+        with the word "host busy". Waiting there could take hours, so the run is given back and
+        Vapula, which the runner tells at once, is asked for a host again."""
+        runner = self.fake()
+        busy = answer_json(503, {"error": "this host is busy with other work and takes no new run now: "
+                                          "another process holds the lock file /home/b/sundering-eval/lock",
+                                 "reason": "host busy"}, [("Retry-After", "0.2")])
+        calls = []
+
+        def busy_once(handler, request):
+            calls.append(1)
+            (busy if len(calls) == 1 else stream(frame(b"O", b"ran\n"), exited(0)))(handler, request)
+
+        runner.script[("POST", "")] = busy_once
+        done = self.run_cli("--requires", "python", "--wait", "30", "--", "true")
+        self.assertEqual((done.returncode, done.stdout), (0, b"ran\n"), done.stderr)
+        self.assertEqual([request["name"] for request in runner.router.requests], ["create", "stop", "create"])
+        first, second = (request["run_id"] for request in runner.of("POST"))
+        self.assertNotEqual(first, second)                                  # a new run, with its own ticket
+        self.assertEqual(runner.router.of("stop")[0]["run_id"], first)      # the one given up frees its cores
+        self.assertEqual(runner.router.of("create")[0]["body"]["request"],
+                         runner.router.of("create")[1]["body"]["request"])
+        self.assertLessEqual(runner.router.of("create")[1]["body"]["wait"], 30)
+        self.assertIn(b"vapula run: testbox is busy with other work and took no run", done.stderr)
+        self.assertIn(b"/home/b/sundering-eval/lock", done.stderr)
+        self.check_nothing_secret(done.stderr)
+
+    def test_75_when_every_host_vapula_gives_says_it_is_busy(self):
+        runner = self.fake()
+        runner.script[("POST", "")] = answer_json(503, {"error": "this host is busy with other work",
+                                                        "reason": "host busy"}, [("Retry-After", "0.2")])
+        began = time.monotonic()
+        done = self.run_cli("--requires", "python", "--wait", "60", "--", "true")
+        self.assertEqual(done.returncode, 75, done.stderr)
+        self.assertIn(b"no host free", done.stderr.splitlines()[-1])
+        self.assertIn(b"busy with other work", done.stderr.splitlines()[-1])
+        self.assertLess(time.monotonic() - began, 30)     # a bounded number of asks, not the whole wait
+        names = [request["name"] for request in runner.router.requests]
+        self.assertEqual(names, ["create", "stop"] * 4)                     # the first host and three more
+        self.assertEqual(len({request["run_id"] for request in runner.of("POST")}), 4)
+        # And never past the wait.
+        runner.router.requests.clear()
+        done = self.run_cli("--requires", "python", "--wait", "0", "--", "true")
+        self.assertEqual(done.returncode, 75, done.stderr)
+        self.assertEqual([request["name"] for request in runner.router.requests], ["create", "stop"])
+
+    def test_asking_again_waits_out_a_limit_the_run_given_up_still_counts_towards(self):
+        """Vapula ends the run that was given up when the host next heartbeats; until then it is
+        one of the client's runs, and a client allowed one run at a time is told 429."""
+        runner = self.fake()
+        calls, asks = [], []
+
+        def busy_once(handler, request):
+            calls.append(1)
+            (answer_json(503, {"error": "busy", "reason": "host busy"}, [("Retry-After", "0.2")])
+             if len(calls) == 1 else stream(frame(b"O", b"ran\n"), exited(0)))(handler, request)
+
+        def create(handler, request):
+            asks.append(1)
+            if len(asks) == 2:
+                return answer_json(429, {"error": "this client is at its concurrent run limit", "limit": "concurrent"},
+                                   [("Retry-After", "60")])(handler, request)
+            return runner.router.answer_create(handler, request)
+
+        runner.script[("POST", "")] = busy_once
+        runner.router.script["create"] = create
+        done = self.run_cli("--requires", "python", "--wait", "30", "--", "true")
+        self.assertEqual((done.returncode, done.stdout), (0, b"ran\n"), done.stderr)
+        self.assertEqual([request["name"] for request in runner.router.requests],
+                         ["create", "stop", "create", "create"])
+        # A first request that is refused so is not repeated: that is the client's own limit.
+        asks[:] = [1]
+        done = self.run_cli("--requires", "python", "--wait", "30", "--", "true")
+        self.assertEqual(done.returncode, 75, done.stderr)
+
+    def test_dry_run_passes_over_a_host_that_is_busy_elsewhere_or_above_its_pressure_threshold(self):
+        runner = self.fake()
+        box = runner.router.hosts[0]
+        runner.router.pool_facts = {"high_pressure": 20.0}
+
+        def first_line(*arguments):
+            done = self.run_cli("--requires", "python", *arguments, "--dry-run", "--", "true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout.decode().splitlines()[0]
+
+        free = " (12 of 16 cores free)"
+        calm = {"busy": False, "busy_reason": "", "high_pressure": 20.0, "over_pressure": False}
+        runner.router.hosts = [{**box, **calm, "name": "locked", "pressure": 0.0, "busy": True,
+                                "busy_reason": "another process holds the lock file /x"},
+                               {**box, **calm, "name": "open", "pressure": 9.0}]
+        self.assertEqual(first_line(), "host: open" + free)
+        self.assertEqual(first_line("--host", "locked"), "host: none free now (0 queued)")   # a pin obeys it
+        runner.router.hosts = [{**box, **calm, "name": "loaded", "pressure": 25.0, "over_pressure": True},
+                               {**box, **calm, "name": "full", "pressure": 1.0, "free_cores": 0}]
+        self.assertEqual(first_line(), "host: none free now (0 queued)")    # not started on the loaded host
+        self.assertEqual(first_line("--host", "loaded"), "host: loaded" + free)     # a pin does not obey the threshold
+        # The threshold is Vapula's, per host: the client compares nothing itself.
+        runner.router.hosts = [{**box, **calm, "name": "big", "pressure": 25.0, "high_pressure": 40.0},
+                               {**box, **calm, "name": "small", "pressure": 6.0, "high_pressure": 5.0,
+                                "over_pressure": True}]
+        self.assertEqual(first_line(), "host: big" + free)
+        # An older Vapula says neither: every host is ranked, as it ranks them.
+        runner.router.hosts = [{**box, "name": "a", "pressure": 25.0}, {**box, "name": "b", "pressure": 30.0}]
+        self.assertEqual(first_line(), "host: a" + free)
+        self.assertEqual(runner.connections, 0)
+
     def test_dry_run_prints_the_host_vapula_would_choose_the_image_and_size_and_runs_nothing(self):
         runner = self.fake()
         self.write("untracked.txt", "x" * 5000)

@@ -2304,6 +2304,7 @@ class Store:
         row["disk"] = json.loads(row.pop("disk_json"))
         row["slots"] = json.loads(row.pop("slots_json"))
         row["warm_slots"] = bool(row["warm_slots"])
+        row["busy"] = bool(row["busy"])
         row["enabled"] = bool(row["enabled"])
         return row
 
@@ -2317,7 +2318,7 @@ class Store:
 
     def compute_register_host(self, name, *, labels, cores, memory_mb, runner_version, data_url,
                               max_runs=None, max_run_cpus=None, max_run_memory_bytes=None, warm_slots=None,
-                              clock=time.time):
+                              busy=None, busy_reason="", clock=time.time):
         """A runner announces its host: a new row, or its facts replaced. Registering counts as a
         heartbeat. The owner's enabled flag and the first registration time are kept.
 
@@ -2326,49 +2327,62 @@ class Store:
         None (a runner that does not say) is stored as no limit, also over an earlier value.
         *warm_slots*: whether the runner takes a request with `warm`; None (it does not say) is
         stored as not, also over an earlier value. The slots its heartbeats listed are forgotten:
-        a runner that registers has just started, or the controller had lost it."""
+        a runner that registers has just started, or the controller had lost it.
+        *busy*: whether the runner says the host is busy with other work, and *busy_reason* why;
+        None (it does not say) is stored as not busy, also over an earlier value."""
         self._compute_on()
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             at = clock()
             db.execute("INSERT INTO compute_hosts (name, labels_json, cores, memory_mb, runner_version, data_url, "
-                       "max_runs, max_run_cpus, max_run_memory_bytes, warm_slots, last_heartbeat_at, "
-                       "registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                       "max_runs, max_run_cpus, max_run_memory_bytes, warm_slots, busy, busy_reason, "
+                       "last_heartbeat_at, registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                        "ON CONFLICT (name) DO UPDATE SET labels_json = excluded.labels_json, "
                        "cores = excluded.cores, memory_mb = excluded.memory_mb, "
                        "runner_version = excluded.runner_version, data_url = excluded.data_url, "
                        "max_runs = excluded.max_runs, max_run_cpus = excluded.max_run_cpus, "
                        "max_run_memory_bytes = excluded.max_run_memory_bytes, "
                        "warm_slots = excluded.warm_slots, slots_json = '[]', "
+                       "busy = excluded.busy, busy_reason = excluded.busy_reason, "
                        "last_heartbeat_at = excluded.last_heartbeat_at",
                        (name, json.dumps(sorted(set(labels))), int(cores), int(memory_mb), runner_version,
                         data_url, None if max_runs is None else int(max_runs),
                         None if max_run_cpus is None else float(max_run_cpus),
                         None if max_run_memory_bytes is None else int(max_run_memory_bytes),
-                        1 if warm_slots else None, at, at))
+                        1 if warm_slots else None, None if busy is None else int(bool(busy)),
+                        busy_reason if busy else "", at, at))
 
-    def compute_heartbeat(self, name, *, pressure, running_runs, disk=None, slots=None, clock=time.time):
+    def compute_heartbeat(self, name, *, pressure, running_runs, disk=None, slots=None, busy=None,
+                          busy_reason="", clock=time.time):
         """Note a host's heartbeat, CPU pressure and the runs it says it is running, its warm
         and cache disk use when *disk* (an object) is given, and the warm slots it holds when
-        *slots* (a list) is given. False for a host that never registered."""
+        *slots* (a list) is given. *busy* is whether it says the host is busy with other work
+        now, and *busy_reason* why: unlike the disk and the slots it is not kept from an earlier
+        heartbeat, so None (a runner that does not say) is not busy. False for a host that never
+        registered."""
         self._compute_on()
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             changed = db.execute("UPDATE compute_hosts SET last_heartbeat_at = ?, pressure = ?, "
                                  "running_runs_json = ?, disk_json = COALESCE(?, disk_json), "
-                                 "slots_json = COALESCE(?, slots_json) WHERE name = ?",
+                                 "slots_json = COALESCE(?, slots_json), busy = ?, busy_reason = ? "
+                                 "WHERE name = ?",
                                  (clock(), None if pressure is None else float(pressure),
                                   json.dumps(list(running_runs)),
                                   None if disk is None else json.dumps(disk),
-                                  None if slots is None else json.dumps(list(slots)), name)).rowcount
+                                  None if slots is None else json.dumps(list(slots)),
+                                  None if busy is None else int(bool(busy)), busy_reason if busy else "",
+                                  name)).rowcount
         return changed == 1
 
-    def compute_set_host_enabled(self, name, enabled):
-        """Take a host out of (or back into) host choice. False for an unknown host."""
+    def compute_set_host_enabled(self, name, enabled, reason=""):
+        """Take a host out of (or back into) host choice. *reason*: the owner's words for why it
+        is out, shown with the pool; forgotten when the host is put back. False for an unknown
+        host."""
         self._compute_on()
         with closing(self._connect()) as db, db:
-            changed = db.execute("UPDATE compute_hosts SET enabled = ? WHERE name = ?",
-                                 (int(bool(enabled)), name)).rowcount
+            changed = db.execute("UPDATE compute_hosts SET enabled = ?, disabled_reason = ? WHERE name = ?",
+                                 (int(bool(enabled)), "" if enabled else str(reason), name)).rowcount
         return changed == 1
 
     def compute_host(self, name):

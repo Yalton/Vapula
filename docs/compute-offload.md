@@ -184,16 +184,20 @@ A new controller module beside `job_api.py`. It owns two tables added to
 
 - `compute_hosts`: name, labels, cores (what the host gives the pool),
   memory, runner version, data URL, last heartbeat, last pressure reading,
-  running runs, enabled flag, and what its runner takes: runs at once, and
-  the most cpus and memory of one run.
+  running runs, enabled flag (and the owner's reason when it is off),
+  whether its runner says the host is busy with other work (and why), and
+  what its runner takes: runs at once, and the most cpus and memory of one
+  run.
 - `compute_runs`: id, client, repository hint, command, requested labels,
   cores (and the cpus and memory as asked), host, state,
   queued/started/finished times, exit status, failure reason.
 
 ### Choosing a host
 
-1. Keep hosts that are enabled, heartbeated within 15 seconds, carry every
-   required label, and have the image available or pullable.
+1. Keep hosts that are enabled, heartbeated within 15 seconds, do not say
+   they are busy with other work (see "Staying out of the way of other
+   work"), carry every required label, and have the image available or
+   pullable.
 2. Drop hosts whose runner does not take a run of this size (cpus or
    memory above its limit for one run), whose free cores (cores minus
    cores promised to running runs) are below the request, or which already
@@ -201,10 +205,12 @@ A new controller module beside `job_api.py`. It owns two tables added to
    the router's own record, not from the last heartbeat.
 3. Drop hosts holding an exclusive run, and, if the request is exclusive,
    hosts with any run.
-4. Of the rest, prefer a host that holds a free warm slot for this tree
-   (see "Warm build directories"), unless its CPU pressure is high; then
-   take the lowest CPU pressure; break ties by most free cores.
-5. If none remain, queue the request in arrival order until `--wait`
+4. Drop hosts whose CPU pressure is above the threshold, unless the run
+   names the host (`--host`).
+5. Of the rest, prefer a host that holds a free warm slot for this tree
+   (see "Warm build directories"); then take the lowest CPU pressure; break
+   ties by most free cores.
+6. If none remain, queue the request in arrival order until `--wait`
    expires, then answer 75. A request that no enabled host could ever take
    (labels no host has, or a size above every host's limits) is not queued:
    it is answered at once, also 75.
@@ -231,9 +237,59 @@ restricted yet.
 The rule is the router's. A runner does not know which labels are
 exclusive, and a runner standing alone has no such rule.
 
-Runners report pressure from `/proc/pressure/cpu`, so a pool host that is
-busy with something Vapula did not start (a game on a Steam rig, a media
-transcode) is seen as busy and skipped.
+### Staying out of the way of other work
+
+A pool host is somebody's machine first. Three things keep runs off it, and
+none of them touches a run that is already there:
+
+- **The host says it is busy with other work** (`vap-oq6f.54`). The
+  runner's configuration may name lock files (`busy_locks`). Before each
+  heartbeat, and when a run request arrives, the runner tests each with a
+  non-blocking shared `flock` that it gives up at once. A file another
+  process holds exclusively means the host is busy; a file that does not
+  exist means it is not, and so does one that merely exists. The runner
+  says so in its registration and heartbeats (`busy`, `busy_reason`), and
+  the router gives such a host no run, pinned or not. A run that reaches
+  the runner in the seconds between the lock being taken and the next
+  heartbeat is refused at the data port (503, `"reason": "host busy"`);
+  the runner heartbeats at once, and `vapula run` gives the run back and
+  asks the router for a host again, at most three times within `--wait`.
+  This is what keeps runs off a host while sundering's timing benchmarks
+  hold `~/sundering-eval/lock` there: on 2026-11-14 the first pool runs
+  took four cores of two hosts in the middle of them.
+- **The owner disabled the host** (`vap-oq6f.31`): `python3 -m
+  vapula.compute_admin disable HOST --reason "..."` on the controller's
+  machine, and `enable HOST` to undo it. A disabled host is given no run,
+  pinned or not, and is not waited for. There is no route and no client
+  command for it: the job API has no owner scope, and who else may switch
+  a host off is not decided.
+- **The host is short of CPU** (`vap-oq6f.32`). Runners report pressure
+  from `/proc/pressure/cpu`, so a host that is busy with something Vapula
+  did not start and that holds no lock (a game on a Steam rig, a media
+  transcode) is seen. A host above the threshold is dropped, not ranked
+  last: when every host that fits is above it, the run waits in the queue
+  as it does for a full pool, up to `--wait`, and is not started on a host
+  that is already short. A run that names its host with `--host` is the one
+  exception: naming a loaded host is how one is looked into.
+
+What is measured is the `some avg10` line: the percent of the last ten
+seconds in which at least one task waited for a CPU. It is a share of time
+between 0 and 100, not a load figure that grows with the number of tasks,
+so the threshold is compared as it is on hosts of any size and is not
+divided by the host's cores. Hosts still differ in what is normal for them,
+so the threshold is `compute.high_pressure` for the pool (default 20) and
+may be set per host (`high_pressure` in the host's entry of
+`compute.runners`). The default is a guess; no pool host has been measured.
+
+Each state shows in `GET /pool` (`enabled` and `disabled_reason`, `busy`
+and `busy_reason`, `over_pressure` and `high_pressure`) and in `python3 -m
+vapula.compute_admin list`.
+
+A runner from before `busy` says nothing of it and is read as not busy. A
+controller from before it refuses a registration or heartbeat that has it
+(400); the runner then sends the form that controller knows, logs one
+warning, and tries the full form again every five minutes and when it
+registers anew.
 
 ### API
 
@@ -246,9 +302,9 @@ Under `/api/v1/compute`, added to the route table in `job_api.py`:
 | `POST /runs/{id}/stop` | client | cancel |
 | `POST /runs/{id}/ticket` | client | a fresh ticket for its own run: status, outputs and cancel on the runner, never a start |
 | `GET /runs` | client | this client's recent runs |
-| `GET /pool` | client | hosts, labels, free cores, pressure, queue length |
+| `GET /pool` | client | hosts, labels, free cores, pressure, whether each is disabled, busy elsewhere or above its pressure threshold, queue length |
 | `POST /hosts/register` | runner | announce name, labels, cores, version, data URL, and the runs and run size it takes |
-| `POST /hosts/heartbeat` | runner | pressure, running runs; answers runs to stop |
+| `POST /hosts/heartbeat` | runner | pressure, running runs, whether the host is busy with other work; answers runs to stop |
 | `POST /runs/{id}/result` | runner | exit status, timings, failure reason |
 
 ### MCP tools
@@ -344,8 +400,8 @@ runner differs from the paragraphs above:
   "Warm slots in host choice"). Runners list their slots in the heartbeat
   (at most 64, by key, with whether a run holds each); the router computes
   the same key for the request it signs and prefers a host that lists it
-  free, unless that host's CPU pressure is above 20, a constant that is a
-  guess until `vap-oq6f.32` measures one. It is a preference among the
+  free. A host whose CPU pressure is above the threshold is not among the
+  hosts that fit at all (`vap-oq6f.32`). It is a preference among the
   hosts that fit: a run never waits for its slot. A runner from before warm
   slots is not sent a request with `warm` while another host could take it.
 - **Per client means per token.** The slot's key is the authenticated

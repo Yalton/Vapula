@@ -1108,6 +1108,52 @@ vapula run --host NAME -- python3 -c "import urllib.request as u; u.urlopen('htt
 vapula run --host NAME -- python3 -c "import urllib.request as u; print(u.urlopen('https://pypi.org/simple/', timeout=20).status)"   # 200
 ```
 
+### Keeping runs off a host
+
+Three ways, and none of them stops a run that is already on the host.
+
+**Other work that takes a lock file.** Name the file in the runner's
+configuration on that host, as the runner's account, and restart the
+runner. The path is absolute (no `~`), and the runner's account must be
+able to read the file:
+
+```sh
+# on the host, as the runner's account: install again with the same arguments as before, and
+./install.sh install ... --set 'busy_locks=["/home/<ACCOUNT>/sundering-eval/lock"]'
+# or add the line to ~/.config/vapula-runner/config.json and: systemctl --user restart vapula-runner
+```
+
+While another process holds the file with `flock`, the host takes no new
+run, and the pool shows it as busy with the path. A file that exists and is
+not held, or does not exist, changes nothing. sundering's timing benchmarks
+hold `~/sundering-eval/lock` on the hosts they run on; this is what keeps
+pool runs out of them.
+
+**The owner's switch**, on the controller's machine, as the account that
+runs `vapula.service`:
+
+```sh
+python3 -m vapula.compute_admin list
+python3 -m vapula.compute_admin disable NAME --reason "benchmarks until Friday"
+python3 -m vapula.compute_admin enable NAME
+```
+
+It takes effect at the next host choice, with no restart. A disabled host
+is given no run, also not one that names it (`vapula run --host NAME`
+answers 75, `NAME is not an enabled pool host`), and stays disabled when
+its runner or the controller restarts. `list` shows each host as disabled,
+no runner, silent, busy, loaded or open, with the reason.
+
+**CPU pressure.** A host whose CPU pressure (`some avg10` of
+`/proc/pressure/cpu`, a percent of time) is above `compute.high_pressure`
+(default 20) is given no run; when every host that fits is above it, runs
+wait up to their `--wait` and are not started on a loaded host. `vapula run
+--host NAME` still goes there. Set another number for the pool with
+`"high_pressure": N` under `compute` in `config.json`, or for one host in
+its entry of `compute.runners`, and restart the controller; 100 turns the
+rule off. The default is a guess: read `pressure` in the pool listing while
+a host does its ordinary work before changing it.
+
 ### Labels and exclusive labels
 
 A host's `labels` (the install's `--label`) say what it offers, and a run
@@ -1138,7 +1184,8 @@ the changed `config.json`.
   used free slot is deleted. The defaults are guesses, not measurements.
 
 `GET /api/v1/compute/pool` (what `vapula run --dry-run` reads) shows each
-host's cores, free cores, running runs and warm disk use.
+host's cores, free cores, running runs and warm disk use, and whether it
+is disabled, busy with other work or above its pressure threshold.
 
 ### Pruning
 
