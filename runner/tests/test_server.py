@@ -515,9 +515,11 @@ class Port:
         return False
 
     def left_behind(self) -> list:
-        """Run directories and kept outputs; the journal and the outputs directory are the daemon's own."""
+        """Run directories and kept outputs; the journal, the outputs directory and the records of
+        the warm slots are the daemon's own."""
         return sorted(str(path.relative_to(self.work_root)) for path in self.work_root.rglob("*")
-                      if path.name not in ("outputs", "started.log"))
+                      if path.name not in ("outputs", "started.log")
+                      and path.relative_to(self.work_root).parts[0] != "warm")
 
 
 class FakeDocker:
@@ -740,7 +742,8 @@ def test_another_clients_ticket_for_the_same_run_id_sees_nothing(port):
 
 APPROVED = {"command": ["pytest", "-q"], "image": "run-python:local", "workdir": "src", "cpus": 1, "memory": "1g",
             "timeout": 60, "network": "none", "caches": {"pip": "/home/worker/.cache/pip"},
-            "outputs": ["results/**"], "detach": False}
+            "outputs": ["results/**"], "detach": False,
+            "warm": {"paths": ["obj"], "repo": "fleet/demo", "tree": "t1"}}
 
 
 @pytest.mark.parametrize("change", [
@@ -748,6 +751,10 @@ APPROVED = {"command": ["pytest", "-q"], "image": "run-python:local", "workdir":
     {"workdir": ""}, {"cpus": 2}, {"memory": "2g"}, {"timeout": 61}, {"network": "default"},
     {"caches": {"pip": "/home/worker/.cache/other"}}, {"caches": {"pip": "/home/worker/.cache/pip", "b": "/home/worker/b"}},
     {"outputs": ["results/**", "src/**"]}, {"outputs": []}, {"detach": True},
+    {"warm": {"paths": ["obj", "bin"], "repo": "fleet/demo", "tree": "t1"}},
+    {"warm": {"paths": ["obj"], "repo": "fleet/other", "tree": "t1"}},
+    {"warm": {"paths": ["obj"], "repo": "fleet/demo", "tree": "t2"}},
+    {"warm": {"paths": ["obj"], "repo": "fleet/demo", "tree": "t1", "clean": True}}, {"warm": None},
     {"image": None}, {"workdir": None}, {"cpus": None}, {"memory": None}, {"timeout": None}, {"network": None},
     {"caches": None}, {"outputs": None}, {"detach": None},             # the key left out
     {"extra": 1},

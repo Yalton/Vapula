@@ -66,7 +66,7 @@ timeout  = 3600
 nuget = "/home/worker/.nuget/packages"
 
 [warm]                        # build directories kept between runs (opt-in, see below)
-paths = ["bin", "obj", "tests/**/bin", "tests/**/obj"]
+paths = ["bin", "obj", "tests/Core.Tests/bin", "tests/Core.Tests/obj/"]
 
 [snapshot]
 exclude = ["Assets/**/*.png", "*.import"]   # on top of .gitignore
@@ -549,7 +549,7 @@ class SnapshotTests(ClientCase):
 class RunFileTests(ClientCase):
     EXPECTED = {"image": "gitea.example/fleet/run-dotnet8:latest", "requires": ["dotnet8"], "cpus": 8,
                 "timeout": 3600, "cache": {"nuget": "/home/worker/.nuget/packages"},
-                "warm": {"paths": ["bin", "obj", "tests/**/bin", "tests/**/obj"]},
+                "warm": {"paths": ["bin", "obj", "tests/Core.Tests/bin", "tests/Core.Tests/obj/"]},
                 "snapshot": {"exclude": ["Assets/**/*.png", "*.import"]}, "outputs": {"paths": ["TestResults/**"]}}
 
     def test_the_file_of_the_spec_reads_the_same_with_and_without_tomllib(self):
@@ -579,7 +579,7 @@ class RunFileTests(ClientCase):
         self.assertEqual(found, {"image": "gitea.example/fleet/run-dotnet8:latest", "requires": ["dotnet8"],
                                  "cpus": 8, "timeout": 3600, "network": "",
                                  "cache": {"nuget": "/home/worker/.nuget/packages"},
-                                 "warm": ["bin", "obj", "tests/**/bin", "tests/**/obj"],
+                                 "warm": ["bin", "obj", "tests/Core.Tests/bin", "tests/Core.Tests/obj"],
                                  "exclude": ["Assets/**/*.png", "*.import"], "outputs": ["TestResults/**"]})
         os.remove(self.repo / ".vapula" / "run.toml")
         self.assertIsNone(cli.load_run_file(str(self.repo)))
@@ -592,6 +592,16 @@ class RunFileTests(ClientCase):
                              ('[outputs]\npaths = ["/etc"]\n', "stay inside the tree"),
                              ('[snapshot]\nexclude = ["a//b"]\n', "stay inside the tree"),
                              ('network = "host"\n', "network must be"), ('[cache]\nnuget = 3\n', "names to paths"),
+                             ('[warm]\npaths = ["tests/**/obj"]\n', "wildcards"),
+                             ('[warm]\npaths = ["../obj"]\n', "stay inside the tree"),
+                             ('[warm]\npaths = ["/obj"]\n', "plain names"),
+                             ('[warm]\npaths = ["my obj"]\n', "plain names"),
+                             ('[warm]\npaths = ["a,b"]\n', "plain names"),
+                             ('[warm]\npaths = ["sub/.git/x"]\n', "inside .git"),
+                             ('[warm]\npaths = ["obj", "obj/"]\n', "listed twice"),
+                             ('[warm]\npaths = ["obj", "obj/x"]\n', "inside another warm path"),
+                             ('[warm]\npaths = [%s]\n' % ", ".join('"d%d"' % n for n in range(17)), "at most 16"),
+                             ('[warm]\npath = ["obj"]\n', "unknown key path"),
                              ('image = \n', "run.toml: ")):
             self.write(".vapula/run.toml", text)
             with self.assertRaises(cli.RunError, msg=text) as caught:
@@ -851,7 +861,8 @@ class RunTests(ClientCase):
         self.assertEqual(self.run_cli("--", "sh", "run.sh", cwd=self.repo / "sub").returncode, 0)
         self.assertEqual(runner.requests[0]["run"], {
             "command": ["sh", "run.sh"], "image": "run-python:local", "workdir": "sub", "cpus": 8, "timeout": 900,
-            "network": "none", "caches": {"pip": "/home/worker/.cache/pip"}, "outputs": ["sub/out/**"]})
+            "network": "none", "caches": {"pip": "/home/worker/.cache/pip"}, "outputs": ["sub/out/**"],
+            "warm": {"paths": ["obj"], "repo": "tree", "tree": cli.tree_identity(str(self.repo))}})
         members, content = read_tar(runner.requests[0]["body"])
         self.assertEqual(sorted(members), [".gitignore", ".vapula/run.toml", "sub", "sub/run.sh", "tracked.txt"])
         self.assertEqual(content["tracked.txt"], b"changed\n")
@@ -862,6 +873,57 @@ class RunTests(ClientCase):
         self.assertEqual({key: runner.requests[1]["run"][key] for key in ("cpus", "timeout")},
                          {"cpus": 2, "timeout": 1.5})
         self.assertNotIn("workdir", runner.requests[1]["run"])
+        # --clean rides in the request, so the ticket covers it; the tree is the same one.
+        self.assertEqual(runner.requests[1]["run"]["warm"], {**runner.requests[0]["run"]["warm"], "clean": True})
+
+    def test_the_slot_of_a_tree_is_named_by_where_the_tree_is_and_says_nothing_of_it(self):
+        identity = cli.tree_identity(str(self.repo))
+        self.assertRegex(identity, r"^[0-9a-f]{32}$")
+        self.assertEqual(identity, cli.tree_identity(str(self.repo) + "/"))
+        other = self.tmp / "other"
+        other.symlink_to(self.repo)
+        self.assertEqual(identity, cli.tree_identity(str(other)))       # the same directory by another name
+        self.assertNotEqual(identity, cli.tree_identity(str(self.tmp)))
+        with patch.object(cli.socket, "gethostname", return_value="another-machine"):
+            self.assertNotEqual(identity, cli.tree_identity(str(self.repo)))
+        # Without [warm] in the file nothing about slots is sent, with or without --clean.
+        runner = self.fake()
+        runner.script[("POST", "")] = stream(exited(0))
+        self.assertEqual(self.run_cli("--requires", "python", "--clean", "--", "true").returncode, 0)
+        self.assertNotIn("warm", runner.requests[0]["run"])
+
+    def test_a_warm_path_that_holds_files_of_the_snapshot_is_refused_before_anything_is_sent(self):
+        runner = self.fake()
+        self.write(".vapula/run.toml", 'requires = ["python"]\n[warm]\npaths = ["sub", "obj"]\n')
+        done = self.run_cli("--", "true")
+        self.assertEqual(done.returncode, 78, done.stderr)
+        self.assertIn("warm path 'sub' holds 'sub/run.sh'", done.stderr.decode())
+        self.write(".vapula/run.toml", 'requires = ["python"]\n[warm]\npaths = ["build"]\n')
+        (self.repo / "build" / "deep").mkdir(parents=True)        # ignored, so not in the snapshot
+        done = self.run_cli("--", "true", cwd=self.repo / "build" / "deep")
+        self.assertEqual(done.returncode, 64, done.stderr)
+        self.assertIn("inside the warm path 'build'", done.stderr.decode())
+        self.assertEqual((runner.router.requests, runner.connections), ([], 0))
+
+    def test_what_became_of_the_kept_directories_is_said_only_when_it_matters(self):
+        runner = self.fake()
+        self.write(".vapula/run.toml", 'requires = ["python"]\n[warm]\npaths = ["obj"]\n')
+
+        def notes(**warm):
+            runner.script[("POST", "")] = stream(exited(0, warm=warm))
+            done = self.run_cli("--", "true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stderr.decode()
+
+        self.assertEqual(notes(state="warm", kept=True, bytes=10, reason=""), "")
+        self.assertEqual(notes(state="new", kept=True, bytes=10, reason=""), "")
+        self.assertIn("the run was cold, without this tree's kept build directories: another run holds this tree's slot",
+                      notes(state="cold", kept=False, bytes=None, reason="another run holds this tree's slot"))
+        self.assertIn("were replaced before the run: the run image changed",
+                      notes(state="new", kept=True, bytes=10, reason="the run image changed"))
+        said = notes(state="warm", kept=False, bytes=9, reason="the slot holds 9 bytes, more\x1b[2J than")
+        self.assertIn("what this run built was not kept for the next one: the slot holds 9 bytes", said)
+        self.assertNotIn("\x1b", said)
 
     def test_calls_that_cannot_be_made_are_64_and_send_nothing(self):
         runner = self.fake()

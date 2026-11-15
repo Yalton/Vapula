@@ -35,14 +35,35 @@ with open(state / "log", "a") as log:
 def named():
     return args[args.index("--name") + 1]
 
+def given(flag):
+    return [args[index + 1] for index, word in enumerate(args[:-1]) if word == flag]
+
 if args[:2] == ["volume", "inspect"]:
     if not (state / ("volume-" + args[-1])).exists():
-        sys.exit(1)
-    print((state / ("volume-" + args[-1])).read_text())
+        sys.exit("Error response from daemon: get " + args[-1] + ": no such volume")
+    if "json" in given("--format")[0]:      # the labels, as warm.py asks for them
+        labels = state / ("labels-" + args[-1])
+        print(labels.read_text() if labels.exists() else "null")
+    else:
+        print((state / ("volume-" + args[-1])).read_text())
 elif args[:2] == ["volume", "create"]:
     (state / ("volume-" + args[-1])).write_text("1" if "vapula.runner=1" in args else "")
+    (state / ("labels-" + args[-1])).write_text(json.dumps(dict(label.split("=", 1) for label in given("--label"))))
 elif args[:2] == ["volume", "rm"]:
+    if mode == "volume-in-use":
+        sys.exit("Error response from daemon: remove " + args[-1] + ": volume is in use")
     (state / ("volume-" + args[-1])).unlink()
+    (state / ("labels-" + args[-1])).unlink(missing_ok=True)
+elif args[:2] == ["volume", "ls"]:
+    wanted = [item[len("label="):].split("=", 1) for item in given("--filter")]
+    for path in sorted(state.glob("labels-*")):
+        labels = json.loads(path.read_text())
+        if all(labels.get(key) == value for key, value in wanted):
+            print(path.name[len("labels-"):])
+elif args[:1] == ["version"]:
+    print(os.environ.get("FAKE_DOCKER_VERSION", "29.9.1"))
+elif args[:2] == ["image", "inspect"]:
+    print(os.environ.get("FAKE_DOCKER_IMAGE_ID", "sha256:" + "ab" * 32))
 elif args[0] == "create":
     if mode == "create-fails":
         sys.exit("Error response from daemon: no such image")
@@ -72,6 +93,8 @@ elif args[0] == "ps":
 elif args[0] == "run":
     if mode == "init-fails" and "chown" in args:
         sys.exit("chown: not permitted")
+    if "du" in args:                        # the helper that measures a warm slot, in kilobytes
+        print(os.environ.get("FAKE_DOCKER_DU", "8") + "\t/warm")
 '''
 
 

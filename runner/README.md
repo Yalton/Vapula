@@ -11,12 +11,13 @@ the data port.
 | `vapula_runner/server.py` | the data port: snapshot in, output stream out, outputs afterwards |
 | `vapula_runner/ticket.py` | run tickets and the canonical run request; the controller signs with a byte-for-byte copy, `controller/vapula/run_ticket.py` (its deploy ships no `runner/`), and `controller/tests/test_compute_router.py` fails when the two differ |
 | `vapula_runner/control.py` | the control loop: registers with the controller, heartbeats, stops runs on its word, reports results |
+| `vapula_runner/warm.py` | warm slots: build directories kept between runs of one tree, and their bounds |
 | `vapula_runner/sweep.py` | the crash sweeper: removes containers and run directories that no live run owns |
 | `vapula_runner/__main__.py` | the daemon |
 | `images/` | the run images |
 
-Not here yet: warm slots, pruning of caches and images, the install script
-and the firewall rule for the run network.
+Not here yet: pruning of slots, caches and images by age, the install
+script and the firewall rule for the run network.
 
 Tickets are signed by the controller, which holds each runner's secret
 (`compute.runners`). A client machine holds a job API token and no runner's
@@ -24,7 +25,8 @@ secret: `vapula run` asks the controller for a host and is given a ticket.
 
 ## Requirements
 
-- Docker.
+- Docker. Warm slots need Docker 26 or later (`volume-subpath`); on an
+  older one every run is cold and its result says why.
 - Python with tarfile extraction filters and nothing else: **3.12 or later,
   or a patched older release (3.11.4, 3.10.12, 3.9.17 or later)**. The
   daemon refuses to start on a Python without them. Tested on 3.9.25,
@@ -97,6 +99,9 @@ are open to change once step 1 has been measured.
 | `max_members` | 200000 | Most files, directories and links in a snapshot. A directory that a member's path implies counts, whether or not the tar lists it. |
 | `max_outputs_bytes` | 1073741824 | Most bytes of declared outputs of one run. |
 | `max_caches` | 8 | Most cache volumes one request may name. |
+| `warm_max_slots` | 3 (spec, not measured) | Warm slots kept per repository on this runner; the least recently used free one is evicted for a new tree. 0 switches warm slots off: every run is cold. |
+| `warm_max_slot_bytes` | 5368709120 (spec, not measured) | Most bytes one slot may hold after a run. A slot found larger is deleted and the run's result says so. |
+| `warm_budget_bytes` | 42949672960 (spec, not measured) | Most bytes all slots of this runner may hold together; over it, the least recently used free slots are deleted. Cache volumes are not counted yet (pruning, not built). |
 | `header_timeout` | 10 | Seconds for a request's first line and headers, in all. |
 | `body_idle_timeout` | 30 | Seconds an upload may send nothing. |
 | `upload_timeout` | 900 | Seconds for a whole upload. |
@@ -379,10 +384,12 @@ The run request. Only `command` is required; any other key is refused.
 | `network` | `"default"` or `"none"` | `"default"` is the runner's `docker_network`. A request cannot name a network. |
 | `caches` | object | Name to path, as `[cache]` in `.vapula/run.toml`: `{"nuget": "/home/worker/.nuget/packages"}`. The name (a lower-case letter or digit, then up to 40 of `a-z 0-9 _ . -`) becomes the volume `vrun-cache-<name>`, shared by every client of this runner; the path must be below `/home/worker`. |
 | `outputs` | list of strings | Paths to pack after the run (see "Outputs"). |
+| `warm` | object | Build directories to keep for the next run of the same tree (see "Warm slots"): `{"paths": ["obj", "tests/Core.Tests/obj"], "repo": "fleet/sundering", "tree": "9f2c...", "clean": false}`. `paths`, `repo` and `tree` are required. |
 | `detach` | boolean | Keep running when this connection closes. |
 
 A request cannot supply docker flags, mounts, volumes, a user, or a
-network name. The container is always the one `execute.py` builds: user
+network name; `warm` names directories of the tree, and which volume they
+are kept in is the runner's to say. The container is always the one `execute.py` builds: user
 10001, all capabilities dropped, `no-new-privileges`, process, memory and
 CPU limits, a tmpfs home, and the unpacked snapshot as the only host path.
 
@@ -424,7 +431,8 @@ Its JSON:
 ```json
 {"run_id": "r1", "state": "finished", "detached": false,
  "exit_status": 0, "outcome": "exited", "error": "", "clean": true,
- "outputs": {"available": true, "files": 3, "bytes": 2048, "skipped": [], "error": ""}}
+ "outputs": {"available": true, "files": 3, "bytes": 2048, "skipped": [], "error": ""},
+ "warm": {"state": "warm", "kept": true, "bytes": 734003200, "reason": ""}}
 ```
 
 - `outcome`: `exited` (`exit_status` is the command's own), `timeout`
@@ -432,6 +440,14 @@ Its JSON:
 - `outputs`: `null` when the request declared none or the run was
   cancelled. `skipped` lists paths that matched but were not packed, with
   the reason (at most 50).
+- `warm`: only when the request had `warm`. `state` is `warm` (the run
+  found what an earlier run of the tree built), `new` (it started with an
+  empty slot) or `cold` (no slot: `reason` says why). `kept` says whether
+  what this run built is there for the next one; when it is not, `reason`
+  says why and `bytes` is the size found, if it was measured. With `kept`
+  true, a `reason` says why the earlier slot was replaced before the run.
+  The status JSON carries the same; there it is `null` until the run has
+  asked for its slot.
 - `clean`: false when something the run created could not be removed, or
   the clean-up itself failed; the runner's log says what.
 - `error`, on a runner failure, says which step failed. Docker's own
@@ -538,6 +554,119 @@ workspace can be packed; it is listed in `skipped`, as are special files
 and files or directories the runner's user cannot read (a file the run left
 at mode 600 is one: `vap-oq6f.20`). Empty directories are not packed.
 
+## Warm slots
+
+A request with `warm` asks the runner to keep the listed build directories
+for the next run of the same tree. Everything else is unpacked fresh for
+every run, as before. `docs/compute-offload.md`, "Warm build directories",
+is the design; where what is built differs from it, this section says so.
+
+**The request.**
+
+| Key | Meaning |
+|---|---|
+| `paths` | 1 to 16 directories, relative to the snapshot's top: names of `A-Z a-z 0-9 . _ -` joined by `/`, at most 255 characters and 16 levels, never `.`, `..` or `.git`, none inside another. **No wildcards** (the design's example has `tests/**/bin`): each path is a mount point that must exist before the command starts, so it has to be known by name. |
+| `repo` | Which repository this is, as the client names it (1 to 200 printable characters). |
+| `tree` | Which working tree: 1 to 64 of `A-Z a-z 0-9 . _ -`. `vapula run` sends a hash of the client machine's name and the tree's real path, which tells the runner neither. |
+| `clean` | `true` deletes the tree's slot before the run (`vapula run --clean`). |
+
+**The slot.** One Docker volume per client, repository and tree:
+`vrun-warm-<repository>-<key>`, where the key is the first 16 hex digits of
+a SHA-256 over the client's name, `repo` and `tree`. The client's name is
+the one in the ticket, never anything in the request, so a client can
+reach its own slots only: two agents with different tokens working in one
+tree have two slots, and each counts towards the repository's three. The
+volume is labelled `vapula.runner=1`, `vapula.runner.kind=warm`,
+`vapula.runner.instance` (this runner's; volumes of another runner on the
+host are never listed, counted or removed), and the repository, key and
+image under `vapula.runner.warm.*`.
+
+**How a path reaches the run.** Each warm path has one directory in the
+volume's top, named by a hash of the path, and Docker mounts that directory
+over the path in the workspace (`volume-subpath`). The runner's own process
+never opens, lists or writes anything inside a slot; only containers do.
+
+- The mount point is made by the runner in the unpacked snapshot, as a real
+  directory. A warm path that goes through a file or a link of the snapshot
+  is refused (400).
+- **A snapshot that holds anything under a warm path is refused (400).**
+  Mounted over, those files would be missing from the run without a word.
+  Build output belongs in `.gitignore` or `[snapshot] exclude`; `vapula
+  run` checks this before it sends anything.
+- A `workdir` strictly inside a warm path is refused (400); the path itself
+  is fine.
+- **Outputs beneath a warm path are not copied back**: they are in the
+  volume, where the runner does not read. Declare outputs outside the warm
+  paths.
+- The run cannot remove or rename the mount point itself (the kernel
+  answers "busy"), only what is in it.
+
+**What a run can plant in a slot, and what meets it.** The next run's
+container, and two helper containers. Nothing on the host follows a path
+into a slot:
+
+- A link in a slot is resolved inside the next run's container, where it
+  reaches what that container could reach anyway. The directories in the
+  volume's top are made by a helper and are above what a run can see, so a
+  run cannot turn one into a link; if one were a link out of the volume,
+  Docker refuses the mount.
+- The size is measured by `du -sxk` in a helper container: no network,
+  read-only root and a read-only mount of the volume, every capability
+  dropped but `DAC_READ_SEARCH`, without which a directory the run closed
+  to everyone (`chmod 000`) would hide its contents from the count. `du`
+  does not follow links and `-x` stays in the volume. The helper has 120
+  seconds; a slot that cannot be measured in that time, or at all, is
+  deleted. Docker's own `docker system df -v` was not used: it measures
+  every volume of the host in one call that nothing bounds.
+
+**What keeps a warm run correct.** Build tools decide by modification time.
+The client sends each file's time and the runner restores it (checked for
+this step: `write_snapshot` in `bin/vapula` sends the time as a decimal
+number of seconds in the pax header, good to under a microsecond, and
+`unpack_snapshot` restores it for files, directories and links). That
+alone is not enough: a file edited while an earlier run was building, or
+on a client whose clock is behind this host's, would carry a time before
+the build output and look built already. So the runner keeps, per slot,
+the list of the last snapshot's files, and before a warm run:
+
+- a file that is new, or whose time or size differs from the last
+  snapshot's, is given this host's present time, which is after everything
+  the earlier run wrote;
+- a file that is the same keeps the time it had in the earlier run.
+
+What that does not catch is what a build on the client's own disk does not
+catch either: a file changed without its time or size changing, and output
+left behind by a source file that was deleted. `--clean` is for those.
+
+A slot is used only when everything about it is known. It is deleted and
+made again, never trusted, when: the request says `clean`; the image named
+differs, or the same name now has another image ID; the runner's records
+of the slot are missing or say a run was cut off in it (the runner died);
+the list of files is missing. And **a slot is kept only after a command
+that ended by itself**: after a timeout, a cancel or a runner failure it is
+deleted, because a killed build can leave half-written output that looks
+finished. That is stricter than the design, which says nothing of it.
+
+**Bounds.** `warm_max_slots` per repository (default 3): a new tree evicts
+the least recently used slot that no run holds; if runs hold them all, the
+new run is cold. `warm_max_slot_bytes` (5 GB): measured after every run,
+once the run's container is gone; over it the slot is deleted and the
+result says so. `warm_budget_bytes` (40 GB) over all slots: least recently
+used first. All three are the design's starting guesses and have not been
+measured against any real build.
+
+**One run per slot.** A second run for a tree whose slot is held runs cold
+at once, in a fresh directory, and its result says so.
+
+**Never a failed run for a slot.** Whatever goes wrong with a slot (Docker
+does not answer, a volume cannot be made or removed, an older Docker), the
+run goes ahead cold and `warm.reason` says why. A slot that should have
+been deleted and could not be is never used as it is.
+
+**Runners from before this step** refuse a request with `warm` (400,
+unknown key). Bring every runner of a pool to this version before a
+repository adds `[warm]` to its file.
+
 ## What is and is not protected in transit
 
 The data port is plain HTTP on the local network, as the design has it.
@@ -578,10 +707,16 @@ trusted.
 - Containers and volumes labelled `vapula.runner=1` (see `execute.py`):
   `vrun-<run id>` for the run and `vrun-<run id>_init<N>` and
   `vrun-<run id>_clean` for its short-lived helpers (`_` cannot be in a
-  run id, so a helper never has another run's name). Only `vrun-cache-*`
-  volumes outlive a run. Each container also carries
+  run id, so a helper never has another run's name), `vrun-<run id>_warm`
+  and `vrun-<run id>_measure` among them. Only `vrun-cache-*` and
+  `vrun-warm-*` volumes outlive a run. Each container also carries
   `vapula.runner.instance`, a short hash of the resolved work root, which
-  says whose it is when two runners share a host. Volumes do not carry it.
+  says whose it is when two runners share a host. Warm slots carry it too;
+  cache volumes do not, and are shared by the runners of a host.
+- `<work_root>/warm/`: what the runner knows of its slots (`state.json`)
+  and, per slot, the list of the last snapshot's files
+  (`<volume>.files.json`). Made with the first warm run. Deleting it is
+  safe: every slot is then replaced at its next run.
 - No Docker log of a run's output: the container runs with
   `--log-driver none`, and the output exists only in the stream to the
   client.
@@ -663,6 +798,10 @@ tests named `test_real_*` start containers from `run-python:local` (or
 `tests/test_control.py` is the control loop, against a scripted controller
 with a clock the tests move. `tests/test_sweep.py` is the sweeper; its
 `test_real_*` test kills a process in the middle of a real run and sweeps
-with a work root of its own, so it sees no other container of the machine. The whole path, client to router to runner and
+with a work root of its own, so it sees no other container of the machine.
+`tests/test_warm.py` is the warm slots, with a stand-in for Docker and a
+clock the tests move; its `test_real_*` tests make volumes that carry the
+instance label of the test's own work root, check first that none was
+there, and remove only those. The whole path, client to router to runner and
 the result back on the router, is `controller/tests/test_compute_end_to_end.py`:
 it needs the controller, so it lives with the controller's tests.

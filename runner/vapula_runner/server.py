@@ -44,6 +44,7 @@ from urllib.parse import urlsplit
 
 from . import execute as ex
 from . import ticket as tickets
+from . import warm as warmth
 
 log = logging.getLogger("vapula_runner")
 
@@ -134,6 +135,11 @@ class Config:
     # leftover first seen after start-up must have been seen before it is removed.
     sweep_interval: float = 300
     sweep_min_age: float = 60
+    # Warm build slots (warm.py). The three numbers are the spec's starting guesses: the size of
+    # a tree's build output has not been measured yet (vap-oq6f.5 measured everything else).
+    warm_max_slots: int = 3                 # per repository on this runner; 0: no warm slots, every run is cold
+    warm_max_slot_bytes: int = 5 * GIB      # a slot larger than this after a run is deleted
+    warm_budget_bytes: int = 40 * GIB       # all slots together; the least recently used go first
     # The controller (control.py). Both empty: the runner stands alone and talks to nobody.
     controller_url: str = ""                # Vapula's address, such as http://192.168.1.10:8800
     runner_token: str = field(default="", repr=False)
@@ -175,6 +181,9 @@ class Config:
                      "max_members", "max_outputs_bytes"):
             number(name, 1, whole=True)
         number("max_caches", 0, whole=True)
+        number("warm_max_slots", 0, whole=True)
+        number("warm_max_slot_bytes", 1, whole=True)
+        number("warm_budget_bytes", 1, whole=True)
         # An attached run holds its connection; the rest are for status, outputs and cancelling.
         need(self.max_connections > self.max_runs, "max_connections must be above max_runs")
         need(self.max_connections_per_address <= self.max_connections,
@@ -411,10 +420,12 @@ def _member_parts(name: str, what: str, climbs: bool = False) -> tuple:
     return parts
 
 
-def unpack_snapshot(source, workspace: Path, *, max_unpacked_bytes: int, max_members: int) -> int:
+def unpack_snapshot(source, workspace: Path, *, max_unpacked_bytes: int, max_members: int,
+                    files: Optional[list] = None) -> int:
     """Unpack a gzip-compressed tar read from *source* into the empty *workspace*.
 
-    Returns the number of members. Raises SnapshotError, leaving a partial
+    Returns the number of members. With *files*, a list, each regular file is noted in it as
+    (path, modification time, size), for a warm slot's record of the snapshot (warm.stamp). Raises SnapshotError, leaving a partial
     tree for the caller to delete, for anything but regular files, directories
     and links that stay inside the tree; see runner/README.md, "Snapshot".
     Modification times are restored, those of directories last.
@@ -488,6 +499,8 @@ def unpack_snapshot(source, workspace: Path, *, max_unpacked_bytes: int, max_mem
                     unpacked += member.size
                     if unpacked > max_unpacked_bytes:
                         raise SnapshotTooLarge("the snapshot unpacks to more than this runner accepts")
+                    if files is not None:
+                        files.append((relative, member.mtime, member.size))
                 archive.extract(tarfile.data_filter(member, root), root, filter="data")
                 if kind == "symlink":
                     links.append(target)
@@ -643,9 +656,11 @@ class Request:
     caches: Sequence[ex.CacheVolume]
     outputs: Sequence[str]
     detach: bool
+    warm: Optional[warmth.WarmRequest] = None       # the build directories to keep, when the repository asks
 
 
-_REQUEST_KEYS = {"command", "image", "workdir", "cpus", "memory", "timeout", "network", "caches", "outputs", "detach"}
+_REQUEST_KEYS = {"command", "image", "workdir", "cpus", "memory", "timeout", "network", "caches", "outputs", "detach",
+                 "warm"}
 
 
 def check_request(config: Config, raw: object) -> Request:
@@ -654,7 +669,9 @@ def check_request(config: Config, raw: object) -> Request:
     Anything not named here is refused, so there is no way to pass a docker
     flag. The image must be on the runner's allowlist; the network is the
     configured one or none; a cache is named by a short word and becomes the
-    volume `vrun-cache-<word>`; sizes are held to the configured maxima.
+    volume `vrun-cache-<word>`; sizes are held to the configured maxima. Warm
+    paths are plain relative paths (warm.check); the volume they are kept in
+    is named by the runner, from the ticket's client among other things.
     """
     def bad(message: str, status: int = 400) -> Refused:
         return Refused(status, message)
@@ -707,12 +724,18 @@ def check_request(config: Config, raw: object) -> Request:
     detach = raw.get("detach", False)
     if not isinstance(detach, bool):
         raise bad("detach must be true or false")
+    kept = None
+    if "warm" in raw:
+        try:
+            kept = warmth.check(raw["warm"])
+        except ValueError as error:
+            raise bad(str(error)) from None
     return Request(
         command=command, image=image, workdir=workdir,
         cpus=amount("cpus", min(config.default_cpus, config.cpu_limit), config.cpu_limit),
         memory=memory, timeout=amount("timeout", min(config.default_timeout, config.max_timeout), config.max_timeout),
         network=config.docker_network if network == "default" else "none",
-        caches=caches, outputs=outputs, detach=detach)
+        caches=caches, outputs=outputs, detach=detach, warm=kept)
 
 
 def _public_error(error: Exception) -> str:
@@ -740,6 +763,10 @@ class Record:
         self.error = ""                     # why the runner failed, when state is failed
         self.clean: Optional[bool] = None   # whether everything the run created was removed
         self.outputs: Optional[Packed] = None
+        # For a request with warm paths: what became of the tree's slot (warm.Slots), and the
+        # snapshot's files as unpacked, which the slot's record is made from.
+        self.warm: Optional[dict] = None
+        self.files: list = []
         self.tail = bytearray()
         self.finished_at: Optional[float] = None
         self.accepted_at = time.monotonic()         # when the runner took the request
@@ -762,6 +789,8 @@ class Record:
         found = {"run_id": self.run_id, "state": self.state, "detached": self.request.detach,
                  "exit_status": self.exit_status, "outcome": self.outcome, "error": self.error,
                  "clean": self.clean, "outputs": self.outputs.describe() if self.outputs else None}
+        if self.request.warm is not None:
+            found["warm"] = self.warm
         if self.state == "failed":
             found["code"] = RUNNER_FAILED
         if tail:
@@ -800,6 +829,8 @@ class Service:
         self._active = 0
         self._stopping = False
         self._sweeping: set = set()     # run ids whose leftovers the sweeper is removing now
+        self.slots = warmth.Slots(self.work_root, docker=self.docker, max_slots=config.warm_max_slots,
+                                  max_slot_bytes=config.warm_max_slot_bytes, budget_bytes=config.warm_budget_bytes)
         # Run ids a ticket has started, until that ticket expires. Kept on disk
         # too, so a restart does not let a still-valid ticket start a run again.
         self._started: Dict[str, int] = {}
@@ -962,10 +993,15 @@ class Service:
         log.info("run %s client %s: starting image=%s cpus=%g memory=%s network=%s detached=%s",
                  record.run_id, record.client, request.image, request.cpus, request.memory, request.network,
                  request.detach)
+        lease = None
         try:
             with run:
                 record.executed_at = time.monotonic()
                 record.state = "running"
+                if request.warm is not None and not record.cancelled.is_set():
+                    lease, record.warm = self._acquire_slot(record)
+                    if lease is not None:
+                        run.spec = replace(run.spec, warm=lease.mounts)
                 for chunk in run.output():
                     record.keep_tail(chunk)
                     if emit is not None:
@@ -986,6 +1022,13 @@ class Service:
             log.exception("run %s: unexpected failure", record.run_id)
             record.error = "the runner failed unexpectedly"
         finally:
+            if lease is not None:
+                # After the run's own clean-up, so that its container no longer holds the volume.
+                # A slot is kept only from a command that ended by itself: what a killed build
+                # left may be half-written and look finished to the next one.
+                ended = run.outcome == ex.EXITED and not record.error and not run.cleanup_errors
+                record.warm = self.slots.release(lease, ended, "" if ended else
+                                                 "the run did not end by itself, so what it built is not kept")
             # Clean means it was looked at: no reported leftover, and the directory really gone.
             record.clean = not run.cleanup_errors and not os.path.lexists(Path(run.spec.workspace).parent)
             if record.error or record.exit_status is None:
@@ -1000,6 +1043,18 @@ class Service:
             log.info("run %s client %s: %s exit=%s outcome=%s clean=%s%s", record.run_id, record.client,
                      record.state, record.exit_status, record.outcome, record.clean,
                      f" error={record.error!r}" if record.error else "")
+
+    def _acquire_slot(self, record: Record) -> tuple:
+        """The warm slot of the run's tree, if it can be had: (lease or None, what to tell the client)."""
+        spec = record.run.spec
+        try:
+            return self.slots.acquire(record.run_id, record.client, spec.image, Path(spec.workspace),
+                                      record.request.warm, record.files, spec.create_timeout)
+        except Exception:       # a slot is an optimisation: without one the run is cold, never failed
+            log.exception("run %s: its warm slot could not be had", record.run_id)
+            return None, {"state": "cold", "kept": False, "bytes": None, "reason": "the slot could not be had"}
+        finally:
+            record.files = []
 
     def find(self, found: tickets.Ticket) -> Record:
         with self._lock:
@@ -1342,14 +1397,17 @@ class Handler(BaseHTTPRequestHandler):
             spec = service.prepare(record, found.expires)
             body = _Body(self, record.cancelled)
             members = unpack_snapshot(body, Path(spec.workspace), max_unpacked_bytes=config.max_unpacked_bytes,
-                                      max_members=config.max_members)
+                                      max_members=config.max_members,
+                                      files=record.files if request.warm is not None else None)
             ex.validate(spec)
+            if request.warm is not None:
+                warmth.mount_points(Path(spec.workspace), request.warm.paths, spec.workdir)
         except Exception as error:
             if isinstance(error, Refused):
                 refusal = error
             elif isinstance(error, UploadError):
                 refusal = Refused(408, str(error), drain=False)     # it stalled; more waiting helps nobody
-            elif isinstance(error, (SnapshotError, ex.SpecError)):
+            elif isinstance(error, (SnapshotError, ex.SpecError, warmth.WarmError)):
                 refusal = Refused(413 if isinstance(error, SnapshotTooLarge) else 400, str(error))
             else:
                 log.exception("run %s: could not be prepared", record.run_id)

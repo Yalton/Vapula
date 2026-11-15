@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
+import hashlib
 import http.client
 import json
 import math
@@ -439,6 +440,52 @@ def path_pattern(pattern, floating=False):
     return re.compile(expression + "(?:/.*)?", re.DOTALL)
 
 
+_WARM_PATH = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
+MAX_WARM_PATHS = 16
+
+
+def warm_paths(values):
+    """The `[warm] paths` of the repository file as the runner takes them, or ValueError.
+
+    The runner's rule (check in runner/vapula_runner/warm.py), kept identical so that a
+    mistake is found here and not after the snapshot is sent. Unlike `outputs`, a warm path
+    is no pattern: each one is a directory the runner mounts before the command starts, so
+    it has to be known by name. One `/` at the end is allowed and dropped.
+    """
+    found = []
+    for value in values:
+        path = value[:-1] if value.endswith("/") and len(value) > 1 else value
+        if any(char in path for char in "*?["):
+            raise ValueError(f"{_show(value)!r} has wildcards; a warm path names one directory, "
+                             "such as src/Core/obj")
+        names = path.split("/")
+        if any(name in (".", "..") for name in names):
+            raise ValueError(f"{_show(value)!r} must be relative and stay inside the tree")
+        if not _WARM_PATH.fullmatch(path) or len(path) > 255:
+            raise ValueError(f"{_show(value)!r} must be a relative path of plain names "
+                             "(letters, digits, '.', '_' and '-'), at most 255 characters")
+        if len(names) > 16:
+            raise ValueError(f"{_show(value)!r} is too deep")
+        if any(name.lower() == ".git" for name in names):
+            raise ValueError(f"{_show(value)!r} is inside .git")
+        found.append(path)
+    if len(found) > MAX_WARM_PATHS:
+        raise ValueError(f"at most {MAX_WARM_PATHS} paths")
+    for path in found:
+        if found.count(path) > 1:
+            raise ValueError(f"{path!r} is listed twice")
+        if any(path.startswith(other + "/") for other in found):
+            raise ValueError(f"{path!r} lies inside another warm path")
+    return found
+
+
+def tree_identity(top):
+    """A name for this working tree that its warm slot is kept under: the same for every run
+    from this directory on this machine, and it says nothing of either to the runner."""
+    where = socket.gethostname() + "\0" + os.path.realpath(top)
+    return hashlib.sha256(where.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+
+
 def load_run_file(top):
     """The repository file as a dict with every key present, or None when the tree has none.
 
@@ -492,6 +539,12 @@ def load_run_file(top):
                 raise bad(f"{name}: {error}") from None
         return values
 
+    def warm(values):
+        try:
+            return warm_paths(values)
+        except ValueError as error:
+            raise bad(f"[warm] paths: {error}") from None
+
     take(raw, "", ("image", "requires", "cpus", "timeout", "network", "cache", "warm", "snapshot", "outputs"))
     image = raw.get("image", "")
     if not isinstance(image, str):
@@ -509,7 +562,7 @@ def load_run_file(top):
         "timeout": amount("timeout"),
         "network": network,
         "cache": dict(cache),
-        "warm": patterns(strings(table("warm", ("paths",)).get("paths", []), "[warm] paths"), "[warm] paths", False),
+        "warm": warm(strings(table("warm", ("paths",)).get("paths", []), "[warm] paths")),
         "exclude": patterns(strings(table("snapshot", ("exclude",)).get("exclude", []), "[snapshot] exclude"),
                             "[snapshot] exclude", True),
         "outputs": patterns(strings(table("outputs", ("paths",)).get("paths", []), "[outputs] paths"),
@@ -1348,8 +1401,22 @@ def run(args):
         request["outputs"] = described["outputs"]
     if args.detach:
         request["detach"] = True
-    # --clean and [warm] wait for warm slots: until the runner keeps build
-    # directories, every run starts from a fresh tree and is clean already.
+    if described["warm"]:
+        # The build directories the runner keeps for this tree between runs. The tree's
+        # identity and the repository's name pick the slot, with this client's name, which
+        # the runner takes from the ticket. Without [warm] every run starts from a fresh
+        # tree, and --clean has nothing to discard.
+        for path in described["warm"]:
+            if directory.startswith(path + "/"):
+                raise RunError(EX_USAGE, f"this directory is inside the warm path {path!r} of {RUN_FILE}; "
+                                         "run from that path itself or from outside it")
+        hint = repo_hint(top)
+        if hint:
+            request["warm"] = {"paths": described["warm"], "repo": hint, "tree": tree_identity(top)}
+            if args.clean:
+                request["warm"]["clean"] = True
+        else:
+            _note("this repository has no name the runner could keep build directories under; the run is cold")
     try:
         sent = canonical_request(request)
     except ValueError as error:     # a command-line word that is not text (a file name in another encoding)
@@ -1381,6 +1448,14 @@ def run(args):
     try:
         with tempfile.TemporaryFile(dir=_scratch()) as snapshot:
             entries, left_out = snapshot_entries(top, described["exclude"])
+            if "warm" in request:
+                for entry in entries:
+                    inside = [path for path in described["warm"] if (entry[1] + "/").startswith(path + "/")]
+                    if inside:
+                        # Mounted over by the kept directory, the file would be missing from the run.
+                        raise RunError(EX_CONFIG, f"{RUN_FILE}: warm path {inside[0]!r} holds {_show(entry[1])!r}, "
+                                                  "which is part of the snapshot; a warm path is build output: "
+                                                  "ignore it in .gitignore or under [snapshot] exclude")
             members, content = write_snapshot(top, entries, directory, snapshot, limit)
             snapshot.flush()
             size = snapshot.tell()
@@ -1476,6 +1551,15 @@ def _attend(args, router, runner, request, snapshot, size, top, outputs, limit, 
         raise RunError(EX_RUNNER, f"runner {_show(runner.name)} sent no usable exit status")
     if final.get("clean") is False:
         _note(f"runner {_show(runner.name)} could not remove everything run {runner.run_id} created; see its log")
+    kept = final.get("warm")
+    if isinstance(kept, dict):
+        reason = _show(str(kept.get("reason") or ""))[:300]
+        if kept.get("state") == "cold":
+            _note(f"the run was cold, without this tree's kept build directories: {reason or 'no reason given'}")
+        elif kept.get("kept") is False:
+            _note(f"what this run built was not kept for the next one: {reason or 'no reason given'}")
+        elif reason:
+            _note(f"this tree's kept build directories were replaced before the run: {reason}")
     if outcome == "timeout":
         status = EX_TIMEOUT
         _note(f"run {runner.run_id} reached its time limit on {_show(runner.name)} and was stopped")

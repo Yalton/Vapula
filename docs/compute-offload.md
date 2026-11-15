@@ -132,7 +132,7 @@ timeout  = 3600
 nuget = "/home/worker/.nuget/packages"
 
 [warm]                        # build directories kept between runs (opt-in, see below)
-paths = ["bin", "obj", "tests/**/bin", "tests/**/obj"]
+paths = ["bin", "obj", "tests/Core.Tests/bin", "tests/Core.Tests/obj"]   # directories by name; no wildcards
 
 [snapshot]
 exclude = ["Assets/**/*.png", "*.import"]   # on top of .gitignore
@@ -330,6 +330,33 @@ slots would be pointless.
 on a clean build. `vapula run --clean` discards the slot before the run.
 The controller's verify step always runs clean. A slot is also discarded
 when the run image changes.
+
+**As built** (`runner/README.md`, "Warm slots", has the detail). Where the
+runner differs from the paragraphs above:
+
+- **Warm paths are directories named in full, without wildcards.** Each is
+  mounted into the run before the command starts, so it must be known by
+  name. A snapshot that holds files under a warm path is refused, and
+  outputs beneath a warm path are not copied back.
+- **Per client means per token.** The slot's key is the authenticated
+  client name of the ticket with the repository and the tree, so two
+  agents with different tokens in one working tree have two slots, each
+  counted towards the repository's three.
+- **The client's times are not trusted alone.** The runner keeps the list
+  of the last snapshot's files per slot and gives a new or changed file its
+  own present time, so an edit made during a run, or on a machine whose
+  clock is behind, is never taken for built already.
+- **A slot is kept only after a command that ended by itself.** After a
+  timeout, a cancel or a runner failure it is deleted. It is also deleted
+  when the image's ID changes under the same name, when the runner's
+  records of it are missing, and when it cannot be measured.
+- **Slots belong to one runner.** Two runners on one host do not share or
+  count each other's slots.
+- The total budget counts warm slots only until pruning is built; cache
+  volumes are not measured yet.
+- Docker 26 or later on the host; on an older one runs are cold.
+- The three defaults are still the guesses below: nothing has been
+  measured.
 
 ### Pruning
 
