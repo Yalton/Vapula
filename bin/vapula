@@ -1082,8 +1082,12 @@ class _Runner:
         try:
             connection.connect()
         except OSError as error:
+            # Refused means nothing listens there. No answer at all from a host Vapula hears
+            # from is most often that host's firewall dropping the data port.
+            hint = ("; a firewall on that host may be dropping the data port (runner/README.md, "
+                    "\"Installing on a pool host\")" if isinstance(error, socket.timeout) else "")
             raise RunError(EX_UNREACHABLE, f"cannot reach runner {_show(self.name)} at {self.host} port {self.port}: "
-                                           f"{getattr(error, 'strerror', None) or error}") from None
+                                           f"{getattr(error, 'strerror', None) or error}{hint}") from None
         self.connection, self.socket = connection, connection.sock
         self.socket.settimeout(SEND_TIMEOUT)
         broken = False

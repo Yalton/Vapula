@@ -964,6 +964,17 @@ class RunTests(ClientCase):
         self.assertEqual(stopped["run_id"], router.tickets and runner_ticket.verify(
             SECRET, router.tickets[0], stopped["run_id"]).run_id)
 
+    def test_a_runner_that_does_not_answer_is_said_to_be_behind_a_firewall_and_a_refusal_is_not(self):
+        runner = cli._Runner("mlbox", "192.0.2.1", 8787, "ticket", 0, "r-1")
+        for error, hinted in ((socket.timeout("timed out"), True), (ConnectionRefusedError(111, "Connection refused"), False)):
+            with patch.object(cli.http.client.HTTPConnection, "connect", side_effect=error):
+                with self.assertRaises(cli.RunError) as raised:
+                    runner.start(b"{}", None, 0)
+            self.assertEqual(raised.exception.code, cli.EX_UNREACHABLE)
+            self.assertTrue(str(raised.exception).startswith("cannot reach runner mlbox at 192.0.2.1 port 8787: "))
+            self.assertEqual("a firewall on that host may be dropping the data port" in str(raised.exception), hinted)
+            self.assertNotIn("\n", str(raised.exception))
+
     def test_69_when_vapula_cannot_be_reached_or_has_no_compute(self):
         runner = self.fake()
         self.configure(self.closed_port())

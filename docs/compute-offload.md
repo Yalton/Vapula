@@ -430,6 +430,18 @@ private address ranges from the run network, with an explicit allowance for
 the package cache or registry if one is configured. A repository file may
 set `network = "none"` for runs that need nothing.
 
+**As built** (`runner/install.sh`; `runner/README.md`, "Installing on a
+pool host"). The runner is a systemd user unit of an ordinary account, and
+the steps that need root are separate commands. Runs are attached to a
+Docker network of their own, and iptables rules for packets from its
+bridge reject private, carrier-shared and link-local destinations and
+everything addressed to the host itself, with allowances for named
+`ADDRESS:PORT` pairs and for port 53 of the host's private name servers
+(without which no name would resolve). A root unit puts the rules back at
+boot, and the runner does not start until they are in place. IPv6 is
+switched off on that network instead of being fenced. The same install
+opens the data port in ufw to a named source range when ufw is active.
+
 ## Trust
 
 Compute offload gives every permitted client the ability to execute
