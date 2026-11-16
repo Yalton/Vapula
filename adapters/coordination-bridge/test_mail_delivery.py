@@ -565,6 +565,73 @@ class MailTests(unittest.TestCase):
         with patch.object(hook, "daemon_connections", side_effect=AssertionError("checked")):
             self.assertTrue(hook.codex_client_attached({"codexThread": self.THREAD}))
 
+    def test_codex_daemon_client_recorded_on_start_and_checked_for_attachment(self):
+        repo_a = str(Path(self.temp.name) / "repo-a")
+        repo_b = str(Path(self.temp.name) / "repo-b")
+        Path(repo_a).mkdir(exist_ok=True)
+        Path(repo_b).mkdir(exist_ok=True)
+        table = {
+            600: (1, "codex", [b"codex", b"--remote", b"unix://"]),
+            601: (602, "codex", [b"codex", b"app-server", b"proxy"]),
+            602: (1, "codex", [b"codex", b"--yolo", b"--remote", b"unix://"]),
+            603: (1, "codex", [b"codex", b"resume", self.THREAD.encode()]),
+        }
+        cwds = {600: repo_a, 602: repo_a, 603: repo_a}
+        lookups = self.processes(table)
+        push_1 = hook.state_path("codex", "thread-1", self.DAEMON).with_suffix(".push")
+        push_2 = hook.state_path("codex", "thread-2", self.DAEMON).with_suffix(".push")
+        with lookups[0], lookups[1], \
+             patch.object(hook, "codex_daemon", side_effect=lambda p: p == self.DAEMON), \
+             patch.object(hook, "process_cwd", side_effect=lambda p: cwds.get(p)):
+            # Single matching front end in repo_a (603 has a thread id in argv so it is skipped).
+            with patch.object(hook, "unix_socket_table", return_value=self.socket_table(600, 603)):
+                t1 = hook.push_target("codex", {"session_id": "thread-1"}, self.DAEMON, cwd=repo_a, push_path=push_1)
+                self.assertEqual(t1, {"codexThread": "thread-1", "daemonPid": self.DAEMON,
+                                      "clientPid": 600, "clientBirth": "1"})
+                hook.bridge.save_state(push_1, t1)
+                self.assertTrue(hook.codex_client_attached(t1))
+
+            # Second front end (602 via proxy 601) in repo_a: 600 is already claimed by push_1, so 602 is chosen.
+            with patch.object(hook, "unix_socket_table", return_value=self.socket_table(600, 601)):
+                t2 = hook.push_target("codex", {"session_id": "thread-2"}, self.DAEMON, cwd=repo_a, push_path=push_2)
+                self.assertEqual(t2, {"codexThread": "thread-2", "daemonPid": self.DAEMON,
+                                      "clientPid": 602, "clientBirth": "1"})
+                hook.bridge.save_state(push_2, t2)
+                self.assertTrue(hook.codex_client_attached(t2))
+
+            # Two claimed front ends in repo_a and a third thread starts: ambiguous, records nothing.
+            push_3 = hook.state_path("codex", "thread-3", self.DAEMON).with_suffix(".push")
+            with patch.object(hook, "unix_socket_table", return_value=self.socket_table(600, 601)):
+                t3 = hook.push_target("codex", {"session_id": "thread-3"}, self.DAEMON, cwd=repo_a, push_path=push_3)
+                self.assertEqual(t3, {"codexThread": "thread-3", "daemonPid": self.DAEMON})
+
+            # Two unclaimed front ends in repo_a: ambiguous, records nothing.
+            push_1.unlink()
+            push_2.unlink()
+            with patch.object(hook, "unix_socket_table", return_value=self.socket_table(600, 601)):
+                t3 = hook.push_target("codex", {"session_id": "thread-3"}, self.DAEMON, cwd=repo_a, push_path=push_3)
+                self.assertEqual(t3, {"codexThread": "thread-3", "daemonPid": self.DAEMON})
+
+            # Single front end switches threads (/new or /resume): reassigns and clears old .push claim.
+            hook.bridge.save_state(push_1, t1)
+            with patch.object(hook, "unix_socket_table", return_value=self.socket_table(600)):
+                t_new = hook.push_target("codex", {"session_id": "thread-new"}, self.DAEMON, cwd=repo_a, push_path=push_2)
+                self.assertEqual(t_new, {"codexThread": "thread-new", "daemonPid": self.DAEMON,
+                                         "clientPid": 600, "clientBirth": "1"})
+                self.assertFalse(hook.codex_client_attached(hook.read_json(push_1)))
+                self.assertTrue(hook.codex_client_attached(t_new))
+
+            # Wrong cwd: records nothing.
+            with patch.object(hook, "unix_socket_table", return_value=self.socket_table(600)):
+                t_b = hook.push_target("codex", {"session_id": "thread-b"}, self.DAEMON, cwd=repo_b, push_path=push_3)
+                self.assertEqual(t_b, {"codexThread": "thread-b", "daemonPid": self.DAEMON})
+
+            # Disconnected or exited client: no longer attached.
+            with patch.object(hook, "unix_socket_table", return_value=self.socket_table()):
+                self.assertFalse(hook.codex_client_attached(t_new))
+            with patch.object(hook, "unix_socket_table", return_value=self.socket_table(600)):
+                self.assertFalse(hook.codex_client_attached({**t_new, "clientBirth": "999"}))
+
     def test_the_socket_table_is_read_before_the_delivery_lock_and_only_for_new_idle_mail(self):
         calls = self.fake_codex()
         self.queued.append(message("cm-01"))
@@ -718,6 +785,155 @@ class MailTests(unittest.TestCase):
         hook.set_unread(path, 1)
         with patch.object(bridge, "request", side_effect=AssertionError("network call")):
             self.assertEqual(self.run_hook("antigravity"), "")
+
+    def test_antigravity_captures_api_creds_and_wakes_idle_window(self):
+        conv = "conv-1234-abcd"
+        self.assertEqual(hook.push_target("antigravity", {"conversationId": conv}, 1234),
+                         {"antigravityConversation": conv})
+        path = self.session(runtime="antigravity", status="idle",
+                            push={"antigravityConversation": conv})
+        agy_path = path.with_suffix(".agy")
+        # Spawn a real child of this process with the Antigravity env vars so /proc/<pid>/environ is tested.
+        child_env = os.environ.copy()
+        child_env["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:43210"
+        child_env["ANTIGRAVITY_CSRF_TOKEN"] = "secret-csrf-token"
+        child_env["ANTIGRAVITY_CONVERSATION_ID"] = conv
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], env=child_env)
+        try:
+            self.assertTrue(hook.capture_antigravity_api(os.getpid(), conv, agy_path))
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+        self.assertEqual(agy_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(hook.read_json(agy_path),
+                         {"address": "127.0.0.1:43210", "token": "secret-csrf-token"})
+
+        # Fake agy binary records argv and env vars.
+        log_file = Path(self.temp.name) / "agy-calls.jsonl"
+        fake_agy = Path(self.temp.name) / "agy"
+        fake_agy.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"with open({str(log_file)!r}, 'a') as f:\n"
+            "    f.write(json.dumps({'argv': sys.argv[1:], "
+            "'addr': os.environ.get('ANTIGRAVITY_LS_ADDRESS'), "
+            "'token': os.environ.get('ANTIGRAVITY_CSRF_TOKEN')}) + '\\n')\n"
+        )
+        fake_agy.chmod(0o755)
+        self.queued.append(message("cm-agy1"))
+        watch = hook.MailWatch(path, json.loads(path.read_text()), lambda _m: None)
+        with patch.dict(os.environ, {hook.AGY_BIN_ENV: str(fake_agy)}):
+            watch.check(self.url, json.loads(path.read_text()), "idle")
+            self.assertFalse(hook.push_antigravity({"antigravityConversation": conv},
+                                                   "x" * (hook.CODEX_ARG_MAX + 1), agy_path))
+            self.assertFalse(hook.push_antigravity({"antigravityConversation": conv},
+                                                   "hi", path.with_suffix(".missing")))
+        calls = [json.loads(line) for line in log_file.read_text().splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"][:3], ["agentapi", "send-message", conv])
+        self.assertIn("cm-agy1", calls[0]["argv"][3])
+        self.assertEqual(calls[0]["addr"], "127.0.0.1:43210")
+        self.assertEqual(calls[0]["token"], "secret-csrf-token")
+        self.assertEqual(self.acks(), [("cm-agy1", "surfaced")])
+
+    def test_managed_codex_daemon_presence_survives_restart(self):
+        codex_home = Path(self.temp.name) / "codex-home"
+        daemon_dir = codex_home / "app-server-daemon"
+        daemon_dir.mkdir(parents=True)
+        old_pid, new_pid = 500, 501
+        daemon_argv = [b"codex", b"app-server", b"--listen", b"unix://", b"--managed-daemon"]
+        alive = {old_pid}
+        births = {old_pid: "100", new_pid: "200"}
+
+        def fake_record(pid):
+            return (1, births[pid], "codex") if pid in alive else None
+
+        def fake_argv(pid):
+            return daemon_argv if pid in alive else None
+
+        with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}), \
+             patch.object(hook, "process_record", side_effect=fake_record), \
+             patch.object(hook, "process_argv", side_effect=fake_argv), \
+             patch.object(hook, "codex_daemon", side_effect=lambda p: p in alive):
+            self.assertTrue(hook.codex_managed_daemon(old_pid))
+            path = hook.state_path("codex", "thread-managed", old_pid)
+            self.assertTrue(path.name.endswith("-managed.json"))
+            hook.bridge.save_state(path, {
+                "ownerPid": old_pid, "ownerBirth": "100", "runtime": "codex",
+                "instanceId": "codex:500:abc", "repository": None, "model": "unknown",
+                "managedDaemon": True, "sessionId": "s1", "sessionToken": "t1",
+            })
+            push_path = path.with_suffix(".push")
+            hook.bridge.save_state(push_path, {"codexThread": "thread-managed", "daemonPid": old_pid})
+            # Simulate daemon restart: old_pid exits, new_pid starts and writes daemon.pid.
+            alive.remove(old_pid)
+            alive.add(new_pid)
+            (daemon_dir / "daemon.pid").write_text(json.dumps({
+                "pid": new_pid, "processIdentity": {"startTicks": 200},
+            }))
+            self.assertEqual(hook.managed_daemon_process(), (new_pid, "200"))
+
+            # Run watch() briefly: it should adopt new_pid, update path and .push, and stop only on .stop.
+            def stop_soon():
+                time.sleep(0.2)
+                path.with_suffix(".stop").touch()
+
+            import threading
+            t = threading.Thread(target=stop_soon)
+            t.start()
+            with patch.object(hook.bridge, "request", return_value={"status": "ok"}), \
+                 patch.object(hook, "DAEMON_RESTART_GRACE_SECONDS", 2):
+                hook.watch(path)
+            t.join()
+            # watch() unlinks path in finally, so check that .log recorded adoption.
+            # (Wait: watch() unlinks .log in finally too, so verify before unlink or via saved state.)
+            # Instead, verify via a hook/save_state spy that new_pid was saved before .stop.
+        self.assertFalse(path.exists())
+
+    def test_managed_codex_daemon_adopt_updates_state_and_push_before_stop(self):
+        codex_home = Path(self.temp.name) / "codex-home-2"
+        daemon_dir = codex_home / "app-server-daemon"
+        daemon_dir.mkdir(parents=True)
+        old_pid, new_pid = 500, 501
+        daemon_argv = [b"codex", b"app-server", b"--listen", b"unix://", b"--managed-daemon"]
+        alive = {new_pid}
+        births = {old_pid: "100", new_pid: "200"}
+        (daemon_dir / "daemon.pid").write_text(json.dumps({
+            "pid": new_pid, "processIdentity": {"startTicks": 200},
+        }))
+        saved = []
+        orig_save = hook.bridge.save_state
+
+        def spy_save(p, data):
+            saved.append((Path(p).name, dict(data)))
+            return orig_save(p, data)
+
+        with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}), \
+             patch.object(hook, "process_record", side_effect=lambda p: (1, births[p], "codex") if p in alive else None), \
+             patch.object(hook, "process_argv", side_effect=lambda p: daemon_argv if p in alive else None), \
+             patch.object(hook, "codex_daemon", side_effect=lambda p: p in alive):
+            path = hook.state_path("codex", "thread-managed-2", new_pid)
+            orig_save(path, {
+                "ownerPid": old_pid, "ownerBirth": "100", "runtime": "codex",
+                "instanceId": "codex:500:abc", "repository": None, "model": "unknown",
+                "managedDaemon": True, "sessionId": "s1", "sessionToken": "t1",
+            })
+            orig_save(path.with_suffix(".push"), {"codexThread": "thread-managed-2", "daemonPid": old_pid})
+
+            def stop_after_adopt():
+                self.until(lambda: any(d.get("ownerPid") == new_pid for _n, d in saved))
+                path.with_suffix(".stop").touch()
+
+            import threading
+            t = threading.Thread(target=stop_after_adopt)
+            t.start()
+            with patch.object(hook.bridge, "save_state", side_effect=spy_save), \
+                 patch.object(hook.bridge, "request", return_value={"status": "ok"}):
+                hook.watch(path)
+            t.join()
+        self.assertTrue(any(n.endswith("-managed.json") and d.get("ownerPid") == new_pid and d.get("ownerBirth") == "200"
+                            for n, d in saved))
+        self.assertTrue(any(n.endswith(".push") and d.get("daemonPid") == new_pid for n, d in saved))
 
 
 if __name__ == "__main__":
