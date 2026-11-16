@@ -2409,7 +2409,7 @@ class Store(ApprovalsMixin):
 
     def compute_create_run(self, client, command, *, cores, labels=(), repo_hint="", max_concurrent=None,
                            max_per_hour=None, queue_until=None, pinned_host="", cpus=None, memory_bytes=None,
-                           warm_key="", clock=time.time):
+                           warm_key="", queued_at=None, clock=time.time):
         """Queue a run for API client *client* and return its id. *command* is the argv.
         *queue_until*: when it stops waiting for a host (None: no deadline). *pinned_host*: the
         one host it may run on ('' any). *cpus*: the cpus as asked, of which *cores* is the whole
@@ -2456,7 +2456,8 @@ class Store(ApprovalsMixin):
                        "queued_at, queue_until, pinned_host, cpus, memory_bytes, warm_key) "
                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (run_id, client, repo_hint, json.dumps(command), json.dumps(sorted(set(labels))),
-                        int(cores), at, queue_until, pinned_host, None if cpus is None else float(cpus),
+                        int(cores), at if queued_at is None else float(queued_at), queue_until, pinned_host,
+                        None if cpus is None else float(cpus),
                         None if memory_bytes is None else int(memory_bytes), warm_key))
         return run_id
 
