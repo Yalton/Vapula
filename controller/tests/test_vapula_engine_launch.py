@@ -1029,3 +1029,43 @@ class AntigravityDirectTests(unittest.TestCase):
         self.assertEqual(self.store.thread(tid)["state"], "usage-wait")
         self.assertEqual(self.store.attempt(aid)["status"], "usage-wait")
 
+
+class TranscriptSaveOnStopTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name) / "workspaces"
+        self.root.mkdir()
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.eng = engine.Engine(self.store, CFG, MagicMock(), MagicMock(),
+                                 workspace_root=self.root, token="SECRET_GITEA")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_stop_attempt_saves_transcript_with_secrets_before_stopping(self):
+        from fleet import worker_transcript
+        tid = self.store.create_direct("claude", "o/r", "work")
+        aid = self.store.new_attempt(tid, f"direct/{tid}", str(self.root / "w"), "claude", runtime="claude-code")
+        self.store.update_attempt(aid, container="fleet-direct-abc")
+        attempt = self.store.attempt(aid)
+        self.eng._grants["fleet-direct-abc"] = "BROKER_TOK"
+        order = []
+        with patch.object(worker_transcript, "save", side_effect=lambda *a, **kw: order.append(("save", a, kw))) as save, \
+             patch("fleet.launch.stop_and_revoke", side_effect=lambda name: order.append(("stop", name)) or {}):
+            self.eng._stop_attempt(attempt)
+        self.assertEqual([o[0] for o in order], ["save", "stop"])
+        save.assert_called_once()
+        self.assertEqual(save.call_args.args, (self.root.parent / worker_transcript.DIRECTORY, "fleet-direct-abc"))
+        self.assertEqual(save.call_args.kwargs["secrets"], ("SECRET_GITEA", "BROKER_TOK"))
+
+    def test_transcript_save_failure_is_logged_and_does_not_block_stop(self):
+        from fleet import worker_transcript
+        tid = self.store.create_direct("claude", "o/r", "work")
+        aid = self.store.new_attempt(tid, f"direct/{tid}", str(self.root / "w"), "claude", runtime="claude-code")
+        self.store.update_attempt(aid, container="fleet-direct-abc")
+        attempt = self.store.attempt(aid)
+        with patch.object(worker_transcript, "save", side_effect=OSError("disk full")), \
+             patch("fleet.launch.stop_and_revoke", return_value={}) as stop:
+            self.eng._stop_attempt(attempt)
+        stop.assert_called_once_with("fleet-direct-abc")
+

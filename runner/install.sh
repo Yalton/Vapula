@@ -46,6 +46,8 @@ ROOT_ETC=/etc/vapula-runner
 FENCE_CONF="$ROOT_ETC/fence.conf"
 FENCE_UNIT=vapula-runner-fence.service
 FENCE_UNIT_PATH="/etc/systemd/system/$FENCE_UNIT"
+FENCE_TIMER=vapula-runner-fence.timer
+FENCE_TIMER_PATH="/etc/systemd/system/$FENCE_TIMER"
 MARKER_DIR=/run/vapula-runner
 MARKER="$MARKER_DIR/fence-$BRIDGE"
 
@@ -633,20 +635,67 @@ except ConfigError as error:
 
 # --- uninstall and check-clean (the runner's account) ---------------------------
 
+runner_instance() {
+    local resolved
+    resolved=$(readlink -f "$WORK_ROOT" 2>/dev/null) || resolved=$WORK_ROOT
+    if have python3; then
+        python3 -c 'import hashlib, os, sys; print(hashlib.sha256(os.fsencode(sys.argv[1])).hexdigest()[:16])' "$resolved"
+    elif have sha256sum; then
+        printf '%s' "$resolved" | sha256sum | cut -c1-16
+    fi
+}
+
+other_runners_present() {
+    local inst=$1 home
+    if [ -n "$inst" ] && docker_usable; then
+        local all_ids my_ids
+        all_ids=$(docker ps --all --quiet --filter "label=$LABEL" 2>/dev/null) || all_ids=
+        my_ids=$(docker ps --all --quiet --filter "label=$LABEL" --filter "label=vapula.runner.instance=$inst" 2>/dev/null) || my_ids=
+        if [ -n "$all_ids" ] && [ -n "$(grep -vxFf <(printf '%s\n' "$my_ids") <(printf '%s\n' "$all_ids") || true)" ]; then
+            return 0
+        fi
+        all_ids=$(docker volume ls --quiet --filter "label=$LABEL" --filter "label=vapula.runner.kind=warm" 2>/dev/null) || all_ids=
+        my_ids=$(docker volume ls --quiet --filter "label=$LABEL" --filter "label=vapula.runner.kind=warm" --filter "label=vapula.runner.instance=$inst" 2>/dev/null) || my_ids=
+        if [ -n "$all_ids" ] && [ -n "$(grep -vxFf <(printf '%s\n' "$my_ids") <(printf '%s\n' "$all_ids") || true)" ]; then
+            return 0
+        fi
+    fi
+    for home in "$(dirname "$HOME")"/*; do
+        [ -d "$home" ] || continue
+        [ "$home" != "$HOME" ] || continue
+        if [ -e "$home/.config/systemd/user/$UNIT" ] || [ -d "$home/.local/share/vapula-runner/work" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Print what is left of the runner, one item per line.
 leftovers() {
-    local path found
-    for path in "$UNIT_DIR/$UNIT" "$CODE_DIR" "$CONFIG_DIR" "$STATE_DIR" "$FENCE_UNIT_PATH" "$ROOT_LIB" "$ROOT_ETC" "$MARKER_DIR"; do
+    local path found inst
+    inst=$(runner_instance)
+    for path in "$UNIT_DIR/$UNIT" "$CODE_DIR" "$CONFIG_DIR" "$STATE_DIR" "$FENCE_UNIT_PATH" "$FENCE_TIMER_PATH" "$ROOT_LIB" "$ROOT_ETC" "$MARKER_DIR"; do
         if [ -e "$path" ] || [ -L "$path" ]; then say "file: $path"; fi
     done
     if [ -L "$UNIT_DIR/default.target.wants/$UNIT" ]; then say "file: $UNIT_DIR/default.target.wants/$UNIT"; fi
     if docker_usable; then
-        while IFS= read -r found; do [ -z "$found" ] || say "container: $found"; done \
-            < <(docker ps --all --filter "label=$LABEL" --format '{{.Names}}' 2>/dev/null)
-        while IFS= read -r found; do [ -z "$found" ] || say "volume: $found"; done \
-            < <(docker volume ls --filter "label=$LABEL" --format '{{.Name}}' 2>/dev/null)
-        while IFS= read -r found; do [ -z "$found" ] || say "network: $found"; done \
-            < <(docker network ls --filter "name=^${NETWORK}\$" --format '{{.Name}}' 2>/dev/null)
+        if [ -n "$inst" ]; then
+            while IFS= read -r found; do [ -z "$found" ] || say "container: $found"; done \
+                < <(docker ps --all --filter "label=$LABEL" --filter "label=vapula.runner.instance=$inst" --format '{{.Names}}' 2>/dev/null)
+            while IFS= read -r found; do [ -z "$found" ] || say "volume: $found"; done \
+                < <(docker volume ls --filter "label=$LABEL" --filter "label=vapula.runner.instance=$inst" --format '{{.Name}}' 2>/dev/null)
+        else
+            while IFS= read -r found; do [ -z "$found" ] || say "container: $found"; done \
+                < <(docker ps --all --filter "label=$LABEL" --format '{{.Names}}' 2>/dev/null)
+            while IFS= read -r found; do [ -z "$found" ] || say "volume: $found"; done \
+                < <(docker volume ls --filter "label=$LABEL" --format '{{.Name}}' 2>/dev/null)
+        fi
+        if ! other_runners_present "$inst"; then
+            while IFS= read -r found; do [ -z "$found" ] || say "volume: $found"; done \
+                < <(docker volume ls --filter "label=$LABEL" --filter "label=vapula.runner.kind=cache" --format '{{.Name}}' 2>/dev/null)
+            while IFS= read -r found; do [ -z "$found" ] || say "network: $found"; done \
+                < <(docker network ls --filter "name=^${NETWORK}\$" --format '{{.Name}}' 2>/dev/null)
+        fi
     else
         say "unknown: docker is not usable here, so containers, volumes and the run network were not looked for"
     fi
@@ -678,10 +727,11 @@ cmd_check_clean() {
 }
 
 cmd_uninstall() {
-    local keep_images=0
+    local keep_images=0 remove_caches=0
     while [ $# -gt 0 ]; do
         case $1 in
             --keep-images) keep_images=1; shift ;;
+            --remove-caches) remove_caches=1; shift ;;
             --dry-run) DRY=1; shift ;;
             *) die "uninstall: unknown option $1 (see --help)" ;;
         esac
@@ -709,15 +759,36 @@ cmd_uninstall() {
     fi
 
     if docker_usable; then
+        local inst others=0
+        inst=$(runner_instance)
+        if other_runners_present "$inst"; then others=1; fi
         local -a ids=()
-        while IFS= read -r found; do [ -z "$found" ] || ids+=("$found"); done \
-            < <(docker ps --all --quiet --filter "label=$LABEL" 2>/dev/null)
+        if [ -n "$inst" ]; then
+            while IFS= read -r found; do [ -z "$found" ] || ids+=("$found"); done \
+                < <(docker ps --all --quiet --filter "label=$LABEL" --filter "label=vapula.runner.instance=$inst" 2>/dev/null)
+        else
+            while IFS= read -r found; do [ -z "$found" ] || ids+=("$found"); done \
+                < <(docker ps --all --quiet --filter "label=$LABEL" 2>/dev/null)
+        fi
         [ ${#ids[@]} -eq 0 ] || run docker rm --force --volumes "${ids[@]}"
         ids=()
-        while IFS= read -r found; do [ -z "$found" ] || ids+=("$found"); done \
-            < <(docker volume ls --quiet --filter "label=$LABEL" 2>/dev/null)
+        if [ -n "$inst" ]; then
+            while IFS= read -r found; do [ -z "$found" ] || ids+=("$found"); done \
+                < <(docker volume ls --quiet --filter "label=$LABEL" --filter "label=vapula.runner.instance=$inst" 2>/dev/null)
+        else
+            while IFS= read -r found; do [ -z "$found" ] || ids+=("$found"); done \
+                < <(docker volume ls --quiet --filter "label=$LABEL" 2>/dev/null)
+        fi
         [ ${#ids[@]} -eq 0 ] || run docker volume rm --force "${ids[@]}"
-        if docker network inspect "$NETWORK" >/dev/null 2>&1; then
+        if [ "$others" = 0 ] || [ "$remove_caches" = 1 ]; then
+            ids=()
+            while IFS= read -r found; do [ -z "$found" ] || ids+=("$found"); done \
+                < <(docker volume ls --quiet --filter "label=$LABEL" --filter "label=vapula.runner.kind=cache" 2>/dev/null)
+            [ ${#ids[@]} -eq 0 ] || run docker volume rm --force "${ids[@]}"
+        else
+            say "leaving shared cache volumes (another runner is on this host; pass --remove-caches to remove them)"
+        fi
+        if [ "$others" = 0 ] && docker network inspect "$NETWORK" >/dev/null 2>&1; then
             run docker network rm "$NETWORK"
         fi
     fi
@@ -874,11 +945,11 @@ cmd_fence_apply() {
         say "+ iptables-restore -w --noflush, with:"
         fence_rules | sed 's/^/    /'
     else
-        have iptables && have iptables-restore || die "no iptables on this host: the fence cannot be put in place"
+        have iptables && have iptables-restore || { rm -f "$MARKER"; die "no iptables on this host: the fence cannot be put in place"; }
         # Docker makes DOCKER-USER and sends every forwarded packet through it first. Without
         # it Docker is not running, or not filtering with iptables, and the fence would hold nothing.
-        iptables -w -S DOCKER-USER >/dev/null 2>&1 || die "there is no DOCKER-USER chain: Docker is not running, or does not use iptables on this host (daemon.json: iptables false, or the nftables firewall backend). The fence is not in place and the runner will not start."
-        fence_rules | iptables-restore -w --noflush
+        iptables -w -S DOCKER-USER >/dev/null 2>&1 || { rm -f "$MARKER"; die "there is no DOCKER-USER chain: Docker is not running, or does not use iptables on this host (daemon.json: iptables false, or the nftables firewall backend). The fence is not in place and the runner will not start."; }
+        fence_rules | iptables-restore -w --noflush || { rm -f "$MARKER"; die "failed to apply fence rules"; }
     fi
     ensure_jump DOCKER-USER "$CHAIN_FWD"
     ensure_jump INPUT "$CHAIN_IN"
@@ -942,6 +1013,24 @@ ExecStart=$ROOT_LIB/install.sh fence-apply
 
 [Install]
 WantedBy=multi-user.target docker.service
+EOF
+}
+
+fence_timer() {
+    cat <<EOF
+# Written by $ROOT_LIB/install.sh root-install. Re-applies the Vapula compute
+# runner fence periodically in case the host firewall is flushed after boot.
+[Unit]
+Description=Vapula compute runner: re-check firewall fence
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=15s
+Unit=$FENCE_UNIT
+
+[Install]
+WantedBy=timers.target
 EOF
 }
 
@@ -1024,9 +1113,10 @@ cmd_root_install() {
             say "no private name server is allowed for run containers"
         fi
         fence_unit | write_file "$FENCE_UNIT_PATH" 644
+        fence_timer | write_file "$FENCE_TIMER_PATH" 644
         run systemctl daemon-reload
-        run systemctl enable "$FENCE_UNIT"
-        run systemctl restart "$FENCE_UNIT"
+        run systemctl enable "$FENCE_UNIT" "$FENCE_TIMER"
+        run systemctl restart "$FENCE_UNIT" "$FENCE_TIMER"
         if [ "$DRY" = 1 ]; then
             say "That unit runs '$ROOT_LIB/install.sh fence-apply', which would do:"
             conf_allow=(${allow[@]+"${allow[@]}"}) conf_dns=(${servers[@]+"${servers[@]}"})
@@ -1088,6 +1178,9 @@ cmd_root_uninstall() {
             die "the runner is still installed for $conf_user: run '$PROGRAM uninstall' as $conf_user first, or give --force"
         fi
     fi
+    if [ -e "$FENCE_TIMER_PATH" ] || [ "$DRY" = 1 ]; then
+        run systemctl disable --now "$FENCE_TIMER" || true
+    fi
     if [ -e "$FENCE_UNIT_PATH" ] || [ "$DRY" = 1 ]; then
         run systemctl disable --now "$FENCE_UNIT" || true
     fi
@@ -1098,7 +1191,7 @@ cmd_root_uninstall() {
             run ufw delete allow from "$item" to any port "$conf_port" proto tcp || warn "ufw did not remove the rule for $item; see 'ufw status numbered'"
         done
     fi
-    run rm -f "$FENCE_UNIT_PATH"
+    run rm -f "$FENCE_UNIT_PATH" "$FENCE_TIMER_PATH"
     run systemctl daemon-reload || true
     run rm -rf "$ROOT_ETC" "$ROOT_LIB"
     if [ "$DRY" = 0 ] && have iptables; then

@@ -764,3 +764,22 @@ def test_a_cache_volume_that_is_no_longer_the_runners_is_not_removed_after_a_fai
     assert "volume rm" not in fake.verbs() and (fake.state / "volume-vrun-cache-pip").exists()
     # The labels were read again just before the removal that did not happen.
     assert fake.verbs()[:4] == ["volume inspect", "volume create", "run", "volume inspect"]
+
+
+def test_cancel_interrupts_the_cache_volume_init_helper_and_removes_volume(fake, monkeypatch):
+    monkeypatch.setenv("FAKE_DOCKER_MODE", "prepare-hangs")
+    spec = fake.spec(caches=[ex.CacheVolume("vrun-cache-pip", "/home/worker/.cache/pip")])
+    with ex.Run(spec, docker=fake.docker) as run:
+        helper_file = fake.state / f"container-{ex.container_name(spec.run_id)}_init0"
+        def cancel_once_preparing():
+            deadline = time.monotonic() + 5
+            while not helper_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            run.cancel()
+        t = threading.Thread(target=cancel_once_preparing)
+        t.start()
+        list(run.output())
+        t.join(timeout=5)
+        assert run.outcome == ex.CANCELLED and run.exit_status == ex.CANCELLED_STATUS
+    assert not helper_file.exists()
+    assert not (fake.state / "volume-vrun-cache-pip").exists()

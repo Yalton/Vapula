@@ -116,18 +116,22 @@ def duplicate_of(row, peers):
     files and code identifiers, at least one of each, are all named in the peer's title.
     """
     words, files, quotes = _traits(row["title"], row.get("body") or "")
+    _, names = _named(row["title"])
     for peer in peers:
-        other_words, other_files, other_quotes = _traits(peer.get("title") or "", peer.get("description") or "")
+        peer_title = peer.get("title") or ""
+        other_words, other_files, other_quotes = _traits(peer_title, peer.get("description") or "")
+        _, other_names = _named(peer_title)
         shared_file = bool(files & other_files)
         if words == other_words:
             if len(words) >= DUPLICATE_TITLE_WORDS and (shared_file or not (files and other_files)):
                 return peer
             continue
         union = set(words) | set(other_words)
+        overlap_ok = not ((names - other_names) and (other_names - names))
         if shared_file and (quotes & other_quotes
-                            or len(set(words) & set(other_words)) >= DUPLICATE_OVERLAP * len(union)):
+                            or (overlap_ok and len(set(words) & set(other_words)) >= DUPLICATE_OVERLAP * len(union))):
             return peer
-        if _title_covers(row["title"], peer.get("title") or ""):
+        if _title_covers(row["title"], peer_title):
             return peer
     return None
 

@@ -52,8 +52,9 @@ MAX_BUSY_REASON = 200           # the controller's limit on why a host is busy e
 # What a controller is known to take. One from before a key refuses it (400), and is then told
 # what it does know: everything, everything but the cores in use by other work (a controller from
 # before vap-oq6f.58), not whether the host is busy elsewhere either (one from before
-# vap-oq6f.54), or none of these nor the warm slots (one from before vap-oq6f.45).
-FULL, NOT_CORES, NOT_BUSY, BARE = 3, 2, 1, 0
+# vap-oq6f.54), none of these nor the warm slots (one from before vap-oq6f.45), or only the
+# original registration fields without run limits (one from before vap-oq6f.34).
+FULL, NOT_CORES, NOT_BUSY, BARE, PRE_LIMITS = 4, 3, 2, 1, 0
 # What a heartbeat of each kind says that the next one down does not, for the log.
 _SAYS = {FULL: "says how many cores are in use by other work",
          NOT_CORES: "says whether the host is busy with other work", NOT_BUSY: "lists warm slots"}
@@ -374,9 +375,9 @@ class Control:
         # Two different numbers of cores: what the host gives the pool over all its runs, and
         # the most one run may ask for. With the limits of one run and the number of runs at
         # once, the controller sends here only what this runner will take.
-        facts = {"labels": sorted(set(self.config.labels)), "cores": self.config.pool_cores,
-                 "memory_mb": memory_mb(), "version": __version__, "data_url": self.address,
-                 "max_runs": self.config.max_runs, "max_run_cpus": self.config.cpu_limit,
+        base = {"labels": sorted(set(self.config.labels)), "cores": self.config.pool_cores,
+                "memory_mb": memory_mb(), "version": __version__, "data_url": self.address}
+        facts = {**base, "max_runs": self.config.max_runs, "max_run_cpus": self.config.cpu_limit,
                  "max_run_memory_bytes": self.config.memory_limit}
         busy = self._busy()
         # warm_slots: that this runner takes a request with `warm`; the router sends such a
@@ -388,7 +389,7 @@ class Control:
         # heartbeats leave the rest out.
         said = {**facts, "warm_slots": True, "busy": bool(busy), "busy_reason": busy}
         forms = ((FULL, {**said, **self._in_use}), (NOT_CORES, said),
-                 (NOT_BUSY, {**facts, "warm_slots": True}), (BARE, facts))
+                 (NOT_BUSY, {**facts, "warm_slots": True}), (BARE, facts), (PRE_LIMITS, base))
         first = ""
         for knows, body in self._each(forms):
             status, answer, why = self._call("/hosts/register", body)
@@ -403,6 +404,9 @@ class Control:
             log.warning("the controller does not know how many cores other work is using on a host (it "
                         "refused host_cores at registration); it may send a run here while they are in "
                         "use, and is offered the figure again every %g seconds", RETRY_NEWER_SECONDS)
+        elif knows == PRE_LIMITS:
+            log.warning("the controller is older (it refused max_runs at registration); registering "
+                        "without run limits and offering them again every %g seconds", RETRY_NEWER_SECONDS)
         elif knows == BARE:
             log.warning("the controller does not know warm slots (it refused warm_slots at registration); "
                         "it is not told which slots this host holds, nor when the host is busy with other "
@@ -440,7 +444,7 @@ class Control:
             again = self._knows < FULL and self._clock() >= self._retry_newer
             first = ""
             forms = []
-            for knows in range(FULL if again else self._knows, BARE - 1, -1):
+            for knows in range(FULL if again else self._knows, PRE_LIMITS - 1, -1):
                 body = dict(beat)
                 if knows >= NOT_BUSY:
                     # Which trees would start warm here, for the router's choice of host.
