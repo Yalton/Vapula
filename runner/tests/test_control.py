@@ -914,7 +914,7 @@ def test_a_registration_refused_either_way_is_a_failure_with_the_first_reason(tm
     script.answers["/hosts/register"] = (400, {"error": "labels must be a list"})
     with caplog.at_level(logging.WARNING, logger="vapula_runner"):
         loop.step()
-    assert len(script.of("/hosts/register")) == 3 and script.of("/hosts/heartbeat") == []
+    assert len(script.of("/hosts/register")) == 4 and script.of("/hosts/heartbeat") == []
     assert any("labels must be a list" in line for line in caplog.messages)
 
 
@@ -1193,6 +1193,24 @@ def test_a_controller_from_before_busy_or_warm_slots_is_still_registered_with(tm
         assert said(script.of("/hosts/register")[0]) == (12, 7.5)
         assert len(script.of("/hosts/heartbeat")) == 1
         assert not {"busy", "host_cores", "cores_in_use_elsewhere"} & set(script.of("/hosts/heartbeat")[0])
+
+
+def test_an_older_controller_refusing_max_runs_registers_without_limits(tmp_path, caplog):
+    loop, script, _, clock = make(tmp_path)
+    script.answers["/hosts/register"] = lambda body: (400, {"error": "unknown key 'max_runs'"}) \
+        if "max_runs" in body else (200, {"name": "h", "heartbeat_seconds": 5})
+    with caplog.at_level(logging.WARNING, logger="vapula_runner"):
+        assert loop.step() == 5
+    last = script.of("/hosts/register")[-1]
+    assert set(last) == {"labels", "cores", "memory_mb", "version", "data_url"}
+    assert any("older" in msg for msg in caplog.messages)
+    assert len(script.of("/hosts/heartbeat")) == 1
+    assert not {"slots", "busy", "host_cores", "cores_in_use_elsewhere"} & set(script.of("/hosts/heartbeat")[0])
+    # All forms refused: keeps the first refusal reason.
+    script.answers["/hosts/register"] = lambda body: (400, {"error": f"bad:{'max_runs' in body}"})
+    clock.at += 300
+    assert loop.step() == 5
+    assert "bad:True" in loop._register()
 
 
 def test_a_controller_replaced_by_one_from_before_the_cores_loses_no_heartbeat(tmp_path, caplog):

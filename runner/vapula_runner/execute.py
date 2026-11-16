@@ -643,6 +643,19 @@ class Run:
     def _call(self, args: Sequence[str], timeout: float) -> subprocess.CompletedProcess:
         return _docker_call(self._docker, args, timeout)
 
+    def _call_for_run(self, args: Sequence[str], timeout: float) -> subprocess.CompletedProcess:
+        # Keep stand-in _call(args, timeout) hooks working in tests while letting real runs
+        # interrupt the cache-volume helper on cancel.
+        if "_call" in self.__dict__ or type(self)._call is not Run._call:
+            return self._call(args, timeout)
+        return _docker_call(self._docker, args, timeout, self._cancel)
+
+    def _remove_owned_cache(self, volume: str) -> None:
+        again = self._call(["volume", "inspect", "--format", f'{{{{index .Labels "{LABEL}"}}}}',
+                            volume], _CONTROL_TIMEOUT)
+        if again.returncode == 0 and again.stdout.strip() == "1":
+            self._call(["volume", "rm", volume], _CONTROL_TIMEOUT)
+
     def _helper(self, suffix: str) -> str:
         # "_" cannot be in a run id, so a helper never has the name of another
         # run's container (run "aa" and run "aa-clean").
@@ -665,20 +678,22 @@ class Run:
             made = self._call(["volume", "create", *labels(None, "cache"), cache.volume], _CONTROL_TIMEOUT)
             if made.returncode != 0:
                 raise RunnerError(f"cannot create volume {cache.volume}: {made.stderr.strip()}")
+            helper = self._helper(f"init{index}")
             try:
-                owned = self._call(volume_init_argv(self.spec, cache.volume, self._helper(f"init{index}")),
-                                   self.spec.create_timeout)
+                owned = self._call_for_run(volume_init_argv(self.spec, cache.volume, helper),
+                                           self.spec.create_timeout)
                 failure = owned.stderr.strip() if owned.returncode != 0 else ""
             except subprocess.TimeoutExpired:
                 failure = "timed out"
+            except Interrupted:
+                self._remove_container(helper)
+                self._remove_owned_cache(cache.volume)
+                return
             if failure:
                 # Left in place it would be found next time and used unwritable. Only a volume
                 # this call made (there was none, and the create worked) is removed, and only
                 # if it still carries the runner's label just before.
-                again = self._call(["volume", "inspect", "--format", f'{{{{index .Labels "{LABEL}"}}}}',
-                                    cache.volume], _CONTROL_TIMEOUT)
-                if again.returncode == 0 and again.stdout.strip() == "1":
-                    self._call(["volume", "rm", cache.volume], _CONTROL_TIMEOUT)
+                self._remove_owned_cache(cache.volume)
                 raise RunnerError(f"cannot prepare volume {cache.volume}: {failure}")
 
     def _kill(self) -> None:

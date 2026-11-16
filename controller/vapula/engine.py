@@ -1313,10 +1313,24 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             total = max(total, attempt.get("token_budget") or 0)
         self.store.update_attempt(attempt["id"], tokens_spent=total)
 
+    def _save_worker_transcript(self, container, *, work="", attempt=None):
+        """Save *container*'s Docker log before stopping it; failures only log one line."""
+        from fleet import worker_transcript
+        secrets = tuple(s for s in (self.token, self._grants.get(container)) if s)
+        details = {"attempt": attempt["id"], "runtime": attempt["runtime"]} if attempt else None
+        try:
+            worker_transcript.save(
+                self.workspace_root.parent / worker_transcript.DIRECTORY,
+                container, work=work, details=details, secrets=secrets,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"vapula: could not save transcript for {container}: {self._clean(exc)}", file=sys.stderr)
+
     def _stop_attempt(self, attempt):
         if attempt["runtime"] == "opencode":
             self.opencode_runtime.stop(attempt)
         else:
+            self._save_worker_transcript(attempt["container"], work=attempt.get("thread_id", ""), attempt=attempt)
             self._record_spend(attempt, launch.stop_and_revoke(attempt["container"]))
         self._grants.pop(attempt["container"], None)
         if attempt["runtime"] in ("claude-code", "antigravity"):
@@ -1342,6 +1356,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 if state:
                     self._stop_attempt(attempt)
             else:
+                if state:
+                    self._save_worker_transcript(name, work=attempt.get("thread_id", ""), attempt=attempt)
                 stop = isolation.stop_worker if state else lambda _name: None
                 self._record_spend(attempt, launch.stop_and_revoke(name, stop=stop, require_revoke=True))
                 self._grants.pop(name, None)
@@ -2163,6 +2179,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         self._cache_final_events(thread, attempt)
         text = CLAUDE_FOLLOW_UP + "\n".join(f"- {m['text']}" for m in pending)
         try:
+            self._save_worker_transcript(attempt["container"], work=f"{thread['repo']} {thread['id']}", attempt=attempt)
             isolation.stop_worker(attempt["container"])  # the grant stays: same worker, next turn
             extra = {"model": attempt["model"]} if attempt["model"] else {}
             claude_worker.start(attempt["workspace"], text, name=attempt["container"], token=token,
@@ -2203,6 +2220,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         self._cache_final_events(thread, attempt)
         text = CLAUDE_FOLLOW_UP + "\n".join(f"- {m['text']}" for m in pending)
         try:
+            self._save_worker_transcript(attempt["container"], work=f"{thread['repo']} {thread['id']}", attempt=attempt)
             isolation.stop_worker(attempt["container"])
             extra = {"model": attempt["model"]} if attempt["model"] else {}
             if attempt["agent"]:  # the agent's remote MCP servers, as its first turn had
@@ -3746,6 +3764,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         stopped = []
         for name in sorted(isolation.running_containers("fleet-direct-") & self.store.finished_containers()):
             try:
+                self._save_worker_transcript(name)
                 launch.stop_and_revoke(name)
                 stopped.append(name)
             except Exception as exc:  # noqa: BLE001 - try again next minute

@@ -100,7 +100,7 @@ owner runs himself with `sudo`: `root-install`, `root-check`,
 | work root | `~/.local/share/vapula-runner/work/` |
 | unit | `~/.config/systemd/user/vapula-runner.service` |
 | run network | the Docker network `vapula-run`, bridge `vaprun0`, labelled `vapula.runner=1` |
-| root's side | `/etc/vapula-runner/fence.conf`, `/usr/local/lib/vapula-runner/install.sh` (root's own copy of the script), `/etc/systemd/system/vapula-runner-fence.service`, `/run/vapula-runner/` |
+| root's side | `/etc/vapula-runner/fence.conf`, `/usr/local/lib/vapula-runner/install.sh` (root's own copy of the script), `/etc/systemd/system/vapula-runner-fence.service`, `/etc/systemd/system/vapula-runner-fence.timer`, `/run/vapula-runner/` |
 
 ### 1. As the runner's account
 
@@ -190,9 +190,11 @@ seconds). After a reboot the runner therefore waits for the fence, and a
 host where it cannot be applied (no iptables, or a Docker that does not
 filter with iptables and so has no `DOCKER-USER` chain) runs no runner
 rather than an unfenced one. Something that flushes the firewall afterwards
-(`iptables -F`, a firewalld reload) removes the fence without the runner
-noticing: `root-check` shows it, and `sudo systemctl restart
-vapula-runner-fence` puts it back.
+(`iptables -F`, a firewalld reload) removes the fence until
+`vapula-runner-fence.timer` re-applies it (every minute) or `root-check`
+runs; if re-applying fails, `fence-apply` removes the marker file so the
+runner will not start unfenced. `sudo systemctl restart vapula-runner-fence`
+puts it back immediately.
 
 `install --no-fence` and `root-install --no-fence` leave all of this out:
 runs then stay on Docker's default bridge and can reach the home network.
@@ -238,11 +240,12 @@ sudo /usr/local/lib/vapula-runner/install.sh root-uninstall   # then the owner
 ```
 
 `uninstall` stops and removes the unit (a clean stop cancels the runs),
-then removes every container and volume labelled `vapula.runner=1`, the run
-network, the images the configuration allowed (`--keep-images` leaves
-them), the work root, the configuration and the code. It removes the
-labelled containers and volumes of every runner on the host, so it is not
-for a host that holds two. `root-uninstall` removes the fence, its unit and
+then removes this runner's containers and warm volumes (filtered by
+`vapula.runner.instance`, the hash of its resolved work root), the images
+the configuration allowed (`--keep-images` leaves them), the work root,
+the configuration and the code. Unlabelled-instance cache volumes and the
+run network are removed only when no other runner's unit or work root is
+on the host, or with `--remove-caches`. `root-uninstall` removes the fence, its unit and
 files, and the ufw rules `root-install` added; it refuses while the
 runner's unit is still installed, because a runner without the fence is
 the one state this must not leave. Lingering is left as it was found or
@@ -342,7 +345,9 @@ thread of its own, against the controller's `/api/v1/compute` routes
   was registered, as `max_cpus`, and the controller sent runs this runner
   then refused. The controller knows the runner by its token. A controller
   from before these fields refuses a registration that has them (400):
-  update the controller first. It also registers `warm_slots: true`: that it
+  the runner logs one warning and registers once more with only `labels`,
+  `cores`, `memory_mb`, `version`, and `data_url`, then offers the full
+  registration again every five minutes. It also registers `warm_slots: true`: that it
   takes a request with `warm`. A controller from before that field refuses
   it too (400); the registration is then sent once more without it, one
   warning is logged, and the heartbeats leave `slots` out until the runner
@@ -1082,7 +1087,10 @@ as after any run that was cut off. The run ends `cancelled` and its result
 says `the run was cancelled while its slot was prepared`. A helper the
 runner could not remove (it died, or Docker made the container only after
 the removal) carries the run's and the runner's labels, and the crash
-sweeper removes it once the run is over. The helper that measures a slot
+sweeper removes it once the run is over. A cancel while preparing a new
+cache volume (`vrun-<run id>_init<N>`) is interrupted the same way: the
+helper and the half-made cache volume are removed and the run ends
+`cancelled`. The helper that measures a slot
 after a run (`_measure`, at most 2 minutes) is not interrupted.
 
 **Never a failed run for a slot.** Whatever goes wrong with a slot (Docker

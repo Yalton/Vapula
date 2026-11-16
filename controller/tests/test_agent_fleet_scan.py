@@ -214,6 +214,12 @@ class DiscoveryIntakeTests(unittest.TestCase):
             self.assertEqual(sum(len(call.args) > 2 and call.args[2] == "POST"
                                  for call in gitea.call_args_list), 1)
 
+    def test_duplicate_of_does_not_merge_titles_with_conflicting_option_or_identifier(self):
+        from fleet.scanner_discovery import duplicate_of
+        peer = {"id": "b1", "title": "Add --json to build_parser in tally/cli.py", "description": ""}
+        row = {"title": "Add --csv to build_parser in tally/cli.py", "body": ""}
+        self.assertIsNone(duplicate_of(row, [peer]))
+
     def test_existing_marker_on_a_later_page_prevents_replay(self):
         row = {"title": "Fix latent collision bug", "body": "Found while testing", "tier": "frontier"}
         marker = "<!-- fleet-discovery:" + __import__("hashlib").sha256(

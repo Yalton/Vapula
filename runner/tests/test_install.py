@@ -391,9 +391,12 @@ def test_uninstall_removes_everything_the_install_made(host):
     assert done.returncode == 0, said(done)
     assert list(host.home.rglob("*vapula-runner*")) == []
     calls = host.calls()
-    assert "docker ps --all --quiet --filter label=vapula.runner=1" in calls
+    assert any(c.startswith("docker ps --all --quiet --filter label=vapula.runner=1 --filter label=vapula.runner.instance=")
+               for c in calls)
     assert "docker rm --force --volumes c0ffee beef" in calls
-    assert "docker volume ls --quiet --filter label=vapula.runner=1" in calls
+    assert any(c.startswith("docker volume ls --quiet --filter label=vapula.runner=1 --filter label=vapula.runner.instance=")
+               for c in calls)
+    assert "docker volume ls --quiet --filter label=vapula.runner=1 --filter label=vapula.runner.kind=cache" in calls
     assert "docker volume rm --force vrun-warm-a vrun-cache-b" in calls
     assert "docker network rm vapula-run" in calls
     assert "docker image rm run-python:local" in calls and "docker image rm run-dotnet8:local" in calls
@@ -569,12 +572,38 @@ def test_root_uninstall_takes_the_fence_and_its_files_away(host):
     done = host.run("root-uninstall", "--dry-run")
     assert done.returncode == 0, said(done)
     for expected in ("+ systemctl disable --now vapula-runner-fence.service",
+                     "+ systemctl disable --now vapula-runner-fence.timer",
                      "+ iptables -w -D DOCKER-USER -i vaprun0 -j VAPULA-RUN-FWD",
                      "+ iptables -w -D INPUT -i vaprun0 -j VAPULA-RUN-IN", "iptables -w -X VAPULA-RUN-IN",
-                     "+ rm -f /run/vapula-runner/fence-vaprun0", "+ rm -f /etc/systemd/system/vapula-runner-fence.service",
+                     "+ rm -f /run/vapula-runner/fence-vaprun0",
+                     "+ rm -f /etc/systemd/system/vapula-runner-fence.service /etc/systemd/system/vapula-runner-fence.timer",
                      "+ rm -rf /etc/vapula-runner /usr/local/lib/vapula-runner"):
         assert expected in done.stdout, expected
     assert not host.calls("iptables") and not host.calls("systemctl")
+
+
+def test_root_install_installs_fence_timer(host):
+    done = host.run("root-install", "--dry-run", "--user", "nobody", "--no-data-port-rule")
+    assert done.returncode == 0, said(done)
+    assert "+ write /etc/systemd/system/vapula-runner-fence.timer" in done.stdout
+    assert "OnUnitActiveSec=1min" in done.stdout
+    assert "+ systemctl enable vapula-runner-fence.service vapula-runner-fence.timer" in done.stdout
+
+
+def test_uninstall_leaves_shared_caches_when_another_runner_is_present(host, tmp_path):
+    assert host.install().returncode == 0
+    other_home = host.home.parent / "other_runner_home"
+    (other_home / ".local/share/vapula-runner/work").mkdir(parents=True)
+    host.log.write_text("")
+    done = host.run("uninstall", "--dry-run")
+    assert done.returncode == 0, said(done)
+    assert "leaving shared cache volumes" in done.stdout
+    assert "docker volume ls --quiet --filter label=vapula.runner=1 --filter label=vapula.runner.kind=cache" not in host.calls()
+    host.log.write_text("")
+    done_caches = host.run("uninstall", "--dry-run", "--remove-caches")
+    assert done_caches.returncode == 0, said(done_caches)
+    assert "leaving shared cache volumes" not in done_caches.stdout
+    assert "docker volume ls --quiet --filter label=vapula.runner=1 --filter label=vapula.runner.kind=cache" in host.calls()
 
 
 def test_the_unit_file_in_the_repository_is_the_hand_install_plus_the_wait(host):

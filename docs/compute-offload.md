@@ -77,7 +77,10 @@ heartbeat, report). Clients must be able to reach the runner's data port.
 ## Client: `vapula run`
 
 Added to `bin/vapula`, which today has one subcommand and speaks to
-`/api/v1` with the token from `$VAPULA_TOKEN` or `~/.config/vapula/token`.
+`/api/v1` using `$VAPULA_*` or `~/.config/vapula/client.env`. The step-1
+client reads `VAPULA_RUN_URL`, `VAPULA_RUN_SECRET`, `VAPULA_RUN_HOST`,
+`VAPULA_RUN_LABELS`, `VAPULA_RUN_CLIENT`, and `VAPULA_RUN_MAX_SNAPSHOT`
+(with the router replacing `URL`, `SECRET`, `HOST`, and `LABELS`).
 
 ```
 vapula run [options] -- COMMAND [ARGS...]
@@ -97,9 +100,14 @@ Behaviour:
 - Runs from anywhere inside a git working tree. The snapshot root is the
   tree's top level; the command runs in the same relative directory the
   caller was in.
-- Streams the run's standard output and standard error to its own, in
-  order, as they are produced.
-- Exits with the command's exit status.
+- Streams the run's standard output and standard error to the client's
+  standard output, in order, as they are produced (the runner's stream
+  merges both).
+- Exits with the command's exit status. If declared outputs cannot be
+  fetched or are refused, exit status `0` becomes `70`; a non-zero exit
+  status is left alone.
+- `--clean` and `[warm]` are accepted in step 1 and do nothing until warm
+  slots are wired.
 - Interrupting it (Ctrl-C, or the caller's own timeout killing it) cancels
   the run and removes the container, unless `--detach` was given.
 - `--wait` may be up to 14400 seconds (four hours); a larger figure is held
@@ -128,9 +136,19 @@ reason on standard error:
 
 | Code | Meaning | What the caller should do |
 |---|---|---|
+| 64 | call or tree refused before anything is sent (including a snapshot over the limit) | fix the invocation or exclude large paths |
 | 69 | controller or runner unreachable | fall back to a capped local run |
-| 70 | runner failed (image, container, disk) | retry once, then fall back |
+| 70 | runner failed (image, container, disk, or outputs fetch refused/failed) | retry once, then fall back |
 | 75 | no host free within `--wait` | retry later or fall back |
+| 78 | `client.env` or `.vapula/run.toml` unusable | fix the configuration |
+| 124 | run timed out (`--timeout`) | raise `--timeout` or split the run |
+| 130 / 143 | interrupted (`SIGINT` / `SIGTERM`) | — |
+
+A command that itself exits `69`, `70`, `75`, or `124` is passed through
+unchanged; the only difference is that no `vapula run:` line is printed on
+standard error. That distinction (exit code plus the `vapula run:` prefix on
+stderr) is enough for `loadgate` and worker instructions to tell pool
+failures from command failures.
 
 loadgate's deny message and the worker instructions both name the fallback
 (`loadgate capped -- COMMAND` on a workstation).
@@ -159,7 +177,9 @@ paths = ["TestResults/**"]
 ```
 
 Without the file, `vapula run` needs `--requires` and uses the default
-image. Nothing is copied back unless `outputs` names it.
+image. Nothing is copied back unless `outputs` names it. Top-level
+`network` is accepted; unknown keys are refused. `[snapshot] exclude`
+reads like `.gitignore` lines without negation or character classes.
 
 ### Images
 
@@ -180,8 +200,8 @@ a compressed tar stream. Committed-only snapshots are not enough: sessions
 test uncommitted work, usually in a worktree.
 
 Limits: the client refuses a snapshot above a configured size (default
-1 GB) and prints the ten largest paths so the repository file can exclude
-them.
+1 GB of compressed tar bytes) and prints the ten largest paths so the
+repository file can exclude them.
 
 Version 1 sends the whole snapshot every time. On a local network that is
 seconds for a few hundred megabytes. If measurements show the transfer

@@ -26,7 +26,13 @@ only.
 The cache directories a repository is likely to name under `[cache]`
 (`/home/worker/.nuget/packages`, `/home/worker/.cache/pip`,
 `/home/worker/.cache/uv`) exist in the image and belong to `worker`, so a
-new named volume mounted there is writable by UID 10001.
+new named volume mounted directly there starts owned by `worker`. That
+alone is not enough for parent directories under the `/home/worker` tmpfs
+(which Docker would create root-owned when mounting a nested cache path) or
+for cache paths the image does not pre-create: the runner handles both in
+`runner/vapula_runner/execute.py` via `_cache_mounts` (giving intermediate
+directories under `/home/worker` their own `worker`-owned tmpfs) and
+`volume_init_argv` (running a one-off `chown` container on a new volume).
 
 ## Build
 
