@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import maintenance_view, project, server_beads, sibling_order, usage, view_registry
-from vapula import agents, avatars, capacity, compute, config, goals, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, spec_uploads, team, team_messages, tickets
+from vapula import agents, approvals, avatars, capacity, compute, config, goals, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, projects, screenshots, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
 from vapula.http_errors import BadInput
 from vapula.store import TEAM_FINISHED, JobLimit, ProjectEpicTaken, Store
@@ -90,6 +90,8 @@ def body_length(headers, limit=MAX_BODY):
 
 
 AVATAR_UPLOAD = re.compile(r"/api/agents/[a-z][a-z0-9-]{0,31}/avatar")
+APPROVALS = "/api/v1/coordination/approvals"
+APPROVAL_IMAGE_UPLOAD = f"{APPROVALS}/images"
 
 
 def request_limit(method, path):
@@ -98,6 +100,8 @@ def request_limit(method, path):
         return avatars.MAX_BODY
     if method == "POST" and urlsplit(path).path == "/api/threads":
         return spec_uploads.MAX_REQUEST
+    if method == "POST" and urlsplit(path).path == APPROVAL_IMAGE_UPLOAD:
+        return screenshots.MAX_BYTES
     return MAX_BODY
 
 
@@ -569,13 +573,70 @@ class App(job_api.JobApiRoutes):
         return {"beadId": row["id"], "title": row.get("title", ""), "status": row.get("status", ""),
                 "assignee": row.get("assignee") or None}
 
+    @staticmethod
+    def _coord_approval_view(batch):
+        """A batch as the asking agent reads it; answer and acted are None until given."""
+        items = []
+        for item in batch["items"]:
+            labels = {option["key"]: option["label"] for option in item["options"]}
+            items.append({"id": item["id"], "title": item["title"], "body": item["body"],
+                          "options": item["options"], "hands": item["hands"], "images": item["images"],
+                          "answer": item["answer"] or None, "answerLabel": labels.get(item["answer"]),
+                          "note": item["note"], "answeredAt": item["answered_at"],
+                          "acted": item["acted"] if item["acted_at"] is not None else None})
+        return {"id": batch["id"], "repository": batch["repo"] or None, "label": batch["session_label"],
+                "createdAt": batch["created_at"], "withdrawn": batch["withdrawn_at"] is not None,
+                "answered": all(item["answer"] or item["note"] for item in items), "items": items}
+
+    def _coord_approvals(self, method, path, session, body, query):
+        """Questions this session queues for the owner (vap-zm2c). A batch belongs to its agent and
+        repository, so a later session of the same agent there can read the answers."""
+        at, mine = self.coord_clock(), (session["principal_id"], session["repo"])
+        if method == "POST" and path == APPROVAL_IMAGE_UPLOAD:
+            alt = (query.get("alt") or [""])[0]
+            try:
+                screenshots.check_png(body)
+            except screenshots.ScreenshotError as exc:
+                return self._json(400, {"error": str(exc).replace("screenshot", "image")})
+            return self._json(201, {"id": self.store.approval_add_image(session["principal_id"], body, alt, at=at)})
+        payload = None
+        if method == "POST":
+            try:
+                payload = json.loads(body or b"null")
+            except ValueError:
+                return self._json(400, {"error": "invalid JSON"})
+            if not isinstance(payload, dict):
+                return self._json(400, {"error": "a JSON object is required"})
+        if method == "POST" and path == APPROVALS:
+            if set(payload) - {"clientRef", "label", "items"}:
+                return self._json(400, {"error": "only clientRef, label and items are accepted"})
+            label = payload.get("label") or f"{session['runtime']}-{session['id'][3:7]}"
+            status, batch = self.store.approval_create(session, payload.get("items"), label=label, at=at,
+                                                       client_ref=payload.get("clientRef"))
+            return self._json(201 if status == "created" else 200,
+                              {"id": batch["id"], "items": [item["id"] for item in batch["items"]]})
+        if method == "GET" and path == APPROVALS:
+            return self._json(200, {"batches": [self._coord_approval_view(batch)
+                                                for batch in self.store.approval_batches_for(*mine)]})
+        result = None
+        if method == "GET" and (match := re.fullmatch(APPROVALS + r"/(ab-[0-9a-f]+)", path)):
+            batch = self.store.approval_batch(match.group(1))
+            if batch is not None and (batch["principal_id"], batch["repo"]) == mine:
+                return self._json(200, self._coord_approval_view(batch))
+        elif method == "POST" and (match := re.fullmatch(APPROVALS + r"/items/(ai-[0-9a-f]+)/acted", path)):
+            result = self.store.approval_acted(match.group(1), *mine, payload.get("text"), at=at)
+        elif method == "POST" and (match := re.fullmatch(APPROVALS + r"/(ab-[0-9a-f]+)/withdraw", path)):
+            result = self.store.approval_withdraw(match.group(1), *mine, at=at)
+        return self._json(200, {"ok": True}) if result == "ok" else self._json(404, {"error": "not found"})
+
     def _coord_api(self, method, path, headers, body, *, query=None):
         coordination = self.cfg.coordination
         if not coordination.enabled:
             return self._json(404, {"error": "not found"})
         h = {k.lower(): v for k, v in headers.items()}
-        if method == "POST" and not (h.get("content-type") or "").lower().startswith("application/json"):
-            return self._json(415, {"error": "Content-Type must be application/json"})
+        wanted = "image/png" if path == APPROVAL_IMAGE_UPLOAD else "application/json"
+        if method == "POST" and not (h.get("content-type") or "").lower().startswith(wanted):
+            return self._json(415, {"error": f"Content-Type must be {wanted}"})
         token = self._coord_bearer(headers)
         if method == "POST" and path == "/api/v1/coordination/sessions":
             principal = coordination.bearer(token)
@@ -619,6 +680,13 @@ class App(job_api.JobApiRoutes):
         session, principal = self._coord_session(token)
         if session is None:
             return self.unauthorized()
+        if path == APPROVALS or path.startswith(APPROVALS + "/"):
+            if not principal.allows("message"):
+                return self._json(403, {"error": "asking the owner not allowed"})
+            try:
+                return self._coord_approvals(method, path, session, body, query or {})
+            except approvals.ApprovalError as exc:
+                return self._json(400, {"error": str(exc)})
         bead_match = re.fullmatch(r"/api/v1/coordination/beads/([A-Za-z0-9_.-]{1,128})(?:/(heartbeat))?", path)
         ready = method == "GET" and path == "/api/v1/coordination/beads/ready"
         show_bead = method == "GET" and bead_match and not bead_match.group(2) and not ready
@@ -1178,6 +1246,19 @@ class App(job_api.JobApiRoutes):
         who is not logged in (or names no agent) cannot make the server read it.
         """
         url = urlsplit(path)
+        if method == "POST" and url.path == APPROVAL_IMAGE_UPLOAD:
+            # An agent's picture for the owner: the same checks _coord_api makes, before the body.
+            if not self.cfg.coordination.enabled:
+                return self._json(404, {"error": "not found"})
+            h = {k.lower(): v for k, v in headers.items()}
+            if (h.get("content-type") or "").lower() != "image/png":
+                return self._json(415, {"error": "Content-Type must be image/png"})
+            session, principal = self._coord_session(self._coord_bearer(headers))
+            if session is None:
+                return self.unauthorized()
+            if not principal.allows("message"):
+                return self._json(403, {"error": "asking the owner not allowed"})
+            return None
         if method != "POST" or not AVATAR_UPLOAD.fullmatch(url.path):
             return None
         denied = self._csrf(headers)

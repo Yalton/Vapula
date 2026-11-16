@@ -26,6 +26,8 @@ MAX_ALT = 300
 NOTICE_DELAY = 60.0
 IMAGE_GRACE = 86400.0
 RECENT_ANSWERED = 20
+MAX_LOOSE_IMAGES = 40  # uploaded by one agent and not yet named by a batch
+MAX_OPEN_BATCHES = 50  # one agent's batches still waiting on the owner
 
 
 class ApprovalError(ValueError):
@@ -108,10 +110,18 @@ class ApprovalsMixin:
     def approval_add_image(self, principal_id, png, alt, *, at):
         """Hold one already validated PNG until a batch from the same principal names it."""
         image_id = f"am-{secrets.token_hex(12)}"
+        _text(alt, MAX_ALT, "alt text")
         with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM approval_images WHERE item_id IS NULL AND created_at < ?",
+                       (at - IMAGE_GRACE,))
+            loose = db.execute("SELECT COUNT(*) FROM approval_images WHERE principal_id = ? AND item_id IS NULL",
+                               (principal_id,)).fetchone()[0]
+            if loose >= MAX_LOOSE_IMAGES:
+                raise ApprovalError("too many uploaded images are not yet attached to a question")
             db.execute("INSERT INTO approval_images (id, principal_id, alt, png, created_at) "
                        "VALUES (?, ?, ?, ?, ?)",
-                       (image_id, principal_id, _text(alt, MAX_ALT, "alt text"), png, at))
+                       (image_id, principal_id, alt, png, at))
         return image_id
 
     def approval_create(self, session, items, *, client_ref, label="", at):
@@ -125,6 +135,10 @@ class ApprovalsMixin:
                              (session["principal_id"], client_ref)).fetchone()
             if old is not None:
                 return "existing", _batches(db, "b.id = ?", (old["id"],))[0]
+            waiting = db.execute(f"SELECT COUNT(*) FROM approval_batches b WHERE b.principal_id = ? "
+                                 f"AND b.withdrawn_at IS NULL AND {_OPEN}", (session["principal_id"],)).fetchone()[0]
+            if waiting >= MAX_OPEN_BATCHES:
+                raise ApprovalError("too many batches are already waiting on the owner; withdraw some")
             batch_id = f"ab-{secrets.token_hex(12)}"
             db.execute("INSERT INTO approval_batches (id, session_id, instance_id, principal_id, repo, "
                        "session_label, client_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

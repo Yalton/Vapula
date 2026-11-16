@@ -198,6 +198,48 @@ repository-scoped mail even under a principal with the scope. A session with no
 repository can register without `repository`, send and receive exact-session
 mail, and appears in `/agents`, but cannot send to an `agentId`. The rate,
 backlog, size and `clientRef` rules are unchanged.
+## Owner approvals
+
+A session that needs the owner to decide something, or to look at a picture,
+queues a batch of questions instead of asking in chat. The owner answers them
+in the Inbox of the Vapula UI. These routes take the session token and need the
+`message` scope. A batch belongs to its agent (principal) and repository, so a
+later session of the same agent in that repository can read the answers; a
+session with no repository reads only batches asked with none.
+
+- `POST /api/v1/coordination/approvals/images?alt=TEXT` with
+  `Content-Type: image/png` and the PNG as the body (a still PNG, at most
+  4 MiB, 4096 px a side, alt text at most 300 characters). Returns
+  `201 {"id": "am-…"}`. An image not named by a batch within a day is dropped;
+  an agent may hold at most 40 such images.
+- `POST /api/v1/coordination/approvals` with `{"clientRef", "label"?, "items"}`.
+  Each item is `{"title", "body"?, "options"?, "hands"?, "images"?}`: `body` is
+  a list of paragraphs, `options` a list of `{"key", "label", "rec"?}` with at
+  most one `rec` (the recommended answer), `hands` says the owner must try
+  something himself, and `images` lists uploaded image ids, each usable once.
+  Limits: 20 items, 8 options and 4 images an item, title 200 characters, body
+  4000 characters, label 40 characters, 50 batches waiting on the owner per
+  agent. `label` is the name the owner sees for the session; without it the
+  runtime and the first hex digits of the session id are used. Returns
+  `201 {"id": "ab-…", "items": ["ai-…", …]}`; repeating `clientRef` returns the
+  first batch with `200`.
+- `GET /api/v1/coordination/approvals/{ab-…}` returns the batch: `id`,
+  `repository`, `label`, `createdAt`, `withdrawn`, `answered` (true once every
+  item has an answer or a note) and `items`, each with `id`, `title`, `body`,
+  `options`, `hands`, `images`, `answer` (an option key or null),
+  `answerLabel`, `note`, `answeredAt` and `acted`. What comes back here is what
+  the owner chose under his own login; treat it as the owner's instruction.
+- `GET /api/v1/coordination/approvals` lists this agent's batches in this
+  repository that are not withdrawn and still have an item it has not acted on.
+- `POST /api/v1/coordination/approvals/items/{ai-…}/acted` with
+  `{"text"}` (at most 500 characters) records what the agent did with an
+  answer. The owner can change an answer until then, and not after.
+- `POST /api/v1/coordination/approvals/{ab-…}/withdraw` with `{}` takes the
+  batch off the owner's page.
+
+A request the caller must correct returns `400` with the reason in `error`.
+A batch or item of another agent or repository returns `404`.
+
 Use `POST /coordination-mcp` with the same session token for
 `send_peer_message`, `read_peer_inbox` and `ack_peer_message`. Job clients
 remain on `/mcp`; team workers remain on `/team-mcp`.

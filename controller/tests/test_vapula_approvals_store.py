@@ -151,5 +151,19 @@ class ApprovalStoreTests(unittest.TestCase):
         self.assertEqual(self.store.approval_image(kept), b"b")
 
 
+    def test_one_agent_cannot_flood_the_owner_or_the_image_table(self):
+        for number in range(40):
+            self.store.approval_add_image("claude", b"x", "", at=1.0)
+        with self.assertRaises(ApprovalError):
+            self.store.approval_add_image("claude", b"x", "", at=2.0)
+        self.store.approval_add_image("codex", b"x", "", at=2.0)
+        self.store.approval_add_image("claude", b"x", "", at=86400.0 + 2)  # the stale ones were dropped
+        for number in range(50):
+            self.create([question()], ref=f"flood{number}")
+        with self.assertRaises(ApprovalError):
+            self.create([question()], ref="one-more")
+        self.assertEqual(self.create([question()], ref="flood0")[0], "existing")
+
+
 if __name__ == "__main__":
     unittest.main()
