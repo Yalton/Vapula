@@ -1,0 +1,131 @@
+import { expect, test } from "./fixtures";
+
+// 1x1 PNG, served for every approval image.
+const PIXEL = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+
+type Item = { id: string; batch_id: string; title: string; body: string[]; hands: boolean;
+  options: { key: string; label: string; rec: boolean }[]; images: { id: string; alt: string }[];
+  answer: string; note: string; answered_at: number | null; acted: string | null };
+
+const item = (id: string, batch: string, title: string, extra: Partial<Item> = {}): Item => ({
+  id, batch_id: batch, title, body: [], hands: false, images: [], answer: "", note: "", answered_at: null, acted: null,
+  options: [{ key: "keep", label: "Keep", rec: true }, { key: "tone", label: "Tone down", rec: false }], ...extra });
+
+/** A stand-in for the approval routes with the server's rules: a batch stays open while a question
+ * of it is unanswered, and its questions move to the answered list once all are. */
+async function approvals(page: import("@playwright/test").Page, batches: { id: string; repo: string; session_label: string; items: Item[] }[]) {
+  const posts: { id: string; body: Record<string, string> }[] = [];
+  const done = (i: Item) => !!i.answer || !!i.note;
+  await page.route("**/api/inbox", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const open = batches.filter((b) => !b.items.every(done)).map((b) => ({ ...b, created_at: 1 }));
+    const answered = batches.filter((b) => b.items.every(done))
+      .flatMap((b) => b.items.map((i) => ({ ...i, repo: b.repo, session_label: b.session_label })));
+    await route.fulfill({ response, json: { items: body.items, approvals: { open, answered } } });
+  });
+  await page.route("**/api/approvals/items/*/answer", async (route) => {
+    const id = new URL(route.request().url()).pathname.split("/")[4];
+    const body = route.request().postDataJSON();
+    posts.push({ id, body });
+    const found = batches.flatMap((b) => b.items).find((i) => i.id === id)!;
+    if (found.acted !== null) return route.fulfill({ status: 409, json: { error: "the agent has already acted on this answer" } });
+    Object.assign(found, body, { answered_at: 2 });
+    await route.fulfill({ json: { ok: true } });
+  });
+  await page.route("**/api/approvals/images/*", (route) => route.fulfill({ contentType: "image/png", body: PIXEL }));
+  return posts;
+}
+
+async function openInbox(page: import("@playwright/test").Page) {
+  await page.goto("/");
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Inbox", exact: true }).click();
+  return page.getByRole("main", { name: "Approvals" });
+}
+
+test("the owner answers queued questions with buttons and notes in one sitting", async ({ page }) => {
+  const posts = await approvals(page, [
+    { id: "ab-1", repo: "yalt/Sundering", session_label: "combat-pass", items: [
+      item("ai-1", "ab-1", "Keep the red hit flash?", { body: ["It reads well.", "But it is loud."], hands: true,
+        images: [{ id: "am-1", alt: "the hit flash" }] }),
+      item("ai-2", "ab-1", "What should the boss be called?", { options: [] })] },
+    { id: "ab-2", repo: "agents/Vapula", session_label: "codex-3fa2", items: [item("ai-3", "ab-2", "Ship the new badge?")] },
+  ]);
+  const main = await openInbox(page);
+  await expect(page.getByTestId("inbox-approvals")).toContainText("3 questions from your sessions");
+  await expect(main.getByTestId("approvals-summary")).toContainText("3 questions need an answer");
+  await expect(main.getByRole("region", { name: "yalt/Sundering" })).toContainText("combat-pass · 2 of 2 left");
+  await expect(main.getByRole("region", { name: "agents/Vapula" })).toContainText("codex-3fa2 · 1 of 1 left");
+
+  const flash = main.getByRole("article", { name: "Keep the red hit flash?" });
+  await expect(flash).toContainText("Needs you hands-on");
+  await expect(flash).toContainText("But it is loud.");
+  await expect(flash.getByRole("button", { name: /Keep/ })).toContainText("Recommended");
+  await flash.getByRole("button", { name: "Enlarge: the hit flash" }).click();
+  await page.getByRole("dialog", { name: "the hit flash" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // A click on an option is the answer: saved at once, shown as picked.
+  await flash.getByRole("button", { name: /Tone down/ }).click();
+  await expect(flash.getByRole("button", { name: /Tone down/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(flash.getByRole("button", { name: /Keep/ })).toHaveAttribute("aria-pressed", "false");
+  expect(posts).toEqual([{ id: "ai-1", body: { answer: "tone" } }]);
+  await expect(main.getByTestId("approvals-summary")).toContainText("2 questions need an answer");
+
+  // A question with no options is answered by its note.
+  const boss = main.getByRole("article", { name: "What should the boss be called?" });
+  await expect(boss.getByRole("button", { name: "Save note" })).toBeDisabled();
+  await boss.getByLabel("Note: What should the boss be called?").fill("The Sundered King");
+  await boss.getByRole("button", { name: "Save note" }).click();
+  await expect(boss.getByRole("status")).toHaveText("Saved");
+  expect(posts[1]).toEqual({ id: "ai-2", body: { note: "The Sundered King" } });
+
+  // The batch is done, yet its cards stay for this visit, so a note can follow the last click.
+  await expect(main.getByRole("region", { name: "yalt/Sundering" })).toContainText("combat-pass · all answered");
+  await flash.getByLabel("Note: Keep the red hit flash?").fill("half as bright");
+  await flash.getByRole("button", { name: "Save note" }).click();
+  expect(posts[2]).toEqual({ id: "ai-1", body: { note: "half as bright" } });
+  await flash.getByRole("button", { name: "Clear my answer" }).click();
+  expect(posts[3]).toEqual({ id: "ai-1", body: { answer: "" } });
+  await expect(flash.getByRole("button", { name: /Tone down/ })).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByTestId("inbox-approvals")).toContainText("1 question from your sessions");
+});
+
+test("answered questions fold away, reopen with Change, and lock once the agent acted", async ({ page }) => {
+  const posts = await approvals(page, [
+    { id: "ab-1", repo: "yalt/Sundering", session_label: "combat-pass", items: [
+      item("ai-1", "ab-1", "Keep the red hit flash?", { answer: "keep", note: "yes", answered_at: 1 }),
+      item("ai-2", "ab-1", "Rename the boss?", { answer: "tone", answered_at: 1, acted: "renamed it" })] },
+  ]);
+  const main = await openInbox(page);
+  await expect(page.getByTestId("inbox-approvals")).toContainText("All answered");
+  await expect(main.getByTestId("approval-card")).toHaveCount(0);
+  const answered = main.getByTestId("approvals-answered");
+  await answered.getByText("Answered (2)").click();
+  await expect(answered).toContainText("Keep the red hit flash? — Keep — yes");
+  await expect(answered).toContainText("combat-pass did: renamed it");
+  await expect(answered.getByRole("button", { name: "Change answer: Rename the boss?" })).toHaveCount(0);
+  await answered.getByRole("button", { name: "Change answer: Keep the red hit flash?" }).click();
+  const flash = main.getByRole("article", { name: "Keep the red hit flash?" });
+  await expect(flash.getByRole("button", { name: /Keep/ })).toHaveAttribute("aria-pressed", "true");
+  await flash.getByRole("button", { name: /Tone down/ }).click();
+  await expect(flash.getByRole("button", { name: /Tone down/ })).toHaveAttribute("aria-pressed", "true");
+  expect(posts).toEqual([{ id: "ai-1", body: { answer: "tone" } }]);
+  await expect(answered).toContainText("Answered (1)");
+});
+
+test("a note being typed survives the inbox refreshing", async ({ page }) => {
+  await page.clock.install();
+  await approvals(page, [{ id: "ab-1", repo: "", session_label: "claude-9c1d",
+    items: [item("ai-1", "ab-1", "Keep the red hit flash?")] }]);
+  const main = await openInbox(page);
+  await expect(main.getByRole("region", { name: "No project" })).toBeVisible();
+  const note = main.getByLabel("Note: Keep the red hit flash?");
+  await note.fill("still thinking");
+  const refreshed = page.waitForResponse("**/api/inbox");
+  await page.clock.fastForward(11_000);
+  await refreshed;
+  await expect(note).toHaveValue("still thinking");
+});
