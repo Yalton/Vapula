@@ -1535,6 +1535,32 @@ class LongWaitTests(ClientCase):
             self.assertRegex(line, r"^vapula run: still no free host after \d+ of 60 seconds "
                                    r"\(testbox: busy with other work: another process holds the lock file /srv/lock\)$")
 
+    def test_a_long_wait_after_host_busy_waits_out_hourly_429(self):
+        runner = self.fake()
+        starts = []
+
+        def start_or_busy(handler, request):
+            starts.append(1)
+            if len(starts) == 1:
+                return answer_json(503, {"error": "host busy", "reason": "host busy"},
+                                   headers=[("Retry-After", "0.02")])(handler, request)
+            return stream(frame(b"O", b"ran\n"), exited(0))(handler, request)
+
+        runner.script[("POST", "")] = start_or_busy
+        creates = []
+
+        def create_or_hourly(handler, request):
+            creates.append(1)
+            if 2 <= len(creates) <= 8:
+                return answer_json(429, {"error": "hourly limit", "limit": "hourly"})(handler, request)
+            return runner.router.answer_create(handler, request)
+
+        runner.router.script["create"] = create_or_hourly
+        done = self.waiting("--wait", "60")
+        self.assertEqual((done.returncode, done.stdout), (0, b"ran\n"), done.stderr)
+        self.assertEqual(len(creates), 9)
+        self.assertIn("hourly run limit reached after busy refusals", done.stderr.decode())
+
     def test_75_with_the_whole_wait_when_it_runs_out(self):
         runner = self.fake()
         runner.router.script["create"] = no_host()

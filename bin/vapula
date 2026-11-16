@@ -914,6 +914,7 @@ class _Router:
         """The RunError for an answer that gave no run: which reserved exit code, and one line why."""
         error = self._refusal(status, answer, wait)
         error.status = status
+        error.limit = answer.get("limit") if status == 429 else None
         # The one refusal that asking again can mend: Vapula held the request as long as it was
         # asked to, or as long as it holds any, and no host came free.
         error.none_free = status == 503 and answer.get("reason") == "no host free"
@@ -1797,7 +1798,15 @@ def run(args):
                             still_waiting()
                             continue
                         # Vapula ends the run given up when its host next heartbeats; until then
-                        # it may still count towards this client's runs at once.
+                        # it may still count towards this client's runs at once. During a long wait
+                        # after host-busy refusals, also wait out an hourly cap up to the deadline.
+                        if given_up and error.status == 429 and error.limit == "hourly":
+                            pause = min(BUSY_PAUSE, span, max(0.0, deadline - time.monotonic()))
+                            if pause < 0.05:
+                                raise
+                            said.note("hourly run limit reached after busy refusals; waiting to ask again")
+                            time.sleep(pause)
+                            continue
                         tries += 1
                         if not given_up or error.status != 429 or tries > MAX_LIMIT_TRIES \
                                 or deadline - time.monotonic() <= LIMIT_PAUSE:
