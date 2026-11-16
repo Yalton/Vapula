@@ -1330,7 +1330,7 @@ class RunTests(ClientCase):
         self.assertEqual(lines("--cpus", "4", "--host", "mlbox"), ["host: none free now (0 queued)", why])    # a pin obeys it
         self.assertEqual(lines("--cpus", "2", "--host", "mlbox"), ["host: mlbox (12 of 12 cores free, 2.4 of 12 idle)"])
         # A host that fits and is only ranked lower was not passed over, and is not listed.
-        self.assertEqual(lines("--cpus", "2"), ["host: mlbox (12 of 12 cores free, 2.4 of 12 idle)"])
+        self.assertEqual(lines("--cpus", "2"), ["host: mediahost (12 of 16 cores free, 11.8 of 16 idle)"])
         # Vapula leaves half a core of slack, and says how much: the client compares with that.
         runner.router.hosts = [{**mlbox, "cores_in_use_elsewhere": 8.5, "idle_cores": 3.5}]
         self.assertEqual(lines("--cpus", "4")[0], "host: mlbox (12 of 12 cores free, 3.5 of 12 idle)")
@@ -1342,8 +1342,7 @@ class RunTests(ClientCase):
         self.assertEqual(lines("--cpus", "4")[1], "passed over: mlbox (6 of 12 cores are in use by other work and "
                                                   "4 by pool runs, 2 idle)")
         # A runner that does not say (an older one) has every core idle, and an older Vapula says nothing at all.
-        runner.router.hosts = [{**mlbox, "host_cores": None, "cores_in_use_elsewhere": None, "idle_cores": None},
-                               mediahost]
+        runner.router.hosts = [{**mlbox, "host_cores": None, "cores_in_use_elsewhere": None, "idle_cores": None}]
         self.assertEqual(lines("--cpus", "4"), ["host: mlbox (12 of 12 cores free)"])
         runner.router.pool_facts = {}
         runner.router.hosts = [{key: value for key, value in mlbox.items()

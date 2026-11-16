@@ -1150,7 +1150,12 @@ def _choice(pool, cpus, requires, pin, warm=False):
         return (warm and host.get("slot") is True and host.get("warm_slots") is True
                 and ("over_pressure" in host or pressure is None or high is None or pressure <= high))
 
+    def rank_idle(host):
+        idle = number(host, "idle_cores")
+        return (idle is None, -(idle or 0.0))
+
     return min(fit, key=lambda host: (not kept(host),
+                                      *rank_idle(host),
                                       float("inf") if number(host, "pressure") is None else number(host, "pressure"),
                                       -number(host, "free_cores"), host["name"])), passed
 

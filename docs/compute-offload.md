@@ -253,8 +253,9 @@ A new controller module beside `job_api.py`. It owns two tables added to
 5. Drop hosts whose CPU pressure is above the threshold, unless the run
    names the host (`--host`).
 6. Of the rest, prefer a host that holds a free warm slot for this tree
-   (see "Warm build directories"); then take the lowest CPU pressure; break
-   ties by most free cores.
+   (see "Warm build directories"); then take the most idle cores (hosts
+   without reported idle cores rank after those with them); break ties
+   by lowest CPU pressure, then most free cores.
 7. If none remain, queue the request in arrival order until `--wait`
    expires, then answer 75. A request that no enabled host could ever take
    (labels no host has, or a size above every host's limits) is not queued:
