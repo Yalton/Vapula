@@ -68,3 +68,13 @@ test("null or empty message repository renders as no repository", async () => {
     assert.doesNotMatch(texts[0], /null|undefined/)
   }
 })
+
+test("Vapula's own notice, sent from no session, is admitted without a session id", async () => {
+  const texts = []
+  const mailbox = new Mailbox({ presence: { async request(path) {
+    return path === "/inbox" ? { messages: [{ messageId: "cm-ee", from: { agentId: "vapula:owner", sessionId: null },
+      repository: "example-owner/project", body: "The owner answered batch ab-01.", priority: "normal" }] } : {}
+  } }, client: { session: { async synthetic(input) { texts.push(input.text) } } } })
+  await mailbox.poll("ses-abc", { sessionToken: "token" })
+  assert.match(texts[0], /^Peer message from vapula:owner in example-owner\/project\./)
+})
