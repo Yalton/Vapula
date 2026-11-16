@@ -1,0 +1,244 @@
+"""Owner approvals: questions an agent session queues for the owner (vap-zm2c).
+
+A session submits a batch of questions. The owner answers each in the Inbox by picking an option
+or writing a note. Once every question in a batch is answered, the asking session is due a notice
+NOTICE_DELAY seconds after the owner's last change, and reads the answers itself; a later change
+makes it due again. Store inherits these methods.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+from contextlib import closing
+
+MAX_ITEMS = 20
+MAX_IMAGES = 4
+MAX_OPTIONS = 8
+MAX_TITLE = 200
+MAX_BODY = 4000
+MAX_LABEL = 40
+MAX_OPTION_KEY = 40
+MAX_OPTION_LABEL = 200
+MAX_NOTE = 4000
+MAX_ACTED = 500
+MAX_ALT = 300
+NOTICE_DELAY = 60.0
+IMAGE_GRACE = 86400.0
+RECENT_ANSWERED = 20
+
+
+class ApprovalError(ValueError):
+    """A submission or change the caller must correct; the message says what."""
+
+
+def _text(value, limit, what, *, required=False):
+    if not isinstance(value, str) or len(value) > limit or (required and not value.strip()):
+        raise ApprovalError(f"{what} must be {'non-empty ' if required else ''}text of at most {limit} characters")
+    return value
+
+
+def _clean(items):
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:
+        raise ApprovalError(f"a batch has 1 to {MAX_ITEMS} questions")
+    cleaned = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ApprovalError("each question is an object")
+        body = item.get("body") or []
+        if isinstance(body, str):
+            body = [body]
+        if not isinstance(body, list) or not all(isinstance(p, str) for p in body) \
+                or sum(len(p) for p in body) > MAX_BODY:
+            raise ApprovalError(f"body is paragraphs of text, at most {MAX_BODY} characters in total")
+        options = item.get("options") or []
+        if not isinstance(options, list) or len(options) > MAX_OPTIONS:
+            raise ApprovalError(f"a question has at most {MAX_OPTIONS} options")
+        kept = []
+        for option in options:
+            if not isinstance(option, dict):
+                raise ApprovalError("each option is an object")
+            kept.append({"key": _text(option.get("key"), MAX_OPTION_KEY, "option key", required=True),
+                         "label": _text(option.get("label"), MAX_OPTION_LABEL, "option label", required=True),
+                         "rec": bool(option.get("rec"))})
+        if len({o["key"] for o in kept}) != len(kept):
+            raise ApprovalError("option keys must differ")
+        if sum(o["rec"] for o in kept) > 1:
+            raise ApprovalError("at most one option may be recommended")
+        images = item.get("images") or []
+        if not isinstance(images, list) or len(images) > MAX_IMAGES \
+                or not all(isinstance(i, str) for i in images):
+            raise ApprovalError(f"a question has at most {MAX_IMAGES} images")
+        cleaned.append({"title": _text(item.get("title"), MAX_TITLE, "title", required=True),
+                        "body": body, "options": kept, "hands": bool(item.get("hands")),
+                        "images": images})
+    return cleaned
+
+
+def _item(row, images):
+    return {"id": row["id"], "batch_id": row["batch_id"], "title": row["title"],
+            "body": json.loads(row["body"]), "options": json.loads(row["options"]),
+            "hands": bool(row["hands"]), "answer": row["answer"], "note": row["note"],
+            "answered_at": row["answered_at"], "acted": row["acted"], "acted_at": row["acted_at"],
+            "images": images.get(row["id"], [])}
+
+
+def _batches(db, where, args=()):
+    """Batches matching *where* (over alias b), oldest first, each with its items and image ids."""
+    rows = db.execute(f"SELECT b.* FROM approval_batches b WHERE {where} ORDER BY b.created_at, b.id",
+                      args).fetchall()
+    out = []
+    for row in rows:
+        images = {}
+        for image in db.execute(
+                "SELECT m.id, m.alt, m.item_id FROM approval_images m JOIN approval_items i "
+                "ON i.id = m.item_id WHERE i.batch_id = ? ORDER BY m.position", (row["id"],)):
+            images.setdefault(image["item_id"], []).append({"id": image["id"], "alt": image["alt"]})
+        items = db.execute("SELECT * FROM approval_items WHERE batch_id = ? ORDER BY position",
+                           (row["id"],)).fetchall()
+        out.append({**{key: row[key] for key in row.keys()}, "items": [_item(i, images) for i in items]})
+    return out
+
+
+_ANSWERED = "(i.answer != '' OR i.note != '')"
+_OPEN = f"EXISTS (SELECT 1 FROM approval_items i WHERE i.batch_id = b.id AND NOT {_ANSWERED})"
+
+
+class ApprovalsMixin:
+    def approval_add_image(self, principal_id, png, alt, *, at):
+        """Hold one already validated PNG until a batch from the same principal names it."""
+        image_id = f"am-{secrets.token_hex(12)}"
+        with closing(self._connect()) as db, db:
+            db.execute("INSERT INTO approval_images (id, principal_id, alt, png, created_at) "
+                       "VALUES (?, ?, ?, ?, ?)",
+                       (image_id, principal_id, _text(alt, MAX_ALT, "alt text"), png, at))
+        return image_id
+
+    def approval_create(self, session, items, *, client_ref, label="", at):
+        """Queue a batch for the owner: ('created' | 'existing', batch). Retrying client_ref is safe."""
+        items = _clean(items)
+        _text(label, MAX_LABEL, "label")
+        _text(client_ref, 80, "client_ref", required=True)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            old = db.execute("SELECT id FROM approval_batches WHERE principal_id = ? AND client_ref = ?",
+                             (session["principal_id"], client_ref)).fetchone()
+            if old is not None:
+                return "existing", _batches(db, "b.id = ?", (old["id"],))[0]
+            batch_id = f"ab-{secrets.token_hex(12)}"
+            db.execute("INSERT INTO approval_batches (id, session_id, instance_id, principal_id, repo, "
+                       "session_label, client_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (batch_id, session["id"], session["instance_id"], session["principal_id"],
+                        session["repo"], label, client_ref, at))
+            for position, item in enumerate(items):
+                item_id = f"ai-{secrets.token_hex(12)}"
+                db.execute("INSERT INTO approval_items (id, batch_id, position, title, body, options, hands) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (item_id, batch_id, position, item["title"], json.dumps(item["body"]),
+                            json.dumps(item["options"]), int(item["hands"])))
+                for place, image_id in enumerate(item["images"]):
+                    taken = db.execute("UPDATE approval_images SET item_id = ?, position = ? WHERE id = ? "
+                                       "AND principal_id = ? AND item_id IS NULL",
+                                       (item_id, place, image_id, session["principal_id"]))
+                    if not taken.rowcount:
+                        # Leaving the with block on an exception rolls the whole batch back.
+                        raise ApprovalError(f"image {image_id} is unknown or already used")
+            return "created", _batches(db, "b.id = ?", (batch_id,))[0]
+
+    def approval_batch(self, batch_id):
+        with closing(self._connect()) as db:
+            found = _batches(db, "b.id = ?", (batch_id,))
+        return found[0] if found else None
+
+    def approval_batches_for(self, principal_id, repo):
+        """This agent's batches in this repository that it still has to act on."""
+        with closing(self._connect()) as db:
+            return _batches(db, "b.principal_id = ? AND b.repo = ? AND b.withdrawn_at IS NULL AND EXISTS "
+                                "(SELECT 1 FROM approval_items i WHERE i.batch_id = b.id AND i.acted_at IS NULL)",
+                            (principal_id, repo))
+
+    def approvals_for_owner(self):
+        """{'open': batches with an unanswered question, 'answered': recent answers of the others}."""
+        with closing(self._connect()) as db:
+            open_batches = _batches(db, f"b.withdrawn_at IS NULL AND {_OPEN}")
+            rows = db.execute(
+                "SELECT i.*, b.repo, b.session_label FROM approval_items i JOIN approval_batches b "
+                f"ON b.id = i.batch_id WHERE b.withdrawn_at IS NULL AND NOT {_OPEN} "
+                "ORDER BY i.answered_at DESC, i.id LIMIT ?", (RECENT_ANSWERED,)).fetchall()
+            answered = [{**_item(row, {}), "repo": row["repo"], "session_label": row["session_label"]}
+                        for row in rows]
+        return {"open": open_batches, "answered": answered}
+
+    def approval_answer(self, item_id, *, answer=None, note=None, at):
+        """The owner picks an option ('' clears it) and/or sets the note; None leaves a field alone.
+
+        Returns 'ok', 'missing' (unknown or withdrawn), 'acted' (the agent already acted on it) or
+        'invalid' (not one of the options).
+        """
+        if note is not None:
+            _text(note, MAX_NOTE, "note")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT i.*, b.withdrawn_at FROM approval_items i JOIN approval_batches b "
+                             "ON b.id = i.batch_id WHERE i.id = ?", (item_id,)).fetchone()
+            if row is None or row["withdrawn_at"] is not None:
+                return "missing"
+            if row["acted_at"] is not None:
+                return "acted"
+            if answer and answer not in {o["key"] for o in json.loads(row["options"])}:
+                return "invalid"
+            answer = row["answer"] if answer is None else answer
+            note = row["note"] if note is None else note.strip()
+            db.execute("UPDATE approval_items SET answer = ?, note = ?, answered_at = ? WHERE id = ?",
+                       (answer, note, at if answer or note else None, item_id))
+            # Due only when every question is answered and something differs from what the agent
+            # was last told; each change pushes the notice back so one notice covers the sitting.
+            due = db.execute(
+                "SELECT NOT EXISTS (SELECT 1 FROM approval_items i WHERE i.batch_id = ? AND NOT "
+                f"{_ANSWERED}) AND EXISTS (SELECT 1 FROM approval_items i WHERE i.batch_id = ? AND "
+                "(i.answer != i.notified_answer OR i.note != i.notified_note))",
+                (row["batch_id"], row["batch_id"])).fetchone()[0]
+            db.execute("UPDATE approval_batches SET notify_due_at = ? WHERE id = ?",
+                       (at + NOTICE_DELAY if due else None, row["batch_id"]))
+            return "ok"
+
+    def approval_due_notices(self, at):
+        """Batches whose asking session should now be told to read its answers."""
+        return self._rows("SELECT * FROM approval_batches WHERE notify_due_at <= ? AND withdrawn_at IS NULL "
+                          "ORDER BY notify_due_at", (at,))
+
+    def approval_mark_notified(self, batch_id, *, at):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE approval_items SET notified_answer = answer, notified_note = note "
+                       "WHERE batch_id = ?", (batch_id,))
+            db.execute("UPDATE approval_batches SET notify_due_at = NULL, notified_at = ? WHERE id = ?",
+                       (at, batch_id))
+
+    def approval_acted(self, item_id, principal_id, repo, text, *, at):
+        """The asking agent records what it did with an answer, which locks it: 'ok' | 'missing'."""
+        _text(text, MAX_ACTED, "acted text", required=True)
+        with closing(self._connect()) as db, db:
+            done = db.execute("UPDATE approval_items SET acted = ?, acted_at = ? WHERE id = ? AND batch_id IN "
+                              "(SELECT id FROM approval_batches WHERE principal_id = ? AND repo = ? "
+                              "AND withdrawn_at IS NULL)", (text, at, item_id, principal_id, repo))
+            return "ok" if done.rowcount else "missing"
+
+    def approval_withdraw(self, batch_id, principal_id, repo, *, at):
+        with closing(self._connect()) as db, db:
+            done = db.execute("UPDATE approval_batches SET withdrawn_at = ?, notify_due_at = NULL WHERE id = ? "
+                              "AND principal_id = ? AND repo = ? AND withdrawn_at IS NULL",
+                              (at, batch_id, principal_id, repo))
+            return "ok" if done.rowcount else "missing"
+
+    def approval_image(self, image_id):
+        """PNG bytes of an image attached to a question, else None."""
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT png FROM approval_images WHERE id = ? AND item_id IS NOT NULL",
+                             (image_id,)).fetchone()
+        return bytes(row["png"]) if row else None
+
+    def approval_prune_images(self, at):
+        with closing(self._connect()) as db, db:
+            db.execute("DELETE FROM approval_images WHERE item_id IS NULL AND created_at < ?",
+                       (at - IMAGE_GRACE,))
