@@ -77,7 +77,9 @@ HOOK_RETRY_SECONDS = 60  # After a mail hook cannot reach the coordinator, later
 SEEN_LIMIT = 500  # Delivered message ids kept to stop a second delivery.
 CODEX_QUEUE_TIMEOUT = 10
 CODEX_BIN_ENV = "VAPULA_CODEX_BIN"  # The codex executable for `codex queue`; default from PATH.
+AGY_BIN_ENV = "VAPULA_AGY_BIN"  # The agy executable for `agy agentapi`; default from PATH.
 THREAD_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z_.:-]{0,127}")
+UUID_BYTES = re.compile(rb"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 SHORT_RUNTIME = {"claude-code": "claude", "antigravity": "agy"}
 # A watcher without a .watcher marker runs code from before reload; hooks replace it once it
 # has run this long and the installed code has been in place this long (a watcher that can
@@ -88,6 +90,7 @@ OLD_WATCHER_RETRY_SECONDS = 600  # An old watcher that outlived SIGTERM is not s
 DAEMON_CHECK_SECONDS = 15  # How often a Codex daemon thread's watcher looks for connected front ends.
 ANTIGRAVITY_IDLE_SECONDS = 3600  # No conversation-end hook; an idle turn cannot outlive the CLI process forever.
 DAEMON_ORPHAN_SECONDS = 60  # No client on the daemon this long, while idle: presence ends.
+DAEMON_RESTART_GRACE_SECONDS = 15  # Seconds to wait for a managed Codex daemon to restart.
 # After the watcher queues a message, the turn it starts may fire no UserPromptSubmit or Stop hook
 # (not known for Codex 0.164.0), so status can read idle while it runs: presence is kept this long.
 QUEUE_TURN_SECONDS = 30 * 60
@@ -200,7 +203,8 @@ def state_path(runtime, session, pid):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     root.chmod(0o700)
     digest = hashlib.sha256(session.encode()).hexdigest()[:24]
-    return root / f"{runtime}-{digest}-{pid}.json"
+    suffix = "managed" if runtime == "codex" and isinstance(pid, int) and codex_managed_daemon(pid) else pid
+    return root / f"{runtime}-{digest}-{suffix}.json"
 
 
 def session_id(runtime, event):
@@ -308,12 +312,13 @@ def begin(runtime, event):
             "ownerPid": pid, "ownerBirth": birth, "runtime": runtime,
             "instanceId": f"{runtime}:{pid}:{hashlib.sha256(session.encode()).hexdigest()[:20]}",
             "repository": repository(cwd), "model": model, "beadsDatabase": beads_database(cwd),
+            **({"managedDaemon": True} if runtime == "codex" and codex_managed_daemon(pid) else {}),
             **({"cwd": cwd} if isinstance(cwd, str) and cwd else {}),
         })
     else:
         note_model(path, runtime, event)  # A resume or /clear may come with another model.
     # Every start, resume included: Claude Code's socket path follows its pid.
-    target = push_target(runtime, event, pid)
+    target = push_target(runtime, event, pid, cwd=cwd, push_path=path.with_suffix(".push"))
     if target:
         bridge.save_state(path.with_suffix(".push"), target)
     else:
@@ -345,7 +350,29 @@ def codex_daemon(pid):
     return b"app-server" in argv[1:3] and b"proxy" not in argv
 
 
-def push_target(runtime, event, pid):
+def codex_managed_daemon(pid):
+    """Whether *pid* is Codex's self-updating managed app-server daemon."""
+    if not codex_daemon(pid):
+        return False
+    argv = process_argv(pid) or []
+    return b"--managed-daemon" in argv
+
+
+def managed_daemon_process():
+    """Return (pid, birth) of the live managed Codex daemon from daemon.pid, or None."""
+    codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+    data = read_json(codex_home / "app-server-daemon" / "daemon.pid")
+    pid = data.get("pid")
+    ticks = (data.get("processIdentity") or {}).get("startTicks")
+    if not isinstance(pid, int) or ticks is None:
+        return None
+    rec = process_record(pid)
+    if rec is None or rec[1] != str(ticks) or not codex_managed_daemon(pid):
+        return None
+    return pid, rec[1]
+
+
+def push_target(runtime, event, pid, cwd=None, push_path=None):
     """How the watcher can wake this session when it is idle, or {}.
 
     Claude Code exports its cross-session inbox socket to hooks; Codex takes
@@ -359,7 +386,14 @@ def push_target(runtime, event, pid):
     if runtime == "codex":
         thread = event.get("session_id")
         if isinstance(thread, str) and THREAD_ID.fullmatch(thread) and codex_daemon(pid):
-            return {"codexThread": thread, "daemonPid": pid}
+            target = {"codexThread": thread, "daemonPid": pid}
+            if client := codex_daemon_client(pid, cwd, push_path):
+                target.update(client)
+            return target
+    if runtime == "antigravity":
+        conv = session_id(runtime, event)
+        if conv:
+            return {"antigravityConversation": conv}
     return {}
 
 
@@ -375,7 +409,9 @@ def own_state(runtime, event):
         state = json.loads(path.read_text())
     except (OSError, ValueError):
         return None
-    return path if state.get("ownerBirth") == birth else None
+    return path if state.get("ownerBirth") == birth or (
+        state.get("managedDaemon") and runtime == "codex" and codex_managed_daemon(pid)
+    ) else None
 
 
 def end(runtime, event):
@@ -620,6 +656,13 @@ def open_lock(lock_path):
 def process_argv(pid):
     try:
         return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+    except OSError:
+        return None
+
+
+def process_cwd(pid):
+    try:
+        return os.path.realpath(f"/proc/{pid}/cwd")
     except OSError:
         return None
 
@@ -1019,6 +1062,10 @@ def codex_bin():
     return os.environ.get(CODEX_BIN_ENV) or shutil.which("codex") or "codex"
 
 
+def agy_bin():
+    return os.environ.get(AGY_BIN_ENV) or shutil.which("agy") or "agy"
+
+
 class SocketTableError(Exception):
     pass
 
@@ -1115,21 +1162,104 @@ def front_end(pid):
     return None
 
 
-def codex_client_attached(target, log=None):
-    """Whether a front end connected to the daemon names this target's thread in its argv.
+def argv_has_thread(argv):
+    """Whether a Codex front-end argv already names a thread id."""
+    words = argv[1:]
+    if any(UUID_BYTES.fullmatch(arg) for arg in words):
+        return True
+    for i, arg in enumerate(words):
+        if arg in (b"resume", b"fork") and any(not a.startswith(b"-") for a in words[i + 1:]):
+            return True
+    return False
 
-    `codex resume ID` does; a TUI that started the thread itself does not, and
-    its mail waits for the hook. A target recorded before daemonPid existed is
-    assumed attached, as before.
+
+def codex_daemon_client(daemon_pid, cwd, push_path):
+    """Find the unique connected front end for a new daemon thread, or None.
+
+    Matches a connected Codex front end with no thread id in its argv and the
+    same cwd. Excludes front ends already claimed by another live .push file,
+    unless that front end is the only matching one in *cwd* (e.g. /new or
+    /resume in the same window), in which case it is reassigned.
+    """
+    if not isinstance(cwd, str) or not cwd or push_path is None:
+        return None
+    try:
+        target_cwd = os.path.realpath(cwd)
+    except OSError:
+        return None
+    candidates = []
+    seen_pids = set()
+    for conn_pid in daemon_connections(daemon_pid) or []:
+        fe = front_end(conn_pid)
+        if not fe or fe[0] in seen_pids:
+            continue
+        fe_pid, fe_argv = fe
+        seen_pids.add(fe_pid)
+        if argv_has_thread(fe_argv):
+            continue
+        if process_cwd(fe_pid) != target_cwd:
+            continue
+        record = process_record(fe_pid)
+        if record is None:
+            continue
+        candidates.append((fe_pid, record[1]))
+    if not candidates:
+        return None
+    claimed = set()
+    claim_files = []
+    for other in push_path.parent.glob("codex-*.push"):
+        if other == push_path:
+            continue
+        data = read_json(other)
+        cpid, cbirth = data.get("clientPid"), data.get("clientBirth")
+        if isinstance(cpid, int) and isinstance(cbirth, str):
+            rec = process_record(cpid)
+            if rec is not None and rec[1] == cbirth:
+                claimed.add((cpid, cbirth))
+                claim_files.append((other, data, (cpid, cbirth)))
+    unclaimed = [c for c in candidates if c not in claimed]
+    if len(unclaimed) == 1:
+        chosen = unclaimed[0]
+    elif len(candidates) == 1:
+        chosen = candidates[0]
+        for other, data, owner in claim_files:
+            if owner == chosen:
+                updated = {k: v for k, v in data.items() if k not in ("clientPid", "clientBirth")}
+                try:
+                    bridge.save_state(other, updated)
+                except OSError:
+                    pass
+    else:
+        return None
+    return {"clientPid": chosen[0], "clientBirth": chosen[1]}
+
+
+def codex_client_attached(target, log=None):
+    """Whether a front end connected to the daemon is attached to this target's thread.
+
+    Matches when a connected front end names this target's thread in its argv
+    (`codex resume ID`), or when the front end recorded in *target* (`clientPid`
+    and `clientBirth`) is still alive and connected to the daemon. A target
+    recorded before daemonPid existed is assumed attached, as before.
     """
     if "daemonPid" not in target:
         return True
     thread = target.get("codexThread")
     if not isinstance(thread, str):
         return False
+    client_pid = target.get("clientPid")
+    client_birth = target.get("clientBirth")
+    client_alive = False
+    if isinstance(client_pid, int) and isinstance(client_birth, str):
+        rec = process_record(client_pid)
+        client_alive = rec is not None and rec[1] == client_birth
     for pid in daemon_connections(target["daemonPid"], log) or []:
         found = front_end(pid)
-        if found and thread.encode() in found[1]:
+        if not found:
+            continue
+        if thread.encode() in found[1]:
+            return True
+        if client_alive and found[0] == client_pid:
             return True
     return False
 
@@ -1196,6 +1326,75 @@ def push_codex(target, text, attached=None):
         done = subprocess.run([codex_bin(), "queue", "--thread", thread, "--message", text],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                               timeout=CODEX_QUEUE_TIMEOUT, close_fds=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def capture_antigravity_api(owner_pid, conv_id, agy_path):
+    """Capture ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN from a child of *owner_pid*.
+
+    Antigravity exports these only to shell commands run by the agent. Caching
+    them in a mode-0600 file beside the presence state lets the watcher wake
+    an idle conversation later; the token is never logged or sent to Vapula.
+    """
+    if not isinstance(owner_pid, int) or agy_path.exists():
+        return False
+    uid = os.getuid()
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            stat = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
+            if int(stat[1]) != owner_pid:
+                continue
+            raw_env = (entry / "environ").read_bytes()
+        except (OSError, ValueError, IndexError):
+            continue
+        env = {}
+        for item in raw_env.split(b"\0"):
+            if b"=" in item:
+                k, v = item.split(b"=", 1)
+                env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+        addr = env.get("ANTIGRAVITY_LS_ADDRESS")
+        token = env.get("ANTIGRAVITY_CSRF_TOKEN")
+        child_conv = env.get("ANTIGRAVITY_CONVERSATION_ID")
+        if addr and token and (not child_conv or child_conv == conv_id):
+            try:
+                bridge.save_state(agy_path, {"address": addr, "token": token})
+                return True
+            except OSError:
+                return False
+    return False
+
+
+def push_antigravity(target, text, agy_path):
+    """Deliver *text* to an idle Antigravity conversation via `agy agentapi send-message`."""
+    conv = target.get("antigravityConversation")
+    if not isinstance(conv, str) or not THREAD_ID.fullmatch(conv):
+        return False
+    if len(text.encode("utf-8", "replace")) > CODEX_ARG_MAX:
+        return False
+    creds = read_json(agy_path)
+    address = creds.get("address")
+    token = creds.get("token")
+    if not isinstance(address, str) or not address or not isinstance(token, str) or not token:
+        return False
+    env = os.environ.copy()
+    env["ANTIGRAVITY_LS_ADDRESS"] = address
+    env["ANTIGRAVITY_CSRF_TOKEN"] = token
+    try:
+        done = subprocess.run(
+            [agy_bin(), "agentapi", "send-message", conv, text],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=CODEX_QUEUE_TIMEOUT, close_fds=True,
+        )
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0
@@ -1275,7 +1474,7 @@ class MailWatch:
         return self.signal
 
     def due(self, status, token):
-        if self.runtime not in MAIL_RUNTIMES or not token:
+        if self.runtime not in RUNTIMES or not token:
             return False
         if token != self.token:
             return True  # A new lease: a back-off for the old credential no longer applies.
@@ -1348,6 +1547,8 @@ class MailWatch:
         msg_id = "vapula-" + hashlib.sha256("".join(m["messageId"] for m in batch).encode()).hexdigest()[:24]
         if self.runtime == "claude-code":
             sent = push_socket(target, self.owner, text, msg_id)
+        elif self.runtime == "antigravity":
+            sent = push_antigravity(target, text, self.path.with_suffix(".agy"))
         else:
             sent = push_codex(target, text, self.attached)
             if sent:
@@ -1478,7 +1679,35 @@ def watch(path):
         reported_bead = ""
         try:
             bridge.save_state(path.with_suffix(".watcher"), {"pid": os.getpid()})  # Code that can reload.
-            while live(state) and not stop.exists():
+            restarting_since = None
+            while not stop.exists():
+                if not live(state):
+                    if not state.get("managedDaemon"):
+                        break
+                    adopted = managed_daemon_process()
+                    if adopted and adopted != (state["ownerPid"], state["ownerBirth"]):
+                        new_pid, new_birth = adopted
+                        state["ownerPid"], state["ownerBirth"] = new_pid, new_birth
+                        bridge.save_state(path, state)
+                        daemon.pid = new_pid
+                        daemon.empty_since = None
+                        push_path = path.with_suffix(".push")
+                        target = read_json(push_path)
+                        if "daemonPid" in target:
+                            target["daemonPid"] = new_pid
+                            bridge.save_state(push_path, target)
+                        restarting_since = None
+                        log(f"adopted restarted Codex managed daemon pid {new_pid}")
+                    else:
+                        now = time.monotonic()
+                        if restarting_since is None:
+                            restarting_since = now
+                        if now - restarting_since >= DAEMON_RESTART_GRACE_SECONDS:
+                            break
+                        time.sleep(1)
+                        continue
+                else:
+                    restarting_since = None
                 reload = code.changed() or reload
                 if reload and not mail.busy():  # Never exec in the middle of a delivery.
                     reexec(path, lock, state, log)
@@ -1491,10 +1720,17 @@ def watch(path):
                     break
                 bead = current_bead(bead_path)
                 model = current_model(model_path) or state["model"]
+                agy_needs_creds = False
+                if state["runtime"] == "antigravity" and status == "working":
+                    agy_path = path.with_suffix(".agy")
+                    if not agy_path.exists():
+                        conv = read_json(path.with_suffix(".push")).get("antigravityConversation")
+                        if conv and not capture_antigravity_api(state["ownerPid"], conv, agy_path):
+                            agy_needs_creds = True
                 mail.poll(url, state, status)  # Off this thread: never delays a heartbeat.
                 if time.monotonic() < next_heartbeat and status == reported and bead == reported_bead \
                         and model == state["model"]:
-                    time.sleep(1)
+                    time.sleep(0.25 if agy_needs_creds else 1)
                     continue
                 try:
                     if not state.get("sessionToken"):
@@ -1545,7 +1781,7 @@ def watch(path):
             log_path.unlink(missing_ok=True)
             # .maillock stays, like .lock: a hook may still hold it, and a new
             # file would let a second delivery start beside that one.
-            for suffix in (".push", ".mail", ".seen", ".watcher", ".queued", ".stopfail", ".model"):
+            for suffix in (".push", ".mail", ".seen", ".watcher", ".queued", ".stopfail", ".model", ".agy"):
                 path.with_suffix(suffix).unlink(missing_ok=True)
 
 
