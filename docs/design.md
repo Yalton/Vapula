@@ -1115,6 +1115,30 @@ and description as the task. There is no Gitea label and no labeler check on
 that path. Its trust boundary is who can write that beads database: anyone who
 can create or edit a bead there can start a worker on that repository.
 
+### Owner approvals: questions from workstation sessions (vap-zm2c)
+
+A third kind of item waits on the owner in the Inbox, beside the two above. It is neither a
+`needs-owner` bead (a fleet worker's question, stored on the bead, answered in its thread) nor a
+`plan:pending` bead ("Waiting for approval" on the Projects page). It comes from an agent session
+on the owner's own machine, of any provider, that would otherwise stop and ask in chat.
+
+- **Asking.** The session queues a batch of questions through the coordination API
+  ([coordination-api.md](../controller/docs/coordination-api.md), "Owner approvals"): a title,
+  paragraphs, options with at most one recommended, PNG screenshots, and a flag for things the
+  owner must try himself. It then carries on with other work.
+- **Answering.** `GET /api/inbox` returns the batches under `approvals`, and the Inbox shows them
+  above the thread list, grouped by repository and session. Each option is a button that saves at
+  once (`POST /api/approvals/items/{id}/answer`); a note can be saved with or without an option.
+  The owner can change an answer until the agent records what it did with it.
+- **Telling the agent.** Once every question in a batch is answered, the asking session is due a
+  notice 60 seconds after the owner's last change, so one sitting produces one notice. The notice
+  is mail that only says the batch is answered. The answers themselves are read through the API,
+  because every client shows mail as untrusted text from another agent, and what the owner chose
+  is his instruction. A later change to an answer makes the batch due again.
+- **Storage.** `approval_batches`, `approval_items` and `approval_images` in the controller
+  database (`controller/vapula/approvals.py`). Nothing expires; an agent withdraws a batch it no
+  longer needs.
+
 ### Edits after the label: the snapshot
 
 The label check says who accepted the issue, not who wrote it last, and anyone

@@ -337,6 +337,8 @@ class App(job_api.JobApiRoutes):
             ("POST", r"/api/contacts/([a-z0-9-]+)/threads", self._create),
             ("GET", r"/api/threads", self._list_threads),
             ("GET", r"/api/inbox", self._inbox),
+            ("POST", r"/api/approvals/items/(ai-[0-9a-f]+)/answer", self._approval_answer),
+            ("GET", r"/api/approvals/images/(am-[0-9a-f]+)", self._approval_image),
             ("GET", r"/api/standing-teams", self._standing_teams),
             ("POST", r"/api/threads", self._create_thread),
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)", self._thread),
@@ -2235,7 +2237,48 @@ class App(job_api.JobApiRoutes):
                 items.append({"thread": public_thread(row), "why": waiting[2], "bead": waiting[1],
                               "updated_at": row.get("updated_at") or ""})
         items.sort(key=lambda item: item["updated_at"], reverse=True)
-        return self._json(200, {"items": items})
+        return self._json(200, {"items": items, "approvals": self._approvals()})
+
+    @staticmethod
+    def _approval_item(item):
+        return {key: item[key] for key in ("id", "batch_id", "title", "body", "options", "hands", "images",
+                                           "answer", "note", "answered_at")} | {
+            "acted": item["acted"] if item["acted_at"] is not None else None}
+
+    def _approvals(self):
+        """Questions agent sessions queued for the owner (vap-zm2c): batches with one still open,
+        each with all its questions, and the most recent answers of the batches that are done."""
+        view = self.store.approvals_for_owner()
+        return {"open": [{"id": batch["id"], "repo": batch["repo"], "session_label": batch["session_label"],
+                          "created_at": batch["created_at"],
+                          "items": [self._approval_item(item) for item in batch["items"]]}
+                         for batch in view["open"]],
+                "answered": [self._approval_item(item) | {"repo": item["repo"],
+                                                          "session_label": item["session_label"]}
+                             for item in view["answered"]]}
+
+    def _approval_answer(self, item_id, payload=None, query=None):
+        """The owner picks an option ("" clears it) and/or writes a note; a field left out is kept."""
+        if not isinstance(payload, dict) or not payload or set(payload) - {"answer", "note"} \
+                or not all(isinstance(value, str) for value in payload.values()):
+            return self._json(400, {"error": "answer and note must be text; give at least one"})
+        try:
+            result = self.store.approval_answer(item_id, answer=payload.get("answer"), note=payload.get("note"),
+                                                at=self.coord_clock())
+        except approvals.ApprovalError as exc:
+            return self._json(400, {"error": str(exc)})
+        if result == "ok":
+            return self._json(200, {"ok": True})
+        return self._json(*{"missing": (404, {"error": "no such question"}),
+                            "acted": (409, {"error": "the agent has already acted on this answer"}),
+                            "invalid": (400, {"error": "answer is not one of the options"})}[result])
+
+    def _approval_image(self, image_id, payload=None, query=None):
+        png = self.store.approval_image(image_id)
+        if png is None:
+            return self._json(404, {"error": "image not found"})
+        return 200, {"Content-Type": "image/png", "Cache-Control": "private, no-store",
+                     "X-Content-Type-Options": "nosniff"}, png
 
     def _standing_teams(self, payload=None, query=None):
         return self._json(200, [{"id": row["id"], "team": json.loads(row["team_json"]),

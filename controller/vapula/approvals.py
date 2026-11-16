@@ -179,7 +179,11 @@ class ApprovalsMixin:
                 "SELECT i.*, b.repo, b.session_label FROM approval_items i JOIN approval_batches b "
                 f"ON b.id = i.batch_id WHERE b.withdrawn_at IS NULL AND NOT {_OPEN} "
                 "ORDER BY i.answered_at DESC, i.id LIMIT ?", (RECENT_ANSWERED,)).fetchall()
-            answered = [{**_item(row, {}), "repo": row["repo"], "session_label": row["session_label"]}
+            images = {}
+            for row in rows:
+                images[row["id"]] = [{"id": image["id"], "alt": image["alt"]} for image in db.execute(
+                    "SELECT id, alt FROM approval_images WHERE item_id = ? ORDER BY position", (row["id"],))]
+            answered = [{**_item(row, images), "repo": row["repo"], "session_label": row["session_label"]}
                         for row in rows]
         return {"open": open_batches, "answered": answered}
 
