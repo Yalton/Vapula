@@ -263,6 +263,13 @@ def _moment(value: object) -> bool:
         and abs(value) != float("inf")
 
 
+def measure_argv(volume: str, image: str) -> List[str]:
+    """What follows the common flags of the helper that measures a volume with `du -sxk`."""
+    return ["--user", "0:0", "--cap-add", "DAC_READ_SEARCH", "--read-only",
+            "--mount", f"type=volume,src={volume},dst=/warm,readonly,volume-nocopy",
+            "--entrypoint", "du", image, "-sxk", "/warm"]
+
+
 class Slots:
     """The warm slots of one runner: which exist, which run holds which, and their bounds.
 
@@ -281,13 +288,15 @@ class Slots:
                  clock: Callable[[], float] = time.time, monotonic: Callable[[], float] = time.monotonic,
                  call: Optional[Callable[[Sequence[str], float], subprocess.CompletedProcess]] = None,
                  remove_container: Optional[Callable[[str], str]] = None,
-                 watch_interval: float = WATCHDOG_INTERVAL):
+                 watch_interval: float = WATCHDOG_INTERVAL,
+                 other_bytes: Callable[[], int] = lambda: 0):
         self.work_root = Path(work_root)
         self.instance = ex.instance_id(self.work_root)
         self.docker = list(docker)
         self.max_slots, self.max_slot_bytes, self.budget_bytes = max_slots, max_slot_bytes, budget_bytes
         self.max_total_slots = max_total_slots      # of all repositories together: a repository's name is the client's text
         self.watch_interval = watch_interval
+        self._other_bytes = other_bytes
         self._clock = clock
         self._monotonic = monotonic
         self.unrecorded_age = UNRECORDED_MIN_AGE
@@ -513,9 +522,7 @@ class Slots:
         (chmod 000) and would report a slot of any size as small. The volume and the root
         file system are read-only, there is no network, and the caller bounds the time.
         """
-        return ["--user", "0:0", "--cap-add", "DAC_READ_SEARCH", "--read-only",
-                "--mount", f"type=volume,src={volume},dst=/warm,readonly,volume-nocopy",
-                "--entrypoint", "du", image, "-sxk", "/warm"]
+        return measure_argv(volume, image)
 
     def measure(self, volume: str, run_id: str, image: str, *, suffix: str = "measure",
                 cancelled: Optional[threading.Event] = None) -> Optional[int]:
@@ -748,19 +755,38 @@ class Slots:
         return info
 
     def _over_budget(self, failed: Sequence[str] = ()) -> Optional[str]:
-        """The slot to evict next because the slots are over the host's budget together: the
-        least recently used one no run holds and that is not in *failed* (those that could
+        """The slot to evict next because the slots and caches are over the host's budget together:
+        the least recently used one no run holds and that is not in *failed* (those that could
         not be removed just now). None when they are within it; "" when they are over it and
         there is no such slot."""
-        total = self._sum()
+        total = self._sum() + self._other_bytes()
         if total <= self.budget_bytes:
             return None
         free = sorted((name for name in self._slots() if name not in self._held and name not in failed),
                       key=self._last_used)
         if free:
-            log.info("warm: slot %s is evicted: the slots hold %d bytes, over the budget of %d",
+            log.info("warm: slot %s is evicted: warm and cache hold %d bytes, over the budget of %d",
                      free[0], total, self.budget_bytes)
         return free[0] if free else ""
+
+    def oldest_evictable(self, failed: Sequence[str] = ()) -> Optional[Tuple[str, float]]:
+        """Least recently used unheld slot not in *failed*, as (volume, last_used)."""
+        with self._lock:
+            free = [
+                (name, float((self._slots()[name].get("last_used")) or 0))
+                for name in self._slots()
+                if name not in self._held and name not in failed
+            ]
+        if not free:
+            return None
+        return min(free, key=lambda item: (item[1], item[0]))
+
+    def evict(self, volume: str) -> bool:
+        """Evict one slot if still unheld. Returns True if removed."""
+        with self._lock:
+            if volume in self._held or volume not in self._slots():
+                return False
+            return self._remove(volume)
 
     def _within_budget(self, just_used: str) -> bool:
         """Evict least recently used free slots while they are over the host's budget together.

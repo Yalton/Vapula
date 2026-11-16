@@ -19,7 +19,7 @@ the data port.
 | `images/` | the run images |
 | `install.sh`, `systemd/vapula-runner.service` | the install on a pool host: the unit, the configuration, the fence for the run network, the data port; and the uninstall ("Installing on a pool host") |
 
-Not here yet: pruning of cache volumes and images.
+Not here yet: pruning of unused run images.
 
 Tickets are signed by the controller, which holds each runner's secret
 (`compute.runners`). A client machine holds a job API token and no runner's
@@ -357,7 +357,8 @@ thread of its own, against the controller's `/api/v1/compute` routes
   `/proc/pressure/cpu`, or null where the kernel has none), the ids of
   its runs, and `disk`: `warm_bytes`, what its warm slots held when each was
   last measured (the sum of the runner's records; Docker is not asked), and
-  `cache_bytes`, always 0 until cache volumes are measured. A run is listed
+  `cache_bytes`, what its cache volumes held when each was last measured
+  during a prune pass (using the last run's image if still on `images`). A run is listed
   from its accepted upload until its result has been reported. It also
   sends `slots`: the warm slots it holds, each `{"key", "free"}` with the 32
   hex digits that end the slot's volume name and whether no run holds it;

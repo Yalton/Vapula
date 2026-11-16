@@ -551,13 +551,16 @@ Each heartbeat reports the host's warm and cache disk use, so
 cache.
 
 **As built** (`runner/README.md`, "Warm slots", has the detail). Built for
-warm slots: the hourly pass and the pass asked for when a run starts with
+warm slots and cache volumes: the hourly pass and the pass asked for when a run starts with
 the work root's disk, or the one Docker keeps its data on, short
 (`prune_min_free_bytes`, which the run does not wait for; with Docker's
-disk that short the run gets no warm slot), deletion after 14 days without use, the budget, and the warm
-disk use in each heartbeat. Not built: any of it for cache volumes (the
-heartbeat says 0 for them), images, and `vapula pool prune`. Where the
-runner is more careful than the list above:
+disk that short the run gets no warm slot), deletion after 14 days without use, the shared
+budget (`warm_budget_bytes` across warm slots and cache volumes together), and both `warm_bytes`
+and `cache_bytes` in each heartbeat. Cache volume usage is recorded per runner in `warm/caches.json`
+(so with two runners on one host each knows only its own use; Docker still protects live mounts),
+cache volumes keep no instance label so existing volumes are not orphaned, and dirty unheld caches
+are measured during prune passes using the last run's image if still allowed. Not built: pruning
+of unused run images, and `vapula pool prune`. Where the runner is more careful than the list above:
 
 - A pass deletes only volumes Docker lists under this runner's own labels,
   never one a run holds, and at most 16 in one pass.

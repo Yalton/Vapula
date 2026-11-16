@@ -45,6 +45,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlsplit
 
 from . import busy
+from . import caches as caching
 from . import execute as ex
 from . import ticket as tickets
 from . import warm as warmth
@@ -961,9 +962,12 @@ class Service:
         self._active = 0
         self._stopping = False
         self._sweeping: set = set()     # run ids whose leftovers the sweeper is removing now
+        self.caches = caching.Caches(self.work_root, docker=self.docker, allowed_images=config.images,
+                                     budget_bytes=config.warm_budget_bytes)
         self.slots = warmth.Slots(self.work_root, docker=self.docker, max_slots=config.warm_max_slots,
                                   max_slot_bytes=config.warm_max_slot_bytes, budget_bytes=config.warm_budget_bytes,
-                                  max_total_slots=config.warm_max_total_slots)
+                                  max_total_slots=config.warm_max_total_slots,
+                                  other_bytes=self.caches.total_bytes)
         # The directory Docker keeps its volumes under, once `find_docker_root` has found it.
         self.docker_root: Optional[Path] = None
         # Run ids a ticket has started, until that ticket expires. Kept on disk
@@ -1170,6 +1174,9 @@ class Service:
                  request.detach)
         lease = None
         short = self._check_disk()
+        cache_volumes = [c.volume for c in request.caches]
+        self.caches.hold(cache_volumes)
+        ran_container = False
         try:
             with run:
                 record.executed_at = time.monotonic()
@@ -1195,6 +1202,7 @@ class Service:
                     )
                     watchdog.start()
                 try:
+                    ran_container = True
                     for chunk in run.output():
                         record.keep_tail(chunk)
                         if emit is not None:
@@ -1228,6 +1236,7 @@ class Service:
             log.exception("run %s: unexpected failure", record.run_id)
             record.error = "the runner failed unexpectedly"
         finally:
+            self.caches.release(cache_volumes, run.spec.image, used=ran_container)
             if lease is not None:
                 # After the run's own clean-up, so that its container no longer holds the volume.
                 # A slot is kept only from a command that ended by itself: what a killed build

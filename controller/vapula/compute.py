@@ -65,6 +65,7 @@ RUN_LIST_LIMIT = 100
 # an hour covers that default four times over, and a ticket for a run the runner has forgotten
 # opens nothing there (404).
 TICKET_AFTER_END_SECONDS = 3600
+RUN_RETENTION_SECONDS = 7 * 86400   # longer than hourly/attempt caps and TICKET_AFTER_END_SECONDS
 TICKETS_PER_MINUTE = 30         # fresh tickets one client may be signed in any 60 seconds
 TICKET_WINDOW_SECONDS = 60
 MAX_REQUEST_BYTES = 45000       # the request travels base64url in one header line of about 64 kB
@@ -403,6 +404,7 @@ class Router:
                 if run["queue_until"] is not None and now - run["queue_until"] > QUEUE_GRACE_SECONDS:
                     ended |= self.store.compute_end_run(run["id"], "failed", failure_reason=NO_HOST,
                                                         clock=self.clock)
+            self.store.compute_prune_runs(RUN_RETENTION_SECONDS, clock=self.clock)
         if ended:
             self._wake()
 

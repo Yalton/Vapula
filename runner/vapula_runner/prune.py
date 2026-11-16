@@ -42,6 +42,8 @@ class Pruner:
 
     def __init__(self, service: Service, *, clock: Callable[[], float] = time.monotonic):
         self.slots = service.slots
+        self.caches = getattr(service, "caches", None)
+        self.budget_bytes = getattr(service.config, "warm_budget_bytes", 0)
         self.interval = float(service.config.prune_interval)
         self.max_age = float(service.config.prune_unused_seconds)
         self._clock = clock
@@ -51,16 +53,55 @@ class Pruner:
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
+    def _prune_budget(self, slots_done: warm.Pruned, caches_done: warm.Pruned) -> None:
+        if self.budget_bytes <= 0 or self.caches is None:
+            return
+        failed_slots: list = []
+        failed_caches: list = []
+        tried = 0
+        while (not self._stop.is_set() and tried < warm.MAX_PRUNED
+               and len(failed_slots) + len(failed_caches) < warm.MAX_PRUNE_FAILURES
+               and self.slots.total_bytes() + self.caches.total_bytes() > self.budget_bytes):
+            slot_cand = self.slots.oldest_evictable(failed_slots)
+            cache_cand = self.caches.oldest_evictable(failed_caches)
+            if slot_cand is None and cache_cand is None:
+                break
+            pick_cache = cache_cand is not None and (slot_cand is None or cache_cand[1] < slot_cand[1])
+            tried += 1
+            if pick_cache:
+                vol = cache_cand[0]
+                if self.caches.evict(vol):
+                    caches_done.removed.append(vol)
+                else:
+                    failed_caches.append(vol)
+                    caches_done.failures += 1
+            else:
+                vol = slot_cand[0]
+                if self.slots.evict(vol):
+                    slots_done.removed.append(vol)
+                else:
+                    failed_slots.append(vol)
+                    slots_done.failures += 1
+
     def prune(self) -> warm.Pruned:
         """One pass. Never raises for what Docker does."""
         self._last = self._clock()
         done = self.slots.prune(self.max_age, stop=self._stop.is_set)
+        cache_done = self.caches.prune(self.max_age, stop=self._stop.is_set) if self.caches is not None else warm.Pruned()
+        self._prune_budget(done, cache_done)
         if done.removed or done.forgotten or done.failures or done.more:
             log.warning("prune: deleted %d warm slots (%s), forgot %d records, %d failures%s%s",
                         len(done.removed), " ".join(done.removed[:warm.MAX_PRUNED]) or "none",
                         len(done.forgotten), done.failures,
                         "; more are due and wait for the next pass" if done.more else "",
                         f"; no slot was judged by its age: {done.why}" if not done.by_age else "")
+        if cache_done.removed or cache_done.forgotten or cache_done.failures or cache_done.more:
+            log.warning("prune: deleted %d cache volumes (%s), forgot %d records, %d failures%s%s",
+                        len(cache_done.removed), " ".join(cache_done.removed[:warm.MAX_PRUNED]) or "none",
+                        len(cache_done.forgotten), cache_done.failures,
+                        "; more are due and wait for the next pass" if cache_done.more else "",
+                        f"; no cache was judged by its age: {cache_done.why}" if not cache_done.by_age else "")
+        done.listed = done.listed and cache_done.listed
         # Said once, not every pass: with the clock earlier than a slot's last use
         # (it was once set ahead and a slot was used then), no slot goes by age until that slot
         # is used again or evicted, and somebody should know.

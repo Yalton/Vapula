@@ -2263,6 +2263,25 @@ class IdleCoreTests(RouterCase):
                                                 cores_in_use_elsewhere=2.5, clock=self.clock))
         self.assertEqual(again.compute_host("mlbox")["cores_in_use_elsewhere"], 2.5)
 
+    def test_sweep_deletes_ended_runs_older_than_retention_and_keeps_recent_or_live(self):
+        self.register()
+        old_id = self.start()["run"]["id"]
+        self.store.compute_end_run(old_id, "finished", exit_status=0, clock=self.clock)
+        self.clock.at += compute.RUN_RETENTION_SECONDS - 100
+        self.beat()
+        recent_id = self.start()["run"]["id"]
+        self.store.compute_end_run(recent_id, "finished", exit_status=0, clock=self.clock)
+        live_id = self.start()["run"]["id"]
+
+        # Advance 200s: old_id is > RUN_RETENTION_SECONDS old, recent_id is 200s old, live_id is running.
+        self.clock.at += 200
+        # Keep heartbeat fresh so sweep does not mark live_id as runner-lost.
+        self.beat()
+        self.router.sweep()
+        self.assertIsNone(self.store.compute_run(old_id))
+        self.assertIsNotNone(self.store.compute_run(recent_id))
+        self.assertIsNotNone(self.store.compute_run(live_id))
+
 
 class DocsTests(unittest.TestCase):
     def test_every_route_is_documented_under_the_experimental_heading(self):
