@@ -60,7 +60,7 @@ from . import ticket
 
 log = logging.getLogger("vapula_runner")
 
-MAX_PATHS = 16
+MAX_PATHS = 128
 MIN_DOCKER = 26                         # the first with `volume-subpath`
 STAMP_STEP = 0.001                      # seconds a changed file is stamped after the earlier run's end, at least
 MAX_PATH_BYTES = 255

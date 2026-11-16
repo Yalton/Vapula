@@ -597,7 +597,7 @@ class RunFileTests(ClientCase):
                              ('[outputs]\npaths = ["/etc"]\n', "stay inside the tree"),
                              ('[snapshot]\nexclude = ["a//b"]\n', "stay inside the tree"),
                              ('network = "host"\n', "network must be"), ('[cache]\nnuget = 3\n', "names to paths"),
-                             ('[warm]\npaths = ["tests/**/obj"]\n', "wildcards"),
+                             ('[warm]\npaths = ["tests/*"]\n', "wildcards in its last segment"),
                              ('[warm]\npaths = ["../obj"]\n', "stay inside the tree"),
                              ('[warm]\npaths = ["/obj"]\n', "plain names"),
                              ('[warm]\npaths = ["my obj"]\n', "plain names"),
@@ -605,7 +605,7 @@ class RunFileTests(ClientCase):
                              ('[warm]\npaths = ["sub/.git/x"]\n', "inside .git"),
                              ('[warm]\npaths = ["obj", "obj/"]\n', "listed twice"),
                              ('[warm]\npaths = ["obj", "obj/x"]\n', "inside another warm path"),
-                             ('[warm]\npaths = [%s]\n' % ", ".join('"d%d"' % n for n in range(17)), "at most 16"),
+                             ('[warm]\npaths = [%s]\n' % ", ".join('"d%d"' % n for n in range(129)), "at most 128"),
                              ('[warm]\npath = ["obj"]\n', "unknown key path"),
                              ('image = \n', "run.toml: ")):
             self.write(".vapula/run.toml", text)
@@ -613,6 +613,20 @@ class RunFileTests(ClientCase):
                 cli.load_run_file(str(self.repo))
             self.assertEqual(caught.exception.code, 78)
             self.assertIn(reason, str(caught.exception))
+
+    def test_warm_wildcard_paths_are_expanded_against_snapshot_directories(self):
+        self.write("tests/A/a.cs", "class A {}\n")
+        self.write("tests/deep/B/b.cs", "class B {}\n")
+        self.write("src/Core/c.cs", "class C {}\n")
+        entries, _ = cli.snapshot_entries(str(self.repo))
+        expanded = cli.expand_warm_paths(["tests/**/obj", "src/*/bin", "dist"], entries)
+        self.assertEqual(expanded, [
+            "dist",
+            "src/Core/bin",
+            "tests/A/obj",
+            "tests/deep/B/obj",
+            "tests/deep/obj",
+        ])
 
     def test_declared_paths_mean_what_they_mean_to_the_runner(self):
         for pattern in ("TestResults/**", "tests/**/bin", "coverage.xml", "a/*/b?.txt", "out/", "**", "we[i]rd/+.x"):
