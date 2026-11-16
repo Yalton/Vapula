@@ -2523,6 +2523,18 @@ class Store(ApprovalsMixin):
                + " ORDER BY queued_at DESC, rowid DESC LIMIT ?")
         return [self._compute_run(row) for row in self._rows(sql, (*args, int(limit)))]
 
+    def compute_prune_runs(self, older_than, *, clock=time.time):
+        """Delete ended compute_runs rows older than *older_than* seconds."""
+        self._compute_on()
+        cutoff = clock() - float(older_than)
+        marks = ",".join("?" for _ in COMPUTE_ENDED)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return db.execute(
+                f"DELETE FROM compute_runs WHERE state IN ({marks}) AND COALESCE(finished_at, queued_at) < ?",
+                (*COMPUTE_ENDED, cutoff),
+            ).rowcount
+
     def reviews(self, thread_id):
         rows = self._rows("SELECT * FROM reviews WHERE thread_id = ? ORDER BY id", (thread_id,))
         for row in rows:

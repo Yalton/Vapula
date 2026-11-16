@@ -510,7 +510,7 @@ A run that no host could ever take does not queue: it is answered 503 `no host c
 
 ### GET /api/v1/compute/runs
 
-`{"runs": [...]}`: the client's own runs, newest first. `?limit=` 1 to 100, default 20.
+`{"runs": [...]}`: the client's own runs, newest first. `?limit=` 1 to 100, default 20. Ended runs are retained for 7 days (`RUN_RETENTION_SECONDS`) before `Router.sweep` deletes their rows.
 
 ### POST /api/v1/compute/runs/{id}/stop
 
