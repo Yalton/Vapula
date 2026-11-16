@@ -1275,9 +1275,11 @@ def test_outputs_over_the_limit_are_reported_not_served(make_port, docker):
 
 
 def test_kept_outputs_are_deleted_when_the_run_is_forgotten_or_the_daemon_restarts(make_port, docker):
-    port = make_port(retain_seconds=0)
+    from dataclasses import replace
+    port = make_port(retain_seconds=60)
     port.run("r1", {"outputs": ["results/**"]})
     assert len(list(port.service.outputs_dir.iterdir())) == 1
+    port.service.config = replace(port.service.config, retain_seconds=0)
     port.service.prune()
     assert list(port.service.outputs_dir.iterdir()) == []
     assert port.call("GET", "/v1/runs/r1", ticket=port.ticket("r1"))[0] == 404
