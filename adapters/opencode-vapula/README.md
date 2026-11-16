@@ -24,6 +24,29 @@ handling the queued input. Urgent mail also displays a toast; it never
 interrupts tools. A retry reuses the same OpenCode ID so a process restart
 does not duplicate the queued input.
 
+## Asking the owner
+
+Every OpenCode session, strict handoff or not, gets three tools for queueing
+questions that the owner answers in one sitting on the Vapula Inbox page:
+`ask_owner`, `check_answers` and `mark_acted`. They take the same arguments and
+give the same replies as the `vapula-mail` tools of the other runtimes; see
+"Asking the owner" in the
+[coordination bridge README](../coordination-bridge/README.md). The
+principal needs the `message` scope. Vapula's notice that a batch is answered
+arrives as queued input like other mail; the answers themselves are read with
+`check_answers`.
+
+OpenCode loads this plugin in two processes. Tools run in the server
+entrypoint, which is told the OpenCode session of each call; the coordination
+sessions are registered by the TUI entrypoint. So the TUI writes each
+registered session's token and Vapula URL to
+`opencode-<hash>.session` (mode `0600`) in the presence state directory
+(`VAPULA_COORD_STATE_DIR`, default `~/.local/state/vapula/presence`), next to
+the claimed-Bead records, and removes it when the session's registration ends.
+A tool call from a subagent session acts as its root session. Until the TUI
+has registered a session, or after a crashed TUI left a stale file, the tools
+answer that the session is not registered yet (`approvals.js`).
+
 The plugin reports OpenCode's version, model and activity status as adapter metadata. The model is sent at registration and again on a heartbeat only when it changes (invalid values are never sent). Pause and workspace switching are unavailable; queued synthetic input is the supported message delivery path.
 
 At registration the plugin also sends `beadsDatabase`, read the way the

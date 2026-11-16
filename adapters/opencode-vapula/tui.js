@@ -9,6 +9,7 @@ import { Mailbox } from "./mailbox.js"
 import { DEFAULT_URL, beadsDatabase, clientSetting, repositoryFromRemote } from "./repository.js"
 import { BeadStore } from "./bead-claim.js"
 import { SessionOwnership } from "./session-ownership.js"
+import { SessionTokens } from "./approvals.js"
 
 function repositoryFor(directory) {
   if (process.env.VAPULA_COORD_REPO) return process.env.VAPULA_COORD_REPO
@@ -33,6 +34,8 @@ export default Plugin.define({
       repository: repositoryFor(directory), beadsDatabase: beadsDatabase(directory) })
     // The server entrypoint records each session's claimed Bead from its shell calls.
     const beads = new BeadStore()
+    // The server entrypoint's ask_owner tools act as these sessions (approvals.js).
+    const tokens = new SessionTokens(beads)
     const mailbox = new Mailbox({ presence, client: context.client,
       toast: (notice) => context.ui.toast.show(notice) })
     const ownership = new SessionOwnership()
@@ -64,12 +67,15 @@ export default Plugin.define({
             ? selectedModel ?? info.model : info.model
           try {
             const registered = await presence.sync(id, model, status, beads.get(id))
+            try { tokens.set(id, baseURL, registered) } catch { /* Next heartbeat retries. */ }
             await mailbox.poll(id, registered)
           }
           catch { /* The next heartbeat retries; this plugin never stops the agent. */ }
         }
         for (const id of [...presence.sessions.keys()]) {
-          if (!ownership.visited.has(id)) await presence.remove(id)
+          if (ownership.visited.has(id)) continue
+          tokens.clear(id)
+          await presence.remove(id)
         }
       }).catch(() => {}).finally(() => {
         clearTimeout(timer)
@@ -99,6 +105,7 @@ export default Plugin.define({
       stopDeleted()
       stopTool()
       await running
+      for (const id of presence.sessions.keys()) tokens.clear(id)
       await presence.close()
     }
   },
