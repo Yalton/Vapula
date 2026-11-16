@@ -787,3 +787,14 @@ def test_cancel_interrupts_the_cache_volume_init_helper_and_removes_volume(fake,
         assert run.outcome == ex.CANCELLED and run.exit_status == ex.CANCELLED_STATUS
     assert not helper_file.exists()
     assert not (fake.state / "volume-vrun-cache-pip").exists()
+
+
+def test_outputs_pack_argv_mounts_warm_directories_readonly(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "obj").mkdir(parents=True)
+    spec = ex.RunSpec(run_id="r1", image="run-python:local", workspace=str(ws), command=["true"],
+                      warm=[ex.WarmMount("vrun-warm-0123456789abcdef0123456789abcdef", "p0", "obj")])
+    argv = ex.outputs_pack_argv(spec, "vrun-r1_out", "true", interactive=True)
+    assert "-i" in argv
+    assert f"type=bind,src={ws},dst=/workspace,readonly" in argv
+    assert "type=volume,src=vrun-warm-0123456789abcdef0123456789abcdef,dst=/workspace/obj,volume-subpath=p0,volume-nocopy,readonly" in argv

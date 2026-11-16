@@ -400,16 +400,13 @@ memory and never wait for it. Every call has a deadline
 (`controller_timeout`), no redirect is followed, and the token goes only to
 the configured address. While the controller is down, slow or answering
 nonsense, runs start, run and finish as they do alone; the loop tries again
-after 5, 10, then 15 seconds, and up to 256 unreported results wait in
-memory for as long as the process lives (past that the oldest is dropped,
-with a warning).
+after 5, 10, then 15 seconds, and up to 256 unreported results are kept
+in `unreported.json` (mode 600) under `work_root` (past that the oldest
+is dropped, with a warning).
 
-Unreported results do not survive the runner itself: if the daemon is
-killed, or the controller does not answer within the 5 seconds a clean
-shutdown allows, they are lost. The controller then ends those runs by its
-own rules: "runner lost" when no heartbeat comes for 30 seconds, or "runner
-does not have the run" when the restarted runner's heartbeats no longer
-list them.
+Because they are saved on disk, unreported results survive a runner
+restart and are reported on the next start (the router replaces its own
+failure reason with a runner result that arrives later).
 
 ### Other work on the host
 

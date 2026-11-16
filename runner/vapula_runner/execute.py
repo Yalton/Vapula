@@ -376,7 +376,7 @@ def _cache_mounts(caches: Sequence[CacheVolume]) -> list[str]:
     return flags
 
 
-def _warm_mounts(warm: Sequence[WarmMount]) -> list[str]:
+def _warm_mounts(warm: Sequence[WarmMount], *, readonly: bool = False) -> list[str]:
     """Mount flags for the kept build directories, each over its directory of the workspace.
 
     `volume-subpath` (Docker 26 and later) mounts one directory of the volume; Docker resolves
@@ -385,9 +385,10 @@ def _warm_mounts(warm: Sequence[WarmMount]) -> list[str]:
     ever copied into a slot.
     """
     flags: list[str] = []
+    ro = ",readonly" if readonly else ""
     for mount in warm:
         flags += ["--mount", f"type=volume,src={mount.volume},dst={WORKSPACE_MOUNT}/{mount.target},"
-                             f"volume-subpath={mount.subdir},volume-nocopy"]
+                             f"volume-subpath={mount.subdir},volume-nocopy{ro}"]
     return flags
 
 
@@ -468,6 +469,7 @@ def outputs_pack_argv(spec: RunSpec, name: str, script: str, *, interactive: boo
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         *_HELPER_LIMITS,
         "--mount", f"type=bind,src={spec.workspace},dst={WORKSPACE_MOUNT},readonly",
+        *_warm_mounts(spec.warm, readonly=True),
         "--entrypoint", "sh", spec.image, "-c", script,
     ]
 

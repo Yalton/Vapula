@@ -86,6 +86,7 @@ MAX_REPORTED = 64           # slots one heartbeat lists (the controller's limit)
 KEY_LENGTH = 32             # hex digits of a slot's key, the end of its volume's name
 _KEY = re.compile(r"[0-9a-f]{%d}" % KEY_LENGTH)
 CANCELLED = "the run was cancelled while its slot was prepared"
+CLOCK_BEHIND_RESET = 86400.0      # steady monotonic time before a future-dated last_used is clamped to now
 CLOCK_BEHIND = "this host's clock is earlier than the latest use of a slot"
 MAX_BYTES = 1 << 62                 # the most the heartbeat may report (the controller's limit)
 
@@ -289,6 +290,7 @@ class Slots:
         self.unrecorded_age = UNRECORDED_MIN_AGE
         self._unrecorded: Dict[str, float] = {}     # volume without a usable record -> when a pass first saw it
         self._steady: Optional[Tuple[float, float]] = None  # the clocks' difference, and since when it holds
+        self._behind_since: Optional[float] = None
         self._passing = threading.Lock()    # one pruning pass at a time
         self._total = 0                     # the slots' bytes as last summed; read without the lock
         self._shown: List[dict] = []        # the slots as last listed for a heartbeat; likewise
@@ -819,9 +821,27 @@ class Slots:
             self._unrecorded = {name: first for name, first in self._unrecorded.items() if name in names}
         known = [moment for moment in used.values() if _moment(moment)]
         if not steady:
+            self._behind_since = None
             done.by_age, done.why = False, f"this host's clock has not run steadily for {CLOCK_SETTLE:g} seconds yet"
         elif known and now < max(known):
-            done.by_age, done.why = False, CLOCK_BEHIND
+            if self._behind_since is None:
+                self._behind_since = seen_at
+            if seen_at - self._behind_since >= CLOCK_BEHIND_RESET:
+                with self._lock:
+                    slots = self._slots()
+                    clamped = 0
+                    for entry in slots.values():
+                        if _moment(entry.get("last_used")) and entry["last_used"] > now:
+                            entry["last_used"] = now
+                            clamped += 1
+                    if clamped:
+                        self._save()
+                        log.warning("warm: clamped %d future-dated slot last_used timestamp(s) to now", clamped)
+                self._behind_since = None
+            else:
+                done.by_age, done.why = False, CLOCK_BEHIND
+        else:
+            self._behind_since = None
         # Longest unused first, so that what a pass has room for is what is oldest.
         order = sorted(names | set(used), key=lambda name: (used[name] if _moment(used.get(name)) else 0, name))
         unanswered = 0

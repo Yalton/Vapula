@@ -1213,6 +1213,26 @@ def test_an_older_controller_refusing_max_runs_registers_without_limits(tmp_path
     assert "bad:True" in loop._register()
 
 
+def test_unreported_results_survive_a_runner_restart(tmp_path):
+    loop, script, service, _ = make(tmp_path)
+    script.answers["/runs/r-saved/result"] = (503, {"error": "down"})
+    loop.run_ended(record("r-saved", outcome="exited", exit_status=0))
+    unreported_file = Path(loop.config.work_root) / "unreported.json"
+    assert unreported_file.exists() and (unreported_file.stat().st_mode & 0o777) == 0o600
+    loop.step()
+    assert loop.unreported() == ["r-saved"]
+
+    # Restart Control on the same config/work_root: the saved result is loaded and reported.
+    script.answers.pop("/runs/r-saved/result")
+    restarted = control.Control(loop.config, service, "http://127.0.0.1:8787",
+                                controller=script, clock=loop._clock, pressure=lambda: 0.0, cores=lambda: None)
+    assert restarted.unreported() == ["r-saved"]
+    restarted.step()
+    assert restarted.unreported() == []
+    assert not unreported_file.exists()
+    assert any(r["state"] == "finished" and r["exit_status"] == 0 for r in script.of("/runs/r-saved/result"))
+
+
 def test_a_controller_replaced_by_one_from_before_the_cores_loses_no_heartbeat(tmp_path, caplog):
     loop, script, _, clock = make(tmp_path, cores=lambda: (12, 7.5))
     assert loop.step() == 5

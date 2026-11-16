@@ -25,9 +25,11 @@ import json
 import logging
 import os
 import socket
+import tempfile
 import threading
 import time
 from collections import OrderedDict
+from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from . import __version__
@@ -236,7 +238,8 @@ class Control:
         self._fixed_interval = heartbeat
         self.interval = heartbeat or HEARTBEAT_SECONDS
         self._lock = threading.Lock()
-        self._unreported: "OrderedDict[str, dict]" = OrderedDict()
+        self._unreported_path = Path(config.work_root) / "unreported.json"
+        self._unreported: "OrderedDict[str, dict]" = self._load_unreported()
         self._registered = False
         self._knows = FULL                  # what the controller takes, as far as its answers say
         self._retry_newer = clock()         # when a controller that takes less is next offered everything
@@ -277,6 +280,55 @@ class Control:
         self._beat_asked = True
         self._wake.set()
 
+    def _load_unreported(self) -> "OrderedDict[str, dict]":
+        loaded: "OrderedDict[str, dict]" = OrderedDict()
+        if not self._unreported_path.exists():
+            return loaded
+        try:
+            raw = json.loads(self._unreported_path.read_text(encoding="utf-8"))
+            items = raw.items() if isinstance(raw, dict) else raw
+            if not isinstance(items, (list, type({}.items()))):
+                raise ValueError("unreported.json must be a list of pairs")
+            for pair in items:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    run_id, result = pair
+                    if isinstance(run_id, str) and isinstance(result, dict):
+                        loaded[run_id] = result
+            while len(loaded) > MAX_UNREPORTED:
+                loaded.popitem(last=False)
+        except (OSError, ValueError, TypeError) as exc:
+            log.warning("could not read %s (%s); starting with no saved results", self._unreported_path, exc)
+            return OrderedDict()
+        return loaded
+
+    def _save_unreported(self, items: List[Tuple[str, dict]]) -> None:
+        if not items:
+            try:
+                self._unreported_path.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("could not remove %s: %s", self._unreported_path, exc)
+            return
+        tmp = ""
+        try:
+            self._unreported_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".unreported.", dir=str(self._unreported_path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(items, stream)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self._unreported_path)
+            tmp = ""
+        except OSError as exc:
+            log.warning("could not save %s: %s", self._unreported_path, exc)
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
     def _note(self, run_id: str, result: dict, replace: bool = True) -> None:
         with self._lock:
             if not replace and run_id in self._unreported:
@@ -285,6 +337,8 @@ class Control:
             dropped = []
             while len(self._unreported) > MAX_UNREPORTED:
                 dropped.append(self._unreported.popitem(last=False)[0])
+            snapshot = list(self._unreported.items())
+        self._save_unreported(snapshot)
         for run_id in dropped:
             log.warning("run %s: its result was never reported; more than %d are waiting for the controller",
                         run_id, MAX_UNREPORTED)
@@ -511,6 +565,8 @@ class Control:
                 return why
             with self._lock:
                 self._unreported.pop(run_id, None)
+                snapshot = list(self._unreported.items())
+            self._save_unreported(snapshot)
         return ""
 
     def step(self) -> float:
