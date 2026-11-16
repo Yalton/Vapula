@@ -1299,3 +1299,35 @@ def test_a_disk_that_cannot_be_read_never_costs_a_run_its_slot(tmp_path, docker,
         assert final_frame(port.run("r1", {"warm": WARM})[1])["warm"]["state"] == "new"
     finally:
         port.stop()
+
+
+def test_watchdog_stops_a_run_whose_held_slot_passes_max_slot_bytes(tmp_path, docker, monkeypatch):
+    monkeypatch.setenv("FAKE_DOCKER_MODE", "hangs")
+    monkeypatch.setenv("FAKE_DOCKER_DU", "2048")     # 2 MiB in KiB
+    port = Port(tmp_path, docker.argv, warm_max_slot_bytes=1 << 20)
+    port.service.slots.watch_interval = 0.05
+    try:
+        final = final_frame(port.run("r1", {"warm": WARM})[1])
+        assert final["outcome"] == "cancelled"
+        assert "passed the 1048576-byte limit" in final["error"]
+        assert port.service.slots.reported() == []
+    finally:
+        port.stop()
+
+
+@needs_run_image
+def test_real_watchdog_stops_a_run_writing_past_max_slot_bytes(tmp_path):
+    port = Port(tmp_path, ex.DOCKER, warm_max_slot_bytes=1 << 20, images=["run-python:local"])
+    port.service.slots.watch_interval = 0.2
+    try:
+        # Write 4 MiB into the warm directory `obj`, then sleep until the watchdog stops it.
+        data = snapshot(directory("obj"), member("go.sh", b"dd if=/dev/zero of=obj/big.bin bs=1048576 count=4; sleep 30\n", mode=0o755))
+        status, body = port.run("r1", {"command": ["sh", "go.sh"], "image": "run-python:local",
+                                       "network": "none", "timeout": 30, "warm": WARM}, data=data)
+        assert status == 200
+        final = final_frame(body)
+        assert final["outcome"] == "cancelled"
+        assert "passed the 1048576-byte limit" in final["error"]
+        assert port.service.slots.reported() == []
+    finally:
+        port.stop()

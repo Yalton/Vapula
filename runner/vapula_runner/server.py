@@ -793,15 +793,16 @@ _REQUEST_KEYS = {"command", "image", "workdir", "cpus", "memory", "timeout", "ne
                  "warm"}
 
 
-def check_request(config: Config, raw: object) -> Request:
+def check_request(config: Config, raw: object, *, repo: str = "") -> Request:
     """Turn the decoded request object into a Request, or raise Refused.
 
     Anything not named here is refused, so there is no way to pass a docker
     flag. The image must be on the runner's allowlist; the network is the
     configured one or none; a cache is named by a short word and becomes the
-    volume `vrun-cache-<word>`; sizes are held to the configured maxima. Warm
-    paths are plain relative paths (warm.check); the volume they are kept in
-    is named by the runner, from the ticket's client among other things.
+    volume `vrun-cache-<scope>-<word>` (or `vrun-cache-<word>` when unscoped);
+    sizes are held to the configured maxima. Warm paths are plain relative
+    paths (warm.check); the volume they are kept in is named by the runner,
+    from the ticket's client among other things.
     """
     def bad(message: str, status: int = 400) -> Refused:
         return Refused(status, message)
@@ -839,10 +840,11 @@ def check_request(config: Config, raw: object) -> Request:
     if not isinstance(declared, dict) or len(declared) > config.max_caches:
         raise bad(f"caches must be an object of at most {config.max_caches} names and paths")
     caches = []
+    scope_prefix = f"{tickets.cache_scope(repo)}-" if repo else ""
     for name, target in sorted(declared.items()):
         if not _CACHE_NAME.fullmatch(name) or not isinstance(target, str):
             raise bad("a cache needs a short lower-case name and a path")
-        caches.append(ex.CacheVolume(ex.CACHE_PREFIX + name, target))
+        caches.append(ex.CacheVolume(ex.CACHE_PREFIX + scope_prefix + name, target))
     outputs = raw.get("outputs", [])
     if not isinstance(outputs, list) or len(outputs) > _MAX_OUTPUT_PATTERNS:
         raise bad(f"outputs must be a list of at most {_MAX_OUTPUT_PATTERNS} paths")
@@ -1179,10 +1181,30 @@ class Service:
                     lease, record.warm = self._acquire_slot(record)
                     if lease is not None:
                         run.spec = replace(run.spec, warm=lease.mounts)
-                for chunk in run.output():
-                    record.keep_tail(chunk)
-                    if emit is not None:
-                        emit(chunk)
+                watchdog_stop = threading.Event()
+                watchdog: Optional[threading.Thread] = None
+                exceeded_reason: List[str] = []
+                if lease is not None:
+                    def over_cap(size: int) -> None:
+                        exceeded_reason.append(
+                            f"the warm slot passed the {self.slots.max_slot_bytes}-byte limit ({size} bytes)")
+                        run.cancel()
+                    watchdog = threading.Thread(
+                        target=self.slots.watch, args=(lease, watchdog_stop, over_cap),
+                        name=f"vapula-warm-watch-{record.run_id}", daemon=True,
+                    )
+                    watchdog.start()
+                try:
+                    for chunk in run.output():
+                        record.keep_tail(chunk)
+                        if emit is not None:
+                            emit(chunk)
+                finally:
+                    watchdog_stop.set()
+                    if watchdog is not None:
+                        watchdog.join(timeout=5)
+                if exceeded_reason:
+                    record.error = exceeded_reason[0]
                 record.exit_status, record.outcome = run.exit_status, run.outcome
                 # While the workspace is still there. A cancelled run has nobody to fetch them.
                 if request.outputs and run.outcome != ex.CANCELLED:
@@ -1617,7 +1639,7 @@ class Handler(BaseHTTPRequestHandler):
             raw = json.loads(sent.decode("utf-8"))
         except (ValueError, RecursionError):      # RecursionError: JSON nested too deep
             raise malformed from None
-        request = check_request(config, raw)
+        request = check_request(config, raw, repo=found.repo)
         # Only now, for a request that would otherwise start: what this host is doing is told to
         # nobody without a ticket. Nothing has been reserved or written yet.
         service.refuse_if_busy()

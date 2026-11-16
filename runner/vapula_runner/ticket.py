@@ -55,8 +55,9 @@ from typing import NamedTuple, Optional
 VERSION = "v2"
 DEFAULT_LIFETIME = 300      # seconds a signer should give a ticket: "a few minutes"
 MAX_LIFETIME = 600          # a ticket that expires further ahead than this is refused
-MAX_LENGTH = 512            # characters in a ticket's text
+MAX_LENGTH = 768            # characters in a ticket's text
 MAX_CLIENT_LENGTH = 128
+MAX_REPO_LENGTH = 200
 
 # The controller's rule for ComputeRunner.ticket_secret (controller/vapula/config.py, SECRET).
 _SECRET = re.compile(r"[!-~]{32,256}")
@@ -89,6 +90,12 @@ class Ticket(NamedTuple):
     client: str
     expires: int
     request: str = ""       # the request field of a ticket that can start a run, else ""
+    repo: str = ""          # optional repository hint signed by the router for cache scoping
+
+
+def cache_scope(repo: str) -> str:
+    """16 hex digits scoping a cache volume to *repo*."""
+    return hashlib.sha256(repo.encode("utf-8")).hexdigest()[:16]
 
 
 def slot_key(client: str, repo: str, tree: str) -> str:
@@ -158,9 +165,12 @@ def request_digest(request: bytes) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(request).digest()).rstrip(b"=").decode()
 
 
-def _mac(key: bytes, run_id: str, client: str, expires: int, request: str) -> str:
-    message = b"\0".join([_CONTEXT, VERSION.encode(), run_id.encode(), client.encode(), str(expires).encode(),
-                          request.encode()])
+def _mac(key: bytes, run_id: str, client: str, expires: int, request: str, repo: str = "") -> str:
+    parts = [_CONTEXT, VERSION.encode(), run_id.encode(), client.encode(), str(expires).encode(),
+             request.encode()]
+    if repo:
+        parts.append(repo.encode("utf-8"))
+    message = b"\0".join(parts)
     digest = hmac.new(key, message, hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
 
@@ -169,7 +179,8 @@ def _encode(text: str) -> str:
     return base64.urlsafe_b64encode(text.encode()).rstrip(b"=").decode()
 
 
-def sign(secret: str, run_id: str, client: str, expires: int, request: Optional[bytes] = None) -> str:
+def sign(secret: str, run_id: str, client: str, expires: int, request: Optional[bytes] = None,
+         *, repo: str = "") -> str:
     """A ticket letting *client* use run *run_id* until *expires* (seconds since the epoch).
 
     *request* is the run request exactly as it will be sent, the bytes of
@@ -186,10 +197,16 @@ def sign(secret: str, run_id: str, client: str, expires: int, request: Optional[
         raise ValueError("run id must be lower-case letters, digits and dashes")
     if not isinstance(client, str) or not _CLIENT.fullmatch(client):
         raise ValueError("client name must be 1 to %d printable ASCII characters without spaces" % MAX_CLIENT_LENGTH)
+    if not isinstance(repo, str) or len(repo) > MAX_REPO_LENGTH:
+        raise ValueError("repo must be a string of at most %d characters" % MAX_REPO_LENGTH)
     if isinstance(expires, bool) or not isinstance(expires, int) or not _EXPIRES.fullmatch(str(expires)):
         raise ValueError("expiry must be a positive whole number of seconds since the epoch")
     covered = _NO_REQUEST if request is None else request_digest(request)
-    return ".".join([VERSION, str(expires), _encode(client), covered, _mac(key, run_id, client, expires, covered)])
+    fields = [VERSION, str(expires), _encode(client), covered]
+    if repo:
+        fields.append(_encode(repo))
+    fields.append(_mac(key, run_id, client, expires, covered, repo))
+    return ".".join(fields)
 
 
 def verify(secret: str, ticket: str, run_id: str, *, now: Optional[float] = None,
@@ -206,7 +223,7 @@ def verify(secret: str, ticket: str, run_id: str, *, now: Optional[float] = None
     if not isinstance(ticket, str) or len(ticket) > MAX_LENGTH:
         raise TicketError(MALFORMED)
     parts = ticket.split(".")
-    if len(parts) != 5 or parts[0] != VERSION or not _EXPIRES.fullmatch(parts[1]):
+    if len(parts) not in (5, 6) or parts[0] != VERSION or not _EXPIRES.fullmatch(parts[1]):
         raise TicketError(MALFORMED)
     covered = parts[3]
     if covered != _NO_REQUEST and not _DIGEST.fullmatch(covered):
@@ -219,15 +236,23 @@ def verify(secret: str, ticket: str, run_id: str, *, now: Optional[float] = None
     # One client name has one spelling, so one signature has one ticket text.
     if not _CLIENT.fullmatch(client) or _encode(client) != parts[2]:
         raise TicketError(MALFORMED)
-    expected = _mac(key, run_id, client, expires, covered)
-    if not hmac.compare_digest(expected.encode(), parts[4].encode("utf-8", "replace")):
+    repo = ""
+    if len(parts) == 6:
+        try:
+            repo = base64.urlsafe_b64decode(parts[4] + "=" * (-len(parts[4]) % 4)).decode("utf-8")
+        except (binascii.Error, ValueError):
+            raise TicketError(MALFORMED) from None
+        if not repo or len(repo) > MAX_REPO_LENGTH or _encode(repo) != parts[4]:
+            raise TicketError(MALFORMED)
+    expected = _mac(key, run_id, client, expires, covered, repo)
+    if not hmac.compare_digest(expected.encode(), parts[-1].encode("utf-8", "replace")):
         raise TicketError(BAD_SIGNATURE)
     moment = time.time() if now is None else now
     if moment >= expires:
         raise TicketError(EXPIRED)
     if expires - moment > max_lifetime:
         raise TicketError(TOO_FAR_AHEAD)
-    return Ticket(run_id, client, expires, "" if covered == _NO_REQUEST else covered)
+    return Ticket(run_id, client, expires, "" if covered == _NO_REQUEST else covered, repo)
 
 
 def check_request(found: Ticket, request: bytes) -> None:

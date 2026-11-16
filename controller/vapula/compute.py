@@ -811,7 +811,7 @@ class Router:
                     {"Retry-After": str(NO_HOST_RETRY_SECONDS)})
         expires = int(self.clock()) + self.ticket_lifetime
         signed = ticket.sign(self._signable()[host["name"]].ticket_secret, run_id, client.name, expires,
-                             ticket.canonical_request(request))
+                             ticket.canonical_request(request), repo=repo)
         return 201, {"run": self.view(run), "host": host["name"], "data_url": host["data_url"],
                      "ticket": signed, "ticket_expires": expires}, {}
 
