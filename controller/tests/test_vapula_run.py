@@ -508,10 +508,10 @@ class SnapshotTests(ClientCase):
             git(inner, "add", ".")
             git(inner, "commit", "-qm", "inner")
         git(self.repo, "add", "module")       # a gitlink, as a submodule is
-        members, _, left_out = self.snapshot()
-        self.assertEqual(sorted(members), [".gitignore", "sub/run.sh", "tracked.txt"])
-        self.assertEqual(left_out, ["module (a submodule or nested repository)",
-                                    "nested (a submodule or nested repository)"])
+        (self.repo / "module" / "skip.tmp").write_text("skip\n")
+        members, _, left_out = self.snapshot(exclude=["module/*.tmp"])
+        self.assertEqual(sorted(members), [".gitignore", "module/inner.txt", "sub/run.sh", "tracked.txt"])
+        self.assertEqual(left_out, ["nested (a submodule or nested repository)"])
 
     def test_the_directory_the_command_runs_in_is_in_the_snapshot_even_when_empty(self):
         (self.repo / "empty" / "inside").mkdir(parents=True)
