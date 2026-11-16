@@ -350,7 +350,12 @@ def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, mem
            and (pinned or calm(host, highs.get(host["name"], high)))]
     if not fit:
         return None
+    def rank_idle(host):
+        idle = idle_cores(host, host["cores"] - free[host["name"]])
+        return (idle is None, -(idle or 0.0))
+
     return min(fit, key=lambda host: (not holds(host, key, busy.get(host["name"], ())),
+                                      *rank_idle(host),
                                       math.inf if host["pressure"] is None else host["pressure"],
                                       -free[host["name"]], host["name"]))
 

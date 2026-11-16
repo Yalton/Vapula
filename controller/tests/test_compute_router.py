@@ -2282,6 +2282,16 @@ class IdleCoreTests(RouterCase):
         self.assertIsNotNone(self.store.compute_run(recent_id))
         self.assertIsNotNone(self.store.compute_run(live_id))
 
+    def test_choose_host_ranks_most_idle_cores_ahead_of_lowest_pressure(self):
+        self.register()
+        self.register(MEDIABOX_TOKEN)
+        self.beat(pressure=0.45, host_cores=12, cores_in_use_elsewhere=7.5)
+        self.beat(token=MEDIABOX_TOKEN, pressure=3.0, host_cores=16, cores_in_use_elsewhere=0.0)
+        hosts = self.store.compute_hosts()
+        free = {h["name"]: h["cores"] for h in hosts}
+        picked = compute.choose_host(hosts, free, cores=4, now=self.clock())
+        self.assertEqual(picked["name"], "mediahost")
+
 
 class DocsTests(unittest.TestCase):
     def test_every_route_is_documented_under_the_experimental_heading(self):
