@@ -459,6 +459,19 @@ def workspace_clean_argv(spec: RunSpec, name: str) -> list[str]:
     ]
 
 
+def outputs_pack_argv(spec: RunSpec, name: str, script: str, *, interactive: bool = False) -> list[str]:
+    """A one-off container that reads declared outputs as the run user."""
+    return [
+        "run", "--rm", *(["-i"] if interactive else []), "--name", name,
+        *labels(spec.run_id, "helper", _instance(spec)),
+        "--network", "none", "--user", f"{RUN_UID}:{_gid(spec)}",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        *_HELPER_LIMITS,
+        "--mount", f"type=bind,src={spec.workspace},dst={WORKSPACE_MOUNT},readonly",
+        "--entrypoint", "sh", spec.image, "-c", script,
+    ]
+
+
 def make_run_writable(workspace: Path) -> None:
     """Give the workspace's group, which the container runs as, the owner's access.
 

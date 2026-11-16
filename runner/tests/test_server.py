@@ -1275,9 +1275,11 @@ def test_outputs_over_the_limit_are_reported_not_served(make_port, docker):
 
 
 def test_kept_outputs_are_deleted_when_the_run_is_forgotten_or_the_daemon_restarts(make_port, docker):
-    port = make_port(retain_seconds=0)
+    from dataclasses import replace
+    port = make_port(retain_seconds=60)
     port.run("r1", {"outputs": ["results/**"]})
     assert len(list(port.service.outputs_dir.iterdir())) == 1
+    port.service.config = replace(port.service.config, retain_seconds=0)
     port.service.prune()
     assert list(port.service.outputs_dir.iterdir()) == []
     assert port.call("GET", "/v1/runs/r1", ticket=port.ticket("r1"))[0] == 404
@@ -1378,6 +1380,23 @@ def test_real_snapshot_runs_streams_and_returns_its_outputs(real):
     with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
         outputs = {info.name: archive.extractfile(info).read() for info in archive}
     assert outputs == {"sub/out/deep/r.txt": b"result\n", "sub/out/mtime.txt": b"1234567890\n"}
+
+
+@needs_run_image
+def test_real_outputs_at_mode_600_are_packed(real):
+    script = b"mkdir -p out/private && chmod 700 out/private && echo secret > out/private/s.txt && chmod 600 out/private/s.txt\n"
+    data = snapshot(member("run.sh", script, mode=0o755))
+    status, body = real.run(real.run_id, {"command": ["sh", "run.sh"], "network": "none",
+                                          "timeout": 60, "outputs": ["out/**"]}, data=data)
+    assert status == 200
+    final = json.loads(frames(body)[-1][1])
+    assert (final["exit_status"], final["outcome"], final["clean"]) == (0, "exited", True)
+    assert final["outputs"]["files"] == 1 and final["outputs"]["error"] == "", final["outputs"]
+    status, body = real.call("GET", f"/v1/runs/{real.run_id}/outputs", ticket=real.ticket(real.run_id))
+    assert status == 200
+    with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
+        outputs = {info.name: (archive.extractfile(info).read(), info.mode & 0o777) for info in archive}
+    assert outputs == {"out/private/s.txt": (b"secret\n", 0o600)}
 
 
 @needs_run_image
