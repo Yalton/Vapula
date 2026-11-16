@@ -339,6 +339,26 @@ def test_a_clock_that_went_back_prunes_nothing_by_age(bench):
     assert len(bench.docker.volumes) == 4
 
 
+def test_a_future_dated_slot_stops_blocking_age_pruning_after_a_day(bench, caplog):
+    bench.run(tree="old")
+    bench.later(TWO_WEEKS + 100)
+    bench.run(tree="future")
+    # Simulate one slot recorded in the far future (damaged or temporary clock jump).
+    with bench.slots._lock:
+        slots = bench.slots._slots()
+        slots[bench.volume("future")]["last_used"] = bench.now + 30 * DAY
+        bench.slots._save()
+    done = bench.slots.prune(TWO_WEEKS)
+    assert (done.removed, done.by_age) == ([], False) and done.why == warm.CLOCK_BEHIND
+    # After CLOCK_BEHIND_RESET on the monotonic clock, the future timestamp is clamped and age pruning resumes.
+    bench.later(warm.CLOCK_BEHIND_RESET)
+    with caplog.at_level(logging.WARNING, logger="vapula_runner"):
+        done = bench.slots.prune(TWO_WEEKS)
+    assert done.by_age is True
+    assert done.removed == [bench.volume("old")]
+    assert any("clamped" in m for m in caplog.messages)
+
+
 # --- the budget ----------------------------------------------------------------------
 
 def test_a_pass_brings_the_slots_within_the_budget_least_recently_used_first(bench):
