@@ -489,10 +489,11 @@ class Control:
                     return f"register: {why}"
             listed = self.running_runs()
             busy = self._busy()
+            caches = getattr(self.service, "caches", None)
             beat = {"pressure": self._pressure(), "running_runs": listed,
-                    # What the slots held when last measured; never asks Docker and never waits.
-                    # Cache volumes are not measured yet.
-                    "disk": {"warm_bytes": self.service.slots.total_bytes(), "cache_bytes": 0}}
+                    # What the slots and caches held when last measured; never asks Docker and never waits.
+                    "disk": {"warm_bytes": self.service.slots.total_bytes(),
+                             "cache_bytes": caches.total_bytes() if caches is not None else 0}}
             # A controller that took less than everything is offered everything again from time
             # to time: it may have been replaced by a newer one, which says nothing of it.
             again = self._knows < FULL and self._clock() >= self._retry_newer

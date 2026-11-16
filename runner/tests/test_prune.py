@@ -798,8 +798,12 @@ def test_the_daemon_lists_only_its_own_slots_at_start_deletes_nothing_and_stops_
             process.kill()
             process.wait(timeout=20)
         process.stderr.close()
-    assert listed() == [["volume", "ls", "--quiet", "--filter", "label=vapula.runner=1", "--filter",
-                         "label=vapula.runner.kind=warm", "--filter", f"label=vapula.runner.instance={instance}"]]
+    assert listed() == [
+        ["volume", "ls", "--quiet", "--filter", "label=vapula.runner=1", "--filter",
+         "label=vapula.runner.kind=warm", "--filter", f"label=vapula.runner.instance={instance}"],
+        ["volume", "ls", "--filter", "label=vapula.runner=1", "--filter",
+         "label=vapula.runner.kind=cache", "--format", "{{.Name}}"],
+    ]
     assert (state / "volume-vrun-warm-demo-00000000000000aa").exists() and (state / "volume-vrun-cache-pip").exists()
 
 
