@@ -1478,6 +1478,33 @@ class RunTests(ClientCase):
         self.assertEqual(request["run"], {"command": ["sleep", "60"], "cpus": 4, "detach": True})
         self.assertEqual([asked["name"] for asked in runner.router.requests], ["create"])       # it goes on: no stop
 
+    def test_status_fetch_and_cancel_use_a_fresh_ticket_on_the_runner(self):
+        runner = self.fake()
+        run_id = "r-detached1"
+        runner.script[("GET", "")] = answer_json(200, {
+            "run_id": run_id, "state": "finished", "outcome": "exited", "exit_status": 0,
+            "output_tail": "hello from detached\n",
+        })
+        done = self.run_cli("--status", run_id)
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertIn(f"run {run_id} on testbox: state=finished outcome=exited exit=0", done.stdout.decode())
+        self.assertIn("hello from detached", done.stdout.decode())
+        self.assertEqual([asked["name"] for asked in runner.router.requests], ["ticket"])
+
+        runner.router.requests.clear()
+        runner.script[("POST", "/cancel")] = answer_json(202, {"run_id": run_id, "state": "running"})
+        done = self.run_cli("--cancel", run_id)
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertIn(f"run {run_id} on testbox: cancel requested (state=running)", done.stdout.decode())
+
+        runner.router.requests.clear()
+        self.write(".vapula/run.toml", 'image = "run-python:local"\n[outputs]\npaths = ["out/**"]\n')
+        runner.script[("GET", "/outputs")] = answer_bytes(tar_of(("out/res.txt", b"ok\n")))
+        done = self.run_cli("--fetch", run_id)
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual((self.repo / "out" / "res.txt").read_bytes(), b"ok\n")
+        self.assertIn(f"fetched 1 output file(s) from {run_id} on testbox", done.stdout.decode())
+
 
 class LongWaitTests(ClientCase):
     """vap-oq6f.63: Vapula holds one request ten minutes at most, and `--wait` may be hours: the
