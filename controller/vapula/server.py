@@ -1136,7 +1136,8 @@ class App(job_api.JobApiRoutes):
                 return self._json(409, {"error": "session expired"})
             messages = [
                 {"messageId": row["id"], "eventSeq": row["event_seq"], "from": {
-                    "agentId": row["sender_principal"], "sessionId": row["sender_session"]},
+                    # Vapula's own notices (approvals.NOTICE_SENDER) have no sender session.
+                    "agentId": row["sender_principal"], "sessionId": row["sender_session"] or None},
                  "repository": row["repo"] or None, "body": row["body"], "priority": row["priority"],
                  "threadId": row["thread_id"] or None,
                  "state": row["state"], "createdAt": row["created_at"], "expiresAt": row["expires_at"]}

@@ -237,6 +237,14 @@ session with no repository reads only batches asked with none.
 - `POST /api/v1/coordination/approvals/{ab-…}/withdraw` with `{}` takes the
   batch off the owner's page.
 
+Once every item of a batch is answered, and 60 seconds have passed since the
+owner's last change to it, the live session of the harness that asked (the same
+`instanceId`, under whatever session id it has now) gets one mail from
+`{"agentId": "vapula:owner", "sessionId": null}`. No configured principal can
+have that id. The mail only says the batch is answered; the answers are read
+with the `GET` above. If no such session is live, nothing is sent and the
+answers wait. A later change to an answer sends one more mail the same way.
+
 A request the caller must correct returns `400` with the reason in `error`.
 A batch or item of another agent or repository returns `404`.
 

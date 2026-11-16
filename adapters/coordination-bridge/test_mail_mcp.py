@@ -420,6 +420,16 @@ class MailTests(unittest.TestCase):
                                       "createdAt": 1793000000.0})
         self.assertIn("codex-local cs-gone (disconnected)", self.call("inbox")[1])
 
+    def test_inbox_names_vapulas_own_notice_by_its_sender_alone(self):
+        self.write_state()
+        self.coordinator.mail.append({"messageId": "cm-" + "d" * 24, "to": ME, "state": "queued",
+                                      "from": {"agentId": "vapula:owner", "sessionId": None},
+                                      "repository": "example-owner/Vapula", "body": "answered", "priority": "normal",
+                                      "createdAt": 1793000000.0})
+        text = self.call("inbox")[1]
+        self.assertIn("] from vapula:owner at ", text)
+        self.assertNotIn("disconnected", text)
+
     # MCP framing ------------------------------------------------------------
 
     def exchange(self, *messages):

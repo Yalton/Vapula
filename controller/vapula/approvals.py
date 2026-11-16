@@ -26,6 +26,9 @@ MAX_ALT = 300
 NOTICE_DELAY = 60.0
 IMAGE_GRACE = 86400.0
 RECENT_ANSWERED = 20
+# Sender of the notice mail. A colon cannot occur in a configured principal id, so no agent's
+# credentials can send mail that shows this sender; such mail has no sender session.
+NOTICE_SENDER = "vapula:owner"
 MAX_LOOSE_IMAGES = 40  # uploaded by one agent and not yet named by a batch
 MAX_OPEN_BATCHES = 50  # one agent's batches still waiting on the owner
 
@@ -225,13 +228,59 @@ class ApprovalsMixin:
         return self._rows("SELECT * FROM approval_batches WHERE notify_due_at <= ? AND withdrawn_at IS NULL "
                           "ORDER BY notify_due_at", (at,))
 
+    @staticmethod
+    def _approval_mark_notified(db, batch_id, at):
+        db.execute("UPDATE approval_items SET notified_answer = answer, notified_note = note "
+                   "WHERE batch_id = ?", (batch_id,))
+        db.execute("UPDATE approval_batches SET notify_due_at = NULL, notified_at = ? WHERE id = ?",
+                   (at, batch_id))
+
     def approval_mark_notified(self, batch_id, *, at):
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("UPDATE approval_items SET notified_answer = answer, notified_note = note "
-                       "WHERE batch_id = ?", (batch_id,))
-            db.execute("UPDATE approval_batches SET notify_due_at = NULL, notified_at = ? WHERE id = ?",
-                       (at, batch_id))
+            self._approval_mark_notified(db, batch_id, at)
+
+    def approval_send_notices(self, at):
+        """Mail each due batch's asking session that its answers are ready: [(batch id, message id)].
+
+        The mail goes to the live session of the harness that asked (same principal and instance,
+        whatever its session id is now) and only says to read the answers; they are never in the
+        mail, which every client shows as untrusted text. With no such session the message id is
+        None and nothing is sent, least of all to the agent's shared mailbox, where another session
+        would take it: the answers wait to be read. Either way the batch is no longer due.
+        """
+        sent = []
+        for due in self.approval_due_notices(at):
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                batch = db.execute("SELECT * FROM approval_batches WHERE id = ? AND notify_due_at <= ? "
+                                   "AND withdrawn_at IS NULL", (due["id"], at)).fetchone()
+                if batch is None:  # the owner changed something meanwhile, or it was withdrawn
+                    continue
+                target = db.execute("SELECT id, repo FROM coordination_sessions WHERE principal_id = ? "
+                                    "AND instance_id = ? AND ended_at IS NULL AND expires_at > ? "
+                                    "ORDER BY generation DESC LIMIT 1",
+                                    (batch["principal_id"], batch["instance_id"], at)).fetchone()
+                message_id = None
+                if target is not None:
+                    count = db.execute("SELECT COUNT(*) FROM approval_items WHERE batch_id = ?",
+                                       (batch["id"],)).fetchone()[0]
+                    what = ("changed an answer in" if batch["notified_at"] is not None
+                            else f"answered all {count} questions in" if count > 1 else "answered")
+                    body = (f"The owner {what} your approval batch {batch['id']}. Call the vapula-mail "
+                            f"check_answers tool with batch_id {batch['id']} to read the answers, and "
+                            "mark_acted for each one once you have acted on it.")
+                    message_id, key = f"cm-{secrets.token_hex(12)}", f"s:{target['id']}"
+                    # The recipient's current repository, so its inbox shows the mail whatever it is.
+                    db.execute("INSERT INTO coordination_mail VALUES (?, '', ?, ?, ?, 'normal', ?, '', ?, ?)",
+                               (message_id, NOTICE_SENDER, target["repo"], body,
+                                f"approval:{batch['id']}:{batch['notify_due_at']}", at, at + 30 * 86400))
+                    db.execute("INSERT INTO coordination_mail_recipients (message_id, recipient_key) "
+                               "VALUES (?, ?)", (message_id, key))
+                    db.execute("INSERT OR IGNORE INTO coordination_mail_cursors (recipient_key) VALUES (?)", (key,))
+                self._approval_mark_notified(db, batch["id"], at)
+                sent.append((batch["id"], message_id))
+        return sent
 
     def approval_acted(self, item_id, principal_id, repo, text, *, at):
         """The asking agent records what it did with an answer, which locks it: 'ok' | 'missing'."""

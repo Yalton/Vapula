@@ -157,6 +157,11 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
 
     threading.Thread(target=_loop, args=("engine", 5, wake, run_engine, eng._clean), daemon=True).start()
     threading.Thread(target=_loop, args=("poller", 2, None, poll, eng._clean), daemon=True).start()
+    # Tell asking sessions that the owner answered their questions (vap-zm2c). On its own loop so a
+    # failing engine pass cannot hold a notice back; the due time is stored, so a restart loses none.
+    threading.Thread(target=_loop, args=("approvals", 5, None,
+                                         lambda: store.approval_send_notices(time.time()), eng._clean),
+                     daemon=True).start()
     # Job callbacks on their own loop: a slow receiver never delays the engine.
     deliverer = callbacks.Deliverer(store, cfg, gitea_url=gitea_url)
     threading.Thread(target=_loop, args=("callbacks", 5, None, deliverer.run_once, eng._clean), daemon=True).start()
