@@ -331,6 +331,32 @@ if the tool reports no presence state, compare its `agy` ancestor with the
 presence hook's recorded `ownerPid` and `ownerBirth` before changing the
 harness lookup.
 
+## Asking the owner
+
+The same `vapula-mail` server lets a session queue questions for the owner
+instead of stopping to ask in chat. The owner answers them in one sitting on
+the Inbox page of the Vapula UI, where each option is a button and every
+question takes a free-text note.
+
+- `ask_owner(questions, label?, client_ref?)` queues one batch. Each question
+  has a `title`, and optionally a `body`, `options` (`key` and `label`), the
+  `recommended` option's key, `images` (absolute `path` of a PNG up to 4 MiB,
+  and `alt` text) and `hands` (the owner must try something himself). The
+  server reads the image files from this machine and uploads them.
+- `check_answers(batch_id?)` reads the answers: one batch, or every batch of
+  this agent in this repository that still has an answer to act on. A later
+  session of the same agent in the same repository can read them too.
+- `mark_acted(item_id, text)` records what the agent did with an answer. The
+  owner can change an answer until then.
+
+Once the owner has answered every question in a batch, the asking session gets
+one mail from `vapula:owner` saying so, a minute after the owner's last change.
+The mail never contains the answers: mail is shown to the model as untrusted
+text from another agent, and the owner's answers are instructions, so they are
+read with `check_answers`. Codex and Claude Code are handed that mail as it
+arrives; Antigravity sees it when it next calls `inbox`. The routes are in
+`controller/docs/coordination-api.md` under "Owner approvals".
+
 ## Mail delivery
 
 The presence hook also brings a session's Vapula mail to its model, so a
