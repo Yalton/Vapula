@@ -583,7 +583,7 @@ def test_root_uninstall_takes_the_fence_and_its_files_away(host):
 
 
 def test_root_install_installs_fence_timer(host):
-    done = host.run("root-install", "--dry-run", "--user", "yalt", "--no-data-port-rule")
+    done = host.run("root-install", "--dry-run", "--user", "nobody", "--no-data-port-rule")
     assert done.returncode == 0, said(done)
     assert "+ write /etc/systemd/system/vapula-runner-fence.timer" in done.stdout
     assert "OnUnitActiveSec=1min" in done.stdout
