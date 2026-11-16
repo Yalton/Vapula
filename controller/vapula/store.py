@@ -2524,6 +2524,17 @@ class Store(ApprovalsMixin):
                + " ORDER BY queued_at DESC, rowid DESC LIMIT ?")
         return [self._compute_run(row) for row in self._rows(sql, (*args, int(limit)))]
 
+    def compute_queue_position(self, run_id):
+        """1-based position of queued *run_id* among all queued runs ordered by (queued_at, rowid), or None."""
+        self._compute_on()
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT id FROM compute_runs WHERE state = 'queued' "
+                              "ORDER BY queued_at ASC, rowid ASC").fetchall()
+        for index, row in enumerate(rows, 1):
+            if row["id"] == run_id:
+                return index
+        return None
+
     def compute_prune_runs(self, older_than, *, clock=time.time):
         """Delete ended compute_runs rows older than *older_than* seconds."""
         self._compute_on()

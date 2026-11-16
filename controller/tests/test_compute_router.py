@@ -2309,6 +2309,22 @@ class IdleCoreTests(RouterCase):
         self.assertEqual(cont_body["run"]["queued_at"], first_queued)
         self.assertLess(cont_body["run"]["queued_at"], self.store.compute_run(newer_id)["queued_at"])
 
+    def test_queue_position_is_reported_in_view_and_no_host_free_503(self):
+        self.register()
+        self.beat(busy=True)
+        # Keep mlbox busy so queued runs wait.
+        first_id = self.store.compute_create_run("ancilla", ["true"], cores=4, clock=self.clock)
+        self.clock.at += 1
+        second_id = self.store.compute_create_run("ancilla", ["true"], cores=4, clock=self.clock)
+        self.assertEqual(self.router.view(self.store.compute_run(first_id))["queue_position"], 1)
+        self.assertEqual(self.router.view(self.store.compute_run(second_id))["queue_position"], 2)
+
+        # POST /runs with wait=1 returns 503 no host free with queue_position=3 while the two above are queued.
+        status, body = self.submit(wait=1)
+        self.assertEqual(status, 503, body)
+        self.assertEqual(body["reason"], compute.NO_HOST)
+        self.assertEqual(body["queue_position"], 3)
+
 
 class DocsTests(unittest.TestCase):
     def test_every_route_is_documented_under_the_experimental_heading(self):

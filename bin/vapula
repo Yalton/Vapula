@@ -970,6 +970,8 @@ class _Router:
         run = answer.get("run")
         run_id = run.get("id") if error.none_free and isinstance(run, dict) else None
         error.run_id = run_id if isinstance(run_id, str) and _RUN_ID.fullmatch(run_id) else ""
+        pos = answer.get("queue_position")
+        error.queue_position = pos if (error.none_free and isinstance(pos, int) and not isinstance(pos, bool)) else None
         return error
 
     def _refusal(self, status, answer, wait):
@@ -1831,17 +1833,22 @@ def run(args):
             def none_free(why=""):
                 return RunError(EX_NO_HOST, f"no host free within {wait:g} seconds{why}")
 
-            def still_waiting():
+            def still_waiting(queue_pos=None):
                 if not said.due():
                     return
-                why = ""
+                details = []
+                if queue_pos is not None:
+                    details.append(f"queue position {queue_pos}")
                 try:        # one cheap look at the pool: why the hosts that could take the run do not
                     passed = _choice(router.pool(request.get("warm"), timeout=5), request["cpus"], requires,
                                      args.host, "warm" in request)[1]
-                    why = "; ".join(f"{_show(name)}: {reason[:160]}" for name, reason in passed[:3])
-                    why = f" ({why}{f'; and {len(passed) - 3} more' if len(passed) > 3 else ''})" if why else ""
+                    for name, reason in passed[:3]:
+                        details.append(f"{_show(name)}: {reason[:160]}")
+                    if len(passed) > 3:
+                        details.append(f"and {len(passed) - 3} more")
                 except (RunError, TypeError, ValueError, KeyError):
                     pass
+                why = f" ({'; '.join(details)})" if details else ""
                 said.note(f"still no free host after {time.monotonic() - began:.0f} of {wait:g} seconds{why}")
 
             continued_run = ""
@@ -1867,7 +1874,7 @@ def run(args):
                                 time.sleep(pause)
                             if deadline - time.monotonic() < 0.05:
                                 raise none_free() from None
-                            still_waiting()
+                            still_waiting(error.queue_position)
                             continue
                         # Vapula ends the run given up when its host next heartbeats; until then
                         # it may still count towards this client's runs at once. During a long wait
