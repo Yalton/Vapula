@@ -23,7 +23,7 @@ from vapula_runner import execute as ex
 # Records every call and plays a container: `start --attach` prints, then
 # exits or waits to be killed, as FAKE_DOCKER_MODE says.
 FAKE_DOCKER = r'''
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 
 state = Path(os.environ["FAKE_DOCKER_STATE"])
@@ -111,6 +111,10 @@ elif args[0] == "run":
         (state / ("container-" + named())).touch()
         while not (state / ("killed-" + named())).exists():
             time.sleep(0.02)
+    if any(a.endswith(",dst=/workspace,readonly") for a in args) and "-c" in args:
+        src = next(a for a in args if a.endswith(",dst=/workspace,readonly")).split("src=", 1)[1].split(",", 1)[0]
+        script = args[args.index("-c") + 1].replace("/workspace", src)
+        sys.exit(subprocess.run(["sh", "-c", script], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr).returncode)
     if "du" in args:                        # the helper that measures a warm slot, in kilobytes
         print(os.environ.get("FAKE_DOCKER_DU", "8") + "\t/warm")
 '''

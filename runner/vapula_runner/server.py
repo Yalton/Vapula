@@ -33,6 +33,7 @@ import socket
 import socketserver
 import stat
 import struct
+import subprocess
 import tarfile
 import threading
 import time
@@ -652,6 +653,113 @@ def pack_outputs(workspace: Path, patterns: Sequence[str], destination: Path, *,
     return packed
 
 
+_OUTPUTS_HELPER_TIMEOUT = 120
+
+
+def pack_outputs_in_container(
+    spec: ex.RunSpec, docker: Sequence[str], list_helper: str, tar_helper: str,
+    patterns: Sequence[str], destination: Path, *, max_bytes: int,
+) -> Packed:
+    """Pack declared outputs through a one-off helper container running as 10001:<gid>."""
+    expressions = [output_pattern(pattern) for pattern in patterns]
+    packed = Packed()
+
+    def skip(relative: str, reason: str) -> None:
+        if len(packed.skipped) < _MAX_SKIPPED_LISTED:
+            packed.skipped.append(f"{relative}: {reason}")
+
+    list_script = (
+        "cd /workspace && { "
+        "find . -mindepth 1 -type f | sed 's|^\\./|F:|'; "
+        "find . -mindepth 1 -type l | sed 's|^\\./|L:|'; "
+        "}"
+    )
+    total = 0
+    proc: Optional[subprocess.Popen] = None
+    try:
+        listed = subprocess.run(
+            [*docker, *ex.outputs_pack_argv(spec, list_helper, list_script)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+            timeout=_OUTPUTS_HELPER_TIMEOUT,
+        )
+        if listed.returncode != 0:
+            raise OSError(listed.stderr.strip() or f"find exited {listed.returncode}")
+        wanted: List[str] = []
+        for line in listed.stdout.splitlines():
+            kind, _, rel = line.partition(":")
+            if not rel or not any(expression.fullmatch(rel) for expression in expressions):
+                continue
+            if kind == "L":
+                skip(rel, "is a link")
+            elif kind == "F":
+                if "\n" in rel or "\r" in rel:
+                    skip(rel, "unsupported file name")
+                else:
+                    wanted.append(rel)
+        descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as zipped, \
+                tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            if wanted:
+                tar_script = (
+                    "if tar --help 2>&1 | grep -q -- --format; then fmt=--format=posix; else fmt=; fi; "
+                    "exec tar $fmt -C /workspace -cf - -T -"
+                )
+                proc = subprocess.Popen(
+                    [*docker, *ex.outputs_pack_argv(spec, tar_helper, tar_script, interactive=True)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                payload = ("\n".join(wanted) + "\n").encode("utf-8")
+                def feed() -> None:
+                    try:
+                        assert proc is not None and proc.stdin is not None
+                        proc.stdin.write(payload)
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                feeder = threading.Thread(target=feed, daemon=True)
+                feeder.start()
+                assert proc.stdout is not None
+                with tarfile.open(fileobj=proc.stdout, mode="r|") as tar_in:
+                    for member in tar_in:
+                        if not member.isreg():
+                            skip(member.name, "not a regular file")
+                            continue
+                        total += member.size
+                        if total > max_bytes:
+                            raise SnapshotTooLarge(f"the declared outputs are larger than {max_bytes} bytes")
+                        extracted = tar_in.extractfile(member)
+                        if extracted is None:
+                            skip(member.name, "cannot be opened")
+                            continue
+                        out_member = tarfile.TarInfo(member.name)
+                        out_member.size, out_member.mtime = member.size, member.mtime
+                        out_member.mode = member.mode & 0o777
+                        archive.addfile(out_member, extracted)
+                        packed.files += 1
+                feeder.join(timeout=5)
+                err_text = proc.stderr.read().decode("utf-8", "replace").strip() if proc.stderr else ""
+                if proc.wait(timeout=_OUTPUTS_HELPER_TIMEOUT) != 0:
+                    raise OSError(err_text or f"tar exited {proc.returncode}")
+        packed.path, packed.size = destination, destination.stat().st_size
+    except (OSError, tarfile.TarError, SnapshotTooLarge, RecursionError, ValueError, subprocess.SubprocessError) as error:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if isinstance(error, SnapshotTooLarge):
+            packed.error = str(error)
+        elif isinstance(error, RecursionError):
+            packed.error = "outputs could not be packed: the run left a tree too deep to walk"
+        else:
+            packed.error = f"outputs could not be packed: {str(error)[:300]}"
+        packed.skipped = []
+        packed.files = 0
+        try:
+            os.unlink(destination)
+        except OSError:
+            pass
+    return packed
+
+
 # --- runs --------------------------------------------------------------------
 
 class Refused(Exception):
@@ -1078,9 +1186,16 @@ class Service:
                 record.exit_status, record.outcome = run.exit_status, run.outcome
                 # While the workspace is still there. A cancelled run has nobody to fetch them.
                 if request.outputs and run.outcome != ex.CANCELLED:
-                    record.outputs = pack_outputs(
-                        Path(run.spec.workspace), request.outputs,
-                        self.outputs_dir / f"{record.run_id}.tar.gz", max_bytes=self.config.max_outputs_bytes)
+                    if type(run) is ex.Run:
+                        record.outputs = pack_outputs_in_container(
+                            run.spec, self.docker, run._helper("out1"), run._helper("out2"),
+                            request.outputs, self.outputs_dir / f"{record.run_id}.tar.gz",
+                            max_bytes=self.config.max_outputs_bytes)
+                    else:
+                        record.outputs = pack_outputs(
+                            Path(run.spec.workspace), request.outputs,
+                            self.outputs_dir / f"{record.run_id}.tar.gz",
+                            max_bytes=self.config.max_outputs_bytes)
         except ex.CleanupError as error:
             log.error("run %s: %s", record.run_id, error)
         except (ex.RunnerError, ex.SpecError) as error:

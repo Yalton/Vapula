@@ -1381,6 +1381,23 @@ def test_real_snapshot_runs_streams_and_returns_its_outputs(real):
 
 
 @needs_run_image
+def test_real_outputs_at_mode_600_are_packed(real):
+    script = b"mkdir -p out/private && chmod 700 out/private && echo secret > out/private/s.txt && chmod 600 out/private/s.txt\n"
+    data = snapshot(member("run.sh", script, mode=0o755))
+    status, body = real.run(real.run_id, {"command": ["sh", "run.sh"], "network": "none",
+                                          "timeout": 60, "outputs": ["out/**"]}, data=data)
+    assert status == 200
+    final = json.loads(frames(body)[-1][1])
+    assert (final["exit_status"], final["outcome"], final["clean"]) == (0, "exited", True)
+    assert final["outputs"]["files"] == 1 and final["outputs"]["error"] == "", final["outputs"]
+    status, body = real.call("GET", f"/v1/runs/{real.run_id}/outputs", ticket=real.ticket(real.run_id))
+    assert status == 200
+    with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
+        outputs = {info.name: (archive.extractfile(info).read(), info.mode & 0o777) for info in archive}
+    assert outputs == {"out/private/s.txt": (b"secret\n", 0o600)}
+
+
+@needs_run_image
 def test_real_disconnect_removes_the_container(real):
     connection = socket.create_connection(("127.0.0.1", real.port), timeout=30)
     request = {"command": ["sh", "-c", "echo started; sleep 120"], "network": "none"}

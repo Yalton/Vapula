@@ -64,6 +64,8 @@ class ProductionPathTests(TeamCase):
         super().setUp()
         self.remote = self.root / "remote.git"
         subprocess.run(["git", "init", "--bare", str(self.remote)], check=True, capture_output=True)
+        subprocess.run(["git", "--git-dir", str(self.remote), "config", "receive.autogc", "false"],
+                       check=True, capture_output=True)
         seed = self.root / "seed"
         subprocess.run(["git", "init", str(seed)], check=True, capture_output=True)
         (seed / "README.md").write_text("# Seed\n")
