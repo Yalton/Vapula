@@ -92,6 +92,9 @@ vapula run [options] -- COMMAND [ARGS...]
   --host NAME                pin to one host (for debugging)
   --clean                    ignore and replace any kept build directory for this tree
   --detach                   print the run id and return; do not stream
+  --status ID                check a detached run's status and output tail on its runner
+  --fetch ID                 fetch a detached run's declared outputs from its runner
+  --cancel ID                cancel a detached run on its runner
   --dry-run                  print the chosen host, image and snapshot size; run nothing
 ```
 

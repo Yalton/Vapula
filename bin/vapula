@@ -824,6 +824,18 @@ def canonical_request(request):
 
 # --- Vapula: the router ------------------------------------------------------------
 
+def _parse_data_url(url):
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+        port = parts.port
+        usable = (parts.scheme == "http" and parts.hostname and port and parts.path in ("", "/")
+                  and not parts.query and not parts.fragment and parts.username is None
+                  and parts.password is None)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return (parts.hostname, port) if usable else None
+
+
 class _Router:
     """Vapula's compute routes (docs/job-api.md, "Compute offload"), with the job API token.
 
@@ -965,20 +977,13 @@ class _Router:
         if status != 201:
             raise self._refused(status, answer, wait)
         name, ticket, expires = answer.get("host"), answer.get("ticket"), answer.get("ticket_expires")
-        try:
-            parts = urllib.parse.urlsplit(answer.get("data_url") or "")
-            port = parts.port
-            usable = (parts.scheme == "http" and parts.hostname and port and parts.path in ("", "/")
-                      and not parts.query and not parts.fragment and parts.username is None
-                      and parts.password is None)
-        except (ValueError, TypeError, AttributeError):
-            usable = False
+        parsed = _parse_data_url(answer.get("data_url"))
         # Said without the answer's text: the ticket is in it.
-        if not (self.run_id and usable and isinstance(name, str) and name and isinstance(ticket, str)
+        if not (self.run_id and parsed and isinstance(name, str) and name and isinstance(ticket, str)
                 and _TICKET.fullmatch(ticket) and isinstance(expires, int) and not isinstance(expires, bool)):
             raise RunError(EX_UNREACHABLE, f"Vapula at {self.host} port {self.port} gave the run no usable host, "
                                            "data port and ticket")
-        return self.run_id, name, parts.hostname, port, ticket, expires
+        return self.run_id, name, parsed[0], parsed[1], ticket, expires
 
     def stop(self, run_id, timeout=CANCEL_TIMEOUT):
         """POST /runs/<id>/stop: whether Vapula confirmed. A queued run ends at once; a running
@@ -987,6 +992,22 @@ class _Router:
             return self.call("POST", f"/runs/{run_id}/stop", timeout=timeout)[0] == 200
         except RunError:
             return False
+
+    def reissue(self, run_id, timeout=TIMEOUT):
+        """POST /runs/<id>/ticket: (host_name, host, port, ticket, expires) for a run this client owns."""
+        status, answer = self.call("POST", f"/runs/{run_id}/ticket", timeout=timeout)
+        if status != 200:
+            said = answer.get("error")
+            msg = f"HTTP {status}" + (f": {_show(said)[:300]}" if isinstance(said, str) and said else "")
+            raise RunError(EX_RUNNER if status in (404, 409) else EX_UNREACHABLE,
+                           f"Vapula gave no fresh ticket for run {run_id}: {msg}")
+        name, ticket, expires = answer.get("host"), answer.get("ticket"), answer.get("ticket_expires")
+        parsed = _parse_data_url(answer.get("data_url"))
+        if not (parsed and isinstance(name, str) and name and isinstance(ticket, str)
+                and _TICKET.fullmatch(ticket) and isinstance(expires, int) and not isinstance(expires, bool)):
+            raise RunError(EX_UNREACHABLE, f"Vapula at {self.host} port {self.port} gave no usable host, "
+                                           "data port and ticket")
+        return name, parsed[0], parsed[1], ticket, expires
 
     def ticket(self, run_id, timeout=TIMEOUT):
         """POST /runs/<id>/ticket: a fresh (ticket, its expiry) for a run this client owns, good
@@ -1505,8 +1526,97 @@ def _scratch():
 
 # --- the subcommand ----------------------------------------------------------------------
 
+def _detached_action(args):
+    """Handle --status ID, --fetch ID, or --cancel ID for a detached run using a fresh ticket."""
+    chosen = [(flag, val) for flag, val in (("--status", args.status), ("--fetch", args.fetch),
+                                            ("--cancel", args.cancel)) if val is not None]
+    if len(chosen) > 1:
+        _run_usage("--status, --fetch and --cancel cannot be combined")
+    if args.remote:
+        _run_usage(f"{chosen[0][0]} takes no command after --")
+    run_id = chosen[0][1]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", run_id):
+        raise RunError(EX_USAGE, f"invalid run id {run_id!r}")
+    router = _Router()
+    name, host, port, ticket, expires = router.reissue(run_id)
+    runner = _Runner(name, host, port, ticket, expires, run_id)
+    try:
+        if args.status is not None:
+            try:
+                connection, response = runner.ask("GET", "", ANSWER_TIMEOUT)
+            except (OSError, http.client.HTTPException) as error:
+                raise RunError(EX_UNREACHABLE, f"cannot reach runner {_show(name)}: "
+                                               f"{getattr(error, 'strerror', None) or error}") from None
+            try:
+                if response.status != 200:
+                    raise RunError(EX_RUNNER, f"runner {_show(name)} answered {_refusal(response)}")
+                body = json.loads(response.read(1 << 20))
+            except (ValueError, OSError, http.client.HTTPException) as error:
+                if isinstance(error, RunError):
+                    raise
+                raise RunError(EX_RUNNER, f"runner {_show(name)} sent an unreadable status") from None
+            finally:
+                connection.close()
+            parts = [f"state={body.get('state', 'unknown')}"]
+            if body.get("outcome"):
+                parts.append(f"outcome={body['outcome']}")
+            if body.get("exit_status") is not None:
+                parts.append(f"exit={body['exit_status']}")
+            if body.get("error"):
+                parts.append(f"error={_show(str(body['error']))}")
+            print(f"run {run_id} on {_show(name)}: {' '.join(parts)}")
+            tail = body.get("output_tail")
+            if isinstance(tail, str) and tail:
+                sys.stdout.write(tail)
+                if not tail.endswith("\n"):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+            return 0
+        if args.cancel is not None:
+            try:
+                connection, response = runner.ask("POST", "/cancel", ANSWER_TIMEOUT)
+            except (OSError, http.client.HTTPException) as error:
+                raise RunError(EX_UNREACHABLE, f"cannot reach runner {_show(name)}: "
+                                               f"{getattr(error, 'strerror', None) or error}") from None
+            try:
+                if response.status not in (200, 202):
+                    raise RunError(EX_RUNNER, f"runner {_show(name)} answered {_refusal(response)}")
+                body = json.loads(response.read(1 << 16))
+            except (ValueError, OSError, http.client.HTTPException) as error:
+                if isinstance(error, RunError):
+                    raise
+                raise RunError(EX_RUNNER, f"runner {_show(name)} sent an unreadable cancel answer") from None
+            finally:
+                connection.close()
+            print(f"run {run_id} on {_show(name)}: cancel requested (state={body.get('state', 'unknown')})")
+            return 0
+        # --fetch ID
+        top, _ = working_tree()
+        described = load_run_file(top)
+        patterns = described.get("outputs", []) if described else []
+        if not patterns:
+            raise RunError(EX_USAGE, f"this tree has no outputs in {RUN_FILE}")
+        limit = DEFAULT_MAX_SNAPSHOT
+        wanted = client_setting("VAPULA_RUN_MAX_SNAPSHOT")
+        if wanted:
+            size = _SIZE.fullmatch(wanted.lower())
+            if not size:
+                raise RunError(EX_CONFIG, "VAPULA_RUN_MAX_SNAPSHOT must be a size such as 1g or 500m")
+            limit = int(size.group(1)) * _UNITS[size.group(2)]
+        try:
+            written = fetch_outputs(runner, top, patterns, limit)
+        except OutputsError as error:
+            raise RunError(EX_RUNNER, str(error)) from None
+        print(f"fetched {written} output file(s) from {run_id} on {_show(name)}")
+        return 0
+    finally:
+        runner.close()
+
+
 def run(args):
     """`vapula run`: returns the exit code."""
+    if args.status is not None or args.fetch is not None or args.cancel is not None:
+        return _detached_action(args)
     command = args.remote
     if not command or not command[0]:
         _run_usage("a command is needed after --")
@@ -1853,6 +1963,9 @@ def main(argv=None):
     running.add_argument("--clean", action="store_true",
                          help="ignore and replace any kept build directory for this tree")
     running.add_argument("--detach", action="store_true", help="print the run id and return; do not stream")
+    running.add_argument("--status", metavar="ID", help="check a detached run's status and output tail on its runner")
+    running.add_argument("--fetch", metavar="ID", help="fetch a detached run's declared outputs from its runner")
+    running.add_argument("--cancel", metavar="ID", help="cancel a detached run on its runner")
     running.add_argument("--dry-run", action="store_true",
                          help="print the host Vapula would choose now, the image and the snapshot size; run nothing")
     running.error = _run_usage
