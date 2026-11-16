@@ -92,12 +92,14 @@ def save_state(path, state):
             os.unlink(tmp)
 
 
-def request(base, path, token, method="GET", body=None, timeout=10):
-    data = json.dumps(body).encode() if body is not None else None
+def request(base, path, token, method="GET", body=None, timeout=10, raw=None, content_type=None):
+    """*body* is sent as JSON; *raw* bytes with *content_type* instead, for an upload."""
+    data = json.dumps(body).encode() if body is not None else raw
+    kind = content_type if raw is not None and body is None else "application/json"
     req = urllib.request.Request(base.rstrip("/") + "/api/v1/coordination" + path,
                                  data=data, method=method,
                                  headers={"Authorization": f"Bearer {token}",
-                                          **({"Content-Type": "application/json"} if data is not None else {})})
+                                          **({"Content-Type": kind} if data is not None else {})})
     try:
         # urllib forwards Authorization on redirects, including cross-origin.
         with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as response:

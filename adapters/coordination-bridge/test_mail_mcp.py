@@ -49,6 +49,7 @@ class Coordinator:
                              "repository": "example-owner/watchtower", "status": "idle", "beadId": None},
         }
         self.mail, self.refs, self.calls = [], {}, []
+        self.images, self.batches = {}, {}  # owner approvals (vap-zm2c)
         self.gone = []  # sessions gone offline lately, newest first; mail to them is held (vap-z4yi)
 
     def session(self, token):
@@ -99,6 +100,38 @@ class Coordinator:
                     m["state"] = body["state"]
                     return 200, {"messageId": message_id, "state": body["state"]}
             return 404, {"error": "message unavailable"}
+        root = "/api/v1/coordination/approvals"
+        if path.split("?")[0] == root + "/images" and method == "POST":
+            if not isinstance(body, bytes) or not body.startswith(b"\x89PNG"):
+                return 400, {"error": "image is not a valid PNG"}
+            image_id = f"am-{len(self.images) + 1:024x}"
+            self.images[image_id] = (body, path.partition("?alt=")[2])
+            return 201, {"id": image_id}
+        if path == root and method == "POST":
+            if not all(isinstance(item.get("title"), str) and item["title"] for item in body["items"]):
+                return 400, {"error": "title must be non-empty text of at most 200 characters"}
+            for batch in self.batches.values():
+                if batch["clientRef"] == body["clientRef"]:
+                    return 200, {"id": batch["id"], "items": [item["id"] for item in batch["items"]]}
+            batch_id = f"ab-{len(self.batches) + 1:024x}"
+            items = [dict(item, id=f"ai-{len(self.batches) + 1:012x}{n:012x}", answer=None, answerLabel=None,
+                          note="", acted=None) for n, item in enumerate(body["items"])]
+            self.batches[batch_id] = {"id": batch_id, "clientRef": body["clientRef"], "label": body.get("label"),
+                                      "repository": me["repository"], "withdrawn": False, "answered": False,
+                                      "items": items}
+            return 201, {"id": batch_id, "items": [item["id"] for item in items]}
+        if path == root:
+            return 200, {"batches": list(self.batches.values())}
+        if path.startswith(root + "/items/") and path.endswith("/acted"):
+            for batch in self.batches.values():
+                for item in batch["items"]:
+                    if item["id"] == path.split("/")[-2]:
+                        item["acted"] = body["text"]
+                        return 200, {"ok": True}
+            return 404, {"error": "not found"}
+        if path.startswith(root + "/") and method == "GET":
+            batch = self.batches.get(path.rsplit("/", 1)[1])
+            return (200, batch) if batch else (404, {"error": "not found"})
         return 404, {"error": "not found"}
 
     @staticmethod
@@ -122,7 +155,9 @@ class MailTests(unittest.TestCase):
 
             def serve(self, method):
                 length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length)) if length else None
+                body = self.rfile.read(length) if length else None
+                if body is not None and self.headers.get("Content-Type") == "application/json":
+                    body = json.loads(body)
                 token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
                 status, reply = coordinator.route(method, self.path, token, body)
                 payload = json.dumps(reply).encode()
@@ -430,6 +465,84 @@ class MailTests(unittest.TestCase):
         self.assertIn("] from vapula:owner at ", text)
         self.assertNotIn("disconnected", text)
 
+    # Asking the owner -------------------------------------------------------
+
+    def test_ask_owner_uploads_pictures_then_queues_one_batch(self):
+        self.write_state()
+        shot = Path(self.temp.name) / "hit.png"
+        shot.write_bytes(b"\x89PNG fake")
+        error, text, data = self.call("ask_owner", label="combat-pass", questions=[
+            {"title": "Keep the red hit flash?", "body": "It reads well.\n\nBut it is loud.",
+             "options": [{"key": "keep", "label": "Keep"}, {"key": "tone", "label": "Tone down"}],
+             "recommended": "keep", "images": [{"path": str(shot), "alt": "hit flash & sparks"}], "hands": True},
+            {"title": "Anything else to change?"}])
+        self.assertFalse(error, text)
+        (image_id, (png, alt)), = self.coordinator.images.items()
+        self.assertEqual((png, alt), (b"\x89PNG fake", "hit+flash+%26+sparks"))
+        batch = self.coordinator.batches[data["batchId"]]
+        self.assertEqual(batch["label"], "combat-pass")
+        first, second = batch["items"]
+        self.assertEqual((first["title"], first["body"], first["hands"], first["images"]),
+                         ("Keep the red hit flash?", ["It reads well.", "But it is loud."], True, [image_id]))
+        self.assertEqual(first["options"], [{"key": "keep", "label": "Keep", "rec": True},
+                                            {"key": "tone", "label": "Tone down", "rec": False}])
+        self.assertEqual((second["body"], second["options"], second["hands"], second["images"]), ([], [], False, []))
+        self.assertEqual(data["itemIds"], [first["id"], second["id"]])
+        self.assertIn(f"Queued 2 questions for the owner as batch {data['batchId']}", text)
+        self.assertIn("check_answers", text)
+        again = self.call("ask_owner", client_ref=data["clientRef"], questions=[{"title": "Anything else?"}])
+        self.assertEqual((again[0], again[2]["batchId"], len(self.coordinator.batches)), (False, data["batchId"], 1))
+
+    def test_ask_owner_refuses_before_sending_anything(self):
+        self.write_state()
+        good = Path(self.temp.name) / "ok.png"
+        good.write_bytes(b"\x89PNG fake")
+        big = Path(self.temp.name) / "big.png"
+        big.write_bytes(b"\x89PNG" + b"0" * mail_mcp.MAX_IMAGE)
+        for questions, reason in (
+                ([], "at least one question"),
+                ([{"title": "t", "options": [{"key": "a", "label": "A"}], "recommended": "b"}], "recommended"),
+                ([{"title": "t", "images": [{"path": "relative.png"}]}], "absolute"),
+                ([{"title": "t", "images": [{"path": str(good)}, {"path": str(good) + ".missing"}]}], "cannot read"),
+                ([{"title": "t", "images": [{"path": str(big)}]}], "larger than 4 MiB")):
+            with self.subTest(reason=reason):
+                error, text, _ = self.call("ask_owner", questions=questions)
+                self.assertTrue(error)
+                self.assertIn(reason, text)
+        self.assertEqual((self.coordinator.images, self.coordinator.batches), ({}, {}))
+        error, text, _ = self.call("ask_owner", questions=[{"title": ""}])
+        self.assertTrue(error)
+        self.assertIn("title must be non-empty", text)
+
+    def test_check_answers_and_mark_acted(self):
+        self.write_state()
+        self.assertEqual(self.call("check_answers")[1], "No questions of yours are waiting on the owner or on you.")
+        _, _, data = self.call("ask_owner", questions=[
+            {"title": "Keep the flash?", "options": [{"key": "keep", "label": "Keep"}]}, {"title": "Else?"}])
+        batch = self.coordinator.batches[data["batchId"]]
+        text = self.call("check_answers", batch_id=data["batchId"])[1]
+        self.assertIn("0 of 2 answered; the owner has not finished", text)
+        self.assertIn("Not answered yet.", text)
+        batch["items"][0].update(answer="keep", answerLabel="Keep")
+        batch["items"][1].update(note="ship it")
+        batch["answered"] = True
+        error, text, got = self.call("check_answers")
+        self.assertFalse(error, text)
+        self.assertIn("under the owner's own login", text)
+        self.assertIn(f"Batch {data['batchId']} (all answered):", text)
+        self.assertIn(f"1. [{data['itemIds'][0]}] Keep the flash?\n   Answer: Keep (key keep)", text)
+        self.assertIn("   Owner's note: ship it", text)
+        self.assertEqual(got["batches"][0]["id"], data["batchId"])
+        error, text, _ = self.call("mark_acted", item_id=data["itemIds"][0], text=" kept the flash ")
+        self.assertFalse(error, text)
+        self.assertEqual(batch["items"][0]["acted"], "kept the flash")
+        self.assertIn("You already acted on this: kept the flash", self.call("check_answers")[1])
+        self.assertTrue(self.call("mark_acted", item_id="ai-" + "f" * 24, text="x")[0])
+        self.assertTrue(self.call("mark_acted", item_id="nope", text="x")[0])
+        self.assertTrue(self.call("mark_acted", item_id=data["itemIds"][0], text=" ")[0])
+        self.assertTrue(self.call("check_answers", batch_id="nope")[0])
+        self.assertTrue(self.call("check_answers", batch_id="ab-" + "f" * 24)[0])
+
     # MCP framing ------------------------------------------------------------
 
     def exchange(self, *messages):
@@ -456,7 +569,7 @@ class MailTests(unittest.TestCase):
         self.assertEqual(init["protocolVersion"], "2025-06-18")
         self.assertEqual(init["serverInfo"]["name"], "vapula-mail")
         self.assertIn("tools", init["capabilities"])
-        self.assertEqual([t["name"] for t in replies[1]["result"]["tools"]], ["list_agents", "send", "inbox", "ack"])
+        self.assertEqual([t["name"] for t in replies[1]["result"]["tools"]], ["list_agents", "send", "inbox", "ack", "ask_owner", "check_answers", "mark_acted"])
         self.assertFalse(replies[2]["result"]["isError"])
         self.assertEqual(len(replies[2]["result"]["structuredContent"]["agents"]), 5)
         self.assertEqual(replies[3]["error"]["code"], mail_mcp.INVALID_PARAMS)

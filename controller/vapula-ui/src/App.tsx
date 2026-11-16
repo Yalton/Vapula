@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { MessageCircleMore, Sparkles } from "lucide-react";
 import "./shims/i18n";
-import { api, ConnectedAgent, Contact, isAuthLost, Thread } from "./api";
+import { api, Approvals as ApprovalsData, ConnectedAgent, Contact, inboxCount as countInbox, isAuthLost, Thread } from "./api";
+import { Approvals } from "./Approvals";
 import { Login } from "./Login";
 import { Contacts } from "./Contacts";
 import { Alerts } from "./Alerts";
@@ -27,6 +28,9 @@ export function App() {
   // The middle column: one agent's chats, or the team jobs.
   const [pane, setPane] = useState<"agents" | "team" | "maintained" | "connected" | "projects" | "inbox">("agents");
   const [inboxCount, setInboxCount] = useState(0);
+  // Questions agent sessions queued for the owner (vap-zm2c), loaded by the Inbox list and shown beside it.
+  const [approvals, setApprovals] = useState<ApprovalsData | null>(null);
+  const [inboxVersion, setInboxVersion] = useState(0);
   const [page, setPage] = useState<"main" | "settings">(window.location.pathname === "/settings" ? "settings" : "main");
 
   useEffect(() => {
@@ -61,7 +65,7 @@ export function App() {
   useEffect(() => {
     if (authed !== true) return;
     let active = true;
-    const refresh = () => api.inbox().then((r) => { if (active) setInboxCount(r.items.length); }).catch(() => {});
+    const refresh = () => api.inbox().then((r) => { if (active) setInboxCount(countInbox(r)); }).catch(() => {});
     refresh();
     const timer = window.setInterval(refresh, 30000);
     return () => { active = false; window.clearInterval(timer); };
@@ -127,7 +131,8 @@ export function App() {
       onOpenThread={openThread} /> : pane === "maintained" ? <MaintainedRepos onAuthLost={() => setAuthed(false)} /> : pane === "connected" ?
       <ConnectedAgents agents={connectedAgents ?? []} error={connectedError} /> : <>
     {!focusedTeam && (pane === "inbox" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
-      <Inbox selected={thread} onSelect={setThread} onCount={setInboxCount} onAuthLost={() => setAuthed(false)} />
+      <Inbox selected={thread} onSelect={setThread} onCount={setInboxCount} onAuthLost={() => setAuthed(false)}
+        onApprovals={setApprovals} refreshKey={inboxVersion} />
     </div> : pane === "team" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
       <TeamJobs contacts={contacts} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
     </div> : contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
@@ -140,6 +145,8 @@ export function App() {
         onBack={() => { setThread(null); if (thread.kind === "team") setPane("team"); }}
         onDeleted={() => { setThread(null); if (thread.kind === "team") setPane("team"); setListVersion((version) => version + 1); }}
         onAuthLost={() => setAuthed(false)} />
+    </div> : pane === "inbox" && approvals && approvals.open.length + approvals.answered.length > 0 ? <div className="min-h-0 min-w-0 max-sm:hidden">
+      <Approvals data={approvals} onChanged={() => setInboxVersion((version) => version + 1)} onAuthLost={() => setAuthed(false)} />
     </div> : <main className="flex min-w-0 items-center justify-center bg-(--surface-main) max-sm:hidden">
       <div className="max-w-md px-8 text-center">
         <div className="mx-auto mb-7 flex h-20 w-20 items-center justify-center rounded-3xl bg-violet-400/10 text-violet-200 ring-1 ring-violet-300/15"><MessageCircleMore size={35} /></div>
