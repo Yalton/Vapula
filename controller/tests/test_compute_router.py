@@ -923,12 +923,13 @@ class TicketTests(RouterCase):
         self.register()
         request = {"command": ["pytest", "-q", "tests/é"], "cpus": 2.0, "image": IMAGE, "outputs": ["out/**"],
                    "caches": {"pip": "/home/worker/.cache/pip"}}
-        answer = self.start(request=request)
+        answer = self.start(request=request, repo="fleet/sundering")
         run_id = answer["run"]["id"]
         self.assertEqual((answer["host"], answer["data_url"], answer["ticket_expires"]),
                          ("mlbox", "http://mlbox.lan:8787", int(self.clock()) + runner_ticket.DEFAULT_LIFETIME))
         found = runner_ticket.verify(MLBOX_SECRET, answer["ticket"], run_id, now=self.clock())
-        self.assertEqual((found.run_id, found.client, found.expires), (run_id, "ancilla", answer["ticket_expires"]))
+        self.assertEqual((found.run_id, found.client, found.expires, found.repo),
+                         (run_id, "ancilla", answer["ticket_expires"], "fleet/sundering"))
         # What the client will send: the canonical encoding of the object it gave, nothing filled in.
         sent = runner_ticket.canonical_request(request)
         runner_ticket.check_request(found, sent)

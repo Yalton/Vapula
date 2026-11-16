@@ -466,11 +466,11 @@ class Port:
         self.server.close()
 
     def ticket(self, run_id: str, client: str = "alice", lifetime: float = 120, secret: str = SECRET,
-               request=None) -> str:
+               request=None, repo: str = "") -> str:
         """A ticket for the run; with *request* (an object, or the bytes sent) one that starts it."""
         if isinstance(request, dict):
             request = ticket.canonical_request(request)
-        return ticket.sign(secret, run_id, client, int(time.time() + lifetime), request)
+        return ticket.sign(secret, run_id, client, int(time.time() + lifetime), request, repo=repo)
 
     def call(self, method: str, path: str, *, ticket=None, body=None, request=None, headers=None):
         """One request: (status, body). A JSON body is decoded."""
@@ -614,6 +614,20 @@ def test_the_container_gets_only_what_the_runner_allows(port, docker):
         "--workdir", "/workspace/src",
         "run-dotnet8:local", "sh", "-c", "echo $HOME; --privileged",
     ]
+
+
+def test_cache_volumes_are_scoped_per_repo_when_ticket_carries_repo(port, docker):
+    req = {"caches": {"pip": "/home/worker/.cache/pip"}}
+    for run_id, repo in (("r1", "fleet/alpha"), ("r2", "fleet/beta")):
+        signed = port.start_ticket(run_id, req, repo=repo)
+        assert port.run(run_id, req, ticket=signed)[0] == 200
+    creates = [call for call in docker.calls() if call[0] == "create"]
+    mounts = [[arg for arg in call if arg.startswith("type=volume,")] for call in creates]
+    assert mounts == [
+        [f"type=volume,src=vrun-cache-{ticket.cache_scope('fleet/alpha')}-pip,dst=/home/worker/.cache/pip"],
+        [f"type=volume,src=vrun-cache-{ticket.cache_scope('fleet/beta')}-pip,dst=/home/worker/.cache/pip"],
+    ]
+    assert mounts[0] != mounts[1]
 
 
 def test_defaults_come_from_the_configuration_and_the_network_is_never_named_by_the_request(make_port, docker):

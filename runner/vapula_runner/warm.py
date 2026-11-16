@@ -72,6 +72,7 @@ KEY_LABEL = "vapula.runner.warm.key"
 IMAGE_LABEL = "vapula.runner.warm.image"
 STATE_DIR = "warm"                  # in the work root; made when the first slot is
 MEASURE_TIMEOUT = 120               # seconds the helper that measures a slot may take
+WATCHDOG_INTERVAL = 15.0            # seconds between `du` checks while a run holds a slot
 PREPARE_SCRIPT = 'cd /warm && for d in "$@"; do mkdir -p "$d" && chown ' \
                  f'{ex.RUN_UID}:{ex.RUN_UID} "$d" || exit 1; done'
 
@@ -279,12 +280,14 @@ class Slots:
                  max_slot_bytes: int = 5 << 30, budget_bytes: int = 40 << 30, max_total_slots: int = 64,
                  clock: Callable[[], float] = time.time, monotonic: Callable[[], float] = time.monotonic,
                  call: Optional[Callable[[Sequence[str], float], subprocess.CompletedProcess]] = None,
-                 remove_container: Optional[Callable[[str], str]] = None):
+                 remove_container: Optional[Callable[[str], str]] = None,
+                 watch_interval: float = WATCHDOG_INTERVAL):
         self.work_root = Path(work_root)
         self.instance = ex.instance_id(self.work_root)
         self.docker = list(docker)
         self.max_slots, self.max_slot_bytes, self.budget_bytes = max_slots, max_slot_bytes, budget_bytes
         self.max_total_slots = max_total_slots      # of all repositories together: a repository's name is the client's text
+        self.watch_interval = watch_interval
         self._clock = clock
         self._monotonic = monotonic
         self.unrecorded_age = UNRECORDED_MIN_AGE
@@ -514,13 +517,28 @@ class Slots:
                 "--mount", f"type=volume,src={volume},dst=/warm,readonly,volume-nocopy",
                 "--entrypoint", "du", image, "-sxk", "/warm"]
 
-    def measure(self, volume: str, run_id: str, image: str) -> Optional[int]:
+    def measure(self, volume: str, run_id: str, image: str, *, suffix: str = "measure",
+                cancelled: Optional[threading.Event] = None) -> Optional[int]:
         """The bytes the slot takes on disk, or None when that could not be found out in time."""
-        done = self._helper(run_id, "measure", self.measure_argv(volume, image), MEASURE_TIMEOUT)
+        done = self._helper(run_id, suffix, self.measure_argv(volume, image), MEASURE_TIMEOUT, cancelled=cancelled)
         if done is None or done.returncode != 0:
             return None
         found = re.fullmatch(r"(\d{1,15})\s+/warm\s*", done.stdout)
         return int(found.group(1)) * 1024 if found else None
+
+    def watch(self, lease: Lease, stop: threading.Event, on_exceeded: Callable[[int], None]) -> None:
+        """Poll a held slot's size while its run writes; call *on_exceeded(bytes)* once over cap."""
+        if self.watch_interval <= 0 or self.max_slot_bytes <= 0:
+            return
+        while not stop.wait(self.watch_interval):
+            size = self.measure(lease.volume, lease.run_id, lease.image, suffix="watch", cancelled=stop)
+            if stop.is_set():
+                return
+            if size is not None and size > self.max_slot_bytes:
+                log.warning("run %s: warm slot %s exceeded %d bytes (%d bytes); stopping run",
+                            lease.run_id, lease.volume, self.max_slot_bytes, size)
+                on_exceeded(size)
+                return
 
     # - a run's hold on a slot
 

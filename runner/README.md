@@ -696,7 +696,7 @@ The run request. Only `command` is required; any other key is refused.
 | `memory` | string | Such as `"4g"`; at most `max_memory`. |
 | `timeout` | number | Seconds; at most `max_timeout`. |
 | `network` | `"default"` or `"none"` | `"default"` is the runner's `docker_network`. A request cannot name a network. |
-| `caches` | object | Name to path, as `[cache]` in `.vapula/run.toml`: `{"nuget": "/home/worker/.nuget/packages"}`. The name (a lower-case letter or digit, then up to 40 of `a-z 0-9 _ . -`) becomes the volume `vrun-cache-<name>`, shared by every client of this runner; the path must be below `/home/worker`. |
+| `caches` | object | Name to path, as `[cache]` in `.vapula/run.toml`: `{"nuget": "/home/worker/.nuget/packages"}`. The name (a lower-case letter or digit, then up to 40 of `a-z 0-9 _ . -`) becomes the volume `vrun-cache-<scope>-<name>` (scoped to the ticket's `repo` via `ticket.cache_scope`, or `vrun-cache-<name>` when unscoped); the path must be below `/home/worker`. |
 | `outputs` | list of strings | Paths to pack after the run (see "Outputs"). |
 | `warm` | object | Build directories to keep for the next run of the same tree (see "Warm slots"): `{"paths": ["obj", "tests/Core.Tests/obj"], "repo": "fleet/sundering", "tree": "9f2c...", "clean": false}`. `paths`, `repo` and `tree` are required. |
 | `detach` | boolean | Keep running when this connection closes. |
@@ -1002,15 +1002,19 @@ passed over for the next least recently used one, and at most 16 removals
 are tried to make room for one run. The first three are the design's
 starting guesses and have not been measured against any real build.
 
-**Nothing bounds a slot while a run writes to it.** The size is measured
-after the run, so one run can fill the disk Docker keeps its volumes on.
-What there is: when a run starts and that disk (asked of Docker once at
+**Bounding a slot while a run writes to it.** While a run holds a warm
+slot, a watchdog thread measures the slot every 15 seconds with the same
+read-only `du` helper (`Slots.watch`). If the slot passes
+`warm_max_slot_bytes`, the watchdog cancels the run, the run fails with
+the limit in `error`, and `release` deletes the oversized slot.
+(Both `mlbox` and `mediahost` use `ext4` for Docker's data root, so
+filesystem project quotas are not used.)
+
+When a run starts and Docker's data root (asked of Docker once at
 start-up, `docker info`; the work root's disk when Docker names no local
 directory) has less than `prune_min_free_bytes` free, the run gets no warm
 slot (`warm.reason`: "this host is short of disk space for kept build
-directories") and a pruning pass is asked for. A real cap needs a volume
-with a quota or a watchdog on the running slot, and is not built
-(vap-oq6f.52).
+directories") and a pruning pass is asked for.
 
 **After a restart.** Before the daemon serves anything it deletes every
 slot its records say a run holds or that could not be removed: no run can
