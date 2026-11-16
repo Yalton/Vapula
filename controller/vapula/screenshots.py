@@ -63,6 +63,11 @@ def read(workspace: str | Path, attempt_id: int):
         raise ScreenshotError("screenshot path is unsafe") from exc
     finally:
         os.close(root)
+    return (data, *check_png(data))
+
+
+def check_png(data: bytes):
+    """(width, height) of a still PNG within the size limits; raises ScreenshotError otherwise."""
     if len(data) > MAX_BYTES:
         raise ScreenshotError("screenshot is larger than 4 MiB")
     try:
@@ -78,4 +83,4 @@ def read(workspace: str | Path, attempt_id: int):
             image.load()
     except (OSError, ValueError, UnidentifiedImageError) as exc:
         raise ScreenshotError("screenshot is not a valid PNG") from exc
-    return data, width, height
+    return width, height

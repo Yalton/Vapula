@@ -379,7 +379,8 @@ class Mail:
             sender = m.get("from") or {}
             out.append({"messageId": m.get("messageId"),
                         "from": names.get(sender.get("sessionId"))
-                        or f"{sender.get('agentId')} {sender.get('sessionId')} (disconnected)",
+                        or (f"{sender.get('agentId')} {sender.get('sessionId')} (disconnected)"
+                            if sender.get("sessionId") else str(sender.get("agentId"))),  # Vapula's own notice
                         "fromSessionId": sender.get("sessionId"), "priority": m.get("priority"),
                         "sentAt": local_time(m.get("createdAt")), "body": m.get("body")})
         if not out:

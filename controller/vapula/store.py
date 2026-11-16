@@ -25,6 +25,7 @@ from pathlib import Path
 
 from fleet.opencode_config import TEAM_MCP_NAME, TEAM_TOOLS
 from vapula import pieces as pieces_mod, store_schema, track_record
+from vapula.approvals import ApprovalsMixin
 from vapula.config import PAST_GATE, TEAM_LIMITS
 
 FINAL = {"merged", "stalled", "failed", "stopped"}
@@ -238,7 +239,7 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-class Store:
+class Store(ApprovalsMixin):
     @staticmethod
     def _team_key(api_client, team_id):
         return f"client:{api_client}:{team_id}" if api_client else f"owner:{team_id}"
