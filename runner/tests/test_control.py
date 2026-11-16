@@ -1230,7 +1230,7 @@ def test_unreported_results_survive_a_runner_restart(tmp_path):
     restarted.step()
     assert restarted.unreported() == []
     assert not unreported_file.exists()
-    assert any(r["outcome"] == "exited" and r["exit_status"] == 0 for r in script.of("/runs/r-saved/result"))
+    assert any(r["state"] == "finished" and r["exit_status"] == 0 for r in script.of("/runs/r-saved/result"))
 
 
 def test_a_controller_replaced_by_one_from_before_the_cores_loses_no_heartbeat(tmp_path, caplog):

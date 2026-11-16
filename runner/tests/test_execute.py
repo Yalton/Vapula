@@ -793,7 +793,7 @@ def test_outputs_pack_argv_mounts_warm_directories_readonly(tmp_path):
     ws = tmp_path / "ws"
     (ws / "obj").mkdir(parents=True)
     spec = ex.RunSpec(run_id="r1", image="run-python:local", workspace=str(ws), command=["true"],
-                      warm=[ex.WarmMount("vrun-warm-0123456789abcdef0123456789abcdef", "obj", "p0")])
+                      warm=[ex.WarmMount("vrun-warm-0123456789abcdef0123456789abcdef", "p0", "obj")])
     argv = ex.outputs_pack_argv(spec, "vrun-r1_out", "true", interactive=True)
     assert "-i" in argv
     assert f"type=bind,src={ws},dst=/workspace,readonly" in argv
