@@ -354,7 +354,8 @@ one mail from `vapula:owner` saying so, a minute after the owner's last change.
 The mail never contains the answers: mail is shown to the model as untrusted
 text from another agent, and the owner's answers are instructions, so they are
 read with `check_answers`. Codex and Claude Code are handed that mail as it
-arrives; Antigravity sees it when it next calls `inbox`. OpenCode sessions get
+arrives, as a `<vapula-notice>` from the Vapula server with no reply address, apart
+from peer mail; Antigravity sees it when it next calls `inbox`. OpenCode sessions get
 the same three tools from the plugin in `adapters/opencode-vapula`. The routes are in
 `controller/docs/coordination-api.md` under "Owner approvals".
 
