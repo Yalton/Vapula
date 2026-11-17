@@ -8,7 +8,8 @@ could not start.
 * The plugin source replaces the configured ``pluginDir``.
 * The image is rebuilt from adapters/opencode-vapula/strict-image.Dockerfile around
   the OpenCode binary of the configured image, so the OpenCode version stays as the
-  operator chose it. An unchanged build has the same image id and changes nothing.
+  operator chose it. A build with the same layers and configuration changes nothing:
+  under the containerd image store each build gets a new id even then.
 * The configuration names the new image only while no container runs the old one: a
   running recipient is checked against the configured image after a restart, and a
   mismatch would leave its handoff uncertain. Such an update waits for the next deploy.
@@ -58,6 +59,10 @@ def build_image(current, dockerfile, *, run=subprocess.run):
         return _docker("build", "-q", "-f", str(dockerfile), "-t", IMAGE_TAG, context, run=run)
 
 
+def _content(image, *, run=subprocess.run):
+    return _docker("image", "inspect", "--format", "{{json .RootFS.Layers}} {{json .Config}}", image, run=run)
+
+
 def refresh(config_path, plugin_src, dockerfile, *, run=subprocess.run, now=time.time):
     """Refresh the plugin and image; returns a line for the deploy log."""
     config_path = Path(config_path)
@@ -65,7 +70,7 @@ def refresh(config_path, plugin_src, dockerfile, *, run=subprocess.run, now=time
     refresh_plugin(plugin_src, settings["pluginDir"])
     current = _docker("image", "inspect", "--format", "{{.Id}}", settings["image"], run=run)
     built = build_image(current, dockerfile, run=run)
-    if built == current:
+    if built == current or _content(built, run=run) == _content(current, run=run):
         return f"handoff pilot: plugin refreshed; image {current[:19]} is current"
     if _docker("ps", "-q", "--filter", f"ancestor={current}", run=run):
         return (f"handoff pilot: plugin refreshed; image {built[:19]} built but not used yet: "

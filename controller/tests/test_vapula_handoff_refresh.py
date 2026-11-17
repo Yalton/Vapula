@@ -8,15 +8,18 @@ from vapula import handoff_refresh
 
 
 class FakeDocker:
-    def __init__(self, current="sha256:" + "a" * 64, built="sha256:" + "b" * 64, running=""):
+    def __init__(self, current="sha256:" + "a" * 64, built="sha256:" + "b" * 64, running="", same=False):
         self.current, self.built, self.running, self.calls = current, built, running, []
+        self.same = same
 
     def __call__(self, argv, **_):
         self.calls.append(argv[1:])
         command = argv[1]
         out = {"create": "cid", "cp": "", "rm": "", "build": self.built, "ps": self.running}.get(command)
-        if command == "image":
+        if command == "image" and "{{.Id}}" in argv:
             out = self.current
+        elif command == "image":
+            out = "layers" if self.same else "layers of " + argv[-1]
         if command == "cp":
             Path(argv[3]).write_text("binary")
         return SimpleNamespace(stdout=out + "\n")
@@ -54,6 +57,11 @@ class RefreshTests(unittest.TestCase):
         before = self.config.read_text()
         line = self.refresh(FakeDocker(built="sha256:" + "a" * 64))
         self.assertIn("is current", line)
+        self.assertEqual(self.config.read_text(), before)
+
+    def test_a_build_with_the_same_content_but_a_new_id_changes_nothing(self):
+        before = self.config.read_text()
+        self.assertIn("is current", self.refresh(FakeDocker(same=True)))
         self.assertEqual(self.config.read_text(), before)
 
     def test_a_new_build_is_named_in_the_config_and_the_old_one_kept(self):
