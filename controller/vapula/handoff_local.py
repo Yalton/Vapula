@@ -103,6 +103,16 @@ def _broker(runner, gate_id, directory):
     raise RuntimeError(f"sender broker {what}" + (f":\n{output}" if output else ""))
 
 
+def _source_branch(client, repo, repo_settings, requested=None):
+    """The branch the sender starts from; the publication's pull request targets it too.
+
+    By default this is where fleet work starts, the integration branch, made from the
+    default branch when missing (vap-ffw2)."""
+    branch = requested or repo_settings["integration_branch"]
+    client.ensure_branch(repo, branch)
+    return branch
+
+
 def run(args, *, stop_event=None):
     settings = json.loads(Path(args.handoff_config).read_text())
     cfg = load_config()
@@ -120,10 +130,11 @@ def run(args, *, stop_event=None):
     repo = client.canonical_repo(args.repo)
     if not principal.may_use_repo(repo) or not recipient.may_use_repo(repo) or not client.can_write(repo):
         raise RuntimeError("origin repository is not writable by the configured participants")
-    database = project.beads_database(client.settings(repo))
+    repo_settings = client.settings(repo)
+    database = project.beads_database(repo_settings)
     if not database:
         raise RuntimeError("origin repository has no enrolled Beads database")
-    branch = args.branch or client.request(f"/repos/{repo}")["default_branch"]
+    branch = _source_branch(client, repo, repo_settings, args.branch)
     store = Store(Path(os.environ.get("VAPULA_DB") or Path.home() / ".local/state/vapula/vapula.db"))
     runner = HandoffRunner(settings["ledger"])
     handoff = LocalHandoff(store, runner, settings["stateRoot"], image=settings["image"],

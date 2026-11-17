@@ -109,6 +109,11 @@ FAKE_SSH = textwrap.dedent("""\
         sys.exit(int(os.environ.get("FAKE_SYSBOX_RC", "0")))
     if command.startswith("systemctl --user is-active"):
         sys.exit(0 if os.environ["FAKE_ACTIVE"] == "yes" else 3)
+    if command == "systemctl --user show vapula.service -p Environment --value":
+        print(os.environ.get("FAKE_HANDOFF_ENV", "VAPULA_EXPOSURE=local"))
+        sys.exit(0)
+    if "-m vapula.handoff_refresh" in command:
+        sys.exit(int(os.environ.get("FAKE_HANDOFF_RC", "0")))
     if command.startswith("systemctl --user show -p InvocationID --value fleet-broker.service"):
         print(os.environ["FAKE_BROKER_INVOCATION"])
         sys.exit(0)
@@ -300,6 +305,9 @@ def snapshot_source() -> Path:
                 (root / relative).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, root / relative)
         git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t"]
+        # deploy.sh ships the OpenCode plugin from beside the controller to the handoff pilot.
+        shutil.copytree(SRC.parent / "adapters/opencode-vapula", Path(_SNAPSHOT.name) / "adapters/opencode-vapula",
+                        ignore=shutil.ignore_patterns("node_modules"))
         subprocess.run(["git", "init", "-q", str(root)], check=True)
         subprocess.run([*git, "add", "."], check=True)
         subprocess.run([*git, "commit", "-qm", "snapshot"], check=True)
@@ -1163,7 +1171,8 @@ class DeployTests(unittest.TestCase):
         self.assertNotIn("playwright-backend", script)
         self.assertIn("vapula-ui/dist", script)
         ui = self.index(log, "agent-fleet/vapula-ui")
-        unit = self.index(log, "vapula.service")
+        # The unit file itself: the handoff pilot step reads vapula.service's environment earlier.
+        unit = self.index(log, "/tmp/vapula.service")
         deps = self.index(log, "/usr/bin/uv' pip install --python")
         self.assertLess(staged, ui)
         self.assertLess(deps, ui)
@@ -1171,6 +1180,19 @@ class DeployTests(unittest.TestCase):
         start = next(line for line in log if "enable vapula.service" in line)
         self.assertIn("if [ -f $HOME/.config/vapula/config.json ]", start)
         self.assertIn("not started", start)
+
+    def test_the_handoff_pilot_is_refreshed_only_when_vapula_names_one(self):
+        _, log = self.deploy()
+        self.assertFalse(any("vapula.handoff_refresh" in line for line in log))
+        pilot = {"FAKE_HANDOFF_ENV": "VAPULA_EXPOSURE=local VAPULA_HANDOFF_CONFIG=/home/u/handoff.json"}
+        for rc in ("0", "1"):
+            with self.subTest(rc=rc), unittest.mock.patch.dict(os.environ, {**pilot, "FAKE_HANDOFF_RC": rc}):
+                result, log = self.deploy()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                refresh = self.index(log, "-m vapula.handoff_refresh '/home/u/handoff.json'")
+                self.assertIn("/opencode-vapula/strict-image.Dockerfile", log[refresh])
+                self.assertLess(refresh, self.index(log, "/tmp/vapula.service"))
+                self.assertEqual("could not refresh the handoff pilot" in result.stderr, rc == "1")
 
     def test_scan_timer_keeps_its_pre_deploy_state(self):
         cases = {"new": "then systemctl --user enable --now agent-fleet-scan.timer; else echo 'no "

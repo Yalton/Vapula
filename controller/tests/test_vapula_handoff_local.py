@@ -11,7 +11,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -181,6 +181,16 @@ class DroppedConnectionTests(unittest.TestCase):
         self.assertEqual([(method, path.split("?")[0]) for method, path, _ in server.requests],
                          [("POST", "/api/session")] * 3 + [("GET", "/api/plugin")])
 
+
+
+class SourceBranchTests(unittest.TestCase):
+    def test_the_sender_starts_from_the_integration_branch_unless_told_otherwise(self):
+        client = MagicMock()
+        settings = {"integration_branch": "integration"}
+        self.assertEqual(handoff_local._source_branch(client, "o/r", settings), "integration")
+        client.ensure_branch.assert_called_once_with("o/r", "integration")
+        self.assertEqual(handoff_local._source_branch(client, "o/r", settings, "feature"), "feature")
+        client.ensure_branch.assert_called_with("o/r", "feature")
 
 
 from test_vapula_agents import LiveSettingsCase  # noqa: E402

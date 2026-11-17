@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
-import { approvalTools, SessionTokens } from "./approvals.js"
+import { approvalTools, sessionApprovalTools, SessionTokens } from "./approvals.js"
 import { BeadStore } from "./bead-claim.js"
 
 function fixture(replies = {}) {
@@ -131,4 +131,17 @@ test("a session Vapula does not know, and a refusal, are reported in plain words
   await assert.rejects(tools.check_answers.execute({}, { sessionID: "ses-root" }), /not registered with Vapula yet/)
   await assert.rejects(tools.ask_owner.execute({ questions: [{}] }, { sessionID: "ses-root" }),
     /Vapula refused: title is required/)
+})
+
+test("an empty recommended means none", async () => {
+  const { tokens, calls, tools } = fixture({ "POST /approvals": [201, { id: "ab-0a", items: ["ai-01"] }] })
+  tokens.set("ses-root", "http://vapula.test", { sessionToken: "vcs-one" })
+  await tools.ask_owner.execute({ questions: [{ title: "Pilot check?", recommended: "" }] }, { sessionID: "ses-root" })
+  assert.deepEqual(JSON.parse(calls[0].body).items[0].options, [])
+})
+
+test("strict handoff sessions get no question tools", () => {
+  const names = (env) => sessionApprovalTools(env).map((tool) => tool.name)
+  assert.deepEqual(names({}), ["ask_owner", "check_answers", "withdraw_questions", "mark_acted"])
+  assert.deepEqual(names({ VAPULA_HANDOFF_SOCKET: "/run/vapula/s", VAPULA_HANDOFF_TOKEN: "t" }), [])
 })

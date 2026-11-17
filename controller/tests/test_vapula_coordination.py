@@ -1214,6 +1214,35 @@ class DelegationOfferTests(unittest.TestCase):
                          "submitted")
         self.assertEqual(self.store.coordination_delegation(row["id"])["error_code"], "")
 
+    def test_recipient_prompt_says_vapula_publishes(self):
+        service, row, _ = self.released_prompt()
+        prompt = service._prompt_text(row)
+        self.assertTrue(prompt.startswith(service._legacy_prompt_text(row)))
+        self.assertIn("do not look for git", prompt)
+        self.assertIn("Vapula commits your changes and publishes them", prompt)
+
+    def test_prompt_sent_by_older_version_is_adopted_not_resent(self):
+        service, row, _ = self.released_prompt()
+        self.assertTrue(self.store.coordination_handoff_prompt_transition(
+            row["id"], "pending", "submitting", prompt_id=service._prompt_id(row)))
+        service._prompt_uncertain(row)
+        prompt_id, old = service._prompt_id(row), service._legacy_prompt_text(row)
+
+        def answer(request):
+            if request.method == "GET" and request.url.path.endswith("/inbox"):
+                return httpx.Response(200, json={"data": [{
+                    "id": prompt_id, "sessionID": "ses_recipient", "type": "user",
+                    "payload": {"text": old}}]})
+            raise AssertionError("prompt sent by the older version was sent again")
+
+        client = httpx.Client
+        with patch("vapula.handoff_service.httpx.Client",
+                   side_effect=lambda **kw: client(transport=httpx.MockTransport(answer), **kw)):
+            service._deliver_prompt(row, self.store.coordination_handoff_receiver(row["id"]))
+        self.assertEqual(self.store.coordination_handoff_receiver(row["id"])["prompt_state"],
+                         "submitted")
+        self.assertEqual(self.store.coordination_delegation(row["id"])["error_code"], "")
+
     def test_legacy_uncertain_prompt_migrates_and_adopts_existing_input(self):
         service, row, _ = self.released_prompt()
         self.mark_legacy_submitting(row["id"])

@@ -72,6 +72,12 @@ function describeBatch(batch) {
 }
 
 /** The four tool definitions for OpenCode's tool editor. */
+// Strict handoff sessions run headless: no TUI registers them with Vapula, so the
+// question tools could only ever fail there. Give such sessions none.
+export function sessionApprovalTools(env = process.env, options) {
+  return env.VAPULA_HANDOFF_SOCKET && env.VAPULA_HANDOFF_TOKEN ? [] : approvalTools(options)
+}
+
 export function approvalTools({ tokens = new SessionTokens(), fetcher = fetch } = {}) {
   async function request(toolContext, path, method = "GET", { body, raw, timeout = 15_000 } = {}) {
     const session = toolContext?.sessionID ? tokens.get(toolContext.sessionID) : undefined
@@ -108,7 +114,8 @@ export function approvalTools({ tokens = new SessionTokens(), fetcher = fetch } 
       if (!Array.isArray(options) || !options.every((o) => o && typeof o === "object")) {
         throw new Error(`question ${number}: options must be a list of {key, label}`)
       }
-      const recommended = question.recommended
+      // A model with no options to choose from often sends "" for "no recommendation".
+      const recommended = question.recommended === "" ? undefined : question.recommended
       if (recommended !== undefined && recommended !== null && !options.some((o) => o.key === recommended)) {
         throw new Error(`question ${number}: recommended must be the key of one of its options`)
       }

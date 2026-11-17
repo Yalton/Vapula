@@ -1222,6 +1222,9 @@ class RealServerTests(_RealServerCase):
                 def request(self, path):
                     return {"default_branch": branch}
 
+                def ensure_branch(self, repo, name):
+                    assert (repo, name) == ("yalt/source", branch)
+
             stop = threading.Event()
             failures = []
             args = SimpleNamespace(handoff_config=str(handoff_config), principal_token_file=str(principal_file),

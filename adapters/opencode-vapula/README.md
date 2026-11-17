@@ -26,7 +26,7 @@ does not duplicate the queued input.
 
 ## Asking the owner
 
-Every OpenCode session, strict handoff or not, gets four tools for queueing
+Every interactive OpenCode session gets four tools for queueing
 questions that the owner answers in one sitting on the Vapula Inbox page:
 `ask_owner`, `check_answers`, `withdraw_questions` and `mark_acted`. They take the same arguments and
 give the same replies as the `vapula-mail` tools of the other runtimes; see
@@ -35,6 +35,9 @@ give the same replies as the `vapula-mail` tools of the other runtimes; see
 principal needs the `message` scope. Vapula's notice that a batch is answered
 arrives as queued input like other mail; the answers themselves are read with
 `check_answers`.
+
+Strict handoff sessions do not get these tools. They run headless, so no TUI
+registers them with Vapula, and the question tools would only fail there.
 
 OpenCode loads this plugin in two processes. Tools run in the server
 entrypoint, which is told the OpenCode session of each call; the coordination
@@ -130,7 +133,7 @@ per request and, when a request times out or drops, asks again with the same
 tool call ID for up to 5 minutes. The runner returns the existing command for a
 repeated ID, so a retry never starts a second writer (`handoff-client.js`).
 
-For the local v2.0.32 pilot, build the strict image from the installed binary:
+For the local v2.0.32 pilot, build the strict image once from the installed binary:
 
 ```sh
 mkdir -p /tmp/vapula-opencode-image
@@ -138,6 +141,15 @@ cp "$(command -v opencode)" /tmp/vapula-opencode-image/opencode
 docker build -f adapters/opencode-vapula/strict-image.Dockerfile \
   -t vapula-opencode-handoff:v2.0.32 /tmp/vapula-opencode-image
 ```
+
+After that, each `controller/deploy.sh` keeps the pilot current when
+vapula.service sets `VAPULA_HANDOFF_CONFIG`: `vapula.handoff_refresh` copies
+this plugin into the configured `pluginDir` and rebuilds the image from
+`strict-image.Dockerfile` around the configured image's own OpenCode binary.
+When the build differs, it points `image` at the new build (keeping the old
+configuration as `<config>.bak-<time>`), unless a container still runs the old
+image; then the switch waits for the next deploy. To change the OpenCode
+version, build the image by hand as above and set `image`.
 
 Use `python:3.13-slim` as the writer image for the local pilot, and keep the
 broker socket directory and ledger outside the writable project. After the

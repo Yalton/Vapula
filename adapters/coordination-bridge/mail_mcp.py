@@ -484,7 +484,8 @@ class Mail:
             raise ToolError("questions must be a list of at least one question")
         items, pictures = [], []
         for number, question in enumerate(questions, 1):
-            options, recommended = question.get("options") or [], question.get("recommended")
+            # A model with no options to choose from often sends "" for "no recommendation".
+            options, recommended = question.get("options") or [], question.get("recommended") or None
             if not isinstance(options, list) or not all(isinstance(o, dict) for o in options):
                 raise ToolError(f"question {number}: options must be a list of {{key, label}}")
             if recommended is not None and recommended not in [o.get("key") for o in options]:

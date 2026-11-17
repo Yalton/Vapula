@@ -3,7 +3,7 @@
 import { Plugin } from "@opencode/plugin"
 import { BeadStore } from "./bead-claim.js"
 import { runCommand } from "./handoff-client.js"
-import { approvalTools } from "./approvals.js"
+import { sessionApprovalTools } from "./approvals.js"
 
 export default Plugin.define({
   id: "vapula.coordination.server",
@@ -14,11 +14,12 @@ export default Plugin.define({
     await context.tool.hook("execute.after", (event) => {
       try { beads.record(event) } catch { /* Presence must never fail a tool call. */ }
     })
-    // Every session may queue questions for the owner (approvals.js). An
-    // ordinary installation has no host write authority, so it stops there.
+    // Interactive sessions may queue questions for the owner (approvals.js); strict
+    // handoff sessions get none. An ordinary installation has no host write
+    // authority, so it stops there.
     const strict = Boolean(process.env.VAPULA_HANDOFF_SOCKET && process.env.VAPULA_HANDOFF_TOKEN)
     await context.tool.transform(editor => {
-      for (const tool of approvalTools()) editor.add(tool)
+      for (const tool of sessionApprovalTools()) editor.add(tool)
       if (!strict) return
       for (const id of ["bash", "shell", "edit", "apply_patch", "patch", "write"]) editor.remove(id)
       editor.add({

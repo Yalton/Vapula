@@ -333,7 +333,8 @@ class LocalHandoff:
             stage = "pushed"
         if stage == "pushed":
             self._require_publishable_origin(row, publication)
-            base = git.settings(repo)["integration_branch"]
+            # The branch the sender started from, so the pull request carries only this work.
+            base = publication["source_branch"]
             pull = git.open_pull(repo, head=branch, base=base, origin_only=True,
                                  title=f"Handoff {row['bead_id']}",
                                  body=f"Delegation {delegation_id} for Bead {row['bead_id']}.\n\n{row['reason']}")
@@ -346,7 +347,7 @@ class LocalHandoff:
             pull = git.pull(repo, publication["pr_number"])
             if ((pull.get("head") or {}).get("ref") != branch or
                     (pull.get("head") or {}).get("sha") != publication["commit_sha"] or
-                    (pull.get("base") or {}).get("ref") != git.settings(repo)["integration_branch"] or
+                    (pull.get("base") or {}).get("ref") != publication["source_branch"] or
                     ((pull.get("head") or {}).get("repo") or {}).get("full_name", "").casefold()
                     != repo.casefold() or
                     ((pull.get("base") or {}).get("repo") or {}).get("full_name", "").casefold()
@@ -475,19 +476,32 @@ class LocalHandoff:
 
     @staticmethod
     def _prompt_text(row):
+        # The writer image has no git and the recipient has no publish tool: the receiving
+        # client asks Vapula to commit and publish. Without saying so, a recipient told to
+        # "publish" hunts for git instead of doing the work (vap-flxp).
+        return (LocalHandoff._legacy_prompt_text(row) + "\n\n"
+                "Make the change by editing files in /workspace with your tools. Do not commit, "
+                "push or open a pull request, and do not look for git: it is not installed. "
+                "When you finish, Vapula commits your changes and publishes them.")
+
+    @staticmethod
+    def _legacy_prompt_text(row):
+        """The prompt as sent before the publishing note; a handoff sent then still matches it."""
         return (f"Handoff {row['id']}: continue Bead {row['bead_id']} in origin repository "
                 f"{row['repo']}. {row['reason']}")
 
     @staticmethod
     def _matching_prompt(item, prompt_id, prompt, session):
+        """*prompt* is one text or a tuple of texts any of which matches."""
         if not isinstance(item, dict) or item.get("id") != prompt_id or item.get("type") != "user":
             return False
+        prompts = prompt if isinstance(prompt, tuple) else (prompt,)
         # Inbox receipts and projected transcript messages have different v2
         # shapes. Both endpoints are scoped to the selected session.
         if "payload" in item:
             return (item.get("sessionID") == session and isinstance(item["payload"], dict)
-                    and item["payload"].get("text") == prompt)
-        return item.get("text") == prompt
+                    and item["payload"].get("text") in prompts)
+        return item.get("text") in prompts
 
     def _inspect_prompt(self, http, receipt, prompt_id, prompt):
         base = receipt["endpoint"] + "/api/session/" + receipt["opencode_session"]
@@ -511,7 +525,10 @@ class LocalHandoff:
         return True
 
     def _inspect_legacy_prompt(self, http, receipt, prompt):
-        """Find a pre-ID admission; never infer that an absent one is safe to resend."""
+        """Find a pre-ID admission; never infer that an absent one is safe to resend.
+
+        *prompt* is one text or a tuple of texts any of which matches."""
+        prompts = prompt if isinstance(prompt, tuple) else (prompt,)
         base = receipt["endpoint"] + "/api/session/" + receipt["opencode_session"]
         found = set()
         inbox = http.get(base + "/inbox")
@@ -522,7 +539,7 @@ class LocalHandoff:
         for item in items:
             if (isinstance(item, dict) and item.get("type") == "user" and
                     item.get("sessionID") == receipt["opencode_session"] and
-                    isinstance(item.get("payload"), dict) and item["payload"].get("text") == prompt):
+                    isinstance(item.get("payload"), dict) and item["payload"].get("text") in prompts):
                 found.add(item.get("id"))
         cursor = None
         for _ in range(100):
@@ -539,7 +556,7 @@ class LocalHandoff:
                 raise HandoffFailure("recipient transcript response is invalid")
             for item in items:
                 if (isinstance(item, dict) and item.get("type") == "user" and
-                        item.get("text") == prompt):
+                        item.get("text") in prompts):
                     found.add(item.get("id"))
             cursor = data["cursor"].get("next")
             if not cursor:
@@ -558,6 +575,8 @@ class LocalHandoff:
         if state not in ("pending", "submitting", "uncertain") or not receipt["endpoint"] or not receipt["opencode_session"]:
             return
         prompt = self._prompt_text(row)
+        # Recovery recognises a prompt sent by an older version too.
+        known = (prompt, self._legacy_prompt_text(row))
         prompt_id = receipt["prompt_input_id"]
         if state == "pending":
             prompt_id = self._prompt_id(row)
@@ -568,7 +587,7 @@ class LocalHandoff:
         elif not prompt_id:
             try:
                 with httpx.Client(auth=("opencode", receipt["password"]), timeout=15) as http:
-                    legacy_id = self._inspect_legacy_prompt(http, receipt, prompt)
+                    legacy_id = self._inspect_legacy_prompt(http, receipt, known)
             except Exception:
                 self._prompt_uncertain(row)
                 return
@@ -580,7 +599,7 @@ class LocalHandoff:
             return
         try:
             with httpx.Client(auth=("opencode", receipt["password"]), timeout=15) as http:
-                if not self._inspect_prompt(http, receipt, prompt_id, prompt):
+                if not self._inspect_prompt(http, receipt, prompt_id, known):
                     response = http.post(receipt["endpoint"] + "/api/session/" +
                                          receipt["opencode_session"] + "/prompt",
                                          json={"id": prompt_id, "text": prompt})
