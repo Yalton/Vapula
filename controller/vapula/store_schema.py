@@ -215,7 +215,7 @@ CREATE TABLE IF NOT EXISTS coordination_handoff_receivers (
   container_name TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
   opencode_session TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '',
   prompt_state TEXT NOT NULL DEFAULT 'pending', prompt_input_id TEXT NOT NULL DEFAULT '',
-  created_at REAL NOT NULL);
+  created_at REAL NOT NULL, retired_at REAL);
 CREATE TABLE IF NOT EXISTS coordination_handoff_publications (
   delegation_id TEXT PRIMARY KEY REFERENCES coordination_delegations(id),
   branch TEXT NOT NULL, base_sha TEXT NOT NULL, source_branch TEXT NOT NULL,
@@ -398,7 +398,8 @@ MIGRATIONS = {
                        "push_turn_id": "TEXT NOT NULL DEFAULT ''"},
     # Old submitting/uncertain rows used OpenCode-generated IDs. They must not
     # be retried with a newly derived ID after upgrade.
-    "coordination_handoff_receivers": {"prompt_input_id": "TEXT NOT NULL DEFAULT ''"},
+    # retired_at: when the recipient container was removed after its publication finished.
+    "coordination_handoff_receivers": {"prompt_input_id": "TEXT NOT NULL DEFAULT ''", "retired_at": "REAL"},
     "coordination_handoff_senders": {
         "source_branch": "TEXT NOT NULL DEFAULT ''", "starting_sha": "TEXT NOT NULL DEFAULT ''"},
     "coordination_claims": {"database_name": "TEXT NOT NULL DEFAULT ''",

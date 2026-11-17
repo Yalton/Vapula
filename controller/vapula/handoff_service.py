@@ -45,13 +45,17 @@ class LocalHandoff:
         self.plugin = Path(plugin_dir).resolve(strict=True)
         self.model_config, self.network, self.clock = model_config, network, clock
         self.app = None
-        self._brokers = []
+        self._brokers = {}  # runner gate id -> the broker process this controller started
 
     def close(self):
-        for broker in self._brokers:
-            if broker.poll() is None:
-                broker.terminate()
-                broker.wait(timeout=10)
+        for gate_id in list(self._brokers):
+            self._stop_broker(gate_id)
+
+    def _stop_broker(self, gate_id):
+        broker = self._brokers.pop(gate_id, None)
+        if broker is not None and broker.poll() is None:
+            broker.terminate()
+            broker.wait(timeout=10)
 
     def bind_sender(self, session_id, gate_id, opencode_session, *, source_branch="", starting_sha=""):
         """Called by the trusted host after start_sender, never by a public API."""
@@ -254,6 +258,12 @@ class LocalHandoff:
                 except Exception:
                     # A missing broker denies writes; another tick can recover it.
                     pass
+            for receipt in self.store.coordination_handoff_receivers_finished():
+                try:
+                    self._retire_recipient(receipt)
+                except Exception:
+                    # Docker may be briefly unavailable; the next tick tries again.
+                    pass
             for publication in self.store.coordination_handoff_publications_pending():
                 try:
                     self._publish(publication)
@@ -362,6 +372,17 @@ class LocalHandoff:
             elif ci != publication["ci_state"]:
                 self.store.coordination_handoff_publication_stage(
                     delegation_id, stage, stage, ci_state=ci, clock=self.clock)
+
+    def _retire_recipient(self, receipt):
+        """Remove a recipient whose publication passed or failed (vap-pgfn).
+
+        A publication is requested once per delegation and fences the recipient's writes for
+        good, so a finished one leaves the recipient nothing to do. Its workspace stays."""
+        self._stop_broker(receipt["gate_id"])
+        removed = _docker("rm", "-f", receipt["container_name"], check=False)
+        if removed.returncode and "No such container" not in removed.stderr:
+            raise HandoffFailure(f"could not remove {receipt['container_name']}: {removed.stderr.strip()[:200]}")
+        self.store.coordination_handoff_receiver_retired(receipt["delegation_id"], clock=self.clock)
 
     def _require_publishable_origin(self, row, publication):
         _, bead, _ = self._source(row)
@@ -649,7 +670,7 @@ class LocalHandoff:
                      "BEADS_SERVER_PORT": str(server_beads.PORT), "BEADS_SERVER_USER": server_beads.USER,
                      "BEADS_ROOT": str(server_beads.STUB_ROOT), "BD_BIN": beads.BD_BIN},
                 start_new_session=True)
-        self._brokers.append(process)
+        self._brokers[gate_id] = process
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             if listening():
@@ -665,6 +686,19 @@ class LocalHandoff:
         output = log_path.read_text(errors="replace").strip()[-2000:]
         raise HandoffFailure(f"recipient broker {what}" + (f":\n{output}" if output else ""))
 
+    def _replaceable(self, receipt, info):
+        """A recipient that stopped before it was ever given its task (vap-7hkk).
+
+        A worker that crashes at start (a broken image, say) is left behind exited. The
+        prompt is the recipient's only instruction and is recorded before it is sent, so a
+        stopped container with no OpenCode session bound (in the store or the runner's
+        ledger) and its prompt still pending has
+        done nothing on the handoff's behalf, and a fresh one may take its place. Anything
+        else stays an identity change."""
+        return (not info.get("State", {}).get("Running") and not receipt["opencode_session"]
+                and receipt["prompt_state"] == "pending" and not receipt["prompt_input_id"]
+                and self.runner.session(receipt["gate_id"]) is None)
+
     def _existing_worker(self, receipt, workspace, broker_dir):
         inspected = _docker("inspect", receipt["container_name"], check=False)
         if inspected.returncode:
@@ -673,6 +707,9 @@ class LocalHandoff:
         if not isinstance(rows, list) or len(rows) != 1:
             raise HandoffFailure("recipient Docker inspect is ambiguous")
         info = rows[0]
+        if self._replaceable(receipt, info):
+            _docker("rm", "-f", receipt["container_name"])
+            return None
         image_id = _docker("image", "inspect", "--format", "{{.Id}}", self.image).stdout.strip()
         mounts = {mount.get("Destination"): mount for mount in info.get("Mounts", [])}
         for destination, source in (("/workspace", workspace), ("/run/vapula", broker_dir),

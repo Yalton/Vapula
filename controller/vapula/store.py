@@ -672,6 +672,18 @@ class Store(ApprovalsMixin):
             db.execute("UPDATE coordination_handoff_receivers SET opencode_session = ?, endpoint = ? "
                        "WHERE delegation_id = ?", (opencode_session, endpoint, delegation_id))
 
+    def coordination_handoff_receivers_finished(self):
+        """Recipients whose publication passed or failed and whose container is still to go."""
+        return self._rows("SELECT r.* FROM coordination_handoff_receivers r "
+                          "JOIN coordination_handoff_publications p ON p.delegation_id = r.delegation_id "
+                          "WHERE p.stage IN ('passed', 'failed') AND r.retired_at IS NULL "
+                          "ORDER BY r.created_at")
+
+    def coordination_handoff_receiver_retired(self, delegation_id, *, clock):
+        with self._durable_claim_transaction() as db:
+            db.execute("UPDATE coordination_handoff_receivers SET retired_at = ? "
+                       "WHERE delegation_id = ? AND retired_at IS NULL", (clock(), delegation_id))
+
     def coordination_handoff_receiver(self, delegation_id):
         rows = self._rows("SELECT * FROM coordination_handoff_receivers WHERE delegation_id = ?",
                           (delegation_id,))

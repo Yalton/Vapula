@@ -162,3 +162,11 @@ Older uncertain handoffs have no recorded ID: the coordinator adopts a matching
 prompt found in the recipient session, or leaves `RECIPIENT_PROMPT_UNCERTAIN`
 visible for operator inspection. Do not manually resend an uncertain prompt
 without checking that session.
+
+A recipient container that stops before it has an OpenCode session or a
+recorded prompt (it crashed at start, from a broken image say) is removed and
+started again on the next pass; any other change to it still leaves the
+handoff uncertain. Once the publication passes or fails, the coordinator
+removes the recipient container and stops its broker: a delegation publishes
+once, so the recipient has nothing left to do. Its workspace under
+`stateRoot` stays.
