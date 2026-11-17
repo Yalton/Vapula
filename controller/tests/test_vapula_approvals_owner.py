@@ -84,7 +84,13 @@ class OwnerApprovalTests(unittest.TestCase):
                          ("keep", "but softer", 560.0))
         self.assertEqual(self.json("POST", path, {"answer": ""})[0], 200)
         self.assertEqual(self.store.approval_batch(batch["id"])["items"][0]["answer"], "")
-        for bad in ({}, {"answer": 3}, {"answer": "nope"}, {"other": "x"}, {"note": "n" * 4001}, []):
+        self.assertEqual(self.json("POST", path, {"dismissed": True})[0], 200)
+        dismissed = self.json("GET", "/api/inbox")[1]["approvals"]["answered"][0]
+        self.assertEqual((dismissed["dismissed"], dismissed["note"]), (True, ""))
+        self.assertEqual(self.json("POST", path, {"dismissed": False})[0], 200)
+        self.assertFalse(self.store.approval_batch(batch["id"])["items"][0]["dismissed"])
+        for bad in ({}, {"answer": 3}, {"answer": "nope"}, {"other": "x"}, {"note": "n" * 4001}, [],
+                    {"dismissed": "yes"}):
             with self.subTest(bad=bad):
                 self.assertEqual(self.json("POST", path, bad)[0], 400)
         self.assertEqual(self.json("POST", "/api/approvals/items/ai-00/answer", {"answer": "keep"})[0], 404)

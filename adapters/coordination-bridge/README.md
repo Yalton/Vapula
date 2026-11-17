@@ -348,6 +348,14 @@ question takes a free-text note.
   session of the same agent in the same repository can read them too.
 - `mark_acted(item_id, text)` records what the agent did with an answer. The
   owner can change an answer until then.
+- `withdraw_questions(batch_id)` takes a batch back off the owner's page. An
+  agent calls it when the owner answers or settles the questions in chat.
+
+The owner can also dismiss a question on the page instead of answering it; the
+agent sees it as dismissed, with nothing to act on. A batch still unanswered a
+day after it was asked expires and the asking session is mailed that it did;
+answers already given stay readable. Finished batches are deleted a day after
+they finish.
 
 Once the owner has answered every question in a batch, the asking session gets
 one mail from `vapula:owner` saying so, a minute after the owner's last change.
@@ -356,7 +364,7 @@ text from another agent, and the owner's answers are instructions, so they are
 read with `check_answers`. Codex and Claude Code are handed that mail as it
 arrives, as a `<vapula-notice>` from the Vapula server with no reply address, apart
 from peer mail; Antigravity sees it when it next calls `inbox`. OpenCode sessions get
-the same three tools from the plugin in `adapters/opencode-vapula`. The routes are in
+the same four tools from the plugin in `adapters/opencode-vapula`. The routes are in
 `controller/docs/coordination-api.md` under "Owner approvals".
 
 ## Mail delivery

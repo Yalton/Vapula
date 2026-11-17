@@ -145,7 +145,7 @@ class ApprovalStoreTests(unittest.TestCase):
         kept = self.store.approval_add_image("claude", b"b", "", at=0.0)
         self.create([question(images=[kept])])
         self.assertIsNone(self.store.approval_image(loose))
-        self.store.approval_prune_images(86400.0 + 1)
+        self.store.approval_prune(86400.0 + 1)
         with self.assertRaises(ApprovalError):
             self.create([question(images=[loose])], ref="late")
         self.assertEqual(self.store.approval_image(kept), b"b")

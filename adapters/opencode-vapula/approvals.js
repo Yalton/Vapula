@@ -1,6 +1,6 @@
 /**
- * Asking the owner from OpenCode: the ask_owner, check_answers and mark_acted
- * tools, matching adapters/coordination-bridge/mail_mcp.py.
+ * Asking the owner from OpenCode: the ask_owner, check_answers,
+ * withdraw_questions and mark_acted tools, matching adapters/coordination-bridge/mail_mcp.py.
  *
  * Tools run in the server plugin process, which is told the OpenCode session
  * of each call but holds no coordination session. The TUI process registers
@@ -54,21 +54,24 @@ const NOT_REGISTERED = "This OpenCode session is not registered with Vapula yet.
 
 function describeBatch(batch) {
   const items = batch.items ?? []
-  const done = items.filter((item) => item.answer || item.note).length
-  const state = batch.withdrawn ? "withdrawn" : batch.answered ? "all answered"
+  const done = items.filter((item) => item.answer || item.note || item.dismissed).length
+  const state = batch.withdrawn ? "withdrawn"
+    : batch.expired ? `expired with ${done} of ${items.length} answered; ask again if you still need the rest`
+    : batch.answered ? "all answered"
     : `${done} of ${items.length} answered; the owner has not finished, so the rest may still change`
   const lines = [`Batch ${batch.id} (${state}):`]
   items.forEach((item, index) => {
     lines.push(`${index + 1}. [${item.id}] ${item.title}`)
     if (item.answer) lines.push(`   Answer: ${item.answerLabel || item.answer} (key ${item.answer})`)
     if (item.note) lines.push(`   Owner's note: ${item.note}`)
-    if (!item.answer && !item.note) lines.push("   Not answered yet.")
+    if (item.dismissed) lines.push("   The owner dismissed this without answering; nothing to act on.")
+    else if (!item.answer && !item.note) lines.push(batch.expired ? "   Not answered." : "   Not answered yet.")
     if (item.acted !== null && item.acted !== undefined) lines.push(`   You already acted on this: ${item.acted}`)
   })
   return lines.join("\n")
 }
 
-/** The three tool definitions for OpenCode's tool editor. */
+/** The four tool definitions for OpenCode's tool editor. */
 export function approvalTools({ tokens = new SessionTokens(), fetcher = fetch } = {}) {
   async function request(toolContext, path, method = "GET", { body, raw, timeout = 15_000 } = {}) {
     const session = toolContext?.sessionID ? tokens.get(toolContext.sessionID) : undefined
@@ -170,6 +173,15 @@ export function approvalTools({ tokens = new SessionTokens(), fetcher = fetch } 
     return { content: text, metadata: { batches: batches.length } }
   }
 
+  const withdrawQuestions = async (input, toolContext) => {
+    const batchID = input?.batch_id
+    if (typeof batchID !== "string" || !BATCH_ID.test(batchID)) {
+      throw new Error("batch_id must be a batch id from ask_owner (ab-...)")
+    }
+    await request(toolContext, `/approvals/${batchID}/withdraw`, "POST", { body: {} })
+    return { content: `Withdrew batch ${batchID}; it has left the owner's Inbox.`, metadata: { batchId: batchID } }
+  }
+
   const markActed = async (input, toolContext) => {
     const itemID = input?.item_id
     const text = typeof input?.text === "string" ? input.text.trim() : ""
@@ -189,7 +201,9 @@ export function approvalTools({ tokens = new SessionTokens(), fetcher = fetch } 
         + "or need the owner to look at a screenshot. Put every open question in one call. Each "
         + "question should stand alone: the owner reads it away from your terminal, beside "
         + "questions from other sessions. Then carry on with work that does not depend on the "
-        + "answers. You get a message once all are answered; read them with check_answers.",
+        + "answers. You get a message once all are answered; read them with check_answers. Questions "
+        + "still unanswered a day later expire and you get a message saying so. If the owner answers "
+        + "or settles them in chat meanwhile, call withdraw_questions so they leave the Inbox.",
       input: { type: "object", properties: {
         questions: { type: "array", minItems: 1, maxItems: 20, items: { type: "object", properties: {
           title: text("The question in one line, up to 200 characters"),
@@ -218,6 +232,13 @@ export function approvalTools({ tokens = new SessionTokens(), fetcher = fetch } 
       input: { type: "object", properties: { batch_id: text("A batch id from ask_owner, e.g. ab-3f2a...") },
         additionalProperties: false },
       options: { codemode: false }, execute: checkAnswers },
+    { name: "withdraw_questions",
+      description: "Take back a batch queued with ask_owner so it leaves the owner's Inbox. Call it as soon "
+        + "as the owner answers or settles those questions in chat, or they stop mattering. To "
+        + "keep some of them, ask those again with ask_owner.",
+      input: { type: "object", properties: { batch_id: text("A batch id from ask_owner, e.g. ab-3f2a...") },
+        required: ["batch_id"], additionalProperties: false },
+      options: { codemode: false }, execute: withdrawQuestions },
     { name: "mark_acted",
       description: "Say in a few words what you did with one answer. The owner sees it on the page and "
         + "can no longer change that answer. Call it once you have acted, not before.",

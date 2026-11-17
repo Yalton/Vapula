@@ -157,10 +157,11 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
 
     threading.Thread(target=_loop, args=("engine", 5, wake, run_engine, eng._clean), daemon=True).start()
     threading.Thread(target=_loop, args=("poller", 2, None, poll, eng._clean), daemon=True).start()
-    # Tell asking sessions that the owner answered their questions (vap-zm2c). On its own loop so a
-    # failing engine pass cannot hold a notice back; the due time is stored, so a restart loses none.
+    # Tell asking sessions that the owner answered their questions (vap-zm2c), expire questions left
+    # unanswered a day and delete finished ones a day later (vap-lb7i). On its own loop so a failing
+    # engine pass cannot hold a notice back; the due time is stored, so a restart loses none.
     threading.Thread(target=_loop, args=("approvals", 5, None,
-                                         lambda: store.approval_send_notices(time.time()), eng._clean),
+                                         lambda: store.approval_sweep(time.time()), eng._clean),
                      daemon=True).start()
     # Job callbacks on their own loop: a slow receiver never delays the engine.
     deliverer = callbacks.Deliverer(store, cfg, gitea_url=gitea_url)

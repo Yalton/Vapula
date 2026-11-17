@@ -129,6 +129,12 @@ class Coordinator:
                         item["acted"] = body["text"]
                         return 200, {"ok": True}
             return 404, {"error": "not found"}
+        if path.startswith(root + "/") and path.endswith("/withdraw") and method == "POST":
+            batch = self.batches.get(path.split("/")[-2])
+            if batch is None or batch["withdrawn"]:
+                return 404, {"error": "not found"}
+            batch["withdrawn"] = True
+            return 200, {"ok": True}
         if path.startswith(root + "/") and method == "GET":
             batch = self.batches.get(path.rsplit("/", 1)[1])
             return (200, batch) if batch else (404, {"error": "not found"})
@@ -543,6 +549,32 @@ class MailTests(unittest.TestCase):
         self.assertTrue(self.call("check_answers", batch_id="nope")[0])
         self.assertTrue(self.call("check_answers", batch_id="ab-" + "f" * 24)[0])
 
+    def test_expired_and_dismissed_questions_read_plainly(self):
+        self.write_state()
+        _, _, data = self.call("ask_owner", questions=[{"title": "One?"}, {"title": "Two?"}, {"title": "Three?"}])
+        batch = self.coordinator.batches[data["batchId"]]
+        batch["items"][0].update(note="yes")
+        batch["items"][1].update(dismissed=True)
+        batch["expired"] = True
+        text = self.call("check_answers", batch_id=data["batchId"])[1]
+        self.assertIn("expired with 2 of 3 answered; ask again if you still need the rest", text)
+        self.assertIn("2. [", text)
+        self.assertIn("   The owner dismissed this without answering; nothing to act on.", text)
+        self.assertIn("3. [" + data["itemIds"][2] + "] Three?\n   Not answered.", text)
+
+    def test_withdraw_questions(self):
+        self.write_state()
+        _, _, data = self.call("ask_owner", questions=[{"title": "Answered in chat?"}])
+        error, text, got = self.call("withdraw_questions", batch_id=data["batchId"])
+        self.assertFalse(error, text)
+        self.assertIn(f"Withdrew batch {data['batchId']}", text)
+        self.assertEqual(got, {"batchId": data["batchId"]})
+        self.assertTrue(self.coordinator.batches[data["batchId"]]["withdrawn"])
+        self.assertTrue(self.call("withdraw_questions", batch_id=data["batchId"])[0])  # already gone
+        error, text, _ = self.call("withdraw_questions", batch_id="nope")
+        self.assertTrue(error)
+        self.assertIn("batch_id must be", text)
+
     # MCP framing ------------------------------------------------------------
 
     def exchange(self, *messages):
@@ -569,7 +601,7 @@ class MailTests(unittest.TestCase):
         self.assertEqual(init["protocolVersion"], "2025-06-18")
         self.assertEqual(init["serverInfo"]["name"], "vapula-mail")
         self.assertIn("tools", init["capabilities"])
-        self.assertEqual([t["name"] for t in replies[1]["result"]["tools"]], ["list_agents", "send", "inbox", "ack", "ask_owner", "check_answers", "mark_acted"])
+        self.assertEqual([t["name"] for t in replies[1]["result"]["tools"]], ["list_agents", "send", "inbox", "ack", "ask_owner", "check_answers", "withdraw_questions", "mark_acted"])
         self.assertFalse(replies[2]["result"]["isError"])
         self.assertEqual(len(replies[2]["result"]["structuredContent"]["agents"]), 5)
         self.assertEqual(replies[3]["error"]["code"], mail_mcp.INVALID_PARAMS)

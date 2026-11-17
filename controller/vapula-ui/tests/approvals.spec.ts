@@ -5,17 +5,18 @@ const PIXEL = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQ
 
 type Item = { id: string; batch_id: string; title: string; body: string[]; hands: boolean;
   options: { key: string; label: string; rec: boolean }[]; images: { id: string; alt: string }[];
-  answer: string; note: string; answered_at: number | null; acted: string | null };
+  answer: string; note: string; answered_at: number | null; dismissed: boolean; acted: string | null };
 
 const item = (id: string, batch: string, title: string, extra: Partial<Item> = {}): Item => ({
-  id, batch_id: batch, title, body: [], hands: false, images: [], answer: "", note: "", answered_at: null, acted: null,
+  id, batch_id: batch, title, body: [], hands: false, images: [], answer: "", note: "", answered_at: null, dismissed: false, acted: null,
   options: [{ key: "keep", label: "Keep", rec: true }, { key: "tone", label: "Tone down", rec: false }], ...extra });
 
 /** A stand-in for the approval routes with the server's rules: a batch stays open while a question
- * of it is unanswered, and its questions move to the answered list once all are. */
+ * of it is unanswered (a dismissed one counts as answered), and its questions move to the answered
+ * list once all are. */
 async function approvals(page: import("@playwright/test").Page, batches: { id: string; repo: string; session_label: string; items: Item[] }[]) {
-  const posts: { id: string; body: Record<string, string> }[] = [];
-  const done = (i: Item) => !!i.answer || !!i.note;
+  const posts: { id: string; body: Record<string, string | boolean> }[] = [];
+  const done = (i: Item) => !!i.answer || !!i.note || i.dismissed;
   await page.route("**/api/inbox", async (route) => {
     const response = await route.fetch();
     const body = await response.json();
@@ -31,6 +32,8 @@ async function approvals(page: import("@playwright/test").Page, batches: { id: s
     const found = batches.flatMap((b) => b.items).find((i) => i.id === id)!;
     if (found.acted !== null) return route.fulfill({ status: 409, json: { error: "the agent has already acted on this answer" } });
     Object.assign(found, body, { answered_at: 2 });
+    if (body.dismissed) Object.assign(found, { answer: "", note: "" });
+    else if (body.answer || body.note) found.dismissed = false;
     await route.fulfill({ json: { ok: true } });
   });
   await page.route("**/api/approvals/images/*", (route) => route.fulfill({ contentType: "image/png", body: PIXEL }));
@@ -128,4 +131,35 @@ test("a note being typed survives the inbox refreshing", async ({ page }) => {
   await page.clock.fastForward(11_000);
   await refreshed;
   await expect(note).toHaveValue("still thinking");
+});
+
+test("a question settled elsewhere is dismissed, can be undone, and folds away as dismissed", async ({ page }) => {
+  const posts = await approvals(page, [
+    { id: "ab-1", repo: "yalt/Sundering", session_label: "combat-pass", items: [
+      item("ai-1", "ab-1", "Keep the red hit flash?"), item("ai-2", "ab-1", "Rename the boss?")] },
+  ]);
+  const main = await openInbox(page);
+  await expect(main.getByTestId("approvals-summary")).toContainText("Questions left unanswered for a day expire");
+  const flash = main.getByRole("article", { name: "Keep the red hit flash?" });
+  await flash.getByRole("button", { name: "Dismiss", exact: true }).click();
+  expect(posts).toEqual([{ id: "ai-1", body: { dismissed: true } }]);
+  await expect(flash.getByRole("status")).toHaveText("Dismissed. The agent will be told it needs no answer.");
+  await expect(main.getByTestId("approvals-summary")).toContainText("1 question needs an answer");
+  await expect(flash.getByRole("button", { name: "Dismiss", exact: true })).toHaveCount(0);
+  await flash.getByRole("button", { name: "Undo dismiss" }).click();
+  expect(posts[1]).toEqual({ id: "ai-1", body: { dismissed: false } });
+  await expect(main.getByTestId("approvals-summary")).toContainText("2 questions need an answer");
+  // Picking an answer after dismissing also takes the dismissal back.
+  await flash.getByRole("button", { name: "Dismiss", exact: true }).click();
+  await flash.getByRole("button", { name: /Keep/ }).click();
+  await expect(flash.getByRole("status")).toHaveText("Saved");
+  await flash.getByRole("button", { name: "Clear my answer" }).click();
+  await flash.getByRole("button", { name: "Dismiss", exact: true }).click();
+  await main.getByRole("article", { name: "Rename the boss?" }).getByRole("button", { name: "Dismiss", exact: true }).click();
+  await page.reload();
+  await page.getByRole("button", { name: "Inbox", exact: true }).click();
+  const answered = page.getByRole("main", { name: "Approvals" }).getByTestId("approvals-answered");
+  await answered.getByText("Answered (2)").click();
+  await expect(answered).toContainText("Keep the red hit flash? — dismissed");
+  await expect(answered).toContainText("Rename the boss? — dismissed");
 });

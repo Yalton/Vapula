@@ -4,6 +4,12 @@ A session submits a batch of questions. The owner answers each in the Inbox by p
 or writing a note. Once every question in a batch is answered, the asking session is due a notice
 NOTICE_DELAY seconds after the owner's last change, and reads the answers itself; a later change
 makes it due again. Store inherits these methods.
+
+Nothing is kept for long (vap-lb7i). A batch with a question still unanswered EXPIRE_AFTER seconds
+after it was asked expires: it leaves the Inbox and its session is told at once, and the answers the
+owner did give stay readable. The owner may also dismiss a question instead of answering it, which
+counts as answered. A batch that is done (every question answered or dismissed, expired, or
+withdrawn) is deleted with its questions and images RETAIN_AFTER seconds after it was done.
 """
 
 from __future__ import annotations
@@ -26,6 +32,8 @@ MAX_ALT = 300
 NOTICE_DELAY = 60.0
 IMAGE_GRACE = 86400.0
 RECENT_ANSWERED = 20
+EXPIRE_AFTER = 86400.0
+RETAIN_AFTER = 86400.0
 # Sender of the notice mail. A colon cannot occur in a configured principal id, so no agent's
 # credentials can send mail that shows this sender; such mail has no sender session.
 NOTICE_SENDER = "vapula:owner"
@@ -85,7 +93,7 @@ def _item(row, images):
             "body": json.loads(row["body"]), "options": json.loads(row["options"]),
             "hands": bool(row["hands"]), "answer": row["answer"], "note": row["note"],
             "answered_at": row["answered_at"], "acted": row["acted"], "acted_at": row["acted_at"],
-            "images": images.get(row["id"], [])}
+            "dismissed": row["dismissed_at"] is not None, "images": images.get(row["id"], [])}
 
 
 def _batches(db, where, args=()):
@@ -105,8 +113,13 @@ def _batches(db, where, args=()):
     return out
 
 
-_ANSWERED = "(i.answer != '' OR i.note != '')"
+_ANSWERED = "(i.answer != '' OR i.note != '' OR i.dismissed_at IS NOT NULL)"
 _OPEN = f"EXISTS (SELECT 1 FROM approval_items i WHERE i.batch_id = b.id AND NOT {_ANSWERED})"
+_LIVE = "b.withdrawn_at IS NULL AND b.expired_at IS NULL"
+# When a batch was done, over alias b; NULL while the owner still has a question to answer.
+_DONE_AT = (f"CASE WHEN b.withdrawn_at IS NOT NULL THEN b.withdrawn_at WHEN b.expired_at IS NOT NULL "
+            f"THEN b.expired_at WHEN NOT {_OPEN} THEN (SELECT MAX(i.answered_at) FROM approval_items i "
+            "WHERE i.batch_id = b.id) END")
 
 
 class ApprovalsMixin:
@@ -139,7 +152,7 @@ class ApprovalsMixin:
             if old is not None:
                 return "existing", _batches(db, "b.id = ?", (old["id"],))[0]
             waiting = db.execute(f"SELECT COUNT(*) FROM approval_batches b WHERE b.principal_id = ? "
-                                 f"AND b.withdrawn_at IS NULL AND {_OPEN}", (session["principal_id"],)).fetchone()[0]
+                                 f"AND {_LIVE} AND {_OPEN}", (session["principal_id"],)).fetchone()[0]
             if waiting >= MAX_OPEN_BATCHES:
                 raise ApprovalError("too many batches are already waiting on the owner; withdraw some")
             batch_id = f"ab-{secrets.token_hex(12)}"
@@ -168,19 +181,22 @@ class ApprovalsMixin:
         return found[0] if found else None
 
     def approval_batches_for(self, principal_id, repo):
-        """This agent's batches in this repository that it still has to act on."""
+        """This agent's batches in this repository with a question it still has to act on: one not
+        dismissed by the owner and, in an expired batch, one the owner answered."""
         with closing(self._connect()) as db:
             return _batches(db, "b.principal_id = ? AND b.repo = ? AND b.withdrawn_at IS NULL AND EXISTS "
-                                "(SELECT 1 FROM approval_items i WHERE i.batch_id = b.id AND i.acted_at IS NULL)",
+                                "(SELECT 1 FROM approval_items i WHERE i.batch_id = b.id AND i.acted_at IS NULL "
+                                "AND i.dismissed_at IS NULL AND (b.expired_at IS NULL OR "
+                                "i.answer != '' OR i.note != ''))",
                             (principal_id, repo))
 
     def approvals_for_owner(self):
         """{'open': batches with an unanswered question, 'answered': recent answers of the others}."""
         with closing(self._connect()) as db:
-            open_batches = _batches(db, f"b.withdrawn_at IS NULL AND {_OPEN}")
+            open_batches = _batches(db, f"{_LIVE} AND {_OPEN}")
             rows = db.execute(
                 "SELECT i.*, b.repo, b.session_label FROM approval_items i JOIN approval_batches b "
-                f"ON b.id = i.batch_id WHERE b.withdrawn_at IS NULL AND NOT {_OPEN} "
+                f"ON b.id = i.batch_id WHERE {_LIVE} AND NOT {_OPEN} "
                 "ORDER BY i.answered_at DESC, i.id LIMIT ?", (RECENT_ANSWERED,)).fetchall()
             images = {}
             for row in rows:
@@ -190,19 +206,21 @@ class ApprovalsMixin:
                         for row in rows]
         return {"open": open_batches, "answered": answered}
 
-    def approval_answer(self, item_id, *, answer=None, note=None, at):
+    def approval_answer(self, item_id, *, answer=None, note=None, dismissed=None, at):
         """The owner picks an option ('' clears it) and/or sets the note; None leaves a field alone.
+        dismissed True dismisses the question unanswered, clearing both; False takes that back, and
+        giving an answer or a note does too.
 
-        Returns 'ok', 'missing' (unknown or withdrawn), 'acted' (the agent already acted on it) or
-        'invalid' (not one of the options).
+        Returns 'ok', 'missing' (unknown, withdrawn or expired), 'acted' (the agent already acted on
+        it) or 'invalid' (not one of the options).
         """
         if note is not None:
             _text(note, MAX_NOTE, "note")
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT i.*, b.withdrawn_at FROM approval_items i JOIN approval_batches b "
-                             "ON b.id = i.batch_id WHERE i.id = ?", (item_id,)).fetchone()
-            if row is None or row["withdrawn_at"] is not None:
+            row = db.execute("SELECT i.*, b.withdrawn_at, b.expired_at FROM approval_items i JOIN "
+                             "approval_batches b ON b.id = i.batch_id WHERE i.id = ?", (item_id,)).fetchone()
+            if row is None or row["withdrawn_at"] is not None or row["expired_at"] is not None:
                 return "missing"
             if row["acted_at"] is not None:
                 return "acted"
@@ -210,14 +228,21 @@ class ApprovalsMixin:
                 return "invalid"
             answer = row["answer"] if answer is None else answer
             note = row["note"] if note is None else note.strip()
-            db.execute("UPDATE approval_items SET answer = ?, note = ?, answered_at = ? WHERE id = ?",
-                       (answer, note, at if answer or note else None, item_id))
+            gone = row["dismissed_at"] is not None if dismissed is None else dismissed
+            if dismissed:
+                answer, note = "", ""
+            elif answer or note:
+                gone = False
+            db.execute("UPDATE approval_items SET answer = ?, note = ?, answered_at = ?, dismissed_at = ? "
+                       "WHERE id = ?", (answer, note, at if answer or note or gone else None,
+                                        (row["dismissed_at"] or at) if gone else None, item_id))
             # Due only when every question is answered and something differs from what the agent
             # was last told; each change pushes the notice back so one notice covers the sitting.
             due = db.execute(
                 "SELECT NOT EXISTS (SELECT 1 FROM approval_items i WHERE i.batch_id = ? AND NOT "
                 f"{_ANSWERED}) AND EXISTS (SELECT 1 FROM approval_items i WHERE i.batch_id = ? AND "
-                "(i.answer != i.notified_answer OR i.note != i.notified_note))",
+                "(i.answer != i.notified_answer OR i.note != i.notified_note "
+                "OR (i.dismissed_at IS NOT NULL) != i.notified_dismissed))",
                 (row["batch_id"], row["batch_id"])).fetchone()[0]
             db.execute("UPDATE approval_batches SET notify_due_at = ? WHERE id = ?",
                        (at + NOTICE_DELAY if due else None, row["batch_id"]))
@@ -230,8 +255,8 @@ class ApprovalsMixin:
 
     @staticmethod
     def _approval_mark_notified(db, batch_id, at):
-        db.execute("UPDATE approval_items SET notified_answer = answer, notified_note = note "
-                   "WHERE batch_id = ?", (batch_id,))
+        db.execute("UPDATE approval_items SET notified_answer = answer, notified_note = note, "
+                   "notified_dismissed = (dismissed_at IS NOT NULL) WHERE batch_id = ?", (batch_id,))
         db.execute("UPDATE approval_batches SET notify_due_at = NULL, notified_at = ? WHERE id = ?",
                    (at, batch_id))
 
@@ -263,13 +288,7 @@ class ApprovalsMixin:
                                     (batch["principal_id"], batch["instance_id"], at)).fetchone()
                 message_id = None
                 if target is not None:
-                    count = db.execute("SELECT COUNT(*) FROM approval_items WHERE batch_id = ?",
-                                       (batch["id"],)).fetchone()[0]
-                    what = ("changed an answer in" if batch["notified_at"] is not None
-                            else f"answered all {count} questions in" if count > 1 else "answered")
-                    body = (f"The owner {what} your approval batch {batch['id']}. Call the vapula-mail "
-                            f"check_answers tool with batch_id {batch['id']} to read the answers, and "
-                            "mark_acted for each one once you have acted on it.")
+                    body = self._approval_notice(db, batch)
                     message_id, key = f"cm-{secrets.token_hex(12)}", f"s:{target['id']}"
                     # The recipient's current repository, so its inbox shows the mail whatever it is.
                     db.execute("INSERT INTO coordination_mail VALUES (?, '', ?, ?, ?, 'normal', ?, '', ?, ?)",
@@ -280,6 +299,68 @@ class ApprovalsMixin:
                     db.execute("INSERT OR IGNORE INTO coordination_mail_cursors (recipient_key) VALUES (?)", (key,))
                 self._approval_mark_notified(db, batch["id"], at)
                 sent.append((batch["id"], message_id))
+        return sent
+
+    @staticmethod
+    def _approval_notice(db, batch):
+        """The mail that tells the asking session what became of its batch."""
+        items = db.execute("SELECT answer, note, dismissed_at FROM approval_items WHERE batch_id = ?",
+                           (batch["id"],)).fetchall()
+        count = len(items)
+        given = sum(1 for i in items if i["answer"] or i["note"])
+        dismissed = sum(1 for i in items if i["dismissed_at"] is not None)
+        read = (f"Call the vapula-mail check_answers tool with batch_id {batch['id']} to read the answers, "
+                "and mark_acted for each one once you have acted on it.")
+        if batch["expired_at"] is not None:
+            left = count - given - dismissed
+            text = (f"Your approval batch {batch['id']} expired: the owner had not answered "
+                    f"{left} of its {count} questions a day after you asked, so it was taken out of the "
+                    "Inbox. If you still need an answer, ask again with ask_owner.")
+            return f"{text} {read}" if given else text
+        if dismissed == count:
+            return (f"The owner dismissed your approval batch {batch['id']} without answering, most likely "
+                    "because it was settled some other way, such as in your chat. Do not ask it again "
+                    "unless something changed.")
+        what = ("changed an answer in" if batch["notified_at"] is not None
+                else f"answered all {count} questions in" if count > 1 else "answered")
+        return f"The owner {what} your approval batch {batch['id']}. {read}"
+
+    def approval_expire(self, at, *, after=EXPIRE_AFTER):
+        """Take batches still waiting on the owner *after* seconds out of the Inbox; their sessions
+        are due a notice at once. Returns the ids of the batches that expired."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            ids = [row["id"] for row in db.execute(
+                f"SELECT b.id FROM approval_batches b WHERE {_LIVE} AND b.created_at <= ? AND {_OPEN}",
+                (at - after,))]
+            for batch_id in ids:
+                db.execute("UPDATE approval_batches SET expired_at = ?, notify_due_at = ? WHERE id = ?",
+                           (at, at, batch_id))
+        return ids
+
+    def approval_prune(self, at, *, after=RETAIN_AFTER):
+        """Delete batches done over *after* seconds ago, with their questions and images, and images
+        never attached to a question. Returns the ids of the batches deleted."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            # A notice still due is sent first; the next pass deletes the batch.
+            ids = [row["id"] for row in db.execute(
+                f"SELECT b.id FROM approval_batches b WHERE b.notify_due_at IS NULL AND ({_DONE_AT}) <= ?",
+                (at - after,))]
+            for batch_id in ids:
+                db.execute("DELETE FROM approval_images WHERE item_id IN "
+                           "(SELECT id FROM approval_items WHERE batch_id = ?)", (batch_id,))
+                db.execute("DELETE FROM approval_items WHERE batch_id = ?", (batch_id,))
+                db.execute("DELETE FROM approval_batches WHERE id = ?", (batch_id,))
+            db.execute("DELETE FROM approval_images WHERE item_id IS NULL AND created_at < ?",
+                       (at - IMAGE_GRACE,))
+        return ids
+
+    def approval_sweep(self, at):
+        """One pass of the approvals loop: expire, notify, then delete what is done."""
+        self.approval_expire(at)
+        sent = self.approval_send_notices(at)
+        self.approval_prune(at)
         return sent
 
     def approval_acted(self, item_id, principal_id, repo, text, *, at):
@@ -305,7 +386,3 @@ class ApprovalsMixin:
                              (image_id,)).fetchone()
         return bytes(row["png"]) if row else None
 
-    def approval_prune_images(self, at):
-        with closing(self._connect()) as db, db:
-            db.execute("DELETE FROM approval_images WHERE item_id IS NULL AND created_at < ?",
-                       (at - IMAGE_GRACE,))

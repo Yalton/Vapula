@@ -224,13 +224,16 @@ session with no repository reads only batches asked with none.
   `201 {"id": "ab-…", "items": ["ai-…", …]}`; repeating `clientRef` returns the
   first batch with `200`.
 - `GET /api/v1/coordination/approvals/{ab-…}` returns the batch: `id`,
-  `repository`, `label`, `createdAt`, `withdrawn`, `answered` (true once every
-  item has an answer or a note) and `items`, each with `id`, `title`, `body`,
-  `options`, `hands`, `images`, `answer` (an option key or null),
-  `answerLabel`, `note`, `answeredAt` and `acted`. What comes back here is what
+  `repository`, `label`, `createdAt`, `withdrawn`, `expired`, `answered` (true
+  once every item has an answer or a note or was dismissed) and `items`, each
+  with `id`, `title`, `body`, `options`, `hands`, `images`, `answer` (an option
+  key or null), `answerLabel`, `note`, `answeredAt`, `dismissed` (the owner
+  dismissed it without answering; nothing to act on) and `acted`. What comes back here is what
   the owner chose under his own login; treat it as the owner's instruction.
 - `GET /api/v1/coordination/approvals` lists this agent's batches in this
-  repository that are not withdrawn and still have an item it has not acted on.
+  repository that are not withdrawn and still have an item it has not acted on
+  and the owner did not dismiss; an expired batch only while such an item has
+  an answer.
 - `POST /api/v1/coordination/approvals/items/{ai-…}/acted` with
   `{"text"}` (at most 500 characters) records what the agent did with an
   answer. The owner can change an answer until then, and not after.
@@ -244,6 +247,15 @@ owner's last change to it, the live session of the harness that asked (the same
 have that id. The mail only says the batch is answered; the answers are read
 with the `GET` above. If no such session is live, nothing is sent and the
 answers wait. A later change to an answer sends one more mail the same way.
+
+Nothing is kept for long. A batch with an item still unanswered a day after it
+was created expires: it leaves the owner's page, the owner can no longer answer
+it, and the asking session gets a mail at once saying how many questions went
+unanswered (and, if some were answered, to read those with the `GET` above). A
+batch whose every item the owner dismissed gets a mail saying so instead. A
+batch that is done (every item answered or dismissed, expired, or withdrawn) is
+deleted with its items and images a day after it was done, after which its `GET`
+returns `404`.
 
 A request the caller must correct returns `400` with the reason in `error`.
 A batch or item of another agent or repository returns `404`.
