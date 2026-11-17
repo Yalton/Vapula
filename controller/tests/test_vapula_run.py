@@ -898,6 +898,44 @@ class RunTests(ClientCase):
         # --clean rides in the request, so the ticket covers it; the tree is the same one.
         self.assertEqual(runner.requests[1]["run"]["warm"], {**runner.requests[0]["run"]["warm"], "clean": True})
 
+    def test_a_profile_reads_its_own_file_and_keeps_its_own_warm_slot(self):
+        runner = self.fake()
+        runner.script[("POST", "")] = stream(exited(0))
+        self.write(".vapula/run.toml", 'image = "run-dotnet8:local"\nrequires = ["dotnet8"]\n[warm]\npaths = ["obj"]\n')
+        self.write(".vapula/run.smoke.toml", 'image = "run-godot47:local"\nrequires = ["godot47"]\ncpus = 6\n'
+                                             '[warm]\npaths = [".godot"]\n[snapshot]\nexclude = ["*.tmp"]\n')
+        self.write("skip.tmp", "x\n")
+        done = self.run_cli("--profile", "smoke", "--", "tools/pool-smoke", "A")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        sent = runner.requests[0]["run"]
+        self.assertEqual({key: sent[key] for key in ("image", "cpus")}, {"image": "run-godot47:local", "cpus": 6})
+        self.assertEqual(sent["warm"]["paths"], [".godot"])
+        self.assertEqual(sent["warm"]["tree"], cli.tree_identity(str(self.repo), "smoke"))
+        self.assertNotEqual(sent["warm"]["tree"], cli.tree_identity(str(self.repo)))
+        self.assertEqual(runner.router.of("create")[-1]["body"]["requires"], ["godot47"])
+        members, _ = read_tar(runner.requests[0]["body"])
+        self.assertNotIn("skip.tmp", members)
+        # Without --profile the default file still rules.
+        self.assertEqual(self.run_cli("--", "true").returncode, 0)
+        self.assertEqual(runner.requests[1]["run"]["image"], "run-dotnet8:local")
+        self.assertEqual(runner.requests[1]["run"]["warm"]["tree"], cli.tree_identity(str(self.repo)))
+
+    def test_a_profile_without_its_file_or_with_a_bad_name_is_refused_before_anything_is_sent(self):
+        runner = self.fake()
+        self.write(".vapula/run.toml", 'requires = ["python"]\n')
+        done = self.run_cli("--profile", "smoke", "--", "true")
+        self.assertEqual(done.returncode, 78, done.stderr)
+        self.assertIn(".vapula/run.smoke.toml: no such file", done.stderr.decode())
+        for name in ("Smoke", "../x", "a.b", "", "x" * 33):
+            done = self.run_cli("--profile", name, "--", "true")
+            self.assertEqual(done.returncode, 64, (name, done.stderr))
+            self.assertIn("is not a profile name", done.stderr.decode())
+        self.write(".vapula/run.smoke.toml", 'imge = "x"\n')
+        done = self.run_cli("--profile", "smoke", "--", "true")
+        self.assertEqual(done.returncode, 78, done.stderr)
+        self.assertIn(".vapula/run.smoke.toml: unknown key imge", done.stderr.decode())
+        self.assertEqual((runner.router.requests, runner.connections), ([], 0))
+
     def test_the_slot_of_a_tree_is_named_by_where_the_tree_is_and_says_nothing_of_it(self):
         identity = cli.tree_identity(str(self.repo))
         self.assertRegex(identity, r"^[0-9a-f]{32}$")

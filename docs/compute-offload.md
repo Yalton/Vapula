@@ -85,6 +85,7 @@ client reads `VAPULA_RUN_URL`, `VAPULA_RUN_SECRET`, `VAPULA_RUN_HOST`,
 ```
 vapula run [options] -- COMMAND [ARGS...]
 
+  --profile NAME             read .vapula/run.NAME.toml instead of .vapula/run.toml
   --requires LABEL[,LABEL]   host labels needed (overrides the repository file)
   --cpus N                   cores to request (default: from the repository file, else 4)
   --timeout SECONDS          wall-clock cap (default 3600)
@@ -183,6 +184,16 @@ Without the file, `vapula run` needs `--requires` and uses the default
 image. Nothing is copied back unless `outputs` names it. Top-level
 `network` is accepted; unknown keys are refused. `[snapshot] exclude`
 reads like `.gitignore` lines without negation or character classes.
+
+### Profiles
+
+A repository that needs a second kind of run (another image, labels or
+snapshot, such as a game's engine smoke tests beside its unit tests) adds
+`.vapula/run.NAME.toml`, a complete run file with the same keys, and selects
+it with `vapula run --profile NAME`. Nothing is merged from `run.toml`. A
+profile keeps its own warm slot, so its build directories never meet the
+default run's. A missing profile file is refused (78), never run with the
+default file; a name is lower-case letters, digits, `-` and `_` (64 otherwise).
 
 ### Images
 
