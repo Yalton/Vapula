@@ -695,13 +695,18 @@ class Router:
         host = None
         if run["host"]:
             host = self.store.compute_host(run["host"]) if hosts is None else hosts.get(run["host"])
-        return {"id": run["id"], "state": run["state"], "host": run["host"],
-                "data_url": host["data_url"] if host else "", "command": run["command"],
-                "requires": run["labels"], "cores": run["cores"], "pinned_host": run["pinned_host"],
-                "repo": run["repo_hint"], "queued_at": run["queued_at"], "started_at": run["started_at"],
-                "finished_at": run["finished_at"], "exit_status": run["exit_status"],
-                "failure_reason": run["failure_reason"], "stop_requested": run["stop_requested_at"] is not None,
-                "timings": run["timings"]}
+        found = {"id": run["id"], "state": run["state"], "host": run["host"],
+                 "data_url": host["data_url"] if host else "", "command": run["command"],
+                 "requires": run["labels"], "cores": run["cores"], "pinned_host": run["pinned_host"],
+                 "repo": run["repo_hint"], "queued_at": run["queued_at"], "started_at": run["started_at"],
+                 "finished_at": run["finished_at"], "exit_status": run["exit_status"],
+                 "failure_reason": run["failure_reason"], "stop_requested": run["stop_requested_at"] is not None,
+                 "timings": run["timings"]}
+        if run["state"] == "queued":
+            pos = self.store.compute_queue_position(run["id"])
+            if pos is not None:
+                found["queue_position"] = pos
+        return found
 
     def owned(self, client, run_id):
         """The client's own run, or None: another client's run reads as missing."""
@@ -810,8 +815,9 @@ class Router:
             self.store.compute_end_run(run_id, "failed", failure_reason=NO_FIT, clock=self.clock)
             self._wake()
             return 503, {"error": why, "reason": NO_FIT, "run": self.view(self.store.compute_run(run_id))}, {}
+        last_pos = None
         try:
-            host = self._queue(run_id, deadline, connected)
+            host, last_pos = self._queue(run_id, deadline, connected)
         except BaseException:
             self.store.compute_end_run(run_id, "cancelled", clock=self.clock)
             self._wake()
@@ -821,8 +827,10 @@ class Router:
             self._wake()
             if run["state"] == "cancelled":
                 return 409, {"error": "the run was stopped while it was queued", "run": self.view(run)}, {}
-            return (503, {"error": "no host was free within the wait", "reason": NO_HOST, "run": self.view(run)},
-                    {"Retry-After": str(NO_HOST_RETRY_SECONDS)})
+            body = {"error": "no host was free within the wait", "reason": NO_HOST, "run": self.view(run)}
+            if last_pos is not None:
+                body["queue_position"] = last_pos
+            return 503, body, {"Retry-After": str(NO_HOST_RETRY_SECONDS)}
         expires = int(self.clock()) + self.ticket_lifetime
         signed = ticket.sign(self._signable()[host["name"]].ticket_secret, run_id, client.name, expires,
                              ticket.canonical_request(request), repo=repo)
@@ -870,24 +878,25 @@ class Router:
                 "ticket": signed, "ticket_expires": expires}
 
     def _queue(self, run_id, deadline, connected):
-        """Wait until queued *run_id* has a host and start it there: the host's row, or None when
-        the run ended first (no host within the wait, stopped by its client, or the client left)."""
+        """Wait until queued *run_id* has a host and start it there: (host, None), or
+        (None, last_queue_position) when the run ended first."""
         while True:
             with self._lock:
                 self.sweep()
                 run = self.store.compute_run(run_id)
                 if run["state"] != "queued":
-                    return None
+                    return None, None
                 host = self._place(run)
                 if host is not None and self.store.compute_start_run(run_id, host["name"], clock=self.clock):
-                    return host
+                    return host, None
             left = deadline - self.clock()
             if left <= 0:
+                pos = self.store.compute_queue_position(run_id)
                 self.store.compute_end_run(run_id, "failed", failure_reason=NO_HOST, clock=self.clock)
-                return None
+                return None, pos
             if connected is not None and not connected():
                 self.store.compute_end_run(run_id, "cancelled", failure_reason=CLIENT_GONE, clock=self.clock)
-                return None
+                return None, None
             self.pause(min(left, QUEUE_POLL_SECONDS))
 
     def stop(self, client, run_id):

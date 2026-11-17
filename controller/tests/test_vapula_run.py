@@ -1575,7 +1575,7 @@ class LongWaitTests(ClientCase):
         self.assertEqual(len(creates), 9)
         self.assertIn("hourly run limit reached after busy refusals", done.stderr.decode())
 
-    def test_long_wait_sends_continue_with_previous_run_id(self):
+    def test_long_wait_sends_continue_and_shows_queue_position(self):
         runner = self.fake()
         runner.script[("POST", "")] = stream(frame(b"O", b"ran\n"), exited(0))
         asks = []
@@ -1584,7 +1584,7 @@ class LongWaitTests(ClientCase):
             asks.append(1)
             if len(asks) == 1:
                 return answer_json(503, {"error": "no host free", "reason": "no host free",
-                                         "run": {"id": "r-prev1"}})(handler, request)
+                                         "run": {"id": "r-prev1"}, "queue_position": 2})(handler, request)
             return runner.router.answer_create(handler, request)
 
         runner.router.script["create"] = create
@@ -1593,6 +1593,7 @@ class LongWaitTests(ClientCase):
         reqs = runner.router.of("create")
         self.assertIsNone(reqs[0]["body"].get("continue"))
         self.assertEqual(reqs[1]["body"].get("continue"), "r-prev1")
+        self.assertIn("queue position 2", done.stderr.decode())
 
     def test_75_with_the_whole_wait_when_it_runs_out(self):
         runner = self.fake()
