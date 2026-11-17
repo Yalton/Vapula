@@ -38,7 +38,7 @@ def test_a_warm_request_is_read():
 
 
 @pytest.mark.parametrize("change, reason", [
-    ({"paths": []}, "1 to 16"), ({"paths": "obj"}, "1 to 16"), ({"paths": ["p%d" % n for n in range(17)]}, "1 to 16"),
+    ({"paths": []}, "1 to 128"), ({"paths": "obj"}, "1 to 128"), ({"paths": ["p%d" % n for n in range(129)]}, "1 to 128"),
     ({"paths": ["/obj"]}, "plain names"), ({"paths": ["../obj"]}, "inside the tree"),
     ({"paths": ["a/../../obj"]}, "inside the tree"), ({"paths": ["./obj"]}, "inside the tree"),
     ({"paths": ["a//b"]}, "plain names"), ({"paths": ["obj/"]}, "plain names"), ({"paths": [""]}, "plain names"),

@@ -476,42 +476,78 @@ def path_pattern(pattern, floating=False):
 
 
 _WARM_PATH = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
-MAX_WARM_PATHS = 16
+MAX_WARM_PATHS = 128
 
 
 def warm_paths(values):
     """The `[warm] paths` of the repository file as the runner takes them, or ValueError.
 
-    The runner's rule (check in runner/vapula_runner/warm.py), kept identical so that a
-    mistake is found here and not after the snapshot is sent. Unlike `outputs`, a warm path
-    is no pattern: each one is a directory the runner mounts before the command starts, so
-    it has to be known by name. One `/` at the end is allowed and dropped.
+    Concrete paths are checked identically to `warm.check` in runner/vapula_runner/warm.py.
+    A pattern whose last segment is literal (such as `tests/**/obj` or `src/*/bin`) is also
+    accepted here and expanded against the snapshot's directories before sending.
     """
     found = []
     for value in values:
         path = value[:-1] if value.endswith("/") and len(value) > 1 else value
-        if any(char in path for char in "*?["):
-            raise ValueError(f"{_show(value)!r} has wildcards; a warm path names one directory, "
-                             "such as src/Core/obj")
         names = path.split("/")
         if any(name in (".", "..") for name in names):
             raise ValueError(f"{_show(value)!r} must be relative and stay inside the tree")
-        if not _WARM_PATH.fullmatch(path) or len(path) > 255:
-            raise ValueError(f"{_show(value)!r} must be a relative path of plain names "
-                             "(letters, digits, '.', '_' and '-'), at most 255 characters")
-        if len(names) > 16:
-            raise ValueError(f"{_show(value)!r} is too deep")
         if any(name.lower() == ".git" for name in names):
             raise ValueError(f"{_show(value)!r} is inside .git")
+        if len(names) > 16:
+            raise ValueError(f"{_show(value)!r} is too deep")
+        if any(char in names[-1] for char in "*?["):
+            raise ValueError(f"{_show(value)!r} has wildcards in its last segment; the directory "
+                             "name must be literal, such as tests/**/obj")
+        if any(char in path for char in "*?["):
+            if not all(name and re.fullmatch(r"[A-Za-z0-9._*?\[\]-]+", name) for name in names[:-1]) \
+                    or not _WARM_PATH.fullmatch(names[-1]) or len(path) > 255:
+                raise ValueError(f"{_show(value)!r} must be a relative path/pattern of plain names "
+                                 "with a literal directory name, at most 255 characters")
+        else:
+            if not _WARM_PATH.fullmatch(path) or len(path) > 255:
+                raise ValueError(f"{_show(value)!r} must be a relative path of plain names "
+                                 "(letters, digits, '.', '_' and '-'), at most 255 characters")
         found.append(path)
     if len(found) > MAX_WARM_PATHS:
         raise ValueError(f"at most {MAX_WARM_PATHS} paths")
     for path in found:
         if found.count(path) > 1:
             raise ValueError(f"{path!r} is listed twice")
-        if any(path.startswith(other + "/") for other in found):
+        if not any(char in path for char in "*?[") and any(
+                not any(char in other for char in "*?[") and path.startswith(other + "/") for other in found):
             raise ValueError(f"{path!r} lies inside another warm path")
     return found
+
+
+def expand_warm_paths(patterns, entries):
+    """Expand any wildcard `[warm] paths` (e.g. `tests/**/obj`) against *entries*' directories."""
+    if not any(any(char in p for char in "*?[") for p in patterns):
+        return list(patterns)
+    dirs = {""}
+    for _, path, *_ in entries:
+        cur = os.path.dirname(path)
+        while cur and cur not in dirs:
+            dirs.add(cur)
+            cur = os.path.dirname(cur)
+    expanded = []
+    for pattern in patterns:
+        if not any(char in pattern for char in "*?["):
+            expanded.append(pattern)
+            continue
+        parent, leaf = pattern.rsplit("/", 1) if "/" in pattern else ("", pattern)
+        matcher = path_pattern(parent, True) if parent else None
+        for d in sorted(dirs):
+            if (d == "" and parent in ("", "**")) or (d and matcher is not None and matcher.fullmatch(d)):
+                expanded.append(f"{d}/{leaf}" if d else leaf)
+    unique = sorted(set(expanded))
+    if len(unique) > MAX_WARM_PATHS:
+        raise RunError(EX_CONFIG, f"{RUN_FILE}: [warm] paths expanded to {len(unique)} directories "
+                                  f"(at most {MAX_WARM_PATHS})")
+    for path in unique:
+        if any(path.startswith(other + "/") for other in unique):
+            raise RunError(EX_CONFIG, f"{RUN_FILE}: {path!r} lies inside another warm path")
+    return unique
 
 
 def tree_identity(top):
@@ -1732,13 +1768,28 @@ def run(args):
         with tempfile.TemporaryFile(dir=_scratch()) as snapshot:
             entries, left_out = snapshot_entries(top, described["exclude"])
             if "warm" in request:
-                for entry in entries:
-                    inside = [path for path in described["warm"] if (entry[1] + "/").startswith(path + "/")]
-                    if inside:
-                        # Mounted over by the kept directory, the file would be missing from the run.
-                        raise RunError(EX_CONFIG, f"{RUN_FILE}: warm path {inside[0]!r} holds {_show(entry[1])!r}, "
-                                                  "which is part of the snapshot; a warm path is build output: "
-                                                  "ignore it in .gitignore or under [snapshot] exclude")
+                expanded = expand_warm_paths(described["warm"], entries)
+                if not expanded:
+                    request.pop("warm", None)
+                else:
+                    for path in expanded:
+                        if directory.startswith(path + "/"):
+                            raise RunError(EX_USAGE, f"this directory is inside the warm path {path!r} of {RUN_FILE}; "
+                                                     "run from that path itself or from outside it")
+                    request["warm"]["paths"] = expanded
+                    for entry in entries:
+                        inside = [path for path in expanded if (entry[1] + "/").startswith(path + "/")]
+                        if inside:
+                            # Mounted over by the kept directory, the file would be missing from the run.
+                            raise RunError(EX_CONFIG, f"{RUN_FILE}: warm path {inside[0]!r} holds {_show(entry[1])!r}, "
+                                                      "which is part of the snapshot; a warm path is build output: "
+                                                      "ignore it in .gitignore or under [snapshot] exclude")
+                try:
+                    sent = canonical_request(request)
+                except ValueError as error:
+                    raise RunError(EX_USAGE, f"the run request cannot be sent: {error}") from None
+                if len(sent) * 4 > MAX_REQUEST_HEADER * 3:
+                    raise RunError(EX_USAGE, "the command line is too long to send; put it in a script in the tree")
             members, content = write_snapshot(top, entries, directory, snapshot, limit)
             snapshot.flush()
             size = snapshot.tell()

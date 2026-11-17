@@ -882,7 +882,7 @@ is the design; where what is built differs from it, this section says so.
 
 | Key | Meaning |
 |---|---|
-| `paths` | 1 to 16 directories, relative to the snapshot's top: names of `A-Z a-z 0-9 . _ -` joined by `/`, at most 255 characters and 16 levels, never `.`, `..` or `.git`, none inside another. **No wildcards** (the design's example has `tests/**/bin`): each path is a mount point that must exist before the command starts, so it has to be known by name. |
+| `paths` | 1 to 128 directories, relative to the snapshot's top: names of `A-Z a-z 0-9 . _ -` joined by `/`, at most 255 characters and 16 levels, never `.`, `..` or `.git`, none inside another. The runner takes concrete paths only; `vapula run` also accepts wildcard patterns whose last segment is literal (such as `tests/**/obj`) and expands them against the snapshot's directories before sending. |
 | `repo` | Which repository this is, as the client names it (1 to 200 printable characters). |
 | `tree` | Which working tree: 1 to 64 of `A-Z a-z 0-9 . _ -`. `vapula run` sends a hash of the client machine's name and the tree's real path, which tells the runner neither. |
 | `clean` | `true` deletes the tree's slot before the run (`vapula run --clean`). |
