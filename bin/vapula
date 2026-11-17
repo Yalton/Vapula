@@ -643,55 +643,68 @@ def snapshot_entries(top, exclude=()):
 
     The paths are those of `git ls-files -co --exclude-standard`: tracked files
     as they are on disk and untracked files that are not ignored, less the
-    repository file's excludes. Left out without a word: a path that is in the
-    index but no longer on disk. Left out and reported: a submodule or nested
-    repository (git lists it as one entry; its files are not this tree's), a
-    link that points outside the tree (the runner would refuse the whole
-    snapshot for it), and anything that is neither a file nor a link.
+    repository file's excludes. Checked-out submodules (gitlinks whose `.git`
+    is present) are walked the same way, with `[snapshot] exclude` applied to
+    their full path. Left out without a word: a path that is in the index but
+    no longer on disk. Left out and reported: an un-checked-out submodule or an
+    untracked nested repository, a link that points outside the tree (the
+    runner would refuse the whole snapshot for it), and anything that is
+    neither a file nor a link.
     """
-    listed = _git(top, "ls-files", "-co", "--exclude-standard", "-z")
     expressions = [path_pattern(pattern, True) for pattern in exclude]
-    plain = {"": True}      # directory -> whether it is a real directory all the way down
-
-    def inside(directory):
-        """Whether *directory* is reached from the top without passing through a link."""
-        if directory not in plain:
-            try:
-                real = stat.S_ISDIR(os.lstat(os.path.join(top, directory)).st_mode)
-            except OSError:
-                real = False
-            plain[directory] = real and inside(os.path.dirname(directory))
-        return plain[directory]
-
     entries, left_out = [], []
-    for raw in sorted(set(listed.split(b"\0")) - {b""}):
-        path = os.fsdecode(raw)
-        nested = path.endswith("/")     # how -o lists an untracked repository
-        path = path.rstrip("/")
-        if any(expression.fullmatch(path) for expression in expressions):
-            continue
-        if not inside(os.path.dirname(path)):
-            continue                    # its directory is gone, or is now a link: git calls that deleted too
-        try:
-            found = os.lstat(os.path.join(top, path))
-        except OSError:
-            continue                    # in the index, not on disk
-        if nested or stat.S_ISDIR(found.st_mode):
-            left_out.append(f"{_show(path)} (a submodule or nested repository)")
-        elif stat.S_ISLNK(found.st_mode):
-            try:
-                target = os.readlink(os.path.join(top, path))
-            except OSError:
+
+    def walk(repo_dir, prefix):
+        listed = _git(repo_dir, "ls-files", "-co", "--exclude-standard", "-z")
+        plain = {"": True}      # directory -> whether it is a real directory all the way down
+
+        def inside(directory):
+            """Whether *directory* is reached from *repo_dir* without passing through a link."""
+            if directory not in plain:
+                try:
+                    real = stat.S_ISDIR(os.lstat(os.path.join(repo_dir, directory)).st_mode)
+                except OSError:
+                    real = False
+                plain[directory] = real and inside(os.path.dirname(directory))
+            return plain[directory]
+
+        for raw in sorted(set(listed.split(b"\0")) - {b""}):
+            rel = os.fsdecode(raw)
+            nested = rel.endswith("/")     # how -o lists an untracked repository
+            rel = rel.rstrip("/")
+            path = prefix + rel
+            if any(expression.fullmatch(path) for expression in expressions):
                 continue
-            aim = os.path.normpath(os.path.join(os.path.dirname(path), target))
-            if not target or os.path.isabs(target) or aim == ".." or aim.startswith("../"):
-                left_out.append(f"{_show(path)} (a link that points outside the tree)")
+            if not inside(os.path.dirname(rel)):
+                continue                    # its directory is gone, or is now a link: git calls that deleted too
+            disk_path = os.path.join(repo_dir, rel)
+            try:
+                found = os.lstat(disk_path)
+            except OSError:
+                continue                    # in the index, not on disk
+            if nested:
+                left_out.append(f"{_show(path)} (a submodule or nested repository)")
+            elif stat.S_ISDIR(found.st_mode):
+                if os.path.exists(os.path.join(disk_path, ".git")):
+                    walk(disk_path, path + "/")
+                else:
+                    left_out.append(f"{_show(path)} (a submodule or nested repository)")
+            elif stat.S_ISLNK(found.st_mode):
+                try:
+                    target = os.readlink(disk_path)
+                except OSError:
+                    continue
+                aim = os.path.normpath(os.path.join(os.path.dirname(path), target))
+                if not target or os.path.isabs(target) or aim == ".." or aim.startswith("../"):
+                    left_out.append(f"{_show(path)} (a link that points outside the tree)")
+                else:
+                    entries.append(("link", path, found, target))
+            elif stat.S_ISREG(found.st_mode):
+                entries.append(("file", path, found, ""))
             else:
-                entries.append(("link", path, found, target))
-        elif stat.S_ISREG(found.st_mode):
-            entries.append(("file", path, found, ""))
-        else:
-            left_out.append(f"{_show(path)} (not a file or a link)")
+                left_out.append(f"{_show(path)} (not a file or a link)")
+
+    walk(top, "")
     return entries, left_out
 
 
