@@ -59,7 +59,7 @@ class RecipientBrokerTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.handoff = object.__new__(handoff_service.LocalHandoff)
         self.handoff.runner = SimpleNamespace(path=self.root / "ledger.sqlite")
-        self.handoff._brokers = []
+        self.handoff._brokers = {}
         self.addCleanup(self.handoff.close)
 
     def ensure(self, directory):

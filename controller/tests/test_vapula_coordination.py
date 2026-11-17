@@ -1154,6 +1154,91 @@ class DelegationOfferTests(unittest.TestCase):
             "adapters/opencode-vapula", model_config={}, clock=lambda: self.now[0])
         return service, self.store.coordination_delegation(delegation_id), sender
 
+    def inspected(self, *, running):
+        return json.dumps([{"State": {"Running": running}, "Image": "sha256:old", "Mounts": [],
+                            "HostConfig": {"RestartPolicy": {"Name": "no"}}, "Config": {"Env": []}}])
+
+    def test_a_recipient_that_crashed_before_its_task_is_replaced(self):
+        # vap-7hkk: the pilot's recipient crashed at start (broken image) and blocked its handoff.
+        service, row, _ = self.released_prompt(opencode_session="", endpoint="")
+        service.runner.session.return_value = None
+        receipt = self.store.coordination_handoff_receiver(row["id"])
+        calls = []
+
+        def docker(*args, check=True):
+            calls.append(args)
+            return SimpleNamespace(returncode=0, stdout=self.inspected(running=False) if args[0] == "inspect" else "",
+                                   stderr="")
+
+        with patch.object(handoff_service, "_docker", side_effect=docker):
+            self.assertIsNone(service._existing_worker(receipt, Path("/w"), Path("/b")))
+        self.assertIn(("rm", "-f", "fleet-opencode-prompt"), calls)
+
+    def test_a_stopped_recipient_that_may_have_had_its_task_is_not_replaced(self):
+        service, row, _ = self.released_prompt(opencode_session="", endpoint="")
+        cases = {"running": dict(running=True), "session bound in the ledger": dict(ledger="ses_old"),
+                 "prompt recorded": dict(prompt="submitting", input_id="msg_x"),
+                 "session recorded": dict(session="ses_old")}
+        for name, case in cases.items():
+            with self.subTest(name):
+                service.runner.session.return_value = case.get("ledger")
+                with sqlite3.connect(self.store.path) as db:
+                    db.execute("UPDATE coordination_handoff_receivers SET opencode_session = ?, "
+                               "prompt_state = ?, prompt_input_id = ? WHERE delegation_id = ?",
+                               (case.get("session", ""), case.get("prompt", "pending"),
+                                case.get("input_id", ""), row["id"]))
+                receipt = self.store.coordination_handoff_receiver(row["id"])
+                calls = []
+
+                def docker(*args, check=True):
+                    calls.append(args)
+                    out = self.inspected(running=case.get("running", False)) if args[0] == "inspect" else "sha256:new"
+                    return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+                with patch.object(handoff_service, "_docker", side_effect=docker), \
+                        self.assertRaises(handoff_service.HandoffFailure):
+                    service._existing_worker(receipt, Path("/w"), Path("/b"))
+                self.assertFalse([c for c in calls if c[0] == "rm"])
+
+    def test_a_recipient_is_removed_once_its_publication_finishes(self):
+        # vap-pgfn: finished recipients used to run idle for good.
+        service, row, _ = self.released_prompt()
+        for before, after in (("pending", "submitting"), ("submitting", "submitted")):
+            self.assertTrue(self.store.coordination_handoff_prompt_transition(
+                row["id"], before, after, prompt_id=service._prompt_id(row)))
+        self.store.coordination_handoff_publication_request(
+            row["id"], source_branch="integration", starting_sha="a" * 40, clock=lambda: self.now[0])
+        self.assertEqual(self.store.coordination_handoff_receivers_finished(), [])
+        broker = MagicMock()
+        broker.poll.return_value = None
+        service._brokers["recipient-" + row["id"]] = broker
+        self.store.coordination_handoff_publication_stage(
+            row["id"], "requested", "failed", error_code="CI_FAILED", clock=lambda: self.now[0])
+        finished, = self.store.coordination_handoff_receivers_finished()
+        removed = SimpleNamespace(returncode=1, stdout="", stderr="Error: No such container: x")
+        with patch.object(handoff_service, "_docker", return_value=removed) as docker:
+            service._retire_recipient(finished)
+        docker.assert_called_once_with("rm", "-f", "fleet-opencode-prompt", check=False)
+        broker.terminate.assert_called_once()
+        self.assertEqual(self.store.coordination_handoff_receivers_finished(), [])
+        self.assertIsNotNone(self.store.coordination_handoff_receiver(row["id"])["retired_at"])
+
+    def test_a_recipient_docker_cannot_remove_stays_due(self):
+        service, row, _ = self.released_prompt()
+        for before, after in (("pending", "submitting"), ("submitting", "submitted")):
+            self.store.coordination_handoff_prompt_transition(
+                row["id"], before, after, prompt_id=service._prompt_id(row))
+        self.store.coordination_handoff_publication_request(
+            row["id"], source_branch="integration", starting_sha="a" * 40, clock=lambda: self.now[0])
+        self.store.coordination_handoff_publication_stage(
+            row["id"], "requested", "passed", clock=lambda: self.now[0])
+        finished, = self.store.coordination_handoff_receivers_finished()
+        refused = SimpleNamespace(returncode=1, stdout="", stderr="Cannot connect to the Docker daemon")
+        with patch.object(handoff_service, "_docker", return_value=refused), \
+                self.assertRaises(handoff_service.HandoffFailure):
+            service._retire_recipient(finished)
+        self.assertEqual(len(self.store.coordination_handoff_receivers_finished()), 1)
+
     def mark_legacy_submitting(self, delegation_id):
         # Simulate a row written by the pre-ID release before Store migrated it.
         with sqlite3.connect(self.store.path) as db:
