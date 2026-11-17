@@ -967,6 +967,9 @@ class _Router:
         # The one refusal that asking again can mend: Vapula held the request as long as it was
         # asked to, or as long as it holds any, and no host came free.
         error.none_free = status == 503 and answer.get("reason") == "no host free"
+        run = answer.get("run")
+        run_id = run.get("id") if error.none_free and isinstance(run, dict) else None
+        error.run_id = run_id if isinstance(run_id, str) and _RUN_ID.fullmatch(run_id) else ""
         return error
 
     def _refusal(self, status, answer, wait):
@@ -990,7 +993,7 @@ class _Router:
                                             "(HTTP 404): compute offload is off there")
         return RunError(EX_UNREACHABLE, f"Vapula at {self.host} port {self.port} answered HTTP {status}{said}")
 
-    def create(self, request, requires, wait, pin, repo, whole=None):
+    def create(self, request, requires, wait, pin, repo, whole=None, cont=""):
         """POST /runs: ask for a host for *request* (its canonical bytes). The answer's
         (run id, host name, data port host, data port, ticket, ticket's expiry), or RunError.
 
@@ -1005,6 +1008,8 @@ class _Router:
             more["host"] = pin
         if repo:
             more["repo"] = repo
+        if cont:
+            more["continue"] = cont
         body = b'{"request":' + request + b"," + json.dumps(more).encode()[1:]
 
         def waiting():
@@ -1839,6 +1844,7 @@ def run(args):
                     pass
                 said.note(f"still no free host after {time.monotonic() - began:.0f} of {wait:g} seconds{why}")
 
+            continued_run = ""
             while True:
                 tries = 0
                 while True:
@@ -1847,10 +1853,12 @@ def run(args):
                     first = False
                     try:
                         run_id, name, host, port, ticket, expires = router.create(sent, requires, left, args.host,
-                                                                                  repo_hint(top), whole=wait)
+                                                                                  repo_hint(top), whole=wait,
+                                                                                  cont=continued_run)
                         break
                     except RunError as error:
                         if error.none_free:
+                            continued_run = error.run_id or continued_run
                             # Vapula ended that queued run itself. An answer that came before the
                             # span was over is not answered with a new request at once.
                             now = time.monotonic()

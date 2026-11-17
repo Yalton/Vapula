@@ -726,7 +726,7 @@ class Router:
         computed as the runner will compute it, from this client's name as the ticket will carry
         it; any other `warm` gives no key and is the runner's to refuse.
         """
-        body = _object(payload, "body", ("request", "requires", "wait", "host", "repo"), ("request",))
+        body = _object(payload, "body", ("request", "requires", "wait", "host", "repo", "continue"), ("request",))
         request = body["request"]
         if not isinstance(request, dict):
             raise BadInput("request", "request must be a JSON object")
@@ -780,13 +780,20 @@ class Router:
         threads a client can hold. *connected*() says whether the client is still there.
         """
         request, labels, wait, pinned, repo, cores, cpus, memory, key = self.approve(client, payload)
+        cont = _line(payload.get("continue", ""), "continue", 64) if isinstance(payload, dict) else ""
+        queued_at = None
+        if cont:
+            prev = self.owned(client, cont)
+            if prev is not None and prev["state"] == "failed" and prev["failure_reason"] == NO_HOST \
+                    and prev["started_at"] is None:
+                queued_at = prev["queued_at"]
         deadline = self.clock() + wait
         try:
             run_id = self.store.compute_create_run(
                 client.name, request["command"], cores=cores, labels=labels, repo_hint=repo,
                 max_concurrent=client.max_compute_runs, max_per_hour=client.max_compute_runs_per_hour,
                 queue_until=deadline, pinned_host=pinned, cpus=cpus, memory_bytes=memory, warm_key=key,
-                clock=self.clock)
+                queued_at=queued_at, clock=self.clock)
         except ComputeLimit as exc:
             if exc.limit == "attempts":
                 # Not a cap the owner sets: what keeps a client that asks in a loop from filling

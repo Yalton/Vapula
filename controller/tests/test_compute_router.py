@@ -2292,6 +2292,23 @@ class IdleCoreTests(RouterCase):
         picked = compute.choose_host(hosts, free, cores=4, now=self.clock())
         self.assertEqual(picked["name"], "mediahost")
 
+    def test_continue_preserves_original_queued_at_across_wait_spans(self):
+        self.register()
+        self.beat(busy=True)
+        status, first_body = self.submit(wait=1)
+        self.assertEqual(status, 503, first_body)
+        first_id = first_body["run"]["id"]
+        first_queued = first_body["run"]["queued_at"]
+
+        self.clock.at += 10
+        self.beat(busy=True)
+        newer_id = self.store.compute_create_run("ancilla", ["true"], cores=4, clock=self.clock)
+        self.clock.at += 10
+        status, cont_body = self.submit(wait=1, **{"continue": first_id})
+        self.assertEqual(status, 503, cont_body)
+        self.assertEqual(cont_body["run"]["queued_at"], first_queued)
+        self.assertLess(cont_body["run"]["queued_at"], self.store.compute_run(newer_id)["queued_at"])
+
 
 class DocsTests(unittest.TestCase):
     def test_every_route_is_documented_under_the_experimental_heading(self):
