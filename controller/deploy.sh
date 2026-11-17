@@ -612,6 +612,22 @@ if ! ssh "$HOST" "PYTHONPATH=${DEST} python3 -m fleet.pinned_images"; then
   exit 1
 fi
 
+# The strict handoff pilot (VAPULA_HANDOFF_CONFIG in a vapula.service drop-in) runs this
+# release's OpenCode plugin in an image built from strict-image.Dockerfile. Both were
+# once copied and built by hand and went stale (vap-4976); vapula.handoff_refresh brings
+# them up to date before Vapula restarts below. The pilot is optional, so a failure
+# only warns.
+handoff_config="$(ssh "$HOST" "systemctl --user show vapula.service -p Environment --value" 2>/dev/null \
+  | tr ' ' '\n' | sed -n 's/^VAPULA_HANDOFF_CONFIG=//p')"
+if [ -n "$handoff_config" ]; then
+  if ! tar -C "$SRC/../adapters" --exclude node_modules -cf - opencode-vapula \
+      | ssh "$HOST" "tar -C '$remote_stage' -xf - \
+        && PYTHONPATH=${DEST} python3 -m vapula.handoff_refresh '$handoff_config' \
+           '$remote_stage/opencode-vapula' '$remote_stage/opencode-vapula/strict-image.Dockerfile'"; then
+    echo "could not refresh the handoff pilot's plugin and image; it keeps the old ones" >&2
+  fi
+fi
+
 # Web search for OpenCode workers: an HTTP MCP server (search/compose.yml) in
 # front of the SearXNG the install configuration names (FLEET_SEARXNG_URL;
 # none, and search is stopped). --remove-orphans drops the local
