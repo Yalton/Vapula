@@ -26,7 +26,7 @@ does not duplicate the queued input.
 
 ## Asking the owner
 
-Every OpenCode session, strict handoff or not, gets four tools for queueing
+Every interactive OpenCode session gets four tools for queueing
 questions that the owner answers in one sitting on the Vapula Inbox page:
 `ask_owner`, `check_answers`, `withdraw_questions` and `mark_acted`. They take the same arguments and
 give the same replies as the `vapula-mail` tools of the other runtimes; see
@@ -35,6 +35,9 @@ give the same replies as the `vapula-mail` tools of the other runtimes; see
 principal needs the `message` scope. Vapula's notice that a batch is answered
 arrives as queued input like other mail; the answers themselves are read with
 `check_answers`.
+
+Strict handoff sessions do not get these tools. They run headless, so no TUI
+registers them with Vapula, and the question tools would only fail there.
 
 OpenCode loads this plugin in two processes. Tools run in the server
 entrypoint, which is told the OpenCode session of each call; the coordination

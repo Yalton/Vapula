@@ -520,6 +520,12 @@ class MailTests(unittest.TestCase):
         self.assertTrue(error)
         self.assertIn("title must be non-empty", text)
 
+    def test_ask_owner_takes_an_empty_recommended_as_none(self):
+        self.write_state()
+        error, text, data = self.call("ask_owner", questions=[{"title": "Pilot check?", "recommended": ""}])
+        self.assertFalse(error, text)
+        self.assertEqual(self.coordinator.batches[data["batchId"]]["items"][0]["options"], [])
+
     def test_check_answers_and_mark_acted(self):
         self.write_state()
         self.assertEqual(self.call("check_answers")[1], "No questions of yours are waiting on the owner or on you.")
