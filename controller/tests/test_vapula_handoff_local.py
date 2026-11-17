@@ -182,5 +182,26 @@ class DroppedConnectionTests(unittest.TestCase):
                          [("POST", "/api/session")] * 3 + [("GET", "/api/plugin")])
 
 
+
+from test_vapula_agents import LiveSettingsCase  # noqa: E402
+
+
+class ConfigTests(LiveSettingsCase):
+    def test_config_is_read_within_the_fleet_settings_as_the_service_reads_it(self):
+        # An API client whose contacts are fleet agents: plain config.load() refused this (vap-y9ja).
+        raw = json.loads(self.messenger.read_text())
+        raw["api_clients"] = [{"name": "workstation", "token_sha256": "a" * 64, "contacts": ["local"],
+                               "repos": ["o/*"]}]
+        self.messenger.write_text(json.dumps(raw))
+        config_file = Path(self.dir.name) / "handoff.json"
+        config_file.write_text("{}")
+        token = Path(self.dir.name) / "token"
+        token.write_text("unknown-token")
+        args = SimpleNamespace(handoff_config=str(config_file), principal_token_file=str(token),
+                               receiver_principal="nobody")
+        with self.assertRaisesRegex(RuntimeError, "lacks delegation authority"):
+            handoff_local.run(args)
+
+
 if __name__ == "__main__":
     unittest.main()

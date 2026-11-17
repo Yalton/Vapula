@@ -22,7 +22,10 @@ from types import SimpleNamespace
 import httpx
 
 from fleet import beads, project, recovery, server_beads
-from vapula import config, gitea, handoff_opencode, server
+from vapula import gitea, handoff_opencode, server
+# config.json as the service reads it: within the live fleet settings, whose agents API clients
+# name as contacts (vap-y9ja). Plain config.load() refuses such a config.
+from vapula.__main__ import load_config
 from vapula.handoff_runner import HandoffRunner
 from vapula.handoff_service import LocalHandoff
 from vapula.store import Store
@@ -102,7 +105,7 @@ def _broker(runner, gate_id, directory):
 
 def run(args, *, stop_event=None):
     settings = json.loads(Path(args.handoff_config).read_text())
-    cfg = config.load()
+    cfg = load_config()
     principal_token = Path(args.principal_token_file).read_text().strip()
     principal = cfg.coordination.bearer(principal_token)
     recipient = cfg.coordination.principal(args.receiver_principal)
