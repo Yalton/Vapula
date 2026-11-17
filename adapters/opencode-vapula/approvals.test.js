@@ -102,6 +102,26 @@ test("check_answers reads one batch or all, and mark_acted records what was done
   await assert.rejects(tools.mark_acted.execute({ item_id: "ab-0a", text: "x" }, context), /question id/)
 })
 
+test("expired and dismissed questions read plainly, and withdraw_questions takes a batch back", async () => {
+  const batch = { id: "ab-0b", expired: true, answered: false, items: [
+    { id: "ai-01", title: "One?", answer: null, note: "yes", acted: null },
+    { id: "ai-02", title: "Two?", answer: null, note: "", dismissed: true, acted: null },
+    { id: "ai-03", title: "Three?", answer: null, note: "", acted: null }] }
+  const { tokens, calls, tools } = fixture({ "GET /approvals/ab-0b": [200, batch],
+    "POST /approvals/ab-0b/withdraw": [200, { ok: true }] })
+  tokens.set("ses-root", "http://vapula.test", { sessionToken: "vcs-one" })
+  const context = { sessionID: "ses-root" }
+  const read = (await tools.check_answers.execute({ batch_id: "ab-0b" }, context)).content
+  assert.match(read, /Batch ab-0b \(expired with 2 of 3 answered; ask again if you still need the rest\)/)
+  assert.match(read, /\[ai-02\] Two\?\n   The owner dismissed this without answering; nothing to act on\./)
+  assert.match(read, /\[ai-03\] Three\?\n   Not answered\.\n/)
+  const done = await tools.withdraw_questions.execute({ batch_id: "ab-0b" }, context)
+  assert.equal(done.content, "Withdrew batch ab-0b; it has left the owner's Inbox.")
+  assert.deepEqual([calls.at(-1).method, calls.at(-1).path], ["POST", "/approvals/ab-0b/withdraw"])
+  await assert.rejects(tools.withdraw_questions.execute({ batch_id: "ab-0c" }, context), /Vapula refused/)
+  await assert.rejects(tools.withdraw_questions.execute({ batch_id: "nope" }, context), /batch id/)
+})
+
 test("a session Vapula does not know, and a refusal, are reported in plain words", async () => {
   const { tokens, calls, tools } = fixture({ "GET /approvals": [401, { error: "invalid token" }],
     "POST /approvals": [400, { error: "title is required" }] })

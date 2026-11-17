@@ -585,10 +585,13 @@ class App(job_api.JobApiRoutes):
                           "options": item["options"], "hands": item["hands"], "images": item["images"],
                           "answer": item["answer"] or None, "answerLabel": labels.get(item["answer"]),
                           "note": item["note"], "answeredAt": item["answered_at"],
+                          "dismissed": item["dismissed"],
                           "acted": item["acted"] if item["acted_at"] is not None else None})
         return {"id": batch["id"], "repository": batch["repo"] or None, "label": batch["session_label"],
                 "createdAt": batch["created_at"], "withdrawn": batch["withdrawn_at"] is not None,
-                "answered": all(item["answer"] or item["note"] for item in items), "items": items}
+                "expired": batch["expired_at"] is not None,
+                "answered": all(item["answer"] or item["note"] or item["dismissed"] for item in items),
+                "items": items}
 
     def _coord_approvals(self, method, path, session, body, query):
         """Questions this session queues for the owner (vap-zm2c). A batch belongs to its agent and
@@ -2243,7 +2246,7 @@ class App(job_api.JobApiRoutes):
     @staticmethod
     def _approval_item(item):
         return {key: item[key] for key in ("id", "batch_id", "title", "body", "options", "hands", "images",
-                                           "answer", "note", "answered_at")} | {
+                                           "answer", "note", "answered_at", "dismissed")} | {
             "acted": item["acted"] if item["acted_at"] is not None else None}
 
     def _approvals(self):
@@ -2259,13 +2262,16 @@ class App(job_api.JobApiRoutes):
                              for item in view["answered"]]}
 
     def _approval_answer(self, item_id, payload=None, query=None):
-        """The owner picks an option ("" clears it) and/or writes a note; a field left out is kept."""
-        if not isinstance(payload, dict) or not payload or set(payload) - {"answer", "note"} \
-                or not all(isinstance(value, str) for value in payload.values()):
-            return self._json(400, {"error": "answer and note must be text; give at least one"})
+        """The owner picks an option ("" clears it), writes a note, or dismisses the question
+        (dismissed true; false takes it back); a field left out is kept."""
+        if not isinstance(payload, dict) or not payload or set(payload) - {"answer", "note", "dismissed"} \
+                or not all(isinstance(payload[key], str) for key in payload.keys() & {"answer", "note"}) \
+                or not isinstance(payload.get("dismissed", False), bool):
+            return self._json(400, {"error": "answer and note must be text and dismissed true or false; "
+                                             "give at least one"})
         try:
             result = self.store.approval_answer(item_id, answer=payload.get("answer"), note=payload.get("note"),
-                                                at=self.coord_clock())
+                                                dismissed=payload.get("dismissed"), at=self.coord_clock())
         except approvals.ApprovalError as exc:
             return self._json(400, {"error": str(exc)})
         if result == "ok":

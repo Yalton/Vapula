@@ -26,9 +26,9 @@ does not duplicate the queued input.
 
 ## Asking the owner
 
-Every OpenCode session, strict handoff or not, gets three tools for queueing
+Every OpenCode session, strict handoff or not, gets four tools for queueing
 questions that the owner answers in one sitting on the Vapula Inbox page:
-`ask_owner`, `check_answers` and `mark_acted`. They take the same arguments and
+`ask_owner`, `check_answers`, `withdraw_questions` and `mark_acted`. They take the same arguments and
 give the same replies as the `vapula-mail` tools of the other runtimes; see
 "Asking the owner" in the
 [coordination bridge README](../coordination-bridge/README.md). The

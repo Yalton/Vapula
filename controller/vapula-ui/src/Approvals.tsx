@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
-import { api, ApprovalItem, Approvals as ApprovalsData, isAuthLost } from "./api";
+import { api, ApprovalItem, Approvals as ApprovalsData, isAnswered, isAuthLost } from "./api";
 
 type Group = { batch: string; repo: string; label: string; items: ApprovalItem[] };
-const isAnswered = (item: ApprovalItem) => !!item.answer || !!item.note;
+type Change = { answer?: string; note?: string; dismissed?: boolean };
 
 /** Questions agent sessions on the owner's machine queued for him (vap-zm2c), answered here in one
  * sitting: each option is a button that saves at once, and every question takes a note. A question
- * answered during this visit keeps its card, so a note can follow the click; the rest fold away. */
+ * already settled elsewhere, such as in the agent's chat, can be dismissed instead (vap-lb7i). A
+ * question answered during this visit keeps its card, so a note can follow the click; the rest fold
+ * away. */
 export function Approvals({ data, onChanged, onAuthLost }:
   { data: ApprovalsData; onChanged: () => void; onAuthLost: () => void }) {
   // Cards kept open although their batch is done: answered in this visit, or reopened with Change.
@@ -26,7 +28,7 @@ export function Approvals({ data, onChanged, onAuthLost }:
   const folded = data.answered.filter((item) => !pinned.includes(item.id));
   const openCount = data.open.reduce((n, b) => n + b.items.filter((i) => !isAnswered(i)).length, 0);
 
-  const save = (item: ApprovalItem, change: { answer?: string; note?: string }) => {
+  const save = (item: ApprovalItem, change: Change) => {
     setBusy(item.id); setError("");
     setPinned((ids) => ids.includes(item.id) ? ids : [...ids, item.id]);
     return api.answerApproval(item.id, change).then(onChanged)
@@ -40,7 +42,8 @@ export function Approvals({ data, onChanged, onAuthLost }:
         <h1 className="text-xl font-semibold tracking-tight text-white">Approvals</h1>
         <p className="mt-1 text-sm text-slate-400" data-testid="approvals-summary">{openCount === 0
           ? "Every question is answered. The agents are told about a minute after your last change."
-          : `${openCount} ${openCount === 1 ? "question needs" : "questions need"} an answer. Pick one and it is saved straight away.`}</p>
+          : `${openCount} ${openCount === 1 ? "question needs" : "questions need"} an answer. Pick one and it is saved straight away. `
+            + "Questions left unanswered for a day expire, and the agent is told."}</p>
         {error && <p role="alert" className="mt-2 rounded-lg bg-red-400/10 px-3 py-2 text-sm text-red-200">{error}</p>}
       </header>
       {repos.map((repo) => <section key={repo} aria-label={repo || "No project"} className="flex flex-col gap-3">
@@ -60,7 +63,8 @@ export function Approvals({ data, onChanged, onAuthLost }:
           const picked = item.options.find((o) => o.key === item.answer);
           return <li key={item.id} className="flex items-baseline gap-3 py-2 text-sm">
             <span className="min-w-0 flex-1"><span className="font-medium text-slate-100">{item.title}</span>
-              <span className="text-slate-400">{" — "}{[picked?.label, item.note].filter(Boolean).join(" — ")}</span>
+              <span className="text-slate-400">{" — "}{item.dismissed ? "dismissed"
+                : [picked?.label, item.note].filter(Boolean).join(" — ")}</span>
               {item.acted !== null && <span className="block text-xs text-slate-500">{item.session_label} did: {item.acted}</span>}</span>
             {item.acted === null && <button type="button" aria-label={`Change answer: ${item.title}`}
               onClick={() => setPinned((ids) => [...ids, item.id])}
@@ -77,7 +81,7 @@ export function Approvals({ data, onChanged, onAuthLost }:
 }
 
 function Card({ item, busy, save, onZoom }: { item: ApprovalItem; busy: boolean;
-  save: (item: ApprovalItem, change: { answer?: string; note?: string }) => Promise<void>;
+  save: (item: ApprovalItem, change: Change) => Promise<void>;
   onZoom: (image: { src: string; alt: string }) => void }) {
   // The note is the owner's until saved: a poll that brings the stored note must not wipe typing.
   const [note, setNote] = useState(item.note);
@@ -116,7 +120,14 @@ function Card({ item, busy, save, onZoom }: { item: ApprovalItem; busy: boolean;
         className="rounded-lg bg-violet-400 px-3 py-1.5 text-sm font-medium text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-40">Save note</button>
       {item.answer && <button type="button" disabled={locked || busy} onClick={() => save(item, { answer: "" })}
         className="rounded-lg border border-white/12 px-3 py-1.5 text-sm text-slate-200 hover:bg-white/5 disabled:opacity-40">Clear my answer</button>}
-      {isAnswered(item) && !locked && !dirty && <span role="status" className="text-xs text-slate-400">Saved</span>}
+      {!isAnswered(item) && <button type="button" disabled={locked || busy}
+        title="Already settled, for example in the agent's chat: take it off this page and tell the agent"
+        onClick={() => save(item, { dismissed: true })}
+        className="rounded-lg border border-white/12 px-3 py-1.5 text-sm text-slate-200 hover:bg-white/5 disabled:opacity-40">Dismiss</button>}
+      {item.dismissed && <button type="button" disabled={locked || busy} onClick={() => save(item, { dismissed: false })}
+        className="rounded-lg border border-white/12 px-3 py-1.5 text-sm text-slate-200 hover:bg-white/5 disabled:opacity-40">Undo dismiss</button>}
+      {isAnswered(item) && !locked && !dirty && <span role="status" className="text-xs text-slate-400">
+        {item.dismissed ? "Dismissed. The agent will be told it needs no answer." : "Saved"}</span>}
     </div>
     {locked && <p className="text-xs text-slate-400">The agent has acted on this: {item.acted}</p>}
   </article>;

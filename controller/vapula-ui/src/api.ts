@@ -151,14 +151,18 @@ export type GoalIteration = {
 /** A thread waiting on the owner (vap-7al4): why, and the repo bead whose agent asked, if any. */
 export type InboxItem = { thread: Thread; why: string; bead: string | null; updated_at: string };
 /** One question an agent session queued for the owner (vap-zm2c). answer is an option key or "";
- * acted is what the agent did with the answer, which locks it, or null. */
+ * dismissed is true when the owner dismissed it instead of answering (vap-lb7i); acted is what the
+ * agent did with the answer, which locks it, or null. */
 export type ApprovalItem = {
   id: string; batch_id: string; title: string; body: string[]; hands: boolean;
   options: { key: string; label: string; rec: boolean }[]; images: { id: string; alt: string }[];
-  answer: string; note: string; answered_at: number | null; acted: string | null;
+  answer: string; note: string; answered_at: number | null; dismissed: boolean; acted: string | null;
 };
+/** Answered, or dismissed, which counts the same: the owner is done with it. */
+export const isAnswered = (item: ApprovalItem) => !!item.answer || !!item.note || item.dismissed;
 /** open: batches with a question still unanswered, each with all its questions. answered: the most
- * recent questions of the batches that are done. */
+ * recent questions of the batches that are done. A batch left unanswered a day expires and leaves
+ * both; a done one is deleted a day after it was done (vap-lb7i). */
 export type Approvals = {
   open: { id: string; repo: string; session_label: string; created_at: number; items: ApprovalItem[] }[];
   answered: (ApprovalItem & { repo: string; session_label: string })[];
@@ -166,7 +170,7 @@ export type Approvals = {
 export type InboxReply = { items: InboxItem[]; approvals?: Approvals };
 /** What the Inbox badge counts: threads waiting on the owner plus unanswered approval questions. */
 export const inboxCount = (r: InboxReply) => r.items.length
-  + (r.approvals?.open ?? []).reduce((n, b) => n + b.items.filter((i) => !i.answer && !i.note).length, 0);
+  + (r.approvals?.open ?? []).reduce((n, b) => n + b.items.filter((i) => !isAnswered(i)).length, 0);
 export type Thread = {
   id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
@@ -405,8 +409,9 @@ export const api = {
   threads: (contact: string) => call<Thread[]>(`/api/contacts/${contact}/threads`),
   thread: (id: string) => call<Thread>(`/api/threads/${id}`),
   inbox: () => call<InboxReply>("/api/inbox"),
-  // A field left out keeps its stored value; answer "" clears the picked option.
-  answerApproval: (item: string, change: { answer?: string; note?: string }) =>
+  // A field left out keeps its stored value; answer "" clears the picked option; dismissed true
+  // dismisses the question unanswered and false takes that back.
+  answerApproval: (item: string, change: { answer?: string; note?: string; dismissed?: boolean }) =>
     call<{ ok: true }>(`/api/approvals/items/${item}/answer`, { method: "POST", body: JSON.stringify(change) }),
   events: (id: string, after = 0) => call<{ items: CachedEvent[]; next: number }>(`/api/threads/${id}/events?after=${after}`),
   create: (contact: string, repo: string, instruction: string, pastGate: PastGate = "inherit", goal?: GoalInput) =>

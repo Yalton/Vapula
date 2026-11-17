@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, Approvals as ApprovalsData, inboxCount, InboxItem, isAuthLost, Thread } from "./api";
+import { api, Approvals as ApprovalsData, inboxCount, InboxItem, isAnswered, isAuthLost, Thread } from "./api";
 import { Approvals } from "./Approvals";
 import { relativeTime, when } from "./time";
 
@@ -30,7 +30,7 @@ export function Inbox({ selected, onSelect, onCount, onAuthLost, onApprovals, re
     const timer = window.setInterval(load, 10000);
     return () => { active = false; window.clearInterval(timer); };
   }, [refreshKey, version]);
-  const waiting = approvals.open.reduce((n, b) => n + b.items.filter((i) => !i.answer && !i.note).length, 0);
+  const waiting = approvals.open.reduce((n, b) => n + b.items.filter((i) => !isAnswered(i)).length, 0);
   const hasApprovals = approvals.open.length + approvals.answered.length > 0;
   return <section aria-label="Inbox" className="flex h-full min-h-0 flex-col border-r border-white/8 bg-(--surface-panel)">
     <header className="border-b border-white/8 px-5 py-5">

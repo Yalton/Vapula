@@ -162,18 +162,22 @@ CREATE TABLE IF NOT EXISTS coordination_mail_cursors (
 -- Owner approvals (vap-zm2c): questions an agent session queues for the owner, answered in the
 -- Inbox. notify_due_at is when the asking session is next told its batch is answered; notified_*
 -- on an item is what it was last told, so a later change by the owner is noticed.
+-- expired_at (vap-lb7i): when a batch still waiting on the owner a day after it was asked left the
+-- Inbox; dismissed_at on an item: when the owner dismissed it instead of answering. Columns added
+-- after the first release are also listed in MIGRATIONS.
 CREATE TABLE IF NOT EXISTS approval_batches (
   id TEXT PRIMARY KEY, session_id TEXT NOT NULL, instance_id TEXT NOT NULL,
   principal_id TEXT NOT NULL, repo TEXT NOT NULL DEFAULT '', session_label TEXT NOT NULL DEFAULT '',
   client_ref TEXT NOT NULL, created_at REAL NOT NULL, notify_due_at REAL, notified_at REAL,
-  withdrawn_at REAL, UNIQUE (principal_id, client_ref));
+  withdrawn_at REAL, expired_at REAL, UNIQUE (principal_id, client_ref));
 CREATE INDEX IF NOT EXISTS approval_batches_due ON approval_batches (notify_due_at);
 CREATE TABLE IF NOT EXISTS approval_items (
   id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, position INTEGER NOT NULL, title TEXT NOT NULL,
   body TEXT NOT NULL DEFAULT '[]', options TEXT NOT NULL DEFAULT '[]', hands INTEGER NOT NULL DEFAULT 0,
   answer TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', answered_at REAL,
   notified_answer TEXT NOT NULL DEFAULT '', notified_note TEXT NOT NULL DEFAULT '',
-  acted TEXT NOT NULL DEFAULT '', acted_at REAL, UNIQUE (batch_id, position));
+  acted TEXT NOT NULL DEFAULT '', acted_at REAL, dismissed_at REAL,
+  notified_dismissed INTEGER NOT NULL DEFAULT 0, UNIQUE (batch_id, position));
 CREATE TABLE IF NOT EXISTS approval_images (
   id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, item_id TEXT, position INTEGER NOT NULL DEFAULT 0,
   alt TEXT NOT NULL DEFAULT '', png BLOB NOT NULL, created_at REAL NOT NULL);
@@ -297,6 +301,9 @@ MIGRATIONS = {
                  "accepted_at": "TEXT NOT NULL DEFAULT ''", "acceptance_note": "TEXT NOT NULL DEFAULT ''",
                  "client_ref": "TEXT NOT NULL DEFAULT ''"},
     "project_epics": {"wrote_pin": "TEXT"},
+    # Expiry and dismissal of owner questions (vap-lb7i).
+    "approval_batches": {"expired_at": "REAL"},
+    "approval_items": {"dismissed_at": "REAL", "notified_dismissed": "INTEGER NOT NULL DEFAULT 0"},
     # The shared-server Beads database a session says its repository uses (vap-fywr).
     "coordination_sessions": {"beads_database": "TEXT NOT NULL DEFAULT ''"},
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
