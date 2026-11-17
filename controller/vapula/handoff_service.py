@@ -333,7 +333,8 @@ class LocalHandoff:
             stage = "pushed"
         if stage == "pushed":
             self._require_publishable_origin(row, publication)
-            base = git.settings(repo)["integration_branch"]
+            # The branch the sender started from, so the pull request carries only this work.
+            base = publication["source_branch"]
             pull = git.open_pull(repo, head=branch, base=base, origin_only=True,
                                  title=f"Handoff {row['bead_id']}",
                                  body=f"Delegation {delegation_id} for Bead {row['bead_id']}.\n\n{row['reason']}")
@@ -346,7 +347,7 @@ class LocalHandoff:
             pull = git.pull(repo, publication["pr_number"])
             if ((pull.get("head") or {}).get("ref") != branch or
                     (pull.get("head") or {}).get("sha") != publication["commit_sha"] or
-                    (pull.get("base") or {}).get("ref") != git.settings(repo)["integration_branch"] or
+                    (pull.get("base") or {}).get("ref") != publication["source_branch"] or
                     ((pull.get("head") or {}).get("repo") or {}).get("full_name", "").casefold()
                     != repo.casefold() or
                     ((pull.get("base") or {}).get("repo") or {}).get("full_name", "").casefold()
