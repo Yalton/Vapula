@@ -5214,16 +5214,19 @@ class BrokerWiringTests(unittest.TestCase):
             scan.repair_retained_candidate(bead, "token")
         return api, metadata
 
-    def test_budget_exhausted_repair_leaves_one_progress_comment(self):
+    def test_retained_repair_leaves_one_progress_comment(self):
         bead = self._repair_bead("local")
-        bead["metadata"]["recovery_result"] = "worker ended ERROR: budget exhausted"
+        # Verifier output as the scanner keeps it, terminal colours included (MarketingStack #10).
+        bead["metadata"]["recovery_result"] = ("  \x1b[36m<span\x1b[39m\n\n"
+                                               " \x1b[31mFAIL\x1b[39m src/ui.test.ts > `heading`\n  \n")
         api, metadata = self._repair_with_gitea(bead, [[], {"id": 41}])
         posts = [c for c in api.call_args_list if c.args[2:3] == ("POST",)]
         self.assertEqual(len(posts), 1)
         self.assertEqual(posts[0].args[0], "/repos/o/r/issues/9/comments")
         body = posts[0].args[3]["body"]
         self.assertTrue(body.startswith("[fleet-progress:fleet-repair]"))
-        self.assertIn("budget exhausted", body)
+        self.assertIn("(last line: `FAIL src/ui.test.ts > 'heading'`)", body)
+        self.assertNotIn("\x1b", body)
         self.assertIn("repair worker", body)
         metadata.assert_any_call("fleet-repair", progress_comment_id=41)
 

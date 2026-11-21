@@ -9450,10 +9450,20 @@ Report the result. The controller will verify and publish the existing candidate
                                   else metadata.get("attempt_kind")),
               **isolation.metadata(worker, "repair_conversation_id"), publication_state="repair-prepared")
     set_phase(bead, PHASE_RUNNING, publication_state="repair-running")
-    why = failure_excerpt(" ".join((metadata.get("recovery_result") or "verification failed").split()), 300)
-    report_progress(bead, token, f"the last worker's change was kept but did not pass ({why}). "
-                                 f"A repair worker on tier `{logical_tier}` is now fixing it in place; "
-                                 "the controller verifies it again before publishing.")
+    last = check_output_line(metadata.get("recovery_result") or "")
+    report_progress(bead, token, "the last worker's change was kept, but it did not pass the "
+                                 "controller's checks" + (f" (last line: `{last}`)" if last else "")
+                    + f". A repair worker on tier `{logical_tier}` is now fixing it in place; "
+                    "the controller checks it again before publishing.")
+
+
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def check_output_line(text, limit=200):
+    """The last non-blank line of verifier output, without terminal colours or backticks."""
+    lines = [line.strip() for line in ANSI_ESCAPE.sub("", text).splitlines() if line.strip()]
+    return lines[-1].replace("`", "'")[:limit] if lines else ""
 
 
 def prepare_retained_repair(bead, token):
