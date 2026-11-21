@@ -258,6 +258,22 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         self.assertTrue(self.store.upsert_ticket("t-fleet-worker-1", started_at="second", **args))
         self.assertIsNone(self.store.thread("t-fleet-worker-1")["contact"])
 
+    def test_a_contacts_list_brings_the_other_agents_runs_of_its_beads(self):
+        """vap-z0az: MarketingStack #7 ran on local, then frontier; each list shows the whole ticket."""
+        run = dict(repo="o/r", title="Stay share", issue=7, started_at="s", stopped_at="e")
+        self.store.upsert_ticket("t-a", contact_tier="local", contact_id="local", container="a",
+                                 bead="fleet-89zx", attempt="normal", **run)
+        self.store.upsert_ticket("t-b", contact_tier="frontier", contact_id="frontier", container="b",
+                                 bead="fleet-89zx", attempt="review", **run)
+        self.store.upsert_ticket("t-c", contact_tier="frontier", contact_id="frontier", container="c",
+                                 bead="fleet-other", attempt="normal", **run)
+        self.store.upsert_ticket("t-old", contact_tier="frontier", contact_id="frontier", container="d", **run)
+        self.assertEqual({r["id"] for r in self.store.threads_for("local", {"local"}, ticket_siblings=True)},
+                         {"t-a", "t-b"})
+        self.assertEqual({r["id"] for r in self.store.threads_for("local", {"local"})}, {"t-a"})
+        self.assertEqual({r["id"] for r in self.store.threads_for("frontier", set(), ticket_siblings=True)},
+                         {"t-a", "t-b", "t-c", "t-old"})
+
     def test_unknown_ticket_identity_does_not_fall_back_to_tier_contact(self):
         self.store.upsert_ticket("t-unknown", contact_tier="frontier", contact_id="removed-agent",
                                  repo="yalt/lab", title="Fix", issue=3, container="worker-1",

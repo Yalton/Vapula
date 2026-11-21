@@ -1060,16 +1060,23 @@ class Store(ApprovalsMixin):
         return rows[0] if rows else None
 
     def upsert_ticket(self, thread_id, *, contact_tier, repo, title, issue, container,
-                      started_at, stopped_at, contact_id=None):
-        """Mirror one scanner worker; update existing runs when their agent becomes known."""
+                      started_at, stopped_at, contact_id=None, bead="", attempt="", outcome="",
+                      tokens=None):
+        """Mirror one scanner worker; update existing runs when their agent becomes known.
+
+        *bead*, *attempt*, *outcome* and *tokens* describe the run as one stage of its
+        ticket (vap-z0az); outcome and tokens arrive after the run stops, so they update too.
+        """
         state = "finished" if stopped_at else "running"
+        bead, attempt, outcome = bead or "", attempt or "", outcome or ""
         with closing(self._connect()) as db, db:
             # The owner deleted this run; the registry keeps it for days, so it must not come back.
             # A later run in the same container name starts at another time and still shows.
             if db.execute("SELECT 1 FROM deleted_tickets WHERE thread_id = ? AND started_at = ?",
                           (thread_id, started_at)).fetchone():
                 return False
-            current = db.execute("SELECT state, contact, created_at FROM threads WHERE id = ?",
+            current = db.execute("SELECT state, contact, created_at, ticket_bead, ticket_attempt,"
+                                 " ticket_outcome, ticket_tokens FROM threads WHERE id = ?",
                                  (thread_id,)).fetchone()
             contact_id = contact_id if isinstance(contact_id, str) and contact_id else None
             # A same-run registry entry with no identity must not erase a known agent.
@@ -1077,18 +1084,24 @@ class Store(ApprovalsMixin):
             if current and current["created_at"] == started_at and contact_id is None:
                 contact_id = current["contact"] or None
             if (current and current["state"] == state and current["contact"] == contact_id
-                    and current["created_at"] == started_at):
+                    and current["created_at"] == started_at
+                    and (current["ticket_bead"], current["ticket_attempt"], current["ticket_outcome"],
+                         current["ticket_tokens"]) == (bead, attempt, outcome, tokens)):
                 return False
             v = self._bump(db)
             db.execute("INSERT INTO threads (id, kind, contact, tier, repo, title, issue, container, state,"
-                       " created_at, updated_at, version) VALUES (?, 'ticket', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                       " ticket_bead, ticket_attempt, ticket_outcome, ticket_tokens,"
+                       " created_at, updated_at, version)"
+                       " VALUES (?, 'ticket', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                        # A container name can run again; created_at is the current run's start,
                        # which is what a deleted run's tombstone records.
                        " ON CONFLICT(id) DO UPDATE SET contact = excluded.contact, state = excluded.state,"
-                       " created_at = excluded.created_at,"
+                       " created_at = excluded.created_at, ticket_bead = excluded.ticket_bead,"
+                       " ticket_attempt = excluded.ticket_attempt, ticket_outcome = excluded.ticket_outcome,"
+                       " ticket_tokens = excluded.ticket_tokens,"
                        " updated_at = excluded.updated_at, version = excluded.version",
                        (thread_id, contact_id, contact_tier, repo, title, issue, container, state,
-                        started_at, stopped_at or started_at, v))
+                        bead, attempt, outcome, tokens, started_at, stopped_at or started_at, v))
         return True
 
     def thread(self, thread_id):
@@ -1516,13 +1529,23 @@ class Store(ApprovalsMixin):
                           " ORDER BY updated_at DESC, version DESC LIMIT 1", (repo, issue))
         return rows[0] if rows else None
 
-    def threads_for(self, contact_id, ticket_tiers):
+    def threads_for(self, contact_id, ticket_tiers, *, ticket_siblings=False):
+        """The contact's chats and ticket runs, newest first.
+
+        With *ticket_siblings*, every run of a fleet bead the contact worked on comes too,
+        whichever agent ran it, so its list can show the whole ticket (vap-z0az).
+        """
         tiers = sorted(ticket_tiers)
         marks = ",".join("?" for _ in tiers) or "NULL"
+        own = (f"(kind = 'ticket' AND (contact = ? OR"
+               f" ((contact IS NULL OR contact = '') AND tier IN ({marks}))))")
+        siblings = (f" OR (kind = 'ticket' AND ticket_bead != '' AND ticket_bead IN"
+                    f" (SELECT ticket_bead FROM threads WHERE ticket_bead != '' AND {own}))"
+                    if ticket_siblings else "")
+        params = (contact_id, contact_id, *tiers, *((contact_id, *tiers) if ticket_siblings else ()))
         return self._rows(f"SELECT * FROM threads WHERE (kind = 'direct' AND contact = ?)"
-                          f" OR (kind = 'ticket' AND (contact = ? OR"
-                          f" ((contact IS NULL OR contact = '') AND tier IN ({marks}))))"
-                          f" ORDER BY updated_at DESC, version DESC", (contact_id, contact_id, *tiers))
+                          f" OR {own}{siblings}"
+                          f" ORDER BY updated_at DESC, version DESC", params)
 
     def open_direct(self):
         return self._rows("SELECT * FROM threads WHERE kind = 'direct' AND state NOT IN"

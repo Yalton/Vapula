@@ -216,6 +216,17 @@ once is a different question, answered below.
 
 ## Publication review
 
+Each worker a ticket runs is mirrored into Vapula as its own read-only thread
+(`t-<container>`), labelled with the fleet bead it worked and its stage: the
+view registry's `attempt` (`normal` for the build, `repair` after failed
+controller checks, `review`, `review-repair`, `ci`, `merge-conflict`,
+`journey-walk`), how it ended (the worker's status, broker refusals, the
+controller's failed verdict) and the broker tokens it was charged. A contact's
+thread list brings every run of each bead that contact worked, whichever agent
+ran it, and shows them as one ticket: the newest run's state, the run count and
+total tokens, with the stages listed oldest first, each opening its own run
+(vap-z0az). Runs recorded before stages were kept have no bead and show alone.
+
 Ticket and direct candidates receive a fresh-context review after the
 controller verifies their exact commit and before it pushes or opens a PR.
 This is enabled by default; a repository may set `"publication_review": false`

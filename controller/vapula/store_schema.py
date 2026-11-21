@@ -307,6 +307,11 @@ MIGRATIONS = {
     # The shared-server Beads database a session says its repository uses (vap-fywr).
     "coordination_sessions": {"beads_database": "TEXT NOT NULL DEFAULT ''"},
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
+                # Ticket runs (vap-z0az): the fleet bead a run belongs to, its stage (the scanner's
+                # view attempt: normal, repair, review, review-repair, ci, ...), how it ended, and
+                # the broker tokens it was charged (NULL when not metered or not yet known).
+                "ticket_bead": "TEXT NOT NULL DEFAULT ''", "ticket_attempt": "TEXT NOT NULL DEFAULT ''",
+                "ticket_outcome": "TEXT NOT NULL DEFAULT ''", "ticket_tokens": "INTEGER",
                 "bead_seq": "INTEGER NOT NULL DEFAULT 0",
                 # Job API: which client asked, its own reference, where to report back.
                 "api_client": "TEXT NOT NULL DEFAULT ''", "client_ref": "TEXT NOT NULL DEFAULT ''",
