@@ -52,6 +52,33 @@ class TicketTests(unittest.TestCase):
             tickets.sync(self.store)
         self.assertEqual(self.store.thread("t-fleet-worker-1")["title"], "vap-1 Review: Fix it")
 
+    def test_sync_records_each_run_as_a_stage_of_its_bead(self):
+        """vap-z0az: the ticket list groups runs by bead and labels each with its stage."""
+        running = dict(ENTRY, bead="fleet-89zx", attempt="repair")
+        with patch("fleet.view_registry.load", return_value={"fleet-worker-1": running}):
+            tickets.sync(self.store)
+        row = self.store.thread("t-fleet-worker-1")
+        self.assertEqual((row["ticket_bead"], row["ticket_attempt"], row["ticket_outcome"], row["ticket_tokens"]),
+                         ("fleet-89zx", "repair", "", None))
+        # Outcome and usage arrive when the run stops, after the row already exists.
+        stopped = dict(running, stopped_at="2026-10-02T01:00:00+00:00", terminal_status="ERROR",
+                       broker_usage={"input_tokens": 2_763_206, "output_tokens": 15_021, "denied": 11})
+        with patch("fleet.view_registry.load", return_value={"fleet-worker-1": stopped}):
+            tickets.sync(self.store)
+        row = self.store.thread("t-fleet-worker-1")
+        self.assertEqual(row["state"], "finished")
+        self.assertEqual(row["ticket_outcome"], "error; broker refused 11 requests")
+        self.assertEqual(row["ticket_tokens"], 2_778_227)
+
+    def test_a_failed_verdict_is_part_of_the_outcome(self):
+        entry = dict(ENTRY, bead="fleet-89zx", attempt="normal", stopped_at="2026-10-02T01:00:00+00:00",
+                     terminal_status="FINISHED", result_failed=True,
+                     result="Candidate needs repair: Traceback (most recent call last):")
+        self.assertEqual(tickets.run_outcome(entry), "finished; Candidate needs repair")
+        self.assertIsNone(tickets.run_tokens(entry))
+        self.assertEqual(tickets.run_outcome(dict(entry, stopped_at=None)), "")
+        self.assertIsNone(tickets.run_tokens(dict(entry, broker_usage={"input_tokens": True, "output_tokens": 1})))
+
     def test_sync_backfills_finished_ticket_agent_without_losing_events(self):
         entry = dict(ENTRY, stopped_at="2026-10-02T01:00:00+00:00", agent_id="codex")
         self.store.upsert_ticket("t-fleet-worker-1", contact_tier="frontier", repo="o/r",

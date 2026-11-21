@@ -208,6 +208,10 @@ export type Thread = {
   epic_mode?: boolean; standing_team_id?: string; epics?: Epic[]; team_context?: TeamContext[]; final_approved?: boolean;
   /** The team jobs list only: how many of the job's pieces there are and how many have merged. */
   pieces_total?: number; pieces_merged?: number;
+  /** Ticket runs (vap-z0az): the fleet bead the run belongs to ("" for runs recorded before), its stage
+   * (normal, repair, review, review-repair, ci, merge-conflict, journey-walk), how it ended, and the
+   * broker tokens it was charged (null when not metered). */
+  ticket_bead?: string; ticket_attempt?: string; ticket_outcome?: string; ticket_tokens?: number | null;
 };
 export type Team = { lead: string; builders: string[]; piece_reviewer: string; final_reviewer: string; max_parallel: number };
 export type TeamAttempt = { role: "lead" | "builder" | "piece-review" | "final-review"; piece_id: string;

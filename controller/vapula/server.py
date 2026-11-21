@@ -37,7 +37,8 @@ from vapula.store import TEAM_FINISHED, JobLimit, ProjectEpicTaken, Store
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
-                 "created_at", "updated_at", "epic_mode", "standing_team_id", "resume_at", "released_branch")
+                 "created_at", "updated_at", "epic_mode", "standing_team_id", "resume_at", "released_branch",
+                 "ticket_bead", "ticket_attempt", "ticket_outcome", "ticket_tokens")
 COOKIE = "fm_session"
 DRAIN_TIMEOUT = 2  # seconds a refused request may take to hand over its unread body
 MAX_BODY = 65536
@@ -1411,7 +1412,7 @@ class App(job_api.JobApiRoutes):
         contact = self.cfg.contact(contact_id)
         if contact is None:
             return self._json(404, {"error": "no such contact"})
-        rows = self.store.threads_for(contact_id, tickets.ticket_tiers(contact))
+        rows = self.store.threads_for(contact_id, tickets.ticket_tiers(contact), ticket_siblings=True)
         return self._json(200, [{**public_thread(r), "beads": [
             {key: bead[key] for key in ("seq", "title", "state", "note")}
             for bead in self.store.plan(r["id"], r.get("followups", 0))

@@ -1386,6 +1386,24 @@ class ProjectsApiTests(unittest.TestCase):
                 status, body = self.json("GET", f"/api/projects/repo{query}")
                 self.assertEqual((status, body["field"]), (400, "repo"))
 
+    def test_a_contacts_list_carries_each_runs_stage_and_its_beads_other_runs(self):
+        """vap-z0az: the list can show one ticket per bead, with each run's stage."""
+        run = dict(repo="o/r", title="Stay share", issue=7, stopped_at="2026-11-20T23:24:33Z")
+        self.store.upsert_ticket("t-build", contact_tier="local", contact_id="local", container="b",
+                                 started_at="2026-11-20T22:18:42Z", bead="fleet-89zx", attempt="normal",
+                                 outcome="error; Candidate needs repair", **run)
+        self.store.upsert_ticket("t-review", contact_tier="frontier", contact_id="frontier", container="r",
+                                 started_at="2026-11-20T23:58:53Z", bead="fleet-89zx", attempt="review",
+                                 outcome="finished", tokens=156_230, **run)
+        status, body = self.json("GET", "/api/contacts/local/threads")
+        self.assertEqual(status, 200)
+        runs = {t["id"]: t for t in body if t["kind"] == "ticket"}
+        self.assertEqual(set(runs), {"t-build", "t-review"})
+        self.assertEqual({k: runs["t-review"][k] for k in ("ticket_bead", "ticket_attempt", "ticket_outcome",
+                                                          "ticket_tokens", "contact")},
+                         {"ticket_bead": "fleet-89zx", "ticket_attempt": "review", "ticket_outcome": "finished",
+                          "ticket_tokens": 156_230, "contact": "frontier"})
+
     def test_view_of_an_enrolled_repository(self):
         self.engine.git.settings.return_value = {"beads": {"database": "watch"}}
         self.store.upsert_ticket("t-fleet-1", contact_tier="local", repo="o/r", title="w-1.1 Lexer", issue=None,

@@ -8852,7 +8852,9 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
                                 writable=(review.PIECE_FILE,) if kind == "review" else (),
                                 view={"repo": metadata["repo"], "issue": metadata.get("issue"),
                                       "title": metadata.get("issue_title", ""), "bead": bead["id"],
-                                      "source_bead": source_bead_id(metadata), "attempt": kind})
+                                      "source_bead": source_bead_id(metadata),
+                                      # A review repair is its own stage in the ticket list (vap-z0az).
+                                      "attempt": "review" if kind == "review" else "review-repair"})
     except Exception as exc:
         print(f"  {work_name(metadata)}: {kind} launch deferred ({one_line(exc, token)})", file=sys.stderr)
         beads.set_metadata(bead["id"], review_wait=f"launch failed; retried next scan ({one_line(exc, token)[:200]})")

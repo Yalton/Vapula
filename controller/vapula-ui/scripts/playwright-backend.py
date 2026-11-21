@@ -352,6 +352,17 @@ store.set_state(mixed, "needs-you", "seeded: mixed dense dependencies")
 store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")
+# One fleet bead run four times across two agents (vap-z0az): the list shows one ticket with stages.
+for n, (tid, contact, tier, attempt, outcome, spent) in enumerate((
+        ("t-stage-build", "local", "local", "normal", "finished; Candidate needs repair", None),
+        ("t-stage-repair", "frontier", "frontier", "repair", "finished", 1_082_000),
+        ("t-stage-review", "frontier", "frontier", "review", "finished", 156_000),
+        ("t-stage-review-repair", "frontier", "frontier", "review-repair",
+         "error; broker refused 11 requests", 2_778_000))):
+    store.upsert_ticket(tid, contact_tier=tier, contact_id=contact, repo="yalt/agent-integration-lab",
+                        title="Staged ticket", issue=21, container=f"fleet-worker-{tid}",
+                        started_at=f"2026-10-01T0{n}:00:00Z", stopped_at=f"2026-10-01T0{n}:30:00Z",
+                        bead="fleet-stage", attempt=attempt, outcome=outcome, tokens=spent)
 # Deleted by its own spec, so it must not be one another spec opens.
 store.upsert_ticket("t-deletable", contact_tier="local", repo="yalt/agent-integration-lab",
                     title="Deletable finished ticket", issue=11, container="fleet-worker-deletable",

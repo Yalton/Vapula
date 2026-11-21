@@ -11951,6 +11951,26 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                     launch.assert_not_called()
                     update.assert_called_once_with("review-gate", review_wait=f"waiting for {tier} review usage")
 
+    def test_review_and_review_repair_record_their_own_ticket_stage(self):
+        """vap-z0az: the ticket list tells a review repair from a repair after failed checks."""
+        bead = {"id": "staged", "status": "in_progress", "labels": [],
+                "metadata": {"repo": "o/r", "issue": 7, "review_tier": "codex",
+                             "review_workspace": "/retained/candidate", "review_commit": "exact-head",
+                             "review_branch": "fix/issue-7", "review_round": 1}}
+        worker = scan.isolation.Worker("w", "http://e", "k", "c", scan.isolation.OPENCODE)
+        for kind, attempt in (("review", "review"), ("repair", "review-repair")):
+            with self.subTest(kind=kind), patch.object(scan, "FLEET_SETTINGS", None), \
+                    patch.object(scan, "parked_turn_taken", return_value=False), \
+                    patch.object(scan.usage, "available", return_value=True), \
+                    patch.object(scan, "wait_for_ticket_agent", return_value=False), \
+                    patch.object(scan, "_head", return_value="exact-head"), \
+                    patch.object(scan.recovery, "prepare"), \
+                    patch.object(scan, "project_settings", return_value={}), \
+                    patch.object(scan, "set_phase"), patch.object(scan.beads, "set_metadata"), \
+                    patch.object(scan, "start_isolated", return_value=worker) as launch:
+                self.assertEqual(scan._start_publication_worker(bead, "token", kind, "prompt", 1, {}), 1)
+            self.assertEqual(launch.call_args.kwargs["view"]["attempt"], attempt)
+
     def test_fresh_candidate_discards_stale_review_repair_resume_workspace(self):
         metadata = {"repo": "o/r", "review_enabled": "yes", "reviewed_commit": "old-head",
                     "review_commit": "old-head", "review_repair_used": "no",

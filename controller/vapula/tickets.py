@@ -39,7 +39,10 @@ def sync(store, gitea_token=""):
             store.upsert_ticket(thread_id, contact_tier=entry["tier"], contact_id=entry.get("agent_id"), repo=entry["repo"],
                                 title=title, issue=entry.get("issue"),
                                 container=entry["container"], started_at=entry["started_at"],
-                                stopped_at=entry.get("stopped_at"))
+                                stopped_at=entry.get("stopped_at"),
+                                bead=entry.get("bead") if isinstance(entry.get("bead"), str) else "",
+                                attempt=entry.get("attempt") if isinstance(entry.get("attempt"), str) else "",
+                                outcome=run_outcome(entry), tokens=run_tokens(entry))
             prompt_id = f"prompt-{entry['container']}"
             # Checked on every sync, not only when the ticket changed, so a
             # failed write is retried; the fixed id keeps it to one event.
@@ -67,6 +70,32 @@ def sync(store, gitea_token=""):
                                                      entry["key"], entry["conversation"],
                                                      entry.get("runtime") or isolation.LEGACY), 0))
     return live
+
+
+def run_outcome(entry):
+    """How a stopped run ended, in a few words: its worker's status, then the controller's
+    verdict when that failed ("" while it runs or when nothing was recorded)."""
+    if not entry.get("stopped_at"):
+        return ""
+    status = entry.get("terminal_status") if isinstance(entry.get("terminal_status"), str) else ""
+    usage = entry.get("broker_usage") if isinstance(entry.get("broker_usage"), dict) else {}
+    parts = [status.lower()] if status else []
+    if status == "ERROR" and isinstance(usage.get("denied"), int) and usage["denied"] > 0:
+        parts.append(f"broker refused {usage['denied']} request{'s' if usage['denied'] != 1 else ''}")
+    if entry.get("result_failed") and isinstance(entry.get("result"), str) and entry["result"]:
+        parts.append(entry["result"].split(":", 1)[0][:80])
+    return "; ".join(parts)
+
+
+def run_tokens(entry):
+    """Broker-charged input plus output tokens; None when the run was not metered."""
+    usage = entry.get("broker_usage")
+    if not isinstance(usage, dict):
+        return None
+    counts = [usage.get("input_tokens"), usage.get("output_tokens")]
+    if not all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in counts):
+        return None
+    return sum(counts)
 
 
 def settle_if_dead(store, thread_id, worker, error):
