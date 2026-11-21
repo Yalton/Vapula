@@ -175,6 +175,15 @@ EX_CONFIG = 78          # client.env or .vapula/run.toml is unusable
 EX_TIMEOUT = 124        # ... and timeout(1)'s
 
 RUN_FILE = ".vapula/run.toml"
+# A named profile (`vapula run --profile NAME`) is a whole run file of its own beside it,
+# .vapula/run.NAME.toml, with the same keys: a repository may need another image, labels and
+# snapshot for one kind of run (a game's smoke tests) without changing its default run.
+_PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+
+
+def run_file_name(profile=None):
+    """The repository file a run reads: run.toml, or run.NAME.toml for a profile."""
+    return RUN_FILE if not profile else f".vapula/run.{profile}.toml"
 DEFAULT_CPUS = 4                    # the spec's; Vapula counts a run's cores, so the request always says
 MAX_ROUTER_WAIT = 600               # seconds; the longest Vapula holds a request that waits for a host
 MAX_WAIT = 14400                    # seconds; the longest --wait: a longer wait than one request asks again
@@ -550,29 +559,38 @@ def expand_warm_paths(patterns, entries):
     return unique
 
 
-def tree_identity(top):
+def tree_identity(top, profile=None):
     """A name for this working tree that its warm slot is kept under: the same for every run
-    from this directory on this machine, and it says nothing of either to the runner."""
+    from this directory on this machine, and it says nothing of either to the runner. A profile
+    keeps a slot of its own: its warm paths and image are its own, and must not meet the
+    default run's."""
     where = socket.gethostname() + "\0" + os.path.realpath(top)
+    if profile:
+        where += "\0profile\0" + profile
     return hashlib.sha256(where.encode("utf-8", "surrogateescape")).hexdigest()[:32]
 
 
-def load_run_file(top):
+def load_run_file(top, profile=None):
     """The repository file as a dict with every key present, or None when the tree has none.
 
     Keys: image, requires, cpus, timeout, network, cache, warm, exclude,
     outputs. Unknown keys are refused, as the runner refuses them in a
-    request: a misspelt `exclude` should not pass in silence.
+    request: a misspelt `exclude` should not pass in silence. With a profile
+    the file is .vapula/run.PROFILE.toml, and a tree without it is refused
+    (78), never run with the default file's settings.
     """
-    path = os.path.join(top, *RUN_FILE.split("/"))
+    name = run_file_name(profile)
+    path = os.path.join(top, *name.split("/"))
 
     def bad(message):
-        return RunError(EX_CONFIG, f"{RUN_FILE}: {message}")
+        return RunError(EX_CONFIG, f"{name}: {message}")
 
     try:
         with open(path, "rb") as handle:
             raw = parse_toml(handle.read().decode("utf-8"))
     except FileNotFoundError:
+        if profile:
+            raise bad(f"no such file: --profile {profile} reads it") from None
         return None
     except OSError as error:
         raise bad(f"cannot be read: {error.strerror}") from None
@@ -1654,10 +1672,10 @@ def _detached_action(args):
             return 0
         # --fetch ID
         top, _ = working_tree()
-        described = load_run_file(top)
+        described = load_run_file(top, args.profile)
         patterns = described.get("outputs", []) if described else []
         if not patterns:
-            raise RunError(EX_USAGE, f"this tree has no outputs in {RUN_FILE}")
+            raise RunError(EX_USAGE, f"this tree has no outputs in {run_file_name(args.profile)}")
         limit = DEFAULT_MAX_SNAPSHOT
         wanted = client_setting("VAPULA_RUN_MAX_SNAPSHOT")
         if wanted:
@@ -1683,7 +1701,10 @@ def run(args):
     if not command or not command[0]:
         _run_usage("a command is needed after --")
     top, directory = working_tree()
-    repository = load_run_file(top)
+    if args.profile is not None and not _PROFILE.fullmatch(args.profile):
+        raise RunError(EX_USAGE, f"--profile {_show(args.profile)!r} is not a profile name "
+                                 "(lower-case letters, digits, - and _, at most 32)")
+    repository = load_run_file(top, args.profile)
     described = repository or {"image": "", "requires": [], "cpus": None, "timeout": None, "network": "",
                                "cache": {}, "warm": [], "exclude": [], "outputs": []}
 
@@ -1694,7 +1715,7 @@ def run(args):
     if args.requires is not None:
         requires = labels([name.strip() for name in args.requires.split(",") if name.strip()], bad_option)
     if repository is None and not requires:
-        raise RunError(EX_USAGE, f"this tree has no {RUN_FILE}, so --requires is needed")
+        raise RunError(EX_USAGE, f"this tree has no {run_file_name(args.profile)}, so --requires is needed")
     limit = DEFAULT_MAX_SNAPSHOT
     wanted = client_setting("VAPULA_RUN_MAX_SNAPSHOT")
     if wanted:
@@ -1726,11 +1747,11 @@ def run(args):
         # tree, and --clean has nothing to discard.
         for path in described["warm"]:
             if directory.startswith(path + "/"):
-                raise RunError(EX_USAGE, f"this directory is inside the warm path {path!r} of {RUN_FILE}; "
+                raise RunError(EX_USAGE, f"this directory is inside the warm path {path!r} of {run_file_name(args.profile)}; "
                                          "run from that path itself or from outside it")
         hint = repo_hint(top)
         if hint:
-            request["warm"] = {"paths": described["warm"], "repo": hint, "tree": tree_identity(top)}
+            request["warm"] = {"paths": described["warm"], "repo": hint, "tree": tree_identity(top, args.profile)}
             if args.clean:
                 request["warm"]["clean"] = True
         else:
@@ -1781,14 +1802,14 @@ def run(args):
                 else:
                     for path in expanded:
                         if directory.startswith(path + "/"):
-                            raise RunError(EX_USAGE, f"this directory is inside the warm path {path!r} of {RUN_FILE}; "
+                            raise RunError(EX_USAGE, f"this directory is inside the warm path {path!r} of {run_file_name(args.profile)}; "
                                                      "run from that path itself or from outside it")
                     request["warm"]["paths"] = expanded
                     for entry in entries:
                         inside = [path for path in expanded if (entry[1] + "/").startswith(path + "/")]
                         if inside:
                             # Mounted over by the kept directory, the file would be missing from the run.
-                            raise RunError(EX_CONFIG, f"{RUN_FILE}: warm path {inside[0]!r} holds {_show(entry[1])!r}, "
+                            raise RunError(EX_CONFIG, f"{run_file_name(args.profile)}: warm path {inside[0]!r} holds {_show(entry[1])!r}, "
                                                       "which is part of the snapshot; a warm path is build output: "
                                                       "ignore it in .gitignore or under [snapshot] exclude")
                 try:
@@ -2044,6 +2065,9 @@ def main(argv=None):
         description="Run COMMAND on a pool host with a copy of this git working tree, as it is on disk. "
                     "Exits with the command's exit status; 64, 69, 70, 75, 78 and 124 with a line starting "
                     "'vapula run:' on standard error mean the pool, not the command.")
+    running.add_argument("--profile", metavar="NAME",
+                         help="read .vapula/run.NAME.toml instead of .vapula/run.toml (its own image, labels, "
+                              "snapshot and warm slot)")
     running.add_argument("--requires", metavar="LABEL[,LABEL]",
                          help="host labels needed (overrides .vapula/run.toml)")
     running.add_argument("--cpus", type=_positive, metavar="N",
