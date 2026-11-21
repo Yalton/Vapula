@@ -70,6 +70,42 @@ class TicketTests(unittest.TestCase):
         self.assertEqual(row["ticket_outcome"], "error; broker refused 11 requests")
         self.assertEqual(row["ticket_tokens"], 2_778_227)
 
+    def test_a_reviews_verdict_is_part_of_its_outcome(self):
+        """vap-1wpq: what a review decided, recorded by the scanner."""
+        entry = dict(ENTRY, bead="fleet-89zx", attempt="review", stopped_at="2026-10-02T01:00:00+00:00",
+                     terminal_status="FINISHED", review_verdict="approve")
+        with patch("fleet.view_registry.load", return_value={"fleet-worker-1": entry}):
+            tickets.sync(self.store)
+        self.assertEqual(self.store.thread("t-fleet-worker-1")["ticket_outcome"], "finished; approved")
+
+    def test_the_registry_keeps_a_recorded_verdict_and_refuses_unknown_ones(self):
+        registry = Path(self.dir.name) / "registry.json"
+        with patch.dict("os.environ", {"FLEET_VIEW_REGISTRY": str(registry)}):
+            from fleet import view_registry
+            view_registry._write({ENTRY["container"]: dict(ENTRY, attempt="review")})
+            view_registry.review_verdict(ENTRY["container"], "changes")
+            view_registry.review_verdict("gone", "approve")  # a pruned run is no error
+            with self.assertRaises(ValueError):
+                view_registry.review_verdict(ENTRY["container"], "maybe")
+            self.assertEqual(view_registry.load()[ENTRY["container"]]["review_verdict"], "changes")
+
+    def test_runs_recorded_before_stages_are_read_from_their_prompt_and_order(self):
+        """MarketingStack #7 as recorded: review repairs said "repair", reviews had no verdict."""
+        def run(n, attempt, prompt, **extra):
+            return {"container": f"w{n}", "bead": "fleet-89zx", "started_at": f"2026-11-20T0{n}:00:00+00:00",
+                    "attempt": attempt, "prompt": prompt, **extra}
+        retained = "Repair the retained candidate for issue #7. Original issue: ..."
+        review_fix = tickets.REVIEW_REPAIR_PROMPT + ":\n- add a test"
+        runs = [run(1, "normal", "Work issue #7 ..."), run(2, "repair", retained),
+                run(3, "review", "Review ..."), run(4, "repair", review_fix), run(5, "repair", retained),
+                run(6, "review", "Review ..."), run(7, "repair", review_fix), run(8, "review", "Review ..."),
+                run(9, "review", "Review ...", review_verdict="approve")]
+        stages = tickets.run_stages({r["container"]: r for r in runs})
+        self.assertEqual([stages[f"w{n}"] for n in range(1, 10)],
+                         [("normal", ""), ("repair", ""), ("review", "changes"), ("review-repair", ""),
+                          ("repair", ""), ("review", "changes"), ("review-repair", ""), ("review", ""),
+                          ("review", "approve")])
+
     def test_a_failed_verdict_is_part_of_the_outcome(self):
         entry = dict(ENTRY, bead="fleet-89zx", attempt="normal", stopped_at="2026-10-02T01:00:00+00:00",
                      terminal_status="FINISHED", result_failed=True,

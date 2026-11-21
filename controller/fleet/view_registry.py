@@ -156,6 +156,20 @@ def result(container: str, text: str, *, failed: bool = False) -> None:
             entry["result_at"] = now()
 
 
+REVIEW_VERDICTS = ("approve", "changes", "invalid")
+
+
+def review_verdict(container: str, verdict: str) -> None:
+    """Record what a publication reviewer decided (vap-1wpq): approve, changes, or invalid
+    when its verdict could not be read and the reviewer runs again."""
+    if verdict not in REVIEW_VERDICTS:
+        raise ValueError(f"unknown review verdict {verdict!r}")
+    with _update() as entries:
+        entry = entries.get(container)
+        if entry is not None:
+            entry["review_verdict"] = verdict
+
+
 def _expired(entry: object, before: datetime) -> bool:
     """A malformed controller record is retained, never allowed to break pruning."""
     if not isinstance(entry, dict):

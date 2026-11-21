@@ -5228,7 +5228,8 @@ class BrokerWiringTests(unittest.TestCase):
         self.assertIn("(last line: `FAIL src/ui.test.ts > 'heading'`)", body)
         self.assertNotIn("\x1b", body)
         self.assertIn("repair worker", body)
-        metadata.assert_any_call("fleet-repair", progress_comment_id=41)
+        self.assertIn(41, [c.kwargs.get("progress_comment_id") for c in metadata.call_args_list
+                           if c.args == ("fleet-repair",)])
 
     def test_a_later_repair_edits_the_same_progress_comment(self):
         bead = self._repair_bead("local")
@@ -5630,6 +5631,29 @@ class EnrollmentPreflightTests(unittest.TestCase):
         self.assertIn("the top of the ladder", body)
         self.assertNotIn("bounded repair", body)
         self.assertIn("needs a human", body)
+
+    def test_a_stall_rewrites_an_existing_progress_comment_and_never_starts_one(self):
+        """vap-5qk3: a stuck ticket's progress comment must not still say a worker is on it."""
+        bead = {"id": "fleet-1", "metadata": {"phase": scan.PHASE_STUCK, "stuck_reason": "held",
+                                              "repo": "o/r", "issue": 5, "progress_comment_id": 41}}
+        with patch.object(scan, "gitea", side_effect=[[], {"id": 9}, {"body": "older"}, {}]) as api, \
+                patch.object(scan.beads, "set_metadata") as metadata:
+            scan.project_stall_notice("o/r", 5, bead, "token")
+        self.assertEqual(api.call_args.args[:3], ("/repos/o/r/issues/comments/41", "token", "PATCH"))
+        self.assertIn("Fleet progress: stalled: held.", api.call_args.args[3]["body"])
+        metadata.assert_called_with("fleet-1", progress_comment_id=41, progress_text=ANY)
+        # The next scan's notice does not touch it again, and a ticket with none gets none.
+        text = metadata.call_args.kwargs["progress_text"]
+        with patch.object(scan, "gitea", return_value={"body": "notice"}) as api, \
+                patch.object(scan.beads, "set_metadata"):
+            scan.project_stall_notice("o/r", 5, dict(bead, metadata={**bead["metadata"], "health_comment_id": 9,
+                                      "progress_text": text}), "token")
+        self.assertNotIn("/repos/o/r/issues/comments/41", [c.args[0] for c in api.call_args_list])
+        bead["metadata"].pop("progress_comment_id")
+        with patch.object(scan, "gitea", side_effect=[[], {"id": 9}]) as api, \
+                patch.object(scan.beads, "set_metadata"):
+            scan.project_stall_notice("o/r", 5, bead, "token")
+        self.assertEqual(api.call_count, 2)
 
     def _notice(self, **metadata):
         bead = {"id": "fleet-1", "metadata": {"phase": scan.PHASE_STUCK,
@@ -12020,6 +12044,20 @@ class ScannerPublicationReviewTests(unittest.TestCase):
             scan.advance_publication_review(bead, "token")
         return bead, phase, stuck
 
+    def test_the_reviewers_verdict_is_shown_on_its_ticket_run(self):
+        """vap-1wpq: the ticket list says whether a review approved or asked for changes."""
+        workspace = Path(tempfile.mkdtemp(prefix="fleet-review-"))
+        self.addCleanup(shutil.rmtree, workspace, True)
+        with patch.object(scan, "note_review_verdict") as note:
+            self.unreadable_review(workspace)
+        note.assert_called_once_with("reviewer", "invalid")
+        verdict = {"verdict": "changes", "risk": "low", "findings": []}
+        with patch.object(scan, "note_review_verdict") as note, \
+                patch.object(scan.review, "read_verdict", return_value=(verdict, "")):
+            _, phase, _ = self.unreadable_review(workspace)
+        note.assert_called_once_with("reviewer", "changes")
+        self.assertEqual(phase.call_args.kwargs["review_state"], "verdict")
+
     def test_an_unreadable_review_verdict_relaunches_the_reviewer_once(self):
         # vap-6bsj: a reviewer's format slip costs one more review, not the bead.
         workspace = Path(tempfile.mkdtemp(prefix="fleet-review-"))
@@ -12756,9 +12794,13 @@ class ScannerWorkerEvidenceTests(unittest.TestCase):
                 patch.object(scan.recovery, "push"), \
                 patch.object(scan, "attach_worker_evidence_to_pull"), \
                 patch.object(scan, "set_phase"), \
+                patch.object(scan, "report_progress") as progress, \
                 patch.object(scan, "GiteaClient") as client:
             scan.publish_committed_candidate({"id": "bead-7"}, metadata, Path("/w"), "head",
                                              "fix/issue-7", False, "token", None)
+        # vap-5qk3: the progress comment, if the ticket has one, stops saying a worker is on it.
+        self.assertIn("published on branch `fix/issue-7`", progress.call_args.args[2])
+        self.assertTrue(progress.call_args.kwargs["only_existing"])
         self.assertTrue(pulls[0]["body"].startswith("**Risk: high**\n\n"))
         self.assertIn(scan.RISK_PENDING, pulls[0]["body"])
         client.return_value.set_risk_label.assert_called_once_with("o/r", 11, "high")
