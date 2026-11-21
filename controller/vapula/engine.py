@@ -861,7 +861,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             # The broker refuses this worker past the goal's remaining budget and wall clock.
             spawn_settings = self._goal_grant(thread, goal, settings)
             # Only broker-metered providers spend the goal's tokens; local and Antigravity are charged 0.
-            self.store.update_attempt(attempt_id, token_budget=spawn_settings["broker_budget"]
+            # 0 when the goal sets no token limit: the grant then has none either.
+            self.store.update_attempt(attempt_id, token_budget=(spawn_settings["broker_budget"] or 0)
                                       if provider in usage.METERED else 0)
             self.store.goal_iteration_start(thread["id"], thread["followups"], n, attempt_id)
         carried = None
@@ -2390,6 +2391,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if not thread.get("goal_json") or builder["provider"] not in usage.METERED:
             return None
         goal = self.goal(thread)
+        if goal.get("token_budget") is None:
+            return None
         return goal["token_budget"] - self.store.goal_tokens_charged(thread["id"], thread["followups"])
 
     def _goal_review_spent(self, thread, builder):
@@ -2928,13 +2931,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
     def _goal_grant(self, thread, goal, settings):
         """*settings* with the broker grant held to the goal's remaining tokens, less the review
         reserve, and wall clock."""
-        left = (goal["token_budget"] - self.store.goal_tokens_charged(thread["id"], thread["followups"])
+        left = (None if goal.get("token_budget") is None else
+                goal["token_budget"] - self.store.goal_tokens_charged(thread["id"], thread["followups"])
                 - goals.review_reserve(goal))
         elapsed = self._goal_elapsed(thread) or 0
         seconds = goal["max_minutes"] * 60 - elapsed
         budget = settings.get("broker_budget", project.DEFAULTS["broker_budget"])
         deadline = settings.get("broker_deadline_seconds", project.DEFAULTS["broker_deadline_seconds"])
-        return dict(settings, broker_budget=max(1, project.capped_budget(budget, int(left))),
+        capped = project.capped_budget(budget, None if left is None else int(left))
+        return dict(settings, broker_budget=None if capped is None else max(1, capped),
                     broker_deadline_seconds=max(1, int(min(deadline, seconds))))
 
     def _goal_stop_running(self, thread, attempt, goal):

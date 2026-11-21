@@ -26,7 +26,7 @@ class ParseTests(unittest.TestCase):
     def test_stop_command_with_defaults(self):
         goal = goals.parse({"stop_command": "make check"})
         self.assertEqual(goal, {"mode": "check", "command": "make check", "target": None, "direction": None,
-                                "max_iterations": 5, "max_minutes": 480, "token_budget": 3_000_000,
+                                "max_iterations": 5, "max_minutes": 480, "token_budget": None,
                                 "check_timeout_seconds": 600, "keep": "all"})
 
     def test_metric_command(self):
@@ -51,6 +51,15 @@ class ParseTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(goals.GoalError) as caught:
                 goals.parse(raw)
             self.assertEqual(caught.exception.field, field)
+
+    def test_no_token_limit_unless_the_submitter_sets_one(self):
+        goal = goals.parse({"stop_command": "a"})
+        self.assertIsNone(goal["token_budget"])
+        self.assertEqual(goals.review_reserve(goal), 0)
+        self.assertEqual(goals.cap_reason(goal, next_seq=1, elapsed_seconds=None, tokens_charged=10**9,
+                                          iterations=[]), "")
+        self.assertIn("no token limit (12 charged)", goals.pr_section(goal, "met", [], 12))
+        self.assertEqual(goals.parse({"stop_command": "a", "token_budget": 100_000})["token_budget"], 100_000)
 
     def test_keep_best(self):
         goal = goals.parse({"metric_command": "b", "target": 1, "direction": "max", "keep": "best"})
@@ -81,7 +90,8 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(goals.review_reserve(goal), 25_000)
         self.assertEqual(goals.cap_reason(goal, **{**common, "tokens_charged": 55_000}), "")
         self.assertIn("token budget", goals.cap_reason(goal, **{**common, "tokens_charged": 55_001}))
-        self.assertEqual(goals.review_reserve(goals.parse({"stop_command": "a"})), goals.REVIEW_RESERVE)
+        self.assertEqual(goals.review_reserve(goals.parse({"stop_command": "a", "token_budget": 50_000_000})),
+                         goals.REVIEW_RESERVE)
         failed = [{"seq": i, "outcome": "failed"} for i in (1, 2, 3)]
         self.assertIn("stuck", goals.cap_reason(goal, **{**common, "iterations": failed}))
 
@@ -586,6 +596,19 @@ class TokenBudgetTests(GoalFixture, unittest.TestCase):
         thread = self.thread()
         self.assertEqual(thread["state"], "publishing")
         self.assertIn("token budget spent (56,000 of 100,000", thread["goal_outcome"])
+
+    def test_a_goal_with_no_token_limit_grants_none_and_keeps_going(self):
+        with self.store._connect() as db:
+            db.execute("UPDATE threads SET goal_json = ? WHERE id = ?",
+                       (json.dumps(goals.parse({"stop_command": "test -f done.txt", "max_iterations": 9})),
+                        self.tid))
+        self.git.settings.return_value = dict(SETTINGS, broker_budget=None)  # the repository sets none either
+        engine.launch.stop_and_revoke.return_value = {"input_tokens": 4_000_000, "output_tokens": 0}
+        self.iterate({"tests/test_a.py": PASSING})
+        self.assertIsNone(engine.launch.start.call_args.kwargs["settings"]["broker_budget"])
+        self.assertEqual(self.store.current_attempt(self.tid)["token_budget"], 0)
+        self.iterate({"tests/test_b.py": PASSING})  # 4M charged is no reason to stop
+        self.assertEqual(self.thread()["goal_outcome"], "")
 
     def test_a_failed_launch_is_charged_its_grant_or_what_the_broker_reported(self):
         engine.launch.start.side_effect = RuntimeError("docker refused")

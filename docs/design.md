@@ -1298,7 +1298,9 @@ the result.
 
 **Caps are hard.** Before each launch the engine checks the iteration count, the wall clock (from
 the baseline check's start, including usage-gate waits) and the tokens charged. Each frontier
-grant is held to the tokens and time left, so the broker refuses requests past them. A worker
+grant is held to the tokens and time left, so the broker refuses requests past them. A goal
+sets no token limit unless its submitter gives `token_budget`; then only time bounds the grant
+and there is no review reserve. A worker
 still running when the wall clock runs out is stopped and not committed; verification and the
 check get at most the time left, and none starts once it is spent; that includes the baseline
 check, so a baseline whose verifier keeps erroring ends the job as not met at the wall clock. An iteration is charged the

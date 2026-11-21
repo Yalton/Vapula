@@ -875,7 +875,7 @@ function GoalProgress({ thread, goal }: { thread: Thread; goal: Goal }) {
     <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm font-semibold text-slate-100">
       <span>Goal{outcome ? ` · ${outcome === "met" ? "met" : outcome}` : ""}</span>
       <span className="text-xs font-normal text-slate-400" data-testid="goal-caps">
-        {iterations.filter((it) => it.seq >= 1 && it.outcome !== "running").length}/{goal.max_iterations} iterations · {goal.max_minutes} min · {(thread.goal_tokens ?? 0).toLocaleString()}/{goal.token_budget.toLocaleString()} tokens
+        {iterations.filter((it) => it.seq >= 1 && it.outcome !== "running").length}/{goal.max_iterations} iterations · {goal.max_minutes} min · {(thread.goal_tokens ?? 0).toLocaleString()}{goal.token_budget != null ? `/${goal.token_budget.toLocaleString()}` : ""} tokens
       </span>
     </div>
     <p className="mt-1 break-words font-mono text-xs text-slate-400">Stops when {condition}</p>

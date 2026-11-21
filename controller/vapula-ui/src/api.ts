@@ -138,7 +138,7 @@ export type GoalInput = {
 /** A goal job's parsed spec. keep is absent on jobs submitted before it existed (they keep all). */
 export type Goal = {
   mode: "check" | "metric"; command: string; target: number | null; direction: "min" | "max" | null;
-  max_iterations: number; max_minutes: number; token_budget: number; check_timeout_seconds: number;
+  max_iterations: number; max_minutes: number; token_budget: number | null; check_timeout_seconds: number;
   keep?: "all" | "best";
 };
 /** One iteration of a goal job: committed, failed (not committed), discarded (keep best: measured worse

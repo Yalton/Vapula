@@ -7,12 +7,14 @@ const LABEL = "mb-2 block text-sm font-medium text-slate-200";
 
 type GoalForm = { on: boolean; mode: "check" | "metric"; command: string; target: string; direction: "min" | "max";
   keep: "all" | "best"; iterations: string; minutes: string; tokens: string };
-const NO_GOAL: GoalForm = { on: false, mode: "check", command: "", target: "", direction: "min", keep: "all", iterations: "5", minutes: "480", tokens: "3000000" };
+const NO_GOAL: GoalForm = { on: false, mode: "check", command: "", target: "", direction: "min", keep: "all", iterations: "5", minutes: "480", tokens: "" };
 
 /** The goal the form describes; the server checks the ranges (vapula.goals.parse) and names a bad field. */
 function goalInput(form: GoalForm): GoalInput | undefined {
   if (!form.on) return undefined;
-  const caps = { max_iterations: Number(form.iterations), max_minutes: Number(form.minutes), token_budget: Number(form.tokens) };
+  const caps = { max_iterations: Number(form.iterations), max_minutes: Number(form.minutes), 
+    // Blank means no token limit: the iteration and minute caps bound the loop.
+    ...(form.tokens.trim() === "" ? {} : { token_budget: Number(form.tokens) }) };
   return form.mode === "check" ? { stop_command: form.command, ...caps }
     // A blank target stays unset, so the server names the missing field instead of reading 0.
     : { metric_command: form.command, target: form.target.trim() === "" ? undefined : Number(form.target),
@@ -57,7 +59,7 @@ function GoalFields({ form, onChange }: { form: GoalForm; onChange: (form: GoalF
         <div><label htmlFor="goal-minutes" className={LABEL}>Minutes</label>
           <input id="goal-minutes" inputMode="numeric" value={form.minutes} onChange={(e) => set({ minutes: e.target.value })} className={FIELD} /></div>
         <div><label htmlFor="goal-tokens" className={LABEL}>Token budget</label>
-          <input id="goal-tokens" inputMode="numeric" value={form.tokens} onChange={(e) => set({ tokens: e.target.value })} className={FIELD} /></div>
+          <input id="goal-tokens" inputMode="numeric" placeholder="No limit" value={form.tokens} onChange={(e) => set({ tokens: e.target.value })} className={FIELD} /></div>
       </div>
       <p className="text-xs text-slate-500">A goal job always stops at the usage gate.</p>
     </>}

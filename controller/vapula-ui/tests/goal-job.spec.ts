@@ -20,12 +20,14 @@ test("submit a goal job from the new task form", async ({ page }) => {
   await expect(page.locator("#new-task-usage-gate")).toHaveCount(0);  // a goal job always keeps the gate
   const request = page.waitForRequest((r) => r.method() === "POST" && /\/api\/contacts\/[^/]+\/threads$/.test(r.url()));
   await page.getByRole("button", { name: "Start goal job" }).click();
-  expect((await request).postDataJSON()).toMatchObject({ past_usage_gate: "off", goal: {
-    metric_command: "python bench.py", target: 120, direction: "min", keep: "best", max_iterations: 4, max_minutes: 480,
-    token_budget: 3000000 } });
+  const sent = (await request).postDataJSON();
+  expect(sent).toMatchObject({ past_usage_gate: "off", goal: {
+    metric_command: "python bench.py", target: 120, direction: "min", keep: "best", max_iterations: 4, max_minutes: 480 } });
+  expect(sent.goal).not.toHaveProperty("token_budget");  // blank: no token limit
   const goal = page.getByRole("region", { name: "Goal" });
   await expect(goal).toContainText("Stops when python bench.py prints ≤ 120");
   await expect(page.getByTestId("goal-caps")).toContainText("0/4 iterations");
+  await expect(page.getByTestId("goal-caps")).toContainText(/· 0 tokens$/);
   await expect(page.locator("#thread-usage-gate")).toHaveCount(0);
 });
 
