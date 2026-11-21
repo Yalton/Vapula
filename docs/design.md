@@ -1298,7 +1298,7 @@ input plus output tokens the broker reports at revoke, or its whole grant when t
 provider after the loop ends, and on a frontier provider they are charged to the same budget
 (vap-me3k): their grant is what is left, and they are charged as an iteration is. So that a
 review is not starved, the iterations leave a review reserve: 150,000 tokens (about one
-read-only frontier review; a planner, which also only reads, gets 200,000), held to a quarter of
+read-only frontier review), held to a quarter of
 budgets under 600,000. Each iteration's grant excludes the reserve, and the loop ends once less
 than the 20,000-token floor plus the reserve is left. When less than the reserve is left at
 publication (a whole-grant charge or overspend took it), no reviewer starts: the pull request

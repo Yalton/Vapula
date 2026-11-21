@@ -310,7 +310,7 @@ class ReusableModuleConfigTests(unittest.TestCase):
 class BrokerBudgetTests(unittest.TestCase):
     def test_defaults(self):
         settings = project.config("o/r", lambda path: None)
-        self.assertEqual((settings["broker_budget"], settings["broker_deadline_seconds"]), (3_000_000, 7_200))
+        self.assertEqual((settings["broker_budget"], settings["broker_deadline_seconds"]), (None, 7_200))
 
     def test_declared_values_are_used(self):
         raw = json.dumps({"broker_budget": 50_000, "broker_deadline_seconds": 600})
@@ -321,7 +321,15 @@ class BrokerBudgetTests(unittest.TestCase):
         for bad in (0, -5, "lots", True, 1.5):
             settings = project.config("o/r", lambda path: json.dumps({"broker_budget": bad,
                                                                        "broker_deadline_seconds": bad}))
-            self.assertEqual((settings["broker_budget"], settings["broker_deadline_seconds"]), (3_000_000, 7_200))
+            self.assertEqual((settings["broker_budget"], settings["broker_deadline_seconds"]), (None, 7_200))
+
+
+class CappedBudgetTests(unittest.TestCase):
+    def test_none_on_either_side_yields_the_other(self):
+        self.assertEqual(project.capped_budget(None, None), None)
+        self.assertEqual(project.capped_budget(None, 200), 200)
+        self.assertEqual(project.capped_budget(500, None), 500)
+        self.assertEqual(project.capped_budget(500, 200), 200)
 
 
 class VerifyTimeoutTests(unittest.TestCase):

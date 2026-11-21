@@ -36,7 +36,6 @@ from vapula.prompts import (CARRIED_WORK, PROJECT_CONTEXT_DIR, bead_prompt, dire
 from vapula import screenshots
 from vapula.store import FINAL, TEAM_FINISHED, now
 
-PLANNER_BUDGET = 200_000  # broker tokens a frontier planner may spend; it only reads and writes one file
 PROJECT_PLAN_BRANCH = "vapula-plan"  # a project planning turn's local checkout branch; never pushed
 # Either subscription may plan: capacity.decide picks whichever the usage gate allows.
 PLANNER_CONTACT = Contact("planner", "Planner", "frontier", None, ("direct",))
@@ -701,8 +700,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         """
         settings = dict(self.git.settings(thread["repo"]))
         if thread["repo_created"]:
-            for key in ("broker_budget", "broker_deadline_seconds"):
-                settings[key] = min(settings.get(key, project.DEFAULTS[key]), project.DEFAULTS[key])
+            # A token cap the repository sets can only lower spend, so it is kept as is.
+            settings["broker_deadline_seconds"] = min(
+                settings.get("broker_deadline_seconds", project.DEFAULTS["broker_deadline_seconds"]),
+                project.DEFAULTS["broker_deadline_seconds"])
             settings["verify_command"] = project.DEFAULTS["verify_command"]
             settings["verify_timeout_seconds"] = project.DEFAULTS["verify_timeout_seconds"]
             settings["e2e_command"] = project.DEFAULTS["e2e_command"]
@@ -1490,11 +1491,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             elif quota_source is not None:
                 prompt += ("\n\nContinue the unfinished plan from the files in this workspace after "
                            "frontier usage was exhausted. Preserve completed planning work.")
-            budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
             # Read-only, enforced by the agent's permissions: a planner that
             # implements the task instead of planning it does the work twice.
             worker = self.spawn(attempt_id, workdir, name, prompt, planner, resolved,
-                                dict(settings, broker_budget=budget), use_opencode=False,
+                                settings, use_opencode=False,
                                 read_only=True, writable=(plan.PLAN_FILE,), agent_id=planner_agent)
         except Exception as exc:  # noqa: BLE001 - a planner that cannot start means one bead
             reason = self.abort_spawn(attempt_id, name, exc)
@@ -1631,9 +1631,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             prompt = project_planning_prompt(repo=thread["repo"], kind=project_row["source"],
                                              brief=project_row["brief"], latest=[m["text"] for m in pending],
                                              files=files)
-            budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
             worker = self.spawn(attempt_id, workdir, name, prompt, provider, resolved,
-                                dict(settings, broker_budget=budget), use_opencode=False, read_only=True,
+                                settings, use_opencode=False, read_only=True,
                                 writable=(plan.BREAKDOWN_FILE, plan.SPEC_FILE), agent_id=agent)
         except Exception as exc:  # noqa: BLE001 - the owner sees why and retries
             reason = self.abort_spawn(attempt_id, name, exc)
@@ -2413,8 +2412,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         left = self._goal_review_left(thread, builder)
         if left is not None:
             # Charged to the goal (Store.goal_tokens_charged); the broker refuses it past what is left.
-            budget = settings.get("broker_budget", project.DEFAULTS["broker_budget"])
-            settings = dict(settings, broker_budget=max(1, min(int(budget), int(left))))
+            settings = dict(settings, broker_budget=max(1, project.capped_budget(
+                settings.get("broker_budget", project.DEFAULTS["broker_budget"]), int(left))))
         workspace = Path(f"{trusted}-{role}-{round_}")
         sha = builder["commit_sha"]
         worker_id = self.store.new_attempt(
@@ -2935,7 +2934,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         seconds = goal["max_minutes"] * 60 - elapsed
         budget = settings.get("broker_budget", project.DEFAULTS["broker_budget"])
         deadline = settings.get("broker_deadline_seconds", project.DEFAULTS["broker_deadline_seconds"])
-        return dict(settings, broker_budget=max(1, min(int(budget), int(left))),
+        return dict(settings, broker_budget=max(1, project.capped_budget(budget, int(left))),
                     broker_deadline_seconds=max(1, int(min(deadline, seconds))))
 
     def _goal_stop_running(self, thread, attempt, goal):

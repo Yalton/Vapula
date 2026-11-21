@@ -173,7 +173,7 @@ class BudgetTests(LongJobCase):
         self.merged_one()
         self.lead_says({"final_review": True})
         self.assertIsNotNone(self.live("final-review"))
-        self.assertEqual(self.budget(), 800_000)
+        self.assertEqual(self.budget(), 3_000_000)  # no final-review cap by default: the repository's
         self.limits(final_review_budget=1_000_000)
         self.finish("final-review", files={".fleet-final-review.json": {"verdict": "gaps", "gaps": ["x"]}})
         self.tick()

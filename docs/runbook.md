@@ -883,15 +883,16 @@ so restart `vapula` after a change.
 | `invalid_batches` | 2 | Refused lead plans in a row before the job needs you. |
 | `review_rounds` | 2 | Times a piece reviewer may ask for changes before the piece is stuck. |
 | `final_rounds` | 2 | Final reviews before the job needs you. |
-| `worker_budget` | none | Ceiling on the credential broker budget of a frontier (Claude or Codex) lead or piece reviewer. Left out, they get the repository's `broker_budget` (3000000 by default). Builders always get the repository's `broker_budget`; local workers are unaffected. The old name `budget` is still read as `worker_budget`; setting both is a config error. |
-| `final_review_budget` | 800000 | Ceiling on the final reviewer's broker budget when it runs on a frontier tier. |
+| `worker_budget` | none | Ceiling on the credential broker budget of a frontier (Claude or Codex) lead or piece reviewer. Left out, they get the repository's `broker_budget`, which is no token cap unless the repository's `.fleet.json` sets one; the broker's wall-clock deadline still applies. Builders always get the repository's `broker_budget`; local workers are unaffected. The old name `budget` is still read as `worker_budget`; setting both is a config error. |
+| `final_review_budget` | none | Ceiling on the final reviewer's broker budget when it runs on a frontier tier. Left out, the final reviewer has no token cap. |
 
 ```json
 { "team": { "pieces": 20, "worker_budget": 300000 } }
 ```
 
 A worker that stops because the broker refused it with `budget exhausted`
-says so: a builder's piece note reads `the builder ended ERROR: budget
+(only possible when one of these ceilings, a repository `broker_budget`, or a goal job's
+`token_budget` is set) says so: a builder's piece note reads `the builder ended ERROR: budget
 exhausted`, and a final reviewer's `final-review-failed` checkpoint carries the
 same text, so the lead sees it.
 

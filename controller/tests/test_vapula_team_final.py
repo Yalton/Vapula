@@ -1,3 +1,4 @@
+import dataclasses
 import contextlib
 import io
 import json
@@ -89,6 +90,7 @@ class FinalTests(TeamCase):
         self.assertTrue(self.woke("rejected: final review needs every piece merged, stuck or cancelled: p1"))
 
     def test_final_review_budget_and_exhaustion_reason_are_visible(self):
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, team_limits=(("final_review_budget", 800_000),))
         self.merged_one()
         self.lead_says({"final_review": True})
         self.assertEqual(self.launch.call_args.kwargs["settings"]["broker_budget"], 800_000)

@@ -262,20 +262,23 @@ const USAGE_POLL_MS = 10000;
 const count = new Intl.NumberFormat();
 const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 
-/** Tokens the running worker has spent against its broker budget. */
+/** Tokens the running worker has spent, against its broker budget when it has one. */
 function LiveUsageBar({ usage }: { usage: LiveUsage }) {
   const used = usage.input_tokens + usage.output_tokens;
-  const share = usage.budget > 0 ? Math.min(1, used / usage.budget) : 0;
+  const budget = usage.budget;
+  const share = budget && budget > 0 ? Math.min(1, used / budget) : 0;
   const tone = share >= 0.9 ? "bg-rose-400" : share >= 0.7 ? "bg-amber-300" : "bg-violet-400";
   const detail = `in ${count.format(usage.input_tokens)} · out ${count.format(usage.output_tokens)} · ${count.format(usage.requests)} request${usage.requests === 1 ? "" : "s"}${usage.active ? ` · ${usage.active} open` : ""}${usage.denied ? ` · ${usage.denied} denied` : ""}`;
   return <div data-testid="live-usage" role="group" aria-label="Live token usage" className="flex items-center gap-3 border-b border-white/8 bg-(--surface-strip) px-5 py-2 text-xs text-slate-400">
     <Gauge size={14} className="shrink-0 text-violet-300" aria-hidden="true" />
     <span className="shrink-0 font-medium text-slate-300">Live usage</span>
-    <div className="h-1.5 w-28 shrink-0 overflow-hidden rounded bg-(--surface-track) max-sm:w-16" role="progressbar" aria-label="Token budget used"
-      aria-valuemin={0} aria-valuemax={usage.budget} aria-valuenow={Math.min(used, usage.budget)}>
-      <div className={`h-full rounded ${tone}`} style={{ width: `${Math.max(share * 100, used > 0 ? 2 : 0)}%` }} />
-    </div>
-    <span className="shrink-0 tabular-nums text-slate-200" title={`${count.format(used)} of ${count.format(usage.budget)} tokens`}>{compact.format(used)} / {compact.format(usage.budget)} tokens</span>
+    {budget ? <>
+      <div className="h-1.5 w-28 shrink-0 overflow-hidden rounded bg-(--surface-track) max-sm:w-16" role="progressbar" aria-label="Token budget used"
+        aria-valuemin={0} aria-valuemax={budget} aria-valuenow={Math.min(used, budget)}>
+        <div className={`h-full rounded ${tone}`} style={{ width: `${Math.max(share * 100, used > 0 ? 2 : 0)}%` }} />
+      </div>
+      <span className="shrink-0 tabular-nums text-slate-200" title={`${count.format(used)} of ${count.format(budget)} tokens`}>{compact.format(used)} / {compact.format(budget)} tokens</span>
+    </> : <span className="shrink-0 tabular-nums text-slate-200" title={`${count.format(used)} tokens, no token cap`}>{compact.format(used)} tokens</span>}
     <span className="min-w-0 truncate tabular-nums text-slate-500 max-md:hidden">{detail}</span>
   </div>;
 }

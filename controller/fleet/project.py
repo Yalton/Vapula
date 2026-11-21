@@ -333,9 +333,11 @@ DEFAULTS = {
     # these tags against a task before exposing a credential-free reference.
     "module_tags": [],
     "module_summary": "",
-    # Per-attempt spend limits enforced by the credential broker for the
-    # Claude and Codex tiers: vendor-reported tokens and wall-clock seconds.
-    "broker_budget": 3_000_000,
+    # Per-attempt limits enforced by the credential broker for the Claude and
+    # Codex tiers. broker_budget None (the default) puts no cap on a worker's
+    # vendor-reported tokens; a repository may still set one in .fleet.json.
+    # The wall-clock deadline always applies.
+    "broker_budget": None,
     "broker_deadline_seconds": 7_200,
     # Bead intake from the shared beads server (vap-y6j.6): {"database": "<name>"}
     # opts the repo in; None leaves its beads to local run-beads sessions only.
@@ -583,3 +585,12 @@ def ci_commands(root):
         if command and not command.startswith("#") and not _INSTALL.match(command) and command not in kept:
             kept.append(command[:200])
     return kept[:MAX_CI_COMMANDS]
+
+
+def capped_budget(budget, cap):
+    """A broker token budget lowered to *cap*: None (no cap) on either side yields the other."""
+    if budget is None:
+        return cap
+    if cap is None:
+        return budget
+    return min(int(budget), int(cap))

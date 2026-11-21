@@ -826,11 +826,13 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         return f"\n\nRead the Markdown/text specs relevant to this work at {root}.\n"
 
     def _budget(self, settings, provider, limit="worker_budget"):
-        """A frontier worker's broker budget: the fleet's own, lowered to the team *limit* when one is set."""
+        """A frontier worker's broker budget: the fleet's own (none by default), lowered to the team
+        *limit* when one is set."""
         cap = self.e.cfg.limit(limit)
         if provider not in FRONTIER or cap is None:
             return settings
-        return dict(settings, broker_budget=min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), cap))
+        return dict(settings, broker_budget=project.capped_budget(
+            settings.get("broker_budget", project.DEFAULTS["broker_budget"]), cap))
 
     def _ended(self, job, attempt, status, who):
         """Why a worker failed: "<who> ended <status>", naming a spent broker budget when that stopped it.
