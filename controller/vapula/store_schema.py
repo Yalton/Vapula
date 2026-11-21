@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS threads (
   context_json TEXT NOT NULL DEFAULT '[]', completion_summary TEXT NOT NULL DEFAULT '',
   past_gate TEXT NOT NULL DEFAULT 'inherit',
   goal_json TEXT NOT NULL DEFAULT '', goal_outcome TEXT NOT NULL DEFAULT '',
+  ticket_bead TEXT NOT NULL DEFAULT '', ticket_attempt TEXT NOT NULL DEFAULT '',
+  ticket_outcome TEXT NOT NULL DEFAULT '', ticket_tokens INTEGER,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS team_specs (
   thread_id TEXT PRIMARY KEY, docs_json TEXT NOT NULL,

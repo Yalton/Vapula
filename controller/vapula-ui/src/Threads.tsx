@@ -124,6 +124,8 @@ function ThreadRow({ t, selected, onSelect }: { t: Thread; selected: Thread | nu
 function TicketGroup({ runs, selected, onSelect, open, onToggle }:
   { runs: Thread[]; selected: Thread | null; onSelect: (t: Thread) => void; open: boolean; onToggle: () => void }) {
   const newest = runs[0];
+  // A repo bead's review run is titled "<bead> Review: ..."; name the ticket after its work instead.
+  const named = runs.find((r) => r.ticket_attempt !== "review") ?? newest;
   const state = runs.some((r) => r.state === "running") ? "running" : newest.state;
   const spent = runs.reduce((n, r) => n + (r.ticket_tokens ?? 0), 0);
   const inGroup = runs.some((r) => r.id === selected?.id);
@@ -132,7 +134,7 @@ function TicketGroup({ runs, selected, onSelect, open, onToggle }:
     <button onClick={() => onSelect(newest)} data-testid="ticket-group"
       className={`w-full rounded-2xl px-3 pb-2 pt-3 text-left transition ${inGroup ? "" : "hover:bg-white/5"}`}>
       <span className="flex items-start justify-between gap-2">
-        <span className="line-clamp-2 text-sm font-medium leading-5 text-slate-100">{newest.issue != null ? `#${newest.issue} ` : ""}{newest.title ?? ""}</span>
+        <span className="line-clamp-2 text-sm font-medium leading-5 text-slate-100">{named.issue != null ? `#${named.issue} ` : ""}{named.title ?? ""}</span>
         <span className={`state-pill state-${state} shrink-0`}>{stateLabel(state)}</span>
       </span>
       <span className="mt-2 flex items-center gap-2 text-xs text-slate-400"><span className="truncate">{newest.repo} · ticket · {runs.length} runs{spent > 0 ? ` · ${tokens.format(spent)} tokens` : ""}</span>
