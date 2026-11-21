@@ -17,15 +17,23 @@ from vapula import worker_events
 REQUIRED = ("container", "endpoint", "key", "conversation", "tier", "repo", "started_at")
 DEAD_GRACE_SECONDS = 10
 REVIEW_TITLE = "Review: "  # after the bead id in a reviewer run's title
+# How the scanner's publication review repair prompt starts. Runs recorded before the scanner
+# told review repairs apart (vap-z0az) say "repair"; their prompt shows which they were.
+REVIEW_REPAIR_PROMPT = "Repair this verified candidate in /workspace. Fresh-context review findings"
+VERDICT_WORDS = {"approve": "approved", "changes": "asked for changes",
+                 "invalid": "verdict unreadable; reviewer ran again"}
 _missing_since = {}
 
 
 def sync(store, gitea_token=""):
     """Mirror the registry into *store*; *gitea_token* is redacted from every prompt shown."""
     live = []
-    for entry in view_registry.load().values():
+    entries = view_registry.load()
+    stages = run_stages(entries)
+    for entry in entries.values():
         if not isinstance(entry, dict) or any(not entry.get(k) for k in REQUIRED):
             continue
+        attempt, verdict = stages.get(entry["container"], ("", ""))
         thread_id = f"t-{entry['container']}"
         title = entry.get("title") or ""
         if entry.get("issue") is None and entry.get("source_bead"):
@@ -41,8 +49,7 @@ def sync(store, gitea_token=""):
                                 container=entry["container"], started_at=entry["started_at"],
                                 stopped_at=entry.get("stopped_at"),
                                 bead=entry.get("bead") if isinstance(entry.get("bead"), str) else "",
-                                attempt=entry.get("attempt") if isinstance(entry.get("attempt"), str) else "",
-                                outcome=run_outcome(entry), tokens=run_tokens(entry))
+                                attempt=attempt, outcome=run_outcome(entry, verdict), tokens=run_tokens(entry))
             prompt_id = f"prompt-{entry['container']}"
             # Checked on every sync, not only when the ticket changed, so a
             # failed write is retried; the fixed id keeps it to one event.
@@ -72,14 +79,47 @@ def sync(store, gitea_token=""):
     return live
 
 
-def run_outcome(entry):
-    """How a stopped run ended, in a few words: its worker's status, then the controller's
-    verdict when that failed ("" while it runs or when nothing was recorded)."""
+def run_stages(entries):
+    """Each registry entry's stage and, for a review, its verdict: {container: (attempt, verdict)}.
+
+    Entries recorded before the scanner kept them are read from what else is known: a
+    "repair" started on the review repair prompt was a review repair, and a review whose
+    bead's next run was a review repair asked for changes.
+    """
+    runs = [e for e in (entries or {}).values()
+            if isinstance(e, dict) and isinstance(e.get("container"), str)]
+    stages = {}
+    for entry in runs:
+        attempt = entry.get("attempt") if isinstance(entry.get("attempt"), str) else ""
+        prompt = entry.get("prompt") if isinstance(entry.get("prompt"), str) else ""
+        if attempt == "repair" and prompt.startswith(REVIEW_REPAIR_PROMPT):
+            attempt = "review-repair"
+        verdict = entry.get("review_verdict") if entry.get("review_verdict") in VERDICT_WORDS else ""
+        stages[entry["container"]] = (attempt, verdict)
+    by_bead = {}
+    for entry in runs:
+        if isinstance(entry.get("bead"), str) and entry["bead"] and isinstance(entry.get("started_at"), str):
+            by_bead.setdefault(entry["bead"], []).append(entry)
+    for bead_runs in by_bead.values():
+        bead_runs.sort(key=lambda e: e["started_at"])
+        for run, after in zip(bead_runs, bead_runs[1:]):
+            attempt, verdict = stages[run["container"]]
+            if attempt == "review" and not verdict and stages[after["container"]][0] == "review-repair":
+                stages[run["container"]] = (attempt, "changes")
+    return stages
+
+
+def run_outcome(entry, verdict=""):
+    """How a stopped run ended, in a few words: its worker's status, a review's *verdict*,
+    then the controller's verdict when that failed ("" while it runs or when nothing was
+    recorded)."""
     if not entry.get("stopped_at"):
         return ""
     status = entry.get("terminal_status") if isinstance(entry.get("terminal_status"), str) else ""
     usage = entry.get("broker_usage") if isinstance(entry.get("broker_usage"), dict) else {}
     parts = [status.lower()] if status else []
+    if verdict in VERDICT_WORDS:
+        parts.append(VERDICT_WORDS[verdict])
     if status == "ERROR" and isinstance(usage.get("denied"), int) and usage["denied"] > 0:
         parts.append(f"broker refused {usage['denied']} request{'s' if usage['denied'] != 1 else ''}")
     if entry.get("result_failed") and isinstance(entry.get("result"), str) and entry["result"]:

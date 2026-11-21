@@ -4093,6 +4093,15 @@ def note_view_result(container, message, *, failed=False):
         print(f"  fleet view: could not record {container} result ({exc})", file=sys.stderr)
 
 
+def note_review_verdict(container, verdict):
+    """Show in Vapula's ticket list what a reviewer decided (vap-1wpq); never stops the review."""
+    try:
+        if container in view_registry.load():
+            view_registry.review_verdict(container, verdict)
+    except Exception as exc:  # noqa: BLE001 - visibility must not change the review's outcome
+        print(f"  fleet view: could not record {container} verdict ({exc})", file=sys.stderr)
+
+
 # This run's fleet settings (load_fleet_settings). None only before a run has
 # loaded them (tests, tools); _main refuses to dispatch without them.
 FLEET_SETTINGS = None
@@ -6755,6 +6764,9 @@ def project_stall_notice(repo, number, bead, token):
                                        metadata.get("health_comment_id"))
     if comment_id != metadata.get("health_comment_id"):
         beads.set_metadata(bead["id"], health_comment_id=comment_id)
+    # The progress comment would otherwise still say a worker is on it (vap-5qk3).
+    report_progress(bead, token, f"stalled: {reason}. The fleet status comment says what is needed.",
+                    only_existing=True)
 
 
 def upsert_marker_comment(repo, number, marker, body, token, comment_id=None):
@@ -6809,24 +6821,30 @@ def upsert_marker_comment(repo, number, marker, body, token, comment_id=None):
     return comment_id
 
 
-def report_progress(bead, token, text):
+def report_progress(bead, token, text, *, only_existing=False):
     """Say on the issue what the fleet is doing with it now, in one comment it edits in place.
 
     A retained candidate's repair or review can run for an hour without any
     other issue comment, which reads as abandoned work (vap-25lg). A repo bead
     has no issue, and a failed write only logs: the work goes on regardless.
+    With *only_existing* (the ticket published or stopped, vap-5qk3) a ticket
+    that never had a progress comment gets none, and the same text is not
+    written twice.
     """
     metadata = bead.get("metadata") or {}
     if bead_source(metadata) or not metadata.get("repo") or not metadata.get("issue"):
+        return
+    if only_existing and (not metadata.get("progress_comment_id")
+                          or metadata.get("progress_text") == text):
         return
     marker = f"[fleet-progress:{bead['id']}]"
     body = f"{marker}\nFleet progress: {text}"
     try:
         comment_id = upsert_marker_comment(metadata["repo"], metadata["issue"], marker, body,
                                            token, metadata.get("progress_comment_id"))
-        if comment_id != metadata.get("progress_comment_id"):
-            beads.set_metadata(bead["id"], progress_comment_id=comment_id)
-            metadata["progress_comment_id"] = comment_id
+        if (comment_id, text) != (metadata.get("progress_comment_id"), metadata.get("progress_text")):
+            beads.set_metadata(bead["id"], progress_comment_id=comment_id, progress_text=text)
+            metadata.update(progress_comment_id=comment_id, progress_text=text)
     except Exception as exc:  # noqa: BLE001 - a progress note must never stop the work
         print(f"  {work_name(metadata)}: progress comment failed ({one_line(exc, token)})",
               file=sys.stderr)
@@ -8536,6 +8554,11 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
     set_phase(bead, PHASE_AWAITING_CI, candidate_commit=commit,
               publication_state="pr-created" if not ci else "pushed")
     print(f"  {work_name(metadata)}: verified and published {commit[:12]}")
+    # Some callers pass newer metadata than the bead row carries; the comment id may be in either.
+    report_progress({**bead, "metadata": {**(bead.get("metadata") or {}), **metadata}}, token,
+                    f"the change passed the controller's checks"
+                    f"{' and the fresh-context review' if metadata.get('review_section') else ''} and is "
+                    f"published on branch `{branch}`; it now waits for CI.", only_existing=True)
     if container:
         note_view_result(container, "Candidate verified and published for CI review.")
 
@@ -9007,11 +9030,13 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
             # An unreadable verdict is the reviewer's slip, not the candidate's (vap-6bsj):
             # the reviewer runs again, told what was wrong, before the bead goes stuck.
             print(f"  {work_name(metadata)}: review verdict invalid ({problem}); relaunching the reviewer")
+            note_review_verdict(worker.container, "invalid")
             set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="pending",
                       review_format_retries=retries + 1, review_format_error=problem,
                       review_observed_status="", review_raw="",
                       worker_container="", review_container="")
             return 0
+        note_review_verdict(worker.container, verdict["verdict"])
         set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="verdict",
                   review_format_retries=0, review_format_error="",
                   review_round=int(metadata.get("review_round") or 0) + 1,
