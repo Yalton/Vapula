@@ -6751,12 +6751,24 @@ def project_stall_notice(repo, number, bead, token):
               "Controller will attempt bounded repair; intervene if that repair is exhausted.")
     body = (f"{marker}\nFleet status: **stalled** — {reason}.{since}\n"
             f"Required action: {action}")
-    comment_id = metadata.get("health_comment_id")
+    comment_id = upsert_marker_comment(repo, number, marker, body, token,
+                                       metadata.get("health_comment_id"))
+    if comment_id != metadata.get("health_comment_id"):
+        beads.set_metadata(bead["id"], health_comment_id=comment_id)
+
+
+def upsert_marker_comment(repo, number, marker, body, token, comment_id=None):
+    """Keep one issue comment carrying *marker* at *body*; return its id.
+
+    *comment_id* is the id saved from an earlier call. Without it the issue's
+    comments are searched for the marker first, so a POST whose id was never
+    saved (a crash in between) is found and edited rather than duplicated.
+    """
     if comment_id:
         existing = gitea(f"/repos/{repo}/issues/comments/{comment_id}", token)
         if existing.get("body") != body:
             gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH", {"body": body})
-        return
+        return comment_id
     seen = set()
     for page in range(1, MAX_COMMENT_PAGES + 1):
         comments = gitea(f"/repos/{repo}/issues/{number}/comments?limit=50&page={page}", token) or []
@@ -6793,8 +6805,31 @@ def project_stall_notice(repo, number, bead, token):
     else:
         # A server returning 20 distinct full pages may hide an older notice;
         # never create a second one without proving that it is absent.
-        raise RuntimeError("health comment search exceeded bounded Gitea pages")
-    beads.set_metadata(bead["id"], health_comment_id=comment_id)
+        raise RuntimeError("marker comment search exceeded bounded Gitea pages")
+    return comment_id
+
+
+def report_progress(bead, token, text):
+    """Say on the issue what the fleet is doing with it now, in one comment it edits in place.
+
+    A retained candidate's repair or review can run for an hour without any
+    other issue comment, which reads as abandoned work (vap-25lg). A repo bead
+    has no issue, and a failed write only logs: the work goes on regardless.
+    """
+    metadata = bead.get("metadata") or {}
+    if bead_source(metadata) or not metadata.get("repo") or not metadata.get("issue"):
+        return
+    marker = f"[fleet-progress:{bead['id']}]"
+    body = f"{marker}\nFleet progress: {text}"
+    try:
+        comment_id = upsert_marker_comment(metadata["repo"], metadata["issue"], marker, body,
+                                           token, metadata.get("progress_comment_id"))
+        if comment_id != metadata.get("progress_comment_id"):
+            beads.set_metadata(bead["id"], progress_comment_id=comment_id)
+            metadata["progress_comment_id"] = comment_id
+    except Exception as exc:  # noqa: BLE001 - a progress note must never stop the work
+        print(f"  {work_name(metadata)}: progress comment failed ({one_line(exc, token)})",
+              file=sys.stderr)
 
 
 def clear_stall_notice(repo, bead, token):
@@ -8830,6 +8865,11 @@ def _start_publication_worker(bead, token, kind, prompt, max_spawn, used):
                   ("container", "endpoint", "key", "conversation", "runtime"),
                   (worker.container, worker.endpoint, worker.key, worker.conversation, worker.runtime))},
               review_wait="", review_observed_status="", review_raw="")
+    report_progress(bead, token, (
+        f"the change passed verification and a fresh-context reviewer on `{tier}` is reading it "
+        "before it is published." if kind == "review" else
+        "the fresh-context review asked for changes. A repair worker on "
+        f"`{tier}` is making them; the change is verified and reviewed again before publishing."))
     return 1
 
 
@@ -9410,6 +9450,20 @@ Report the result. The controller will verify and publish the existing candidate
                                   else metadata.get("attempt_kind")),
               **isolation.metadata(worker, "repair_conversation_id"), publication_state="repair-prepared")
     set_phase(bead, PHASE_RUNNING, publication_state="repair-running")
+    last = check_output_line(metadata.get("recovery_result") or "")
+    report_progress(bead, token, "the last worker's change was kept, but it did not pass the "
+                                 "controller's checks" + (f" (last line: `{last}`)" if last else "")
+                    + f". A repair worker on tier `{logical_tier}` is now fixing it in place; "
+                    "the controller checks it again before publishing.")
+
+
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def check_output_line(text, limit=200):
+    """The last non-blank line of verifier output, without terminal colours or backticks."""
+    lines = [line.strip() for line in ANSI_ESCAPE.sub("", text).splitlines() if line.strip()]
+    return lines[-1].replace("`", "'")[:limit] if lines else ""
 
 
 def prepare_retained_repair(bead, token):

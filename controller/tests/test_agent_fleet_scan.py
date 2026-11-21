@@ -5206,6 +5206,53 @@ class BrokerWiringTests(unittest.TestCase):
             "repo": "o/r", "issue": 9, "title": "Storage", "bead": "fleet-repair", "source_bead": "", "attempt": "repair"})
 
 
+    def _repair_with_gitea(self, bead, replies):
+        with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan, "start_isolated", return_value=worker("repair-1")), \
+                patch.object(scan, "gitea", side_effect=replies) as api, \
+                patch.object(scan.beads, "set_metadata") as metadata:
+            scan.repair_retained_candidate(bead, "token")
+        return api, metadata
+
+    def test_retained_repair_leaves_one_progress_comment(self):
+        bead = self._repair_bead("local")
+        # Verifier output as the scanner keeps it, terminal colours included (MarketingStack #10).
+        bead["metadata"]["recovery_result"] = ("  \x1b[36m<span\x1b[39m\n\n"
+                                               " \x1b[31mFAIL\x1b[39m src/ui.test.ts > `heading`\n  \n")
+        api, metadata = self._repair_with_gitea(bead, [[], {"id": 41}])
+        posts = [c for c in api.call_args_list if c.args[2:3] == ("POST",)]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0].args[0], "/repos/o/r/issues/9/comments")
+        body = posts[0].args[3]["body"]
+        self.assertTrue(body.startswith("[fleet-progress:fleet-repair]"))
+        self.assertIn("(last line: `FAIL src/ui.test.ts > 'heading'`)", body)
+        self.assertNotIn("\x1b", body)
+        self.assertIn("repair worker", body)
+        metadata.assert_any_call("fleet-repair", progress_comment_id=41)
+
+    def test_a_later_repair_edits_the_same_progress_comment(self):
+        bead = self._repair_bead("local")
+        bead["metadata"].update(progress_comment_id=41, recovery_result="tests failed")
+        api, _ = self._repair_with_gitea(bead, [{"body": "older progress"}, {}])
+        self.assertEqual([c.args[2] if len(c.args) > 2 else "GET" for c in api.call_args_list],
+                         ["GET", "PATCH"])
+        self.assertEqual(api.call_args.args[0], "/repos/o/r/issues/comments/41")
+        self.assertIn("tests failed", api.call_args.args[3]["body"])
+
+    def test_a_failed_progress_comment_does_not_stop_the_repair(self):
+        bead = self._repair_bead("local")
+        with patch("builtins.print"):
+            api, metadata = self._repair_with_gitea(bead, RuntimeError("gitea down"))
+        api.assert_called()
+        self.assertEqual(metadata.call_args.kwargs.get("publication_state"), "repair-running")
+
+    def test_a_repo_bead_gets_no_progress_comment(self):
+        bead = self._repair_bead("local")
+        bead["metadata"].update(source_bead="app-1", source_database="app")
+        api, _ = self._repair_with_gitea(bead, [])
+        api.assert_not_called()
+
+
 class BrokerRefusalTests(unittest.TestCase):
     def setUp(self):
         prepared = patch.object(scan, "prepare_retained_repair",
@@ -12114,6 +12161,27 @@ class ScannerPublicationReviewTests(unittest.TestCase):
                 self.assertEqual(scan._head(launched[-1][0]), metadata["review_commit"])
             stuck.assert_not_called()
             self.assertGreaterEqual(stop.call_count, 3)
+
+    def test_review_and_review_repair_launches_say_so_on_the_issue(self):
+        """vap-25lg: a review round on a kept candidate is visible on the issue while it runs."""
+        for kind, expected in (("review", "fresh-context reviewer"), ("repair", "asked for changes")):
+            with self.subTest(kind=kind):
+                bead = {"id": "review-note", "status": "in_progress", "labels": [],
+                        "metadata": {"repo": "o/r", "issue": 7, "review_tier": "local",
+                                     "review_workspace": "/retained/candidate", "review_commit": "head",
+                                     "review_branch": "fix/issue-7", "review_round": 1}}
+                worker = scan.isolation.Worker("reviewer", "http://e", "k", "c", scan.isolation.OPENCODE)
+                with patch.object(scan, "parked_turn_taken", return_value=False), \
+                        patch.object(scan, "wait_for_ticket_agent", return_value=False), \
+                        patch.object(scan, "_head", return_value="head"), \
+                        patch.object(scan.recovery, "prepare"), \
+                        patch.object(scan, "project_settings", return_value={}), \
+                        patch.object(scan, "set_phase"), \
+                        patch.object(scan, "start_isolated", return_value=worker), \
+                        patch.object(scan, "report_progress") as progress:
+                    self.assertEqual(scan._start_publication_worker(bead, "token", kind, "p", 1, {}), 1)
+                progress.assert_called_once()
+                self.assertIn(expected, progress.call_args.args[2])
 
     def test_parked_review_waits_while_another_maintenance_worker_owns_the_repo(self):
         bead = {"id": "parked-review", "status": "in_progress", "labels": [],
