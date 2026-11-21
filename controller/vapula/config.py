@@ -26,11 +26,12 @@ SECRET = re.compile(r"^[!-~]{32,256}$")
 HOST = re.compile(r"^[a-z0-9.-]+(:[0-9]{1,5})?$")
 TOKEN_PREFIX = "vap_"
 # Defaults for the team-job caps; config.json's "team" object overrides them one by one.
-# worker_budget None leaves a frontier worker the fleet's own broker budget (fleet.project).
+# worker_budget and final_review_budget None leave a frontier worker the fleet's own broker
+# budget (fleet.project), which is no token cap unless the repository sets one.
 # builder_timeout_seconds None puts no wall-clock limit on a builder: a long piece may take
 # hours, and a stuck one is caught by the runtime's inactivity checks instead.
 TEAM_LIMITS = {"pieces": 12, "lead_runs": 25, "invalid_batches": 2, "review_rounds": 2,
-               "final_rounds": 2, "worker_budget": None, "final_review_budget": 800_000,
+               "final_rounds": 2, "worker_budget": None, "final_review_budget": None,
                "lead_timeout_seconds": 1800, "builder_timeout_seconds": None,
                "piece_review_timeout_seconds": 900, "piece_review_idle_timeout_seconds": 300,
                "final_review_timeout_seconds": 900,

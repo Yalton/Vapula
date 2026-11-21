@@ -235,7 +235,7 @@ export type TeamContext = { job_id: string; repos: string[]; summary: string; at
 export type StandingTeam = { id: string; team: Team; context_count: number };
 export type EventRole = "" | "lead" | "builder" | "piece-review" | "final-review";
 /** The running worker's broker grant so far (frontier workers only). */
-export type LiveUsage = { provider: string | null; input_tokens: number; output_tokens: number; requests: number; denied: number; budget: number; active: number };
+export type LiveUsage = { provider: string | null; input_tokens: number; output_tokens: number; requests: number; denied: number; budget: number | null; active: number };
 /** The newest worker event's time (null before the first) and the tool still running, if any. */
 export type Activity = { last_event_at: string | null; tool: string | null };
 export type Bead = { seq: number; title: string; state: string; note: string };

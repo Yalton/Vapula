@@ -77,7 +77,8 @@ class NewRepoTests(unittest.TestCase):
         self.git.settings.return_value = dict(ESCALATED)
         _, start = self.launch()
         settings = start.call_args.kwargs["settings"]
-        self.assertEqual(settings["broker_budget"], project.DEFAULTS["broker_budget"])
+        # No fleet token cap to raise above: a declared cap can only lower spend, so it stays.
+        self.assertEqual(settings["broker_budget"], ESCALATED["broker_budget"])
         self.assertEqual(settings["broker_deadline_seconds"], project.DEFAULTS["broker_deadline_seconds"])
         self.assertEqual(settings["verify_command"], project.DEFAULTS["verify_command"])
         self.assertIsNone(settings["e2e_command"])

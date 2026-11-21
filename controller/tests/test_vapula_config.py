@@ -88,7 +88,7 @@ class ConfigTests(unittest.TestCase):
         cfg = self.load_with({})
         self.assertEqual(cfg.limit("pieces"), 12)
         self.assertIsNone(cfg.limit("worker_budget"))  # the fleet's own per-worker budget
-        self.assertEqual(cfg.limit("final_review_budget"), 800_000)
+        self.assertIsNone(cfg.limit("final_review_budget"))  # no cap of its own either
         self.assertEqual((cfg.limit("lead_timeout_seconds"), cfg.limit("builder_timeout_seconds")),
                          (1800, None))  # builders: no wall-clock limit (vap-53ck)
         self.assertEqual((cfg.limit("piece_review_timeout_seconds"), cfg.limit("final_review_timeout_seconds")),

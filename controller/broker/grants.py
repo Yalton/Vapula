@@ -41,7 +41,7 @@ class Refused(Exception):
 class Grant:
     worker: str
     provider: str
-    budget: int
+    budget: int | None  # None: no token cap, only the deadline
     deadline: float
     input_tokens: int = 0
     output_tokens: int = 0
@@ -79,8 +79,8 @@ class GrantTable:
             raise ValueError("invalid worker name")
         if provider not in PROVIDERS:
             raise ValueError("unknown provider")
-        if not (_positive_int(token_budget) and _positive_int(deadline_seconds)):
-            raise ValueError("budget and deadline must be positive integers")
+        if not ((token_budget is None or _positive_int(token_budget)) and _positive_int(deadline_seconds)):
+            raise ValueError("budget must be null or a positive integer; deadline a positive integer")
         token = secrets.token_urlsafe(32)
         grant = Grant(worker, provider, token_budget, self.clock() + deadline_seconds)
         with self._lock:
@@ -97,7 +97,7 @@ class GrantTable:
             raise Refused(401, "unknown token")
         if self.clock() >= grant.deadline:
             raise Refused(401, "deadline passed")
-        if grant.input_tokens + grant.output_tokens >= grant.budget:
+        if grant.budget is not None and grant.input_tokens + grant.output_tokens >= grant.budget:
             raise Refused(429, "budget exhausted")
         return grant
 
@@ -134,7 +134,7 @@ class GrantTable:
                 # A request still uploading when its grant was revoked.
                 raise Refused(401, "grant revoked")
             spent = grant.input_tokens + grant.output_tokens
-            if spent + grant.reserved + reservation > grant.budget:
+            if grant.budget is not None and spent + grant.reserved + reservation > grant.budget:
                 raise Refused(429, "budget exhausted")
             grant.reserved += reservation
             grant.requests += 1

@@ -93,7 +93,7 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(thread["state"], "planning")
         args, kwargs = self.start.call_args
         self.assertEqual(args[2], "claude")
-        self.assertEqual(kwargs["settings"]["broker_budget"], 200_000)
+        self.assertEqual(kwargs["settings"]["broker_budget"], 3_000_000)  # the repository's, no planner cap
         self.assertIn(".fleet-plan.json", args[1])
         self.assertEqual(self.store.current_attempt(self.tid)["bead_seq"], 0)
 
@@ -395,7 +395,7 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(args[2], "claude")
         self.assertIn(".fleet-plan.json", args[1])
         self.assertEqual((kwargs["read_only"], kwargs["writable"]), (True, (".fleet-plan.json",)))
-        self.assertEqual(kwargs["settings"]["broker_budget"], 200_000)
+        self.assertEqual(kwargs["settings"]["broker_budget"], 3_000_000)  # the repository's, no planner cap
         self.assertNotIn("local-small", args[1])
         self.assertNotIn("small coding model", args[1])
 
@@ -1272,7 +1272,7 @@ class ProjectPlanningTests(unittest.TestCase):
         self.assertEqual((kwargs["read_only"], kwargs["writable"]), (True, (".fleet-breakdown.json", ".fleet-spec.md")))
         self.assertEqual(kwargs["agent_id"], "claude")
         self.assertNotIn("team_token", kwargs)
-        self.assertLessEqual(kwargs["settings"]["broker_budget"], engine.PLANNER_BUDGET)
+        self.assertEqual(kwargs["settings"]["broker_budget"], self.git.settings.return_value["broker_budget"])
         self.assertIn("A calculator with a CLI", args[1])
         self.assertIn(".fleet-spec.md", args[1])  # a concept: the planner writes the spec too
         # Cloned from Gitea by the controller (its token stays out of the checkout), at the integration branch.

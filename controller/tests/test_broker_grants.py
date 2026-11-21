@@ -56,6 +56,15 @@ class GrantTableTests(unittest.TestCase):
         self.table.charge(grant, 60, 40)
         self.refused(429, "budget exhausted", self.table.check, token)
 
+    def test_no_budget_never_refuses_for_tokens(self):
+        token = self.table.register(WORKER, "claude", None, 60)
+        grant = self.table.check(token)
+        self.table.charge(grant, 50_000_000, 1_000_000)
+        self.table.admit(self.table.check(token), 10_000_000)
+        self.assertEqual(self.table.check(token).budget, None)
+        self.now[0] += 61
+        self.refused(401, "deadline passed", self.table.check, token)
+
     def test_concurrency_limit_is_403_and_finish_frees_a_slot(self):
         grant = self.table.check(self.table.register(WORKER, "claude", 100, 60))
         for _ in range(grants.MAX_CONCURRENT):
@@ -100,7 +109,8 @@ class GrantTableTests(unittest.TestCase):
 
     def test_invalid_registration_is_rejected(self):
         for args in (("../escape", "claude", 1, 1), (WORKER, "gemini", 1, 1),
-                     (WORKER, "claude", 0, 1), (WORKER, "claude", 1, 0), (WORKER, "claude", True, 1)):
+                     (WORKER, "claude", 0, 1), (WORKER, "claude", 1, 0), (WORKER, "claude", True, 1),
+                     (WORKER, "claude", None, None), (WORKER, "claude", "lots", 1)):
             with self.assertRaises(ValueError):
                 self.table.register(*args)
 
