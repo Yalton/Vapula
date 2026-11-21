@@ -18,7 +18,8 @@ COMMAND_LIMIT = 2000
 LIMITS = {  # field: (lowest, highest, default)
     "max_iterations": (1, 50, 5),
     "max_minutes": (5, 1440, 480),
-    "token_budget": (50_000, 50_000_000, 3_000_000),
+    # No token limit unless the submitter sets one: the iteration and wall-clock caps bound the loop.
+    "token_budget": (50_000, 50_000_000, None),
     "check_timeout_seconds": (10, 3600, 600),
 }
 DIRECTIONS = ("min", "max")
@@ -82,6 +83,9 @@ def parse(raw):
                     direction=direction)
     for field, (low, high, default) in LIMITS.items():
         value = raw.get(field, default)
+        if value is None and default is None:
+            goal[field] = None
+            continue
         if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
             raise GoalError(field, f"{field} must be a whole number from {low} to {high}")
         goal[field] = value
@@ -186,7 +190,9 @@ def stuck(iterations):
 
 
 def review_reserve(goal):
-    """The tokens this goal's iterations leave for its publication review."""
+    """The tokens this goal's iterations leave for its publication review (0 with no token limit)."""
+    if goal.get("token_budget") is None:
+        return 0
     return min(REVIEW_RESERVE, goal["token_budget"] // 4)
 
 
@@ -198,7 +204,8 @@ def cap_reason(goal, *, next_seq, elapsed_seconds, tokens_charged, iterations):
         return f"iteration cap reached ({goal['max_iterations']})"
     if elapsed_seconds is not None and elapsed_seconds >= goal["max_minutes"] * 60:
         return f"wall-clock cap reached ({goal['max_minutes']} minutes)"
-    if goal["token_budget"] - tokens_charged < MIN_GRANT + review_reserve(goal):
+    if (goal.get("token_budget") is not None
+            and goal["token_budget"] - tokens_charged < MIN_GRANT + review_reserve(goal)):
         return f"token budget spent ({tokens_charged:,} of {goal['token_budget']:,} tokens)"
     return ""
 
@@ -277,7 +284,8 @@ def pr_section(goal, outcome, iterations, tokens_charged):
     lines = [f"**Goal {'met' if met else 'not met'}**" + ("" if met else f": {outcome.removeprefix('not met: ')}"),
              "", f"Stop condition: {condition(goal)}.",
              f"Caps: {goal['max_iterations']} iterations, {goal['max_minutes']} minutes, "
-             f"{goal['token_budget']:,} frontier tokens ({tokens_charged:,} charged).", "",
+             + (f"{goal['token_budget']:,} frontier tokens" if goal.get("token_budget") is not None
+                else "no token limit") + f" ({tokens_charged:,} charged).", "",
              "| Iteration | Commit | Check | Metric |", "| --- | --- | --- | --- |"]
     for row in iterations:
         if row["outcome"] == "running":
