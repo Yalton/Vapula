@@ -297,10 +297,11 @@ def snapshot_source() -> Path:
     if _SNAPSHOT is None:
         _SNAPSHOT = tempfile.TemporaryDirectory()
         root = Path(_SNAPSHOT.name) / "controller"
-        ls = subprocess.run(["git", "-C", str(SRC), "ls-files", "-co", "--exclude-standard", "-z", "."],
-                            capture_output=True, text=True)
-        if ls.returncode == 0:
-            listed = [p for p in ls.stdout.split("\0") if p]
+        has_git = (SRC.parent / ".git").exists() or (SRC / ".git").exists()
+        if has_git:
+            listed = [p for p in subprocess.run(
+                ["git", "-C", str(SRC), "ls-files", "-co", "--exclude-standard", "-z", "."],
+                check=True, capture_output=True, text=True).stdout.split("\0") if p]
         else:
             # Running in an unpacked snapshot without .git (e.g. vapula run):
             # the snapshot is already filtered by git ls-files on the client.
