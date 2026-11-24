@@ -292,8 +292,11 @@ CREATE TABLE IF NOT EXISTS orchestrator_budget_events (
   day TEXT NOT NULL,
   kind TEXT NOT NULL,
   work_id TEXT NOT NULL,
+  attempt TEXT NOT NULL DEFAULT '',
   target TEXT NOT NULL DEFAULT '',
-  created_at REAL NOT NULL);
+  grant_item_id TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  UNIQUE (day, kind, work_id, attempt));
 CREATE INDEX IF NOT EXISTS orchestrator_budget_events_day ON orchestrator_budget_events (day);
 CREATE TABLE IF NOT EXISTS orchestrator_session_usage (
   session_id TEXT PRIMARY KEY,

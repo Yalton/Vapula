@@ -83,11 +83,35 @@ class OrchestratorBudgetTests(unittest.TestCase):
         self.assertTrue(granted.allowed)
         self.assertEqual(granted.approval_batch_id, frontier.approval_batch_id)
 
+        # Failed launch calls release() -> restores the one-shot grant so retry succeeds!
+        self.assertTrue(budget.release("work-1", kind="job_start", day=granted.day))
+        self.assertEqual(budget.used_today(), 0)
+        retried_after_release = budget.check_and_reserve("work-1", kind="job_start", budget_class="frontier", repo="example-owner/example-repo")
+        self.assertTrue(retried_after_release.allowed)
+        self.assertEqual(retried_after_release.approval_batch_id, frontier.approval_batch_id)
+
         # Different long work_ids with identical 70-char prefixes get distinct hashed client_refs.
         prefix = "mission.very.long.prefix." + "x" * 60
         b1 = budget.check_and_reserve(prefix + "-a", kind="job_start", budget_class="frontier", repo="example-owner/example-repo")
         b2 = budget.check_and_reserve(prefix + "-b", kind="job_start", budget_class="frontier", repo="example-owner/example-repo")
         self.assertNotEqual(b1.approval_batch_id, b2.approval_batch_id)
+
+    def test_reprompts_for_same_work_id_count_each_attempt_and_release_uses_own_day(self):
+        budget = orchestrator_budget.OrchestratorBudget(self.store, self._cfg(2), clock=lambda: self.now[0])
+        r1 = budget.check_and_reserve("work-x", kind="reprompt", attempt="1", budget_class="frontier")
+        r2 = budget.check_and_reserve("work-x", kind="reprompt", attempt="2", budget_class="frontier")
+        r3 = budget.check_and_reserve("work-x", kind="reprompt", attempt="3", budget_class="frontier")
+        self.assertTrue(r1.allowed and r2.allowed)
+        self.assertFalse(r3.allowed)
+        self.assertEqual(r3.reason, "daily frontier budget reached")
+        self.assertEqual(budget.used_today(), 2)
+
+        # Advancing clock past midnight and releasing attempt "2" still releases its own recorded day!
+        orig_day = r2.day
+        self.now[0] += 86400
+        self.assertNotEqual(budget.day_key(), orig_day)
+        self.assertTrue(budget.release("work-x", kind="reprompt", attempt="2"))
+        self.assertEqual(budget.used_today(at=self.now[0] - 86400), 1)
 
     def test_reservations_are_idempotent_releasable_and_approval_error_denies_cleanly(self):
         from unittest.mock import patch

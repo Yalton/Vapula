@@ -6,12 +6,15 @@ user/fleet frontier jobs):
   live-session re-prompts per day in ``config.orchestrator.timezone`` (default
   ``America/Chicago``). ``None`` (the default) asks the owner via the Vapula Inbox
   before every frontier start or re-prompt.
+- Reservations are keyed by ``(day, kind, work_id, attempt)`` with a UNIQUE constraint:
+  retrying the same attempt is idempotent, while each distinct re-prompt or retry attempt
+  (different ``attempt`` discriminator) counts separately against the daily cap.
 - When the cap is unset, 0, or reached, queues an idempotent ``ask_owner`` batch in the
   Vapula Inbox. If the owner answers ``allow_once`` on that batch, the next
-  ``check_and_reserve()`` consumes the approval as a one-shot grant (marking the item
-  acted) and allows the run.
-- Reservations are idempotent per ``(day, kind, work_id)``, and ``release()`` frees a
-  reservation if launching the job or re-prompt fails.
+  ``check_and_reserve()`` atomically consumes the approval (guarding ``acted_at IS NULL``)
+  and inserts the reservation in one transaction.
+- ``release()`` deletes the reservation on its own recorded day (even across midnight)
+  and restores any consumed one-shot grant so a retry after a failed launch is not stuck.
 - Live sessions that run out of usage are marked unavailable until their reset window
   expires; work targeting an unavailable session is routed to the fleet instead of
   re-prompting the exhausted session.
@@ -37,6 +40,7 @@ class BudgetDecision:
     allowed: bool
     used: int
     cap: int | None
+    day: str = ""
     reason: str = ""
     approval_batch_id: str | None = None
 
@@ -66,8 +70,8 @@ class OrchestratorBudget:
         return datetime.fromtimestamp(ts, tz=self.tz).strftime("%Y-%m-%d")
 
     @staticmethod
-    def _client_ref(day: str, kind: str, work_id: str) -> str:
-        digest = hashlib.sha256(f"{day}\0{kind}\0{work_id}".encode("utf-8")).hexdigest()[:32]
+    def _client_ref(day: str, kind: str, work_id: str, attempt: str) -> str:
+        digest = hashlib.sha256(f"{day}\0{kind}\0{work_id}\0{attempt}".encode("utf-8")).hexdigest()[:32]
         return f"orch-budget:{day}:{kind}:{digest}"
 
     def used_today(self, at: float | None = None) -> int:
@@ -79,51 +83,35 @@ class OrchestratorBudget:
             ).fetchone()
             return int(row[0]) if row else 0
 
-    def _consume_owner_grant(self, client_ref: str, *, at: float) -> str | None:
-        """If the owner answered 'allow_once' on this batch and it has not been consumed,
-        mark it acted and return the batch id; else return None."""
-        with closing(self.store._connect()) as db:
-            row = db.execute(
-                "SELECT id FROM approval_batches WHERE principal_id = 'orchestrator' "
-                "AND client_ref = ? AND withdrawn_at IS NULL",
-                (client_ref,),
-            ).fetchone()
-        if row is None:
-            return None
-        batch = self.store.approval_batch(row["id"])
-        if not batch or not batch.get("items"):
-            return None
-        item = batch["items"][0]
-        if item.get("answer") == "allow_once" and not item.get("acted_at") and not item.get("dismissed"):
-            self.store.approval_acted(
-                item["id"], "orchestrator", batch["repo"],
-                "consumed one-shot frontier budget grant", at=at,
-            )
-            return batch["id"]
-        return None
-
     def check_and_reserve(
         self,
         work_id: str,
         *,
         kind: str = "job_start",
+        attempt: str = "",
         budget_class: str = "frontier",
         repo: str = "",
         target: str = "",
         label: str = "orchestrator",
         at: float | None = None,
     ) -> BudgetDecision:
-        """Reserve one orchestrator frontier slot (idempotent per day/kind/work_id) or ask the owner."""
+        """Reserve one orchestrator frontier slot (idempotent per day/kind/work_id/attempt) or ask the owner."""
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {sorted(KINDS)}")
         ts = self.clock() if at is None else at
         day = self.day_key(ts)
         cap = self.daily_cap
+        attempt_key = str(attempt)
 
         if budget_class != "frontier":
-            return BudgetDecision(allowed=True, used=self.used_today(ts), cap=cap)
+            return BudgetDecision(allowed=True, used=self.used_today(ts), cap=cap, day=day)
 
-        # Idempotent check + atomic reservation when within cap.
+        client_ref = self._client_ref(day, kind, work_id, attempt_key)
+
+        # Single atomic transaction covers:
+        # 1. idempotent replay for (day, kind, work_id, attempt)
+        # 2. reservation within daily_frontier_cap
+        # 3. atomic consumption of an owner-approved one-shot Inbox grant (acted_at IS NULL)
         with closing(self.store._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             used = int(db.execute(
@@ -131,41 +119,52 @@ class OrchestratorBudget:
                 (day,),
             ).fetchone()[0])
             already = db.execute(
-                "SELECT 1 FROM orchestrator_budget_events WHERE day = ? AND kind = ? AND work_id = ?",
-                (day, kind, work_id),
+                "SELECT 1 FROM orchestrator_budget_events "
+                "WHERE day = ? AND kind = ? AND work_id = ? AND attempt = ?",
+                (day, kind, work_id, attempt_key),
             ).fetchone()
             if already is not None:
-                return BudgetDecision(allowed=True, used=used, cap=cap)
+                return BudgetDecision(allowed=True, used=used, cap=cap, day=day)
+
             if cap is not None and cap > 0 and used < cap:
                 db.execute(
-                    "INSERT INTO orchestrator_budget_events (day, kind, work_id, target, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (day, kind, work_id, target, ts),
+                    "INSERT INTO orchestrator_budget_events "
+                    "(day, kind, work_id, attempt, target, grant_item_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, '', ?)",
+                    (day, kind, work_id, attempt_key, target, ts),
                 )
-                return BudgetDecision(allowed=True, used=used + 1, cap=cap)
+                return BudgetDecision(allowed=True, used=used + 1, cap=cap, day=day)
 
-        # Cap is unset, 0, or reached: check for a one-shot owner approval in the Inbox first.
-        client_ref = self._client_ref(day, kind, work_id)
-        granted_batch = self._consume_owner_grant(client_ref, at=ts)
-        if granted_batch is not None:
-            with closing(self.store._connect()) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute(
-                    "INSERT INTO orchestrator_budget_events (day, kind, work_id, target, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (day, kind, work_id, target, ts),
+            grant = db.execute(
+                "SELECT b.id AS batch_id, i.id AS item_id "
+                "FROM approval_batches b JOIN approval_items i ON i.batch_id = b.id "
+                "WHERE b.principal_id = 'orchestrator' AND b.client_ref = ? "
+                "AND b.withdrawn_at IS NULL AND i.answer = 'allow_once' "
+                "AND i.acted_at IS NULL AND i.dismissed_at IS NULL "
+                "ORDER BY i.position LIMIT 1",
+                (client_ref,),
+            ).fetchone()
+            if grant is not None:
+                updated = db.execute(
+                    "UPDATE approval_items SET acted = ?, acted_at = ? "
+                    "WHERE id = ? AND acted_at IS NULL",
+                    ("consumed one-shot frontier budget grant", ts, grant["item_id"]),
                 )
-                used = int(db.execute(
-                    "SELECT COUNT(*) FROM orchestrator_budget_events WHERE day = ?",
-                    (day,),
-                ).fetchone()[0])
-            return BudgetDecision(
-                allowed=True,
-                used=used,
-                cap=cap,
-                reason="owner approved one-shot frontier grant",
-                approval_batch_id=granted_batch,
-            )
+                if updated.rowcount == 1:
+                    db.execute(
+                        "INSERT INTO orchestrator_budget_events "
+                        "(day, kind, work_id, attempt, target, grant_item_id, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (day, kind, work_id, attempt_key, target, grant["item_id"], ts),
+                    )
+                    return BudgetDecision(
+                        allowed=True,
+                        used=used + 1,
+                        cap=cap,
+                        day=day,
+                        reason="owner approved one-shot frontier grant",
+                        approval_batch_id=grant["batch_id"],
+                    )
 
         reason = (
             "daily frontier budget requires owner approval"
@@ -182,6 +181,7 @@ class OrchestratorBudget:
             allowed=False,
             used=used,
             cap=cap,
+            day=day,
             reason=reason,
             approval_batch_id=batch_id,
         )
@@ -191,18 +191,37 @@ class OrchestratorBudget:
         work_id: str,
         *,
         kind: str = "job_start",
-        at: float | None = None,
+        attempt: str = "",
+        day: str | None = None,
     ) -> bool:
-        """Release a reserved slot when starting the job or re-prompt failed."""
+        """Release a reserved slot on its own day when launching fails, restoring any consumed one-shot grant."""
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {sorted(KINDS)}")
-        day = self.day_key(at)
+        attempt_key = str(attempt)
         with closing(self.store._connect()) as db, db:
-            cur = db.execute(
-                "DELETE FROM orchestrator_budget_events WHERE day = ? AND kind = ? AND work_id = ?",
-                (day, kind, work_id),
-            )
-            return cur.rowcount > 0
+            db.execute("BEGIN IMMEDIATE")
+            if day is not None:
+                row = db.execute(
+                    "SELECT id, grant_item_id FROM orchestrator_budget_events "
+                    "WHERE day = ? AND kind = ? AND work_id = ? AND attempt = ?",
+                    (day, kind, work_id, attempt_key),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT id, grant_item_id FROM orchestrator_budget_events "
+                    "WHERE kind = ? AND work_id = ? AND attempt = ? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (kind, work_id, attempt_key),
+                ).fetchone()
+            if row is None:
+                return False
+            db.execute("DELETE FROM orchestrator_budget_events WHERE id = ?", (row["id"],))
+            if row["grant_item_id"]:
+                db.execute(
+                    "UPDATE approval_items SET acted = '', acted_at = NULL WHERE id = ?",
+                    (row["grant_item_id"],),
+                )
+            return True
 
     def _queue_budget_ask(
         self,
