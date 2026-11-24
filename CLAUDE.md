@@ -5,7 +5,7 @@ Shared conventions (`base`, `web-service`, `orchestrator`), git authority, and t
 ## Build & Test
 
 ```bash
-pytest -q
+cd controller && python3 -m pytest tests -q
 ```
 
 ## Notes
