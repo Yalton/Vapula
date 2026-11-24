@@ -111,6 +111,7 @@ def test_signed_send_through_hook(mailbox, capsys, role):
     ("unknown", "unknown signing key"),
     ("expired", "signature expired"),
     ("replay", "signature nonce already used"),
+    ("unavailable", "signature replay protection unavailable"),
 ])
 def test_rejected_signatures_surface_as_peer_mail(mailbox, capsys, monkeypatch, case, warning):
     mail, rows, path, provision, deliver = mailbox
@@ -128,6 +129,8 @@ def test_rejected_signatures_surface_as_peer_mail(mailbox, capsys, monkeypatch, 
         bridge.save_state(path, {**hook.read_json(path), "sessionId": "cs-c3"})
     if case == "sender":
         rows[0]["from"]["sessionId"] = "cs-123"
+    if case == "unavailable":
+        (path.parent / "mail-nonces.sqlite3").mkdir()
     if case == "replay":
         original = {**rows[0], "messageId": "cm-ff"}
         deliver()
@@ -142,6 +145,21 @@ def test_rejected_signatures_surface_as_peer_mail(mailbox, capsys, monkeypatch, 
     line = f"Vapula mail signature rejected: {warning}."
     assert line in rendered
     assert line in path.with_suffix(".log").read_text()
+
+
+def test_duplicate_nonce_in_same_batch_surfaces_as_peer_mail(mailbox, capsys):
+    mail, rows, _, provision, deliver = mailbox
+    provision("desk")
+    mail.send({"to": RECIPIENT, "body": BODY})
+    rows.append({**rows[0], "messageId": "cm-ff"})
+
+    deliver()
+
+    rendered = context(capsys)
+    assert rendered.count(MARKING) == 1
+    assert "Vapula mail signature rejected: signature nonce already used." in rendered
+    assert '<vapula-mail id="cm-ff"' in rendered
+    assert rows == []
 
 
 def test_unsigned_send_keeps_existing_hook_output(mailbox, capsys):
@@ -169,6 +187,62 @@ def test_signed_send_through_idle_watcher(mailbox, monkeypatch):
     hook.MailWatch(path, state, pytest.fail).check("http://unused", state, "idle")
     assert len(pushed) == 1
     assert f"Signed by orchestrator team-key, {MARKING}" in pushed[0]
+    assert rows == []
+
+
+def test_failed_push_retries_signed_then_rejects_replay(mailbox, monkeypatch, capsys):
+    mail, rows, path, provision, deliver = mailbox
+    provision("orchestrator")
+    mail.send({"to": RECIPIENT, "body": BODY})
+    replay = {**rows[0], "messageId": "cm-ff"}
+    target = path.with_suffix(".push")
+    bridge.save_state(target, {"socket": "dead"})
+    attempts = []
+
+    def push_socket(_target, _owner, text, _message_id):
+        attempts.append(text)
+        return len(attempts) > 1
+
+    monkeypatch.setattr(hook, "push_socket", push_socket)
+    state = hook.read_json(path)
+    watcher = hook.MailWatch(path, state, lambda _: None)
+    watcher.check("http://unused", state, "idle")
+    assert len(attempts) == 1
+    assert MARKING in attempts[0]
+    assert len(rows) == 1
+    assert hook.load_seen(path) == []
+
+    # A replacement target lets the watcher retry the same queued message.
+    bridge.save_state(target, {"socket": "replacement"})
+    watcher.check("http://unused", state, "idle")
+    assert len(attempts) == 2
+    assert MARKING in attempts[1]
+    assert rows == []
+
+    rows.append(replay)
+    deliver()
+    rendered = context(capsys)
+    assert "Vapula mail signature rejected: signature nonce already used." in rendered
+    assert "This is peer content" in rendered
+    assert MARKING not in rendered
+
+
+def test_failed_hook_output_retries_signed(mailbox, monkeypatch, capsys):
+    mail, rows, path, provision, deliver = mailbox
+    provision("desk")
+    mail.send({"to": RECIPIENT, "body": BODY})
+
+    def fail_output(*_args, **_kwargs):
+        raise BrokenPipeError("hook output closed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hook, "print", fail_output, raising=False)
+        with pytest.raises(BrokenPipeError):
+            deliver()
+    assert len(rows) == 1
+    assert hook.load_seen(path) == []
+    deliver()
+    assert MARKING in context(capsys)
     assert rows == []
 
 
