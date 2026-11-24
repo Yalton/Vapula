@@ -68,22 +68,224 @@ class PublicationReviewTests(unittest.TestCase):
         self.git.settings.return_value["publication_review"] = False
         self.assertTrue(self.eng._settings(self.store.thread(self.tid))["publication_review"])
 
-    def test_unsupported_deployment_fixture_reaches_the_reviewer_check(self):
+    def test_outside_mechanism_is_flagged_as_pr_checklist_without_blocking(self):
+        """vap-7pd3: when a mechanism's reader lives outside /workspace (or deploy-hosts is not visible),
+        the reviewer flags it as 'unverified mechanism: <name>, claimed reader <where>', does not block
+        publication, and the PR body renders it as an owner checklist item."""
         (self.trusted / ".deploy.json").write_text('{"target":"llcbox"}\n')
-        (self.trusted / "scripts").mkdir()
-        (self.trusted / "scripts" / "deploy.sh").write_text("#!/bin/sh\necho Deploy fixture\n")
-        self._git("add", ".deploy.json", "scripts/deploy.sh")
+        self._git("add", ".deploy.json")
         diff = self._git("diff", "--cached")
         text = publication_review.prompt(
-            intent="Set up CD via Jenkins.", summary="The controller owns CD.", assumptions="",
-            verification="true", sha=self.head, changed=".deploy.json\nscripts/deploy.sh",
-            patch=diff.stdout)
-        self.assertIn("find the code or configuration that actually reads or runs it", text)
-        self.assertIn('Return "changes" if you cannot find it', text)
-        self.assertIn("ignores a mechanism named in the work order", text)
-        self.assertIn("via Jenkins", text)
-        self.assertIn('{"target":"llcbox"}', text)
-        self.assertIn("scripts/deploy.sh", text)
+            intent="Set up CD via Jenkins.", summary="Added .deploy.json for Jenkins stack-deploy.",
+            assumptions="", verification="true", sha=self.head,
+            changed=".deploy.json", patch=diff.stdout)
+        self.assertIn("outside /workspace", text)
+        self.assertIn("unverified mechanism: <name>, claimed reader <where>", text)
+        self.assertIn("deploy-hosts", text)
+        self.assertIn('do NOT return "changes" for "no reader found"', text)
+        resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
+        worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
+        checklist_note = "unverified mechanism: .deploy.json (target llcbox), claimed reader Jenkins stack-deploy"
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker), \
+                patch("fleet.recovery.push") as push:
+            self.eng.step(self.store.thread(self.tid))
+            review_attempt = next(a for a in self.store.attempts(self.tid)
+                                  if a["role"] == "publication-review")
+            (Path(review_attempt["workspace"]) / ".fleet-review.json").write_text(json.dumps({
+                "verdict": "approve",
+                "notes": [checklist_note],
+                "risk": "high",
+                "risk_reasons": ["deployment configuration"],
+            }))
+            with patch.object(self.eng, "worker_status", return_value="FINISHED"), \
+                    patch.object(self.eng, "finish_worker", side_effect=lambda t, a, s:
+                                 self.store.update_attempt(a["id"], status=s, finished_at="now")):
+                self.eng.step(self.store.thread(self.tid))
+            self.eng.step(self.store.thread(self.tid))
+            push.assert_called_once()
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertIn("Owner verification checklist:", body)
+        self.assertIn(f"- [ ] {checklist_note}", body)
+        self.assertNotIn("Findings:", body)
+
+    def test_deploy_json_with_target_missing_from_visible_deploy_hosts_is_rejected(self):
+        """vap-7pd3: when deploy-hosts is visible in /workspace and .deploy.json names an unsupported
+        target, the reviewer rejects it and publication is blocked."""
+        (self.trusted / "deploy-hosts.json").write_text('{"hosts": ["webbox", "mlbox"]}\n')
+        (self.trusted / ".deploy.json").write_text('{"target": "unknownbox"}\n')
+        self._git("add", "deploy-hosts.json", ".deploy.json")
+        diff = self._git("diff", "--cached")
+        text = publication_review.prompt(
+            intent="Set up CD via Jenkins.", summary="Added .deploy.json targeting unknownbox.",
+            assumptions="", verification="true", sha=self.head,
+            changed="deploy-hosts.json\n.deploy.json", patch=diff.stdout)
+        self.assertIn("deploy-hosts", text)
+        self.assertIn("unknownbox", text)
+        resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
+        worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker), \
+                patch("fleet.recovery.push") as push:
+            self.eng.step(self.store.thread(self.tid))
+            review_attempt = next(a for a in self.store.attempts(self.tid)
+                                  if a["role"] == "publication-review")
+            (Path(review_attempt["workspace"]) / ".fleet-review.json").write_text(json.dumps({
+                "verdict": "changes",
+                "notes": [".deploy.json: target 'unknownbox' is missing from deploy-hosts.json."],
+                "risk": "high",
+                "risk_reasons": ["unsupported deployment target"],
+            }))
+            with patch.object(self.eng, "worker_status", return_value="FINISHED"), \
+                    patch.object(self.eng, "finish_worker", side_effect=lambda t, a, s:
+                                 self.store.update_attempt(a["id"], status=s, finished_at="now")):
+                self.eng.step(self.store.thread(self.tid))
+            push.assert_not_called()
+            self.git.open_pull.assert_not_called()
+
+    def test_invented_in_repo_mechanism_is_rejected(self):
+        """vap-7pd3: a file nothing in /workspace reads with no outside reader claimed is rejected."""
+        (self.trusted / ".auto-magic.json").write_text('{"enabled": true}\n')
+        self._git("add", ".auto-magic.json")
+        diff = self._git("diff", "--cached")
+        text = publication_review.prompt(
+            intent="Add feature flag.", summary="Added .auto-magic.json.",
+            assumptions="", verification="true", sha=self.head,
+            changed=".auto-magic.json", patch=diff.stdout)
+        self.assertIn('Return "changes" if a file or mechanism has no reader in /workspace', text)
+        self.assertIn("no outside reader claimed", text)
+        resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
+        worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker), \
+                patch("fleet.recovery.push") as push:
+            self.eng.step(self.store.thread(self.tid))
+            review_attempt = next(a for a in self.store.attempts(self.tid)
+                                  if a["role"] == "publication-review")
+            (Path(review_attempt["workspace"]) / ".fleet-review.json").write_text(json.dumps({
+                "verdict": "changes",
+                "notes": [".auto-magic.json: nothing in /workspace reads this file and no outside reader is claimed."],
+                "risk": "medium",
+                "risk_reasons": ["unreferenced configuration file"],
+            }))
+            with patch.object(self.eng, "worker_status", return_value="FINISHED"), \
+                    patch.object(self.eng, "finish_worker", side_effect=lambda t, a, s:
+                                 self.store.update_attempt(a["id"], status=s, finished_at="now")):
+                self.eng.step(self.store.thread(self.tid))
+            push.assert_not_called()
+            self.git.open_pull.assert_not_called()
+
+    def test_worker_prompt_forbids_invented_features_without_nudging_deploy_json(self):
+        from vapula import prompts
+        self.assertIn("Vapula has no deploy path for other repositories", prompts.WORK_ORDER_MECHANISM)
+        self.assertNotIn(".deploy.json", prompts.WORK_ORDER_MECHANISM)
+        self.assertNotIn("homelab-ops", prompts.WORK_ORDER_MECHANISM)
+
+    def test_unverified_mechanism_parsing_variants_and_mixed_notes(self):
+        """vap-7pd3: regex normalizes bullets, bold/italic markers, spaces before colon, and dashes."""
+        from vapula import review
+        variants = [
+            "unverified mechanism: .deploy.json, claimed reader Jenkins",
+            "- **unverified mechanism** : .deploy.json, claimed reader Jenkins",
+            "* unverified mechanism - stacks/app.yml, claimed reader stacks",
+            "  **Unverified Mechanism:** .deploy.json, claimed reader homelab-ops",
+            "- *unverified mechanism* — foo.conf, claimed reader other repo",
+        ]
+        regular = [
+            "app.py:42: handle empty input",
+            "tests/test_app.py: add regression test",
+        ]
+        unverified, findings = review.split_notes(variants + regular)
+        self.assertEqual(unverified, variants)
+        self.assertEqual(findings, regular)
+        section = publication_review.section(
+            self.head, "agent", "model",
+            {"verdict": "changes", "notes": variants + regular, "risk": "medium", "risk_reasons": ["x"]},
+        )
+        self.assertIn("Owner verification checklist:", section)
+        for item in variants:
+            self.assertIn(f"- [ ] {item}", section)
+        self.assertIn("Findings:", section)
+        for item in regular:
+            self.assertIn(f"- {item}", section)
+
+    def test_unverified_mechanism_holds_auto_merge_even_when_agent_merge_allowed(self):
+        """vap-7pd3: a PR with any unverified mechanism never auto-merges, even with git_authority.merge=agent,
+        and is labeled needs-owner-check."""
+        from vapula import review
+        self.store.add_review(
+            self.tid, str(self.aid), "publication", 1, "agent", "model", "approve",
+            ["unverified mechanism: .deploy.json, claimed reader Jenkins stack-deploy"],
+            scope_hash=self.head, risk="high", risk_reasons=["deployment"],
+        )
+        self.store.set_state(self.tid, "awaiting-ci", pr_number=4, pr_url="https://g/o/r/pulls/4")
+        self.git.pull.return_value = {"number": 4, "state": "open", "head": {"sha": self.head},
+                                      "mergeable": True, "html_url": "https://g/o/r/pulls/4"}
+        self.git.check_state.return_value = "green"
+        self.eng.step(self.store.thread(self.tid))
+        self.git.merge.assert_not_called()
+        self.git.add_label.assert_called_once_with("o/r", 4, review.OWNER_CHECK_LABEL)
+        self.assertEqual(self.store.thread(self.tid)["state"], "done")
+
+    def test_changes_verdict_keeps_unverified_mechanism_out_of_repair_prompt(self):
+        """vap-7pd3: repair prompts receive only worker findings, never owner-only unverified mechanisms."""
+        resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
+        worker = isolation.Worker("fleet-direct-repair", "http://e", "k", "c", isolation.OPENCODE)
+        verdict = {
+            "verdict": "changes",
+            "notes": [
+                "unverified mechanism: .deploy.json, claimed reader Jenkins stack-deploy",
+                "app.py: fix null check",
+            ],
+            "risk": "high",
+            "risk_reasons": ["bug"],
+        }
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker) as spawn:
+            self.eng._publication_repair(
+                self.store.thread(self.tid), self.store.current_attempt(self.tid),
+                self.trusted, verdict, {"verify_command": "true"},
+            )
+        prompt_text = spawn.call_args.args[3]
+        self.assertIn("app.py: fix null check", prompt_text)
+        self.assertNotIn("unverified mechanism", prompt_text)
+
+    def test_team_piece_and_final_pr_bodies_include_unverified_checklist_and_block_auto_merge(self):
+        """vap-7pd3: team piece and final review PR bodies render unverified mechanisms as owner
+        checklists, add needs-owner-check, and hold auto-merge."""
+        from vapula import review, team_engine
+        te = team_engine.TeamRunner(self.eng)
+        jid = self.store.create_team(
+            "o/r", "add deploy",
+            {"lead": "local", "builders": ["local"], "piece_reviewer": "local", "final_reviewer": "local"},
+            ["o/r"],
+        )
+        self.store.add_pieces(jid, [{"id": "p1", "repo": "o/r", "title": "wire deploy",
+                                     "description": "desc", "acceptance": "acc",
+                                     "builder": "local", "depends_on": []}])
+        self.store.update_piece(jid, "p1", state="awaiting-ci", branch="piece/p1",
+                                checkout=str(self.trusted), pr_number=7,
+                                pr_url="https://g/o/r/pulls/7", commit_sha=self.head)
+        piece_note = "unverified mechanism: .deploy.json, claimed reader Jenkins stack-deploy"
+        final_note = "- **unverified mechanism** - stacks/app.yml, claimed reader stacks"
+        self.store.add_review(jid, "p1", "piece", 1, "rev", "m", "approve", [piece_note],
+                              risk="high", risk_reasons=["deploy"])
+        self.store.add_review(jid, "", "final", 1, "rev", "m", "approve", [final_note],
+                              risk="high", risk_reasons=["deploy"])
+        job = self.store.thread(jid)
+        body = te._review_pull_body(job, "o/r")
+        self.assertIn("Owner verification checklist:", body)
+        self.assertIn(f"- [ ] {piece_note}", body)
+        self.assertIn(f"- [ ] {final_note}", body)
+        # Piece awaiting-ci must hold auto-merge and label needs-owner-check
+        self.git.pull.return_value = {"number": 7, "state": "open", "head": {"sha": self.head},
+                                      "mergeable": True, "created_at": "2026-11-24T00:00:00Z"}
+        self.git.check_state.return_value = "green"
+        self.git.merge.reset_mock()
+        self.git.add_label.reset_mock()
+        te._awaiting_ci(job, self.store.piece(jid, "p1"), {}, {})
+        self.git.merge.assert_not_called()
+        self.git.add_label.assert_called_once_with("o/r", 7, review.OWNER_CHECK_LABEL)
 
     def test_approval_gates_push_and_records_exact_head(self):
         resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")

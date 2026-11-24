@@ -2247,6 +2247,13 @@ def merge_ready_pulls(repo, branch, bot, token):
         if metadata.get("maintenance_issue") == "yes" and metadata.get("candidate_commit") != sha:
             if not reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 continue
+        if metadata.get("review_unverified") == "yes":
+            try:
+                GiteaClient(GITEA, token).add_label(repo, pull["number"], review.OWNER_CHECK_LABEL)
+            except Exception:  # label failure must not allow auto-merge
+                pass
+            leave_pull_to_owner(repo, pull, bead, token, "review flagged unverified mechanism(s) for owner check")
+            continue
         try:
             require_authority()
             gitea(f"/repos/{repo}/pulls/{pull['number']}/merge", token, "POST", merge_payload(pull, sha))
@@ -8847,6 +8854,8 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
         if body != (pull.get("body") or ""):
             gitea(f"/repos/{metadata['repo']}/pulls/{pull['number']}", token, "PATCH", {"body": body})
         GiteaClient(GITEA, token).set_risk_label(metadata["repo"], pull["number"], metadata["review_risk"])
+        if metadata.get("review_unverified") == "yes":
+            GiteaClient(GITEA, token).add_label(metadata["repo"], pull["number"], review.OWNER_CHECK_LABEL)
     attach_worker_evidence_to_pull(metadata, branch, token)
     set_phase(bead, PHASE_AWAITING_CI, candidate_commit=commit,
               publication_state="pr-created" if not ci else "pushed")
@@ -8888,6 +8897,8 @@ def propose_to_owner(bead, metadata, branch, commit, token, container):
         if body != (pull.get("body") or ""):
             gitea(f"/repos/{repo}/pulls/{pull['number']}", token, "PATCH", {"body": body})
         GiteaClient(GITEA, token).set_risk_label(repo, pull["number"], metadata["review_risk"])
+        if metadata.get("review_unverified") == "yes":
+            GiteaClient(GITEA, token).add_label(repo, pull["number"], review.OWNER_CHECK_LABEL)
     archive = metadata.get("worker_evidence_archive")
     if archive and pull.get("number"):
         GiteaClient(GITEA, token).attach_worker_evidence(repo, pull["number"], archive)
@@ -9218,7 +9229,8 @@ def file_review_followup(bead, commit, verdict, token):
     """
     metadata = bead.get("metadata") or {}
     source = bead_source(metadata)
-    notes = [str(note).strip() for note in verdict.get("notes") or [] if str(note).strip()]
+    _, worker_notes = review.split_notes(verdict.get("notes") or [])
+    notes = [str(note).strip() for note in worker_notes if str(note).strip()]
     if not source or not notes or metadata.get("review_followup_commit") == commit:
         return True
     database, bead_id = source
@@ -9357,11 +9369,14 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
                                              model, verdict,
                                              "one repair attempted" if metadata.get("review_repair_used") == "yes" else "",
                                              metadata.get("review_contracts") or "")
+        unverified_notes, _ = review.split_notes(verdict.get("notes") or [])
         set_phase(bead, PHASE_PUBLICATION_REVIEW, review_state="approved",
-                  reviewed_commit=commit, review_section=section, review_risk=verdict["risk"])
+                  reviewed_commit=commit, review_section=section, review_risk=verdict["risk"],
+                  review_unverified="yes" if unverified_notes else "")
         return 0
     if state == "repair-pending":
-        notes = "\n".join(f"- {note}" for note in json.loads(metadata["review_verdict"])["notes"])
+        _, worker_notes = review.split_notes(json.loads(metadata["review_verdict"])["notes"])
+        notes = "\n".join(f"- {note}" for note in worker_notes)
         settings = project_settings(metadata["repo"], token)
         prompt = (f"Repair this verified candidate in /workspace. Fresh-context review findings:\n{notes}\n"
                   "This is the only repair round. Do not commit, push, or open a PR. "

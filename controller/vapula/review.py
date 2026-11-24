@@ -1,5 +1,6 @@
 """Reviewer verdict files for team jobs (spec: Pieces step 3, Final review)."""
 
+import re
 from pathlib import Path
 
 from vapula import plan
@@ -10,10 +11,39 @@ LIMIT = 65536
 ITEMS, ITEM_LIMIT = 20, 1000
 RISKS = {"low", "medium", "high"}
 RISK_REASONS, RISK_REASON_LIMIT = 5, 200
+OWNER_CHECK_LABEL = "needs-owner-check"
+UNVERIFIED_MECHANISM_PREFIX = "unverified mechanism:"
+_UNVERIFIED_MECHANISM_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:\*{1,2}|_{1,2})?\s*unverified\s+mechanism\s*(?:\*{1,2}|_{1,2})?\s*[:\-–—]",
+    re.IGNORECASE,
+)
+
+
+def is_unverified_mechanism(note) -> bool:
+    """Whether *note* flags an outside mechanism for the owner rather than a worker finding."""
+    return isinstance(note, str) and bool(_UNVERIFIED_MECHANISM_RE.match(note))
+
+
+def split_notes(notes) -> tuple[list[str], list[str]]:
+    """Split review notes into (unverified_mechanisms, worker_findings)."""
+    unverified, findings = [], []
+    for note in notes or ():
+        if is_unverified_mechanism(note):
+            unverified.append(note)
+        else:
+            findings.append(note)
+    return unverified, findings
 MECHANISM_CHECK = (
     "For every configuration file, integration, or mechanism the change relies on, "
-    "find the code or configuration that actually reads or runs it. "
-    "Return \"{verdict}\" if you cannot find it or if the change ignores a mechanism named in the work order. "
+    "check whether code or configuration in /workspace reads or runs it. "
+    "If it is read in /workspace, judge it as part of the review (including checking any referenced "
+    "targets against deploy-hosts when deploy-hosts is visible in /workspace). "
+    "If the reader lives outside /workspace (for example Jenkins, stacks, another repository, or "
+    "deploy-hosts not visible in /workspace), do NOT return \"{verdict}\" for \"no reader found\"; "
+    "instead include a note formatted \"unverified mechanism: <name>, claimed reader <where>\" so it "
+    "becomes an owner checklist item on the pull request, and approve if there are no other blockers. "
+    "Return \"{verdict}\" if a file or mechanism has no reader in /workspace and no outside reader "
+    "claimed, if a visible target check fails, or if the change ignores a mechanism named in the work order. "
     "For deployment of other repositories, Vapula has no deploy path. Verify the Jenkins wiring."
 )
 RISK_RUBRIC = (

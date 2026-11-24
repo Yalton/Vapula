@@ -203,6 +203,31 @@ class Client:
             self.request(f"/repos/{repo}/pulls/{int(number)}", "PATCH",
                          {"body": body.replace(RISK_PENDING, "")})
 
+    def add_label(self, repo, number, name, *, color="fbca04", description="Requires owner check"):
+        """Ensure *name* exists on *repo* and is attached to issue/PR *number*, preserving other labels."""
+        def repository_labels():
+            found = []
+            for page in range(1, 11):
+                batch = self.request(f"/repos/{repo}/labels?limit=100&page={page}") or []
+                found.extend(batch)
+                if len(batch) < 100:
+                    return found
+            raise GiteaError(0, f"too many repository labels to find {name}")
+
+        labels = repository_labels()
+        if not any(item.get("name") == name for item in labels):
+            try:
+                self.request(f"/repos/{repo}/labels", "POST",
+                             {"name": name, "color": color, "description": description})
+            except GiteaError as exc:
+                if exc.status not in {409, 422} or not any(
+                        item.get("name") == name for item in repository_labels()):
+                    raise
+        path = f"/repos/{repo}/issues/{int(number)}/labels"
+        current = self.request(path) or []
+        if not any(item.get("name") == name for item in current):
+            self.request(path, "POST", {"labels": [name]})
+
     def can_write(self, repo):
         try:
             found = self.request(f"/repos/{repo}") or {}
