@@ -1,0 +1,14 @@
+{
+  "types": [
+    "web-service",
+    "orchestrator"
+  ],
+  "verify_command": "cd controller && python3 -m pytest tests -q",
+  "git_authority": {
+    "commit": "agent",
+    "push_branch": "agent",
+    "push_main": "owner",
+    "merge": "pr",
+    "default_branch": "master"
+  }
+}
