@@ -68,22 +68,55 @@ class PublicationReviewTests(unittest.TestCase):
         self.git.settings.return_value["publication_review"] = False
         self.assertTrue(self.eng._settings(self.store.thread(self.tid))["publication_review"])
 
-    def test_unsupported_deployment_fixture_reaches_the_reviewer_check(self):
-        (self.trusted / ".deploy.json").write_text('{"target":"llcbox"}\n')
-        (self.trusted / "scripts").mkdir()
-        (self.trusted / "scripts" / "deploy.sh").write_text("#!/bin/sh\necho Deploy fixture\n")
-        self._git("add", ".deploy.json", "scripts/deploy.sh")
+    def test_invented_deployment_fixture_is_rejected_and_homelab_mechanisms_are_named(self):
+        """vap-7pd3: invented mechanisms (e.g. fictional .vapula-deploy.json) are rejected,
+        while reviewers are told to check homelab-ops (Jenkins/stacks, including .deploy.json)
+        rather than assuming anything unread in the target repo alone is invented."""
+        (self.trusted / ".vapula-deploy.json").write_text('{"target":"llcbox"}\n')
+        (self.trusted / "README.md").write_text("The Vapula controller owns CD via .vapula-deploy.json.\n")
+        self._git("add", ".vapula-deploy.json", "README.md")
         diff = self._git("diff", "--cached")
         text = publication_review.prompt(
-            intent="Set up CD via Jenkins.", summary="The controller owns CD.", assumptions="",
-            verification="true", sha=self.head, changed=".deploy.json\nscripts/deploy.sh",
-            patch=diff.stdout)
-        self.assertIn("find the code or configuration that actually reads or runs it", text)
-        self.assertIn('Return "changes" if you cannot find it', text)
+            intent="Set up CD via Jenkins.", summary="Added .vapula-deploy.json; the controller owns CD.",
+            assumptions="", verification="true", sha=self.head,
+            changed=".vapula-deploy.json\nREADME.md", patch=diff.stdout)
+        self.assertIn("check whether real code or configuration reads or runs it", text)
+        self.assertIn("homelab-ops Jenkins and stacks", text)
+        self.assertIn(".deploy.json", text)
+        self.assertIn("not only inside the target repository", text)
+        self.assertIn('Return "changes" if no real reader exists', text)
         self.assertIn("ignores a mechanism named in the work order", text)
+        self.assertIn("Vapula has no deploy path", text)
         self.assertIn("via Jenkins", text)
-        self.assertIn('{"target":"llcbox"}', text)
-        self.assertIn("scripts/deploy.sh", text)
+        self.assertIn(".vapula-deploy.json", text)
+        # End-to-end: a reviewer "changes" verdict on the invented mechanism blocks push.
+        resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
+        worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker), \
+                patch("fleet.recovery.push") as push:
+            self.eng.step(self.store.thread(self.tid))
+            review_attempt = next(a for a in self.store.attempts(self.tid)
+                                  if a["role"] == "publication-review")
+            (Path(review_attempt["workspace"]) / ".fleet-review.json").write_text(json.dumps({
+                "verdict": "changes",
+                "notes": [".vapula-deploy.json: no reader in target repo, homelab-ops, or Vapula; "
+                          "wire Jenkins instead."],
+                "risk": "high",
+                "risk_reasons": ["invented deployment mechanism"],
+            }))
+            with patch.object(self.eng, "worker_status", return_value="FINISHED"), \
+                    patch.object(self.eng, "finish_worker", side_effect=lambda t, a, s:
+                                 self.store.update_attempt(a["id"], status=s, finished_at="now")):
+                self.eng.step(self.store.thread(self.tid))
+            push.assert_not_called()
+            self.git.open_pull.assert_not_called()
+
+    def test_worker_prompt_names_homelab_ops_and_forbids_invented_infrastructure(self):
+        from vapula import prompts
+        self.assertIn("homelab-ops (Jenkins and stacks)", prompts.WORK_ORDER_MECHANISM)
+        self.assertIn(".deploy.json", prompts.WORK_ORDER_MECHANISM)
+        self.assertIn("Vapula has no deploy path for other repositories", prompts.WORK_ORDER_MECHANISM)
 
     def test_approval_gates_push_and_records_exact_head(self):
         resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
