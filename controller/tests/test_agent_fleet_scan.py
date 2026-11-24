@@ -2268,6 +2268,26 @@ class MergeReadyPullsTests(unittest.TestCase):
         self.assertEqual(complete.call_count, 2)
         ancestor.assert_called_once_with(scan.repo_url("o/r"), "m1", "refs/heads/release/opmodel", token="t")
 
+    def test_known_merges_reconciles_ticket_base_when_integration_settings_are_unreadable(self):
+        repo = "o/r"
+        pull = {**self._pull(base="release/opmodel"), "state": "closed", "merged": True,
+                "merge_commit_sha": "m1"}
+        unrelated = {**self._pull(), "number": 2, "base": {}, "state": "closed", "merged": True,
+                     "merge_commit_sha": "m2", "body": "Closes #2"}
+        index = {"gitea-o/r#1": {"id": "bead-1", "status": "in_progress",
+                                "metadata": {"repo": repo, "issue": 1, "candidate_branch": "fix/issue-1",
+                                             "ticket_base_ref": "refs/heads/release/opmodel"}}}
+        with patch.object(scan, "known_repos", return_value={repo}), \
+                patch.object(scan, "project_settings", side_effect=OSError("settings unreadable")), \
+                patch.object(scan.beads, "index_by_external_ref", return_value=index), \
+                patch.object(scan, "gitea", return_value=[pull, unrelated]), \
+                patch.object(scan.recovery, "is_ancestor", return_value=True) as ancestor, \
+                patch.object(scan, "complete_merged_pull") as complete, \
+                patch.object(scan, "reconcile_maintenance_default"), patch.object(scan, "report_pull_outcomes"):
+            self.assertEqual(scan.reconcile_known_merges([repo], "openhands-bot", "t"), set())
+        ancestor.assert_called_once_with(scan.repo_url(repo), "m1", "refs/heads/release/opmodel", token="t")
+        complete.assert_called_once_with(repo, pull, index, "t")
+
     def test_issue_handoff_notifies_the_owner_and_does_not_retry(self):
         pull = {**self._pull(), "html_url": "https://git.example/o/r/pulls/1"}
         ref = "gitea-o/r#1"
@@ -6280,6 +6300,12 @@ class JourneyWalkTests(unittest.TestCase):
         self.assertEqual(metadata.call_args.kwargs[scan.journey_walk.STATE], "running")
         self.assertIn("fleet-worker-w", scan.walk_containers())  # the reaper leaves it alone
         self.assertEqual(self.written()["fleet_walk_key"], "k")
+
+    def test_a_finished_epic_walk_uses_its_ticket_base(self):
+        self.assertEqual(self.advance(self.epic(ticket_base_ref="refs/heads/release/opmodel")), 1)
+        prepare = self.calls["prepare"].call_args
+        self.assertEqual(prepare.args[1:3], ("o/r", "release/opmodel"))
+        self.assertEqual(prepare.kwargs["base"], "refs/remotes/origin/release/opmodel")
 
     later = staticmethod(lambda database, epic_id: [])
 

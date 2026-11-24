@@ -149,9 +149,15 @@ class JobApiRoutes(compute.ComputeRoutes):
             try:
                 exists = self.engine.git.branch_exists(repo, base_branch)
             except (GiteaError, OSError):
-                return self._json(503, {"error": f"Could not verify base branch {base_branch!r} in {repo}",
-                                        "field": "base_branch"})
+                exists = None
             if not exists:
+                # A concurrent submission may have committed during the branch check.
+                existing = self.store.job_for(client.name, ref) if ref else None
+                if existing is not None:
+                    return self._json(200, self._job(existing))
+                if exists is None:
+                    return self._json(503, {"error": f"Could not verify base branch {base_branch!r} in {repo}",
+                                            "field": "base_branch"})
                 raise BadInput("base_branch", f"Unknown base branch {base_branch!r} in {repo}")
         try:
             tid, created = self.store.create_job(client.name, ref, contact_id, repo, instruction, callback,

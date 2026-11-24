@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import broker_client, isolation, recovery
+from fleet import broker_client, isolation, project, recovery
 from vapula import apitoken, config, engine, gitea, jobs, server
 from vapula.config import ApiClient, Config, Contact
 from vapula.store import JobLimit, Store
@@ -331,6 +331,29 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual((status, body["field"]), (503, "base_branch"))
         self.assertEqual(self.store.open_direct(), [])
 
+    def test_base_branch_retry_returns_the_existing_job_even_if_branch_validation_fails(self):
+        for ref, failure in (("deleted", None), ("offline", gitea.GiteaError(503, "offline"))):
+            with self.subTest(ref=ref):
+                branch_exists = self.engine.git.branch_exists
+                branch_exists.reset_mock()
+
+                def check_branch(repo, base):
+                    # Another submission finishes while this one checks the branch.
+                    self.store.create_job("ancilla", ref, "local", repo, "original task", base_branch=base)
+                    if failure is not None:
+                        raise failure
+                    return False
+
+                branch_exists.side_effect = check_branch
+                status, job, _ = self.submit(client_ref=ref, base_branch="opmodel")
+                self.assertEqual(status, 200)
+                original = self.store.job_for("ancilla", ref)
+                self.assertEqual(job["id"], original["id"])
+                self.assertEqual(original["instruction"], "original task")
+                self.assertEqual(self.submit(client_ref=ref, base_branch="opmodel")[:2], (200, job))
+                branch_exists.assert_called_once_with("yalt/lab", "opmodel")
+                self.assertFalse(self.wake.is_set())
+
     def test_selected_base_flows_from_submission_through_verification_pr_and_merge(self):
         root = Path(self.dir.name)
         remote = root / "origin"
@@ -343,8 +366,8 @@ class JobApiTests(unittest.TestCase):
 
         git("init", "-q", "-b", "main")
         policy = remote / ".fleet.json"
-        policy.write_text(json.dumps({"verify_command": "test -f alternate && test -f result",
-                                      "publication_review": False,
+        policy.write_text(json.dumps({"verify_command": "false",
+                                      "publication_review": True,
                                       "git_authority": {"merge": "owner"}}))
         git("add", ".")
         git("commit", "-qm", "default")
@@ -352,7 +375,9 @@ class JobApiTests(unittest.TestCase):
         git("tag", "origin/release/opmodel")
         git("checkout", "-qb", "release/opmodel")
         (remote / "alternate").write_text("Only on the selected base\n")
-        policy.write_text(json.dumps({"git_authority": {"merge": "agent"}}))
+        policy.write_text(json.dumps({"verify_command": "test -f alternate && test -f result",
+                                      "publication_review": False,
+                                      "git_authority": {"merge": "agent"}}))
         git("add", ".")
         git("commit", "-qm", "alternate")
         base_sha = git("rev-parse", "HEAD")
@@ -427,12 +452,39 @@ class JobApiTests(unittest.TestCase):
 
         worker.assert_called_once()
         verifier.assert_called_once()
+        self.assertFalse(any(call.args[0] == "/repos/yalt/lab/contents/.fleet.json"
+                             for call in api.call_args_list))
         self.assertEqual(pull["base"]["ref"], "release/opmodel")
         self.assertEqual(git("rev-parse", f"{pull['head']['sha']}^"), base_sha)
         api.assert_any_call("/repos/yalt/lab/contents/.fleet.json?ref=refs%2Fheads%2Frelease%2Fopmodel")
         api.assert_any_call("/repos/yalt/lab/pulls/4/merge", "POST",
                             {"Do": "merge", "head_commit_id": pull["head"]["sha"]})
         self.assertEqual(sum(call.args[0].endswith("/merge") for call in api.call_args_list), 1)
+
+    def test_base_settings_fall_back_to_default_only_for_a_missing_file(self):
+        forge = gitea.Client("https://repo.example", "bot")
+        eng = engine.Engine(self.store, self.cfg, forge, MagicMock(), workspace_root=Path(self.dir.name), token="")
+        thread = {"repo": "yalt/lab", "base_branch": "opmodel", "repo_created": False}
+        default_raw = base64.b64encode(b'{"verify_command": "make default-check"}').decode()
+        default = {"encoding": "base64", "content": default_raw}
+        with patch.object(forge, "request", side_effect=[gitea.GiteaError(404, "missing"), default]) as request:
+            settings = eng._settings(thread)
+        self.assertEqual(settings["verify_command"], "make default-check")
+        self.assertEqual(settings["integration_branch"], "opmodel")
+        self.assertEqual([call.args[0] for call in request.call_args_list],
+                         ["/repos/yalt/lab/contents/.fleet.json?ref=refs%2Fheads%2Fopmodel",
+                          "/repos/yalt/lab/contents/.fleet.json"])
+
+        with patch.object(forge, "request", return_value={"encoding": "base64", "content": ""}) as request:
+            settings = eng._settings(thread)
+        self.assertEqual(settings["verify_command"], project.DEFAULTS["verify_command"])
+        request.assert_called_once()
+
+        for response, error in ((gitea.GiteaError(503, "offline"), gitea.GiteaError), ({}, ValueError)):
+            with self.subTest(response=response), \
+                    patch.object(forge, "request", side_effect=[response]) as request, self.assertRaises(error):
+                eng._settings(thread)
+            request.assert_called_once()
 
     def test_a_job_may_override_its_agents_usage_gate(self):
         status, body, _ = self.submit(contact="claude", past_usage_gate="on")

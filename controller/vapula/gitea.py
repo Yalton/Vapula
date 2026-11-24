@@ -274,8 +274,8 @@ class Client:
                 return sorted(matches, key=str.casefold)
         raise GiteaError(0, "repository search has too many results; enter owner/name")
 
-    def fetch_file(self, repo, path, *, ref=None):
-        """Read from an explicit ref, or the repository's default branch."""
+    def fetch_file(self, repo, path, *, ref=None, strict=False):
+        """Read from an explicit ref, or the default branch. Strict reads reject invalid responses."""
         try:
             found = (self._contents(repo, path, ref) if ref is not None
                      else self.request(f"/repos/{repo}/contents/{path}"))
@@ -284,11 +284,20 @@ class Client:
                 return None
             raise
         if not found or found.get("encoding") != "base64":
+            if strict:
+                raise ValueError("unexpected Gitea content response")
             return None
         return base64.b64decode(found["content"]).decode()
 
-    def settings(self, repo):
-        return project.config(repo, lambda path: self.fetch_file(repo, path))
+    def settings(self, repo, *, base=None):
+        def read(path):
+            if base:
+                raw = self.fetch_file(repo, path, ref=f"refs/heads/{base}", strict=True)
+                if raw is not None:
+                    return raw
+            return self.fetch_file(repo, path)
+
+        return project.config(repo, read)
 
     def branch_exists(self, repo, branch):
         try:

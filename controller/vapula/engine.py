@@ -697,9 +697,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         main unreviewed, so it may never raise later attempts' spend caps or
         replace the controller's verification command.
         """
-        settings = dict(self.git.settings(thread["repo"]))
-        if thread.get("base_branch"):
-            settings["integration_branch"] = thread["base_branch"]
+        repo, base = thread["repo"], thread.get("base_branch")
+        settings = dict(self.git.settings(repo, base=base) if base else self.git.settings(repo))
+        if base:
+            settings["integration_branch"] = base
         if thread["repo_created"]:
             # A token cap the repository sets can only lower spend, so it is kept as is.
             settings["broker_deadline_seconds"] = min(

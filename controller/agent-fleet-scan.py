@@ -3689,7 +3689,7 @@ def reconcile_merged_pulls(repo, branch, bot, token):
         if base:
             if not matches_ticket_pull(pull, bead["metadata"]) or merge_proven(bead["metadata"]):
                 continue
-        elif (pull.get("base") or {}).get("ref") != branch:
+        elif not branch or (pull.get("base") or {}).get("ref") != branch:
             continue
         if not (pull.get("merged") or pull.get("has_merged")):
             give_up_on_closed_bead_pull(repo, pull, index)
@@ -3719,8 +3719,15 @@ def reconcile_known_merges(repos, bot, token):
     deferred, fetched = set(), {}
     for repo in sorted(known_repos() & set(repos)):
         try:
-            settings = project_settings(repo, token)
-            pulls = reconcile_merged_pulls(repo, settings["integration_branch"], bot, token)
+            try:
+                branch = project_settings(repo, token)["integration_branch"]
+            except (RuntimeError, OSError, ValueError) as exc:
+                print(f"  {repo}: integration branch unavailable ({one_line(exc, token)})", file=sys.stderr)
+                if not any(bead.get("status") == "in_progress" and ticket_pull_base(repo, bead)
+                           for bead in beads.index_by_external_ref().values()):
+                    continue
+                branch = None
+            pulls = reconcile_merged_pulls(repo, branch, bot, token)
             if isinstance(pulls, list):
                 fetched[repo] = pulls
         except MergeAncestryUnavailable as exc:
@@ -6526,13 +6533,15 @@ def _walk_ended(repo, database, epic, children, metadata, worker, status):
 
 
 def _start_walk(repo, database, epic, children, settings, token):
-    """Launch the walk of *epic* on the integration branch; 1 when a worker started."""
+    """Launch the walk of *epic* on its target branch; 1 when a worker started."""
     metadata = epic.get("metadata") or {}
     round_ = int(metadata.get(journey_walk.ROUND) or 0) + 1
     workspace = walk_workspace(repo, epic["id"], f"{round_}-{metadata.get(journey_walk.RETRIES) or 0}")
     if workspace.exists():
         shutil.rmtree(workspace)
-    prepare_worker_workspace(str(workspace), repo, settings["integration_branch"], "", token)
+    base = ticket_base(metadata)
+    prepare_worker_workspace(str(workspace), repo, base or settings["integration_branch"], "", token,
+                             base=ticket_scope_base(metadata, settings) if base else None)
     previous = [child.get("title", "") for child in children
                 if any(ref == (child.get("external_ref") or "") for ref in
                        (journey_walk.bug_ref(epic["id"], round_ - 1, n) for n in range(journey_walk.MAX_BUGS)))]
