@@ -291,7 +291,9 @@ class ApprovalsMixin:
                     body = self._approval_notice(db, batch)
                     message_id, key = f"cm-{secrets.token_hex(12)}", f"s:{target['id']}"
                     # The recipient's current repository, so its inbox shows the mail whatever it is.
-                    db.execute("INSERT INTO coordination_mail VALUES (?, '', ?, ?, ?, 'normal', ?, '', ?, ?)",
+                    db.execute("INSERT INTO coordination_mail (id, sender_session, sender_principal, repo, body, "
+                               "priority, client_ref, thread_id, created_at, expires_at) "
+                               "VALUES (?, '', ?, ?, ?, 'normal', ?, '', ?, ?)",
                                (message_id, NOTICE_SENDER, target["repo"], body,
                                 f"approval:{batch['id']}:{batch['notify_due_at']}", at, at + 30 * 86400))
                     db.execute("INSERT INTO coordination_mail_recipients (message_id, recipient_key) "

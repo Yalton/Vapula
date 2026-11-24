@@ -152,6 +152,7 @@ CREATE TABLE IF NOT EXISTS coordination_mail (
   repo TEXT NOT NULL, body TEXT, priority TEXT NOT NULL, client_ref TEXT NOT NULL,
   thread_id TEXT NOT NULL DEFAULT '',
   created_at REAL NOT NULL, expires_at REAL NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '',
   UNIQUE (sender_principal, client_ref));
 CREATE INDEX IF NOT EXISTS coordination_mail_retention ON coordination_mail (expires_at);
 CREATE INDEX IF NOT EXISTS coordination_mail_rate ON coordination_mail (sender_principal, created_at);
@@ -309,6 +310,7 @@ MIGRATIONS = {
     "approval_items": {"dismissed_at": "REAL", "notified_dismissed": "INTEGER NOT NULL DEFAULT 0"},
     # The shared-server Beads database a session says its repository uses (vap-fywr).
     "coordination_sessions": {"beads_database": "TEXT NOT NULL DEFAULT ''"},
+    "coordination_mail": {"metadata_json": "TEXT NOT NULL DEFAULT ''"},
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
                 "base_branch": "TEXT NOT NULL DEFAULT ''",
                 # Ticket runs (vap-z0az): the fleet bead a run belongs to, its stage (the scanner's

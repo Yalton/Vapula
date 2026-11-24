@@ -9,7 +9,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "bin" / "install-presence-hook"
-NAMES = ["bridge.py", "hook.py", "mail_mcp.py"]
+NAMES = ["bridge.py", "hook.py", "mail_mcp.py", "mail_signing.py"]
 
 
 def run(tmp_path, *extra, check=None):
@@ -106,6 +106,19 @@ def test_from_rev_uses_git_show(tmp_path):
     assert r.returncode == 0, r.stderr
     assert (tmp_path / "bridge/hook.py").read_bytes() == b"v = 1\n"
     assert run_fake(root, tmp_path, "--from", "nonexistent").returncode == 1
+
+
+def test_from_rev_can_install_a_revision_before_signed_mail(tmp_path):
+    root = fake_repo(tmp_path)
+    (root / "adapters/coordination-bridge/mail_signing.py").unlink()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "--no-gpg-sign", "-qm", "Before signed mail"], cwd=root, check=True)
+
+    r = run_fake(root, tmp_path, "--from", "HEAD")
+    assert r.returncode == 0, r.stderr
+    assert sorted(os.listdir(tmp_path / "bridge")) == NAMES[:-1]
 
 
 def test_dry_run_changes_nothing(tmp_path):

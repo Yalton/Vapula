@@ -243,7 +243,7 @@ Bead.
 
 ## Mail between local sessions
 
-`mail_mcp.py` is a standard-library stdio MCP server, `vapula-mail`, that lets
+`mail_mcp.py` is a stdio MCP server, `vapula-mail`, that lets
 Codex, Claude Code and Antigravity sessions mail each other (and OpenCode
 sessions) through the coordinator's mailbox. It has four tools:
 
@@ -294,10 +294,10 @@ mail sent from its current repository. The coordinator limits a principal to
 60 messages an hour, so `send all` to five peers uses five. Message bodies are
 untrusted peer text.
 
-Install it next to `hook.py` and `bridge.py`, which it imports, with
+Install it next to `hook.py`, `bridge.py` and `mail_signing.py` with
 `bin/install-presence-hook` (see Install below); do not copy files by hand.
 
-A running watcher reloads changed `hook.py` and `bridge.py`, but a running
+A running watcher reloads changed hook and signing code, but a running
 `vapula-mail` does not: restart the session (or `/mcp` reconnect) to load a
 new `mail_mcp.py`.
 
@@ -330,6 +330,34 @@ Restart the Antigravity session or reconnect its MCP servers, then call
 if the tool reports no presence state, compare its `agy` ancestor with the
 presence hook's recorded `ownerPid` and `ownerBirth` before changing the
 harness lookup.
+
+## Signed standing orders
+
+The presence hook can recognize Ed25519 standing orders from the orchestrator
+and from the owner's desk session. The desk uses its signing identity for work
+the owner approved in chat. Keep the signing identity scoped to the sending MCP
+process, since that identity signs every `send` from the process.
+
+Signing and verification use `cryptography` in the Python interpreter that runs
+the MCP and presence hook. The installed `mail_signing.py` helper takes
+`KEY_ID ROLE PRIVATE_KEY_FILE` as positional arguments. It creates a mode-0600
+PEM private key at a new path and prints a JSON mapping containing only the
+public entry. Use `orchestrator` or `desk` as the role. Set
+`VAPULA_MAIL_SIGNING_KEY_FILE` and `VAPULA_MAIL_SIGNING_KEY_ID` in the signing
+MCP process's environment.
+
+On recipients, install the public entries in the operator-managed
+`~/.config/vapula/trusted-signers.json` mapping, or set
+`VAPULA_MAIL_TRUSTED_SIGNERS` to its path through client settings. The hook
+takes the role from this file. It checks the signature against the sender ID
+from the inbox and its own session ID, then records the nonce in the local
+presence state directory before delivery. A rejected signature produces a
+warning in the prompt and session log and the message remains peer mail.
+
+Orders are valid for 24 hours from signing, with up to 60 seconds of future
+clock skew. Mail rerouted to a replacement session after the intended target
+goes offline arrives as peer mail. If a push fails after the nonce is reserved,
+its fallback delivery also arrives as peer mail.
 
 ## Asking the owner
 
@@ -481,7 +509,7 @@ Acked `surfaced`, they no longer appear in the vapula-mail `inbox` tool.
 ### Install
 
 Run `bin/install-presence-hook` from the repository root. It installs
-`bridge.py`, `hook.py` and `mail_mcp.py` into
+`bridge.py`, `hook.py`, `mail_mcp.py` and `mail_signing.py` into
 `~/.local/share/vapula/coordination-bridge` (`--target DIR` to change it) and,
 only if `~/.local/share/vapula/opencode-vapula` already exists
 (`--opencode-target DIR`), the OpenCode plugin's `*.js` (not tests) and

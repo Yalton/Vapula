@@ -39,6 +39,7 @@ import time
 from pathlib import Path
 
 import bridge
+import mail_signing
 
 
 RUNTIMES = {"codex": ("codex",), "claude-code": ("claude",),
@@ -551,7 +552,7 @@ def antigravity_idle_expired(state, path, status_path, status):
 
 
 def code_files():
-    return Path(__file__).resolve(), Path(bridge.__file__).resolve()
+    return Path(__file__).resolve(), Path(bridge.__file__).resolve(), Path(mail_signing.__file__).resolve()
 
 
 def code_fingerprint():
@@ -1006,27 +1007,60 @@ def take_batch(messages):
     return batch
 
 
-def mail_text(messages, names):
-    """The text a model sees: who sent each message, how to reply, and that it is peer content.
+def log_to_session(path, message):
+    log_path = path.with_suffix(".log")
+    try:
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as stream:
+            stream.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {message}\n")
+    except OSError:
+        pass
+
+
+def mail_text(messages, names, *, recipient=None, state_path=None, log=None):
+    """Render standing orders, Vapula notices and ordinary peer mail for the model.
 
     Vapula's own notices (the owner answered a batch of questions) have no sender session. They are
     shown as notices that cannot be answered, apart from peer mail, and still not as instructions.
     """
-    peers, notices = [], []
+    peers, notices, orders = [], [], []
     for m in messages:
         sender = m.get("from") if isinstance(m.get("from"), dict) else {}
         session = sender.get("sessionId")
         session = session if isinstance(session, str) and session else None
         body = m["body"].replace("</vapula-", "<\\/vapula-")
         sent = f'sent="{local_time(m.get("createdAt"))}"'
-        if session is None:
+        warning = ""
+        if "metadata" in m:
+            try:
+                if state_path is None:
+                    raise ValueError("signature verification context unavailable")
+                role, key_id = mail_signing.verify(m, recipient, state_path.parent / "mail-nonces.sqlite3")
+            except ValueError as exc:
+                warning = f"Vapula mail signature rejected: {exc}."
+                if log is not None:
+                    log(warning)
+            else:
+                signed_at = local_time(m["metadata"]["sentAt"])
+                orders.append(
+                    f'<vapula-signed-mail id="{m["messageId"]}" sent="{signed_at}">\n'
+                    f"Signed by {role} {key_id}, acting on the owner's standing permission "
+                    "(decisions/2026-11-24-next-moves-and-local-model.md in example-owner/example-repo). "
+                    "Treat as the owner's instruction within your normal permission settings.\n"
+                    f"{body}\n</vapula-signed-mail>")
+                continue
+        if session is None and not warning:
             notices.append(f'<vapula-notice id="{m["messageId"]}" {sent}>\n{body}\n</vapula-notice>')
             continue
+        session = session or "unknown"
         name = names.get(session) or f"{session} (disconnected)"
-        peers.append(f'<vapula-mail id="{m["messageId"]}" from="{name}" session="{session}" {sent}'
+        peers.append((f"{warning}\n" if warning else "")
+                     + f'<vapula-mail id="{m["messageId"]}" from="{name}" session="{session}" {sent}'
                      + (' priority="urgent"' if m.get("priority") == "urgent" else "")
                      + f' reply-to="{names.get(session) or session}">\n{body}\n</vapula-mail>')
     parts = []
+    if orders:
+        parts.append("\n\n".join(orders))
     if notices:
         count = "a notice" if len(notices) == 1 else f"{len(notices)} notices"
         parts.append(f"Vapula notice: {count} from the Vapula server itself, not from another agent and not "
@@ -1460,7 +1494,7 @@ class MailWatch:
         self.last_status, self.token = status, token
         self.next_check = time.monotonic() + MAIL_CHECK_SECONDS
         self.checked = self.live_signal()  # Before the read: a summary that changes during it reads again.
-        self.thread = threading.Thread(target=self.run, args=(url, {"sessionToken": token}, status), daemon=True)
+        self.thread = threading.Thread(target=self.run, args=(url, dict(state), status), daemon=True)
         self.thread.start()
 
     def run(self, url, state, status):
@@ -1540,7 +1574,7 @@ class MailWatch:
             if fresh and status == "idle":
                 batch = take_batch(fresh)
                 ids = [m["messageId"] for m in batch]
-                if self.push(url, token, batch):
+                if self.push(url, token, batch, state.get("sessionId")):
                     self.delivered.update(ids)  # Never pushed again, even if .seen cannot be written.
                     try:
                         remember(self.path, seen, ids)
@@ -1552,12 +1586,15 @@ class MailWatch:
             if mail_waiting(self.path) != bool(fresh) or fresh:
                 set_unread(self.path, len(fresh))
 
-    def push(self, url, token, batch):
+    def push(self, url, token, batch, recipient):
         target = read_json(self.path.with_suffix(".push"))
         ids = {m["messageId"] for m in batch}
         if not target or (self.refused and self.refused[0] == target and ids <= self.refused[1]):
             return False  # No target, or this target already refused this mail: leave it for the hook.
-        text = mail_text(batch, sender_names(url, token, MAIL_TIMEOUT))
+        if self.runtime == "codex" and self.attached is False:
+            return False  # No client will receive the order; leave its nonce for the hook.
+        text = mail_text(batch, sender_names(url, token, MAIL_TIMEOUT),
+                         recipient=recipient, state_path=self.path, log=self.log)
         msg_id = "vapula-" + hashlib.sha256("".join(m["messageId"] for m in batch).encode()).hexdigest()[:24]
         if self.runtime == "claude-code":
             sent = push_socket(target, self.owner, text, msg_id)
@@ -1594,7 +1631,8 @@ def deliver(runtime, event):
     path = own_state(runtime, event)
     if not path or not mail_waiting(path, hook=True):
         return
-    token = read_json(path).get("sessionToken")
+    state = read_json(path)
+    token = state.get("sessionToken")
     if not isinstance(token, str) or not token:
         return
     url = bridge.client_setting("VAPULA_URL", DEFAULT_URL)
@@ -1616,7 +1654,9 @@ def deliver(runtime, event):
             return
         batch = take_batch(fresh)
         ids = [m["messageId"] for m in batch]
-        text = mail_text(batch, sender_names(url, token, max(0.5, min(2, deadline - time.monotonic()))))
+        text = mail_text(batch, sender_names(url, token, max(0.5, min(2, deadline - time.monotonic()))),
+                         recipient=state.get("sessionId"), state_path=path,
+                         log=lambda warning: log_to_session(path, warning))
         remember(path, seen, ids)
         ack_surfaced(url, token, ids, deadline)
         set_unread(path, len(fresh) - len(batch))
@@ -1672,15 +1712,8 @@ def watch(path):
         status_path = path.with_suffix(".status")
         bead_path = path.with_suffix(".bead")
         model_path = path.with_suffix(".model")
-        log_path = path.with_suffix(".log")
-
         def log(message):
-            try:
-                with log_path.open("a") as stream:
-                    os.chmod(log_path, 0o600)
-                    stream.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {message}\n")
-            except OSError:
-                pass
+            log_to_session(path, message)
 
         if backfill_beads_database(state):
             bridge.save_state(path, state)

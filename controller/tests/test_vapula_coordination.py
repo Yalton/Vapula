@@ -450,6 +450,34 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual(seen, [])
         self.assertFalse(state.exists())
 
+    def test_mailbox_preserves_signature_metadata_and_original_envelope_on_retry(self):
+        _, sender = self.register("signed-sender", token=PEER_TOKEN)
+        _, reader = self.register("signed-reader", token=PEER_TOKEN)
+        endpoint = "/api/v1/coordination/messages"
+        metadata = {"keyId": "desk", "signature": "A" * 86 + "==", "nonce": "a" * 32, "sentAt": 1000}
+        payload = {"to": {"sessionId": reader["sessionId"]}, "body": "Approved work",
+                   "clientRef": "signed-order", "metadata": metadata}
+
+        for invalid in ({**metadata, "extra": True}, {**metadata, "sentAt": True},
+                        {**metadata, "signature": "A" * 89}, None):
+            self.assertEqual(self.call("POST", endpoint, sender["sessionToken"],
+                                       {**payload, "metadata": invalid})[0], 400)
+        status, initial = self.call("POST", endpoint, sender["sessionToken"], payload)
+        self.assertEqual(status, 201)
+        retry = {**payload, "metadata": {**metadata, "nonce": "b" * 32}}
+        self.assertEqual(self.call("POST", endpoint, sender["sessionToken"], retry),
+                         (200, {"messageId": initial["messageId"], "created": False}))
+        unsigned = {key: value for key, value in payload.items() if key != "metadata"}
+        self.assertEqual(self.call("POST", endpoint, sender["sessionToken"], unsigned)[0], 409)
+        self.assertEqual(self.call("POST", endpoint, sender["sessionToken"],
+                                   {**unsigned, "clientRef": "unsigned-peer-mail"})[0], 201)
+        status, inbox = self.call("GET", "/api/v1/coordination/inbox", reader["sessionToken"])
+        self.assertEqual(status, 200)
+        signed, peer = inbox["messages"]
+        self.assertEqual(signed["metadata"], metadata)
+        self.assertEqual(signed["from"]["sessionId"], sender["sessionId"])
+        self.assertNotIn("metadata", peer)
+
     def test_mailbox_replay_scopes_idempotency_and_retention(self):
         self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),

@@ -18,7 +18,7 @@ principal behind the presence hook needs the `message` scope (and
 `discover`.
 
 MCP stdio transport: one JSON-RPC message per line on stdin and stdout; logs
-go to stderr. Standard library only, like bridge.py and hook.py.
+go to stderr. Signed sends additionally use cryptography.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from pathlib import Path
 
 import bridge
 import hook
+import mail_signing
 
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # newest first
@@ -274,12 +275,19 @@ class Mail:
                                           "yet; try again in a few seconds.")
             time.sleep(POLL)
 
-    def request(self, path, method="GET", body=None, **upload):
+    def request(self, path, method="GET", body=None, *, sign=None, **upload):
         """Call the coordinator as this session; retry once if the watcher renewed its credential.
         *upload* is bridge.request's raw, content_type and timeout."""
+        def send_as(state):
+            payload = body
+            if sign is not None:
+                metadata = sign(state["sessionId"], body["to"]["sessionId"], body["body"])
+                payload = {**body, "metadata": metadata}
+            return bridge.request(self.url, path, state["sessionToken"], method, payload, **upload)
+
         state = self.identity()
         try:
-            return state, bridge.request(self.url, path, state["sessionToken"], method, body, **upload)
+            return state, send_as(state)
         except bridge.BridgeError as exc:
             if not re.match(r"HTTP (401|409: session expired)", str(exc)):
                 raise ToolError(self.explain(exc, state)) from exc
@@ -288,7 +296,7 @@ class Mail:
             except ToolError:
                 raise ToolError(self.explain(exc, state)) from exc
             try:
-                return state, bridge.request(self.url, path, state["sessionToken"], method, body, **upload)
+                return state, send_as(state)
             except bridge.BridgeError as retry:
                 raise ToolError(self.explain(retry, state)) from retry
 
@@ -346,6 +354,10 @@ class Mail:
                                        or not client_ref.isprintable()):
             raise ToolError("client_ref must be 1-80 printable characters")
         client_ref = client_ref or f"mail-{uuid.uuid4().hex}"
+        try:
+            sign = mail_signing.configured_signer()
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
         state, agents = self.agents()
         repo = state.get("repository")
         to = to.strip()
@@ -372,7 +384,7 @@ class Mail:
             try:
                 _, reply = self.request("/messages", "POST", {
                     "to": {"sessionId": target["sessionId"]}, "body": body, "priority": priority,
-                    "clientRef": ref})
+                    "clientRef": ref}, sign=sign)
                 sent.append({"to": target["name"], "sessionId": target["sessionId"],
                              "messageId": reply.get("messageId"), "created": reply.get("created"),
                              "held": reply.get("held") is True, "repository": target["repository"]})

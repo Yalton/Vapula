@@ -4,7 +4,7 @@
     install-presence-hook [--target DIR] [--opencode-target DIR]
                           [--from REV] [--dry-run]
 
-Installs adapters/coordination-bridge/{bridge,hook,mail_mcp}.py into --target
+Installs adapters/coordination-bridge/{bridge,hook,mail_mcp,mail_signing}.py into --target
 (default ~/.local/share/vapula/coordination-bridge) and adapters/opencode-vapula's
 *.js (not *.test.js) plus package.json into --opencode-target (default
 ~/.local/share/vapula/opencode-vapula, only if that directory already exists).
@@ -38,7 +38,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 BRIDGE_DIR = "adapters/coordination-bridge"
-BRIDGE_FILES = ["bridge.py", "hook.py", "mail_mcp.py"]
+BRIDGE_FILES = ["mail_signing.py", "bridge.py", "hook.py", "mail_mcp.py"]
 OPENCODE_DIR = "adapters/opencode-vapula"
 KEEP_BACKUPS = 5
 MODE = 0o644
@@ -144,7 +144,13 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="validate and report, change nothing")
     args = ap.parse_args()
 
-    jobs = [(args.target, read_sources(args.rev, BRIDGE_DIR, BRIDGE_FILES), True)]
+    bridge_files = BRIDGE_FILES
+    if args.rev:
+        listing = git("ls-tree", "--name-only", args.rev, f"{BRIDGE_DIR}/").decode().splitlines()
+        if f"{BRIDGE_DIR}/mail_signing.py" not in listing:
+            # Revisions before signed mail have only the three original scripts.
+            bridge_files = BRIDGE_FILES[1:]
+    jobs = [(args.target, read_sources(args.rev, BRIDGE_DIR, bridge_files), True)]
     if args.opencode_target.is_dir():
         oc = read_sources(args.rev, OPENCODE_DIR, None)
         if "package.json" not in oc:
