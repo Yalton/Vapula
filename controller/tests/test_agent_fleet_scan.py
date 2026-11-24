@@ -191,6 +191,41 @@ class DiscoveryIntakeTests(unittest.TestCase):
                 scan.ingest_discoveries(tmp, "acme/game", "token")
             self.assertTrue(path.exists())
 
+    def test_finalize_preserves_object_discoveries_in_evidence_and_proceeds(self):
+        """vap-zg6s: a JSON object in .fleet-discoveries.json must not loop finalize forever."""
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "work"
+            workspace.mkdir()
+            raw = json.dumps({"new_findings": [], "status": "done", "verified": True})
+            discoveries_path = workspace / scan.DISCOVERIES_FILE
+            discoveries_path.write_text(raw)
+            bead = {"id": "fleet-89zx", "status": "in_progress",
+                    "metadata": {"repo": "example-owner/example-app", "issue": 7,
+                                 "candidate_workspace": str(workspace), "candidate_branch": "fix/issue-7",
+                                 "starting_sha": "abc123",
+                                 "phase": scan.PHASE_RUNNING, "attempt_kind": "normal",
+                                 "conversation_id": "conv-1",
+                                 "worker_container": "ctr-1", "worker_conversation_id": "conv-1"}}
+            worker = MagicMock(container="ctr-1", conversation_id="conv-1")
+            with patch.object(scan.isolation, "from_metadata", return_value=worker), \
+                    patch.object(scan, "worker_terminal_status", return_value="stopped"), \
+                    patch.object(scan, "worker_usage_limited", return_value=None), \
+                    patch.object(scan, "project_settings", return_value={}), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan.isolation, "reclaim_candidate"), \
+                    patch.object(scan, "discovery_refusal", return_value=None), \
+                    patch.object(scan.recovery, "import_candidate", return_value=None), \
+                    patch.object(scan, "take_worker_notes", return_value=(None, bead["metadata"])), \
+                    patch.object(scan, "take_bug_outcome", return_value=(None, bead["metadata"])), \
+                    patch.object(scan, "note_view_result"), \
+                    patch.object(scan, "requeue_unchanged_normal_worker", return_value=True) as requeue:
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            requeue.assert_called_once()
+            self.assertFalse(discoveries_path.exists())
+            preserved = workspace / ".fleet-evidence" / "invalid-discoveries.json"
+            self.assertTrue(preserved.is_file())
+            self.assertEqual(preserved.read_text(), raw)
+
     def test_discovery_symlink_is_never_followed_to_a_host_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             secret = Path(tmp) / "host-secret.json"

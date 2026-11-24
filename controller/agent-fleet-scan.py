@@ -8222,8 +8222,25 @@ def _finalize_terminal_candidate(bead, token):
     try:
         # Repo-bead runs file child beads, never dispatched Gitea issues.
         refusal = None if bead_source(metadata) else discovery_refusal(bead)
-        discovered = ingest_discoveries(workspace, metadata["repo"], token,
-                                        source=bead_source(metadata), refuse=refusal)
+        try:
+            discovered = ingest_discoveries(workspace, metadata["repo"], token,
+                                            source=bead_source(metadata), refuse=refusal)
+        except RuntimeError as exc:
+            discoveries_path = Path(workspace) / DISCOVERIES_FILE
+            if not str(exc).startswith(f"invalid {DISCOVERIES_FILE}:") or discoveries_path.is_symlink():
+                raise
+            evidence_dir = Path(workspace) / ".fleet-evidence"
+            preserved_note = "removed from workspace"
+            if discoveries_path.exists():
+                if not evidence_dir.is_symlink():
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    discoveries_path.replace(evidence_dir / "invalid-discoveries.json")
+                    preserved_note = "preserved in .fleet-evidence/invalid-discoveries.json"
+                else:
+                    discoveries_path.unlink(missing_ok=True)
+            print(f"  {work_name(metadata)}: ignored invalid {DISCOVERIES_FILE} "
+                  f"({one_line(exc, token)}); {preserved_note}", file=sys.stderr)
+            discovered = []
         if discovered:
             print(f" {work_name(metadata)}: filed {len(discovered)} discovered "
                   f"{'bead' if bead_source(metadata) else 'issue'}(s)")
