@@ -5,8 +5,8 @@ import re
 import unicodedata
 
 from fleet import try_it
-from vapula.prompts import PREVIOUS_FAILURE, feature_map_instruction
-from vapula.review import RISK_RUBRIC
+from vapula.prompts import PREVIOUS_FAILURE, WORK_ORDER_MECHANISM, feature_map_instruction
+from vapula.review import MECHANISM_CHECK, RISK_RUBRIC
 
 # A worker's prompt repeats this many of the newest messages its address's earlier attempts already
 # had (Store.inbox's *earlier*), marked earlier, so a rebuilt piece keeps its conversation.
@@ -101,7 +101,7 @@ Never work on a later epic before the current epic is approved. Piece ids stay u
 """
 
 BUILDER_PROMPT = """You are one builder on a team job in the repository {repo}.
-The owner's request (for context): {request_line}
+The owner's request (for context): {request}
 
 Your piece: {title}
 {description}
@@ -109,6 +109,7 @@ Your piece: {title}
 Done when: {acceptance}
 {merged}{notes}{failure}{team}
 Work in this checkout. Add or update tests for your change and run them with: {verify_command}{ci}
+{mechanism}
 Do not commit or push. Do not ask questions; decide, and write any assumption to .fleet-assumptions.md.
 If the piece is already done in this checkout, write {{"done_already": true, "why": "..."}} to .fleet-bead.json.
 """
@@ -117,7 +118,7 @@ DISPUTE = ("If a requested change is wrong, change nothing and write done_alread
            "the piece goes back to review as it is.\n")
 
 PIECE_REVIEW_PROMPT = """You review one piece of a team job before its pull request opens.
-The owner's request (for context): {request_line}
+The owner's request (for context): {request}
 The piece: {title}
 {description}
 Done when: {acceptance}
@@ -126,6 +127,7 @@ The piece's changes since commit {starting_sha}:
 {changed}
 {contracts}You can read files but cannot run commands (no shell, git or tests), so do not try; read the changed files
 and the code they touch. Builders already ran the tests. Your edits are thrown away; only your verdict counts.
+{mechanism}
 {team}{builder_unread}
 Write .fleet-review.json at the workspace root as your last step, then finish:
 {{"verdict": "approve", "risk": "low|medium|high", "risk_reasons": ["one short reason"]}}
@@ -148,6 +150,7 @@ The repositories, each at its integration branch:
 {repos}
 {contracts}You can read files but cannot run commands (no shell, git or tests), so do not try; read the changed files
 listed under each repository and the code they touch. Builders already ran the tests. Your edits are thrown away.
+{mechanism}
 {team}
 Write .fleet-final-review.json at the workspace root and finish:
 {{"verdict": "approve", "risk": "low|medium|high", "risk_reasons": ["one short reason"]}}
@@ -268,10 +271,6 @@ def team_section(inbox, tools, *, builder):
     return section
 
 
-def _first_line(text, limit=200):
-    return (text.strip().splitlines() or [""])[0][:limit]
-
-
 LEAD_CI = """
 {main_repo}'s CI runs these from the repository root on every pull request, and a piece merges only when
 they pass:
@@ -304,7 +303,7 @@ def builder_prompt(*, request, piece, merged, verify_command, notes, previous_fa
     *ci_commands* are what the repository's CI runs (project.ci_commands of the checkout)."""
     done = "".join(f"- {m['title']} ({m.get('pr_url') or 'merged'})\n" for m in merged)
     return BUILDER_PROMPT.format(
-        repo=piece["repo"], request_line=_first_line(request), title=piece["title"],
+        repo=piece["repo"], request=request, title=piece["title"], mechanism=WORK_ORDER_MECHANISM,
         description=piece["description"], acceptance=piece["acceptance"],
         merged=f"\nAlready merged by the team:\n{done}" if done else "",
         notes=("\nThe reviewer asked for these changes:\n" + "".join(f"- {n}\n" for n in notes)
@@ -341,7 +340,8 @@ def piece_review_prompt(*, request, piece, starting_sha, lead_note, changed=(), 
     """*builder_unread* is Store.unread_messages for the piece's builder: shown, labelled, not delivered.
     *contracts* is publication_review.contracts_review's prompt section for the piece's diff.
     *tried_it* is the builder's Tried it record (fleet/try_it.py), "" for none; None leaves the rule out."""
-    return PIECE_REVIEW_PROMPT.format(builder_unread=builder_unread_section(builder_unread),request_line=_first_line(request), title=piece["title"],
+    return PIECE_REVIEW_PROMPT.format(builder_unread=builder_unread_section(builder_unread), request=request,
+                                      title=piece["title"], mechanism=MECHANISM_CHECK.format(verdict="changes"),
                                       changed="".join(f"- {line}\n" for line in changed).rstrip("\n")
                                       or "- (the list is unavailable; read the files the piece's description names)",
                                       description=piece["description"], acceptance=piece["acceptance"],
@@ -368,7 +368,7 @@ def final_review_prompt(*, request, messages, pieces, bases, changed=None, epic=
         target="this epic's acceptance" if epic else "the owner's whole request",
         request=request, messages="".join(f"The owner later added: {_quoted(m, OWNER_NOTE_CHARS)}\n" for m in messages),
         pieces="".join(f"- {p['title']} in {p['repo']} ({p.get('pr_url') or 'merged'})\n" for p in pieces),
-        repos="\n".join(repos), risk_rubric=RISK_RUBRIC,
+        repos="\n".join(repos), risk_rubric=RISK_RUBRIC, mechanism=MECHANISM_CHECK.format(verdict="gaps"),
         contracts="".join(_contracts_section(text if len(contracts) == 1 else f"In {repo}:\n{text}")
                           for repo, text in (contracts or {}).items() if text),
         team=team_section(inbox, team_tools, builder=False))

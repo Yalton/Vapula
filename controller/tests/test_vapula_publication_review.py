@@ -68,6 +68,23 @@ class PublicationReviewTests(unittest.TestCase):
         self.git.settings.return_value["publication_review"] = False
         self.assertTrue(self.eng._settings(self.store.thread(self.tid))["publication_review"])
 
+    def test_unsupported_deployment_fixture_reaches_the_reviewer_check(self):
+        (self.trusted / ".deploy.json").write_text('{"target":"llcbox"}\n')
+        (self.trusted / "scripts").mkdir()
+        (self.trusted / "scripts" / "deploy.sh").write_text("#!/bin/sh\necho Deploy fixture\n")
+        self._git("add", ".deploy.json", "scripts/deploy.sh")
+        diff = self._git("diff", "--cached")
+        text = publication_review.prompt(
+            intent="Set up CD via Jenkins.", summary="The controller owns CD.", assumptions="",
+            verification="true", sha=self.head, changed=".deploy.json\nscripts/deploy.sh",
+            patch=diff.stdout)
+        self.assertIn("find the code or configuration that actually reads or runs it", text)
+        self.assertIn('Return "changes" if you cannot find it', text)
+        self.assertIn("ignores a mechanism named in the work order", text)
+        self.assertIn("via Jenkins", text)
+        self.assertIn('{"target":"llcbox"}', text)
+        self.assertIn("scripts/deploy.sh", text)
+
     def test_approval_gates_push_and_records_exact_head(self):
         resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
         worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)

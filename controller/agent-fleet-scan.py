@@ -51,6 +51,7 @@ from fleet import try_it
 from fleet import ci_logs
 from vapula import capacity, publication_review, review, worker_events
 from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
+from vapula.prompts import WORK_ORDER_MECHANISM
 
 # Configuration comes from the environment when present, so tests and the host
 # systemd timer can point the same script at different services.
@@ -9625,7 +9626,7 @@ the exact blocker and finish instead of consuming the iteration budget.
     This proof stays out of the code commit and appears on the pull request.
 
 Write only inside {workdir}. Do not modify anything else.
-"""
+""" + "\n" + WORK_ORDER_MECHANISM + "\n"
 
 # Bead-sourced runs may leave durable facts for the shared beads memory. The
 # controller writes them only after the change merges (vap-y6j.6).

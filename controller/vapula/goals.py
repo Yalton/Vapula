@@ -14,6 +14,8 @@ import posixpath
 import re
 import shlex
 
+from vapula.prompts import WORK_ORDER_MECHANISM
+
 COMMAND_LIMIT = 2000
 LIMITS = {  # field: (lowest, highest, default)
     "max_iterations": (1, 50, 5),
@@ -256,7 +258,7 @@ def prompt(*, repo, instruction, goal, n, iterations, last_check, follow_ups, ve
              if follow_ups else "")
     return GOAL_PROMPT.format(repo=repo, n=n, cap=goal["max_iterations"], instruction=instruction,
                               condition=condition(goal), history=history, follow_ups=extra,
-                              verify_command=verify_command)
+                              verify_command=verify_command) + "\n" + WORK_ORDER_MECHANISM + "\n"
 
 
 def check_input_warning(command, paths):

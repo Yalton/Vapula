@@ -311,6 +311,7 @@ def prompt(*, intent: str, summary: str, assumptions: str, verification: str,
             "You may read files but cannot run commands, change source, browse, or see the builder session. "
             "Use the diff below and repository files to assess correctness, security, data integrity, "
             "and whether the approved task is complete. Findings must name a file and a concrete fix. "
+            f"{review.MECHANISM_CHECK.format(verdict='changes')} "
             f"Write only `{review.PIECE_FILE}` at the repository root as JSON: "
             '{"verdict":"approve|changes","notes":["finding"],'
             '"risk":"low|medium|high","risk_reasons":["short reason"]}. '
