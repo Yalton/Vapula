@@ -13,9 +13,12 @@ import importlib.util
 import json
 import re
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+_SIGNING_LOAD_LOCK = threading.Lock()
 
 CONTRACT_VERSION = "1.0"
 SUPPORTED_MAJOR = 1
@@ -326,27 +329,31 @@ def _load_mail_signing():
     if not module_path.is_file() or not bridge_path.is_file():
         raise HandoffError(f"mail_signing module not found at {module_path}")
     cache_key = "_vapula_adapter_mail_signing"
-    existing = sys.modules.get(cache_key)
-    if existing is not None:
-        return existing
-    bridge_spec = importlib.util.spec_from_file_location("_vapula_adapter_bridge", bridge_path)
-    signing_spec = importlib.util.spec_from_file_location(cache_key, module_path)
-    if bridge_spec is None or bridge_spec.loader is None or signing_spec is None or signing_spec.loader is None:
-        raise HandoffError("could not load mail_signing module")
-    bridge_mod = importlib.util.module_from_spec(bridge_spec)
-    bridge_spec.loader.exec_module(bridge_mod)
-    prior_bridge = sys.modules.get("bridge")
-    sys.modules["bridge"] = bridge_mod
-    try:
-        module = importlib.util.module_from_spec(signing_spec)
-        sys.modules[cache_key] = module
-        signing_spec.loader.exec_module(module)
-        return module
-    finally:
-        if prior_bridge is None:
-            sys.modules.pop("bridge", None)
-        else:
-            sys.modules["bridge"] = prior_bridge
+    with _SIGNING_LOAD_LOCK:
+        existing = sys.modules.get(cache_key)
+        if existing is not None:
+            return existing
+        bridge_spec = importlib.util.spec_from_file_location("_vapula_adapter_bridge", bridge_path)
+        signing_spec = importlib.util.spec_from_file_location(cache_key, module_path)
+        if bridge_spec is None or bridge_spec.loader is None or signing_spec is None or signing_spec.loader is None:
+            raise HandoffError("could not load mail_signing module")
+        bridge_mod = importlib.util.module_from_spec(bridge_spec)
+        bridge_spec.loader.exec_module(bridge_mod)
+        prior_bridge = sys.modules.get("bridge")
+        sys.modules["bridge"] = bridge_mod
+        try:
+            module = importlib.util.module_from_spec(signing_spec)
+            sys.modules[cache_key] = module
+            signing_spec.loader.exec_module(module)
+            return module
+        except Exception:
+            sys.modules.pop(cache_key, None)
+            raise
+        finally:
+            if prior_bridge is None:
+                sys.modules.pop("bridge", None)
+            else:
+                sys.modules["bridge"] = prior_bridge
 
 
 def sign_orchestrator_order(

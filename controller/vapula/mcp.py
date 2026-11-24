@@ -103,7 +103,9 @@ TOOLS = [
          "client_ref": {"type": "string", "description": "Your id for this job; resubmitting it returns the "
                                                          "existing job"},
          "callback_url": {"type": "string", "description": "Optional signed webhook for completion, within this "
-                                                           "token's callback_hosts"}},
+                                                           "token's callback_hosts"},
+         "handoff": {"type": "boolean", "description": "Mark this job as an operation-map orchestrator handoff "
+                                                       "carrying a fenced json opmodel-handoff work order"}},
          "required": ["task"], "additionalProperties": False},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,
                      "openWorldHint": True}},
@@ -456,7 +458,7 @@ class Server(Transport):
                 raise ToolError("task must be 1-8000 characters")
             payload = {"kind": "team", "instruction": task.strip()}
             for key in ("repos", "team", "epic_mode", "standing_team_id", "merge_review", "client_ref",
-                        "callback_url", "base_branch"):
+                        "callback_url", "base_branch", "handoff"):
                 if key in arguments:
                     payload[key] = arguments[key]
             status, job = self._create(client, payload)

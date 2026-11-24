@@ -124,18 +124,20 @@ class JobApiRoutes(compute.ComputeRoutes):
             if ref and ref != handoff_order["work_id"]:
                 raise BadInput("client_ref", "client_ref must match handoff work_id")
             ref = handoff_order["work_id"]
+        retire_id = None
         if ref:
             existing = self.store.job_for(client.name, ref)
             if existing is not None:
                 # Re-issued handoff for a cancelled/stopped/failed job starts a new job
-                # when it carries a new approval_id (retiring the dead job's client_ref).
+                # when it carries a new approval_id; retirement happens inside create_job
+                # AFTER all remaining validation and JobLimit checks pass.
                 if handoff_order is not None and existing.get("state") in ("stopped", "cancelled", "failed"):
                     try:
                         old_order = orchestrator_handoff.extract_work_order(existing.get("instruction"))
                     except orchestrator_handoff.HandoffError:
                         old_order = None
                     if old_order is None or old_order.get("approval_id") != handoff_order["approval_id"]:
-                        self.store.retire_client_ref(existing["id"])
+                        retire_id = existing["id"]
                         existing = None
             if existing is not None:  # a retried submission: the job it already made
                 return self._json(200, self._job(existing))
@@ -151,7 +153,8 @@ class JobApiRoutes(compute.ComputeRoutes):
         if team_job:
             if base_branch:
                 raise BadInput("base_branch", "base_branch applies to direct and goal jobs")
-            return self._job_create_team(client, payload, ref, callback, merge_review)
+            return self._job_create_team(client, payload, ref, callback, merge_review,
+                                         handoff=handoff_flag, retire_id=retire_id)
         new_repo, repo = payload.get("new_repo", False), payload.get("repo")
         if not isinstance(new_repo, bool):
             return self._json(400, {"error": "new_repo must be true or false"})
@@ -188,14 +191,16 @@ class JobApiRoutes(compute.ComputeRoutes):
         try:
             tid, created = self.store.create_job(client.name, ref, contact_id, repo, instruction, callback,
                                                  max_open=client.max_open_jobs, past_gate=past_gate,
-                                                 goal=goal, base_branch=base_branch)
+                                                 goal=goal, base_branch=base_branch,
+                                                 handoff=handoff_flag, retire_id=retire_id)
         except JobLimit as exc:
             return self._job_limit(exc)
         if created:
             self.wake.set()
         return self._json(201 if created else 200, self._job(self.store.thread(tid)))
 
-    def _job_create_team(self, client, payload, ref, callback, merge_review=False):
+    def _job_create_team(self, client, payload, ref, callback, merge_review=False, *,
+                         handoff=False, retire_id=None):
         instruction, repos, chosen = self._team_input(payload, scope=client)
         epic_mode, standing_team_id = self._orchestration_input(payload)
         try:
@@ -203,7 +208,8 @@ class JobApiRoutes(compute.ComputeRoutes):
                                                       client_ref=ref, callback_url=callback,
                                                       max_open=client.max_open_jobs, epic_mode=epic_mode,
                                                       standing_team_id=standing_team_id,
-                                                      merge_review=merge_review)
+                                                      merge_review=merge_review,
+                                                      handoff=handoff, retire_id=retire_id)
         except JobLimit as exc:
             return self._job_limit(exc)
         if created:

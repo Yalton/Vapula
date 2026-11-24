@@ -99,10 +99,11 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
                     branches=[{"name": piece["id"], "branch": piece.get("branch") or None,
                                "pr_url": piece.get("pr_url") or None, "state": piece["state"]}
                               for piece in pieces])
-    try:
-        handoff_order = orchestrator_handoff.extract_work_order(row.get("instruction"))
-    except orchestrator_handoff.HandoffError:
-        handoff_order = None
-    if handoff_order is not None and row.get("client_ref") == handoff_order["work_id"]:
-        body["handoff"] = orchestrator_handoff.project_status(body, work_id=handoff_order["work_id"])
+    if row.get("handoff"):
+        try:
+            handoff_order = orchestrator_handoff.extract_work_order(row.get("instruction"))
+        except orchestrator_handoff.HandoffError:
+            handoff_order = None
+        if handoff_order is not None:
+            body["handoff"] = orchestrator_handoff.project_status(body, work_id=handoff_order["work_id"])
     return body

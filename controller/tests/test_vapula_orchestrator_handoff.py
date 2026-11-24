@@ -196,6 +196,24 @@ class HandoffRoundTripTests(unittest.TestCase):
         self.assertEqual(quoted["job"]["client_ref"], "ordinary-ref-1")
         self.assertNotIn("handoff", quoted["job"])
 
+        # Ordinary job quoting a valid opmodel-handoff fence with matching client_ref (handoff omitted)
+        # still does NOT get a handoff projection (strictly opt-in via stored handoff flag).
+        quoted_valid = self._call_mcp("submit_job", {
+            "repo": EXAMPLE_WORK_ORDER["repo"],
+            "tier": "local",
+            "task": orchestrator_handoff.format_work_order_task(
+                {**EXAMPLE_WORK_ORDER, "work_id": "mission.ops.factory.notOptedIn"}
+            ),
+            "client_ref": "mission.ops.factory.notOptedIn",
+        })
+        self.assertTrue(quoted_valid["created"])
+        self.assertNotIn("handoff", quoted_valid["job"])
+
+        # MCP submit_job inputSchema advertises handoff (required because additionalProperties is False).
+        submit_schema = next(t["inputSchema"] for t in mcp.TOOLS if t["name"] == "submit_job")
+        self.assertIn("handoff", submit_schema["properties"])
+        self.assertEqual(submit_schema["properties"]["handoff"]["type"], "boolean")
+
         # Unsupported contract major version is rejected when handoff=True.
         bad_task = orchestrator_handoff.format_work_order_task(EXAMPLE_WORK_ORDER).replace('"1.0"', '"2.0"', 1)
         with self.assertRaises(mcp.ToolError):
@@ -282,8 +300,20 @@ class HandoffRoundTripTests(unittest.TestCase):
         self.assertFalse(same["created"])
         self.assertEqual(same["job"]["id"], jid)
 
-        # Re-issuing with a NEW approval_id starts a fresh job for the same work_id.
+        # A rejected re-issue (e.g. invalid callback_url) must NOT clear the dead job's client_ref.
         reissued_order = {**EXAMPLE_WORK_ORDER, "approval_id": "apr-2026-11-24-fixAnalyticsMcp-v2"}
+        with self.assertRaises(mcp.ToolError):
+            self._call_mcp("submit_job", {
+                "repo": EXAMPLE_WORK_ORDER["repo"],
+                "tier": "frontier",
+                "task": orchestrator_handoff.format_work_order_task(reissued_order),
+                "client_ref": EXAMPLE_WORK_ORDER["work_id"],
+                "callback_url": "http://forbidden.example/hook",
+                "handoff": True,
+            })
+        self.assertEqual(self.store.thread(jid)["client_ref"], EXAMPLE_WORK_ORDER["work_id"])
+
+        # Re-issuing with a NEW approval_id and valid fields starts a fresh job for the same work_id.
         reissued = self._call_mcp("submit_job", {
             "repo": EXAMPLE_WORK_ORDER["repo"],
             "tier": "frontier",
