@@ -1712,6 +1712,8 @@ def watch(path):
         status_path = path.with_suffix(".status")
         bead_path = path.with_suffix(".bead")
         model_path = path.with_suffix(".model")
+        log_path = path.with_suffix(".log")
+
         def log(message):
             log_to_session(path, message)
 
