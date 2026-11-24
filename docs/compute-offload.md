@@ -175,6 +175,7 @@ paths = ["bin", "obj", "tests/Core.Tests/bin", "tests/Core.Tests/obj"]   # direc
 
 [snapshot]
 exclude = ["Assets/**/*.png", "*.import"]   # on top of .gitignore
+git_history = 50                            # optional shallow Git history
 
 [outputs]                     # copied back into the caller's tree after the run
 paths = ["TestResults/**"]
@@ -184,6 +185,8 @@ Without the file, `vapula run` needs `--requires` and uses the default
 image. Nothing is copied back unless `outputs` names it. Top-level
 `network` is accepted; unknown keys are refused. `[snapshot] exclude`
 reads like `.gitignore` lines without negation or character classes.
+`[snapshot] git_history` is a non-negative integer. Omit it or set it to
+`0` for a files-only snapshot.
 
 ### Profiles
 
@@ -213,9 +216,28 @@ they are on disk, plus untracked files that are not ignored
 a compressed tar stream. Committed-only snapshots are not enough: sessions
 test uncommitted work, usually in a worktree.
 
+With a positive `[snapshot] git_history`, the CLI adds a fresh `.git`
+directory with a detached HEAD at the caller's commit and one local
+remote-tracking ref, `origin/master` or `origin/main`. If both exist, the CLI
+uses `origin/HEAD` when it names one of them and otherwise uses
+`origin/master`. The value sets the shallow fetch depth from the two tips.
+If either tip is missing or the shallow history changes their merge base,
+the CLI refuses the snapshot before upload. Refresh the tracking ref locally
+if it is missing or stale, and increase the depth if the common history is
+too far back.
+
+The index is initialized from HEAD. Staged and unstaged changes appear as
+working-tree changes, and new files appear as untracked. The CLI uses only
+local Git objects and ships no source repository config, remote URLs, hooks,
+or reflogs. The working-tree exclusions still apply. Git history can contain
+committed copies of excluded paths, and Git reports excluded HEAD files as
+missing from the working tree. Use a runner with shallow snapshot support
+and a run image that includes Git.
+
 Limits: the client refuses a snapshot above a configured size (default
-1 GB of compressed tar bytes) and prints the ten largest paths so the
-repository file can exclude them.
+1 GB of compressed tar bytes), including any Git data. It prints the ten
+largest paths. To reduce the size, exclude working-tree paths or lower the
+history depth if the merge base is still reachable.
 
 Version 1 sends the whole snapshot every time. On a local network that is
 seconds for a few hundred megabytes. If measurements show the transfer
@@ -223,10 +245,9 @@ dominating short runs, the follow-up is a manifest exchange (client sends
 paths and hashes, runner asks only for what it lacks); it is deliberately
 not in version 1.
 
-For a run submitted by reference (repository plus commit, used by the MCP
-tool), the controller fetches the archive from Gitea with its existing bot
-credentials and hands it to the runner. Runners never hold Gitea
-credentials.
+Shallow history is supported for CLI uploads. By-reference submission
+(repository plus commit) is planned for MCP. Its proposed Gitea archive
+contains files only. Runners never hold Gitea credentials.
 
 ## Router
 

@@ -399,6 +399,13 @@ def create_argv(spec: RunSpec) -> list[str]:
     differences are the ones the run asks for (network, memory, cpus, caches)
     and the runner's labels.
     """
+    git_dir = Path(spec.workspace) / ".git"
+    git_env = []
+    if git_dir.is_dir() and not git_dir.is_symlink():
+        # Git requires an explicit exception for a repo owned by the host
+        # runner. Scope it to this container's disposable mount.
+        git_env = ["--env", "GIT_CONFIG_COUNT=1", "--env", "GIT_CONFIG_KEY_0=safe.directory",
+                   "--env", f"GIT_CONFIG_VALUE_0={WORKSPACE_MOUNT}"]
     return [
         "create", "--rm", "--name", container_name(spec.run_id),
         *labels(spec.run_id, "run", _instance(spec)),
@@ -406,6 +413,7 @@ def create_argv(spec: RunSpec) -> list[str]:
         # UID is the unprivileged image user; GID is the group that owns the
         # unpacked workspace, made group-writable just before this.
         "--user", f"{RUN_UID}:{_gid(spec)}",
+        *git_env,
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", str(spec.pids_limit), "--memory", spec.memory, "--cpus", f"{spec.cpus:g}",
         # No core dumps: a crashing process would otherwise write a large core

@@ -532,6 +532,89 @@ class SnapshotTests(ClientCase):
         self.assertEqual((workspace / "tracked.txt").stat().st_mtime_ns // 1000, 1_500_000_000_500_000)
         self.assertEqual(os.readlink(workspace / "link"), "tracked.txt")
 
+    def history_snapshot(self, depth, limit=1 << 30, source=None):
+        source = str(source or self.repo)
+        entries, _ = cli.snapshot_entries(source)
+        packed = io.BytesIO()
+        cli.write_snapshot(source, entries, "", packed, limit, git_history=depth)
+        workspace = self.tmp / "history"
+        workspace.mkdir()
+        packed.seek(0)
+        runner_server.unpack_snapshot(packed, workspace, max_unpacked_bytes=1 << 20, max_members=200)
+        return workspace
+
+    def test_shallow_history_in_a_linked_worktree_keeps_only_the_selected_tips_and_disk_changes(self):
+        git(self.repo, "commit", "--allow-empty", "-qm", "common")
+        common = git(self.repo, "rev-parse", "HEAD")
+        linked = self.tmp / "linked worktree"
+        git(self.repo, "worktree", "add", "-qb", "topic", str(linked))
+        git(self.repo, "update-ref", "refs/remotes/origin/master", "HEAD^")
+        git(self.repo, "commit", "--allow-empty", "-qm", "upstream")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        git(self.repo, "remote", "add", "origin", "https://user:test-token@example.test/example/repo")
+        git(self.repo, "config", "http.extraHeader", "Authorization: test-token")
+        (self.repo / ".git" / "hooks" / "post-checkout").write_text("test-token")
+        (linked / "topic.txt").write_text("topic commit\n")
+        git(linked, "add", "topic.txt")
+        git(linked, "commit", "-qm", "topic")
+        (linked / "tracked.txt").write_text("staged version\n")
+        git(linked, "add", "tracked.txt")
+        (linked / "tracked.txt").write_text("on disk\n")
+        (linked / "new.txt").write_text("new\n")
+        (linked / "sub" / "run.sh").unlink()
+
+        workspace = self.history_snapshot(2, source=linked)
+        self.assertEqual(git(workspace, "log", "--format=%s"), b"topic\ncommon\n")
+        self.assertEqual(git(workspace, "log", "--format=%s", "origin/main"), b"upstream\ncommon\n")
+        self.assertEqual(git(workspace, "merge-base", "HEAD", "origin/main"), common)
+        self.assertEqual(git(workspace, "rev-parse", "--is-shallow-repository"), b"true\n")
+        self.assertEqual(git(workspace, "for-each-ref", "--format=%(refname)"), b"refs/remotes/origin/main\n")
+        self.assertEqual(git(workspace, "remote", "-v"), b"")
+        self.assertEqual(git(workspace, "diff", "--cached"), b"")
+        self.assertEqual(git(workspace, "diff", "--name-only", "origin/main"),
+                         b"sub/run.sh\ntopic.txt\ntracked.txt\n")
+        self.assertEqual(git(workspace, "status", "--porcelain"), b" D sub/run.sh\n M tracked.txt\n?? new.txt\n")
+        self.assertIn(b"+on disk", git(workspace, "diff", "HEAD"))
+        for directory in ("hooks", "logs", "worktrees"):
+            self.assertFalse((workspace / ".git" / directory).exists())
+        self.assertNotIn("test-token", (workspace / ".git" / "config").read_text())
+
+    def test_history_refuses_a_missing_upstream_and_a_depth_that_cannot_reach_the_merge_base(self):
+        with self.assertRaisesRegex(cli.RunError, "needs a local origin/master or origin/main"):
+            self.history_snapshot(1)
+        git(self.repo, "update-ref", "refs/remotes/origin/master", "HEAD")
+        git(self.repo, "commit", "--allow-empty", "-qm", "topic")
+        with self.assertRaisesRegex(cli.RunError, "cannot reproduce the merge base.*origin/master.*git_history = 1"):
+            self.history_snapshot(1)
+
+    def test_history_refuses_a_shallow_merge_base_that_differs_from_the_source(self):
+        old = git(self.repo, "rev-parse", "HEAD").strip().decode()
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}").strip().decode()
+        common = git(self.repo, "commit-tree", tree, "-p", old, "-m", "actual base").strip().decode()
+        between = git(self.repo, "commit-tree", tree, "-p", common, "-m", "intermediate").strip().decode()
+        head = git(self.repo, "commit-tree", tree, "-p", between, "-p", old, "-m", "topic").strip().decode()
+        upstream = git(self.repo, "commit-tree", tree, "-p", common, "-p", old, "-m", "upstream").strip().decode()
+        git(self.repo, "update-ref", "HEAD", head)
+        git(self.repo, "update-ref", "refs/remotes/origin/master", upstream)
+
+        # Depth 2 preserves both direct edges to old, but drops topic's path to common.
+        with self.assertRaisesRegex(cli.RunError, "cannot reproduce the merge base.*git_history = 2"):
+            self.history_snapshot(2)
+        workspace = self.history_snapshot(4)
+        self.assertEqual(git(workspace, "merge-base", "HEAD", "origin/master").strip().decode(), common)
+
+    def test_history_counts_towards_the_compressed_limit(self):
+        self.write("old.bin", os.urandom(16 << 10))
+        git(self.repo, "add", "old.bin")
+        git(self.repo, "commit", "-qm", "old blob")
+        git(self.repo, "update-ref", "refs/remotes/origin/master", "HEAD")
+        git(self.repo, "rm", "old.bin")
+        git(self.repo, "commit", "-qm", "removed blob")
+        self.snapshot(limit=4 << 10)
+        with self.assertRaisesRegex(cli.RunError, "larger than 4096 bytes compressed.*reduce git_history"):
+            self.history_snapshot(2, limit=4 << 10)
+
     def test_a_snapshot_over_the_limit_is_refused_with_the_ten_largest_paths(self):
         runner = self.fake()
         for index in range(12):
@@ -585,7 +668,8 @@ class RunFileTests(ClientCase):
                                  "cpus": 8, "timeout": 3600, "network": "",
                                  "cache": {"nuget": "/home/worker/.nuget/packages"},
                                  "warm": ["bin", "obj", "tests/Core.Tests/bin", "tests/Core.Tests/obj"],
-                                 "exclude": ["Assets/**/*.png", "*.import"], "outputs": ["TestResults/**"]})
+                                 "exclude": ["Assets/**/*.png", "*.import"], "git_history": 0,
+                                 "outputs": ["TestResults/**"]})
         os.remove(self.repo / ".vapula" / "run.toml")
         self.assertIsNone(cli.load_run_file(str(self.repo)))
 
@@ -596,6 +680,10 @@ class RunFileTests(ClientCase):
                              ('[outputs]\npaths = ["../x"]\n', "stay inside the tree"),
                              ('[outputs]\npaths = ["/etc"]\n', "stay inside the tree"),
                              ('[snapshot]\nexclude = ["a//b"]\n', "stay inside the tree"),
+                             ('[snapshot]\ngit_history = true\n', "git_history must be an integer"),
+                             ('[snapshot]\ngit_history = -1\n', "git_history must be an integer"),
+                             ('[snapshot]\ngit_history = 1.5\n', "git_history must be an integer"),
+                             ('[snapshot]\ngit_history = 2147483647\n', "git_history must be an integer"),
                              ('network = "host"\n', "network must be"), ('[cache]\nnuget = 3\n', "names to paths"),
                              ('[warm]\npaths = ["tests/*"]\n', "wildcards in its last segment"),
                              ('[warm]\npaths = ["../obj"]\n', "stay inside the tree"),
@@ -2196,6 +2284,22 @@ class RealRunnerTests(ClientCase):
             self.assertEqual(done.returncode, 70)
             self.assertIn(b"HTTP 401: ticket refused: bad signature", done.stderr)
             self.assertEqual(self.left_behind(), [])
+
+    @unittest.skipUnless(_image_present(), f"run image {IMAGE} is not present locally")
+    def test_real_container_reads_optional_git_history_and_sees_the_disk_changes(self):
+        self.start_runner(runner_execute.DOCKER)
+        git(self.repo, "update-ref", "refs/remotes/origin/master", "HEAD")
+        self.write(".vapula/run.toml", f'image = "{IMAGE}"\nnetwork = "none"\n[snapshot]\ngit_history = 2\n')
+        self.write("topic.txt", "topic\n")
+        git(self.repo, "add", "topic.txt")
+        git(self.repo, "commit", "-qm", "topic")
+        self.write("tracked.txt", "on disk\n")
+        done = self.run_cli("--", "sh", "-c", "git log --format=%s -3 && git diff --stat origin/master && "
+                            "git status --short", cwd=self.repo / "sub", timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertTrue(done.stdout.startswith(b"topic\nbase\n"), done.stdout)
+        self.assertIn(b"2 files changed", done.stdout)
+        self.assertIn(b" M ../tracked.txt\n", done.stdout)
 
     @unittest.skipUnless(_image_present(), f"run image {IMAGE} is not present locally")
     def test_real_dirty_tree_runs_in_a_container_in_order_with_its_status_and_outputs(self):
