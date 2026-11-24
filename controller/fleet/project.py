@@ -18,6 +18,16 @@ from . import maintenance_ecosystems, maintenance_host
 CONFIG_PATH = ".fleet.json"
 
 
+def valid_base_branch(branch):
+    """Whether branch names a Git branch and can be used in a branch API path."""
+    return (isinstance(branch, str) and bool(branch)
+            and not branch.startswith("-") and branch not in ("HEAD", "@")
+            and not branch.endswith(".") and ".." not in branch and "@{" not in branch
+            and all(part and not part.startswith(".") and not part.endswith(".lock")
+                    for part in branch.split("/"))
+            and not re.search(r"[\x00-\x20\x7f\ud800-\udfff~^:?*\[\\]", branch))
+
+
 def maintenance_policy(raw):
     """Parse an explicit protected-default-branch maintenance enrollment."""
     if raw is None:

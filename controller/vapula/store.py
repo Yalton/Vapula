@@ -982,14 +982,14 @@ class Store(ApprovalsMixin):
             return "created", thread_id
 
     def create_direct(self, contact, repo, instruction, *, api_client="", client_ref="", callback_url="",
-                      past_gate="inherit", goal=None):
+                      past_gate="inherit", goal=None, base_branch=""):
         """*goal*: a goal job's validated spec (vapula.goals.parse); its past_gate is always off."""
         with closing(self._connect()) as db, db:
             return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url,
-                                       past_gate, goal)
+                                       past_gate, goal, base_branch)
 
     def _insert_direct(self, db, contact, repo, instruction, api_client, client_ref, callback_url,
-                       past_gate="inherit", goal=None):
+                       past_gate="inherit", goal=None, base_branch=""):
         if past_gate not in PAST_GATE:
             raise ValueError(f"past_gate must be one of {', '.join(PAST_GATE)}")
         if goal is not None:
@@ -997,10 +997,10 @@ class Store(ApprovalsMixin):
         tid = f"d-{secrets.token_hex(6)}"
         v, at = self._bump(db), now()
         db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, api_client,"
-                   " client_ref, callback_url, past_gate, goal_json, created_at, updated_at, version)"
-                   " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)",
+                   " client_ref, callback_url, past_gate, goal_json, base_branch, created_at, updated_at, version)"
+                   " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                    (tid, contact, repo, instruction, api_client, client_ref, callback_url, past_gate,
-                    json.dumps(goal) if goal is not None else "", at, at, v))
+                    json.dumps(goal) if goal is not None else "", base_branch, at, at, v))
         return tid
 
     def set_past_gate(self, thread_id, value):
@@ -1011,7 +1011,7 @@ class Store(ApprovalsMixin):
                     (value,))
 
     def create_job(self, api_client, client_ref, contact, repo, instruction, callback_url="", max_open=None,
-                   past_gate="inherit", goal=None):
+                   past_gate="inherit", goal=None, base_branch=""):
         """A direct thread for an API client: (id, True), or (existing id, False) when
         the client already has a job under *client_ref*. Raises JobLimit when the
         client already has *max_open* jobs that are not done.
@@ -1025,7 +1025,7 @@ class Store(ApprovalsMixin):
             if existing is not None:
                 return existing, False
             return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url,
-                                       past_gate, goal), True
+                                       past_gate, goal, base_branch), True
 
     @staticmethod
     def _claim_job(db, api_client, client_ref, max_open):

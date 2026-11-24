@@ -442,6 +442,11 @@ scan journal and issue/PR. The timer starts a scan every 3 minutes, but only a f
 `journalctl --user -u agent-fleet-scan.service -n 100 --no-pager` and the
 issue timeline. Do not use a production issue for this smoke.
 
+Add an issue label such as `base:opmodel` before applying `agent` to pick an
+existing branch for the worker and pull request. Automatic merge uses that
+branch's current `.fleet.json`. To change the target on a queued ticket,
+have a trusted labeler reapply `agent` after changing the base label.
+
 ### Where to change settings after bootstrap
 
 The Settings page edits agent identities, engines and models, the default team,

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -16,11 +18,11 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import broker_client
-from vapula import apitoken, config, jobs, server
+from fleet import broker_client, isolation, recovery
+from vapula import apitoken, config, engine, gitea, jobs, server
 from vapula.config import ApiClient, Config, Contact
 from vapula.store import JobLimit, Store
-from settings_fixture import SAMPLE, write_settings
+from settings_fixture import EngineConfig, SAMPLE, write_settings
 
 TOKEN, OTHER_TOKEN = "vap_test-token-one", "vap_test-token-two"
 
@@ -309,6 +311,128 @@ class JobApiTests(unittest.TestCase):
             "done": False, "outcome": None, "resume_at": None, "past_usage_gate": "inherit",
             "url": f"http://devhost:8800/?contact=local&thread={row['id']}"})
         self.assertNotIn("callback_url", job)
+        self.engine.git.branch_exists.assert_not_called()
+
+    def test_submit_rejects_unknown_base_before_creating_a_job(self):
+        client = gitea.Client("https://repo.example", "bot")
+        self.engine.git = client
+        with patch.object(client, "request", side_effect=gitea.GiteaError(404, "missing")) as request:
+            status, body, _ = self.submit(base_branch="release/missing")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["field"], "base_branch")
+        self.assertIn("Unknown base branch 'release/missing' in yalt/lab", body["error"])
+        request.assert_called_once_with("/repos/yalt/lab/branches/release%2Fmissing")
+        self.assertEqual(self.store.open_direct(), [])
+        self.assertFalse(self.wake.is_set())
+
+    def test_branch_lookup_failure_does_not_claim_that_the_branch_is_unknown(self):
+        self.engine.git.branch_exists.side_effect = gitea.GiteaError(503, "offline")
+        status, body, _ = self.submit(base_branch="opmodel")
+        self.assertEqual((status, body["field"]), (503, "base_branch"))
+        self.assertEqual(self.store.open_direct(), [])
+
+    def test_selected_base_flows_from_submission_through_verification_pr_and_merge(self):
+        root = Path(self.dir.name)
+        remote = root / "origin"
+        remote.mkdir()
+
+        def git(*args, cwd=remote):
+            return subprocess.run(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", *args],
+                cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+        git("init", "-q", "-b", "main")
+        policy = remote / ".fleet.json"
+        policy.write_text(json.dumps({"verify_command": "test -f alternate && test -f result",
+                                      "publication_review": False,
+                                      "git_authority": {"merge": "owner"}}))
+        git("add", ".")
+        git("commit", "-qm", "default")
+        # Give the default commit a tag Git could mistake for the remote branch.
+        git("tag", "origin/release/opmodel")
+        git("checkout", "-qb", "release/opmodel")
+        (remote / "alternate").write_text("Only on the selected base\n")
+        policy.write_text(json.dumps({"git_authority": {"merge": "agent"}}))
+        git("add", ".")
+        git("commit", "-qm", "alternate")
+        base_sha = git("rev-parse", "HEAD")
+        git("checkout", "-q", "main")
+
+        forge = gitea.Client("https://repo.example", "bot")
+        cfg = EngineConfig(self.cfg.contacts, self.cfg.repos, self.cfg.password_scrypt, 2)
+        capacity = MagicMock()
+        capacity.decide.return_value = ("local", "")
+        eng = engine.Engine(self.store, cfg, forge, capacity, workspace_root=root / "workers", token="")
+        self.app.engine = eng
+        pull = {}
+
+        def request(path, method="GET", payload=None):
+            prefix = "/repos/yalt/lab"
+            if path == prefix + "/branches/release%2Fopmodel":
+                return {"name": "release/opmodel"}
+            if path == prefix + "/contents/.fleet.json":
+                content = git("show", "main:.fleet.json")
+                return {"encoding": "base64", "content": base64.b64encode(content.encode()).decode()}
+            if path == prefix + "/contents/.fleet.json?ref=refs%2Fheads%2Frelease%2Fopmodel":
+                content = git("show", "refs/heads/release/opmodel:.fleet.json")
+                return {"encoding": "base64", "content": base64.b64encode(content.encode()).decode()}
+            if path == prefix + "/pulls?state=open&limit=50":
+                return []
+            if path == prefix + "/pulls" and method == "POST":
+                head = payload["head"]
+                pull.update(number=4, state="open", base={"ref": payload["base"]},
+                            head={"ref": head, "sha": git("rev-parse", f"refs/heads/{head}")})
+                return pull
+            if path == prefix + "/pulls/4":
+                return pull
+            if pull and path == prefix + f"/commits/{pull['head']['sha']}/status":
+                return {"statuses": [{"status": "success"}]}
+            if path == prefix + "/pulls/4/merge" and method == "POST":
+                self.assertEqual(payload["head_commit_id"], pull["head"]["sha"])
+                return None
+            self.fail(f"Unexpected Forgejo request {method} {path}")
+
+        def start(workspace, *_args, **_kwargs):
+            self.assertEqual(git("rev-parse", "HEAD", cwd=workspace), base_sha)
+            (Path(workspace) / "result").write_text("Worker change\n")
+            return isolation.Worker("fleet-direct-fixture", "http://unused", "key", "conversation"), ""
+
+        def verify(candidate, command, **_kwargs):
+            self.assertEqual(git("rev-parse", "HEAD", cwd=candidate.workspace), base_sha)
+            result = subprocess.run(["sh", "-c", command], cwd=candidate.workspace, check=False)
+            return recovery.Verification(result.returncode == 0, "local fixture verification")
+
+        with patch.object(forge, "clone_url", return_value=str(remote)), \
+                patch.object(forge, "request", side_effect=request) as api, \
+                patch("fleet.isolation.new_direct_name", return_value="fleet-direct-fixture"), \
+                patch("fleet.launch.start", side_effect=start) as worker, \
+                patch("fleet.isolation.terminal_status", return_value="FINISHED"), \
+                patch("fleet.isolation.reclaim_candidate"), patch("fleet.launch.stop_and_revoke"), \
+                patch("vapula.worker_events.fetch_events", return_value=[]), \
+                patch("fleet.recovery.verify", side_effect=verify) as verifier:
+            status, job, _ = self.submit(base_branch="release/opmodel")
+            self.assertEqual((status, job["base_branch"]), (201, "release/opmodel"))
+            self.assertEqual(Store(self.store.path).thread(job["id"])["base_branch"], job["base_branch"])
+            tid = job["id"]
+            for expected in ("running", "publishing", "awaiting-ci"):
+                eng.step(self.store.thread(tid))
+                self.assertEqual(self.store.thread(tid)["state"], expected, self.store.thread(tid)["reason"])
+            pull["base"]["ref"] = "main"
+            eng.step(self.store.thread(tid))
+            self.assertEqual(self.store.thread(tid)["state"], "awaiting-ci")
+            self.assertIn("must target base branch", self.store.thread(tid)["reason"])
+            pull["base"]["ref"] = "release/opmodel"
+            eng.step(self.store.thread(tid))
+            self.assertEqual(self.store.thread(tid)["state"], "merged")
+
+        worker.assert_called_once()
+        verifier.assert_called_once()
+        self.assertEqual(pull["base"]["ref"], "release/opmodel")
+        self.assertEqual(git("rev-parse", f"{pull['head']['sha']}^"), base_sha)
+        api.assert_any_call("/repos/yalt/lab/contents/.fleet.json?ref=refs%2Fheads%2Frelease%2Fopmodel")
+        api.assert_any_call("/repos/yalt/lab/pulls/4/merge", "POST",
+                            {"Do": "merge", "head_commit_id": pull["head"]["sha"]})
+        self.assertEqual(sum(call.args[0].endswith("/merge") for call in api.call_args_list), 1)
 
     def test_a_job_may_override_its_agents_usage_gate(self):
         status, body, _ = self.submit(contact="claude", past_usage_gate="on")
@@ -899,6 +1023,7 @@ class StoreMigrationTests(unittest.TestCase):
             store = Store(path)
             row = store.thread("d-old")
             self.assertEqual((row["api_client"], row["client_ref"], row["callback_url"], row["held"]), ("", "", "", 0))
+            self.assertEqual(row["base_branch"], "")
             tid, _ = store.create_job("ancilla", "r", "local", "o/r", "x")
             with self.assertRaises(sqlite3.IntegrityError):
                 store.create_direct("local", "o/r", "y", api_client="ancilla", client_ref="r")

@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS threads (
   state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', retries_used INTEGER NOT NULL DEFAULT 0,
   followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,
   repo_created INTEGER NOT NULL DEFAULT 0,
+  base_branch TEXT NOT NULL DEFAULT '',
   planner TEXT NOT NULL DEFAULT '', bead_seq INTEGER NOT NULL DEFAULT 0,
   api_client TEXT NOT NULL DEFAULT '', client_ref TEXT NOT NULL DEFAULT '',
   callback_url TEXT NOT NULL DEFAULT '', held INTEGER NOT NULL DEFAULT 0,
@@ -309,6 +310,7 @@ MIGRATIONS = {
     # The shared-server Beads database a session says its repository uses (vap-fywr).
     "coordination_sessions": {"beads_database": "TEXT NOT NULL DEFAULT ''"},
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
+                "base_branch": "TEXT NOT NULL DEFAULT ''",
                 # Ticket runs (vap-z0az): the fleet bead a run belongs to, its stage (the scanner's
                 # view attempt: normal, repair, review, review-repair, ci, ...), how it ended, and
                 # the broker tokens it was charged (NULL when not metered or not yet known).

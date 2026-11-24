@@ -698,6 +698,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         replace the controller's verification command.
         """
         settings = dict(self.git.settings(thread["repo"]))
+        if thread.get("base_branch"):
+            settings["integration_branch"] = thread["base_branch"]
         if thread["repo_created"]:
             # A token cap the repository sets can only lower spend, so it is kept as is.
             settings["broker_deadline_seconds"] = min(
@@ -760,13 +762,19 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             base = "main" if thread["repo_created"] else settings["integration_branch"]
             # For a created repository this is also the existence check: its
             # settings read falls back to defaults when the repository is gone.
-            self.git.ensure_branch(repo, base)
+            if thread.get("base_branch"):
+                if not self.git.branch_exists(repo, base):
+                    self.store.set_state(thread["id"], "failed", f"base branch {base!r} no longer exists in {repo}")
+                    return None
+            else:
+                self.git.ensure_branch(repo, base)
         except Exception as exc:
             if getattr(exc, "status", None) == 404 and not self.git.repo_exists(repo):
                 self.store.set_state(thread["id"], "failed", f"repository {repo} no longer exists in Gitea")
                 return None
             raise
-        return settings, base, self._branch(thread)
+        source = f"refs/remotes/origin/{base}" if thread.get("base_branch") else base
+        return settings, source, self._branch(thread)
 
     def _launch(self, thread, provider):
         repo = thread["repo"]
@@ -2518,8 +2526,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             inputs = json.loads(raw) if raw else {"intent": pr_body(thread, "", self._steering(thread))}
             base = builder["starting_sha"]
             if self.series_repo(thread) and builder["bead_seq"] >= 1:
+                origin = "refs/remotes/origin" if thread.get("base_branch") else "origin"
                 merged = recovery._git(trusted, "merge-base", "HEAD",
-                                       f"origin/{settings['integration_branch']}", check=False)
+                                       f"{origin}/{settings['integration_branch']}", check=False)
                 if merged.returncode == 0:
                     base = merged.stdout.strip()
             patch = publication_review.diff(trusted, base, builder["commit_sha"])
@@ -3237,6 +3246,14 @@ class Engine(workflow_lifecycle.DirectLifecycle):
     def _on_awaiting_ci(self, thread):
         repo, number = thread["repo"], thread["pr_number"]
         pull = self.git.pull(repo, number)
+        base = thread.get("base_branch")
+        if base and (pull.get("base") or {}).get("ref") != base:
+            reason = f"pull request #{number} must target base branch {base!r}"
+            if pull.get("merged") or pull.get("state") == "closed":
+                self.store.set_state(thread["id"], "stalled", reason)
+            else:
+                self._wait(thread, reason)
+            return
         if pull.get("merged"):
             self._merged(thread)
             return
@@ -3259,9 +3276,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 self.store.set_state(thread["id"], "stalled",
                                      f"no CI checks reported on pull request #{number} after 30 minutes")
         elif state == "green":
+            target = {"base": base} if base else {}
             try:
                 if pull.get("mergeable") is False:
-                    self.git.require_merge_authority(repo)
+                    self.git.require_merge_authority(repo, **target)
                     if self._conflict_confirmed(thread, head):
                         self._unmergeable.pop(thread["id"], None)
                         self.store.set_state(thread["id"], "stalled",
@@ -3269,7 +3287,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     else:
                         self._wait(thread, "waiting for Gitea to confirm mergeability")
                     return
-                self.git.merge(repo, number, head=head)
+                self.git.merge(repo, number, head=head, **target)
             except merge.MergeDenied as exc:
                 self._leave_pull_to_owner(thread, pull, exc)
             except merge.AuthorityUnreadable as exc:

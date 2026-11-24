@@ -107,6 +107,7 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs \
 | `contact` | yes | An agent id in the client's `contacts` that takes direct tasks and is not archived |
 | `repo` | one of | `owner/name`, matching `repos`. The bot must be able to write to it. |
 | `new_repo` | one of | `true` creates a repository under `new_repo_org`. Needs `may_create_repo`. |
+| `base_branch` | no | An existing branch for a direct or goal job with `repo`. The worker starts from it, the pull request targets it, and its current `.fleet.json` governs automatic merge. An unknown branch returns 400 with field `base_branch`. Omit it to use the configured integration branch. |
 | `instruction` | yes | 1-8000 characters |
 | `client_ref` | no | Your own id, up to 200 printable characters. Resubmitting the same `client_ref` returns the existing job with 200 instead of 201, so a retried POST is safe. |
 | `callback_url` | no | An http(s) URL with no credentials, inside `callback_hosts` |
@@ -201,6 +202,7 @@ Each run of a job is a series: the first is series 0, and every follow-up messag
 - `branch` is the branch the current series pushes to, taken from its latest attempt: `direct/<id>` for series 0, `direct/<id>-<n+1>` for series n, or `main` for a created repository. It is null before the series' first launch and for team jobs, whose pieces each have a branch.
 - `summary` is a team job's closing summary, else null.
 - `past_usage_gate` is a direct job's usage gate override: `inherit`, `on` or `off` (see POST). Team jobs have no such field.
+- `base_branch` is present when the client explicitly chose the job's target branch.
 
 Jobs from before PR history was kept list only the PR they had at upgrade time.
 
@@ -280,7 +282,7 @@ Every tool calls the same code as the matching route, so its checks and results 
 
 | Tool | Route | Arguments | Returns |
 | --- | --- | --- | --- |
-| `submit_job` | POST /api/v1/jobs | Direct: `task`, `repo` or `new_repo: true`, and `contact` or `tier`; optional `past_usage_gate`. Team: `kind: "team"`, `task`, and `repos`; optional `team`, `epic_mode`, `standing_team_id`, `merge_review`, `client_ref`, `callback_url` | `{"created": bool, "job": <job body>}`. `created` is false when `client_ref` named an existing job. Team job bodies include `branches`, one entry per piece with its `name`, `branch`, `pr_url`, and `state`. |
+| `submit_job` | POST /api/v1/jobs | Direct: `task`, `repo` or `new_repo: true`, and `contact` or `tier`; optional `base_branch` and `past_usage_gate`. Team: `kind: "team"`, `task`, and `repos`; optional `team`, `epic_mode`, `standing_team_id`, `merge_review`, `client_ref`, `callback_url` | `{"created": bool, "job": <job body>}`. `created` is false when `client_ref` named an existing job. Team job bodies include `branches`, one entry per piece with its `name`, `branch`, `pr_url`, and `state`. |
 | `job_status` | GET /api/v1/jobs/{id} | `job_id` | The job body: `state`, `done`, `reason`, `summary`, `url` (the thread link), `branch`, `pr_url`, `pr_state`, `prs`; team jobs include per-piece `branches` |
 | `wait_for_job` | GET /api/v1/jobs/{id} | `job_id`, `timeout_seconds` (default 60, at most 300) | The job body plus `timed_out` |
 | `send_message` | POST /api/v1/jobs/{id}/messages | `job_id`, `text` | `{"job_id", "result": "delivered" or "queued"}` |

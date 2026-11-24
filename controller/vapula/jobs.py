@@ -83,6 +83,8 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
     }
     if row.get("kind") == "direct":
         body["past_usage_gate"] = row.get("past_gate") or "inherit"
+        if row.get("base_branch"):
+            body["base_branch"] = row["base_branch"]
     goal = goals.load(row)
     if goal is not None:
         # kind stays "direct" in the store; a client asked for, and sees, a goal job.

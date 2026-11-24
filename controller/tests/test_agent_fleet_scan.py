@@ -1271,6 +1271,10 @@ class IssueSnapshotTests(unittest.TestCase):
             return {"id": 900}
         if path == f"/repos/{self.REPO}/issues/1":
             return dict(self.live)
+        if path == f"/repos/{self.REPO}/branches/release%2Fopmodel":
+            return {"name": "release/opmodel"}
+        if path == f"/repos/{self.REPO}/branches/missing":
+            raise scan.GiteaHTTPError("no such branch", 404)
         if re.fullmatch(r"/users/search\?q=([^&]+)&limit=50", path):
             return {"ok": True, "data": [{"login": path.split("q=")[1].split("&")[0]}]}
         if re.fullmatch(rf"/repos/{self.REPO}/issues/1/timeline\?limit=50&page=1", path):
@@ -1315,6 +1319,54 @@ class IssueSnapshotTests(unittest.TestCase):
         self.assertEqual((issue["number"], issue["title"], issue["body"]), (1, "Add X", "Do X."))
         self.reopen.assert_not_called()
         self.assertIn(scan.sync.EDITED_LABEL, self.claim.call_args.kwargs["exclude_labels"])
+        self.assertEqual(self.spawn.call_args.kwargs["base"], "integration")
+
+    def test_ticket_label_selects_the_checkout_ci_preflight_and_pull_base(self):
+        label = "base:release/opmodel"
+        self.live["labels"] = [{"name": label}]
+        bead = self.bead(**{scan.sync.BASE_LABEL_KEY: label})
+        with patch.object(scan, "ci_workflow_problem", return_value=None) as ci:
+            self.assertEqual(self.dispatch(bead), 1)
+        ci.assert_called_once_with(self.REPO, "refs/heads/release/opmodel", "token")
+        self.assertEqual(self.spawn.call_args.kwargs["base"], "release/opmodel")
+        metadata = {**bead["metadata"], **self.metadata_written()}
+        self.assertEqual(metadata["ticket_base_ref"], "refs/heads/release/opmodel")
+        with patch.object(scan, "set_phase"), patch.object(scan, "push_candidate"), \
+                patch.object(scan, "has_open_work_pr", return_value=False), \
+                patch.object(scan, "attach_worker_evidence_to_pull"), patch.object(scan, "report_progress"), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scan, "gitea") as forge:
+            scan.publish_committed_candidate(bead, metadata, Path("/w"), "candidate", "fix/issue-1",
+                                             False, "token", None)
+        self.assertEqual(forge.call_args.args[3]["base"], "release/opmodel")
+
+    def test_ticket_with_an_unknown_target_never_launches(self):
+        label = "base:missing"
+        self.live["labels"] = [{"name": label}]
+        bead = self.bead(**{scan.sync.BASE_LABEL_KEY: label})
+        with patch.object(scan.beads, "set_labels") as set_labels:
+            self.assertEqual(self.dispatch(bead), 0)
+        self.spawn.assert_not_called()
+        self.reopen.assert_called_once_with("fleet-1")
+        self.assertIn(scan.STUCK_LABEL, set_labels.call_args.args[1])
+        self.assertIn("unknown base branch 'missing'", self.metadata_written()["stuck_reason"])
+
+    def test_a_changed_ticket_base_needs_a_new_trusted_agent_label(self):
+        self.live["labels"] = [{"name": "base:release/opmodel"}]
+        self.timeline = [label_event(10, "yalt")]
+        bead = self.bead(**{scan.sync.BASE_LABEL_KEY: "base:integration", scan.sync.SNAPSHOT_EVENT_KEY: 10})
+        self.assertEqual(self.dispatch(bead), 0)
+        self.spawn.assert_not_called()
+        self.assertIn("base label changed", self.metadata_written()[scan.sync.HOLD_REASON_KEY])
+
+    def test_ticket_cannot_push_directly_to_its_own_target(self):
+        label = "base:fix/issue-1"
+        self.live["labels"] = [{"name": label}]
+        bead = self.bead(**{scan.sync.BASE_LABEL_KEY: label})
+        with patch.object(scan.beads, "set_labels"):
+            self.assertEqual(self.dispatch(bead), 0)
+        self.spawn.assert_not_called()
+        self.assertIn("cannot target its own work branch", self.metadata_written()["stuck_reason"])
 
     def test_a_repair_runs_the_snapshot_without_reading_the_issue(self):
         """A repair continues work already launched on the snapshot."""
@@ -2185,6 +2237,36 @@ class MergeReadyPullsTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(len(merged), 1)
         close.assert_called_once_with("bead-1")
+
+    def test_an_explicit_ticket_base_controls_merge_and_reconciliation(self):
+        pull = {**self._pull(base="release/opmodel"), "state": "open"}
+        queue = FakeQueue({"id": "bead-1", "external_ref": "gitea-o/r#1", "status": "in_progress",
+                           "metadata": {"repo": "o/r", "issue": 1, "candidate_branch": "fix/issue-1",
+                                        "ticket_base_ref": "refs/heads/release/opmodel"}})
+        fake = FakeGitea(pull)
+
+        def request(path, token, method="GET", payload=None):
+            if path == "/repos/o/r/contents/.fleet.json?ref=refs%2Fheads%2Frelease%2Fopmodel":
+                return AGENT_MERGE_CONFIG
+            self.assertNotEqual(path, "/repos/o/r/contents/.fleet.json")
+            return fake(path, token, method, payload)
+
+        with ExitStack() as stack:
+            for patcher in queue.patches():
+                stack.enter_context(patcher)
+            stack.enter_context(patch.object(scan, "gitea", side_effect=request))
+            stack.enter_context(patch.object(scan, "report_branch_left"))
+            ancestor = stack.enter_context(patch.object(scan.recovery, "is_ancestor", return_value=True))
+            complete = stack.enter_context(patch.object(scan, "complete_merged_pull"))
+            # Moving the same checked head to another target must not authorize a merge there.
+            fake.pulls[1]["base"] = {"ref": "integration"}
+            self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 0)
+            fake.pulls[1]["base"] = {"ref": "release/opmodel"}
+            stack.enter_context(patch.object(scan, "integration_settings", side_effect=ValueError("bad branch")))
+            self.assertEqual(scan.merge_enrolled_pulls("o/r", "openhands-bot", "t"), 1)
+            scan.reconcile_merged_pulls("o/r", "integration", "openhands-bot", "t")
+        self.assertEqual(complete.call_count, 2)
+        ancestor.assert_called_once_with(scan.repo_url("o/r"), "m1", "refs/heads/release/opmodel", token="t")
 
     def test_issue_handoff_notifies_the_owner_and_does_not_retry(self):
         pull = {**self._pull(), "html_url": "https://git.example/o/r/pulls/1"}
@@ -5500,6 +5582,28 @@ class BrokerRefusalTests(unittest.TestCase):
 
 
 class EnrollmentPreflightTests(unittest.TestCase):
+    def test_preflight_checks_the_explicit_ticket_target_instead_of_integration(self):
+        manifest = '[tool.setuptools.package-dir]\n"" = "src"\n'
+        rows = [{"id": "fleet-1", "status": "open",
+                 "metadata": {"repo": "o/r", "issue": 1, scan.sync.BASE_LABEL_KEY: "base:release/opmodel"}}]
+
+        def api(path, _token):
+            if path == "/repos/o/r/contents/.fleet.json":
+                raw = b'{"integration_branch":"main","verify_command":"make test"}'
+            elif path == "/repos/o/r/branches/release%2Fopmodel":
+                return {"name": "release/opmodel"}
+            elif path == "/repos/o/r/contents/pyproject.toml?ref=refs%2Fheads%2Frelease%2Fopmodel":
+                raw = manifest.encode()
+            else:
+                self.fail(f"Unexpected Forgejo request {path}")
+            return {"encoding": "base64", "content": base64.b64encode(raw).decode()}
+
+        with patch.object(scan, "gitea", side_effect=api), \
+                patch.object(scan.beads, "list_all", return_value=rows), \
+                patch.object(scan.beads, "set_metadata") as write:
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+        write.assert_not_called()
+
     def test_preflight_reads_manifest_from_existing_worker_branch(self):
         from urllib.error import HTTPError
 
@@ -9118,6 +9222,23 @@ class MirrorPullPathTests(unittest.TestCase):
         prompt, lines = self.conflict(issue, self.issue_pull(mergeable=False))
         self.assertTrue(prompt.startswith("Resolve the already-prepared merge conflict for o/r issue #4.\n"
                                           "This checkout merges PR #7 head c1 with integration base b1.\n"))
+        self.assertEqual(lines, ["  o/r#4: launched bounded conflict repair for PR #7"])
+
+    def test_conflict_repair_follows_the_ticket_target_and_refuses_a_retarget(self):
+        row = {"id": "bead-1", "status": "in_progress", "labels": ["tier:local"],
+               "metadata": {"repo": "o/r", "issue": 4, "phase": scan.PHASE_STUCK,
+                            "publication_state": "merge-conflict", "merge_conflict_sha": "c1",
+                            "candidate_branch": "fix/issue-4", "ticket_base_ref": "refs/heads/opmodel"}}
+        pull = self.issue_pull(mergeable=False)
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#4": row}), \
+                patch.object(scan, "gitea", return_value=[pull]), \
+                patch.object(scan.recovery, "prepare_conflict") as prepare, \
+                patch.object(scan, "start_isolated") as start:
+            self.assertEqual(scan.recover_merge_conflicts(["o/r"], "bot", "token", 1, {}), 0)
+        prepare.assert_not_called()
+        start.assert_not_called()
+        pull["base"]["ref"] = "opmodel"
+        _, lines = self.conflict(row, pull)
         self.assertEqual(lines, ["  o/r#4: launched bounded conflict repair for PR #7"])
 
     def test_conflict_finalization_on_a_mirror_does_not_raise(self):
