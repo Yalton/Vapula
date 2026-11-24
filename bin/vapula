@@ -212,7 +212,7 @@ OUTPUTS_UNPACKED_FACTOR = 8         # outputs may unpack to this many times the 
 _MAX_EXTENDED_HEADER = 1 << 20
 _RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _TICKET = re.compile(r"[!-~]{1,512}")
-_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")     # the controller's rule for a host label
 _SIZE = re.compile(r"([1-9][0-9]*)([bkmg]?)")
 _UNITS = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
 
