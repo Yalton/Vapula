@@ -238,16 +238,18 @@ class ComputeConfig:
         return found
 
 
+DEFAULT_ORCHESTRATOR_DAILY_CAP = 20
+
+
 @dataclass(frozen=True)
 class OrchestratorConfig:
-    """Owner-set orchestrator governance caps (vap-b526.3).
+    """Owner-set orchestrator daily brake (vap-b526.3).
 
-    daily_frontier_cap None (the default) means ask the owner via the Vapula Inbox before
-    every frontier job start or re-prompt; a positive integer caps combined frontier job
-    starts and re-prompts per day before asking.
-    timezone governs the daily reset boundary (defaults to America/Chicago).
+    daily_cap caps combined orchestrator-initiated frontier job starts and live-session
+    re-prompts per day in timezone (default 20, America/Chicago). When reached, work
+    waits until the next day (no Inbox ask).
     """
-    daily_frontier_cap: int | None = None
+    daily_cap: int = DEFAULT_ORCHESTRATOR_DAILY_CAP
     timezone: str = "America/Chicago"
 
 
@@ -582,12 +584,12 @@ def _orchestrator(raw) -> OrchestratorConfig:
         return OrchestratorConfig()
     if not isinstance(raw, dict):
         raise ConfigError("orchestrator must be an object")
-    unknown = set(raw) - {"daily_frontier_cap", "timezone"}
+    unknown = set(raw) - {"daily_cap", "timezone"}
     if unknown:
         raise ConfigError(f"orchestrator: unknown key(s): {', '.join(sorted(unknown))}")
-    cap = raw.get("daily_frontier_cap")
-    if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 0):
-        raise ConfigError("orchestrator.daily_frontier_cap must be null or a non-negative integer")
+    cap = raw.get("daily_cap", DEFAULT_ORCHESTRATOR_DAILY_CAP)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
+        raise ConfigError("orchestrator.daily_cap must be a non-negative integer")
     tz = raw.get("timezone", "America/Chicago")
     if not isinstance(tz, str) or not tz.strip():
         raise ConfigError("orchestrator.timezone must be an IANA timezone name")
@@ -595,7 +597,7 @@ def _orchestrator(raw) -> OrchestratorConfig:
         ZoneInfo(tz.strip())
     except (ZoneInfoNotFoundError, KeyError, ValueError):
         raise ConfigError(f"orchestrator.timezone {tz!r} is not a valid IANA timezone") from None
-    return OrchestratorConfig(daily_frontier_cap=cap, timezone=tz.strip())
+    return OrchestratorConfig(daily_cap=cap, timezone=tz.strip())
 
 
 def origin(url):

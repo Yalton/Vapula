@@ -286,7 +286,7 @@ CREATE TABLE IF NOT EXISTS fleet_pulls (
   lines_changed INTEGER NOT NULL DEFAULT -1, evidence INTEGER NOT NULL DEFAULT 0,
   opened_at TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT '', closed_at TEXT NOT NULL DEFAULT '',
   merge_seconds INTEGER, recorded_at TEXT NOT NULL, PRIMARY KEY (repo, number));
--- Orchestrator daily frontier usage budget and usage-out live sessions (vap-b526.3).
+-- Orchestrator daily frontier usage brake and usage-out live sessions (vap-b526.3).
 CREATE TABLE IF NOT EXISTS orchestrator_budget_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   day TEXT NOT NULL,
@@ -294,7 +294,6 @@ CREATE TABLE IF NOT EXISTS orchestrator_budget_events (
   work_id TEXT NOT NULL,
   attempt TEXT NOT NULL DEFAULT '',
   target TEXT NOT NULL DEFAULT '',
-  grant_item_id TEXT NOT NULL DEFAULT '',
   created_at REAL NOT NULL,
   UNIQUE (day, kind, work_id, attempt));
 CREATE INDEX IF NOT EXISTS orchestrator_budget_events_day ON orchestrator_budget_events (day);
