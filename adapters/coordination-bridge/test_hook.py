@@ -922,6 +922,22 @@ class ClientSettingTests(unittest.TestCase):
         with patch.dict(os.environ, {"BEADS_OWNER": "someone-else"}):
             self.assertIsNone(hook.embedded_beads_warning(str(repo)))
 
+    def test_repository_falls_back_to_non_origin_gitea_remote(self):
+        """vap-y1xv: repos whose origin is another host still resolve their Gitea remote."""
+        self.config.write_text("VAPULA_GITEA_HOST=gitea.example.net\n")
+        repo = self.root / "sundering"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                        "ssh://git@git-ssh.other.example/tony/sundering.git"], check=True)
+        self.assertIsNone(hook.repository(str(repo)))
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "gitea",
+                        "git@gitea.example.net:Mirrors/Sundering.git"], check=True)
+        self.assertEqual(hook.repository(str(repo)), "Mirrors/Sundering")
+        # Multiple distinct Gitea remotes with a non-Gitea origin are ambiguous -> None.
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "other-gitea",
+                        "git@gitea.example.net:Other/Sundering.git"], check=True)
+        self.assertIsNone(hook.repository(str(repo)))
+
 
 if __name__ == "__main__":
     unittest.main()

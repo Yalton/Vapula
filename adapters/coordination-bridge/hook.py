@@ -125,18 +125,32 @@ def repository(directory):
         return override
     if not isinstance(directory, str) or not directory:
         return None
-    try:
-        remote = subprocess.run(["git", "remote", "get-url", "origin"], cwd=directory,
-                                text=True, capture_output=True, check=True, timeout=2).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
     host = bridge.client_setting("VAPULA_GITEA_HOST")
     if not host:  # No Gitea configured: the repository is unknown.
         return None
-    host = re.escape(host)
-    match = re.fullmatch(r"(?:git@" + host + r":|ssh://git@" + host +
-                         r"/|https?://" + host + r"/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?", remote)
-    return match.group(1) if match else None
+    try:
+        lines = subprocess.run(["git", "remote", "-v"], cwd=directory,
+                               text=True, capture_output=True, check=True, timeout=2).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    remotes = {}
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] not in remotes:
+            remotes[parts[0]] = parts[1]
+    if not remotes:
+        return None
+    host_re = re.escape(host)
+    pattern = re.compile(
+        r"(?:git@" + host_re + r":|ssh://git@" + host_re +
+        r"/|https?://" + host_re + r"/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?")
+    if "origin" in remotes:
+        match = pattern.fullmatch(remotes["origin"])
+        if match:
+            return match.group(1)
+    matches = {m.group(1) for name, url in remotes.items()
+               if name != "origin" and (m := pattern.fullmatch(url))}
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def beads_metadata(directory):
