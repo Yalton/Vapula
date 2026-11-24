@@ -564,6 +564,28 @@ class PresenceTests(unittest.TestCase):
         # Only the writer's own previous session, which its reconnect just ended, is recent enough.
         self.assertEqual([a["sessionId"] for a in roster], [sender["sessionId"], old_sender])
 
+    def test_mail_to_offline_session_without_repository_is_refused_and_never_leaks(self):
+        """vap-y1xv: offline session with repository=null must not hold mail in a shared empty-repo bucket."""
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message", "message:any-repo")),
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message", "message:any-repo")),
+        )))
+        self.app.cfg = self.cfg
+        _, sender = self.register("desk", repo="example-owner/example-repo")
+        _, gone = self.register("repoless-1", token=PEER_TOKEN, repo=None)
+        self.assertEqual(self.call("DELETE", f'/api/v1/coordination/sessions/{gone["sessionId"]}',
+                                   gone["sessionToken"])[0], 200)
+        status, body = self.call("POST", "/api/v1/coordination/messages", sender["sessionToken"],
+                                 {"to": {"sessionId": gone["sessionId"]}, "body": "only for repoless-1",
+                                  "clientRef": "no-repo-hold"})
+        self.assertEqual(status, 404)
+        self.assertIn("no repository", body["error"])
+        _, unrelated = self.register("repoless-2", token=PEER_TOKEN, repo=None)
+        inbox = self.call("GET", "/api/v1/coordination/inbox", unrelated["sessionToken"])[1]["messages"]
+        self.assertEqual(inbox, [])
+
     def test_mailbox_repository_switch_revocation_and_cursor_bound(self):
         self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),

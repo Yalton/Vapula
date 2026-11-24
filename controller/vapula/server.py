@@ -488,14 +488,17 @@ class App(job_api.JobApiRoutes):
         The same rules as mail to a live session: the same repository, unless both are the owner's own
         sessions; a principal that still has `message` and that repository, on the credential the
         session held. Whichever session of that agent next runs in that repository reads it.
+        A session with no repository cannot have mail held in a shared empty-repo mailbox (vap-y1xv).
         """
+        if not row["repo"]:
+            return None
         other = self.cfg.coordination.principal(row["principal_id"])
         if (other is None or not other.allows("message")
                 or not hmac.compare_digest(other.token_sha256, row["credential_hash"])):
             return None
-        if row["repo"] and sender["repo"] == row["repo"] and other.may_use_repo(row["repo"]):
+        if sender["repo"] == row["repo"] and other.may_use_repo(row["repo"]):
             return f"p:{other.id}:{row['repo']}"
-        if sender_any_repo and other.allows("message:any-repo") and (not row["repo"] or other.may_use_repo(row["repo"])):
+        if sender_any_repo and other.allows("message:any-repo") and other.may_use_repo(row["repo"]):
             return f"p:{other.id}:{row['repo']}"
         return None
 
@@ -1088,9 +1091,16 @@ class App(job_api.JobApiRoutes):
                 visible = next((row for row in self.store.coordination_live(at=self.coord_clock())
                                 if row["id"] == recipient_session), None)
                 held_key = None
+                offline_no_repo = False
                 if (visible is None and (gone := self.store.coordination_session_by_id(recipient_session)) is not None
                         and (gone["ended_at"] or gone["expires_at"]) > self.coord_clock() - COORD_OFFLINE_SECONDS):
                     held_key = self._coord_offline_key(session, gone, sender_any_repo)
+                    if held_key is None and not gone["repo"] and sender_any_repo:
+                        gone_principal = coordination.principal(gone["principal_id"])
+                        if (gone_principal is not None and gone_principal.allows("message")
+                                and gone_principal.allows("message:any-repo")
+                                and hmac.compare_digest(gone_principal.token_sha256, gone["credential_hash"])):
+                            offline_no_repo = True
                     # A retried clientRef keeps the recipient its first send had, live or not.
                     first = self.store.coordination_mail_existing(principal.id, client_ref)
                     if first is not None and self.store.coordination_mail_recipient(first) != held_key:
@@ -1108,7 +1118,9 @@ class App(job_api.JobApiRoutes):
                             or not (recipient_repo is None or other.may_use_repo(session["repo"]))
                             or not hmac.compare_digest(other.token_sha256, visible["credential_hash"])):
                         if self.store.coordination_mail_existing(principal.id, client_ref) is None:
-                            return self._json(404, {"error": "recipient unavailable"})
+                            err = ("recipient offline with no repository; cannot hold mail"
+                                   if offline_no_repo else "recipient unavailable")
+                            return self._json(404, {"error": err})
                     recipient_key = f"s:{recipient_session}"
             outcome, message_id = self.store.coordination_mail_send(
                 session, recipient_key, message, priority, client_ref, thread_id, clock=self.coord_clock,
@@ -1133,7 +1145,7 @@ class App(job_api.JobApiRoutes):
                 if not raw_after.isdecimal() or len(raw_after) > 19 or int(raw_after) > 2**63 - 1:
                     return self._json(400, {"error": "invalid cursor"})
                 after = int(raw_after)
-            keys = (f"s:{session['id']}", f"p:{principal.id}:{session['repo']}")
+            keys = (f"s:{session['id']}", f"p:{principal.id}:{session['repo']}") if session["repo"] else (f"s:{session['id']}",)
             rows = self.store.coordination_mail_inbox(session, keys, clock=self.coord_clock, after=after,
                                                       any_repo=bool(self._coord_any_repo([session])))
             if rows is None:
@@ -1158,7 +1170,7 @@ class App(job_api.JobApiRoutes):
                 return self._json(400, {"error": "invalid JSON"})
             if not isinstance(payload, dict) or payload.get("state") not in ("surfaced", "read"):
                 return self._json(400, {"error": "state must be surfaced or read"})
-            keys = (f"s:{session['id']}", f"p:{principal.id}:{session['repo']}")
+            keys = (f"s:{session['id']}", f"p:{principal.id}:{session['repo']}") if session["repo"] else (f"s:{session['id']}",)
             result = self.store.coordination_mail_ack(session, keys, match.group(1), payload["state"],
                                                       clock=self.coord_clock,
                                                       any_repo=bool(self._coord_any_repo([session])))
