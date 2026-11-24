@@ -245,8 +245,10 @@ class OrchestratorConfig:
     daily_frontier_cap None (the default) means ask the owner via the Vapula Inbox before
     every frontier job start or re-prompt; a positive integer caps combined frontier job
     starts and re-prompts per day before asking.
+    timezone governs the daily reset boundary (defaults to America/Chicago).
     """
     daily_frontier_cap: int | None = None
+    timezone: str = "America/Chicago"
 
 
 @dataclass(frozen=True)
@@ -575,17 +577,25 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
 
 
 def _orchestrator(raw) -> OrchestratorConfig:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
     if raw is None:
         return OrchestratorConfig()
     if not isinstance(raw, dict):
         raise ConfigError("orchestrator must be an object")
-    unknown = set(raw) - {"daily_frontier_cap"}
+    unknown = set(raw) - {"daily_frontier_cap", "timezone"}
     if unknown:
         raise ConfigError(f"orchestrator: unknown key(s): {', '.join(sorted(unknown))}")
     cap = raw.get("daily_frontier_cap")
     if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 0):
         raise ConfigError("orchestrator.daily_frontier_cap must be null or a non-negative integer")
-    return OrchestratorConfig(daily_frontier_cap=cap)
+    tz = raw.get("timezone", "America/Chicago")
+    if not isinstance(tz, str) or not tz.strip():
+        raise ConfigError("orchestrator.timezone must be an IANA timezone name")
+    try:
+        ZoneInfo(tz.strip())
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        raise ConfigError(f"orchestrator.timezone {tz!r} is not a valid IANA timezone") from None
+    return OrchestratorConfig(daily_frontier_cap=cap, timezone=tz.strip())
 
 
 def origin(url):

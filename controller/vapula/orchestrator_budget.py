@@ -1,11 +1,17 @@
 """Orchestrator daily frontier usage budget and usage-out session rerouting (vap-b526.3).
 
-Enforces the owner's standing budget governance:
+Applies ONLY to orchestrator-initiated frontier starts and re-prompts (never ordinary
+user/fleet frontier jobs):
 - ``config.orchestrator.daily_frontier_cap`` caps combined frontier job starts and
-  live-session re-prompts per day (owner-set; ``None`` = ask the owner via Inbox before
-  every frontier start/re-prompt).
-- Over the cap, queues an idempotent ``ask_owner`` batch in the Vapula Inbox and returns
-  ``allowed=False`` with ``reason="daily frontier budget reached"``.
+  live-session re-prompts per day in ``config.orchestrator.timezone`` (default
+  ``America/Chicago``). ``None`` (the default) asks the owner via the Vapula Inbox
+  before every frontier start or re-prompt.
+- When the cap is unset, 0, or reached, queues an idempotent ``ask_owner`` batch in the
+  Vapula Inbox. If the owner answers ``allow_once`` on that batch, the next
+  ``check_and_reserve()`` consumes the approval as a one-shot grant (marking the item
+  acted) and allows the run.
+- Reservations are idempotent per ``(day, kind, work_id)``, and ``release()`` frees a
+  reservation if launching the job or re-prompt fails.
 - Live sessions that run out of usage are marked unavailable until their reset window
   expires; work targeting an unavailable session is routed to the fleet instead of
   re-prompting the exhausted session.
@@ -13,10 +19,14 @@ Enforces the owner's standing budget governance:
 
 from __future__ import annotations
 
+import hashlib
 import time
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from vapula import approvals
 
 KINDS = frozenset({"job_start", "reprompt"})
 DEFAULT_USAGE_OUT_SECONDS = 2 * 60 * 60  # 2 hours (e.g. Antigravity/Claude/Codex reset window)
@@ -41,11 +51,11 @@ class RouteDecision:
 class OrchestratorBudget:
     """Persistent daily frontier cap and live-session usage-out tracker backed by Vapula's Store."""
 
-    def __init__(self, store, cfg, *, clock=time.time, tz=timezone.utc):
+    def __init__(self, store, cfg, *, clock=time.time, tz=None):
         self.store = store
         self.cfg = cfg
         self.clock = clock
-        self.tz = tz
+        self.tz = tz if tz is not None else ZoneInfo(cfg.orchestrator.timezone)
 
     @property
     def daily_cap(self) -> int | None:
@@ -55,6 +65,11 @@ class OrchestratorBudget:
         ts = self.clock() if at is None else at
         return datetime.fromtimestamp(ts, tz=self.tz).strftime("%Y-%m-%d")
 
+    @staticmethod
+    def _client_ref(day: str, kind: str, work_id: str) -> str:
+        digest = hashlib.sha256(f"{day}\0{kind}\0{work_id}".encode("utf-8")).hexdigest()[:32]
+        return f"orch-budget:{day}:{kind}:{digest}"
+
     def used_today(self, at: float | None = None) -> int:
         day = self.day_key(at)
         with closing(self.store._connect()) as db:
@@ -63,6 +78,29 @@ class OrchestratorBudget:
                 (day,),
             ).fetchone()
             return int(row[0]) if row else 0
+
+    def _consume_owner_grant(self, client_ref: str, *, at: float) -> str | None:
+        """If the owner answered 'allow_once' on this batch and it has not been consumed,
+        mark it acted and return the batch id; else return None."""
+        with closing(self.store._connect()) as db:
+            row = db.execute(
+                "SELECT id FROM approval_batches WHERE principal_id = 'orchestrator' "
+                "AND client_ref = ? AND withdrawn_at IS NULL",
+                (client_ref,),
+            ).fetchone()
+        if row is None:
+            return None
+        batch = self.store.approval_batch(row["id"])
+        if not batch or not batch.get("items"):
+            return None
+        item = batch["items"][0]
+        if item.get("answer") == "allow_once" and not item.get("acted_at") and not item.get("dismissed"):
+            self.store.approval_acted(
+                item["id"], "orchestrator", batch["repo"],
+                "consumed one-shot frontier budget grant", at=at,
+            )
+            return batch["id"]
+        return None
 
     def check_and_reserve(
         self,
@@ -75,7 +113,7 @@ class OrchestratorBudget:
         label: str = "orchestrator",
         at: float | None = None,
     ) -> BudgetDecision:
-        """Reserve one frontier start/re-prompt slot or queue an Inbox approval batch if capped."""
+        """Reserve one orchestrator frontier slot (idempotent per day/kind/work_id) or ask the owner."""
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {sorted(KINDS)}")
         ts = self.clock() if at is None else at
@@ -85,32 +123,61 @@ class OrchestratorBudget:
         if budget_class != "frontier":
             return BudgetDecision(allowed=True, used=self.used_today(ts), cap=cap)
 
-        if cap is not None and cap > 0:
+        # Idempotent check + atomic reservation when within cap.
+        with closing(self.store._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            used = int(db.execute(
+                "SELECT COUNT(*) FROM orchestrator_budget_events WHERE day = ?",
+                (day,),
+            ).fetchone()[0])
+            already = db.execute(
+                "SELECT 1 FROM orchestrator_budget_events WHERE day = ? AND kind = ? AND work_id = ?",
+                (day, kind, work_id),
+            ).fetchone()
+            if already is not None:
+                return BudgetDecision(allowed=True, used=used, cap=cap)
+            if cap is not None and cap > 0 and used < cap:
+                db.execute(
+                    "INSERT INTO orchestrator_budget_events (day, kind, work_id, target, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (day, kind, work_id, target, ts),
+                )
+                return BudgetDecision(allowed=True, used=used + 1, cap=cap)
+
+        # Cap is unset, 0, or reached: check for a one-shot owner approval in the Inbox first.
+        client_ref = self._client_ref(day, kind, work_id)
+        granted_batch = self._consume_owner_grant(client_ref, at=ts)
+        if granted_batch is not None:
             with closing(self.store._connect()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "INSERT INTO orchestrator_budget_events (day, kind, work_id, target, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (day, kind, work_id, target, ts),
+                )
                 used = int(db.execute(
                     "SELECT COUNT(*) FROM orchestrator_budget_events WHERE day = ?",
                     (day,),
                 ).fetchone()[0])
-                if used < cap:
-                    db.execute(
-                        "INSERT INTO orchestrator_budget_events (day, kind, work_id, target, created_at) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (day, kind, work_id, target, ts),
-                    )
-                    return BudgetDecision(allowed=True, used=used + 1, cap=cap)
-        else:
-            used = self.used_today(ts)
+            return BudgetDecision(
+                allowed=True,
+                used=used,
+                cap=cap,
+                reason="owner approved one-shot frontier grant",
+                approval_batch_id=granted_batch,
+            )
 
         reason = (
             "daily frontier budget requires owner approval"
             if cap is None or cap == 0
             else "daily frontier budget reached"
         )
-        batch_id = self._queue_budget_ask(
+        batch_id, ask_error = self._queue_budget_ask(
             work_id=work_id, kind=kind, repo=repo, target=target,
-            used=used, cap=cap, day=day, label=label, at=ts,
+            used=used, cap=cap, day=day, client_ref=client_ref, label=label, at=ts,
         )
+        if ask_error:
+            reason = f"{reason} ({ask_error})"
         return BudgetDecision(
             allowed=False,
             used=used,
@@ -118,6 +185,24 @@ class OrchestratorBudget:
             reason=reason,
             approval_batch_id=batch_id,
         )
+
+    def release(
+        self,
+        work_id: str,
+        *,
+        kind: str = "job_start",
+        at: float | None = None,
+    ) -> bool:
+        """Release a reserved slot when starting the job or re-prompt failed."""
+        if kind not in KINDS:
+            raise ValueError(f"kind must be one of {sorted(KINDS)}")
+        day = self.day_key(at)
+        with closing(self.store._connect()) as db, db:
+            cur = db.execute(
+                "DELETE FROM orchestrator_budget_events WHERE day = ? AND kind = ? AND work_id = ?",
+                (day, kind, work_id),
+            )
+            return cur.rowcount > 0
 
     def _queue_budget_ask(
         self,
@@ -129,9 +214,10 @@ class OrchestratorBudget:
         used: int,
         cap: int | None,
         day: str,
+        client_ref: str,
         label: str,
         at: float,
-    ) -> str:
+    ) -> tuple[str | None, str]:
         session = {
             "id": "orchestrator",
             "instance_id": "orchestrator",
@@ -156,7 +242,7 @@ class OrchestratorBudget:
                 + (f" on `{repo}`" if repo else "")
                 + (f" (target: {target})" if target else "")
                 + ".",
-                "Choose whether to allow this run, raise today's cap, or wait until tomorrow's reset.",
+                "Choose whether to allow this run, wait until tomorrow's reset, or skip.",
             ]
         item = {
             "title": title[:200],
@@ -167,9 +253,11 @@ class OrchestratorBudget:
                 {"key": "skip", "label": "Leave blocked / skip for now", "rec": False},
             ],
         }
-        client_ref = f"orch-budget:{day}:{work_id}:{kind}"[:80]
-        _, batch = self.store.approval_create(session, [item], client_ref=client_ref, label=label, at=at)
-        return batch["id"]
+        try:
+            _, batch = self.store.approval_create(session, [item], client_ref=client_ref, label=label, at=at)
+            return batch["id"], ""
+        except approvals.ApprovalError as exc:
+            return None, f"could not queue owner approval: {exc}"
 
     def mark_session_usage_out(
         self,

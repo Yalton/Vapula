@@ -42,16 +42,22 @@ class OrchestratorBudgetTests(unittest.TestCase):
         self.assertIsNone(config.load(cfg_path).orchestrator.daily_frontier_cap)
 
         cfg_path.write_text(json.dumps({**base, "orchestrator": {"daily_frontier_cap": 10}}))
-        self.assertEqual(config.load(cfg_path).orchestrator.daily_frontier_cap, 10)
+        loaded = config.load(cfg_path).orchestrator
+        self.assertEqual(loaded.daily_frontier_cap, 10)
+        self.assertEqual(loaded.timezone, "America/Chicago")
+
+        cfg_path.write_text(json.dumps({**base, "orchestrator": {"daily_frontier_cap": 10, "timezone": "UTC"}}))
+        self.assertEqual(config.load(cfg_path).orchestrator.timezone, "UTC")
 
         for bad in ({"daily_frontier_cap": -1}, {"daily_frontier_cap": True},
-                    {"daily_frontier_cap": "10"}, {"unknown_key": 1}, "not-an-object"):
+                    {"daily_frontier_cap": "10"}, {"timezone": "Not/A_Zone"},
+                    {"unknown_key": 1}, "not-an-object"):
             with self.subTest(bad=bad):
                 cfg_path.write_text(json.dumps({**base, "orchestrator": bad}))
                 with self.assertRaises(config.ConfigError):
                     config.load(cfg_path)
 
-    def test_unset_cap_asks_owner_via_inbox_for_every_frontier_start_but_allows_local(self):
+    def test_unset_cap_asks_owner_and_consumes_approved_one_shot_grant(self):
         budget = orchestrator_budget.OrchestratorBudget(self.store, self._cfg(None), clock=lambda: self.now[0])
         local = budget.check_and_reserve("work-local", budget_class="local", repo="example-owner/example-repo")
         self.assertTrue(local.allowed)
@@ -68,8 +74,58 @@ class OrchestratorBudgetTests(unittest.TestCase):
 
         inbox = self.store.approvals_for_owner()["open"]
         self.assertEqual(len(inbox), 1)
-        self.assertEqual(inbox[0]["id"], frontier.approval_batch_id)
+        item_id = inbox[0]["items"][0]["id"]
         self.assertIn("work-1", inbox[0]["items"][0]["title"])
+
+        # Owner answers allow_once -> next check_and_reserve consumes the one-shot grant and allows!
+        self.store.approval_answer(item_id, answer="allow_once", note="", at=self.now[0])
+        granted = budget.check_and_reserve("work-1", kind="job_start", budget_class="frontier", repo="example-owner/example-repo")
+        self.assertTrue(granted.allowed)
+        self.assertEqual(granted.approval_batch_id, frontier.approval_batch_id)
+
+        # Different long work_ids with identical 70-char prefixes get distinct hashed client_refs.
+        prefix = "mission.very.long.prefix." + "x" * 60
+        b1 = budget.check_and_reserve(prefix + "-a", kind="job_start", budget_class="frontier", repo="example-owner/example-repo")
+        b2 = budget.check_and_reserve(prefix + "-b", kind="job_start", budget_class="frontier", repo="example-owner/example-repo")
+        self.assertNotEqual(b1.approval_batch_id, b2.approval_batch_id)
+
+    def test_reservations_are_idempotent_releasable_and_approval_error_denies_cleanly(self):
+        from unittest.mock import patch
+        from vapula import approvals
+        budget = orchestrator_budget.OrchestratorBudget(self.store, self._cfg(1), clock=lambda: self.now[0])
+        first = budget.check_and_reserve("work-a", kind="job_start", budget_class="frontier")
+        again = budget.check_and_reserve("work-a", kind="job_start", budget_class="frontier")
+        self.assertTrue(first.allowed)
+        self.assertTrue(again.allowed)
+        self.assertEqual(again.used, 1)  # idempotent, not double-counted
+
+        # Releasing on a failed start frees the slot for another work_id.
+        self.assertTrue(budget.release("work-a", kind="job_start"))
+        self.assertEqual(budget.used_today(), 0)
+        other = budget.check_and_reserve("work-b", kind="job_start", budget_class="frontier")
+        self.assertTrue(other.allowed)
+        self.assertEqual(other.used, 1)
+
+        # ApprovalError (e.g. 50 open batches) turns into a clean deny with reason, never escaping.
+        with patch.object(self.store, "approval_create", side_effect=approvals.ApprovalError("too many batches")):
+            denied = budget.check_and_reserve("work-c", kind="job_start", budget_class="frontier")
+        self.assertFalse(denied.allowed)
+        self.assertIsNone(denied.approval_batch_id)
+        self.assertIn("too many batches", denied.reason)
+
+    def test_day_boundary_uses_configured_timezone(self):
+        from datetime import datetime, timezone
+        # 2026-11-25 04:30 UTC is still 2026-11-24 22:30 CST in America/Chicago!
+        ts_cst_prev_day = datetime(2026, 11, 25, 4, 30, tzinfo=timezone.utc).timestamp()
+        budget_cst = orchestrator_budget.OrchestratorBudget(self.store, self._cfg(10), clock=lambda: ts_cst_prev_day)
+        self.assertEqual(budget_cst.day_key(), "2026-11-24")
+        cfg_utc = Config(
+            (Contact("local", "Local", "local", None, ("direct",)),),
+            ("yalt/*",), config.hash_password("pw"), 2,
+            orchestrator=OrchestratorConfig(daily_frontier_cap=10, timezone="UTC"),
+        )
+        budget_utc = orchestrator_budget.OrchestratorBudget(self.store, cfg_utc, clock=lambda: ts_cst_prev_day)
+        self.assertEqual(budget_utc.day_key(), "2026-11-25")
 
     def test_cap_reached_blocks_and_queues_inbox_ask_then_resets_next_day(self):
         budget = orchestrator_budget.OrchestratorBudget(self.store, self._cfg(10), clock=lambda: self.now[0])
