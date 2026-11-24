@@ -103,6 +103,6 @@ def view(row, *, gitea_url="", public_url="", pieces=()):
         handoff_order = orchestrator_handoff.extract_work_order(row.get("instruction"))
     except orchestrator_handoff.HandoffError:
         handoff_order = None
-    if handoff_order is not None:
+    if handoff_order is not None and row.get("client_ref") == handoff_order["work_id"]:
         body["handoff"] = orchestrator_handoff.project_status(body, work_id=handoff_order["work_id"])
     return body

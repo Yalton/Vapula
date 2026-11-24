@@ -478,7 +478,7 @@ class Server(Transport):
         if kind == "goal":
             payload["kind"] = "goal"
         for key in ("repo", "new_repo", "merge_review", "client_ref", "callback_url", "past_usage_gate", "goal",
-                    "base_branch"):
+                    "base_branch", "handoff"):
             if key in arguments:
                 payload[key] = arguments[key]
         status, job = self._create(client, payload)

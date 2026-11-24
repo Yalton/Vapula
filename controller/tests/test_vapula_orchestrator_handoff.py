@@ -80,6 +80,8 @@ class HandoffSchemaTests(unittest.TestCase):
     def test_rejects_unsupported_major_version_and_invalid_fields(self):
         for bad in (
             {**EXAMPLE_WORK_ORDER, "contract_version": "2.0"},
+            {**EXAMPLE_WORK_ORDER, "work_id": "x" * 201},
+            {**EXAMPLE_WORK_ORDER, "work_id": "bad\nwork-id"},
             {**EXAMPLE_WORK_ORDER, "budget_class": "unlimited"},
             {**EXAMPLE_WORK_ORDER, "git_authority_source": "README.md"},
             {**EXAMPLE_WORK_ORDER, "done_when": {}},
@@ -90,6 +92,20 @@ class HandoffSchemaTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(orchestrator_handoff.HandoffError):
                     orchestrator_handoff.parse_work_order(bad)
+
+    def test_stopping_maps_to_cancelled_and_done_when_passed_requires_merge_or_met_goal(self):
+        self.assertEqual(orchestrator_handoff.map_job_state({"state": "stopping"}), "cancelled")
+        # Plain "done" without a merged PR or met goal must NOT claim done_when_passed=True.
+        unverified_done = orchestrator_handoff.project_status({
+            "id": "j-1", "state": "done", "updated_at": "2026-11-24T00:00:00Z", "url": "http://devhost/j-1",
+        })
+        self.assertEqual(unverified_done["state"], "done")
+        self.assertFalse(unverified_done["done_when_passed"])
+        merged = orchestrator_handoff.project_status({
+            "id": "j-2", "state": "merged", "pr_state": "merged",
+            "updated_at": "2026-11-24T00:00:00Z", "url": "http://devhost/j-2",
+        })
+        self.assertTrue(merged["done_when_passed"])
 
     def test_parses_spec_example_cancel_request_and_rejects_bad_reason(self):
         parsed = orchestrator_handoff.parse_cancel_request(EXAMPLE_CANCEL_REQUEST)
@@ -145,19 +161,22 @@ class HandoffRoundTripTests(unittest.TestCase):
         return getattr(self.mcp, f"_{name}")(self.client, arguments)
 
     def test_conformance_1_idempotent_intake_and_validation(self):
-        """§7.1: submitting the same Work Order twice creates one job and returns created=False."""
+        """§7.1: submitting the same Work Order twice creates one job and returns created=False;
+        ordinary jobs quoting an opmodel-handoff fence are NOT treated as handoffs."""
         task = orchestrator_handoff.format_work_order_task(EXAMPLE_WORK_ORDER)
         first = self._call_mcp("submit_job", {
             "repo": EXAMPLE_WORK_ORDER["repo"],
             "tier": "frontier",
             "task": task,
             "client_ref": EXAMPLE_WORK_ORDER["work_id"],
+            "handoff": True,
         })
         second = self._call_mcp("submit_job", {
             "repo": EXAMPLE_WORK_ORDER["repo"],
             "tier": "frontier",
             "task": task,
             "client_ref": EXAMPLE_WORK_ORDER["work_id"],
+            "handoff": True,
         })
         self.assertTrue(first["created"])
         self.assertFalse(second["created"])
@@ -166,7 +185,18 @@ class HandoffRoundTripTests(unittest.TestCase):
         self.assertEqual(first["job"]["handoff"]["work_id"], EXAMPLE_WORK_ORDER["work_id"])
         self.assertEqual(first["job"]["handoff"]["orchestrator"], "vapula")
 
-        # Unsupported contract major version is rejected at intake.
+        # Ordinary job quoting a broken opmodel-handoff fence (handoff omitted/False) succeeds untouched.
+        quoted = self._call_mcp("submit_job", {
+            "repo": EXAMPLE_WORK_ORDER["repo"],
+            "tier": "local",
+            "task": "Quote this example:\n```json opmodel-handoff\n{\"contract_version\": \"2.0\"}\n```",
+            "client_ref": "ordinary-ref-1",
+        })
+        self.assertTrue(quoted["created"])
+        self.assertEqual(quoted["job"]["client_ref"], "ordinary-ref-1")
+        self.assertNotIn("handoff", quoted["job"])
+
+        # Unsupported contract major version is rejected when handoff=True.
         bad_task = orchestrator_handoff.format_work_order_task(EXAMPLE_WORK_ORDER).replace('"1.0"', '"2.0"', 1)
         with self.assertRaises(mcp.ToolError):
             self._call_mcp("submit_job", {
@@ -174,6 +204,7 @@ class HandoffRoundTripTests(unittest.TestCase):
                 "tier": "frontier",
                 "task": bad_task,
                 "client_ref": "other-work-id",
+                "handoff": True,
             })
 
     def test_conformance_2_full_round_trip_claimed_working_pr_open_done(self):
@@ -184,6 +215,7 @@ class HandoffRoundTripTests(unittest.TestCase):
             "tier": "frontier",
             "task": task,
             "client_ref": EXAMPLE_WORK_ORDER["work_id"],
+            "handoff": True,
         })
         jid = created["job"]["id"]
 
@@ -223,21 +255,47 @@ class HandoffRoundTripTests(unittest.TestCase):
         self.assertEqual(listed[0]["handoff"]["work_id"], EXAMPLE_WORK_ORDER["work_id"])
         self.assertEqual(listed[0]["handoff"]["state"], "done")
 
-    def test_conformance_3_cancellation_and_done_noop(self):
-        """§7.3: stop_job halts active work and reports cancelled; cancelling a done job is a no-op."""
+    def test_conformance_3_cancellation_reissue_and_done_noop(self):
+        """§7.3: stop_job halts active work; a re-issued order with a new approval_id starts a new job;
+        cancelling an already-merged handoff job reports clearly that it was not stopped."""
         task = orchestrator_handoff.format_work_order_task(EXAMPLE_WORK_ORDER)
         jid = self._call_mcp("submit_job", {
             "repo": EXAMPLE_WORK_ORDER["repo"],
             "tier": "frontier",
             "task": task,
             "client_ref": EXAMPLE_WORK_ORDER["work_id"],
+            "handoff": True,
         })["job"]["id"]
         self.store.set_state(jid, "running")
         stopped = self._call_mcp("stop_job", {"job_id": jid})
         self.assertEqual(stopped["handoff"]["state"], "cancelled")
         self.assertTrue(stopped["handoff"]["reason"])
 
-        # A job already merged/done stays done on stop_job (§3 Cancel Request).
+        # Re-submitting with the SAME approval_id returns the cancelled job (idempotent).
+        same = self._call_mcp("submit_job", {
+            "repo": EXAMPLE_WORK_ORDER["repo"],
+            "tier": "frontier",
+            "task": task,
+            "client_ref": EXAMPLE_WORK_ORDER["work_id"],
+            "handoff": True,
+        })
+        self.assertFalse(same["created"])
+        self.assertEqual(same["job"]["id"], jid)
+
+        # Re-issuing with a NEW approval_id starts a fresh job for the same work_id.
+        reissued_order = {**EXAMPLE_WORK_ORDER, "approval_id": "apr-2026-11-24-fixAnalyticsMcp-v2"}
+        reissued = self._call_mcp("submit_job", {
+            "repo": EXAMPLE_WORK_ORDER["repo"],
+            "tier": "frontier",
+            "task": orchestrator_handoff.format_work_order_task(reissued_order),
+            "client_ref": EXAMPLE_WORK_ORDER["work_id"],
+            "handoff": True,
+        })
+        self.assertTrue(reissued["created"])
+        self.assertNotEqual(reissued["job"]["id"], jid)
+        self.assertEqual(reissued["job"]["handoff"]["state"], "claimed")
+
+        # A handoff job already merged stays done on stop_job and clearly reports stopped=False.
         jid2 = self._call_mcp("submit_job", {
             "repo": EXAMPLE_WORK_ORDER["repo"],
             "tier": "frontier",
@@ -245,11 +303,13 @@ class HandoffRoundTripTests(unittest.TestCase):
                 {**EXAMPLE_WORK_ORDER, "work_id": "mission.ops.factory.alreadyDone"}
             ),
             "client_ref": "mission.ops.factory.alreadyDone",
+            "handoff": True,
         })["job"]["id"]
         self.store.set_state(jid2, "merged", pr_number=24, pr_url="https://gitea.example/example-owner/example-app/pulls/24")
         after = self._call_mcp("stop_job", {"job_id": jid2})
         self.assertEqual(after["handoff"]["state"], "done")
-        self.assertTrue(after["handoff"]["done_when_passed"])
+        self.assertFalse(after["stopped"])
+        self.assertIn("not stopped: already merged", after["stop_result"])
 
     def test_conformance_5_blocked_path(self):
         """§7.5: stalled/failed/usage-wait transitions to blocked with a non-empty reason."""
@@ -259,6 +319,7 @@ class HandoffRoundTripTests(unittest.TestCase):
             "tier": "frontier",
             "task": task,
             "client_ref": EXAMPLE_WORK_ORDER["work_id"],
+            "handoff": True,
         })["job"]["id"]
         self.store.set_state(jid, "stalled", "missing Forgejo write permission")
         report = self._call_mcp("job_status", {"job_id": jid})["handoff"]
@@ -274,6 +335,7 @@ class HandoffRoundTripTests(unittest.TestCase):
             "tier": "frontier",
             "task": task,
             "client_ref": EXAMPLE_WORK_ORDER["work_id"],
+            "handoff": True,
         })["job"]["id"]
         pr_url = "https://gitea.example/example-owner/example-app/pulls/25"
         self.store.set_state(jid, "awaiting-ci", pr_number=25, pr_url=pr_url)

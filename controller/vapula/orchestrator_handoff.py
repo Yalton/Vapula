@@ -20,6 +20,7 @@ from typing import Any
 CONTRACT_VERSION = "1.0"
 SUPPORTED_MAJOR = 1
 ORCHESTRATOR_NAME = "vapula"
+WORK_ID_LIMIT = 200
 BUDGET_CLASSES = frozenset({"local", "standard", "frontier"})
 CANCEL_REASONS = frozenset({"approval_withdrawn", "node_removed", "superseded"})
 TRACKER_KINDS = frozenset({"bead", "forgejo_issue"})
@@ -88,6 +89,11 @@ def parse_work_order(raw: dict[str, Any] | str) -> dict[str, Any]:
 
     version = _check_version(data.get("contract_version"))
     work_id = _nonempty_str(data, "work_id")
+    if len(work_id) > WORK_ID_LIMIT or not work_id.isprintable():
+        raise HandoffError(
+            f"work_id must be a printable string of at most {WORK_ID_LIMIT} characters",
+            "work_id",
+        )
     approval_id = _nonempty_str(data, "approval_id")
     title = _nonempty_str(data, "title")
     description = _nonempty_str(data, "description")
@@ -205,6 +211,11 @@ def parse_cancel_request(raw: dict[str, Any] | str) -> dict[str, Any]:
 
     version = _check_version(data.get("contract_version"))
     work_id = _nonempty_str(data, "work_id")
+    if len(work_id) > WORK_ID_LIMIT or not work_id.isprintable():
+        raise HandoffError(
+            f"work_id must be a printable string of at most {WORK_ID_LIMIT} characters",
+            "work_id",
+        )
     approval_id = _nonempty_str(data, "approval_id")
     reason = data.get("reason")
     if reason not in CANCEL_REASONS:
@@ -241,11 +252,21 @@ def map_job_state(job_view: dict[str, Any]) -> str:
         if pr_url and pr_state == "open":
             return "pr_open"
         return "done"
-    if raw in {"stopped", "cancelled"}:
+    if raw in {"stopping", "stopped", "cancelled"}:
         return "cancelled"
     if raw in {"stalled", "needs-you", "usage-wait", "failed"}:
         return "blocked"
     return "working"
+
+
+def _done_when_passed(job_view: dict[str, Any], state: str) -> bool:
+    """True only when Vapula actually verified and landed the work (merged PR or met goal)."""
+    if state != "done":
+        return False
+    raw = (job_view.get("state") or "").strip().lower()
+    pr_state = (job_view.get("pr_state") or "").strip().lower()
+    goal_outcome = (job_view.get("goal_outcome") or "").strip().lower()
+    return raw == "merged" or pr_state == "merged" or goal_outcome in {"met", "already met"}
 
 
 def project_status(
@@ -269,7 +290,7 @@ def project_status(
     else:
         reason = None
 
-    done_when_passed = state == "done"
+    done_when_passed = _done_when_passed(job_view, state)
 
     if history is not None:
         trail = list(history)
@@ -298,23 +319,34 @@ def project_status(
 
 
 def _load_mail_signing():
-    """Import ``adapters/coordination-bridge/mail_signing.py`` lazily."""
+    """Import ``adapters/coordination-bridge/mail_signing.py`` by file path without mutating ``sys.path``."""
     adapter_dir = Path(__file__).resolve().parents[2] / "adapters" / "coordination-bridge"
     module_path = adapter_dir / "mail_signing.py"
-    if not module_path.is_file():
+    bridge_path = adapter_dir / "bridge.py"
+    if not module_path.is_file() or not bridge_path.is_file():
         raise HandoffError(f"mail_signing module not found at {module_path}")
-    if str(adapter_dir) not in sys.path:
-        sys.path.insert(0, str(adapter_dir))
-    existing = sys.modules.get("mail_signing")
+    cache_key = "_vapula_adapter_mail_signing"
+    existing = sys.modules.get(cache_key)
     if existing is not None:
         return existing
-    spec = importlib.util.spec_from_file_location("mail_signing", module_path)
-    if spec is None or spec.loader is None:
+    bridge_spec = importlib.util.spec_from_file_location("_vapula_adapter_bridge", bridge_path)
+    signing_spec = importlib.util.spec_from_file_location(cache_key, module_path)
+    if bridge_spec is None or bridge_spec.loader is None or signing_spec is None or signing_spec.loader is None:
         raise HandoffError("could not load mail_signing module")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["mail_signing"] = module
-    spec.loader.exec_module(module)
-    return module
+    bridge_mod = importlib.util.module_from_spec(bridge_spec)
+    bridge_spec.loader.exec_module(bridge_mod)
+    prior_bridge = sys.modules.get("bridge")
+    sys.modules["bridge"] = bridge_mod
+    try:
+        module = importlib.util.module_from_spec(signing_spec)
+        sys.modules[cache_key] = module
+        signing_spec.loader.exec_module(module)
+        return module
+    finally:
+        if prior_bridge is None:
+            sys.modules.pop("bridge", None)
+        else:
+            sys.modules["bridge"] = prior_bridge
 
 
 def sign_orchestrator_order(

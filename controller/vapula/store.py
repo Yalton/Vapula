@@ -1065,6 +1065,11 @@ class Store(ApprovalsMixin):
                           (api_client, client_ref))
         return rows[0] if rows else None
 
+    def retire_client_ref(self, thread_id):
+        """Clear client_ref on a terminal job so a re-issued handoff with a new approval_id can reuse work_id."""
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE threads SET client_ref = '' WHERE id = ?", (thread_id,))
+
     def upsert_ticket(self, thread_id, *, contact_tier, repo, title, issue, container,
                       started_at, stopped_at, contact_id=None, bead="", attempt="", outcome="",
                       tokens=None):
