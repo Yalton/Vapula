@@ -60,15 +60,39 @@ def configured_signer():
     return sign
 
 
-def reserve_nonce(path, nonce, expires_at, now):
-    """Record valid nonces atomically across watcher and hook processes."""
-    with closing(sqlite3.connect(path, timeout=0.25)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS nonces (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)")
-        db.execute("DELETE FROM nonces WHERE expires_at < ?", (now,))
-        return db.execute("INSERT OR IGNORE INTO nonces VALUES (?, ?)", (nonce, expires_at)).rowcount == 1
+class DeliveryNonces:
+    """Check and collect signed nonces under the recipient's delivery lock."""
+
+    def __init__(self, path):
+        self.path = path
+        self.pending = {}
+
+    def check(self, nonce, expires_at, now):
+        if nonce in self.pending:
+            raise ValueError("signature nonce already used")
+        try:
+            with closing(sqlite3.connect(self.path, timeout=0.25)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS nonces "
+                           "(nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)")
+                db.execute("DELETE FROM nonces WHERE expires_at < ?", (now,))
+                used = db.execute("SELECT 1 FROM nonces WHERE nonce = ?", (nonce,)).fetchone()
+        except sqlite3.Error:
+            raise ValueError("signature replay protection unavailable") from None
+        if used:
+            raise ValueError("signature nonce already used")
+        self.pending[nonce] = expires_at
+
+    def reserve(self, log):
+        """Persist the signed nonces after the caller has delivered the batch."""
+        if self.pending:
+            try:
+                with closing(sqlite3.connect(self.path, timeout=0.25)) as db, db:
+                    db.executemany("INSERT OR IGNORE INTO nonces VALUES (?, ?)", self.pending.items())
+            except sqlite3.Error:
+                log("could not record delivered mail nonces: signature replay protection unavailable")
 
 
-def verify(message, recipient, replay_db):
+def verify(message, recipient, *, now):
     """Return the locally configured (role, key id), or raise a safe reason for downgrade."""
     metadata = message["metadata"]
     sender = message.get("from")
@@ -82,7 +106,6 @@ def verify(message, recipient, replay_db):
             or not isinstance(nonce, str) or not NONCE.fullmatch(nonce)
             or type(sent_at) is not int or not isinstance(signature, str) or len(signature) != 88):
         raise ValueError("invalid signature metadata")
-    now = time.time()
     if sent_at < now - MAX_AGE:
         raise ValueError("signature expired")
     if sent_at > now + 60:
@@ -114,12 +137,6 @@ def verify(message, recipient, replay_db):
                           canonical(sender, recipient, sent_at, message["body"], nonce, key_id))
     except (InvalidSignature, UnsupportedAlgorithm, KeyError, ValueError, TypeError):
         raise ValueError("signature verification failed") from None
-    try:
-        fresh = reserve_nonce(replay_db, nonce, sent_at + MAX_AGE, now)
-    except sqlite3.Error:
-        raise ValueError("signature replay protection unavailable") from None
-    if not fresh:
-        raise ValueError("signature nonce already used")
     return entry["role"], key_id
 
 

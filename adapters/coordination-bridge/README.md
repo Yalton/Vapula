@@ -356,13 +356,13 @@ takes the role from this file, and refuses the file, treating every signature as
 rejected, unless you own both it and its directory and neither is group- or
 world-writable. It checks the signature against the sender ID
 from the inbox and its own session ID, then records the nonce in the local
-presence state directory before delivery. A rejected signature produces a
+presence state directory after successful delivery. A rejected signature produces a
 warning in the prompt and session log and the message remains peer mail.
 
 Orders are valid for 24 hours from signing, with up to 60 seconds of future
 clock skew. Mail rerouted to a replacement session after the intended target
-goes offline arrives as peer mail. If a push fails after the nonce is reserved,
-its fallback delivery also arrives as peer mail.
+goes offline arrives as peer mail. If a push fails, fallback delivery still
+checks the signature and can deliver the order as signed mail.
 
 ## Asking the owner
 

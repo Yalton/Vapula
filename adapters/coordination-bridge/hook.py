@@ -1029,7 +1029,7 @@ def escape_wrappers(body):
     return WRAPPER_TAG.sub(lambda m: "<\\" + m.group(1) + m.group(2), body)
 
 
-def mail_text(messages, names, *, recipient=None, state_path=None, log=None):
+def mail_text(messages, names, *, recipient=None, nonces=None, log=None):
     """Render standing orders, Vapula notices and ordinary peer mail for the model.
 
     Vapula's own notices (the owner answered a batch of questions) have no sender session. They are
@@ -1045,9 +1045,12 @@ def mail_text(messages, names, *, recipient=None, state_path=None, log=None):
         warning = ""
         if "metadata" in m:
             try:
-                if state_path is None:
+                if nonces is None:
                     raise ValueError("signature verification context unavailable")
-                role, key_id = mail_signing.verify(m, recipient, state_path.parent / "mail-nonces.sqlite3")
+                now = time.time()
+                role, key_id = mail_signing.verify(m, recipient, now=now)
+                metadata = m["metadata"]
+                nonces.check(metadata["nonce"], metadata["sentAt"] + mail_signing.MAX_AGE, now)
             except ValueError as exc:
                 warning = f"Vapula mail signature rejected: {exc}."
                 if log is not None:
@@ -1605,21 +1608,23 @@ class MailWatch:
             return False  # No target, or this target already refused this mail: leave it for the hook.
         if self.runtime == "codex" and self.attached is False:
             return False  # No client will receive the order; leave its nonce for the hook.
-        text = mail_text(batch, sender_names(url, token, MAIL_TIMEOUT),
-                         recipient=recipient, state_path=self.path, log=self.log)
         msg_id = "vapula-" + hashlib.sha256("".join(m["messageId"] for m in batch).encode()).hexdigest()[:24]
+        nonces = mail_signing.DeliveryNonces(self.path.parent / "mail-nonces.sqlite3")
+        text = mail_text(batch, sender_names(url, token, MAIL_TIMEOUT),
+                         recipient=recipient, nonces=nonces, log=self.log)
         if self.runtime == "claude-code":
             sent = push_socket(target, self.owner, text, msg_id)
         elif self.runtime == "antigravity":
             sent = push_antigravity(target, text, self.path.with_suffix(".agy"))
         else:
             sent = push_codex(target, text, self.attached)
-            if sent:
+        if sent:
+            nonces.reserve(self.log)
+            if self.runtime == "codex":
                 try:
                     bridge.save_state(self.path.with_suffix(".queued"), {"at": time.time()})
                 except OSError:
                     pass
-        if sent:
             self.dead = self.refused = None
             return True
         self.refused = (target, ids)
@@ -1666,13 +1671,19 @@ def deliver(runtime, event):
             return
         batch = take_batch(fresh)
         ids = [m["messageId"] for m in batch]
-        text = mail_text(batch, sender_names(url, token, max(0.5, min(2, deadline - time.monotonic()))),
-                         recipient=state.get("sessionId"), state_path=path,
-                         log=lambda warning: log_to_session(path, warning))
+        names = sender_names(url, token, max(0.5, min(2, deadline - time.monotonic())))
+
+        def log(warning):
+            log_to_session(path, warning)
+
+        nonces = mail_signing.DeliveryNonces(path.parent / "mail-nonces.sqlite3")
+        text = mail_text(batch, names, recipient=state.get("sessionId"), nonces=nonces, log=log)
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": hook_event, "additionalContext": text}}),
+              flush=True)
+        nonces.reserve(log)
         remember(path, seen, ids)
         ack_surfaced(url, token, ids, deadline)
         set_unread(path, len(fresh) - len(batch))
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": hook_event, "additionalContext": text}}))
 
 
 def heartbeat(url, state, body, repos, mail=None):
