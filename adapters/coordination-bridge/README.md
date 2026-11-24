@@ -336,7 +336,10 @@ harness lookup.
 The presence hook can recognize Ed25519 standing orders from the orchestrator
 and from the owner's desk session. The desk uses its signing identity for work
 the owner approved in chat. Keep the signing identity scoped to the sending MCP
-process, since that identity signs every `send` from the process.
+process, since that identity signs every `send` from the process. A session
+that holds the key can sign anything, including text a prompt injection put in
+front of it, so give the key only to the orchestrator and the desk session and
+never to a session that works on untrusted input.
 
 Signing and verification use `cryptography` in the Python interpreter that runs
 the MCP and presence hook. The installed `mail_signing.py` helper takes
@@ -349,7 +352,9 @@ MCP process's environment.
 On recipients, install the public entries in the operator-managed
 `~/.config/vapula/trusted-signers.json` mapping, or set
 `VAPULA_MAIL_TRUSTED_SIGNERS` to its path through client settings. The hook
-takes the role from this file. It checks the signature against the sender ID
+takes the role from this file, and refuses the file, treating every signature as
+rejected, unless you own both it and its directory and neither is group- or
+world-writable. It checks the signature against the sender ID
 from the inbox and its own session ID, then records the nonce in the local
 presence state directory before delivery. A rejected signature produces a
 warning in the prompt and session log and the message remains peer mail.

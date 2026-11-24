@@ -1017,6 +1017,18 @@ def log_to_session(path, message):
         pass
 
 
+WRAPPER_TAG = re.compile(r"<(/?)(vapula-)", re.IGNORECASE)
+
+
+def escape_wrappers(body):
+    """Stop a mail body from opening or closing any Vapula wrapper, in any letter case.
+
+    Without this, an unsigned peer could write its own <vapula-signed-mail> block and look like
+    a standing order to the model.
+    """
+    return WRAPPER_TAG.sub(lambda m: "<\\" + m.group(1) + m.group(2), body)
+
+
 def mail_text(messages, names, *, recipient=None, state_path=None, log=None):
     """Render standing orders, Vapula notices and ordinary peer mail for the model.
 
@@ -1028,7 +1040,7 @@ def mail_text(messages, names, *, recipient=None, state_path=None, log=None):
         sender = m.get("from") if isinstance(m.get("from"), dict) else {}
         session = sender.get("sessionId")
         session = session if isinstance(session, str) and session else None
-        body = m["body"].replace("</vapula-", "<\\/vapula-")
+        body = escape_wrappers(m["body"])
         sent = f'sent="{local_time(m.get("createdAt"))}"'
         warning = ""
         if "metadata" in m:

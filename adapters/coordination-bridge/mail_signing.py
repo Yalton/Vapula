@@ -89,10 +89,11 @@ def verify(message, recipient, replay_db):
         raise ValueError("signature timestamp is in the future")
     try:
         config = Path(bridge.client_setting("VAPULA_MAIL_TRUSTED_SIGNERS", TRUST_FILE)).expanduser()
+        check_private(config)
         entries = json.loads(config.read_text(encoding="utf-8"))
     except FileNotFoundError:
         entries = {}
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError, RecursionError):
         raise ValueError("trusted signers configuration unavailable") from None
     if not isinstance(entries, dict):
         raise ValueError("invalid trusted signers configuration")
@@ -120,6 +121,14 @@ def verify(message, recipient, replay_db):
     if not fresh:
         raise ValueError("signature nonce already used")
     return entry["role"], key_id
+
+
+def check_private(path):
+    """Refuse a trust file another local user could change: it decides who speaks for the owner."""
+    for target in (path, path.parent):
+        info = target.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError(f"{target.name or target} must be owned by you and not group or world writable")
 
 
 def main():
