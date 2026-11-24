@@ -58,15 +58,25 @@ class OrchestratorBudgetTests(unittest.TestCase):
 
     def test_default_20_cap_allows_without_asking_owner_then_waits_until_next_day(self):
         budget = orchestrator_budget.OrchestratorBudget(self.store, self._cfg(), clock=lambda: self.now[0])
+        # Missing or empty attempt is refused so re-prompts cannot silently collapse into one slot.
+        with self.assertRaises(TypeError):
+            budget.check_and_reserve("work-0", kind="reprompt")  # type: ignore[call-arg]
+        with self.assertRaises(ValueError):
+            budget.check_and_reserve("work-0", attempt="   ", kind="reprompt")
+
         # Mix of frontier job starts and live-session re-prompts counts toward the 20/day brake.
         for i in range(20):
             kind = "reprompt" if i % 2 else "job_start"
-            dec = budget.check_and_reserve(f"work-{i}", kind=kind, budget_class="frontier", target=f"agent-{i}")
+            dec = budget.check_and_reserve(
+                f"work-{i}", attempt=f"att-{i}", kind=kind, budget_class="frontier", target=f"agent-{i}"
+            )
             self.assertTrue(dec.allowed, f"expected slot {i + 1} of 20 to be allowed")
             self.assertEqual((dec.used, dec.cap), (i + 1, 20))
 
         # 21st frontier action is refused with a clear reason and NO Inbox ask is queued.
-        over = budget.check_and_reserve("work-over", kind="job_start", budget_class="frontier", target="claude")
+        over = budget.check_and_reserve(
+            "work-over", attempt="att-21", kind="job_start", budget_class="frontier", target="claude"
+        )
         self.assertFalse(over.allowed)
         self.assertIn("20/20", over.reason)
         self.assertIn("next day", over.reason)
@@ -74,11 +84,11 @@ class OrchestratorBudgetTests(unittest.TestCase):
         self.assertEqual(self.store.approvals_for_owner()["open"], [])
 
         # Local work is never blocked by the frontier brake.
-        self.assertTrue(budget.check_and_reserve("work-local", budget_class="local").allowed)
+        self.assertTrue(budget.check_and_reserve("work-local", attempt="att-local", budget_class="local").allowed)
 
         # Next day resets the counter.
         self.now[0] += 86400
-        fresh = budget.check_and_reserve("work-next-day", kind="job_start", budget_class="frontier")
+        fresh = budget.check_and_reserve("work-next-day", attempt="att-1", kind="job_start", budget_class="frontier")
         self.assertTrue(fresh.allowed)
         self.assertEqual(fresh.used, 1)
 

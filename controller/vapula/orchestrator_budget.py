@@ -1,14 +1,16 @@
 """Orchestrator daily frontier usage brake and usage-out session rerouting (vap-b526.3).
 
 Applies ONLY to orchestrator-initiated frontier starts and re-prompts (never ordinary
-user/fleet frontier jobs). The existing 70% usage gate and ``max_open_jobs`` continue to
-apply on top of this brake:
+user/fleet frontier jobs). The existing usage gate (enforced in ``engine.py`` through
+``capacity.decide`` at launch, per agent — with default ``past_usage_gate="inherit"``,
+an agent configured with ``past_gate: true`` still runs API jobs up to the vendor limit)
+and ``max_open_jobs`` continue to apply on top of this brake:
 - ``config.orchestrator.daily_cap`` caps combined orchestrator-initiated frontier job
   starts and live-session re-prompts per day in ``config.orchestrator.timezone``
   (default ``20`` per day in ``America/Chicago``).
-- Reservations are keyed by ``(day, kind, work_id, attempt)`` with a UNIQUE constraint:
-  retrying the same attempt is idempotent, while each distinct re-prompt or retry attempt
-  (different ``attempt`` discriminator) counts separately against the daily cap.
+- Reservations require a non-empty ``attempt`` discriminator and are keyed by
+  ``(day, kind, work_id, attempt)`` with a UNIQUE constraint: retrying the same attempt
+  is idempotent, while each distinct re-prompt or retry attempt counts separately.
 - When the daily cap is reached, ``check_and_reserve()`` refuses with a clear reason and
   the work waits until the next day (no Inbox ask).
 - ``release()`` deletes the reservation on its own recorded day (even across midnight)
@@ -76,8 +78,8 @@ class OrchestratorBudget:
         self,
         work_id: str,
         *,
+        attempt: str,
         kind: str = "job_start",
-        attempt: str = "",
         budget_class: str = "frontier",
         target: str = "",
         at: float | None = None,
@@ -85,10 +87,12 @@ class OrchestratorBudget:
         """Reserve one orchestrator frontier slot (idempotent per day/kind/work_id/attempt) or refuse until tomorrow."""
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {sorted(KINDS)}")
+        if not isinstance(attempt, str) or not attempt.strip():
+            raise ValueError("attempt must be a non-empty string")
         ts = self.clock() if at is None else at
         day = self.day_key(ts)
         cap = self.daily_cap
-        attempt_key = str(attempt)
+        attempt_key = attempt.strip()
 
         if budget_class != "frontier":
             return BudgetDecision(allowed=True, used=self.used_today(ts), cap=cap, day=day)
@@ -128,14 +132,16 @@ class OrchestratorBudget:
         self,
         work_id: str,
         *,
+        attempt: str,
         kind: str = "job_start",
-        attempt: str = "",
         day: str | None = None,
     ) -> bool:
         """Release a reserved slot on its own recorded day when launching the job or re-prompt fails."""
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {sorted(KINDS)}")
-        attempt_key = str(attempt)
+        if not isinstance(attempt, str) or not attempt.strip():
+            raise ValueError("attempt must be a non-empty string")
+        attempt_key = attempt.strip()
         with closing(self.store._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if day is not None:
