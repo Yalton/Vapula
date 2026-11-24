@@ -275,6 +275,10 @@ class DiscoveryIntakeTests(unittest.TestCase):
             self.assertFalse(link.is_symlink())
             self.assertTrue(secret.exists())
             self.assertFalse((ws2 / ".fleet-evidence").exists())
+            self.assertFalse((ws3 / scan.DISCOVERIES_FILE).exists())
+            # Recovery's import walk also excludes .fleet-discoveries.json as a second guard.
+            (ws3 / scan.DISCOVERIES_FILE).write_text("{}")
+            self.assertNotIn(Path(scan.DISCOVERIES_FILE), list(scan.recovery._candidate_paths(ws3)))
 
     def test_discovery_symlink_is_never_followed_to_a_host_file(self):
         with tempfile.TemporaryDirectory() as tmp:

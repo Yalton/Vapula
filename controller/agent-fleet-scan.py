@@ -8244,7 +8244,12 @@ def _finalize_terminal_candidate(bead, token):
                     else:
                         discoveries_path.unlink(missing_ok=True)
             except OSError as preserve_exc:
-                preserved_note = f"could not preserve or remove ({one_line(preserve_exc, token)})"
+                preserved_note = f"could not preserve ({one_line(preserve_exc, token)})"
+                try:
+                    discoveries_path.unlink(missing_ok=True)
+                    preserved_note += "; removed from workspace"
+                except OSError as unlink_exc:
+                    preserved_note += f"; could not remove ({one_line(unlink_exc, token)})"
             print(f"  {work_name(metadata)}: ignored invalid {DISCOVERIES_FILE} "
                   f"({one_line(exc, token)}); {preserved_note}", file=sys.stderr)
             discovered = []
