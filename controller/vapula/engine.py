@@ -2337,6 +2337,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     self.git.request(f"/repos/{repo}/pulls/{pull['number']}", "PATCH",
                                      {"body": (pull.get("body") or "").rstrip() + "\n\n" + RISK_PENDING})
                 self.git.set_risk_label(repo, pull["number"], risk_review["risk"])
+                if review.split_notes(risk_review.get("notes") or [])[0]:
+                    self.git.add_label(repo, pull["number"], review.OWNER_CHECK_LABEL)
             try:
                 self.store.note_fleet_pull(repo, pull["number"], source="vapula-direct", work_ref=thread["id"],
                                            risk=risk_review["risk"] if risk_review else "unrated",
@@ -2581,7 +2583,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
     def _publication_repair(self, thread, builder, trusted, verdict, settings):
         attempt = self._publication_attempt(thread, builder, "publication-repair")
         if attempt is None:
-            notes = "\n".join(f"- {note}" for note in verdict["notes"])
+            _, worker_notes = review.split_notes(verdict["notes"])
+            notes = "\n".join(f"- {note}" for note in worker_notes)
             text = ("Repair the verified candidate in /workspace. Address these fresh-context "
                     f"review findings:\n{notes}\nRun {settings['verify_command']} and report the result. "
                     "Write .fleet-evidence/evidence.md with the commands and observed result; "
@@ -3277,6 +3280,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 self.store.set_state(thread["id"], "stalled",
                                      f"no CI checks reported on pull request #{number} after 30 minutes")
         elif state == "green":
+            if self._unverified_mechanisms(thread):
+                self.git.add_label(repo, number, review.OWNER_CHECK_LABEL)
+                self._leave_pull_to_owner(thread, pull, "review flagged unverified mechanism(s) for owner check")
+                self._unmergeable.pop(thread["id"], None)
+                return
             target = {"base": base} if base else {}
             try:
                 if pull.get("mergeable") is False:
@@ -3297,6 +3305,17 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             else:
                 self._merged(thread)
             self._unmergeable.pop(thread["id"], None)
+
+    def _unverified_mechanisms(self, thread):
+        """Unverified-mechanism notes from the latest publication review for this thread's builder."""
+        builder = self.store.current_attempt(thread["id"])
+        latest = next(
+            (row for row in reversed(self.store.reviews(thread["id"]))
+             if row["kind"] == "publication"
+             and (builder is None or row["piece_id"] == str(builder["id"]))),
+            None,
+        )
+        return review.split_notes(latest["notes"] if latest else ())[0]
 
     def _goal_merge_block(self, thread, head):
         """Require the final publication review to approve the goal's current head."""

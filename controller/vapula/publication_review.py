@@ -339,6 +339,17 @@ def skipped_section(sha: str, why: str) -> str:
                       "No reviewer read this change; review it yourself before merging."])
 
 
+def unverified_checklist(notes) -> str:
+    """Render 'unverified mechanism' notes as an inert owner checklist section, or '' when none."""
+    unverified, _ = review.split_notes(notes)
+    if not unverified:
+        return ""
+    return "\n".join([
+        "Owner verification checklist:",
+        *[f"- [ ] {_inert(str(note)[:1_000])}" for note in unverified[:20]],
+    ])
+
+
 def section(sha: str, agent: str, model: str, verdict: dict,
            repair: str = "", contracts: str = "") -> str:
     """Render a bounded PR section that cannot mention people or close issues."""
@@ -353,18 +364,9 @@ def section(sha: str, agent: str, model: str, verdict: dict,
         lines.append(f"Repair: {_inert(repair[:500])}.")
     if contracts:
         lines.append(_inert(contracts[:CONTRACTS_SUMMARY_LIMIT]))
-    notes = verdict.get("notes") or []
-    unverified = [
-        note for note in notes
-        if str(note).lstrip().lower().startswith(review.UNVERIFIED_MECHANISM_PREFIX)
-    ]
-    findings = [
-        note for note in notes
-        if not str(note).lstrip().lower().startswith(review.UNVERIFIED_MECHANISM_PREFIX)
-    ]
+    unverified, findings = review.split_notes(verdict.get("notes") or [])
     if unverified:
-        lines += ["", "Owner verification checklist:"]
-        lines += [f"- [ ] {_inert(str(note)[:1_000])}" for note in unverified[:20]]
+        lines += ["", unverified_checklist(unverified)]
     if findings:
         lines += ["", "Findings:"]
         lines += [f"- {_inert(str(note)[:1_000])}" for note in findings[:20]]

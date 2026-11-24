@@ -181,6 +181,112 @@ class PublicationReviewTests(unittest.TestCase):
         self.assertNotIn(".deploy.json", prompts.WORK_ORDER_MECHANISM)
         self.assertNotIn("homelab-ops", prompts.WORK_ORDER_MECHANISM)
 
+    def test_unverified_mechanism_parsing_variants_and_mixed_notes(self):
+        """vap-7pd3: regex normalizes bullets, bold/italic markers, spaces before colon, and dashes."""
+        from vapula import review
+        variants = [
+            "unverified mechanism: .deploy.json, claimed reader Jenkins",
+            "- **unverified mechanism** : .deploy.json, claimed reader Jenkins",
+            "* unverified mechanism - stacks/app.yml, claimed reader stacks",
+            "  **Unverified Mechanism:** .deploy.json, claimed reader homelab-ops",
+            "- *unverified mechanism* — foo.conf, claimed reader other repo",
+        ]
+        regular = [
+            "app.py:42: handle empty input",
+            "tests/test_app.py: add regression test",
+        ]
+        unverified, findings = review.split_notes(variants + regular)
+        self.assertEqual(unverified, variants)
+        self.assertEqual(findings, regular)
+        section = publication_review.section(
+            self.head, "agent", "model",
+            {"verdict": "changes", "notes": variants + regular, "risk": "medium", "risk_reasons": ["x"]},
+        )
+        self.assertIn("Owner verification checklist:", section)
+        for item in variants:
+            self.assertIn(f"- [ ] {item}", section)
+        self.assertIn("Findings:", section)
+        for item in regular:
+            self.assertIn(f"- {item}", section)
+
+    def test_unverified_mechanism_holds_auto_merge_even_when_agent_merge_allowed(self):
+        """vap-7pd3: a PR with any unverified mechanism never auto-merges, even with git_authority.merge=agent,
+        and is labeled needs-owner-check."""
+        from vapula import review
+        self.store.add_review(
+            self.tid, str(self.aid), "publication", 1, "agent", "model", "approve",
+            ["unverified mechanism: .deploy.json, claimed reader Jenkins stack-deploy"],
+            scope_hash=self.head, risk="high", risk_reasons=["deployment"],
+        )
+        self.store.set_state(self.tid, "awaiting-ci", pr_number=4, pr_url="https://g/o/r/pulls/4")
+        self.git.pull.return_value = {"number": 4, "state": "open", "head": {"sha": self.head},
+                                      "mergeable": True, "html_url": "https://g/o/r/pulls/4"}
+        self.git.check_state.return_value = "green"
+        self.eng.step(self.store.thread(self.tid))
+        self.git.merge.assert_not_called()
+        self.git.add_label.assert_called_once_with("o/r", 4, review.OWNER_CHECK_LABEL)
+        self.assertEqual(self.store.thread(self.tid)["state"], "done")
+
+    def test_changes_verdict_keeps_unverified_mechanism_out_of_repair_prompt(self):
+        """vap-7pd3: repair prompts receive only worker findings, never owner-only unverified mechanisms."""
+        resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
+        worker = isolation.Worker("fleet-direct-repair", "http://e", "k", "c", isolation.OPENCODE)
+        verdict = {
+            "verdict": "changes",
+            "notes": [
+                "unverified mechanism: .deploy.json, claimed reader Jenkins stack-deploy",
+                "app.py: fix null check",
+            ],
+            "risk": "high",
+            "risk_reasons": ["bug"],
+        }
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker) as spawn:
+            self.eng._publication_repair(
+                self.store.thread(self.tid), self.store.current_attempt(self.tid),
+                self.trusted, verdict, {"verify_command": "true"},
+            )
+        prompt_text = spawn.call_args.args[3]
+        self.assertIn("app.py: fix null check", prompt_text)
+        self.assertNotIn("unverified mechanism", prompt_text)
+
+    def test_team_piece_and_final_pr_bodies_include_unverified_checklist_and_block_auto_merge(self):
+        """vap-7pd3: team piece and final review PR bodies render unverified mechanisms as owner
+        checklists, add needs-owner-check, and hold auto-merge."""
+        from vapula import review, team_engine
+        te = team_engine.TeamRunner(self.eng)
+        jid = self.store.create_team(
+            "o/r", "add deploy",
+            {"lead": "local", "builders": ["local"], "piece_reviewer": "local", "final_reviewer": "local"},
+            ["o/r"],
+        )
+        self.store.add_pieces(jid, [{"id": "p1", "repo": "o/r", "title": "wire deploy",
+                                     "description": "desc", "acceptance": "acc",
+                                     "builder": "local", "depends_on": []}])
+        self.store.update_piece(jid, "p1", state="awaiting-ci", branch="piece/p1",
+                                checkout=str(self.trusted), pr_number=7,
+                                pr_url="https://g/o/r/pulls/7", commit_sha=self.head)
+        piece_note = "unverified mechanism: .deploy.json, claimed reader Jenkins stack-deploy"
+        final_note = "- **unverified mechanism** - stacks/app.yml, claimed reader stacks"
+        self.store.add_review(jid, "p1", "piece", 1, "rev", "m", "approve", [piece_note],
+                              risk="high", risk_reasons=["deploy"])
+        self.store.add_review(jid, "", "final", 1, "rev", "m", "approve", [final_note],
+                              risk="high", risk_reasons=["deploy"])
+        job = self.store.thread(jid)
+        body = te._review_pull_body(job, "o/r")
+        self.assertIn("Owner verification checklist:", body)
+        self.assertIn(f"- [ ] {piece_note}", body)
+        self.assertIn(f"- [ ] {final_note}", body)
+        # Piece awaiting-ci must hold auto-merge and label needs-owner-check
+        self.git.pull.return_value = {"number": 7, "state": "open", "head": {"sha": self.head},
+                                      "mergeable": True, "created_at": "2026-11-24T00:00:00Z"}
+        self.git.check_state.return_value = "green"
+        self.git.merge.reset_mock()
+        self.git.add_label.reset_mock()
+        te._awaiting_ci(job, self.store.piece(jid, "p1"), {}, {})
+        self.git.merge.assert_not_called()
+        self.git.add_label.assert_called_once_with("o/r", 7, review.OWNER_CHECK_LABEL)
+
     def test_approval_gates_push_and_records_exact_head(self):
         resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
         worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)

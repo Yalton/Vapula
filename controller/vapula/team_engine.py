@@ -150,6 +150,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                     final_risk = next((r["risk"] for r in reversed(self.store.reviews(job["id"]))
                                        if r["kind"] == "final"), "high")
                     self.e.git.set_risk_label(repo, pull["number"], final_risk)
+                    if self._unverified_for_repo(job, repo):
+                        self.e.git.add_label(repo, pull["number"], review.OWNER_CHECK_LABEL)
                     self._note_review_pull(job, repo, pull, final_risk)
                     url = pull.get("html_url") or ""
                     self.store.record_review_pull(job["id"], repo, pull["number"], url, primary=repo == repos[0])
@@ -232,6 +234,11 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             else:
                 why = "its CI failed"
         if state == "green":
+            if self._unverified_for_repo(job, repo):
+                self.e.git.add_label(repo, number, review.OWNER_CHECK_LABEL)
+                self._review_event(job, left_id, merge.owner_notice(
+                    url, "review flagged unverified mechanism(s) for owner check"))
+                return True
             if pull.get("mergeable") is False:
                 state, why = "red", "it does not merge cleanly"
             else:
@@ -275,6 +282,29 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         self.store.add_events(job["id"], [{"id": event_id, "timestamp": now(),
                                            "type": SAY_TYPE, "text": text}], role="lead")
 
+    def _unverified_for_piece(self, job, piece_id):
+        latest = next((r for r in reversed(self.store.reviews(job["id"]))
+                       if r["kind"] == "piece" and r["piece_id"] == piece_id), None)
+        return review.split_notes(latest["notes"] if latest else ())[0]
+
+    def _unverified_for_repo(self, job, repo):
+        reviews = self.store.reviews(job["id"])
+        seen, items = set(), []
+        latest_final = next((r for r in reversed(reviews) if r["kind"] == "final"), None)
+        if latest_final:
+            for note in review.split_notes(latest_final["notes"])[0]:
+                if note not in seen:
+                    seen.add(note)
+                    items.append(note)
+        for p in self.store.pieces(job["id"]):
+            if p["repo"] != repo:
+                continue
+            for note in self._unverified_for_piece(job, p["id"]):
+                if note not in seen:
+                    seen.add(note)
+                    items.append(note)
+        return items
+
     def _review_pull_body(self, job, repo):
         """The job in one page: its request, epics and pieces with their pull requests, and the summary."""
         final_risk = next((r["risk"] for r in reversed(self.store.reviews(job["id"]))
@@ -284,7 +314,9 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         contracts = self._review_contracts(
             job, "final-review", repo,
             reviewed=lambda a: json.loads(a.get("repo_shas_json") or "{}") == reviewed)
-        lines = [f"**Risk: {final_risk}**", *(["", contracts] if contracts else []), "",
+        checklist = publication_review.unverified_checklist(self._unverified_for_repo(job, repo))
+        lines = [f"**Risk: {final_risk}**", *(["", contracts] if contracts else []),
+                 *(["", checklist] if checklist else []), "",
                  (f"Vapula team job {job['id']} finished. Its final review approved; Vapula merges this "
                   f"pull request once its CI passes (merge_review)." if job.get("merge_review") else
                   f"Vapula team job {job['id']} finished. Review the integration branch and merge "
@@ -1899,6 +1931,9 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         contracts = self._review_contracts(job, "piece-review", p["repo"], p["id"],
                                            lambda a: a["starting_sha"] == p["commit_sha"])
         body = self._with_contracts(body, contracts)
+        checklist = publication_review.unverified_checklist(latest["notes"] if latest else ())
+        if checklist and checklist not in body:
+            body = body.rstrip() + "\n\n" + checklist
         if RISK_PENDING not in body:
             body = body.rstrip() + "\n\n" + RISK_PENDING
         pull = self.e.git.open_pull(p["repo"], head=p["branch"], base=settings["integration_branch"],
@@ -1909,12 +1944,16 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                          if existing_body.startswith("**Risk: ") and "\n\n" in existing_body
                          else existing_body)
             updated_body = self._with_contracts(f"**Risk: {risk}**\n\n" + remaining, contracts)
+            if checklist and checklist not in updated_body:
+                updated_body = updated_body.rstrip() + "\n\n" + checklist
             if RISK_PENDING not in updated_body:
                 updated_body = updated_body.rstrip() + "\n\n" + RISK_PENDING
             if updated_body != existing_body:
                 self.e.git.request(f"/repos/{p['repo']}/pulls/{pull['number']}", "PATCH",
                                    {"body": updated_body})
         self.e.git.set_risk_label(p["repo"], pull["number"], risk)
+        if checklist:
+            self.e.git.add_label(p["repo"], pull["number"], review.OWNER_CHECK_LABEL)
         builder = (self._attempts(job, "builder", p["id"]) or [{}])[-1]
         try:
             self.store.note_fleet_pull(p["repo"], pull["number"], source="vapula-team",
@@ -1983,6 +2022,9 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             return
         if state != "green":
             return
+        if self._unverified_for_piece(job, p["id"]):
+            self.e.git.add_label(repo, number, review.OWNER_CHECK_LABEL)
+            return self._finish_for_owner(job, p, "review flagged unverified mechanism(s) for owner check")
         key = {"id": f"{job['id']}/{p['id']}"}  # Engine._unmergeable is keyed by thread id; pieces share one
         if pull.get("mergeable") is False:
             try:
