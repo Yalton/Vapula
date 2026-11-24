@@ -2416,6 +2416,61 @@ class MergeReadyPullsTests(unittest.TestCase):
             self.assertEqual(issue["state"], "closed")
         self.assertEqual(len([c for c in calls if c[1] == "PATCH"]), 1)
 
+    def test_settle_merged_work_does_not_reclose_issue_reopened_by_owner_after_merge(self):
+        """vap-luos: owner reopen after PR merge leaves the issue open while closing the mirror."""
+        calls = []
+        timeline = [
+            {"id": 10, "type": "close", "user": {"login": "vapula-bot"}, "created_at": "2026-11-24T03:44:00Z"},
+            {"id": 11, "type": "reopen", "user": {"login": "yalt"}, "created_at": "2026-11-24T03:51:00Z"},
+        ]
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            calls.append((path, method, payload))
+            if path == "/repos/example-owner/example-app/issues/25":
+                return {"number": 25, "state": "open"}
+            if path == "/repos/example-owner/example-app/issues/25/timeline?limit=50&page=1":
+                return timeline
+            if path == "/user":
+                return {"login": "vapula-bot"}
+            self.fail(f"unexpected Gitea request: {method} {path}")
+
+        bead = {"id": "bead-25", "status": "in_progress",
+                "metadata": {"repo": "example-owner/example-app", "issue": 25,
+                             "completion_merged_at": "2026-11-24T03:44:00Z"}}
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "close") as close:
+            self.assertTrue(scan.settle_merged_work(bead, "token", "example-owner/example-app", 25))
+        close.assert_called_once_with("bead-25")
+        self.assertEqual([c for c in calls if c[1] == "PATCH"], [])
+
+    def test_settle_merged_work_closes_issue_reopened_before_merge(self):
+        """vap-luos: an owner reopen from before the PR merged does not block closing after merge."""
+        calls = []
+        timeline = [
+            {"id": 10, "type": "close", "user": {"login": "vapula-bot"}, "created_at": "2026-11-20T01:00:00Z"},
+            {"id": 11, "type": "reopen", "user": {"login": "yalt"}, "created_at": "2026-11-21T01:00:00Z"},
+        ]
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            calls.append((path, method, payload))
+            if path == "/repos/example-owner/example-app/issues/25":
+                return {"number": 25, "state": "open"}
+            if path == "/repos/example-owner/example-app/issues/25/timeline?limit=50&page=1":
+                return timeline
+            if path == "/user":
+                return {"login": "vapula-bot"}
+            self.fail(f"unexpected Gitea request: {method} {path}")
+
+        bead = {"id": "bead-25", "status": "in_progress",
+                "metadata": {"repo": "example-owner/example-app", "issue": 25,
+                             "completion_merged_at": "2026-11-24T03:44:00Z"}}
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "close") as close:
+            self.assertTrue(scan.settle_merged_work(bead, "token", "example-owner/example-app", 25))
+        close.assert_called_once_with("bead-25")
+        self.assertEqual([c for c in calls if c[1] == "PATCH"],
+                         [("/repos/example-owner/example-app/issues/25", "PATCH", {"state": "closed"})])
+
     def test_historical_merge_outside_current_integration_never_closes_new_bead(self):
         pull = self._pull()
         pull.update(merged=True, merge_commit_sha="old-merge")
@@ -9920,6 +9975,8 @@ class FakeGitea:
             if method == "PATCH":
                 issue.update(payload)
             return issue
+        if re.fullmatch(r"/repos/o/r/issues/\d+/timeline\?limit=50&page=\d+", path):
+            return []
         if path.endswith("/comments"):
             return {}
         raise AssertionError(f"unexpected Gitea request: {method} {path}")

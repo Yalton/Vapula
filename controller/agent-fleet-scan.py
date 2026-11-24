@@ -3165,6 +3165,34 @@ def record_merge(bead, pull, **fields):
     return {**bead, "metadata": {**(bead.get("metadata") or {}), **fields}}
 
 
+def reopened_after_merge(repo, issue_number, bead, token):
+    """Return the non-bot login that reopened *repo*#*issue_number* after its linked PR merged, or None (vap-luos)."""
+    events = issue_timeline(repo, issue_number, token)
+    state_events = [event for event in events if event.get("type") in ("close", "reopen")]
+    if not state_events:
+        return None
+    latest = max(state_events, key=lambda event: event.get("id") or 0)
+    if latest.get("type") != "reopen":
+        return None
+    login = ((latest.get("user") or {}).get("login") or "").strip()
+    if not login:
+        return None
+    bot = (bot_login(token) or "").strip()
+    if login.lower() == bot.lower():
+        return None
+    merged_at = (bead.get("metadata") or {}).get("completion_merged_at")
+    reopened_at = latest.get("created_at")
+    if merged_at and reopened_at:
+        try:
+            merged_dt = datetime.fromisoformat(str(merged_at).replace("Z", "+00:00"))
+            reopened_dt = datetime.fromisoformat(str(reopened_at).replace("Z", "+00:00"))
+            if reopened_dt < merged_dt:
+                return None
+        except ValueError:
+            pass
+    return login
+
+
 def settle_merged_work(bead, token, repo, issue_number=None):
     """Close the Gitea issue and the mirror a merge completed; True when done.
 
@@ -3177,7 +3205,11 @@ def settle_merged_work(bead, token, repo, issue_number=None):
         if issue_number is not None:
             issue = gitea(f"/repos/{repo}/issues/{issue_number}", token) or {}
             if issue.get("state") != "closed" and (bead.get("metadata") or {}).get("maintenance_issue") != "yes":
-                gitea(f"/repos/{repo}/issues/{issue_number}", token, "PATCH", {"state": "closed"})
+                reopener = reopened_after_merge(repo, issue_number, bead, token)
+                if reopener:
+                    print(f"  {repo}#{issue_number}: reopened by {reopener} after merge; leaving issue open")
+                else:
+                    gitea(f"/repos/{repo}/issues/{issue_number}", token, "PATCH", {"state": "closed"})
         if bead.get("status") != "closed":
             beads.close(bead["id"])
         if issue_number is not None and (bead.get("metadata") or {}).get("maintenance_issue") == "yes":
