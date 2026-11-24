@@ -2471,6 +2471,75 @@ class MergeReadyPullsTests(unittest.TestCase):
         self.assertEqual([c for c in calls if c[1] == "PATCH"],
                          [("/repos/example-owner/example-app/issues/25", "PATCH", {"state": "closed"})])
 
+    def test_settle_merged_work_closes_when_merge_time_unknown_or_bot_reopened_or_bad_timestamp(self):
+        """vap-luos: missing merge time, bot/service reopen, or unparseable/mixed timestamps close normally."""
+        cases = [
+            # No merge time recorded anywhere -> close
+            ({"id": "b1", "status": "in_progress", "metadata": {"repo": "o/r", "issue": 1}},
+             [{"id": 2, "type": "reopen", "user": {"login": "yalt"}, "created_at": "2026-11-24T03:51:00Z"}]),
+            # Reopened by another bot/service account -> close
+            ({"id": "b2", "status": "in_progress", "metadata": {"repo": "o/r", "issue": 1,
+                                                                 "completion_merged_at": "2026-11-24T03:44:00Z"}},
+             [{"id": 2, "type": "reopen", "user": {"login": "hermes"}, "created_at": "2026-11-24T03:51:00Z"}]),
+            ({"id": "b3", "status": "in_progress", "metadata": {"repo": "o/r", "issue": 1,
+                                                                 "completion_merged_at": "2026-11-24T03:44:00Z"}},
+             [{"id": 2, "type": "reopen", "user": {"login": "ci-bot"}, "created_at": "2026-11-24T03:51:00Z"}]),
+            # Unparseable timestamp -> close
+            ({"id": "b4", "status": "in_progress", "metadata": {"repo": "o/r", "issue": 1,
+                                                                 "completion_merged_at": "2026-11-24T03:44:00Z"}},
+             [{"id": 2, "type": "reopen", "user": {"login": "yalt"}, "created_at": "not-a-timestamp"}]),
+            # Mixed naive and aware timestamps -> close (TypeError caught)
+            ({"id": "b5", "status": "in_progress", "metadata": {"repo": "o/r", "issue": 1,
+                                                                 "completion_merged_at": "2026-11-24T03:44:00Z"}},
+             [{"id": 2, "type": "reopen", "user": {"login": "yalt"}, "created_at": "2026-11-24T03:51:00"}]),
+        ]
+        for bead, timeline in cases:
+            calls = []
+
+            def fake_gitea(path, token, method="GET", payload=None, _tl=timeline):
+                calls.append((path, method, payload))
+                if path == "/repos/o/r/issues/1":
+                    return {"number": 1, "state": "open"}
+                if path == "/repos/o/r/issues/1/timeline?limit=50&page=1":
+                    return _tl
+                if path == "/user":
+                    return {"login": "vapula-bot"}
+                self.fail(f"unexpected Gitea request: {method} {path}")
+
+            with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                    patch.object(scan.beads, "close"):
+                self.assertTrue(scan.settle_merged_work(bead, "token", "o/r", 1))
+            self.assertEqual([c for c in calls if c[1] == "PATCH"],
+                             [("/repos/o/r/issues/1", "PATCH", {"state": "closed"})], bead["id"])
+
+    def test_settle_merged_work_falls_back_to_completion_pr_merged_at(self):
+        """vap-luos: when completion_merged_at is absent, fall back to completion_pr's merged_at."""
+        calls = []
+        timeline = [
+            {"id": 10, "type": "close", "user": {"login": "vapula-bot"}, "created_at": "2026-11-24T03:44:00Z"},
+            {"id": 11, "type": "reopen", "user": {"login": "yalt"}, "created_at": "2026-11-24T03:51:00Z"},
+        ]
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            calls.append((path, method, payload))
+            if path == "/repos/o/r/issues/1":
+                return {"number": 1, "state": "open"}
+            if path == "/repos/o/r/issues/1/timeline?limit=50&page=1":
+                return timeline
+            if path == "/repos/o/r/pulls/26":
+                return {"number": 26, "merged_at": "2026-11-24T03:44:00Z"}
+            if path == "/user":
+                return {"login": "vapula-bot"}
+            self.fail(f"unexpected Gitea request: {method} {path}")
+
+        bead = {"id": "b-pr", "status": "in_progress",
+                "metadata": {"repo": "o/r", "issue": 1, "completion_pr": 26}}
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "close") as close:
+            self.assertTrue(scan.settle_merged_work(bead, "token", "o/r", 1))
+        close.assert_called_once_with("b-pr")
+        self.assertEqual([c for c in calls if c[1] == "PATCH"], [])
+
     def test_historical_merge_outside_current_integration_never_closes_new_bead(self):
         pull = self._pull()
         pull.update(merged=True, merge_commit_sha="old-merge")

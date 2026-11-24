@@ -3165,6 +3165,31 @@ def record_merge(bead, pull, **fields):
     return {**bead, "metadata": {**(bead.get("metadata") or {}), **fields}}
 
 
+KNOWN_BOT_LOGINS = frozenset({"bot", "hermes", "jenkins", "vapula", "openhands", "gitea-actions"})
+
+
+def _is_bot_login(login, bot=""):
+    low = (login or "").strip().lower()
+    if not low:
+        return True
+    configured = {item.strip().lower() for item in os.environ.get("FLEET_BOT_LOGINS", "").split(",") if item.strip()}
+    if bot:
+        configured.add(bot.strip().lower())
+    return (low in configured or low in KNOWN_BOT_LOGINS
+            or low.endswith("-bot") or low.endswith("_bot"))
+
+
+def _merge_reference_time(repo, bead, token):
+    metadata = bead.get("metadata") or {}
+    merged_at = metadata.get("completion_merged_at")
+    if not merged_at and metadata.get("completion_pr"):
+        pull = gitea(f"/repos/{repo}/pulls/{metadata['completion_pr']}", token) or {}
+        merged_at = pull.get("merged_at")
+    if not merged_at:
+        merged_at = bead.get("closed_at")
+    return merged_at
+
+
 def reopened_after_merge(repo, issue_number, bead, token):
     """Return the non-bot login that reopened *repo*#*issue_number* after its linked PR merged, or None (vap-luos)."""
     events = issue_timeline(repo, issue_number, token)
@@ -3178,18 +3203,19 @@ def reopened_after_merge(repo, issue_number, bead, token):
     if not login:
         return None
     bot = (bot_login(token) or "").strip()
-    if login.lower() == bot.lower():
+    if _is_bot_login(login, bot):
         return None
-    merged_at = (bead.get("metadata") or {}).get("completion_merged_at")
+    merged_at = _merge_reference_time(repo, bead, token)
     reopened_at = latest.get("created_at")
-    if merged_at and reopened_at:
-        try:
-            merged_dt = datetime.fromisoformat(str(merged_at).replace("Z", "+00:00"))
-            reopened_dt = datetime.fromisoformat(str(reopened_at).replace("Z", "+00:00"))
-            if reopened_dt < merged_dt:
-                return None
-        except ValueError:
-            pass
+    if not (merged_at and reopened_at):
+        return None
+    try:
+        merged_dt = datetime.fromisoformat(str(merged_at).replace("Z", "+00:00"))
+        reopened_dt = datetime.fromisoformat(str(reopened_at).replace("Z", "+00:00"))
+        if reopened_dt < merged_dt:
+            return None
+    except (ValueError, TypeError):
+        return None
     return login
 
 
