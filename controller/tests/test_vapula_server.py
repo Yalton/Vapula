@@ -1134,16 +1134,28 @@ class ServeConnectionTests(unittest.TestCase):
         # more connections arrive than the listen backlog holds. The kernel
         # makes the extra clients retry their handshake; none of them sees
         # the "disconnected without sending a response" a loaded host showed.
+        # In a cgroup with a tight pids.max (e.g. compute-pool containers at 256),
+        # 3 * 128 client threads + server threads would exhaust pids.max before
+        # filling the listen backlog; scale SERVE_BACKLOG down while keeping the
+        # same 3x backlog-overflow assertion.
+        backlog = server.SERVE_BACKLOG
+        try:
+            raw_pids = Path("/sys/fs/cgroup/pids.max").read_text().strip()
+            if raw_pids.isdigit() and int(raw_pids) < backlog * 6:
+                backlog = max(8, min(backlog, int(raw_pids) // 16))
+        except OSError:
+            pass
         release, ready = threading.Event(), []
 
         def hold(httpd):
             ready.append(httpd)
             release.wait(10)
 
-        threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", 0),
-                         kwargs={"on_ready": hold}, daemon=True).start()
-        while not ready:
-            time.sleep(.01)
+        with patch.object(server, "SERVE_BACKLOG", backlog):
+            threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", 0),
+                             kwargs={"on_ready": hold}, daemon=True).start()
+            while not ready:
+                time.sleep(.01)
         self.addCleanup(ready[0].server_close)
         self.addCleanup(ready[0].shutdown)
         self.addCleanup(release.set)

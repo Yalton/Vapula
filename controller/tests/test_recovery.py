@@ -528,8 +528,12 @@ class RecoveryTests(unittest.TestCase):
 
     def test_real_networkless_e2e_keeps_generated_evidence_in_trusted_candidate(self):
         image = "python:3.12-slim"
-        if subprocess.run([isolation.DOCKER, "image", "inspect", image],
-                          capture_output=True, check=False).returncode:
+        try:
+            present = subprocess.run([isolation.DOCKER, "image", "inspect", image],
+                                     capture_output=True, check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            present = False
+        if not present:
             self.skipTest("local Python verifier image unavailable")
         (self.repo / evidence.ROOT).mkdir()
         (self.repo / evidence.ROOT / "seed.txt").write_text("worker supplied")
@@ -549,8 +553,12 @@ class RecoveryTests(unittest.TestCase):
 
     def test_real_failing_e2e_blocks_candidate_and_retains_failure_output(self):
         image = "python:3.12-slim"
-        if subprocess.run([isolation.DOCKER, "image", "inspect", image],
-                          capture_output=True, check=False).returncode:
+        try:
+            present = subprocess.run([isolation.DOCKER, "image", "inspect", image],
+                                     capture_output=True, check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            present = False
+        if not present:
             self.skipTest("local Python verifier image unavailable")
         candidate = recovery.Candidate(self.repo, "head", True, "candidate")
         with patch.object(isolation, "IMAGE", image):

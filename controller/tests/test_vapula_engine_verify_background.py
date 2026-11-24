@@ -43,8 +43,12 @@ class Gated:
 class VerificationsTests(unittest.TestCase):
     def test_real_networkless_checks_run_concurrently_and_timeout_cleans_up(self):
         image = "python:3.12-slim"
-        if subprocess.run([isolation.DOCKER, "image", "inspect", image],
-                          capture_output=True, check=False).returncode:
+        try:
+            present = subprocess.run([isolation.DOCKER, "image", "inspect", image],
+                                     capture_output=True, check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            present = False
+        if not present:
             self.skipTest("local Python verifier image unavailable")
         with tempfile.TemporaryDirectory() as directory, patch.object(isolation, "IMAGE", image):
             root = Path(directory)

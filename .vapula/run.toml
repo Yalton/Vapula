@@ -1,0 +1,18 @@
+# Compute-offload configuration for Vapula's own repository (docs/compute-offload.md).
+# Run the full controller suite on the pool (defaults to -n 2 to stay under the
+# pool container's 256-PID limit):
+#   bin/vapula run --wait 1800 -- controller/scripts/run-tests.sh -q
+requires = ["python"]
+cpus     = 4
+timeout  = 1800
+
+[cache]
+uv  = "/home/worker/.cache/uv"
+pip = "/home/worker/.cache/pip"
+
+[snapshot]
+exclude = [
+    ".worktrees/**",
+    "controller/vapula-ui/node_modules/**",
+    "adapters/*/node_modules/**",
+]
