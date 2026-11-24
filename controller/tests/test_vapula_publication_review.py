@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sqlite3
@@ -12,9 +13,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import isolation, recovery, settings as fleet_settings
-from vapula import engine, publication_review
+from vapula import engine, gitea, jobs, publication_review
 from vapula.config import Config, Contact
 from vapula.store import Store
 
@@ -381,3 +384,55 @@ class ContractReviewTests(unittest.TestCase):
         self.assertNotIn("@here", section)  # inert like the rest of the section
         self.assertEqual(publication_review.with_risk(section, "low").split("\n\n", 1)[0], "**Risk: low**")
         self.assertNotIn("Data contracts", publication_review.section("a" * 40, "agent", "model", verdict))
+
+
+@pytest.mark.parametrize("config, reason", [
+    ('{"git_authority":{"merge":"agent"}}', ""),
+    ('{"git_authority":{"merge":"pr"}}', 'merge is "pr"'),
+    ('{"git_authority":{"merge":"owner"}}', 'merge is "owner"'),
+    ('{"git_authority":{}}', "git_authority.merge is missing"),
+    ('{}', "git_authority is missing"),
+    (404, ".fleet.json is missing"),
+    (503, ".fleet.json could not be read"),
+    ('{broken', ".fleet.json is invalid JSON"),
+])
+def test_direct_job_default_branch_merge_authority(tmp_path, config, reason):
+    store = Store(tmp_path / "store.db")
+    tid = store.create_direct("local", "o/r", "add flag")
+    store.set_state(tid, "awaiting-ci", pr_number=4, pr_url="https://g/o/r/pulls/4")
+    cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
+                 ("o/r",), "x:y", 2)
+    client = gitea.Client("https://g", "token")
+    eng = engine.Engine(store, cfg, client, MagicMock(), workspace_root=tmp_path, token="token")
+
+    def request(path, method="GET", payload=None):
+        if path == "/repos/o/r/pulls/4":
+            return {"state": "open", "head": {"sha": "candidate"}, "mergeable": True}
+        if path == "/repos/o/r/commits/candidate/status":
+            return {"statuses": [{"status": "success"}]}
+        if path == "/repos/o/r/contents/.fleet.json":
+            if isinstance(config, int):
+                raise gitea.GiteaError(config, "fixture")
+            return {"encoding": "base64", "content": base64.b64encode(config.encode()).decode()}
+        if path == "/repos/o/r/pulls/4/merge" and method == "POST":
+            return None
+        pytest.fail(f"Unexpected API call: {method} {path}")
+
+    with patch.object(client, "request", side_effect=request) as api:
+        eng.step(store.thread(tid))
+        eng.tick()
+    api.assert_any_call("/repos/o/r/contents/.fleet.json")
+    merge_calls = [c for c in api.call_args_list if c.args[0] == "/repos/o/r/pulls/4/merge"]
+    job = jobs.view(store.job_details([store.thread(tid)])[0])
+    assert job["done"]
+    assert len(merge_calls) == (0 if reason else 1)
+    if reason:
+        assert job["state"] == "done"
+        assert job["pr_state"] == "open"
+        assert reason in job["reason"]
+        notices = [row["event"]["text"] for row in store.events(tid)]
+        assert len(notices) == 1
+        assert reason in notices[0] and "https://g/o/r/pulls/4" in notices[0]
+    else:
+        assert job["state"] == "merged"
+        assert job["pr_state"] == "merged"

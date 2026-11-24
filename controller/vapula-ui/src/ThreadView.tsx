@@ -285,7 +285,7 @@ function LiveUsageBar({ usage }: { usage: LiveUsage }) {
 
 // An open team job's message box can write to one agent (TEAM_FINISHED in vapula/store.py refuses the rest).
 const teamOpen = (thread: Thread) => thread.kind === "team" && Boolean(thread.team)
-  && !["merged", "failed", "stopping", "stopped"].includes(thread.state);
+  && !["done", "merged", "failed", "stopping", "stopped"].includes(thread.state);
 
 /** A ticket thread's bead waits on the owner: its question, and a box to answer it.
  * The answer is kept on the bead and its agent's next run reads it (vap-kwlc). */
@@ -623,10 +623,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             {!Number.isNaN(when(thread.created_at)) && <span data-testid="thread-started" title={fullTime(when(thread.created_at))}> · started {clockTime(when(thread.created_at))}</span>}</div>
           {thread.kind === "team" && thread.team && <TeamChips thread={thread} team={thread.team} name={(id) => agentIdentity(contactOf(id)).name} />}
         </div>
-        {thread.kind === "team" && thread.team && !["merged", "failed", "stopping", "stopped"].includes(thread.state) && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
+        {thread.kind === "team" && thread.team && !["done", "merged", "failed", "stopping", "stopped"].includes(thread.state) && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
           onSaved={(saved) => setThread((prev) => ({ ...prev, ...saved }))} />}
         {thread.kind === "direct" && typeof agent !== "string" && agent.tier !== "local" && !thread.goal
-          && !["merged", "failed", "stopped"].includes(thread.state) && <label className="flex items-center gap-1.5 text-xs text-slate-400" title="Whether this job may use frontier usage past the fleet usage gate">
+          && !["done", "merged", "failed", "stopped"].includes(thread.state) && <label className="flex items-center gap-1.5 text-xs text-slate-400" title="Whether this job may use frontier usage past the fleet usage gate">
           <Gauge size={14} aria-hidden="true" /><span className="sr-only">Usage gate</span>
           <PastGateSelect id="thread-usage-gate" value={thread.past_usage_gate ?? "inherit"} agentAllows={Boolean(thread.agent_past_usage_gate)}
             onChange={changePastGate} disabled={savingGate}
@@ -645,8 +645,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
           className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5">
           <GitBranch size={14} /><span className="max-sm:hidden">{chatAction === "release" ? "Releasing…" : "Release"}</span></button>}
         {!thread.released_branch && (thread.state === "stalled" || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you" || (thread.kind === "direct" && thread.state === "usage-wait")) && <button onClick={retry} disabled={retrying} aria-label={thread.state === "usage-wait" ? "Resume now" : "Retry"} className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{thread.state === "usage-wait" ? "Resume now" : retrying ? "Retrying…" : "Retry"}</span></button>}
-        {thread.kind === "direct" && !["merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null} aria-label="Stop chat" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"><Square size={13} />Stop</button>}
-        {thread.kind === "team" && !["merged", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null}
+        {thread.kind === "direct" && !["done", "merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null} aria-label="Stop chat" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"><Square size={13} />Stop</button>}
+        {thread.kind === "team" && !["done", "merged", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null}
           aria-label={thread.state === "stopping" ? "Retry Stop job" : "Stop job"}
           title="Stop all team workers and close unfinished pull requests; merged work stays merged"
           className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/10 disabled:opacity-50"><Square size={13} />{thread.state === "stopping" ? "Retry Stop" : "Stop job"}</button>}
@@ -805,6 +805,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
           onAnswered={() => api.thread(threadId).then((t) => setThread((prev) => ({ ...prev, ...t }))).catch(() => undefined)} />
       ) : thread.readonly ? (
         <div className="border-t border-white/8 bg-(--surface-panel) px-6 py-4 text-center text-sm text-slate-500">Ticket thread · discuss on the Gitea issue</div>
+      ) : thread.state === "done" ? (
+        <div className="border-t border-white/8 bg-(--surface-panel) px-6 py-4 text-center text-sm text-slate-400">
+          Finished · pull request awaiting owner merge
+        </div>
       ) : thread.released_branch ? (
         // Released is terminal for the bot: the owner continues the work from the branch.
         <div data-testid="released-note" className="border-t border-white/8 bg-(--surface-panel) px-6 py-4 text-center text-sm text-slate-400">

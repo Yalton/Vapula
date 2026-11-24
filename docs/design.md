@@ -1303,9 +1303,10 @@ timeout and the 4 MiB output cap.
 **"Goal met" is the candidate's own word.** The check runs the candidate's files, including any
 benchmark, test or script the command names, and the iterations may have edited those files. A
 loop can therefore "meet" a goal by changing the measurement instead of the code. The pull
-request says so when the iterations changed a path the check command names, Vapula never merges
-a goal pull request (it carries the owner-merge marker), and the owner reviews it before trusting
-the result.
+request says so when the iterations changed a path the check command names. Automatic merge requires
+green CI, approval of the pull request head in publication review, and `git_authority.merge: "agent"`
+in the repository's default-branch `.fleet.json`. The owner can review the measurement and the
+iterations in the pull request.
 
 **Caps are hard.** Before each launch the engine checks the iteration count, the wall clock (from
 the baseline check's start, including usage-gate waits) and the tokens charged. Each frontier
@@ -1327,8 +1328,8 @@ budgets under 600,000. Each iteration's grant excludes the reserve, and the loop
 than the 20,000-token floor plus the reserve is left. When less than the reserve is left at
 publication (a whole-grant charge or overspend took it), no reviewer starts: the pull request
 carries a "Fresh-context review" section saying it was skipped and why, and the owner reviews it
-before merging, which a goal pull request needs anyway because Vapula never merges one. The same
-section replaces a stall when a reviewer ended unfinished and left less than the reserve, since
+before merging. The same section replaces a stall when a reviewer ended unfinished and left less
+than the reserve, since
 a Retry would only start another reviewer the budget cannot pay for. A repair the budget cannot
 pay for is skipped the same way and the section shows the reviewer's verdict with "Repair:
 skipped". When a repair changed the commit and the re-review cannot be paid for, the section

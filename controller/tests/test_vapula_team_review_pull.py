@@ -256,6 +256,27 @@ class MergeReviewTests(TeamCase):
         self.later(8000)
         self.assertEqual(len(self.review_merges()), 1)  # at most once
 
+    def test_merge_review_with_pr_authority_leaves_the_review_pr_open(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        self.git.check_state.return_value = "green"
+        client = gitea.Client("https://g", "token")
+        self.git.merge.side_effect = client.merge
+        with patch.object(client, "fetch_file", return_value='{"git_authority":{"merge":"pr"}}') as config, \
+                patch.object(client, "request") as api:
+            self.finish_job()
+            self.later(4000)
+        config.assert_called_once_with("o/r", ".fleet.json")
+        api.assert_not_called()
+        self.git.close_pull.assert_not_called()
+        self.assertEqual(self.thread()["review_pull"], "done")
+        review_pull = next(p for p in self.store.pulls(self.job) if p["pr_number"] == 41)
+        self.assertEqual(review_pull["state"], "open")
+        notices = [row["event"]["text"] for row in self.store.events(self.job)
+                   if row["event"]["id"] == "review-pr-not-merged:o/r:41"]
+        self.assertEqual(len(notices), 1)
+        self.assertIn(review_pull["pr_url"], notices[0])
+        self.assertIn('merge is "pr"', notices[0])
+
     def test_merge_review_waits_for_ci(self):
         self.store._touch(self.job, "merge_review = ?", (1,))
         state = ["pending"]

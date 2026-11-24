@@ -13,7 +13,6 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import recovery
-from fleet.maintenance_scenario import OWNER_MERGE_MARKER
 from test_vapula_engine_beads import BEAD_WORKER, CALC, CFG, SETTINGS, TEST_CALC, git, run_unittests
 from vapula import engine, goals
 from vapula.store import Store
@@ -215,15 +214,28 @@ class LoopTests(GoalFixture, unittest.TestCase):
         self.assertEqual((self.thread()["state"], self.thread()["pr_number"]), ("awaiting-ci", 7))
         text = repr(self.git.open_pull.call_args)
         self.assertIn("Goal met: Make a calculator", text)
-        self.assertIn(OWNER_MERGE_MARKER.replace("\n", "\\n"), text)
         self.assertIn("| 1 | `" + first["commit_sha"][:10], text)
         self.assertIn("| 2 | `" + second["commit_sha"][:10] + "` | passed", text)
-        # Green CI never merges a goal pull request: the owner keeps or drops iterations.
+        # With green CI, an approving exact-head review, and repository authority, it merges.
+        self.store.add_review(self.tid, str(second["id"]), "publication", 1, "reviewer", "model",
+                              "approve", [], scope_hash=second["commit_sha"])
         self.git.pull.return_value = {"state": "open", "merged": False, "head": {"sha": second["commit_sha"]}}
         self.git.check_state.return_value = "green"
         self.step()
-        self.assertEqual(self.thread()["state"], "awaiting-ci")
+        self.assertEqual(self.thread()["state"], "merged")
+        self.git.merge.assert_called_once_with("o/r", 7, head=second["commit_sha"])
+
+    def test_goal_pull_without_review_finishes_for_the_owner_even_with_green_ci(self):
+        url = "https://g/o/r/pulls/7"
+        self.store.set_state(self.tid, "awaiting-ci", goal_outcome="met", pr_number=7, pr_url=url)
+        self.git.pull.return_value = {"state": "open", "head": {"sha": "candidate"}}
+        self.git.check_state.return_value = "green"
+        self.step()
+        self.git.require_merge_authority.assert_called_once_with("o/r")
         self.git.merge.assert_not_called()
+        self.assertEqual(self.thread()["state"], "done")
+        self.assertIn("no approving publication review", self.thread()["reason"])
+        self.assertEqual(self.store.pulls(self.tid)[0]["state"], "open")
 
     def test_a_needs_owner_note_is_never_committed_by_a_goal_iteration(self):
         # Goal iterations hand nothing to the owner: the note is dropped and the iteration is judged as usual.

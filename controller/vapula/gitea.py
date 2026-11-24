@@ -275,6 +275,7 @@ class Client:
         raise GiteaError(0, "repository search has too many results; enter owner/name")
 
     def fetch_file(self, repo, path):
+        """Read from the repository's default branch (Forgejo's ref-less contents API)."""
         try:
             found = self.request(f"/repos/{repo}/contents/{path}")
         except GiteaError as exc:
@@ -485,8 +486,12 @@ class Client:
 
     def merge(self, repo, number, head=None):
         """Merge a pull request; with *head*, Gitea refuses (409) unless that is still its head commit."""
+        self.require_merge_authority(repo)
         self.request(f"/repos/{repo}/pulls/{number}/merge", "POST",
                      {"Do": "merge", **({"head_commit_id": head} if head else {})})
+
+    def require_merge_authority(self, repo):
+        merge.require_authority(lambda path: self.fetch_file(repo, path))
 
     def close_pull(self, repo, number, comment):
         self.request(f"/repos/{repo}/issues/{number}/comments", "POST", {"body": comment})

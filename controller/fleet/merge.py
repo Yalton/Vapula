@@ -8,8 +8,53 @@ not a project that passes.
 
 from __future__ import annotations
 
+import json
+
+from fleet import project
+
 RED = {"failure", "error"}
 PENDING = {"pending", "running"}
+
+
+class MergeDenied(RuntimeError):
+    """The pull request requires an owner merge."""
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"{value} is not a JSON value")
+
+
+def require_authority(read_default_file):
+    """Require explicit authority from the target's current default branch."""
+    try:
+        raw = read_default_file(project.CONFIG_PATH)
+    except Exception as exc:  # an unavailable policy cannot authorize a merge
+        raise MergeDenied("the default branch's .fleet.json could not be read") from exc
+    if raw is None:
+        raise MergeDenied("the default branch's .fleet.json is missing")
+    try:
+        config = json.loads(raw, parse_constant=_reject_json_constant)
+    except (TypeError, ValueError, RecursionError):
+        raise MergeDenied("the default branch's .fleet.json is invalid JSON") from None
+    if not isinstance(config, dict):
+        raise MergeDenied("the default branch's .fleet.json must be a JSON object")
+    if "git_authority" not in config:
+        raise MergeDenied("git_authority is missing from the default branch's .fleet.json")
+    authority = config["git_authority"]
+    if not isinstance(authority, dict):
+        raise MergeDenied("git_authority must be an object in the default branch's .fleet.json")
+    if "merge" not in authority:
+        raise MergeDenied("git_authority.merge is missing from the default branch's .fleet.json")
+    mode = authority["merge"]
+    if mode == "agent":
+        return
+    if mode in ("pr", "owner"):
+        raise MergeDenied(f'git_authority.merge is "{mode}" on the default branch')
+    raise MergeDenied("git_authority.merge is invalid in the default branch's .fleet.json")
+
+
+def owner_notice(url, reason):
+    return f"Pull request {url} is open for you to merge because {reason}."
 
 
 def check_state(statuses):

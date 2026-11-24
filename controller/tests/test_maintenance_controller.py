@@ -1,5 +1,6 @@
 """Maintenance lifecycle gates in the live fleet controller."""
 
+import base64
 import contextlib
 import importlib.util
 from pathlib import Path
@@ -2457,6 +2458,9 @@ class ScenarioEnrollmentTests(unittest.TestCase):
                 return {}
             if "/pulls?state=open" in path:
                 return pulls
+            if path == "/repos/mine/watchtower/contents/.fleet.json":
+                return {"encoding": "base64",
+                        "content": base64.b64encode(b'{"git_authority":{"merge":"agent"}}').decode()}
             if "/status" in path:
                 return {"statuses": [{"status": "success"}]}
             raise AssertionError(path)

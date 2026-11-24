@@ -63,7 +63,7 @@ class CiTests(unittest.TestCase):
         self.pull()
         self.git.check_state.return_value = "green"
         self.eng.step(self.store.thread(self.tid))
-        self.git.merge.assert_called_once_with("o/r", 9)
+        self.git.merge.assert_called_once_with("o/r", 9, head="c0ffee")
         self.assertEqual(self.store.thread(self.tid)["state"], "merged")
 
     def test_pull_merged_elsewhere_counts_as_merged(self):
@@ -107,7 +107,7 @@ class CiTests(unittest.TestCase):
         self.eng.step(self.store.thread(self.tid))
         self.pull(mergeable=True)
         self.eng.step(self.store.thread(self.tid))
-        self.git.merge.assert_called_once_with("o/r", 9)
+        self.git.merge.assert_called_once_with("o/r", 9, head="c0ffee")
         self.assertEqual(self.store.thread(self.tid)["state"], "merged")
 
     def test_no_checks_waits_then_stalls_after_30_minutes(self):

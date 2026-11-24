@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 from fleet import launch
+from vapula.gitea import Client
 from team_fixture import RealGitTeamCase, TeamCase, git, piece
 
 
@@ -33,6 +34,30 @@ class PublishTests(TeamCase):
         self.assertEqual(states, {"p1": "merged", "p2": "building"})
         self.assertTrue(self.woke("piece-merged:p1"))
         self.assertEqual(self.store.pulls(self.job)[0]["pr_number"], 1)
+
+    def test_green_piece_with_owner_authority_finishes_without_starting_dependents(self):
+        self.approved(piece("p1"), piece("p2", deps=["p1"]))
+        self.pull()
+        self.git.check_state.return_value = "green"
+        client = Client("https://g", "token")
+        self.git.merge.side_effect = client.merge
+        with patch.object(client, "fetch_file", return_value='{"git_authority":{"merge":"owner"}}'), \
+                patch.object(client, "request") as api:
+            self.eng.team.tick()
+            self.eng.team.tick()  # terminal cleanup
+            self.eng.team.tick()
+        api.assert_not_called()
+        self.git.merge.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "already finished"):
+            self.eng.stop(self.job)
+        self.git.close_pull.assert_not_called()
+        self.assertEqual(self.thread()["state"], "done")
+        states = {p["id"]: p["state"] for p in self.store.pieces(self.job)}
+        self.assertEqual(states, {"p1": "done", "p2": "cancelled"})
+        self.assertEqual(self.store.pulls(self.job)[0]["state"], "open")
+        reason = self.thread()["reason"]
+        self.assertIn('merge is "owner"', reason)
+        self.assertIn(self.store.pulls(self.job)[0]["pr_url"], reason)
 
     def test_red_ci_sticks_the_piece(self):
         self.approved(piece("p1"))

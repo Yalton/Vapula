@@ -126,7 +126,8 @@ class TeamLifecycle:
             job = self.store.thread(job["id"])
         if self._roles_missing(job, team, settings):
             return
-        self._advance_pieces(job, team, settings)
+        if self._advance_pieces(job, team, settings):
+            return
         self._advance_lead(self.store.thread(job["id"]), team, settings)
         self._advance_final(self.store.thread(job["id"]), team, settings)
         self._settle(self.store.thread(job["id"]))

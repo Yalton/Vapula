@@ -39,9 +39,10 @@ def prs(row):
 def view(row, *, gitea_url="", public_url="", pieces=()):
     """The job body: GET /api/v1/jobs/{id} and the callback's "job".
 
-    done: no further progress without help. A merged or failed job is over; a
-    stalled one (needs-you for a team job) waits for a message or a retry and
-    becomes not-done again if it gets one. held: queued and waiting for room
+    done: no further progress without help. A job is over once merged, failed,
+    or handed off to the owner for merging. A stalled one (needs-you for a team job)
+    waits for a message or a retry and becomes not-done again if it gets one.
+    held: queued and waiting for room
     (usage gate, worker limit). repos and team: a team job's only.
     resume_at: a usage-wait job's expected restart (UTC ISO), null when unknown
     or not waiting. past_usage_gate: a direct job's usage gate override,
