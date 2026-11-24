@@ -3216,6 +3216,60 @@ def record_merge(bead, pull, **fields):
     return {**bead, "metadata": {**(bead.get("metadata") or {}), **fields}}
 
 
+KNOWN_BOT_LOGINS = frozenset({"bot", "hermes", "jenkins", "vapula", "openhands", "gitea-actions"})
+
+
+def _is_bot_login(login, bot=""):
+    low = (login or "").strip().lower()
+    if not low:
+        return True
+    configured = {item.strip().lower() for item in os.environ.get("FLEET_BOT_LOGINS", "").split(",") if item.strip()}
+    if bot:
+        configured.add(bot.strip().lower())
+    return (low in configured or low in KNOWN_BOT_LOGINS
+            or low.endswith("-bot") or low.endswith("_bot"))
+
+
+def _merge_reference_time(repo, bead, token):
+    metadata = bead.get("metadata") or {}
+    merged_at = metadata.get("completion_merged_at")
+    if not merged_at and metadata.get("completion_pr"):
+        pull = gitea(f"/repos/{repo}/pulls/{metadata['completion_pr']}", token) or {}
+        merged_at = pull.get("merged_at")
+    if not merged_at:
+        merged_at = bead.get("closed_at")
+    return merged_at
+
+
+def reopened_after_merge(repo, issue_number, bead, token):
+    """Return the non-bot login that reopened *repo*#*issue_number* after its linked PR merged, or None (vap-luos)."""
+    events = issue_timeline(repo, issue_number, token)
+    state_events = [event for event in events if event.get("type") in ("close", "reopen")]
+    if not state_events:
+        return None
+    latest = max(state_events, key=lambda event: event.get("id") or 0)
+    if latest.get("type") != "reopen":
+        return None
+    login = ((latest.get("user") or {}).get("login") or "").strip()
+    if not login:
+        return None
+    bot = (bot_login(token) or "").strip()
+    if _is_bot_login(login, bot):
+        return None
+    merged_at = _merge_reference_time(repo, bead, token)
+    reopened_at = latest.get("created_at")
+    if not (merged_at and reopened_at):
+        return None
+    try:
+        merged_dt = datetime.fromisoformat(str(merged_at).replace("Z", "+00:00"))
+        reopened_dt = datetime.fromisoformat(str(reopened_at).replace("Z", "+00:00"))
+        if reopened_dt < merged_dt:
+            return None
+    except (ValueError, TypeError):
+        return None
+    return login
+
+
 def settle_merged_work(bead, token, repo, issue_number=None):
     """Close the Gitea issue and the mirror a merge completed; True when done.
 
@@ -3228,7 +3282,11 @@ def settle_merged_work(bead, token, repo, issue_number=None):
         if issue_number is not None:
             issue = gitea(f"/repos/{repo}/issues/{issue_number}", token) or {}
             if issue.get("state") != "closed" and (bead.get("metadata") or {}).get("maintenance_issue") != "yes":
-                gitea(f"/repos/{repo}/issues/{issue_number}", token, "PATCH", {"state": "closed"})
+                reopener = reopened_after_merge(repo, issue_number, bead, token)
+                if reopener:
+                    print(f"  {repo}#{issue_number}: reopened by {reopener} after merge; leaving issue open")
+                else:
+                    gitea(f"/repos/{repo}/issues/{issue_number}", token, "PATCH", {"state": "closed"})
         if bead.get("status") != "closed":
             beads.close(bead["id"])
         if issue_number is not None and (bead.get("metadata") or {}).get("maintenance_issue") == "yes":
