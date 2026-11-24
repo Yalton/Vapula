@@ -28,38 +28,39 @@ def _reject_json_constant(value):
     raise ValueError(f"{value} is not a JSON value")
 
 
-def require_authority(read_default_file):
-    """Require explicit authority from the target's current default branch."""
+def require_authority(read_file, *, base=None):
+    """Require explicit authority from the selected branch's current policy."""
+    branch = f"base branch {base!r}" if base else "default branch"
     try:
-        raw = read_default_file(project.CONFIG_PATH)
+        raw = read_file(project.CONFIG_PATH)
     except (FileNotFoundError, UnicodeDecodeError) as exc:
         reason = "is missing" if isinstance(exc, FileNotFoundError) else "is invalid JSON"
-        raise MergeDenied(f"the default branch's .fleet.json {reason}") from exc
+        raise MergeDenied(f"the {branch}'s .fleet.json {reason}") from exc
     except Exception as exc:
         if getattr(exc, "status", None) == 404 or getattr(exc, "code", None) == 404:
-            raise MergeDenied("the default branch's .fleet.json is missing") from exc
-        raise AuthorityUnreadable("the default branch's .fleet.json could not be read") from exc
+            raise MergeDenied(f"the {branch}'s .fleet.json is missing") from exc
+        raise AuthorityUnreadable(f"the {branch}'s .fleet.json could not be read") from exc
     if raw is None:
-        raise MergeDenied("the default branch's .fleet.json is missing")
+        raise MergeDenied(f"the {branch}'s .fleet.json is missing")
     try:
         config = json.loads(raw, parse_constant=_reject_json_constant)
     except (TypeError, ValueError, RecursionError):
-        raise MergeDenied("the default branch's .fleet.json is invalid JSON") from None
+        raise MergeDenied(f"the {branch}'s .fleet.json is invalid JSON") from None
     if not isinstance(config, dict):
-        raise MergeDenied("the default branch's .fleet.json must be a JSON object")
+        raise MergeDenied(f"the {branch}'s .fleet.json must be a JSON object")
     if "git_authority" not in config:
-        raise MergeDenied("git_authority is missing from the default branch's .fleet.json")
+        raise MergeDenied(f"git_authority is missing from the {branch}'s .fleet.json")
     authority = config["git_authority"]
     if not isinstance(authority, dict):
-        raise MergeDenied("git_authority must be an object in the default branch's .fleet.json")
+        raise MergeDenied(f"git_authority must be an object in the {branch}'s .fleet.json")
     if "merge" not in authority:
-        raise MergeDenied("git_authority.merge is missing from the default branch's .fleet.json")
+        raise MergeDenied(f"git_authority.merge is missing from the {branch}'s .fleet.json")
     mode = authority["merge"]
     if mode == "agent":
         return
     if mode in ("pr", "owner"):
-        raise MergeDenied(f'git_authority.merge is "{mode}" on the default branch')
-    raise MergeDenied("git_authority.merge is invalid in the default branch's .fleet.json")
+        raise MergeDenied(f'git_authority.merge is "{mode}" on the {branch}')
+    raise MergeDenied(f"git_authority.merge is invalid in the {branch}'s .fleet.json")
 
 
 def owner_notice(url, reason):

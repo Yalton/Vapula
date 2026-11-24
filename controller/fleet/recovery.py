@@ -394,7 +394,8 @@ def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
     source_ref = source or f"origin/{branch}"
     # Named branches live on the freshly cloned origin; CI passes an immutable
     # SHA and must retain that exact source instead.
-    if source and not source.startswith("origin/") and not all(char in "0123456789abcdef" for char in source.lower()):
+    if (source and not source.startswith(("origin/", "refs/remotes/origin/"))
+            and not all(char in "0123456789abcdef" for char in source.lower())):
         source_ref = f"origin/{source}"
     if fetch_ref is not None:
         _git(workspace, "fetch", "origin", fetch_ref, token=token, remote_url=clean_url)

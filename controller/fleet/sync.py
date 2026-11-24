@@ -31,6 +31,7 @@ CROSS_REPO_KEY = "gitea_cross_repo_blockers"
 # SNAPSHOT_EVENT_KEY is the id of the label event the text was trusted under.
 SNAPSHOT_KEY = "issue_snapshot"
 SNAPSHOT_EVENT_KEY = "issue_snapshot_event"
+BASE_LABEL_KEY = "issue_base_label"
 # Held on a bead whose issue was edited after its snapshot: dispatch excludes
 # it until a trusted user re-applies the agent label, which re-snapshots.
 EDITED_LABEL = "hold:issue-edited"
@@ -52,16 +53,18 @@ def snapshot_digest(title, body):
     return hashlib.sha256(json.dumps([(title or "").strip(), body or ""]).encode()).hexdigest()
 
 
-def resnapshot(bead_id, issue, event):
+def resnapshot(bead_id, issue, event, *, previous_base_label=""):
     """Trust *issue*'s current text, as re-approved by label *event*.
 
     Text, digest and event go in one bd write; the hold label comes off only
     after it, so a failure part way leaves the bead held rather than launchable.
     """
     title, body = issue.get("title") or "", issue.get("body") or ""
+    target = base_label(issue)
     beads.set_text(bead_id, title, body, **{
         SNAPSHOT_KEY: snapshot_digest(title, body), SNAPSHOT_EVENT_KEY: event,
-        HOLD_REASON_KEY: "", HOLD_FLOOR_KEY: ""})
+        HOLD_REASON_KEY: "", HOLD_FLOOR_KEY: ""},
+        **({BASE_LABEL_KEY: target} if target or previous_base_label else {}))
     beads.remove_label(bead_id, EDITED_LABEL)
 
 
@@ -82,6 +85,15 @@ def _declares(issue, name):
 
 def external_ref(repo, number):
     return f"gitea-{repo}#{number}"
+
+
+def base_label(issue):
+    """The ticket's target label, empty if absent or 'base:' if ambiguous."""
+    labels = (label.get("name") if isinstance(label, dict) else label for label in issue.get("labels") or [])
+    targets = {label for label in labels if isinstance(label, str) and label.startswith("base:")}
+    if len(targets) > 1:
+        return "base:"
+    return next(iter(targets), "")
 
 
 def tier_label(issue):
@@ -159,6 +171,8 @@ def sync_repo(repo, issues, existing, default_tier="local"):
                     SNAPSHOT_KEY: snapshot_digest(issue["title"], issue.get("body"))}
         if issue.get("trusted_label_event") is not None:
             metadata[SNAPSHOT_EVENT_KEY] = issue["trusted_label_event"]
+        if target := base_label(issue):
+            metadata[BASE_LABEL_KEY] = target
         if issue.get("maintenance_choice"):
             # The owner's answer to an owner-decision issue (fleet/maintenance_choice.py).
             metadata["maintenance_choice"] = issue["maintenance_choice"]

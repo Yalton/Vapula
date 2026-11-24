@@ -79,6 +79,7 @@ TOOLS = [
                                  "keep": {"type": "string", "enum": ["all", "best"]}},
                   "additionalProperties": False},
          "repo": {"type": "string", "description": "owner/name, within this token's repos"},
+         "base_branch": {"type": "string", "description": "Existing target branch for a direct or goal job"},
          "repos": {"type": "array", "items": {"type": "string"},
                    "description": "One to five writable owner/name repositories for a team job"},
          "team": {"type": "object", "description": "Optional team roster; defaults to fleet settings"},
@@ -455,7 +456,7 @@ class Server(Transport):
                 raise ToolError("task must be 1-8000 characters")
             payload = {"kind": "team", "instruction": task.strip()}
             for key in ("repos", "team", "epic_mode", "standing_team_id", "merge_review", "client_ref",
-                        "callback_url"):
+                        "callback_url", "base_branch"):
                 if key in arguments:
                     payload[key] = arguments[key]
             status, job = self._create(client, payload)
@@ -476,7 +477,8 @@ class Server(Transport):
                    "instruction": instruction}
         if kind == "goal":
             payload["kind"] = "goal"
-        for key in ("repo", "new_repo", "merge_review", "client_ref", "callback_url", "past_usage_gate", "goal"):
+        for key in ("repo", "new_repo", "merge_review", "client_ref", "callback_url", "past_usage_gate", "goal",
+                    "base_branch"):
             if key in arguments:
                 payload[key] = arguments[key]
         status, job = self._create(client, payload)

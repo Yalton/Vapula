@@ -4,7 +4,9 @@ import json
 import re
 from collections import Counter
 
+from fleet import project
 from vapula import compute, jobs, track_record
+from vapula.gitea import GiteaError
 from vapula.store import JobLimit
 from vapula.http_errors import BadInput
 
@@ -117,13 +119,20 @@ class JobApiRoutes(compute.ComputeRoutes):
             return self._json(400, {"error": "callback_url must be an http(s) URL on an allowed host"})
         if callback and not client.callback_secret:
             return self._json(400, {"error": "this client has no callback secret; mint one with vapula.apitoken"})
+        base_branch = payload.get("base_branch", "")
+        if "base_branch" in payload and not project.valid_base_branch(base_branch):
+            raise BadInput("base_branch", "base_branch must be a valid Git branch name")
         if team_job:
+            if base_branch:
+                raise BadInput("base_branch", "base_branch applies to direct and goal jobs")
             return self._job_create_team(client, payload, ref, callback, merge_review)
         new_repo, repo = payload.get("new_repo", False), payload.get("repo")
         if not isinstance(new_repo, bool):
             return self._json(400, {"error": "new_repo must be true or false"})
         if new_repo == (isinstance(repo, str) and bool(repo.strip())):
             return self._json(400, {"error": "give exactly one of repo or new_repo: true"})
+        if base_branch and new_repo:
+            raise BadInput("base_branch", "base_branch needs an existing repository")
         goal = None
         if kind == "goal":
             if payload.get("goal") is None:
@@ -136,10 +145,24 @@ class JobApiRoutes(compute.ComputeRoutes):
         if not isinstance(checked[1], str):
             return checked
         repo, instruction = checked
+        if base_branch:
+            try:
+                exists = self.engine.git.branch_exists(repo, base_branch)
+            except (GiteaError, OSError):
+                exists = None
+            if not exists:
+                # A concurrent submission may have committed during the branch check.
+                existing = self.store.job_for(client.name, ref) if ref else None
+                if existing is not None:
+                    return self._json(200, self._job(existing))
+                if exists is None:
+                    return self._json(503, {"error": f"Could not verify base branch {base_branch!r} in {repo}",
+                                            "field": "base_branch"})
+                raise BadInput("base_branch", f"Unknown base branch {base_branch!r} in {repo}")
         try:
             tid, created = self.store.create_job(client.name, ref, contact_id, repo, instruction, callback,
                                                  max_open=client.max_open_jobs, past_gate=past_gate,
-                                                 goal=goal)
+                                                 goal=goal, base_branch=base_branch)
         except JobLimit as exc:
             return self._job_limit(exc)
         if created:

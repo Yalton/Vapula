@@ -227,6 +227,17 @@ class McpTests(unittest.TestCase):
         self.assertEqual(data["job"], rest)
         self.assertIn(f"Job {row['id']} is queued.", result["content"][0]["text"])
 
+    def test_submit_job_forwards_the_base_branch_and_reports_an_unknown_branch(self):
+        schema = next(t for t in mcp.TOOLS if t["name"] == "submit_job")["inputSchema"]
+        self.assertEqual(schema["properties"]["base_branch"]["type"], "string")
+        self.engine.git.branch_exists.side_effect = lambda _repo, branch: branch == "opmodel"
+        job = self.submit(base_branch="opmodel")["job"]
+        self.assertEqual(job["base_branch"], "opmodel")
+        self.assertEqual(self.store.thread(job["id"])["base_branch"], "opmodel")
+        error = self.refused("submit_job", contact="local", repo="yalt/lab", task="x", base_branch="missing")
+        self.assertIn("Unknown base branch 'missing' in yalt/lab", error)
+        self.assertEqual(len(self.store.open_direct()), 1)
+
     def test_submit_job_can_create_a_team_job_through_the_job_api(self):
         self.app.settings_path = Path(self.dir.name) / "fleet.json"
         write_settings(self.app.settings_path)

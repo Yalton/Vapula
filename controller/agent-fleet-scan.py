@@ -908,16 +908,29 @@ def trusted_new_issues(repo, issues, existing, bot, token):
         bead = existing.get(sync.external_ref(repo, number))
         if bead is not None:
             kept.append(issue)
+            metadata = bead.get("metadata") or {}
             # A closed held bead never launched since its hold; unless work
             # merged, it was closed because the label came off for a re-label.
             if sync.EDITED_LABEL in (bead.get("labels") or []) and (
                     bead.get("status") != "closed"
-                    or not (bead.get("metadata") or {}).get("completion_pr")):
+                    or not metadata.get("completion_pr")):
                 if trusted is None:
                     user_owner = repo_owner(repo, token)
                     trusted = trusted_labelers(repo, bot, user_owner)
                 release_edited_hold(repo, issue, bead, trusted, token)
-            if (bead.get("metadata") or {}).get("bug_outcome_closed"):
+            elif (bead.get("status") == "open"
+                  and sync.base_label(issue) != (metadata.get(sync.BASE_LABEL_KEY) or "")
+                  and sync.snapshot_digest(issue.get("title"), issue.get("body"))
+                  == metadata.get(sync.SNAPSHOT_KEY)):
+                # A trusted re-label can select a different branch for queued work.
+                try:
+                    record_ticket_base_approval(bead, issue, bot, token)
+                except IssueEdited:
+                    pass  # the launch gate still requires approval
+                except (RuntimeError, OSError) as exc:
+                    print(f"  {repo}#{number}: base label approval deferred ({one_line(exc, token)})",
+                          file=sys.stderr)
+            if metadata.get("bug_outcome_closed"):
                 if trusted is None:
                     user_owner = repo_owner(repo, token)
                     trusted = trusted_labelers(repo, bot, user_owner)
@@ -1034,7 +1047,8 @@ def release_edited_hold(repo, issue, bead, trusted, token):
             # Reopened first: it stays held until the re-snapshot succeeds.
             beads.reopen_closed(bead["id"])
             bead["status"] = "open"
-        sync.resnapshot(bead["id"], issue, found[1])
+        sync.resnapshot(bead["id"], issue, found[1],
+                        previous_base_label=metadata.get(sync.BASE_LABEL_KEY, ""))
     except Exception as exc:  # noqa: BLE001 - the hold stands; retried next scan
         print(f"  {repo}#{number}: still held for its edit ({one_line(exc, token)})",
               file=sys.stderr)
@@ -1514,7 +1528,7 @@ def settle_resumed_ci_fixes(repos, token):
         try:
             pull = gitea(f"/repos/{metadata['repo']}/pulls/{metadata['ci_pull']}", token) or {}
             head = (pull.get("head") or {}).get("sha")
-            if pull.get("state") != "open" or not head:
+            if pull.get("state") != "open" or not head or not matches_ticket_pull(pull, metadata):
                 continue
             status = commit_status(metadata["repo"], head, token)
             if not status or status.get("state") == "failure":
@@ -2118,8 +2132,31 @@ ISSUE_REF = re.compile(r"#(\d+)(?!\d)")
 OWNER_MERGE_COMMENT = "<!-- fleet-owner-merge-notice -->"
 
 
+def ticket_base(metadata):
+    return (metadata.get("ticket_base_ref") or "").removeprefix("refs/heads/")
+
+
+def ticket_scope_base(metadata, settings):
+    base = ticket_base(metadata)
+    return f"refs/remotes/origin/{base}" if base else f"origin/{settings['integration_branch']}"
+
+
+def ticket_pull_base(repo, bead):
+    """The explicit target of a PR owned by this ticket, if any."""
+    metadata = (bead or {}).get("metadata") or {}
+    if metadata.get("repo") != repo or metadata.get("issue") is None or bead_source(metadata):
+        return ""
+    return ticket_base(metadata)
+
+
+def matches_ticket_pull(pull, metadata):
+    base = ticket_base(metadata)
+    return not base or ((pull.get("base") or {}).get("ref") == base
+                        and (pull.get("head") or {}).get("ref") == metadata.get("candidate_branch"))
+
+
 def merge_ready_pulls(repo, branch, bot, token):
-    """Merge the bot's green pull requests into *branch* and close their beads.
+    """Merge green bot PRs into *branch* or their ticket's explicit base.
 
     The scheduler merges rather than the agent: it is a single process, so there
     is no merge race to serialise, and no agent needs merge rights anywhere.
@@ -2144,8 +2181,20 @@ def merge_ready_pulls(repo, branch, bot, token):
         if (owner_review(metadata) or metadata.get("phase") == PHASE_OWNER_REVIEW
                 or maintenance_scenario.OWNER_MERGE_MARKER in (pull.get("body") or "")):
             continue
-        if (pull.get("base") or {}).get("ref") != branch:
-            continue  # never the default branch
+        base = ticket_pull_base(repo, bead)
+        if base:
+            if bead.get("status") != "in_progress" or not matches_ticket_pull(pull, metadata):
+                continue
+        elif not branch or (pull.get("base") or {}).get("ref") != branch:
+            continue
+
+        def require_authority():
+            if base:
+                merge.require_authority(
+                    lambda path: fetch_file_for_preflight(repo, path, token, ref=f"refs/heads/{base}"), base=base)
+            else:
+                merge.require_authority(lambda path: fetch_file_for_preflight(repo, path, token))
+
         if WORKER_EVIDENCE_PENDING in (pull.get("body") or ""):
             continue  # the direct engine has not finished attaching its proof
         if RISK_PENDING in (pull.get("body") or ""):
@@ -2186,7 +2235,7 @@ def merge_ready_pulls(repo, branch, bot, token):
                 continue
         if pull.get("mergeable") is False:
             try:
-                merge.require_authority(lambda path: fetch_file_for_preflight(repo, path, token))
+                require_authority()
             except merge.MergeDenied as exc:
                 leave_pull_to_owner(repo, pull, bead, token, exc)
                 continue
@@ -2199,7 +2248,7 @@ def merge_ready_pulls(repo, branch, bot, token):
             if not reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 continue
         try:
-            merge.require_authority(lambda path: fetch_file_for_preflight(repo, path, token))
+            require_authority()
             gitea(f"/repos/{repo}/pulls/{pull['number']}/merge", token, "POST", merge_payload(pull, sha))
         except merge.MergeDenied as exc:
             leave_pull_to_owner(repo, pull, bead, token, exc)
@@ -2208,7 +2257,7 @@ def merge_ready_pulls(repo, branch, bot, token):
             print(f"  {repo}!{pull['number']}: merge deferred ({exc})")
             continue
         merged += 1
-        print(f"  {repo}!{pull['number']}: green, merged into {branch}")
+        print(f"  {repo}!{pull['number']}: green, merged into {base or branch}")
         report_branch_left(repo, pull, token)
 
         if issue_number is None and not bead_work.pull_bead_id(pull):
@@ -2681,7 +2730,7 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                     workspace, {"id": metadata["maintenance_target_id"],
                                 "component": metadata["maintenance_target_component"]},
                     metadata["starting_sha"],
-                    scope_base=f"origin/{settings['integration_branch']}",
+                    scope_base=ticket_scope_base(metadata, settings),
                     ecosystem=metadata.get("maintenance_ecosystem") or "go")
             elif kind == "application":
                 passed, detail = maintenance.verify_application_candidate(
@@ -2689,10 +2738,10 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                     baseline_commit=metadata.get("maintenance_baseline_commit"))
             elif kind == "host_breakage":
                 passed, detail = verify_host_breakage_candidate(
-                    workspace, metadata, scope_base=f"origin/{settings['integration_branch']}")
+                    workspace, metadata, scope_base=ticket_scope_base(metadata, settings))
             elif kind in PROVEN_UPKEEP_KINDS:
                 proof = verify_upkeep_change(
-                    bead, token, workspace, scope_base=f"origin/{settings['integration_branch']}")
+                    bead, token, workspace, scope_base=ticket_scope_base(metadata, settings))
                 if proof is None:
                     return False
                 passed, detail = proof
@@ -2700,7 +2749,7 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 passed, detail = True, ""
             elif owner_choice_bead(metadata):
                 passed, detail = verify_choice_candidate(
-                    workspace, metadata, scope_base=f"origin/{settings['integration_branch']}")
+                    workspace, metadata, scope_base=ticket_scope_base(metadata, settings))
             elif kind in UNPROVEN_TARGET_KINDS:
                 passed, detail = False, unproven_target(kind)
             else:
@@ -2713,7 +2762,7 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
             if maintenance_live.needs_proof(policy, kind):
                 checked, live_proof = live_proof_request(
                     metadata, workspace, metadata.get("starting_sha"), token, path="refresh",
-                    scope_base=f"origin/{settings['integration_branch']}", policy=policy)
+                    scope_base=ticket_scope_base(metadata, settings), policy=policy)
                 if checked.status in (maintenance_live.REFUSED, maintenance_live.UNPROVABLE):
                     print(f"  {repo}!{pull['number']}: refreshed live check {checked.status}: "
                           f"{one_line(checked.detail, token)}")
@@ -3025,6 +3074,8 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
             metadata = (bead or {}).get("metadata") or {}
             if not bead or bead.get("status") != "in_progress":
                 continue
+            if not matches_ticket_pull(pr, metadata):
+                continue
             if metadata.get("phase") == PHASE_OWNER_REVIEW or owner_review(metadata):
                 continue  # its owner resolves and merges it
             if metadata.get("phase") != PHASE_STUCK or metadata.get("publication_state") != "merge-conflict":
@@ -3207,7 +3258,9 @@ def verified_completion_pull(metadata, token):
         return None
     pull = gitea(f"/repos/{metadata['repo']}/pulls/{metadata['completion_pr']}", token) or {}
     merged = pull.get("merged") or pull.get("has_merged")
-    return pull if merged and (pull.get("head") or {}).get("sha") == candidate else None
+    if merged and matches_ticket_pull(pull, metadata) and (pull.get("head") or {}).get("sha") == candidate:
+        return pull
+    return None
 
 
 MAX_CLOSED_PULL_PAGES = 20
@@ -3238,7 +3291,7 @@ def merged_candidate_pull(metadata, token, pages=None):
         seen.update(pull.get("number") for pull in fresh)
         for pull in fresh:
             head = pull.get("head") or {}
-            if head.get("ref") == branch and head.get("sha") == candidate \
+            if head.get("ref") == branch and head.get("sha") == candidate and matches_ticket_pull(pull, metadata) \
                     and (pull.get("merged") or pull.get("has_merged")):
                 return pull
     return None
@@ -3629,7 +3682,14 @@ def reconcile_merged_pulls(repo, branch, bot, token):
     for pull in pulls:
         if (pull.get("user") or {}).get("login") != bot:
             continue
-        if (pull.get("base") or {}).get("ref") != branch:
+        issue = pull_issue_number(pull)
+        ref = bead_pull_ref(repo, pull) or (sync.external_ref(repo, issue) if issue is not None else None)
+        bead = index.get(ref)
+        base = ticket_pull_base(repo, bead)
+        if base:
+            if not matches_ticket_pull(pull, bead["metadata"]) or merge_proven(bead["metadata"]):
+                continue
+        elif not branch or (pull.get("base") or {}).get("ref") != branch:
             continue
         if not (pull.get("merged") or pull.get("has_merged")):
             give_up_on_closed_bead_pull(repo, pull, index)
@@ -3639,7 +3699,8 @@ def reconcile_merged_pulls(repo, branch, bot, token):
         # the same issue reference.  Only a merge reachable from *current*
         # integration proves that this Bead was actually completed.
         try:
-            reachable = merge_sha and recovery.is_ancestor(repo_url(repo), merge_sha, branch,
+            reachable = merge_sha and recovery.is_ancestor(repo_url(repo), merge_sha,
+                                                            f"refs/heads/{base}" if base else branch,
                                                             token=token)
         except subprocess.CalledProcessError as exc:
             raise MergeAncestryUnavailable(one_line(exc, token)) from exc
@@ -3658,8 +3719,15 @@ def reconcile_known_merges(repos, bot, token):
     deferred, fetched = set(), {}
     for repo in sorted(known_repos() & set(repos)):
         try:
-            settings = project_settings(repo, token)
-            pulls = reconcile_merged_pulls(repo, settings["integration_branch"], bot, token)
+            try:
+                branch = project_settings(repo, token)["integration_branch"]
+            except (RuntimeError, OSError, ValueError) as exc:
+                print(f"  {repo}: integration branch unavailable ({one_line(exc, token)})", file=sys.stderr)
+                if not any(bead.get("status") == "in_progress" and ticket_pull_base(repo, bead)
+                           for bead in beads.index_by_external_ref().values()):
+                    continue
+                branch = None
+            pulls = reconcile_merged_pulls(repo, branch, bot, token)
             if isinstance(pulls, list):
                 fetched[repo] = pulls
         except MergeAncestryUnavailable as exc:
@@ -3873,24 +3941,30 @@ def fetch_file_for_preflight(repo, path, token, ref=None):
     return base64.b64decode(found["content"]).decode()
 
 
-def preflight_problem(repo, token):
+def preflight_problem(repo, token, *, base=""):
     """Inspect configuration authority and the branch workers will use."""
     config_raw = fetch_file_for_preflight(repo, project.CONFIG_PATH, token)
-    settings = project.config(repo, lambda _path: config_raw)
-    branch = settings["integration_branch"]
-    if not isinstance(branch, str) or not branch:
-        raise ValueError("invalid integration branch")
-    problem = default_branch_problem(repo, branch, token)
-    if problem:
-        return problem
-    try:
-        gitea(f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}", token)
-        manifest_ref = branch
-    except (urllib.error.HTTPError, RuntimeError) as exc:
-        if not preflight_missing(exc):
-            raise
-        # First enrollment creates this branch from the default branch later.
-        manifest_ref = None
+    if base:
+        branch = base.removeprefix("base:")
+        if problem := ticket_branch_problem(repo, branch, token):
+            return problem
+        manifest_ref = f"refs/heads/{branch}"
+    else:
+        settings = project.config(repo, lambda _path: config_raw)
+        branch = settings["integration_branch"]
+        if not isinstance(branch, str) or not branch:
+            raise ValueError("invalid integration branch")
+        problem = default_branch_problem(repo, branch, token)
+        if problem:
+            return problem
+        try:
+            gitea(f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}", token)
+            manifest_ref = branch
+        except (urllib.error.HTTPError, RuntimeError) as exc:
+            if not preflight_missing(exc):
+                raise
+            # First enrollment creates this branch from the default branch later.
+            manifest_ref = None
 
     def fetch(path):
         if path == project.CONFIG_PATH:
@@ -3928,13 +4002,18 @@ def preflight_enrolled_repos(repos, token):
         repo = metadata.get("repo")
         if repo not in repos:
             continue
-        if repo not in problems:
+        base = (metadata.get(sync.BASE_LABEL_KEY) or "")
+        if usage_resume(metadata):
+            selected = ticket_base(metadata)
+            base = f"base:{selected}" if selected else ""
+        key = (repo, base)
+        if key not in problems:
             try:
-                problems[repo] = preflight_problem(repo, token)
+                problems[key] = preflight_problem(repo, token, **({"base": base} if base else {}))
             except Exception as exc:  # noqa: BLE001 - hold this repo, scan the others
-                problems[repo] = ("cannot inspect enrollment configuration "
+                problems[key] = ("cannot inspect enrollment configuration "
                                   f"({exc.__class__.__name__}); retry next scan")
-        problem = problems[repo]
+        problem = problems[key]
         previous = metadata.get("preflight_blocked")
         labels = bead.get("labels") or []
         # Preflight owns only otherwise-unclaimed tickets. An independent hold
@@ -3983,6 +4062,21 @@ def integration_settings(repo, token):
     if problem:
         raise ValueError(problem)
     return settings
+
+
+def merge_enrolled_pulls(repo, bot, token):
+    """Keep ticket overrides available when the integration target is misconfigured."""
+    branch = None
+    try:
+        settings = integration_settings(repo, token)
+        ensure_integration_branch(repo, settings["integration_branch"], token)
+        branch = settings["integration_branch"]
+    except (RuntimeError, OSError, ValueError) as exc:
+        print(f"  {repo}: integration branch unavailable ({one_line(exc, token)})", file=sys.stderr)
+        if not any(bead.get("status") == "in_progress" and ticket_pull_base(repo, bead)
+                   for bead in beads.index_by_external_ref().values()):
+            return 0
+    return merge_ready_pulls(repo, branch, bot, token)
 
 
 def ensure_integration_branch(repo, branch, token):
@@ -5465,23 +5559,43 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
             launch_failed(bead, one_line(exc, token))
             break
         try:
-            # A new attempt must not inherit lines a failed attempt learned:
-            # finalize only overwrites them when this attempt writes the file.
-            beads.set_metadata(bead["id"], phase="preparing", attempt_kind="normal",
-                               candidate_workspace=work_workspace(repo, number, bead_id),
-                               candidate_branch=branch, publication_state="preparing", launch_failure="",
-                               **({"learned": ""} if source else {}))
             settings = project_settings(repo, token)
             # Read before the worker starts: a policy that cannot be read is a
             # launch failure, never a Python fix verified as Go.
             ecosystem = (maintenance_ecosystem(repo, token)
                          if maintenance.is_maintenance_issue(issue.get("body")) else "")
             # Owner-reviewed work starts from, and is proposed to, the default branch.
-            destination = (gitea(f"/repos/{repo}", token)["default_branch"]
-                           if maintenance.is_maintenance_issue(issue.get("body"))
-                           and (maintenance.target_from_issue(issue.get("body")) or {}).get("kind")
-                           in OWNER_REVIEW_KINDS else settings["integration_branch"])
+            needs_owner_review = (maintenance.is_maintenance_issue(issue.get("body"))
+                                  and (maintenance.target_from_issue(issue.get("body")) or {}).get("kind")
+                                  in OWNER_REVIEW_KINDS)
             resume = checked_usage_resume(bead, token)
+            label = sync.base_label(issue)
+            base = ticket_base(metadata) if resume else label.removeprefix("base:")
+            if base or (label and not resume):
+                problem = ("a ticket cannot target its own work branch"
+                           if base == branch else ticket_branch_problem(repo, base, token))
+                if problem:
+                    beads.set_labels(bead["id"], stuck_labels(bead))
+                    set_phase(bead, PHASE_STUCK, stuck_reason=problem, publication_state="base-stuck")
+                    beads.reopen(bead["id"])
+                    report_work(bead, f"Work could not start: {problem}. Fix the ticket's target "
+                                      f"and remove the `{STUCK_LABEL}` label from the bead to resume.", token)
+                    continue
+                if not needs_owner_review:
+                    problem = ci_workflow_problem(repo, f"refs/heads/{base}", token)
+                    if problem:
+                        mark_ci_wait_stuck(bead, token, problem)
+                        beads.reopen(bead["id"])
+                        continue
+            destination = base or (gitea(f"/repos/{repo}", token)["default_branch"]
+                                   if needs_owner_review else settings["integration_branch"])
+            # Record the selection before starting the worker so recovery uses the same base.
+            base_fields = ({"ticket_base_ref": f"refs/heads/{base}" if base else ""}
+                           if base or ticket_base(metadata) else {})
+            beads.set_metadata(bead["id"], phase="preparing", attempt_kind="normal",
+                               candidate_workspace=work_workspace(repo, number, bead_id),
+                               candidate_branch=branch, publication_state="preparing", launch_failure="",
+                               **base_fields, **({"learned": ""} if source else {}))
             worker, workspace, starting_sha = spawn(
                 repo, issue, bot, token, False, base=destination,
                 tier=current_tier(bead), used=used, bead=bead, resume=resume,
@@ -5537,9 +5651,12 @@ def refuse_unmergeable_work(token, exclude):
     """
     checked = {}
     for bead in beads.ready(exclude_labels=exclude):
-        repo = (bead.get("metadata") or {}).get("repo")
+        metadata = bead.get("metadata") or {}
+        repo = metadata.get("repo")
         if not repo:
             continue
+        if metadata.get(sync.BASE_LABEL_KEY) or ticket_base(metadata):
+            continue  # The claim checks the ticket's own target.
         if (maintenance.target_from_issue(bead.get("description")) or {}).get(
                 "kind") in OWNER_REVIEW_KINDS:
             continue  # its owner merges it; the merge gate's checks never apply
@@ -5548,6 +5665,18 @@ def refuse_unmergeable_work(token, exclude):
             checked[repo] = ci_workflow_problem(repo, branch, token)
         if checked[repo]:
             mark_ci_wait_stuck(bead, token, checked[repo])
+
+
+def ticket_branch_problem(repo, branch, token):
+    if not project.valid_base_branch(branch):
+        return "use exactly one base:<branch> label with a valid branch name"
+    try:
+        gitea(f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}", token)
+    except (urllib.error.HTTPError, RuntimeError) as exc:
+        if getattr(exc, "status", None) == 404 or preflight_missing(exc):
+            return f"unknown base branch {branch!r} in {repo}"
+        raise
+    return None
 
 
 def needs_fork(bead):
@@ -6404,13 +6533,15 @@ def _walk_ended(repo, database, epic, children, metadata, worker, status):
 
 
 def _start_walk(repo, database, epic, children, settings, token):
-    """Launch the walk of *epic* on the integration branch; 1 when a worker started."""
+    """Launch the walk of *epic* on its target branch; 1 when a worker started."""
     metadata = epic.get("metadata") or {}
     round_ = int(metadata.get(journey_walk.ROUND) or 0) + 1
     workspace = walk_workspace(repo, epic["id"], f"{round_}-{metadata.get(journey_walk.RETRIES) or 0}")
     if workspace.exists():
         shutil.rmtree(workspace)
-    prepare_worker_workspace(str(workspace), repo, settings["integration_branch"], "", token)
+    base = ticket_base(metadata)
+    prepare_worker_workspace(str(workspace), repo, base or settings["integration_branch"], "", token,
+                             base=ticket_scope_base(metadata, settings) if base else None)
     previous = [child.get("title", "") for child in children
                 if any(ref == (child.get("external_ref") or "") for ref in
                        (journey_walk.bug_ref(epic["id"], round_ - 1, n) for n in range(journey_walk.MAX_BUGS)))]
@@ -7114,10 +7245,8 @@ def work_task(bead, token, check_live=True, bot=None):
     live = gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}", token) or {}
     if sync.snapshot_digest(live.get("title"), live.get("body")) != held:
         raise IssueEdited(f"the issue was edited after the trusted {LABEL} label")
-    if not recorded:
-        event = legacy_trusted_label(metadata["repo"], metadata["issue"], live, bot, token)
-        beads.set_metadata(bead["id"], **{sync.SNAPSHOT_KEY: held,
-                                          sync.SNAPSHOT_EVENT_KEY: event})
+    if not recorded or sync.base_label(live) != (metadata.get(sync.BASE_LABEL_KEY) or ""):
+        record_ticket_base_approval(bead, live, bot, token)
     return {**live, "number": metadata["issue"], "title": title, "body": body}
 
 
@@ -7167,6 +7296,21 @@ def legacy_trusted_label(repo, number, live, bot, token):
     return found["id"]
 
 
+def record_ticket_base_approval(bead, issue, bot, token):
+    metadata = bead.get("metadata") or {}
+    event = legacy_trusted_label(metadata["repo"], metadata["issue"], issue, bot, token)
+    label = sync.base_label(issue)
+    fields = {sync.SNAPSHOT_KEY: sync.snapshot_digest(bead.get("title"), bead.get("description")),
+              sync.SNAPSHOT_EVENT_KEY: event}
+    if label != (metadata.get(sync.BASE_LABEL_KEY) or ""):
+        previous = _event_id(metadata.get(sync.SNAPSHOT_EVENT_KEY))
+        if previous is not None and event <= previous:
+            raise IssueEdited(f"the base label changed after the trusted {LABEL} label")
+        fields[sync.BASE_LABEL_KEY] = label
+    beads.set_metadata(bead["id"], **fields)
+    metadata.update(fields)
+
+
 def open_bead_pull(repo, bead_id, token):
     branch = bead_work.branch_name(bead_id)
     for pull in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
@@ -7179,6 +7323,9 @@ def has_open_work_pr(metadata, token):
     source = bead_source(metadata)
     if source:
         return open_bead_pull(metadata["repo"], source[1], token) is not None
+    if ticket_base(metadata):
+        pulls = gitea(f"/repos/{metadata['repo']}/pulls?state=open&limit=50", token) or []
+        return any(matches_ticket_pull(pull, metadata) for pull in pulls)
     return has_open_pr(metadata["repo"], metadata["issue"], token)
 
 
@@ -7751,10 +7898,11 @@ from fleet import scanner_ci
 
 def _preflight_reader(repo, ref, token):
     """(list_dir, read_file, log) over Gitea at *ref* for fleet.scanner_ci's checks."""
+    query = urllib.parse.urlencode({"ref": ref})
+
     def list_dir(path):
-        if not path:
-            return gitea(f"/repos/{repo}/contents?{urllib.parse.urlencode({'ref': ref})}", token)
-        return gitea(f"/repos/{repo}/contents/{path}?ref={ref}", token)
+        suffix = f"/{path}" if path else ""
+        return gitea(f"/repos/{repo}/contents{suffix}?{query}", token)
 
     def read_file(path):
         return fetch_file_for_preflight(repo, path, token, ref=ref)
@@ -8569,6 +8717,11 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
               publication_workspace=str(workspace), publication_branch=branch,
               publication_ci="yes" if ci else "no",
               publication_state="committed", verification_result="passed")
+    if ci and ticket_base(metadata):
+        pull = gitea(f"/repos/{metadata['repo']}/pulls/{metadata['ci_pull']}", token) or {}
+        if not matches_ticket_pull(pull, metadata):
+            mark_repair_stuck(bead, token, "PR target changed during CI repair")
+            return
     push_candidate(metadata, workspace, branch, commit, token,
                    **({"remote_url": repo_url(metadata["repo"]), "sha": commit} if reviewed else {}))
     set_phase(bead, phase, candidate_commit=commit, publication_state="pushed",
@@ -8578,7 +8731,7 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
         return
     if not ci and not has_open_work_pr(metadata, token):
         settings = project_settings(metadata["repo"], token)
-        payload = pull_request_payload(metadata, branch, settings["integration_branch"])
+        payload = pull_request_payload(metadata, branch, ticket_base(metadata) or settings["integration_branch"])
         if metadata.get("review_risk"):
             payload["body"] = payload["body"].rstrip() + "\n\n" + RISK_PENDING
         if metadata.get("worker_evidence_required") == "yes":
@@ -8621,7 +8774,7 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
 
 
 def propose_to_owner(bead, metadata, branch, commit, token, container):
-    """Open an owner-review pull request to the default branch and close the bead.
+    """Open an owner-review pull request to the selected target and close the bead.
 
     The fleet's part ends with the proposal: the owner reviews and merges it
     (the merge gate never does), and "Closes #N" closes the issue when it
@@ -8630,10 +8783,10 @@ def propose_to_owner(bead, metadata, branch, commit, token, container):
     """
     repo = metadata["repo"]
     pull = next((pull for pull in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []
-                 if (pull.get("head") or {}).get("ref") == branch), None)
+                 if (pull.get("head") or {}).get("ref") == branch and matches_ticket_pull(pull, metadata)), None)
     if pull is None:
-        default = gitea(f"/repos/{repo}", token)["default_branch"]
-        payload = maintenance_scenario.pull_request_payload(metadata, branch, default)
+        base = ticket_base(metadata) or gitea(f"/repos/{repo}", token)["default_branch"]
+        payload = maintenance_scenario.pull_request_payload(metadata, branch, base)
         if metadata.get("review_section"):
             payload["body"] += "\n\n" + metadata["review_section"]
         if metadata.get("review_risk"):
@@ -8664,7 +8817,8 @@ def propose_to_owner(bead, metadata, branch, commit, token, container):
     print(f"  {work_name(metadata)}: proposed {commit[:12]} to the owner as "
           f"#{pull.get('number')} (live check {status})")
     if container:
-        note_view_result(container, "Proposed to the owner on the default branch.")
+        target = ticket_base(metadata) or "the default branch"
+        note_view_result(container, f"Proposed to the owner on {target}.")
 
 
 def finalize_conflict_candidate(bead, token):
@@ -8794,6 +8948,9 @@ def _finalize_conflict_candidate(bead, token):
                         "conflict_trusted_workspace": str(trusted)}
         commit = metadata["candidate_commit"]
         pr = gitea(f"/repos/{repo}/pulls/{metadata['conflict_pr']}", token)
+        if not matches_ticket_pull(pr, metadata):
+            mark_repair_stuck(bead, token, "PR target changed during conflict repair")
+            return True
         current_head = (pr.get("head") or {}).get("sha")
         current_base = (pr.get("base") or {}).get("sha")
         if current_head == commit:
@@ -10156,7 +10313,8 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         prompt += (OWNER_ANSWER_CONTINUE if ((bead or {}).get("metadata") or {}).get("resume_reason")
                    == RESUME_REASON_OWNER else USAGE_CONTINUE)
     else:
-        _, starting_sha = prepare_worker_workspace(workdir, repo, work_branch(number, bead_id), bot, token, base)
+        source = f"refs/remotes/origin/{base}" if sync.base_label(issue) else base
+        _, starting_sha = prepare_worker_workspace(workdir, repo, work_branch(number, bead_id), bot, token, source)
     # Resolve frontier to a concrete provider once: the agent configuration and
     # the proxy environment must agree on which vendor is being called.
     resolved_tier = launch_tier(bead, tier, used)
@@ -10198,6 +10356,8 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                       f"{bead.get('status')}, not in_progress")
                 continue
             metadata = bead.get("metadata") or {}
+            if not matches_ticket_pull(pr, metadata):
+                continue
             phase_name = metadata.get("phase")
             if phase_name == PHASE_HELD or hold_unknown(metadata):
                 print(f"  {work_name(metadata)}: CI red, but the bead is or may be held by its owner")
@@ -10884,7 +11044,7 @@ def prove_pending_candidate(bead, token):
             else:
                 proof = maintenance_live.prove(
                     workspace, policy, record["base"],
-                    scope_base=f"origin/{settings['integration_branch']}",
+                    scope_base=ticket_scope_base(metadata, settings),
                     required=bool(record.get("required")),
                     base_image_of=record.get("base_image_of") or "")
     else:
@@ -11166,9 +11326,7 @@ def _main():
         phase("integration-merge")
         for repo in healthy_enrolled:
             try:
-                settings = integration_settings(repo, token)
-                ensure_integration_branch(repo, settings["integration_branch"], token)
-                merge_ready_pulls(repo, settings["integration_branch"], bot, token)
+                merge_enrolled_pulls(repo, bot, token)
             except Exception as exc:  # noqa: BLE001 - one repo must not stop the scan
                 print(f"  {repo}: integration phase failed ({exc})", file=sys.stderr)
 
