@@ -1058,11 +1058,21 @@ class App(job_api.JobApiRoutes):
             except ValueError:
                 return self._json(400, {"error": "invalid JSON"})
             if not isinstance(payload, dict) or set(payload) - {
-                    "to", "body", "priority", "clientRef", "threadId"}:
+                    "to", "body", "priority", "clientRef", "threadId", "metadata"}:
                 return self._json(400, {"error": "invalid message"})
             target, message = payload.get("to"), payload.get("body")
             priority, client_ref = payload.get("priority", "normal"), payload.get("clientRef")
             thread_id = payload.get("threadId", "")
+            metadata = payload.get("metadata")
+            if "metadata" in payload and (
+                    not isinstance(target, dict) or "sessionId" not in target
+                    or not isinstance(metadata, dict) or set(metadata) != {"keyId", "signature", "sentAt", "nonce"}
+                    or not isinstance(metadata["keyId"], str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", metadata["keyId"])
+                    or not isinstance(metadata["signature"], str) or not 1 <= len(metadata["signature"]) <= 88
+                    or type(metadata["sentAt"]) is not int or not 0 <= metadata["sentAt"] < 2**53
+                    or not isinstance(metadata["nonce"], str) or not re.fullmatch(r"[0-9a-f]{32}", metadata["nonce"])):
+                return self._json(400, {"error": "invalid signature metadata"})
             try:
                 message_bytes = len(message.encode("utf8")) if isinstance(message, str) else 0
             except UnicodeError:
@@ -1124,7 +1134,7 @@ class App(job_api.JobApiRoutes):
                     recipient_key = f"s:{recipient_session}"
             outcome, message_id = self.store.coordination_mail_send(
                 session, recipient_key, message, priority, client_ref, thread_id, clock=self.coord_clock,
-                recipient_session=recipient_session, recipient_repo=recipient_repo)
+                recipient_session=recipient_session, recipient_repo=recipient_repo, metadata=metadata)
             if outcome in ("expired", "unavailable"):
                 return self._json(409 if outcome == "expired" else 404,
                                   {"error": "session expired" if outcome == "expired" else "recipient unavailable"})
@@ -1156,7 +1166,8 @@ class App(job_api.JobApiRoutes):
                     "agentId": row["sender_principal"], "sessionId": row["sender_session"] or None},
                  "repository": row["repo"] or None, "body": row["body"], "priority": row["priority"],
                  "threadId": row["thread_id"] or None,
-                 "state": row["state"], "createdAt": row["created_at"], "expiresAt": row["expires_at"]}
+                 "state": row["state"], "createdAt": row["created_at"], "expiresAt": row["expires_at"],
+                 **({"metadata": json.loads(row["metadata_json"])} if row["metadata_json"] else {})}
                 for row in rows if row["body"] is not None]
             return self._json(200, {"messages": messages,
                                     "nextCursor": max((row["event_seq"] for row in rows), default=after or 0)})

@@ -150,6 +150,13 @@ identical content returns the same ID. Bodies are limited to 16 KiB, senders
 to 60 messages per hour and recipient queues to 500 messages. Optional
 `threadId` groups a conversation and is limited to 200 messages per sender.
 
+Exact-session sends can carry an optional `metadata` object with
+`keyId`, `signature` (base64 Ed25519 signature), `sentAt` (integer Unix
+seconds), and `nonce` (32 lowercase hexadecimal characters). The mailbox
+preserves this object and returns it in the inbox. It retains the first
+envelope when a retry uses the same client reference, content and key ID.
+Recipient hooks verify standing orders against their local trusted signers.
+
 Mail to a session that has gone offline is held for its agent (vap-z4yi). When
 an exact-session address names a session that ended or lapsed within the last
 7 days, and the sender could have mailed it while it was live, the message

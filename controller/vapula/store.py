@@ -735,7 +735,7 @@ class Store(ApprovalsMixin):
             return True
 
     def coordination_mail_send(self, sender, recipient_key, body, priority, client_ref, thread_id, *,
-                               clock, recipient_session=None, recipient_repo=None):
+                               clock, recipient_session=None, recipient_repo=None, metadata=None):
         """Commit a message and its recipient event together; retrying client_ref is safe.
 
         The message keeps the sender's repository ('' for a session with none). An exact-session
@@ -755,9 +755,11 @@ class Store(ApprovalsMixin):
             if old is not None:
                 receipt = db.execute("SELECT recipient_key FROM coordination_mail_recipients WHERE message_id = ?",
                                      (old["id"],)).fetchone()
+                old_metadata = json.loads(old["metadata_json"]) if old["metadata_json"] else {}
+                # A retry can have a new signature, timestamp or nonce. Keep the original envelope.
                 if (old["repo"], old["body"], old["priority"], old["thread_id"],
-                        receipt["recipient_key"]) != (
-                        sender["repo"], body, priority, thread_id, recipient_key):
+                        receipt["recipient_key"], old_metadata.get("keyId")) != (
+                        sender["repo"], body, priority, thread_id, recipient_key, (metadata or {}).get("keyId")):
                     return "conflict", None
                 return "existing", old["id"]
             if recipient_session is not None:
@@ -778,9 +780,12 @@ class Store(ApprovalsMixin):
                 if thread_count >= 200:
                     return "quota", None
             message_id = f"cm-{secrets.token_hex(12)}"
-            db.execute("INSERT INTO coordination_mail VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            db.execute("INSERT INTO coordination_mail (id, sender_session, sender_principal, repo, body, "
+                       "priority, client_ref, thread_id, created_at, expires_at, metadata_json) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (message_id, sender["id"], sender["principal_id"], sender["repo"], body,
-                        priority, client_ref, thread_id, at, at + 30 * 86400))
+                        priority, client_ref, thread_id, at, at + 30 * 86400,
+                        json.dumps(metadata, separators=(",", ":")) if metadata is not None else ""))
             db.execute("INSERT INTO coordination_mail_recipients (message_id, recipient_key) VALUES (?, ?)",
                        (message_id, recipient_key))
             db.execute("INSERT OR IGNORE INTO coordination_mail_cursors (recipient_key) VALUES (?)",
@@ -849,7 +854,7 @@ class Store(ApprovalsMixin):
         placeholders = ",".join("?" for _ in recipient_keys)
         rows = db.execute(
             "SELECT r.event_seq, r.recipient_key, r.state, m.id, m.sender_session, "
-            "m.sender_principal, m.repo, m.body, m.priority, m.thread_id, m.created_at, m.expires_at "
+            "m.sender_principal, m.repo, m.body, m.priority, m.thread_id, m.created_at, m.expires_at, m.metadata_json "
             "FROM coordination_mail_recipients r JOIN coordination_mail m ON m.id = r.message_id "
             f"WHERE r.recipient_key IN ({placeholders}) AND (? OR m.repo = ?) AND "
             + ("r.state = 'queued' " if after is None else "r.event_seq > ? AND r.state != 'expired' ")
@@ -860,7 +865,8 @@ class Store(ApprovalsMixin):
 
     @staticmethod
     def _coordination_mail_prune(db, at):
-        db.execute("UPDATE coordination_mail SET body = NULL WHERE expires_at <= ? AND body IS NOT NULL", (at,))
+        db.execute("UPDATE coordination_mail SET body = NULL, metadata_json = '' "
+                   "WHERE expires_at <= ? AND body IS NOT NULL", (at,))
         db.execute("UPDATE coordination_mail_recipients SET state = 'expired' WHERE state = 'queued' "
                    "AND message_id IN (SELECT id FROM coordination_mail WHERE body IS NULL)")
 

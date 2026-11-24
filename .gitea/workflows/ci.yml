@@ -101,11 +101,11 @@ jobs:
           npm run build
       - name: Run the local presence hook tests
         if: steps.scope.outputs.adapters == 'true'
-        # Standard-library hooks installed outside the controller; they spawn
+        # Hooks installed outside the controller; they spawn
         # real watcher processes against a local fake coordinator.
         working-directory: adapters/coordination-bridge
         timeout-minutes: 5
-        run: python -m pytest test_hook.py test_mail_mcp.py test_mail_delivery.py test_install.py -q -p no:cacheprovider
+        run: python -m pytest test_hook.py test_mail_mcp.py test_mail_delivery.py test_mail_signing.py test_install.py -q -p no:cacheprovider
       - name: Run the OpenCode adapter tests
         if: steps.scope.outputs.adapters == 'true'
         # Node's built-in runner and node: modules only; the runner image ships Node.

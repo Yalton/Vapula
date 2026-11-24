@@ -567,10 +567,10 @@ class HookTests(unittest.TestCase):
         self.until(lambda: len([e for e in self.events if e[0] == "disconnect"]) == 2)
 
     def installed_copy(self):
-        """Copies of hook.py and bridge.py standing in for the installed code."""
+        """Copies of the hook and its imports standing in for the installed code."""
         install = self.root / "install"
         install.mkdir()
-        for name in ("hook.py", "bridge.py"):
+        for name in ("hook.py", "bridge.py", "mail_signing.py"):
             (install / name).write_text(Path(hook.__file__).with_name(name).read_text())
         return install / "hook.py", install / "bridge.py"
 
