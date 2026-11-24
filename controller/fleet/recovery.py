@@ -92,11 +92,11 @@ def _candidate_paths(source: Path):
         current = Path(root).relative_to(source)
         directories[:] = [
             name for name in directories
-            if name != ".git" and not (current == Path(".") and name in (".fleet-repos", evidence.ROOT))
+            if name != ".git" and not (current == Path(".") and name in (".fleet-repos", evidence.ROOT, ".fleet-discoveries.json"))
             and not _worker_runtime_path(current / name)
         ]
         for name in [*directories, *files]:
-            if name != ".git" and not (current == Path(".") and name in (".fleet-repos", evidence.ROOT)):
+            if name != ".git" and not (current == Path(".") and name in (".fleet-repos", evidence.ROOT, ".fleet-discoveries.json")):
                 yield current / name
 
 

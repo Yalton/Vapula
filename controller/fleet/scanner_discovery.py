@@ -180,7 +180,7 @@ def ingest_discoveries(workspace, repo, token, source=None, refuse=None, *, gite
         raise RuntimeError(f"invalid {DISCOVERIES_FILE}: expected a list")
     normalized, waits = [], []
     for row in rows:
-        if set(row) - {"title", "body", "tier", WAITS_KEY} or not isinstance(row.get("title"), str):
+        if not isinstance(row, dict) or set(row) - {"title", "body", "tier", WAITS_KEY} or not isinstance(row.get("title"), str):
             raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
         title, body = row["title"].strip(), row.get("body", "")
         tier = row.get("tier", "frontier")
