@@ -5,7 +5,7 @@ import re
 from collections import Counter
 
 from fleet import project
-from vapula import compute, jobs, track_record
+from vapula import compute, jobs, orchestrator_handoff, track_record
 from vapula.gitea import GiteaError
 from vapula.store import JobLimit
 from vapula.http_errors import BadInput
@@ -109,6 +109,16 @@ class JobApiRoutes(compute.ComputeRoutes):
         if not isinstance(ref, str) or len(ref) > jobs.CLIENT_REF_LIMIT or not ref.isprintable():
             return self._json(400, {"error": f"client_ref must be a printable string of at most "
                                              f"{jobs.CLIENT_REF_LIMIT} characters"})
+        # Validate any embedded operation-map Work Order (vap-b526.1) and bind work_id -> client_ref.
+        raw_instruction = payload.get("instruction") if isinstance(payload.get("instruction"), str) else payload.get("task")
+        try:
+            handoff_order = orchestrator_handoff.extract_work_order(raw_instruction)
+        except orchestrator_handoff.HandoffError as exc:
+            raise BadInput(exc.field, exc.message) from None
+        if handoff_order is not None:
+            if ref and ref != handoff_order["work_id"]:
+                raise BadInput("client_ref", "client_ref must match handoff work_id")
+            ref = handoff_order["work_id"]
         if ref:
             existing = self.store.job_for(client.name, ref)
             if existing is not None:  # a retried submission: the job it already made
@@ -247,8 +257,12 @@ class JobApiRoutes(compute.ComputeRoutes):
         return self._message(job_id, payload=payload)
 
     def _job_stop(self, client, job_id, payload=None, query=None):
-        if self._owned(client, job_id) is None:
+        row = self._owned(client, job_id)
+        if row is None:
             return self._json(404, {"error": "no such job"})
+        # §3 Cancel Request: cancelling a job already done/merged is a no-op and leaves it done.
+        if row.get("state") in ("merged", "done"):
+            return self._json(200, self._job(row))
         result = self._stop(job_id, payload=payload)
         return self._json(200, self._job(self.store.thread(job_id))) if result[0] == 200 else result
 
