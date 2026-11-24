@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { api, Approvals as ApprovalsData, inboxCount, InboxItem, isAnswered, isAuthLost, Thread } from "./api";
-import { Approvals } from "./Approvals";
 import { relativeTime, when } from "./time";
 
 const KIND = { direct: "Chat", team: "Team job", ticket: "Bead" } as const;
@@ -8,13 +7,13 @@ const KIND = { direct: "Chat", team: "Team job", ticket: "Bead" } as const;
 /** Every thread waiting on the owner, newest first (vap-7al4). A row opens its thread,
  * where the owner answers: a chat or team job takes it as its next turn, a bead's
  * thread keeps it on the bead for its agent's next run. */
-export function Inbox({ selected, onSelect, onCount, onAuthLost, onApprovals, refreshKey = 0 }:
+export function Inbox({ selected, onSelect, selectedRepo, onSelectRepo, onCount, onAuthLost, onApprovals, refreshKey = 0 }:
   { selected: Thread | null; onSelect: (t: Thread | null) => void; onCount?: (n: number) => void; onAuthLost: () => void;
+    selectedRepo: string | null; onSelectRepo: (repo: string) => void;
     /** Questions agent sessions queued for the owner; the app shows them beside this list. */
     onApprovals?: (approvals: ApprovalsData) => void; refreshKey?: number }) {
   const [items, setItems] = useState<InboxItem[] | null>(null);
   const [approvals, setApprovals] = useState<ApprovalsData>({ open: [], answered: [] });
-  const [version, setVersion] = useState(0);
   const [error, setError] = useState("");
   useEffect(() => {
     let active = true;
@@ -29,9 +28,15 @@ export function Inbox({ selected, onSelect, onCount, onAuthLost, onApprovals, re
     load();
     const timer = window.setInterval(load, 10000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [refreshKey, version]);
-  const waiting = approvals.open.reduce((n, b) => n + b.items.filter((i) => !isAnswered(i)).length, 0);
-  const hasApprovals = approvals.open.length + approvals.answered.length > 0;
+  }, [refreshKey]);
+  const projects = new Map<string, { count: number; newest: number }>();
+  for (const batch of approvals.open) {
+    const count = batch.items.filter((item) => !isAnswered(item)).length;
+    if (!count) continue;
+    const project = projects.get(batch.repo);
+    projects.set(batch.repo, { count: (project?.count ?? 0) + count,
+      newest: Math.max(project?.newest ?? batch.created_at, batch.created_at) });
+  }
   return <section aria-label="Inbox" className="flex h-full min-h-0 flex-col border-r border-white/8 bg-(--surface-panel)">
     <header className="border-b border-white/8 px-5 py-5">
       <h2 className="text-lg font-semibold text-white">Inbox</h2>
@@ -40,19 +45,16 @@ export function Inbox({ selected, onSelect, onCount, onAuthLost, onApprovals, re
     <div className="min-h-0 flex-1 overflow-y-auto p-2">
       {error && <p role="alert" className="px-3 py-2 text-sm text-amber-200">{error}</p>}
       {items === null && !error && <p role="status" className="px-3 py-2 text-sm text-slate-400">Loading…</p>}
-      {items?.length === 0 && !hasApprovals && <p className="px-3 py-6 text-center text-sm text-slate-400">Nothing is waiting on you.</p>}
-      {hasApprovals && <>
-        <button data-testid="inbox-approvals" onClick={() => onSelect(null)} aria-current={selected ? undefined : "page"}
-          className={`mb-1 block w-full rounded-2xl px-3 py-3 text-left transition max-sm:hidden ${selected ? "hover:bg-white/5" : "bg-violet-300/11 ring-1 ring-violet-300/15"}`}>
-          <span className="block truncate text-sm font-semibold text-slate-100">Approvals</span>
-          <span className={`block truncate text-xs ${waiting ? "text-amber-200/90" : "text-slate-400"}`}>{waiting
-            ? `${waiting} ${waiting === 1 ? "question" : "questions"} from your sessions` : "All answered"}</span>
-        </button>
-        {/* A phone has no room beside the list, so the cards sit in it. */}
-        <div className="-mx-2 mb-2 sm:hidden">
-          <Approvals data={approvals} onChanged={() => setVersion((n) => n + 1)} onAuthLost={onAuthLost} />
-        </div>
-      </>}
+      {items?.length === 0 && projects.size === 0 && <p className="px-3 py-6 text-center text-sm text-slate-400">Nothing is waiting on you.</p>}
+      {[...projects].sort((a, b) => b[1].newest - a[1].newest).map(([repo, { count }]) => {
+        const active = selectedRepo === repo;
+        return <button key={repo} data-testid={`inbox-approvals-${repo || "none"}`} onClick={() => onSelectRepo(repo)}
+          aria-current={active ? "page" : undefined}
+          className={`mb-1 block w-full rounded-2xl px-3 py-3 text-left transition ${active ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
+          <span className="block truncate text-sm font-semibold text-slate-100">{repo || "No project"}</span>
+          <span className="block truncate text-xs text-amber-200/90">{count} {count === 1 ? "question" : "questions"}</span>
+        </button>;
+      })}
       {items?.map((item) => {
         const t = item.thread;
         const active = selected?.id === t.id;

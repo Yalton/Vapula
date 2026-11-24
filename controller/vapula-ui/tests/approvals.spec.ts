@@ -40,11 +40,12 @@ async function approvals(page: import("@playwright/test").Page, batches: { id: s
   return posts;
 }
 
-async function openInbox(page: import("@playwright/test").Page) {
+async function openProject(page: import("@playwright/test").Page, repo: string) {
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.getByRole("button", { name: "Inbox", exact: true }).click();
+  await page.getByTestId(`inbox-approvals-${repo || "none"}`).click();
   return page.getByRole("main", { name: "Approvals" });
 }
 
@@ -56,11 +57,15 @@ test("the owner answers queued questions with buttons and notes in one sitting",
       item("ai-2", "ab-1", "What should the boss be called?", { options: [] })] },
     { id: "ab-2", repo: "agents/Vapula", session_label: "codex-3fa2", items: [item("ai-3", "ab-2", "Ship the new badge?")] },
   ]);
-  const main = await openInbox(page);
-  await expect(page.getByTestId("inbox-approvals")).toContainText("3 questions from your sessions");
-  await expect(main.getByTestId("approvals-summary")).toContainText("3 questions need an answer");
-  await expect(main.getByRole("region", { name: "yalt/Sundering" })).toContainText("combat-pass · 2 of 2 left");
-  await expect(main.getByRole("region", { name: "agents/Vapula" })).toContainText("codex-3fa2 · 1 of 1 left");
+  const main = await openProject(page, "yalt/Sundering");
+  const sundering = page.getByTestId("inbox-approvals-yalt/Sundering");
+  await expect(sundering).toContainText("2 questions");
+  const badge = page.getByTestId("inbox-count");
+  const initialCount = Number(await badge.textContent());
+  await expect(main.getByRole("heading", { level: 1 })).toHaveText("yalt/Sundering");
+  await expect(main.getByTestId("approvals-summary")).toContainText("2 questions need an answer");
+  await expect(main.getByTestId("approval-batch")).toContainText("combat-pass · 2 of 2 left");
+  await expect(main.getByRole("article", { name: "Ship the new badge?" })).toHaveCount(0);
 
   const flash = main.getByRole("article", { name: "Keep the red hit flash?" });
   await expect(flash).toContainText("Needs you hands-on");
@@ -75,25 +80,27 @@ test("the owner answers queued questions with buttons and notes in one sitting",
   await expect(flash.getByRole("button", { name: /Tone down/ })).toHaveAttribute("aria-pressed", "true");
   await expect(flash.getByRole("button", { name: /Keep/ })).toHaveAttribute("aria-pressed", "false");
   expect(posts).toEqual([{ id: "ai-1", body: { answer: "tone" } }]);
-  await expect(main.getByTestId("approvals-summary")).toContainText("2 questions need an answer");
+  await expect(main.getByTestId("approvals-summary")).toContainText("1 question needs an answer");
+  await flash.getByLabel("Note: Keep the red hit flash?").fill("half as bright");
+  await flash.getByRole("button", { name: "Save note" }).click();
+  await expect(flash.getByRole("status")).toHaveText("Saved");
+  expect(posts[1]).toEqual({ id: "ai-1", body: { note: "half as bright" } });
+  await flash.getByRole("button", { name: "Clear my answer" }).click();
+  await expect(flash.getByRole("button", { name: /Tone down/ })).toHaveAttribute("aria-pressed", "false");
+  expect(posts[2]).toEqual({ id: "ai-1", body: { answer: "" } });
 
   // A question with no options is answered by its note.
   const boss = main.getByRole("article", { name: "What should the boss be called?" });
   await expect(boss.getByRole("button", { name: "Save note" })).toBeDisabled();
   await boss.getByLabel("Note: What should the boss be called?").fill("The Sundered King");
   await boss.getByRole("button", { name: "Save note" }).click();
-  await expect(boss.getByRole("status")).toHaveText("Saved");
-  expect(posts[1]).toEqual({ id: "ai-2", body: { note: "The Sundered King" } });
-
-  // The batch is done, yet its cards stay for this visit, so a note can follow the last click.
-  await expect(main.getByRole("region", { name: "yalt/Sundering" })).toContainText("combat-pass · all answered");
-  await flash.getByLabel("Note: Keep the red hit flash?").fill("half as bright");
-  await flash.getByRole("button", { name: "Save note" }).click();
-  expect(posts[2]).toEqual({ id: "ai-1", body: { note: "half as bright" } });
-  await flash.getByRole("button", { name: "Clear my answer" }).click();
-  expect(posts[3]).toEqual({ id: "ai-1", body: { answer: "" } });
-  await expect(flash.getByRole("button", { name: /Tone down/ })).toHaveAttribute("aria-pressed", "false");
-  await expect(page.getByTestId("inbox-approvals")).toContainText("1 question from your sessions");
+  await expect(sundering).toHaveCount(0);
+  await expect(main).toHaveCount(0);
+  expect(posts[3]).toEqual({ id: "ai-2", body: { note: "The Sundered King" } });
+  await expect(badge).toHaveText(String(initialCount - 2));
+  await page.getByTestId("inbox-approvals-agents/Vapula").click();
+  await expect(main.getByRole("article", { name: "Ship the new badge?" })).toBeVisible();
+  await expect(main.getByTestId("approvals-answered")).toHaveCount(0);
 });
 
 test("answered questions fold away, reopen with Change, and lock once the agent acted", async ({ page }) => {
@@ -101,10 +108,13 @@ test("answered questions fold away, reopen with Change, and lock once the agent 
     { id: "ab-1", repo: "yalt/Sundering", session_label: "combat-pass", items: [
       item("ai-1", "ab-1", "Keep the red hit flash?", { answer: "keep", note: "yes", answered_at: 1 }),
       item("ai-2", "ab-1", "Rename the boss?", { answer: "tone", answered_at: 1, acted: "renamed it" })] },
+    { id: "ab-2", repo: "yalt/Sundering", session_label: "second-pass", items: [item("ai-3", "ab-2", "Keep the new music?")] },
+    { id: "ab-3", repo: "agents/Vapula", session_label: "badge", items: [
+      item("ai-4", "ab-3", "Ship the new badge?", { answer: "keep", answered_at: 1 })] },
   ]);
-  const main = await openInbox(page);
-  await expect(page.getByTestId("inbox-approvals")).toContainText("All answered");
-  await expect(main.getByTestId("approval-card")).toHaveCount(0);
+  const main = await openProject(page, "yalt/Sundering");
+  await expect(page.getByTestId("inbox-approvals-agents/Vapula")).toHaveCount(0);
+  await expect(main.getByTestId("approval-card")).toHaveCount(1);
   const answered = main.getByTestId("approvals-answered");
   await answered.getByText("Answered (2)").click();
   await expect(answered).toContainText("Keep the red hit flash? — Keep — yes");
@@ -120,25 +130,28 @@ test("answered questions fold away, reopen with Change, and lock once the agent 
 });
 
 test("a note being typed survives the inbox refreshing", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.clock.install();
   await approvals(page, [{ id: "ab-1", repo: "", session_label: "claude-9c1d",
     items: [item("ai-1", "ab-1", "Keep the red hit flash?")] }]);
-  const main = await openInbox(page);
-  await expect(main.getByRole("region", { name: "No project" })).toBeVisible();
+  const main = await openProject(page, "");
+  await expect(main.getByRole("heading", { name: "No project" })).toBeVisible();
   const note = main.getByLabel("Note: Keep the red hit flash?");
   await note.fill("still thinking");
   const refreshed = page.waitForResponse("**/api/inbox");
   await page.clock.fastForward(11_000);
   await refreshed;
   await expect(note).toHaveValue("still thinking");
+  await main.getByRole("button", { name: "Back to Inbox" }).click();
+  await expect(page.getByTestId("inbox-approvals-none")).toBeVisible();
 });
 
-test("a question settled elsewhere is dismissed, can be undone, and folds away as dismissed", async ({ page }) => {
+test("a dismissal can be undone, and dismissing the last question returns to the inbox", async ({ page }) => {
   const posts = await approvals(page, [
     { id: "ab-1", repo: "yalt/Sundering", session_label: "combat-pass", items: [
       item("ai-1", "ab-1", "Keep the red hit flash?"), item("ai-2", "ab-1", "Rename the boss?")] },
   ]);
-  const main = await openInbox(page);
+  const main = await openProject(page, "yalt/Sundering");
   await expect(main.getByTestId("approvals-summary")).toContainText("Questions left unanswered for a day expire");
   const flash = main.getByRole("article", { name: "Keep the red hit flash?" });
   await flash.getByRole("button", { name: "Dismiss", exact: true }).click();
@@ -156,10 +169,7 @@ test("a question settled elsewhere is dismissed, can be undone, and folds away a
   await flash.getByRole("button", { name: "Clear my answer" }).click();
   await flash.getByRole("button", { name: "Dismiss", exact: true }).click();
   await main.getByRole("article", { name: "Rename the boss?" }).getByRole("button", { name: "Dismiss", exact: true }).click();
-  await page.reload();
-  await page.getByRole("button", { name: "Inbox", exact: true }).click();
-  const answered = page.getByRole("main", { name: "Approvals" }).getByTestId("approvals-answered");
-  await answered.getByText("Answered (2)").click();
-  await expect(answered).toContainText("Keep the red hit flash? — dismissed");
-  await expect(answered).toContainText("Rename the boss? — dismissed");
+  await expect(main).toHaveCount(0);
+  await expect(page.getByTestId("inbox-approvals-yalt/Sundering")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Inbox" })).toBeVisible();
 });

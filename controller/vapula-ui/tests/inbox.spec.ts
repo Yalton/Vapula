@@ -1,4 +1,5 @@
 import { expect, test } from "./fixtures";
+import type { ApprovalItem, Approvals } from "../src/api";
 
 async function signIn(page: import("@playwright/test").Page) {
   await page.goto("/");
@@ -35,4 +36,32 @@ test("a bead whose agent asked the owner shows its question in the inbox", async
   await expect(first).toContainText("w-1.1 Store");
   await expect(first).toContainText("Bead · yalt/agent-integration-lab");
   await expect(first).toContainText("1. Postgres or SQLite?");
+});
+
+test("the inbox counts unanswered questions per project and lists the newest projects first", async ({ page }) => {
+  const batch = (id: string, repo: string, created_at: number, answers: string[]): Approvals["open"][number] => ({
+    id, repo, created_at, session_label: id,
+    items: answers.map((answer, index): ApprovalItem => ({
+      id: `${id}-${index}`, batch_id: id, title: "What should we do?", body: [], hands: false, options: [], images: [],
+      answer, note: "", answered_at: answer ? created_at : null, dismissed: false, acted: null,
+    })),
+  });
+  await page.route("**/api/inbox", async (route) => {
+    await route.fulfill({ json: { items: [], approvals: { open: [
+      batch("first", "yalt/Sundering", 1, ["", "keep"]),
+      batch("unassigned", "", 3, [""]),
+      batch("second", "agents/Vapula", 4, ["", ""]),
+      batch("third", "yalt/Sundering", 2, [""]),
+    ], answered: [] } } });
+  });
+
+  await signIn(page);
+  await expect(page.getByTestId("inbox-count")).toHaveText("5");
+  await page.getByRole("button", { name: "Inbox" }).click();
+  const rows = page.getByTestId(/^inbox-approvals-/);
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0)).toHaveAccessibleName("agents/Vapula 2 questions");
+  await expect(rows.nth(1)).toHaveAccessibleName("No project 1 question");
+  await expect(rows.nth(2)).toHaveAccessibleName("yalt/Sundering 2 questions");
+  await expect(page.getByRole("main", { name: "Approvals" })).toHaveCount(0);
 });
