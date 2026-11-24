@@ -585,6 +585,15 @@ class PresenceTests(unittest.TestCase):
         _, unrelated = self.register("repoless-2", token=PEER_TOKEN, repo=None)
         inbox = self.call("GET", "/api/v1/coordination/inbox", unrelated["sessionToken"])[1]["messages"]
         self.assertEqual(inbox, [])
+        # Even if a stale p:<principal>: row exists in SQLite, heartbeat summary must not count it.
+        sender_row = self.store.coordination_session_by_id(sender["sessionId"])
+        outcome, _ = self.store.coordination_mail_send(
+            sender_row, "p:peer:", "stale", "normal", "stale-ref", "", clock=self.app.coord_clock)
+        self.assertEqual(outcome, "created")
+        hb_status, hb = self.call("POST", f'/api/v1/coordination/sessions/{unrelated["sessionId"]}/heartbeat',
+                                  unrelated["sessionToken"], {"status": "idle"})
+        self.assertEqual(hb_status, 200)
+        self.assertEqual(hb["mail"]["unread"], 0)
 
     def test_mailbox_repository_switch_revocation_and_cursor_bound(self):
         self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (

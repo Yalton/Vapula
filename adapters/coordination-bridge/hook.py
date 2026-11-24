@@ -144,12 +144,13 @@ def repository(directory):
     pattern = re.compile(
         r"(?:git@" + host_re + r":|ssh://git@" + host_re +
         r"/|https?://" + host_re + r"/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?")
-    ordered = (["origin"] if "origin" in remotes else []) + sorted(k for k in remotes if k != "origin")
-    for name in ordered:
-        match = pattern.fullmatch(remotes[name])
+    if "origin" in remotes:
+        match = pattern.fullmatch(remotes["origin"])
         if match:
             return match.group(1)
-    return None
+    matches = {m.group(1) for name, url in remotes.items()
+               if name != "origin" and (m := pattern.fullmatch(url))}
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def beads_metadata(directory):

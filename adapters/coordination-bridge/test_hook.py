@@ -933,6 +933,10 @@ class ClientSettingTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "remote", "add", "gitea",
                         "git@gitea.example.net:Mirrors/Sundering.git"], check=True)
         self.assertEqual(hook.repository(str(repo)), "Mirrors/Sundering")
+        # Multiple distinct Gitea remotes with a non-Gitea origin are ambiguous -> None.
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "other-gitea",
+                        "git@gitea.example.net:Other/Sundering.git"], check=True)
+        self.assertIsNone(hook.repository(str(repo)))
 
 
 if __name__ == "__main__":

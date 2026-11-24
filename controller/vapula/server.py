@@ -1245,8 +1245,10 @@ class App(job_api.JobApiRoutes):
             if principal.allows("message"):
                 # What GET /inbox would now return, in brief: a watcher reads the inbox only when it changes.
                 current = {**session, "repo": session["repo"] if repo is None else repo}
+                mail_keys = ((f"s:{session['id']}", f"p:{principal.id}:{current['repo']}")
+                             if current["repo"] else (f"s:{session['id']}",))
                 reply["mail"] = self.store.coordination_mail_summary(
-                    (f"s:{session['id']}", f"p:{principal.id}:{current['repo']}"), current["repo"],
+                    mail_keys, current["repo"],
                     any_repo=bool(self._coord_any_repo([current])))
             return self._json(200, reply)
         match = re.fullmatch(r"/api/v1/coordination/sessions/(cs-[0-9a-f]+)", path)
