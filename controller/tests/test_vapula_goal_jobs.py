@@ -13,7 +13,6 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import recovery
-from fleet.maintenance_scenario import OWNER_MERGE_MARKER
 from test_vapula_engine_beads import BEAD_WORKER, CALC, CFG, SETTINGS, TEST_CALC, git, run_unittests
 from vapula import engine, goals
 from vapula.store import Store
@@ -215,15 +214,47 @@ class LoopTests(GoalFixture, unittest.TestCase):
         self.assertEqual((self.thread()["state"], self.thread()["pr_number"]), ("awaiting-ci", 7))
         text = repr(self.git.open_pull.call_args)
         self.assertIn("Goal met: Make a calculator", text)
-        self.assertIn(OWNER_MERGE_MARKER.replace("\n", "\\n"), text)
         self.assertIn("| 1 | `" + first["commit_sha"][:10], text)
         self.assertIn("| 2 | `" + second["commit_sha"][:10] + "` | passed", text)
-        # Green CI never merges a goal pull request: the owner keeps or drops iterations.
+        # With green CI, an approving exact-head review, and repository authority, it merges.
+        self.store.add_review(self.tid, str(second["id"]), "publication", 1, "reviewer", "model",
+                              "approve", [], scope_hash=second["commit_sha"])
         self.git.pull.return_value = {"state": "open", "merged": False, "head": {"sha": second["commit_sha"]}}
         self.git.check_state.return_value = "green"
         self.step()
-        self.assertEqual(self.thread()["state"], "awaiting-ci")
+        self.assertEqual(self.thread()["state"], "merged")
+        self.git.merge.assert_called_once_with("o/r", 7, head=second["commit_sha"])
+
+    def test_goal_pull_without_review_finishes_for_the_owner_even_with_green_ci(self):
+        self.git.settings.return_value = dict(SETTINGS, publication_review=False)
+        url = "https://g/o/r/pulls/7"
+        builder = self.iterate({"done.txt": "yes\n", "calc.py": CALC, "tests/test_calc.py": TEST_CALC},
+                               check=(True, "ok"))
+        self.git.open_pull.return_value = {"number": 7, "html_url": url}
+        self.step()
+        self.assertEqual(self.thread()["state"], "awaiting-ci", self.thread()["reason"])
+        self.git.pull.return_value = {"state": "open", "head": {"sha": builder["commit_sha"]}}
+        self.git.check_state.return_value = "green"
+        self.step()
         self.git.merge.assert_not_called()
+        self.assertEqual(self.thread()["state"], "done")
+        self.assertIn("publication review was disabled", self.thread()["reason"])
+        self.assertEqual(self.store.pulls(self.tid)[0]["state"], "open")
+
+    def test_goal_pull_cannot_merge_an_older_approved_head_after_repair(self):
+        builder = self.iterate({"done.txt": "yes\n", "calc.py": CALC, "tests/test_calc.py": TEST_CALC},
+                               check=(True, "ok"))
+        self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
+        self.step()
+        for round_, head in enumerate((self.initial, builder["commit_sha"]), 1):
+            self.store.add_review(self.tid, str(builder["id"]), "publication", round_, "reviewer", "model",
+                                  "approve", [], scope_hash=head)
+        self.git.pull.return_value = {"state": "open", "head": {"sha": self.initial}}
+        self.git.check_state.return_value = "green"
+        self.step()
+        self.git.merge.assert_not_called()
+        self.assertEqual(self.thread()["state"], "done")
+        self.assertIn("head changed after its publication review", self.thread()["reason"])
 
     def test_a_needs_owner_note_is_never_committed_by_a_goal_iteration(self):
         # Goal iterations hand nothing to the owner: the note is dropped and the iteration is judged as usual.
@@ -723,6 +754,17 @@ class ReviewBudgetTests(GoalFixture, unittest.TestCase):
         self.assertIn("Skipped for commit", body)
         self.assertIn("token budget is spent (900,000 of 1,000,000", body)
         self.git.set_risk_label.assert_not_called()
+        self.assert_goal_handoff("the goal's token budget is spent")
+
+    def assert_goal_handoff(self, reason):
+        head = self.store.current_attempt(self.tid)["commit_sha"]
+        self.git.pull.return_value = {"state": "open", "head": {"sha": head}}
+        self.git.check_state.return_value = "green"
+        self.step()
+        self.git.merge.assert_not_called()
+        self.assertEqual(self.thread()["state"], "done")
+        self.assertIn(reason, self.thread()["reason"])
+        self.assertEqual(self.store.pulls(self.tid)[0]["state"], "open")
 
     def test_a_repair_the_budget_cannot_pay_for_is_skipped(self):
         self.meet(700_000)
@@ -793,6 +835,7 @@ class ReviewBudgetTests(GoalFixture, unittest.TestCase):
         self.assertIn("rename x", body)
         self.assertIn("re-review skipped", body)
         self.assertNotIn("No reviewer read this change", body)
+        self.assert_goal_handoff("head changed after its publication review")
 
     def test_local_reviewers_are_not_charged(self):
         aid = self.store.new_attempt(self.tid, self.branch, str(self.root / "r"), "local", bead_seq=1,

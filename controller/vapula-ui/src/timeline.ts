@@ -94,7 +94,7 @@ export function pieceBuilder(piece: Piece): string {
 }
 
 /** Pieces whose agents can still get a message (the server refuses merged and cancelled ones). */
-export const pieceOpen = (p: Piece) => p.state !== "merged" && p.state !== "cancelled";
+export const pieceOpen = (p: Piece) => p.state !== "done" && p.state !== "merged" && p.state !== "cancelled";
 
 /** The agent a piece's review attempt ran as: the latest one, or with *seq* the one that event came after
  * (an attempt's own events follow its event_seq). "" when none has started: the team's piece reviewer is

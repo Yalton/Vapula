@@ -28,15 +28,15 @@ from vapula import pieces as pieces_mod, store_schema, track_record
 from vapula.approvals import ApprovalsMixin
 from vapula.config import PAST_GATE, TEAM_LIMITS
 
-FINAL = {"merged", "stalled", "failed", "stopped"}
-TEAM_FINISHED = {"merged", "failed", "stopping", "stopped"}  # rejects new owner work
+FINAL = {"done", "merged", "stalled", "failed", "stopped"}
+TEAM_FINISHED = {"done", "merged", "failed", "stopping", "stopped"}  # rejects new owner work
 # A job in one of these waits on nobody but its owner, so it no longer counts against its client's limit.
 JOB_DONE = FINAL | {"needs-you"}
 # A job thread entering one of these queues a callback to its client.
-CALLBACK_EVENTS = {"merged": "job.finished", "failed": "job.finished", "stalled": "job.stalled",
+CALLBACK_EVENTS = {"done": "job.finished", "merged": "job.finished", "failed": "job.finished", "stalled": "job.stalled",
                   "stopped": "job.stalled", "needs-you": "job.stalled"}
 TEAM_STATES = {"queued", "leading", "running", "final-review", "epic-final-pending", "needs-you", "stopping", "stopped",
-               "merged", "failed"}
+               "done", "merged", "failed"}
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation",
                   "opencode_turn_id", "opencode_user_id", "opencode_started_ms", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent", "repo_shas_json",
@@ -917,7 +917,7 @@ class Store(ApprovalsMixin):
             db.execute("UPDATE meta SET v = v + 1 WHERE k = 'version'")
         db.execute("UPDATE coordination_help_reservations SET released_at = ? WHERE released_at IS NULL "
                    "AND thread_id IN (SELECT id FROM threads WHERE state IN "
-                   "('merged', 'stalled', 'failed', 'stopped', 'needs-you'))", (at,))
+                   "('merged', 'done', 'stalled', 'failed', 'stopped', 'needs-you'))", (at,))
 
     def coordination_help_reconcile(self, *, clock):
         with closing(self._connect()) as db, db:
@@ -1549,7 +1549,7 @@ class Store(ApprovalsMixin):
 
     def open_direct(self):
         return self._rows("SELECT * FROM threads WHERE kind = 'direct' AND state NOT IN"
-                          " ('merged', 'stalled', 'failed', 'stopped', 'planned') "
+                          " ('done', 'merged', 'stalled', 'failed', 'stopped', 'planned') "
                           "ORDER BY CASE WHEN state = 'queued' AND EXISTS "
                           "(SELECT 1 FROM coordination_help_reservations r WHERE r.thread_id = threads.id "
                           "AND r.released_at IS NULL) THEN 0 ELSE 1 END, created_at, rowid")
@@ -1764,7 +1764,7 @@ class Store(ApprovalsMixin):
             if state != "finished":
                 return "this ticket is still running; delete it once it finishes"
         elif kind == "team":
-            if state not in {"merged", "failed", "stopped"}:
+            if state not in {"done", "merged", "failed", "stopped"}:
                 return "stop this team job before deleting it"
             # Follow-through the controller still owes an ended job (TeamRunner.tick).
             if thread["review_pull"] == "pending":
@@ -2069,8 +2069,8 @@ class Store(ApprovalsMixin):
                           "ORDER BY updated_at DESC, rowid DESC", (self.TEAM_MIRROR_SINCE,))
 
     def ended_team_holding_work(self):
-        """Merged, failed or stalled team jobs that still have a live worker or an unfinished piece."""
-        ended, active = ("merged", "failed", "stalled"), tuple(pieces_mod.ACTIVE)
+        """Ended team jobs that still have a live worker or an unfinished piece."""
+        ended, active = ("done", "merged", "failed", "stalled"), tuple(pieces_mod.ACTIVE)
         return self._rows(f"SELECT * FROM threads t WHERE kind = 'team' AND state IN ({','.join('?' * len(ended))})"
                           " AND (EXISTS (SELECT 1 FROM attempts a WHERE a.thread_id = t.id AND a.finished_at IS NULL)"
                           f" OR EXISTS (SELECT 1 FROM pieces p WHERE p.thread_id = t.id AND p.state IN"

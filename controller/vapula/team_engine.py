@@ -17,7 +17,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from fleet import evidence, isolation, launch, project, recovery, settings as fleet_settings, try_it, usage
+from fleet import evidence, isolation, launch, merge, project, recovery, settings as fleet_settings, try_it, usage
 from fleet.opencode_config import team_mcp_url
 from vapula import capacity as capacity_gate, engine as base, workflow_lifecycle
 from vapula import (lead, pieces, plan, publication_review, review, spec_uploads, team as team_rules,
@@ -217,7 +217,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             head = ((self.e.git.pull(repo, number) or {}).get("head") or {}).get("sha")
         if not head:
             return False
-        url = pull.get("html_url") or ""
+        url = pull.get("html_url") or f"{self.e.git.base}/{repo}/pulls/{number}"
         reviewed = json.loads(job.get("reviewed_shas_json") or "{}").get(repo)
         if head != reviewed:
             state, why = "red", "the integration branch moved after the final review"
@@ -235,7 +235,14 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             if pull.get("mergeable") is False:
                 state, why = "red", "it does not merge cleanly"
             else:
-                self.e.git.merge(repo, number, head=head)
+                try:
+                    self.e.git.merge(repo, number, head=head)
+                except merge.MergeDenied as exc:
+                    self._review_event(job, left_id, merge.owner_notice(url, exc))
+                    return True
+                except merge.AuthorityUnreadable as exc:
+                    self._log_once(job, f"review pull request #{number}: merge deferred ({exc})")
+                    return False
                 self._review_event(job, merged_id, f"Merged the review pull request: {repo} #{number} {url}".strip())
                 return True
         if state == "red":
@@ -1443,8 +1450,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         for p in self.store.pieces(job["id"]):
             if job["epic_mode"] and (current is None or p["epic_id"] != current["epic_id"]):
                 continue
-            if p["state"] in handlers:
-                handlers[p["state"]](job, p, team, settings_doc)
+            if p["state"] in handlers and handlers[p["state"]](job, p, team, settings_doc) is True:
+                return True  # the job settled with a pull request for the owner
         if self._parked:
             return
         rows = self.store.pieces(job["id"])
@@ -1978,6 +1985,13 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             return
         key = {"id": f"{job['id']}/{p['id']}"}  # Engine._unmergeable is keyed by thread id; pieces share one
         if pull.get("mergeable") is False:
+            try:
+                self.e.git.require_merge_authority(repo)
+            except merge.MergeDenied as exc:
+                return self._finish_for_owner(job, p, exc)
+            except merge.AuthorityUnreadable as exc:
+                self._log_once(job, f"piece {p['id']}: merge deferred ({exc})")
+                return
             if not self.e._conflict_confirmed(key, head):
                 return
             self.e._unmergeable.pop(key["id"], None)
@@ -1993,12 +2007,26 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         try:
             # Pinned to the head whose checks were just read: a push since then makes Gitea refuse (409).
             self.e.git.merge(repo, number, head=head)
+        except merge.MergeDenied as exc:
+            return self._finish_for_owner(job, p, exc)
+        except merge.AuthorityUnreadable as exc:
+            self._log_once(job, f"piece {p['id']}: merge deferred ({exc})")
+            return
         except Exception as exc:  # noqa: BLE001 - only a 409 is examined; anything else raises as before
             if getattr(exc, "status", None) != 409:
                 raise
             return self._merge_conflict(job, p, number, head, exc)
         self._merge_refusals.pop((job["id"], p["id"]), None)
         self._merged(job, p)
+
+    def _finish_for_owner(self, job, piece, reason):
+        repo, number = piece["repo"], piece["pr_number"]
+        url = piece["pr_url"] or f"{self.e.git.base}/{repo}/pulls/{number}"
+        notice = merge.owner_notice(url, reason)
+        self._review_event(job, f"owner-merge:{repo}:{number}", notice)
+        self.store.set_state(job["id"], "done", notice)
+        self.e._drop_wip_refs(job)
+        return True
 
     def _merge_conflict(self, job, p, number, head, exc):
         """A merge 409. Gitea 1.27 answers 409 for a moved head ("head out of date"), a base that
@@ -2149,7 +2177,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         self.store.update_piece(job["id"], pid, state="cancelled", note=why[:1000])
 
     def _wind_down(self, job, why):
-        """A finished job holds no fleet slot and leaves no pull request for the scanner to merge."""
+        """Release fleet slots and preserve published PRs when the owner takes over merging."""
         failures = []
         for attempt in self.store.live_attempts(job["id"]):
             try:
@@ -2158,9 +2186,13 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 failures.append(f"attempt {attempt['id']}: {self.e._clean(exc, 200)}")
         for p in self.store.pieces(job["id"]):
             self._forget_conflict(job, p)
+            if job["state"] == "done" and p["state"] in {"awaiting-ci", "done"}:
+                if p["state"] == "awaiting-ci":
+                    self.store.update_piece(job["id"], p["id"], state="done", note="open for the owner to merge")
+                continue
             if p["state"] != "merged":
                 self._close_open_pull(job, p, f"Vapula job {job['id']} finished without this piece.")
-            if p["state"] in pieces.ACTIVE:
+            if p["state"] in pieces.ACTIVE or (job["state"] == "done" and p["state"] == "pending"):
                 self.store.update_piece(job["id"], p["id"], state="cancelled", note=why[:1000])
         if failures:
             raise RuntimeError(f"worker stop failed: {'; '.join(failures)}")  # the sweep retries it

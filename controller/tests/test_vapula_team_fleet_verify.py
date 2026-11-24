@@ -408,7 +408,8 @@ class GiteaStatusTests(unittest.TestCase):
             self.assertTrue(self.client.has_workflows("o/r", "main", assume_on_limit=False))
 
     def test_merge_pins_the_head_commit(self):
-        with patch.object(self.client, "request") as req:
+        with patch.object(self.client, "fetch_file", return_value='{"git_authority":{"merge":"agent"}}'), \
+                patch.object(self.client, "request") as req:
             self.client.merge("o/r", 3, head="abc")
             self.client.merge("o/r", 4)
         self.assertEqual(req.call_args_list[0].args,

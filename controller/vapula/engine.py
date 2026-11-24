@@ -24,9 +24,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, broker_client, evidence, isolation, try_it, launch, project, recovery, server_beads, usage
+from fleet import bead_work, broker_client, evidence, isolation, try_it, launch, merge, project, recovery, server_beads, usage
 from fleet import settings as fleet_settings
-from fleet.maintenance_scenario import OWNER_MERGE_MARKER
 from vapula import (agents, capacity, goals, naming, plan, publication_review, review, tidy, track_record,
                     worker_events, workflow_lifecycle)
 from vapula.config import Contact
@@ -46,7 +45,7 @@ ASSUMPTION_LIMIT = 4000
 MAX_STEP_FAILURES = 5  # consecutive raising steps before a thread is given up...
 GIVE_UP_AFTER_SECONDS = 1800  # ...and only once this long has passed since the first of them
 WORKSPACE_RETENTION = timedelta(days=7)  # how long a merged or failed thread keeps its checkouts
-PRUNABLE = {"merged", "failed"}
+PRUNABLE = {"done", "merged", "failed"}
 # A project's planning chat: every turn clones afresh, so nothing in its checkouts is ever resumed.
 PROJECT_PRUNABLE = {"stopped", "stalled", "planned"}
 PRUNE_PER_PASS = 10  # threads whose checkouts one sweep removes; a backlog takes several sweeps
@@ -3118,7 +3117,6 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         summary = evidence.render(thread_repo)
         if summary:
             body += "\n\n" + summary
-        body += "\n\n" + OWNER_MERGE_MARKER  # the owner keeps or drops commits; nothing merges it for them
         _write_private(pr_body_path(thread_repo), body)
         attempt = self.store.current_attempt(tid)
         _write_private(review_input_path(thread_repo), json.dumps({
@@ -3235,26 +3233,24 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         else:
             self.store.set_state(thread["id"], "stalled", reason)
 
-    # awaiting-ci -> merged | stalled
+    # awaiting-ci -> merged | done | stalled
     def _on_awaiting_ci(self, thread):
         repo, number = thread["repo"], thread["pr_number"]
         pull = self.git.pull(repo, number)
         if pull.get("merged"):
-            # The scanner merges every green bot PR into integration and may win.
             self._merged(thread)
             return
         if pull.get("state") == "closed":
             self.store.set_state(thread["id"], "stalled", f"pull request #{number} was closed unmerged",
                                  pr_closed=True)
             return
-        state = self.git.check_state(repo, (pull.get("head") or {}).get("sha"))
+        head = (pull.get("head") or {}).get("sha")
         if thread.get("goal_json"):
-            # The owner keeps or drops iterations and merges; Vapula only reports the checks.
-            reason = {"red": "CI failed", "green": "checks passed", "none": "no CI checks yet"}.get(state, "CI running")
-            reason += f" on pull request #{number}; the owner keeps or drops commits and merges"
-            if thread["reason"] != reason:
-                self.store.set_state(thread["id"], "awaiting-ci", reason)
-            return
+            reason = self._goal_merge_block(thread, head)
+            if reason:
+                self._leave_pull_to_owner(thread, pull, reason)
+                return
+        state = self.git.check_state(repo, head)
         if state == "red":
             self.store.set_state(thread["id"], "stalled", f"CI failed on pull request #{number}")
         elif state == "none":
@@ -3263,17 +3259,53 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 self.store.set_state(thread["id"], "stalled",
                                      f"no CI checks reported on pull request #{number} after 30 minutes")
         elif state == "green":
-            if pull.get("mergeable") is False:
-                if self._conflict_confirmed(thread, (pull.get("head") or {}).get("sha")):
-                    self._unmergeable.pop(thread["id"], None)
-                    self.store.set_state(thread["id"], "stalled",
-                                         f"pull request #{number} has a merge conflict with its base")
-                else:
-                    self._wait(thread, "waiting for Gitea to confirm mergeability")
+            try:
+                if pull.get("mergeable") is False:
+                    self.git.require_merge_authority(repo)
+                    if self._conflict_confirmed(thread, head):
+                        self._unmergeable.pop(thread["id"], None)
+                        self.store.set_state(thread["id"], "stalled",
+                                             f"pull request #{number} has a merge conflict with its base")
+                    else:
+                        self._wait(thread, "waiting for Gitea to confirm mergeability")
+                    return
+                self.git.merge(repo, number, head=head)
+            except merge.MergeDenied as exc:
+                self._leave_pull_to_owner(thread, pull, exc)
+            except merge.AuthorityUnreadable as exc:
+                print(f"vapula: {thread['id']} pull request #{number}: merge deferred ({exc})", file=sys.stderr)
                 return
+            else:
+                self._merged(thread)
             self._unmergeable.pop(thread["id"], None)
-            self.git.merge(repo, number)
-            self._merged(thread)
+
+    def _goal_merge_block(self, thread, head):
+        """Require the final publication review to approve the goal's current head."""
+        builder = self.store.current_attempt(thread["id"])
+        if builder is None:
+            return "the goal's current head has no approving publication review"
+        latest = next((row for row in reversed(self.store.reviews(thread["id"]))
+                       if row["kind"] == "publication" and row["piece_id"] == str(builder["id"])), None)
+        if latest is None:
+            spent = self._goal_review_spent(thread, builder)
+            if spent:
+                return f"publication review was skipped because {spent}"
+            return "publication review was disabled for the goal"
+        if not head or latest["scope_hash"] != head or builder["commit_sha"] != head:
+            return "the goal's head changed after its publication review"
+        if latest["verdict"] != "approve":
+            return "the goal's current head has no approving publication review"
+        return ""
+
+    def _leave_pull_to_owner(self, thread, pull, reason):
+        repo, number = thread["repo"], thread["pr_number"]
+        url = pull.get("html_url") or thread["pr_url"] or f"{self.git.base}/{repo}/pulls/{number}"
+        notice = merge.owner_notice(url, reason)
+        self.store.add_events(thread["id"], [{"id": f"owner-merge:{repo}:{number}",
+                                             "timestamp": now(), "type": "fleet.say", "text": notice}],
+                              series=thread["followups"])
+        self.store.set_state(thread["id"], "done", notice, pr_url=url)
+        self._drop_wip_refs(thread)
 
     def _conflict_confirmed(self, thread, sha):
         """Gitea reports false while it is still checking: believe it only when
@@ -3306,6 +3338,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             raise PermissionError(f"this chat has finished: it was released to {thread['released_branch']}")
         if thread["kind"] == "direct" and thread.get("goal_outcome"):
             raise PermissionError("this goal job's loop has ended; submit a new goal job to continue")
+        if thread["kind"] == "direct" and thread["state"] == "done":
+            raise PermissionError("this job has finished; its pull request awaits the owner")
         text = (text or "").strip()
         if not text or len(text) > MESSAGE_LIMIT:
             raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")
@@ -3531,7 +3565,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self._launch_failures.pop(thread_id, None)
 
     def _stop_team(self, job):
-        if job["state"] in {"merged", "failed"}:
+        if job["state"] in {"done", "merged", "failed"}:
             raise ValueError("this job has already finished")
         if job["state"] == "stopped":
             return

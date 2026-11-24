@@ -10,6 +10,12 @@ LIMIT = 65536
 ITEMS, ITEM_LIMIT = 20, 1000
 RISKS = {"low", "medium", "high"}
 RISK_REASONS, RISK_REASON_LIMIT = 5, 200
+MECHANISM_CHECK = (
+    "For every configuration file, integration, or mechanism the change relies on, "
+    "find the code or configuration that actually reads or runs it. "
+    "Return \"{verdict}\" if you cannot find it or if the change ignores a mechanism named in the work order. "
+    "For deployment of other repositories, Vapula has no deploy path. Verify the Jenkins wiring."
+)
 RISK_RUBRIC = (
     "Rate the change's risk after checking what it touches. High: authentication, credentials, "
     "deployment, data migrations, concurrency, or public interfaces. Low: documentation or tests "

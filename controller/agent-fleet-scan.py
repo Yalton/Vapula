@@ -51,6 +51,7 @@ from fleet import try_it
 from fleet import ci_logs
 from vapula import capacity, publication_review, review, worker_events
 from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
+from vapula.prompts import WORK_ORDER_MECHANISM
 
 # Configuration comes from the environment when present, so tests and the host
 # systemd timer can point the same script at different services.
@@ -1171,8 +1172,7 @@ def has_open_pr(repo, number, token):
 def is_direct_pull(pull):
     """Whether Vapula owns this pull request (its ``direct/`` branch).
 
-    Such a pull request belongs to no issue or bead, whatever its body quotes:
-    the scanner merges it when green and otherwise leaves it alone.
+    Such a pull request belongs to no issue or bead, whatever its body quotes.
     """
     return ((pull.get("head") or {}).get("ref") or "").startswith("direct/")
 
@@ -2115,6 +2115,7 @@ def note_usage_wait(bead, stamp):
 
 
 ISSUE_REF = re.compile(r"#(\d+)(?!\d)")
+OWNER_MERGE_COMMENT = "<!-- fleet-owner-merge-notice -->"
 
 
 def merge_ready_pulls(repo, branch, bot, token):
@@ -2130,11 +2131,17 @@ def merge_ready_pulls(repo, branch, bot, token):
     for pull in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
         if (pull.get("user") or {}).get("login") != bot:
             continue
+        head_branch = (pull.get("head") or {}).get("ref") or ""
+        if is_direct_pull(pull) or head_branch.startswith("team/"):
+            continue  # the controller owns CI, merge, and the handoff for these jobs
         # Owner-reviewed work is merged by its owner, whatever its base: known
         # by its bead first, and by its body marker should the bead be gone.
-        owner_ref = pull_work_ref(repo, pull)
-        owner_metadata = (index.get(owner_ref) or {}).get("metadata") or {} if owner_ref else {}
-        if (owner_review(owner_metadata) or owner_metadata.get("phase") == PHASE_OWNER_REVIEW
+        issue_number = pull_issue_number(pull)
+        owner_ref = bead_pull_ref(repo, pull) or (
+            sync.external_ref(repo, issue_number) if issue_number is not None else None)
+        bead = index.get(owner_ref)
+        metadata = (bead or {}).get("metadata") or {}
+        if (owner_review(metadata) or metadata.get("phase") == PHASE_OWNER_REVIEW
                 or maintenance_scenario.OWNER_MERGE_MARKER in (pull.get("body") or "")):
             continue
         if (pull.get("base") or {}).get("ref") != branch:
@@ -2161,35 +2168,42 @@ def merge_ready_pulls(repo, branch, bot, token):
         state = merge.check_state(status.get("statuses") or [])
         if state != "green":
             print(f"  {repo}!{pull['number']}: checks {state}; not merging")
-            if is_direct_pull(pull):
-                continue  # Vapula owns its own CI wait
-            ref = pull_work_ref(repo, pull)
-            bead = index.get(ref) if ref else None
             reason = ci_wait_stuck_reason(bead, pull, state, token) if bead else None
             if reason:
                 mark_ci_wait_stuck(bead, token, reason)
             continue
-        if pull.get("mergeable") is False:
-            if is_direct_pull(pull):
-                print(f"  {repo}!{pull['number']}: conflicts with its base; not merging")
-                continue
-            ref = pull_work_ref(repo, pull)
-            bead = index.get(ref) if ref else None
-            handle_unmergeable_pull(repo, pull, bead, token)
-            continue
-        ref = pull_work_ref(repo, pull)
-        bead = index.get(ref) if ref else None
-        metadata = (bead or {}).get("metadata") or {}
         if (metadata.get("worker_evidence_required") == "yes"
                 and metadata.get("phase") != PHASE_AWAITING_CI):
             continue  # attachment is still pending; a green commit is not enough
         if (metadata.get("review_risk") and metadata.get("phase") != PHASE_AWAITING_CI):
             continue  # reviewed candidate still needs its PR risk label
+        if not bead or bead.get("status") == "closed":
+            try:
+                if upsert_marker_comment(repo, pull["number"], OWNER_MERGE_COMMENT, None, token, author=bot):
+                    continue
+            except (RuntimeError, OSError) as exc:
+                print(f"  {repo}!{pull['number']}: merge deferred ({one_line(exc, token)})")
+                continue
+        if pull.get("mergeable") is False:
+            try:
+                merge.require_authority(lambda path: fetch_file_for_preflight(repo, path, token))
+            except merge.MergeDenied as exc:
+                leave_pull_to_owner(repo, pull, bead, token, exc)
+                continue
+            except merge.AuthorityUnreadable as exc:
+                print(f"  {repo}!{pull['number']}: merge deferred ({exc})")
+                continue
+            handle_unmergeable_pull(repo, pull, bead, token)
+            continue
         if metadata.get("maintenance_issue") == "yes" and metadata.get("candidate_commit") != sha:
             if not reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 continue
         try:
+            merge.require_authority(lambda path: fetch_file_for_preflight(repo, path, token))
             gitea(f"/repos/{repo}/pulls/{pull['number']}/merge", token, "POST", merge_payload(pull, sha))
+        except merge.MergeDenied as exc:
+            leave_pull_to_owner(repo, pull, bead, token, exc)
+            continue
         except RuntimeError as exc:
             print(f"  {repo}!{pull['number']}: merge deferred ({exc})")
             continue
@@ -2197,11 +2211,48 @@ def merge_ready_pulls(repo, branch, bot, token):
         print(f"  {repo}!{pull['number']}: green, merged into {branch}")
         report_branch_left(repo, pull, token)
 
-        issue_number = pull_issue_number(pull)
         if issue_number is None and not bead_work.pull_bead_id(pull):
             continue
         complete_merged_pull(repo, pull, index, token)
     return merged
+
+
+def leave_pull_to_owner(repo, pull, bead, token, reason):
+    number = pull["number"]
+    url = pull.get("html_url") or f"{_gitea_base()}/{repo}/pulls/{number}"
+    notice = merge.owner_notice(url, reason)
+    print(f"  {repo}!{number}: {notice}")
+    if not bead or bead.get("status") == "closed":
+        # merge_ready_pulls checked the PR for the marker before calling us.
+        try:
+            gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
+                  {"body": f"{notice}\n\n{OWNER_MERGE_COMMENT}"})
+        except (RuntimeError, OSError) as exc:
+            print(f"  {repo}!{number}: owner notice deferred ({one_line(exc, token)})", file=sys.stderr)
+        return
+    set_phase(bead, PHASE_OWNER_REVIEW, publication_state=PHASE_OWNER_REVIEW,
+              owner_pull=number, owner_merge_notice=notice)
+    finish_owner_handoff(bead, token, notice)
+
+
+def finish_owner_handoff(bead, token, notice=None):
+    """Deliver a pending owner notice and close the scanner's job record."""
+    metadata = bead.get("metadata") or {}
+    notice = notice or metadata.get("owner_merge_notice")
+    try:
+        if notice:
+            source = bead_source(metadata)
+            if source:
+                server_beads.note(*source, notice)
+            else:
+                report_work(bead, notice, token)
+            beads.set_metadata(bead["id"], owner_merge_notice="")
+        beads.close(bead["id"])
+    except Exception as exc:  # the recorded handoff still blocks fleet merge and work retries
+        print(f"  {work_name(metadata)}: owner handoff bookkeeping deferred ({one_line(exc, token)})",
+              file=sys.stderr)
+        return
+    print(f"  {work_name(metadata)}: proposed to the owner; bead closed")
 
 
 def merge_payload(pull, sha):
@@ -4936,8 +4987,7 @@ def reconcile(token, deferred_repos=()):
             continue  # the live phase owns it; its worker was already stopped
         if metadata.get("phase") == PHASE_OWNER_REVIEW:
             # Proposed to the owner, but the close did not land: finish it.
-            beads.close(bead["id"])
-            print(f"  {work_name(metadata)}: proposed to the owner; bead closed")
+            finish_owner_handoff(bead, token)
             continue
         if metadata.get("phase") == PHASE_NOT_REPRODUCED:
             # settle_bug_outcome wrote the phase after every Gitea effect, but
@@ -6769,16 +6819,22 @@ def project_stall_notice(repo, number, bead, token):
                     only_existing=True)
 
 
-def upsert_marker_comment(repo, number, marker, body, token, comment_id=None):
+def upsert_marker_comment(repo, number, marker, body, token, comment_id=None, *, author=None):
     """Keep one issue comment carrying *marker* at *body*; return its id.
 
     *comment_id* is the id saved from an earlier call. Without it the issue's
     comments are searched for the marker first, so a POST whose id was never
     saved (a crash in between) is found and edited rather than duplicated.
+    A None body only looks up the marker. With *author*, match that login only.
     """
+    def matches(comment):
+        return (marker in (comment.get("body") or "")
+                and (author is None or ((comment.get("user") or {}).get("login") or "").casefold()
+                     == author.casefold()))
+
     if comment_id:
         existing = gitea(f"/repos/{repo}/issues/comments/{comment_id}", token)
-        if existing.get("body") != body:
+        if body is not None and existing.get("body") != body:
             gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH", {"body": body})
         return comment_id
     seen = set()
@@ -6786,13 +6842,15 @@ def upsert_marker_comment(repo, number, marker, body, token, comment_id=None):
         comments = gitea(f"/repos/{repo}/issues/{number}/comments?limit=50&page={page}", token) or []
         fresh = [comment for comment in comments
                  if (comment.get("id"), comment.get("body")) not in seen]
-        found = next((comment for comment in fresh if marker in (comment.get("body") or "")), None)
+        found = next((comment for comment in fresh if matches(comment)), None)
         if found:
             comment_id = found["id"]
-            if found.get("body") != body:
+            if body is not None and found.get("body") != body:
                 gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH", {"body": body})
             break
         if len(comments) < 50:
+            if body is None:
+                return None
             created = gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
                              {"body": body})
             comment_id = created["id"]
@@ -6804,11 +6862,10 @@ def upsert_marker_comment(repo, number, marker, body, token, comment_id=None):
             # bounded read for the marker, but never POST on incomplete data.
             expanded = gitea(f"/repos/{repo}/issues/{number}/comments?limit=1000&page=1",
                               token) or []
-            found = next((comment for comment in expanded
-                          if marker in (comment.get("body") or "")), None)
+            found = next((comment for comment in expanded if matches(comment)), None)
             if found:
                 comment_id = found["id"]
-                if found.get("body") != body:
+                if body is not None and found.get("body") != body:
                     gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH",
                           {"body": body})
                 break
@@ -9593,7 +9650,7 @@ the exact blocker and finish instead of consuming the iteration budget.
     This proof stays out of the code commit and appears on the pull request.
 
 Write only inside {workdir}. Do not modify anything else.
-"""
+""" + "\n" + WORK_ORDER_MECHANISM + "\n"
 
 # Bead-sourced runs may leave durable facts for the shared beads memory. The
 # controller writes them only after the change merges (vap-y6j.6).

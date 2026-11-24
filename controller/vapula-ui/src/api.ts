@@ -216,7 +216,7 @@ export type Thread = {
 export type Team = { lead: string; builders: string[]; piece_reviewer: string; final_reviewer: string; max_parallel: number };
 export type TeamAttempt = { role: "lead" | "builder" | "piece-review" | "final-review"; piece_id: string;
   agent: string; provider: string; model: string; status: string; created_at: string };
-export type PieceState = "pending" | "building" | "reviewing" | "publishing" | "awaiting-ci" | "merged" | "stuck" | "cancelled";
+export type PieceState = "pending" | "building" | "reviewing" | "publishing" | "awaiting-ci" | "done" | "merged" | "stuck" | "cancelled";
 export type Piece = {
   id: string; repo: string; title: string; description: string; acceptance: string; builder: string;
   depends_on: string[]; state: PieceState; note: string; branch: string; pr_number: number | null; pr_url: string; epic_id?: string;

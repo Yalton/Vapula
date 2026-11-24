@@ -10,6 +10,12 @@ from vapula import naming
 
 FEATURE_MAP = ".fleet/feature-map.md"
 
+WORK_ORDER_MECHANISM = (
+    "Use the mechanism the work order names. Never claim a platform or controller feature "
+    "unless the repository or Vapula implements it. Vapula has no deploy path for other "
+    "repositories. Route deployments through Jenkins."
+)
+
 
 def feature_map_instruction(workspace):
     if workspace is not None and (Path(workspace) / FEATURE_MAP).is_file():
@@ -84,6 +90,7 @@ def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=Fal
             f"- {text}" for text in follow_ups) + "\n"
     text = DIRECT_PROMPT.format(repo=repo, instruction=instruction, follow_ups=extra,
                                 verify_command=verify_command)
+    text += "\n" + WORK_ORDER_MECHANISM + "\n"
     text += feature_map_instruction(workspace)
     if new_repo:
         text = text.replace("checked out at /workspace on its own branch.",
@@ -177,6 +184,7 @@ def bead_prompt(*, repo, task_line, bead, n, total, done_titles, verify_command,
     text = BEAD_PROMPT.format(repo=repo, task_line=task_line, n=n, total=total, title=bead["title"],
                               description=bead["description"], acceptance=bead["acceptance"], done=done,
                               follow_ups=extra, verify_command=verify_command, bead_file=plan.BEAD_FILE)
+    text += "\n" + WORK_ORDER_MECHANISM + "\n"
     text += feature_map_instruction(workspace)
     if new_repo and n == 1 and not done_titles:
         text += ("\nThe repository is new. If you want a better name than " + repo + ", write `"
