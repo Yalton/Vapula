@@ -10,13 +10,19 @@ LIMIT = 65536
 ITEMS, ITEM_LIMIT = 20, 1000
 RISKS = {"low", "medium", "high"}
 RISK_REASONS, RISK_REASON_LIMIT = 5, 200
+UNVERIFIED_MECHANISM_PREFIX = "unverified mechanism:"
 MECHANISM_CHECK = (
     "For every configuration file, integration, or mechanism the change relies on, "
-    "check whether real code or configuration reads or runs it — looking across the target repository "
-    "and homelab infrastructure (homelab-ops Jenkins and stacks, such as Jenkinsfile or .deploy.json "
-    "read by Jenkins stack-deploy, and Vapula for .fleet.json), not only inside the target repository. "
-    "Return \"{verdict}\" if no real reader exists or if the change ignores a mechanism named in the work order. "
-    "For deployment of other repositories, Vapula has no deploy path; verify the Jenkins wiring."
+    "check whether code or configuration in /workspace reads or runs it. "
+    "If it is read in /workspace, judge it as part of the review (including checking any referenced "
+    "targets against deploy-hosts when deploy-hosts is visible in /workspace). "
+    "If the reader lives outside /workspace (for example Jenkins, stacks, another repository, or "
+    "deploy-hosts not visible in /workspace), do NOT return \"{verdict}\" for \"no reader found\"; "
+    "instead include a note formatted \"unverified mechanism: <name>, claimed reader <where>\" so it "
+    "becomes an owner checklist item on the pull request, and approve if there are no other blockers. "
+    "Return \"{verdict}\" if a file or mechanism has no reader in /workspace and no outside reader "
+    "claimed, if a visible target check fails, or if the change ignores a mechanism named in the work order. "
+    "For deployment of other repositories, Vapula has no deploy path. Verify the Jenkins wiring."
 )
 RISK_RUBRIC = (
     "Rate the change's risk after checking what it touches. High: authentication, credentials, "

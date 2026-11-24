@@ -316,7 +316,7 @@ def prompt(*, intent: str, summary: str, assumptions: str, verification: str,
             '{"verdict":"approve|changes","notes":["finding"],'
             '"risk":"low|medium|high","risk_reasons":["short reason"]}. '
             f"{review.RISK_RUBRIC} "
-            "Use approve with an empty notes list when there are no blockers.\n\n"
+            "Use approve with an empty notes list when there are no blockers or unverified outside mechanisms.\n\n"
             f"Verified commit: {sha}\n\nApproved task and owner steering:\n{intent[:INTENT_LIMIT]}\n\n"
             f"Builder final summary:\n{summary[:SUMMARY_LIMIT] or '(none supplied)'}\n\n"
             f"Builder assumptions:\n{assumptions[:4_000] or '(none supplied)'}\n\n"
@@ -354,7 +354,18 @@ def section(sha: str, agent: str, model: str, verdict: dict,
     if contracts:
         lines.append(_inert(contracts[:CONTRACTS_SUMMARY_LIMIT]))
     notes = verdict.get("notes") or []
-    if notes:
+    unverified = [
+        note for note in notes
+        if str(note).lstrip().lower().startswith(review.UNVERIFIED_MECHANISM_PREFIX)
+    ]
+    findings = [
+        note for note in notes
+        if not str(note).lstrip().lower().startswith(review.UNVERIFIED_MECHANISM_PREFIX)
+    ]
+    if unverified:
+        lines += ["", "Owner verification checklist:"]
+        lines += [f"- [ ] {_inert(str(note)[:1_000])}" for note in unverified[:20]]
+    if findings:
         lines += ["", "Findings:"]
-        lines += [f"- {_inert(str(note)[:1_000])}" for note in notes[:20]]
+        lines += [f"- {_inert(str(note)[:1_000])}" for note in findings[:20]]
     return "\n".join(lines)

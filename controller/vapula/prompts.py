@@ -11,10 +11,9 @@ from vapula import naming
 FEATURE_MAP = ".fleet/feature-map.md"
 
 WORK_ORDER_MECHANISM = (
-    "Use the mechanism the work order names. Never invent or claim a platform, homelab, or controller "
-    "feature unless the target repository, homelab-ops (Jenkins and stacks), or Vapula implements it. "
-    "Vapula has no deploy path for other repositories; route deployments through Jenkins "
-    "(for example a Jenkinsfile or homelab-ops stack-deploy via .deploy.json)."
+    "Use the mechanism the work order names. Never claim a platform or controller feature "
+    "unless the repository or Vapula implements it. Vapula has no deploy path for other "
+    "repositories. Route deployments through Jenkins."
 )
 
 

@@ -68,28 +68,60 @@ class PublicationReviewTests(unittest.TestCase):
         self.git.settings.return_value["publication_review"] = False
         self.assertTrue(self.eng._settings(self.store.thread(self.tid))["publication_review"])
 
-    def test_invented_deployment_fixture_is_rejected_and_homelab_mechanisms_are_named(self):
-        """vap-7pd3: invented mechanisms (e.g. fictional .vapula-deploy.json) are rejected,
-        while reviewers are told to check homelab-ops (Jenkins/stacks, including .deploy.json)
-        rather than assuming anything unread in the target repo alone is invented."""
-        (self.trusted / ".vapula-deploy.json").write_text('{"target":"llcbox"}\n')
-        (self.trusted / "README.md").write_text("The Vapula controller owns CD via .vapula-deploy.json.\n")
-        self._git("add", ".vapula-deploy.json", "README.md")
+    def test_outside_mechanism_is_flagged_as_pr_checklist_without_blocking(self):
+        """vap-7pd3: when a mechanism's reader lives outside /workspace (or deploy-hosts is not visible),
+        the reviewer flags it as 'unverified mechanism: <name>, claimed reader <where>', does not block
+        publication, and the PR body renders it as an owner checklist item."""
+        (self.trusted / ".deploy.json").write_text('{"target":"llcbox"}\n')
+        self._git("add", ".deploy.json")
         diff = self._git("diff", "--cached")
         text = publication_review.prompt(
-            intent="Set up CD via Jenkins.", summary="Added .vapula-deploy.json; the controller owns CD.",
+            intent="Set up CD via Jenkins.", summary="Added .deploy.json for Jenkins stack-deploy.",
             assumptions="", verification="true", sha=self.head,
-            changed=".vapula-deploy.json\nREADME.md", patch=diff.stdout)
-        self.assertIn("check whether real code or configuration reads or runs it", text)
-        self.assertIn("homelab-ops Jenkins and stacks", text)
-        self.assertIn(".deploy.json", text)
-        self.assertIn("not only inside the target repository", text)
-        self.assertIn('Return "changes" if no real reader exists', text)
-        self.assertIn("ignores a mechanism named in the work order", text)
-        self.assertIn("Vapula has no deploy path", text)
-        self.assertIn("via Jenkins", text)
-        self.assertIn(".vapula-deploy.json", text)
-        # End-to-end: a reviewer "changes" verdict on the invented mechanism blocks push.
+            changed=".deploy.json", patch=diff.stdout)
+        self.assertIn("outside /workspace", text)
+        self.assertIn("unverified mechanism: <name>, claimed reader <where>", text)
+        self.assertIn("deploy-hosts", text)
+        self.assertIn('do NOT return "changes" for "no reader found"', text)
+        resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
+        worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
+        checklist_note = "unverified mechanism: .deploy.json (target llcbox), claimed reader Jenkins stack-deploy"
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker), \
+                patch("fleet.recovery.push") as push:
+            self.eng.step(self.store.thread(self.tid))
+            review_attempt = next(a for a in self.store.attempts(self.tid)
+                                  if a["role"] == "publication-review")
+            (Path(review_attempt["workspace"]) / ".fleet-review.json").write_text(json.dumps({
+                "verdict": "approve",
+                "notes": [checklist_note],
+                "risk": "high",
+                "risk_reasons": ["deployment configuration"],
+            }))
+            with patch.object(self.eng, "worker_status", return_value="FINISHED"), \
+                    patch.object(self.eng, "finish_worker", side_effect=lambda t, a, s:
+                                 self.store.update_attempt(a["id"], status=s, finished_at="now")):
+                self.eng.step(self.store.thread(self.tid))
+            self.eng.step(self.store.thread(self.tid))
+            push.assert_called_once()
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertIn("Owner verification checklist:", body)
+        self.assertIn(f"- [ ] {checklist_note}", body)
+        self.assertNotIn("Findings:", body)
+
+    def test_deploy_json_with_target_missing_from_visible_deploy_hosts_is_rejected(self):
+        """vap-7pd3: when deploy-hosts is visible in /workspace and .deploy.json names an unsupported
+        target, the reviewer rejects it and publication is blocked."""
+        (self.trusted / "deploy-hosts.json").write_text('{"hosts": ["webbox", "mlbox"]}\n')
+        (self.trusted / ".deploy.json").write_text('{"target": "unknownbox"}\n')
+        self._git("add", "deploy-hosts.json", ".deploy.json")
+        diff = self._git("diff", "--cached")
+        text = publication_review.prompt(
+            intent="Set up CD via Jenkins.", summary="Added .deploy.json targeting unknownbox.",
+            assumptions="", verification="true", sha=self.head,
+            changed="deploy-hosts.json\n.deploy.json", patch=diff.stdout)
+        self.assertIn("deploy-hosts", text)
+        self.assertIn("unknownbox", text)
         resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
         worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
         with patch.object(self.eng, "_publication_engine", return_value=resolved), \
@@ -100,10 +132,9 @@ class PublicationReviewTests(unittest.TestCase):
                                   if a["role"] == "publication-review")
             (Path(review_attempt["workspace"]) / ".fleet-review.json").write_text(json.dumps({
                 "verdict": "changes",
-                "notes": [".vapula-deploy.json: no reader in target repo, homelab-ops, or Vapula; "
-                          "wire Jenkins instead."],
+                "notes": [".deploy.json: target 'unknownbox' is missing from deploy-hosts.json."],
                 "risk": "high",
-                "risk_reasons": ["invented deployment mechanism"],
+                "risk_reasons": ["unsupported deployment target"],
             }))
             with patch.object(self.eng, "worker_status", return_value="FINISHED"), \
                     patch.object(self.eng, "finish_worker", side_effect=lambda t, a, s:
@@ -112,11 +143,43 @@ class PublicationReviewTests(unittest.TestCase):
             push.assert_not_called()
             self.git.open_pull.assert_not_called()
 
-    def test_worker_prompt_names_homelab_ops_and_forbids_invented_infrastructure(self):
+    def test_invented_in_repo_mechanism_is_rejected(self):
+        """vap-7pd3: a file nothing in /workspace reads with no outside reader claimed is rejected."""
+        (self.trusted / ".auto-magic.json").write_text('{"enabled": true}\n')
+        self._git("add", ".auto-magic.json")
+        diff = self._git("diff", "--cached")
+        text = publication_review.prompt(
+            intent="Add feature flag.", summary="Added .auto-magic.json.",
+            assumptions="", verification="true", sha=self.head,
+            changed=".auto-magic.json", patch=diff.stdout)
+        self.assertIn('Return "changes" if a file or mechanism has no reader in /workspace', text)
+        self.assertIn("no outside reader claimed", text)
+        resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
+        worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker), \
+                patch("fleet.recovery.push") as push:
+            self.eng.step(self.store.thread(self.tid))
+            review_attempt = next(a for a in self.store.attempts(self.tid)
+                                  if a["role"] == "publication-review")
+            (Path(review_attempt["workspace"]) / ".fleet-review.json").write_text(json.dumps({
+                "verdict": "changes",
+                "notes": [".auto-magic.json: nothing in /workspace reads this file and no outside reader is claimed."],
+                "risk": "medium",
+                "risk_reasons": ["unreferenced configuration file"],
+            }))
+            with patch.object(self.eng, "worker_status", return_value="FINISHED"), \
+                    patch.object(self.eng, "finish_worker", side_effect=lambda t, a, s:
+                                 self.store.update_attempt(a["id"], status=s, finished_at="now")):
+                self.eng.step(self.store.thread(self.tid))
+            push.assert_not_called()
+            self.git.open_pull.assert_not_called()
+
+    def test_worker_prompt_forbids_invented_features_without_nudging_deploy_json(self):
         from vapula import prompts
-        self.assertIn("homelab-ops (Jenkins and stacks)", prompts.WORK_ORDER_MECHANISM)
-        self.assertIn(".deploy.json", prompts.WORK_ORDER_MECHANISM)
         self.assertIn("Vapula has no deploy path for other repositories", prompts.WORK_ORDER_MECHANISM)
+        self.assertNotIn(".deploy.json", prompts.WORK_ORDER_MECHANISM)
+        self.assertNotIn("homelab-ops", prompts.WORK_ORDER_MECHANISM)
 
     def test_approval_gates_push_and_records_exact_head(self):
         resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
