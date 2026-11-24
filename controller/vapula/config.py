@@ -239,6 +239,17 @@ class ComputeConfig:
 
 
 @dataclass(frozen=True)
+class OrchestratorConfig:
+    """Owner-set orchestrator governance caps (vap-b526.3).
+
+    daily_frontier_cap None (the default) means ask the owner via the Vapula Inbox before
+    every frontier job start or re-prompt; a positive integer caps combined frontier job
+    starts and re-prompts per day before asking.
+    """
+    daily_frontier_cap: int | None = None
+
+
+@dataclass(frozen=True)
 class Config:
     contacts: tuple[Contact, ...]
     repos: tuple[str, ...]
@@ -252,6 +263,7 @@ class Config:
     mcp_origins: tuple[str, ...] = ()
     coordination: CoordinationConfig = field(default_factory=CoordinationConfig)
     compute: ComputeConfig = field(default_factory=ComputeConfig)
+    orchestrator: OrchestratorConfig = field(default_factory=OrchestratorConfig)
 
     def may_run_compute(self, client):
         """Whether *client* may use the compute routes: the feature is on and it holds the scope."""
@@ -556,8 +568,24 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
         if hashlib.sha256(runner.ticket_secret.encode()).hexdigest() in tokens:
             raise ConfigError(f"compute runner {runner.name}: ticket_secret is a bearer token; "
                               f"run: python3 -m vapula.apitoken --runner {runner.name}")
+    orchestrator = _orchestrator(raw.get("orchestrator"))
     return Config(contacts, tuple(repos), stored, workers, org, clients, public_url.rstrip("/"),
-                  tuple(team.items()), tuple(origin(o) for o in origins), coordination, compute)
+                  tuple(team.items()), tuple(origin(o) for o in origins), coordination, compute,
+                  orchestrator)
+
+
+def _orchestrator(raw) -> OrchestratorConfig:
+    if raw is None:
+        return OrchestratorConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("orchestrator must be an object")
+    unknown = set(raw) - {"daily_frontier_cap"}
+    if unknown:
+        raise ConfigError(f"orchestrator: unknown key(s): {', '.join(sorted(unknown))}")
+    cap = raw.get("daily_frontier_cap")
+    if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 0):
+        raise ConfigError("orchestrator.daily_frontier_cap must be null or a non-negative integer")
+    return OrchestratorConfig(daily_frontier_cap=cap)
 
 
 def origin(url):

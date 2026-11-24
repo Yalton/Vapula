@@ -286,6 +286,20 @@ CREATE TABLE IF NOT EXISTS fleet_pulls (
   lines_changed INTEGER NOT NULL DEFAULT -1, evidence INTEGER NOT NULL DEFAULT 0,
   opened_at TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT '', closed_at TEXT NOT NULL DEFAULT '',
   merge_seconds INTEGER, recorded_at TEXT NOT NULL, PRIMARY KEY (repo, number));
+-- Orchestrator daily frontier usage budget and usage-out live sessions (vap-b526.3).
+CREATE TABLE IF NOT EXISTS orchestrator_budget_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS orchestrator_budget_events_day ON orchestrator_budget_events (day);
+CREATE TABLE IF NOT EXISTS orchestrator_session_usage (
+  session_id TEXT PRIMARY KEY,
+  reason TEXT NOT NULL DEFAULT '',
+  unavailable_until REAL NOT NULL,
+  marked_at REAL NOT NULL);
 """
 MIGRATIONS = {
     # Existing projects were started before held work was given back: none is owed now.
