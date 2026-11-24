@@ -284,6 +284,7 @@ class MergeReviewTests(TeamCase):
         self.finish_job()
         self.assertEqual(self.thread()["review_pull"], "pending")
         self.assertEqual(self.review_merges(), [])
+
         self.later(61)
         self.assertEqual(self.thread()["review_pull"], "pending")
         self.assertEqual(self.review_merges(), [])
@@ -296,6 +297,24 @@ class MergeReviewTests(TeamCase):
         self.store.set_review_pull(self.job, "pending")
         self.later(4000)
         self.assertEqual(self.review_merges(), [])
+
+    def test_merge_review_retries_authority_after_an_outage(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        self.git.check_state.return_value = "green"
+        client = gitea.Client("https://g", "token")
+        self.git.merge.side_effect = client.merge
+        config = '{"git_authority":{"merge":"agent"}}'
+        with patch.object(client, "fetch_file", side_effect=[gitea.GiteaError(503, "unavailable"), config]), \
+                patch.object(client, "request") as api:
+            self.finish_job()
+            self.assertEqual(self.thread()["review_pull"], "pending")
+            self.assertNotIn("review-pr-not-merged:o/r:41", self.ids())
+            api.assert_not_called()
+            self.later(61)
+        self.assertEqual(self.thread()["review_pull"], "done")
+        self.assertIn("review-pr-merged:o/r:41", self.ids())
+        api.assert_called_once_with("/repos/o/r/pulls/41/merge", "POST",
+                                    {"Do": "merge", "head_commit_id": self.reviewed()})
 
     def test_merge_review_leaves_a_moved_integration_branch_for_a_person(self):
         self.store._touch(self.job, "merge_review = ?", (1,))

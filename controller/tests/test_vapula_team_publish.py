@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 from fleet import launch
-from vapula.gitea import Client
+from vapula.gitea import Client, GiteaError
 from team_fixture import RealGitTeamCase, TeamCase, git, piece
 
 
@@ -68,6 +68,30 @@ class PublishTests(TeamCase):
         self.git.close_pull.assert_called_once()
         self.assertEqual(self.git.close_pull.call_args.args[:2], ("o/r", 1))
         self.assertEqual(self.store.pulls(self.job)[0]["state"], "closed")
+
+    def test_piece_retries_authority_after_an_outage(self):
+        self.approved(piece("p1"))
+        self.pull(mergeable=False)
+        self.git.check_state.return_value = "green"
+        client = Client("https://g", "token")
+        self.git.require_merge_authority.side_effect = client.require_merge_authority
+        self.git.merge.side_effect = client.merge
+        config = '{"git_authority":{"merge":"agent"}}'
+        with patch.object(client, "fetch_file", side_effect=[
+                TimeoutError("timeout"), GiteaError(503, "unavailable"), config]), \
+                patch.object(client, "request") as api:
+            self.tick()
+            self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
+            self.assertNotIn(f"{self.job}/p1", self.eng._unmergeable)
+            self.pull()
+            self.tick()
+            self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
+            self.assertFalse(self.store.has_event(self.job, "owner-merge:o/r:1"))
+            api.assert_not_called()
+            self.tick()
+        api.assert_called_once_with("/repos/o/r/pulls/1/merge", "POST",
+                                    {"Do": "merge", "head_commit_id": "h1"})
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "merged")
 
     def test_no_checks_after_the_timeout_sticks_the_piece_and_closes_its_pull_request(self):
         self.approved(piece("p1"))

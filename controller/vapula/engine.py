@@ -3245,6 +3245,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                  pr_closed=True)
             return
         head = (pull.get("head") or {}).get("sha")
+        if thread.get("goal_json"):
+            reason = self._goal_merge_block(thread, head)
+            if reason:
+                self._leave_pull_to_owner(thread, pull, reason)
+                return
         state = self.git.check_state(repo, head)
         if state == "red":
             self.store.set_state(thread["id"], "stalled", f"CI failed on pull request #{number}")
@@ -3264,24 +3269,43 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     else:
                         self._wait(thread, "waiting for Gitea to confirm mergeability")
                     return
-                if thread.get("goal_json"):
-                    verdict = next((row["verdict"] for row in reversed(self.store.reviews(thread["id"]))
-                                    if row["kind"] == "publication" and row["scope_hash"] == head), None)
-                    if verdict != "approve":
-                        self.git.require_merge_authority(repo)
-                        raise merge.MergeDenied("the goal's current head has no approving publication review")
                 self.git.merge(repo, number, head=head)
             except merge.MergeDenied as exc:
-                url = pull.get("html_url") or thread["pr_url"] or f"{self.git.base}/{repo}/pulls/{number}"
-                notice = merge.owner_notice(url, exc)
-                self.store.add_events(thread["id"], [{"id": f"owner-merge:{repo}:{number}",
-                                                     "timestamp": now(), "type": "fleet.say", "text": notice}],
-                                      series=thread["followups"])
-                self.store.set_state(thread["id"], "done", notice, pr_url=url)
-                self._drop_wip_refs(thread)
+                self._leave_pull_to_owner(thread, pull, exc)
+            except merge.AuthorityUnreadable as exc:
+                print(f"vapula: {thread['id']} pull request #{number}: merge deferred ({exc})", file=sys.stderr)
+                return
             else:
                 self._merged(thread)
             self._unmergeable.pop(thread["id"], None)
+
+    def _goal_merge_block(self, thread, head):
+        """Require the final publication review to approve the goal's current head."""
+        builder = self.store.current_attempt(thread["id"])
+        if builder is None:
+            return "the goal's current head has no approving publication review"
+        latest = next((row for row in reversed(self.store.reviews(thread["id"]))
+                       if row["kind"] == "publication" and row["piece_id"] == str(builder["id"])), None)
+        if latest is None:
+            spent = self._goal_review_spent(thread, builder)
+            if spent:
+                return f"publication review was skipped because {spent}"
+            return "publication review was disabled for the goal"
+        if not head or latest["scope_hash"] != head or builder["commit_sha"] != head:
+            return "the goal's head changed after its publication review"
+        if latest["verdict"] != "approve":
+            return "the goal's current head has no approving publication review"
+        return ""
+
+    def _leave_pull_to_owner(self, thread, pull, reason):
+        repo, number = thread["repo"], thread["pr_number"]
+        url = pull.get("html_url") or thread["pr_url"] or f"{self.git.base}/{repo}/pulls/{number}"
+        notice = merge.owner_notice(url, reason)
+        self.store.add_events(thread["id"], [{"id": f"owner-merge:{repo}:{number}",
+                                             "timestamp": now(), "type": "fleet.say", "text": notice}],
+                              series=thread["followups"])
+        self.store.set_state(thread["id"], "done", notice, pr_url=url)
+        self._drop_wip_refs(thread)
 
     def _conflict_confirmed(self, thread, sha):
         """Gitea reports false while it is still checking: believe it only when

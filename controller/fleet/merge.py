@@ -20,6 +20,10 @@ class MergeDenied(RuntimeError):
     """The pull request requires an owner merge."""
 
 
+class AuthorityUnreadable(RuntimeError):
+    """The merge decision must be retried after the policy can be read."""
+
+
 def _reject_json_constant(value):
     raise ValueError(f"{value} is not a JSON value")
 
@@ -28,8 +32,13 @@ def require_authority(read_default_file):
     """Require explicit authority from the target's current default branch."""
     try:
         raw = read_default_file(project.CONFIG_PATH)
-    except Exception as exc:  # an unavailable policy cannot authorize a merge
-        raise MergeDenied("the default branch's .fleet.json could not be read") from exc
+    except (FileNotFoundError, UnicodeDecodeError) as exc:
+        reason = "is missing" if isinstance(exc, FileNotFoundError) else "is invalid JSON"
+        raise MergeDenied(f"the default branch's .fleet.json {reason}") from exc
+    except Exception as exc:
+        if getattr(exc, "status", None) == 404 or getattr(exc, "code", None) == 404:
+            raise MergeDenied("the default branch's .fleet.json is missing") from exc
+        raise AuthorityUnreadable("the default branch's .fleet.json could not be read") from exc
     if raw is None:
         raise MergeDenied("the default branch's .fleet.json is missing")
     try:

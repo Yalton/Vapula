@@ -170,6 +170,17 @@ class ManagedHelpTests(unittest.TestCase):
         self.assertIsNotNone(self.store.coordination_help_reservation(tid)["released_at"])
         self.assertEqual(self.help("new-request")[0], 201)
 
+    def test_reconciliation_releases_reservation_for_done_job(self):
+        status, accepted = self.help("owner-handoff")
+        self.assertEqual(status, 201)
+        tid = accepted["job"]["id"]
+        # Simulate a saved terminal row whose reservation was never released.
+        self.store._touch(tid, "state = ?", ("done",))
+        self.assertIsNone(self.store.coordination_help_reservation(tid)["released_at"])
+        self.store.coordination_help_reconcile(clock=lambda: self.clock[0])
+        self.assertEqual(self.store.coordination_help_reservation(tid)["released_at"], self.clock[0])
+        self.assertEqual(self.help("new-request")[0], 201)
+
     def test_running_helper_keeps_local_slot_reserved_even_while_model_is_idle(self):
         self.cfg = replace(self.cfg, max_direct_workers=2)
         self.app.cfg = self.eng.cfg = self.cfg

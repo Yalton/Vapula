@@ -2461,6 +2461,8 @@ class ScenarioEnrollmentTests(unittest.TestCase):
             if path == "/repos/mine/watchtower/contents/.fleet.json":
                 return {"encoding": "base64",
                         "content": base64.b64encode(b'{"git_authority":{"merge":"agent"}}').decode()}
+            if path == "/repos/mine/watchtower/issues/12/comments?limit=50&page=1":
+                return []
             if "/status" in path:
                 return {"statuses": [{"status": "success"}]}
             raise AssertionError(path)

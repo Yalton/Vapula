@@ -2242,6 +2242,76 @@ class MergeReadyPullsTests(unittest.TestCase):
             self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 0)
         return calls, set_metadata, set_labels
 
+    def test_orphan_owner_notice_is_posted_once_to_the_pull(self):
+        for bead in (None, {"id": "bead-1", "status": "closed"}):
+            with self.subTest(bead=bead):
+                comments = []
+                config = None
+
+                def request(path, token, method="GET", payload=None):
+                    if path.endswith("/pulls?state=open&limit=50"):
+                        return [self._pull(number=7)]
+                    if path.endswith("/status"):
+                        return {"statuses": [{"status": "success"}]}
+                    if path.endswith("/contents/.fleet.json"):
+                        if config is None:
+                            raise scan.GiteaHTTPError("not found", 404)
+                        return config
+                    if path.startswith("/repos/o/r/issues/7/comments?"):
+                        return comments
+                    if path == "/repos/o/r/issues/7/comments" and method == "POST":
+                        comments.append({"id": 1, "body": payload["body"], "user": {"login": "openhands-bot"}})
+                        if bead is None:
+                            raise TimeoutError("lost response after posting")
+                        return comments[-1]
+                    self.fail(f"unexpected request {method} {path}")
+
+                index = {"gitea-o/r#1": bead} if bead else {}
+                with patch.object(scan, "gitea", side_effect=request), \
+                        patch.object(scan.beads, "index_by_external_ref", return_value=index):
+                    self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 0)
+                    self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 0)
+                    config = AGENT_MERGE_CONFIG
+                    self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 0)
+                self.assertEqual(len(comments), 1)
+                self.assertIn("pulls/7 is open for you to merge", comments[0]["body"])
+                self.assertIn(".fleet.json is missing", comments[0]["body"])
+
+    def test_authority_outage_keeps_scanner_candidate_for_the_next_pass(self):
+        for mergeable in (True, False):
+            with self.subTest(mergeable=mergeable):
+                pull = {**self._pull(), "mergeable": mergeable}
+                reads = iter([scan.GiteaHTTPError("unavailable", 503), AGENT_MERGE_CONFIG])
+                posts = []
+
+                def request(path, token, method="GET", payload=None):
+                    if path.endswith("/pulls?state=open&limit=50"):
+                        return [pull]
+                    if path.endswith("/status"):
+                        return {"statuses": [{"status": "success"}]}
+                    if path.endswith("/contents/.fleet.json"):
+                        result = next(reads)
+                        if isinstance(result, Exception):
+                            raise result
+                        return result
+                    if method == "POST":
+                        posts.append(path)
+                    return {}
+
+                queue = FakeQueue({"id": "bead-1", "external_ref": "gitea-o/r#1", "status": "in_progress",
+                                   "metadata": {"repo": "o/r", "issue": 1, "phase": scan.PHASE_AWAITING_CI}})
+                with ExitStack() as stack:
+                    for patcher in queue.patches():
+                        stack.enter_context(patcher)
+                    stack.enter_context(patch.object(scan, "gitea", side_effect=request))
+                    self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 0)
+                    self.assertEqual(queue.rows["bead-1"]["status"], "in_progress")
+                    self.assertEqual(queue.rows["bead-1"]["metadata"]["phase"], scan.PHASE_AWAITING_CI)
+                    self.assertEqual(posts, [])
+                    pull["mergeable"] = True
+                    self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 1)
+                self.assertEqual(posts, ["/repos/o/r/pulls/1/merge"])
+
     def test_conflicting_orphan_pull_is_closed_once_its_issue_is_closed(self):
         calls, _, set_labels = self._unmergeable({"id": "bead-1", "status": "closed"}, "closed")
         self.assertIn(("/repos/o/r/pulls/1", "PATCH", {"state": "closed"}), calls)

@@ -2115,6 +2115,7 @@ def note_usage_wait(bead, stamp):
 
 
 ISSUE_REF = re.compile(r"#(\d+)(?!\d)")
+OWNER_MERGE_COMMENT = "<!-- fleet-owner-merge-notice -->"
 
 
 def merge_ready_pulls(repo, branch, bot, token):
@@ -2176,11 +2177,21 @@ def merge_ready_pulls(repo, branch, bot, token):
             continue  # attachment is still pending; a green commit is not enough
         if (metadata.get("review_risk") and metadata.get("phase") != PHASE_AWAITING_CI):
             continue  # reviewed candidate still needs its PR risk label
+        if not bead or bead.get("status") == "closed":
+            try:
+                if upsert_marker_comment(repo, pull["number"], OWNER_MERGE_COMMENT, None, token, author=bot):
+                    continue
+            except (RuntimeError, OSError) as exc:
+                print(f"  {repo}!{pull['number']}: merge deferred ({one_line(exc, token)})")
+                continue
         if pull.get("mergeable") is False:
             try:
                 merge.require_authority(lambda path: fetch_file_for_preflight(repo, path, token))
             except merge.MergeDenied as exc:
                 leave_pull_to_owner(repo, pull, bead, token, exc)
+                continue
+            except merge.AuthorityUnreadable as exc:
+                print(f"  {repo}!{pull['number']}: merge deferred ({exc})")
                 continue
             handle_unmergeable_pull(repo, pull, bead, token)
             continue
@@ -2212,6 +2223,12 @@ def leave_pull_to_owner(repo, pull, bead, token, reason):
     notice = merge.owner_notice(url, reason)
     print(f"  {repo}!{number}: {notice}")
     if not bead or bead.get("status") == "closed":
+        # merge_ready_pulls checked the PR for the marker before calling us.
+        try:
+            gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
+                  {"body": f"{notice}\n\n{OWNER_MERGE_COMMENT}"})
+        except (RuntimeError, OSError) as exc:
+            print(f"  {repo}!{number}: owner notice deferred ({one_line(exc, token)})", file=sys.stderr)
         return
     set_phase(bead, PHASE_OWNER_REVIEW, publication_state=PHASE_OWNER_REVIEW,
               owner_pull=number, owner_merge_notice=notice)
@@ -6802,16 +6819,22 @@ def project_stall_notice(repo, number, bead, token):
                     only_existing=True)
 
 
-def upsert_marker_comment(repo, number, marker, body, token, comment_id=None):
+def upsert_marker_comment(repo, number, marker, body, token, comment_id=None, *, author=None):
     """Keep one issue comment carrying *marker* at *body*; return its id.
 
     *comment_id* is the id saved from an earlier call. Without it the issue's
     comments are searched for the marker first, so a POST whose id was never
     saved (a crash in between) is found and edited rather than duplicated.
+    A None body only looks up the marker. With *author*, match that login only.
     """
+    def matches(comment):
+        return (marker in (comment.get("body") or "")
+                and (author is None or ((comment.get("user") or {}).get("login") or "").casefold()
+                     == author.casefold()))
+
     if comment_id:
         existing = gitea(f"/repos/{repo}/issues/comments/{comment_id}", token)
-        if existing.get("body") != body:
+        if body is not None and existing.get("body") != body:
             gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH", {"body": body})
         return comment_id
     seen = set()
@@ -6819,13 +6842,15 @@ def upsert_marker_comment(repo, number, marker, body, token, comment_id=None):
         comments = gitea(f"/repos/{repo}/issues/{number}/comments?limit=50&page={page}", token) or []
         fresh = [comment for comment in comments
                  if (comment.get("id"), comment.get("body")) not in seen]
-        found = next((comment for comment in fresh if marker in (comment.get("body") or "")), None)
+        found = next((comment for comment in fresh if matches(comment)), None)
         if found:
             comment_id = found["id"]
-            if found.get("body") != body:
+            if body is not None and found.get("body") != body:
                 gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH", {"body": body})
             break
         if len(comments) < 50:
+            if body is None:
+                return None
             created = gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
                              {"body": body})
             comment_id = created["id"]
@@ -6837,11 +6862,10 @@ def upsert_marker_comment(repo, number, marker, body, token, comment_id=None):
             # bounded read for the marker, but never POST on incomplete data.
             expanded = gitea(f"/repos/{repo}/issues/{number}/comments?limit=1000&page=1",
                               token) or []
-            found = next((comment for comment in expanded
-                          if marker in (comment.get("body") or "")), None)
+            found = next((comment for comment in expanded if matches(comment)), None)
             if found:
                 comment_id = found["id"]
-                if found.get("body") != body:
+                if body is not None and found.get("body") != body:
                     gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH",
                           {"body": body})
                 break

@@ -917,7 +917,7 @@ class Store(ApprovalsMixin):
             db.execute("UPDATE meta SET v = v + 1 WHERE k = 'version'")
         db.execute("UPDATE coordination_help_reservations SET released_at = ? WHERE released_at IS NULL "
                    "AND thread_id IN (SELECT id FROM threads WHERE state IN "
-                   "('merged', 'stalled', 'failed', 'stopped', 'needs-you'))", (at,))
+                   "('merged', 'done', 'stalled', 'failed', 'stopped', 'needs-you'))", (at,))
 
     def coordination_help_reconcile(self, *, clock):
         with closing(self._connect()) as db, db:

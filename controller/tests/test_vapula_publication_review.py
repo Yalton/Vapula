@@ -410,8 +410,9 @@ class ContractReviewTests(unittest.TestCase):
     ('{"git_authority":{}}', "git_authority.merge is missing"),
     ('{}', "git_authority is missing"),
     (404, ".fleet.json is missing"),
-    (503, ".fleet.json could not be read"),
     ('{broken', ".fleet.json is invalid JSON"),
+    ('[]', ".fleet.json must be a JSON object"),
+    ('{"git_authority":{"merge":true}}', "git_authority.merge is invalid"),
 ])
 def test_direct_job_default_branch_merge_authority(tmp_path, config, reason):
     store = Store(tmp_path / "store.db")
@@ -453,3 +454,31 @@ def test_direct_job_default_branch_merge_authority(tmp_path, config, reason):
     else:
         assert job["state"] == "merged"
         assert job["pr_state"] == "merged"
+
+
+@pytest.mark.parametrize("error", [TimeoutError("timeout"), gitea.GiteaError(503, "unavailable")])
+@pytest.mark.parametrize("mergeable", [True, False])
+def test_direct_job_retries_unreadable_merge_authority(tmp_path, error, mergeable):
+    store = Store(tmp_path / "store.db")
+    tid = store.create_direct("local", "o/r", "add flag")
+    store.set_state(tid, "awaiting-ci", pr_number=4)
+    cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
+    client = gitea.Client("https://g", "token")
+    eng = engine.Engine(store, cfg, client, MagicMock(), workspace_root=tmp_path, token="token")
+    config = '{"git_authority":{"merge":"agent"}}'
+
+    with patch.object(client, "pull", side_effect=[
+            {"state": "open", "head": {"sha": "candidate"}, "mergeable": mergeable},
+            {"state": "open", "head": {"sha": "candidate"}, "mergeable": True}]), \
+            patch.object(client, "check_state", return_value="green"), \
+            patch.object(client, "fetch_file", side_effect=[error, config]), \
+            patch.object(client, "request") as api:
+        eng.step(store.thread(tid))
+        assert store.thread(tid)["state"] == "awaiting-ci"
+        assert not store.events(tid)
+        api.assert_not_called()
+        eng.step(store.thread(tid))
+
+    assert store.thread(tid)["state"] == "merged"
+    api.assert_called_once_with("/repos/o/r/pulls/4/merge", "POST",
+                                {"Do": "merge", "head_commit_id": "candidate"})

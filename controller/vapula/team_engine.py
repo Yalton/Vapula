@@ -240,6 +240,9 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 except merge.MergeDenied as exc:
                     self._review_event(job, left_id, merge.owner_notice(url, exc))
                     return True
+                except merge.AuthorityUnreadable as exc:
+                    self._log_once(job, f"review pull request #{number}: merge deferred ({exc})")
+                    return False
                 self._review_event(job, merged_id, f"Merged the review pull request: {repo} #{number} {url}".strip())
                 return True
         if state == "red":
@@ -1986,6 +1989,9 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 self.e.git.require_merge_authority(repo)
             except merge.MergeDenied as exc:
                 return self._finish_for_owner(job, p, exc)
+            except merge.AuthorityUnreadable as exc:
+                self._log_once(job, f"piece {p['id']}: merge deferred ({exc})")
+                return
             if not self.e._conflict_confirmed(key, head):
                 return
             self.e._unmergeable.pop(key["id"], None)
@@ -2003,6 +2009,9 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             self.e.git.merge(repo, number, head=head)
         except merge.MergeDenied as exc:
             return self._finish_for_owner(job, p, exc)
+        except merge.AuthorityUnreadable as exc:
+            self._log_once(job, f"piece {p['id']}: merge deferred ({exc})")
+            return
         except Exception as exc:  # noqa: BLE001 - only a 409 is examined; anything else raises as before
             if getattr(exc, "status", None) != 409:
                 raise
