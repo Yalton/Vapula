@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { MessageCircleMore, Sparkles } from "lucide-react";
 import "./shims/i18n";
-import { api, Approvals as ApprovalsData, ConnectedAgent, Contact, inboxCount as countInbox, isAuthLost, Thread } from "./api";
+import { api, Approvals as ApprovalsData, ConnectedAgent, Contact, inboxCount as countInbox, isAnswered, isAuthLost, Thread } from "./api";
 import { Approvals } from "./Approvals";
 import { Login } from "./Login";
 import { Contacts } from "./Contacts";
@@ -30,6 +30,7 @@ export function App() {
   const [inboxCount, setInboxCount] = useState(0);
   // Questions agent sessions queued for the owner (vap-zm2c), loaded by the Inbox list and shown beside it.
   const [approvals, setApprovals] = useState<ApprovalsData | null>(null);
+  const [approvalRepo, setApprovalRepo] = useState<string | null>(null);
   const [inboxVersion, setInboxVersion] = useState(0);
   const [page, setPage] = useState<"main" | "settings">(window.location.pathname === "/settings" ? "settings" : "main");
 
@@ -121,7 +122,7 @@ export function App() {
       onTeamJobs={() => { setThread(null); setPane("team"); go("main"); }} teamActive={page === "main" && pane === "team"}
       onMaintained={() => { setThread(null); setPane("maintained"); go("main"); }} maintainedActive={page === "main" && pane === "maintained"}
       onProjects={() => { setThread(null); setPane("projects"); go("main"); }} projectsActive={page === "main" && pane === "projects"}
-      onInbox={() => { setThread(null); setPane("inbox"); go("main"); }} inboxActive={page === "main" && pane === "inbox"} inboxCount={inboxCount}
+      onInbox={() => { setThread(null); setApprovalRepo(null); setPane("inbox"); go("main"); }} inboxActive={page === "main" && pane === "inbox"} inboxCount={inboxCount}
       onConnected={connectedAgents === null ? undefined : () => { setThread(null); setPane("connected"); go("main"); }}
       connectedActive={page === "main" && pane === "connected"} connectedCount={connectedAgents?.length ?? 0}
       alerts={<Alerts onOpenThread={(contactId, threadId) => { go("main"); openThread(contactId, threadId); }} onAuthLost={() => setAuthed(false)} />} />}
@@ -130,9 +131,15 @@ export function App() {
     </div> : pane === "projects" ? <Projects contacts={contacts} onAuthLost={() => setAuthed(false)}
       onOpenThread={openThread} /> : pane === "maintained" ? <MaintainedRepos onAuthLost={() => setAuthed(false)} /> : pane === "connected" ?
       <ConnectedAgents agents={connectedAgents ?? []} error={connectedError} /> : <>
-    {!focusedTeam && (pane === "inbox" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
-      <Inbox selected={thread} onSelect={setThread} onCount={setInboxCount} onAuthLost={() => setAuthed(false)}
-        onApprovals={setApprovals} refreshKey={inboxVersion} />
+    {!focusedTeam && (pane === "inbox" ? <div className={`min-h-0 ${thread || approvalRepo !== null ? "max-sm:hidden" : ""}`}>
+      <Inbox selected={thread} onSelect={(next) => { setThread(next); setApprovalRepo(null); }}
+        selectedRepo={approvalRepo} onSelectRepo={(repo) => { setThread(null); setApprovalRepo(repo); }}
+        onCount={setInboxCount} onAuthLost={() => setAuthed(false)} refreshKey={inboxVersion}
+        onApprovals={(data) => {
+          setApprovals(data);
+          setApprovalRepo((repo) => data.open.some((batch) => batch.repo === repo
+            && batch.items.some((item) => !isAnswered(item))) ? repo : null);
+        }} />
     </div> : pane === "team" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
       <TeamJobs contacts={contacts} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
     </div> : contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
@@ -145,8 +152,9 @@ export function App() {
         onBack={() => { setThread(null); if (thread.kind === "team") setPane("team"); }}
         onDeleted={() => { setThread(null); if (thread.kind === "team") setPane("team"); setListVersion((version) => version + 1); }}
         onAuthLost={() => setAuthed(false)} />
-    </div> : pane === "inbox" && approvals && approvals.open.length + approvals.answered.length > 0 ? <div className="min-h-0 min-w-0 max-sm:hidden">
-      <Approvals data={approvals} onChanged={() => setInboxVersion((version) => version + 1)} onAuthLost={() => setAuthed(false)} />
+    </div> : pane === "inbox" && approvals && approvalRepo !== null ? <div className="min-h-0 min-w-0 max-sm:col-start-2">
+      <Approvals key={approvalRepo} repo={approvalRepo} data={approvals} onBack={() => setApprovalRepo(null)}
+        onChanged={() => setInboxVersion((version) => version + 1)} onAuthLost={() => setAuthed(false)} />
     </div> : <main className="flex min-w-0 items-center justify-center bg-(--surface-main) max-sm:hidden">
       <div className="max-w-md px-8 text-center">
         <div className="mx-auto mb-7 flex h-20 w-20 items-center justify-center rounded-3xl bg-violet-400/10 text-violet-200 ring-1 ring-violet-300/15"><MessageCircleMore size={35} /></div>

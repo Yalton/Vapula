@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
+import { ArrowLeft } from "lucide-react";
 import { api, ApprovalItem, Approvals as ApprovalsData, isAnswered, isAuthLost } from "./api";
 
-type Group = { batch: string; repo: string; label: string; items: ApprovalItem[] };
+type Group = { batch: string; label: string; items: ApprovalItem[] };
 type Change = { answer?: string; note?: string; dismissed?: boolean };
 
 /** Questions agent sessions on the owner's machine queued for him (vap-zm2c), answered here in one
@@ -9,24 +10,25 @@ type Change = { answer?: string; note?: string; dismissed?: boolean };
  * already settled elsewhere, such as in the agent's chat, can be dismissed instead (vap-lb7i). A
  * question answered during this visit keeps its card, so a note can follow the click; the rest fold
  * away. */
-export function Approvals({ data, onChanged, onAuthLost }:
-  { data: ApprovalsData; onChanged: () => void; onAuthLost: () => void }) {
+export function Approvals({ data, repo, onBack, onChanged, onAuthLost }:
+  { data: ApprovalsData; repo: string; onBack: () => void; onChanged: () => void; onAuthLost: () => void }) {
   // Cards kept open although their batch is done: answered in this visit, or reopened with Change.
   const [pinned, setPinned] = useState<string[]>([]);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [zoom, setZoom] = useState<{ src: string; alt: string } | null>(null);
 
-  const groups: Group[] = data.open.map((b) => ({ batch: b.id, repo: b.repo, label: b.session_label, items: b.items }));
-  for (const item of data.answered) {
+  const open = data.open.filter((batch) => batch.repo === repo);
+  const answered = data.answered.filter((item) => item.repo === repo);
+  const groups: Group[] = open.map((b) => ({ batch: b.id, label: b.session_label, items: [...b.items] }));
+  for (const item of answered) {
     if (!pinned.includes(item.id)) continue;
     const group = groups.find((g) => g.batch === item.batch_id);
     if (group) group.items.push(item);
-    else groups.push({ batch: item.batch_id, repo: item.repo, label: item.session_label, items: [item] });
+    else groups.push({ batch: item.batch_id, label: item.session_label, items: [item] });
   }
-  const repos = [...new Set(groups.map((g) => g.repo))];
-  const folded = data.answered.filter((item) => !pinned.includes(item.id));
-  const openCount = data.open.reduce((n, b) => n + b.items.filter((i) => !isAnswered(i)).length, 0);
+  const folded = answered.filter((item) => !pinned.includes(item.id));
+  const openCount = open.reduce((n, b) => n + b.items.filter((i) => !isAnswered(i)).length, 0);
 
   const save = (item: ApprovalItem, change: Change) => {
     setBusy(item.id); setError("");
@@ -39,16 +41,19 @@ export function Approvals({ data, onChanged, onAuthLost }:
   return <main aria-label="Approvals" className="h-full min-h-0 min-w-0 overflow-y-auto bg-(--surface-main) px-4 py-6 sm:px-8">
     <div className="mx-auto flex max-w-2xl flex-col gap-5">
       <header>
-        <h1 className="text-xl font-semibold tracking-tight text-white">Approvals</h1>
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={onBack} aria-label="Back to Inbox"
+            className="hidden shrink-0 rounded-lg p-2 text-slate-400 hover:bg-white/5 max-sm:block"><ArrowLeft size={19} /></button>
+          <h1 className="min-w-0 break-words text-xl font-semibold tracking-tight text-white">{repo || "No project"}</h1>
+        </div>
         <p className="mt-1 text-sm text-slate-400" data-testid="approvals-summary">{openCount === 0
           ? "Every question is answered. The agents are told about a minute after your last change."
           : `${openCount} ${openCount === 1 ? "question needs" : "questions need"} an answer. Pick one and it is saved straight away. `
             + "Questions left unanswered for a day expire, and the agent is told."}</p>
         {error && <p role="alert" className="mt-2 rounded-lg bg-red-400/10 px-3 py-2 text-sm text-red-200">{error}</p>}
       </header>
-      {repos.map((repo) => <section key={repo} aria-label={repo || "No project"} className="flex flex-col gap-3">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">{repo || "No project"}</h2>
-        {groups.filter((g) => g.repo === repo).map((group) => {
+      <div className="flex flex-col gap-3">
+        {groups.map((group) => {
           const left = group.items.filter((i) => !isAnswered(i)).length;
           return <div key={group.batch} data-testid="approval-batch" className="flex flex-col gap-3">
             <p className="text-xs text-slate-400"><span className="font-medium text-slate-200">{group.label}</span>
@@ -56,7 +61,7 @@ export function Approvals({ data, onChanged, onAuthLost }:
             {group.items.map((item) => <Card key={item.id} item={item} busy={busy === item.id} save={save} onZoom={setZoom} />)}
           </div>;
         })}
-      </section>)}
+      </div>
       {folded.length > 0 && <details data-testid="approvals-answered" className="rounded-2xl border border-white/8 bg-white/3 px-4 py-3">
         <summary className="cursor-pointer text-sm font-semibold text-slate-200">Answered ({folded.length})</summary>
         <ul className="mt-2 divide-y divide-white/8">{folded.map((item) => {
