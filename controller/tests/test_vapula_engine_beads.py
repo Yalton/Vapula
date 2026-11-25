@@ -747,6 +747,17 @@ class BeadTests(BeadFixture, unittest.TestCase):
         self.assertEqual(git(self.repo, "show", "HEAD:.fleet-needs-owner.md"), "project notes, edited")
         self.mirror.hand_to_owner.assert_not_called()
 
+    def test_waits_for_header_is_stripped_from_needs_owner_question(self):
+        """vap-o4nl: plan beads run in series, so strip the scanner's waits_for header line."""
+        (self.repo / ".fleet-needs-owner.md").write_text(
+            "fleet-reason: waits_for vap-a1 vap-b2\n\nNeeds API schema from vap-a1 first.\n")
+        self.assertEqual(engine.read_needs_owner(self.repo, self.initial),
+                         "Needs API schema from vap-a1 first.")
+        # Header-only note still produces a readable fallback question.
+        (self.repo / ".fleet-needs-owner.md").write_text("fleet-reason: waits_for vap-a1\n")
+        self.assertEqual(engine.read_needs_owner(self.repo, self.initial), "Waiting on vap-a1.")
+        (self.repo / ".fleet-needs-owner.md").unlink()
+
     def test_no_change_without_note_fails_the_bead(self):
         self.run_bead({})
         thread = self.thread()
