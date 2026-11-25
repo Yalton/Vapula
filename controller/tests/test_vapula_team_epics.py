@@ -199,7 +199,7 @@ class EpicTests(TeamCase):
 
     def test_api_epic_only_plan_wakes_lead_to_create_parallel_pieces(self):
         settings = json.loads((self.root / "fleet.json").read_text())
-        settings["fleet"]["max_direct_workers"] = 2
+        settings["agents"][0]["max_concurrent"] = 2
         (self.root / "fleet.json").write_text(json.dumps(settings))
         app = server.App(self.cfg, self.store, self.eng, wake=MagicMock(), ui_dir=None,
                          settings_path=self.root / "fleet.json")

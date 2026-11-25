@@ -639,7 +639,6 @@ class McpTests(unittest.TestCase):
         self.app.cfg = Config(contacts, (), self.cfg.password_scrypt, 2,
                               api_clients=(client(contacts=("old", "frontier", "claude", "local")),
                                            client("other", OTHER_TOKEN, contacts=("local",))))
-        self.engine.running_count.return_value = 1
         self.engine.capacity.decide.side_effect = lambda c: (
             (c.tier, "") if c.tier == "local" else (None, "claude at 5h ~90% / 7d ~40% (gate 82%)"))
 
@@ -649,7 +648,7 @@ class McpTests(unittest.TestCase):
         self.store.set_state(working, "running")
         self.store.create_direct("local", "yalt/lab", "queued, not running")
         listed = self.tool("list_agents")["structuredContent"]
-        self.assertEqual(listed["free_workers"], 1)
+        self.assertEqual(listed["free_workers"], 4)
         self.assertEqual([a["id"] for a in listed["agents"]], ["frontier", "claude", "local"])
         by_id = {a["id"]: a for a in listed["agents"]}
         self.assertEqual(by_id["local"], {
@@ -670,14 +669,29 @@ class McpTests(unittest.TestCase):
                          (True, False, "archived"))
         self.assertIn("include_archived must be", self.refused("list_agents", include_archived="yes"))
 
-    def test_list_agents_says_when_every_worker_is_busy(self):
+    def test_job_api_availability_counts_team_and_publication_workers_by_agent(self):
         self.agents_config()
-        self.engine.running_count.return_value = 2
+        self.engine.capacity.decide.side_effect = lambda c: (c.provider or c.tier, "")
+        team = self.store.create_team("yalt/lab", "team task", SAMPLE["team"], ["yalt/lab"])
+        lead = self.store.new_attempt(team, "lead", "/lead", "local", agent="local", role="lead")
+        direct = self.store.create_direct("claude", "yalt/lab", "publishing")
+        self.store.set_state(direct, "publishing")
+        publication = self.store.new_attempt(direct, "review", "/review", "local", agent="local",
+                                             role="publication-review")
+        self.store.update_attempt(publication, container="fleet-direct-review")
+
         listed = self.tool("list_agents")["structuredContent"]
-        self.assertEqual(listed["free_workers"], 0)
-        local = next(a for a in listed["agents"] if a["id"] == "local")
-        self.assertEqual((local["available"], local["waiting"]), (False, "direct worker limit (2) reached"))
-        self.engine.capacity.decide.assert_not_called()  # no usage poll when no worker could start anyway
+        self.assertEqual(listed["free_workers"], 3)
+        by_id = {agent["id"]: agent for agent in listed["agents"]}
+        self.assertEqual((by_id["local"]["running"], by_id["local"]["available"], by_id["local"]["waiting"]),
+                         (2, False, "waiting: local has 2 jobs running (limit 2)"))
+        self.assertEqual((by_id["claude"]["running"], by_id["claude"]["available"]), (0, True))
+        self.engine.capacity.decide.assert_called_once_with(self.app.cfg.contact("claude"))
+
+        self.store.update_attempt(lead, finished_at=store_module.now())
+        local = self.tool("list_agents", token=OTHER_TOKEN)["structuredContent"]
+        self.assertEqual(local["free_workers"], 1)
+        self.assertTrue(local["agents"][0]["available"])
 
     def test_the_agents_route_refuses_a_bad_archived_flag(self):
         self.agents_config()

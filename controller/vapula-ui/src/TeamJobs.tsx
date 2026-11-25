@@ -127,7 +127,7 @@ function NewTeamJob({ contacts, onCreated, onAuthLost }:
   useEffect(() => {
     Promise.all([api.settings(), standingTeams(), teamLimits()]).then(([s, saved, known]) => {
       setSavedTeams(saved);
-      setTeam(saved.find((item) => item.id === "main")?.team ?? s.team ?? defaultTeam(contacts, s.fleet.max_direct_workers, known.builders));
+      setTeam(saved.find((item) => item.id === "main")?.team ?? s.team ?? defaultTeam(contacts, known.builders));
     })
       .catch((err) => { if (isAuthLost(err)) onAuthLost(); });
   }, []);

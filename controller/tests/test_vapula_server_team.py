@@ -288,7 +288,7 @@ class TeamApiTests(ServerCase):
         detail = self.json("GET", f"/api/threads/{thread['id']}")[1]
         self.assertEqual(detail["repos"], ["o/r", "o/kit"])
         self.assertEqual(detail["team"], SAMPLE["team"])
-        self.assertEqual(detail["team"]["max_parallel"], 2)
+        self.assertEqual(detail["team"]["max_parallel"], 3)
         self.assertEqual((detail["pieces"], detail["reviews"], detail["lead_runs"], detail["final_rounds"]),
                          ([], [], 0, 0))
 

@@ -484,9 +484,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             text = text.replace(self.token, "[redacted]")
         return text[-limit:]
 
-    def running_count(self):
-        direct = sum(1 for t in self.store.open_direct() if t["state"] in {"starting", "planning", "running"})
-        return direct + self.store.live_team_attempts() + self.store.live_publication_attempts()
+    def running_count(self, agent_id=None):
+        running = self.store.running_by_agent()
+        return sum(running.values()) if agent_id is None else running.get(agent_id, 0)
+
+    def worker_wait(self, agent_id):
+        contact = self.cfg.contact(agent_id)
+        return agents.worker_wait(contact, self.running_count(agent_id)) if contact is not None else ""
 
     def step(self, thread):
         handler = getattr(self, f"_on_{thread['state'].replace('-', '_')}", None)
@@ -633,8 +637,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 and previous["container"] in isolation.running_containers("fleet-direct-")):
             self._wait(thread, f"waiting for cleanup of {previous['container']}")
             return
-        if self.running_count() >= self.cfg.max_direct_workers:
-            self._wait(thread, f"waiting: direct worker limit ({self.cfg.max_direct_workers}) reached")
+        planning = self.beaded(thread) and thread["bead_seq"] == 0
+        if not planning and (wait := self.worker_wait(contact.id)):
+            self._wait(thread, wait)
             return
         help_reservation = self.store.coordination_help_reservation(thread["id"])
         if help_reservation and help_reservation["released_at"] is not None:
@@ -665,7 +670,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if thread.get("project_id"):
             self._start_project_plan(thread, provider)
             return
-        if self.beaded(thread) and thread["bead_seq"] == 0:
+        if planning:
             self._start_planning(thread)
             return
         self._launch(thread, provider)
@@ -1424,11 +1429,6 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         return self._head(path)
 
     def _start_planning(self, thread):
-        target = self._target(thread)
-        if target is None:
-            return
-        settings, base, branch = target
-        sha = self._ensure_thread_repo(thread, base, branch)
         quota_source = self.store.continuation_source(thread["id"], thread["followups"], 0)
         usage_resume = quota_source is not None and quota_source["status"] == "usage-wait"
         planner_contact = self._planner_contact(thread)
@@ -1458,10 +1458,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.set_state(thread["id"], "stalled", f"planner could not start: no active agent resolves "
                                                           f"for {planner}; restore one, then retry")
             return
-        wait = self.local_slot_wait(planner, resolved)
+        wait = self.worker_wait(planner_agent) or self.local_slot_wait(planner, resolved)
         if wait:
             self._wait(thread, wait)
             return
+        target = self._target(thread)
+        if target is None:
+            return
+        settings, base, branch = target
+        sha = self._ensure_thread_repo(thread, base, branch)
         workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-plan"
         if quota_source is not None:
             workdir = self.workspace_root / (f"{thread['id']}-{thread['followups'] + 1}-plan-"
@@ -2375,8 +2380,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
     def _publication_engine(self, thread, builder):
         """Recheck the selected provider and local slot; never reroute the model."""
-        if self.running_count() >= self.cfg.max_direct_workers:
-            self.store.set_state(thread["id"], "publishing", "waiting for a review worker slot")
+        agent_id = builder["agent"] or thread["contact"]
+        if wait := self.worker_wait(agent_id):
+            if thread["reason"] != wait:
+                self.store.set_state(thread["id"], "publishing", wait)
             return None
         contact = self._job_contact(thread)
         self.capacity.refresh()
@@ -2385,7 +2392,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.store.set_state(thread["id"], "publishing",
                                  f"waiting for {builder['provider']} review capacity: {reason}")
             return None
-        resolved = self.cfg.engine_for(builder["agent"] or thread["contact"], provider)
+        resolved = self.cfg.engine_for(agent_id, provider)
         if resolved is None:
             self.store.set_state(thread["id"], "stalled", "review model is no longer configured")
             return None

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -62,6 +63,30 @@ class PublicationReviewTests(unittest.TestCase):
     def _git(self, *args):
         return subprocess.run(["git", "-C", str(self.trusted), *args], check=True,
                               capture_output=True, text=True)
+
+    def test_publication_worker_capacity_uses_the_builders_agent(self):
+        self.store.update_attempt(self.aid, agent="reviewer")
+        contact = replace(self.eng.cfg.contacts[0], id="reviewer", max_concurrent=1)
+        self.eng.cfg = replace(self.eng.cfg, contacts=(*self.eng.cfg.contacts, contact))
+        other = self.store.create_direct("reviewer", "o/r", "busy reviewer")
+        self.store.set_state(other, "running")
+        self.eng.capacity.decide.return_value = ("local", "")
+        self.eng.capacity.local_wait.return_value = None
+        resolved = fleet_settings.ResolvedEngine("opencode", "local", "chosen-model", "http://local")
+        worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
+
+        with patch.object(Config, "engine_for", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker) as spawn:
+            self.eng.step(self.store.thread(self.tid))
+            spawn.assert_not_called()
+            self.assertEqual(self.store.thread(self.tid)["reason"], "waiting: reviewer has 1 job running (limit 1)")
+
+            self.store.set_state(other, "merged")
+            self.eng.step(self.store.thread(self.tid))
+            spawn.assert_called_once()
+        attempt = next(a for a in self.store.attempts(self.tid) if a["role"] == "publication-review")
+        self.assertEqual(attempt["agent"], "reviewer")
+        self.assertEqual(self.eng.running_count("reviewer"), 1)
 
     def test_created_repository_cannot_disable_publication_review(self):
         self.store.set_repo(self.tid, "o/r", created=True)

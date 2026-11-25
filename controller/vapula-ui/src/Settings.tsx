@@ -14,8 +14,8 @@ const LOCAL_PROVIDERS: string[] = ["local"];
 const isLocal = (provider: string): provider is LocalProvider => LOCAL_PROVIDERS.includes(provider);
 const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
-  "engine.fallback_model", "modes", "archived", "past_usage_gate"];
-const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.max_running_agents", "fleet.usage_threshold", "fleet.local_endpoint"];
+  "engine.fallback_model", "modes", "archived", "past_usage_gate", "max_concurrent"];
+const FLEET_FIELDS = ["fleet.max_running_agents", "fleet.usage_threshold", "fleet.local_endpoint"];
 /** fleet/settings.py DEFAULT_MAX_RUNNING_AGENTS: shown while the file does not set the limit. */
 const DEFAULT_RUNNING_AGENTS = 4;
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
@@ -309,7 +309,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const at = (name: string) => `agents.${index}.${name}`;
   const rendered = tab === "fleet" ? FLEET_FIELDS : tab === "team" ? TEAM_FIELDS : draft ? [...AGENT_FIELDS.map(at), "avatar"] : [];
   // A file from before the team has none until its first save; start from the server's default.
-  const shownTeam = team ?? defaultTeam(contacts, fleet.max_direct_workers, limits.builders);
+  const shownTeam = team ?? defaultTeam(contacts, limits.builders);
   const placed = error !== null && (rendered.includes(error.field) || (tab === "team" && error.field.startsWith("team.builders.")));
   const update = (change: Partial<AgentSettings>) => { if (draft) setDraft({ ...draft, ...change }); };
   const toggleMode = (mode: string, on: boolean) => {
@@ -436,6 +436,14 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             listing={models[draft.engine.provider as ModelProvider]}
             error={<FieldMessage error={error} field={at("engine.model")} name="model" />}
             onChange={(value) => update({ engine: { ...draft.engine, model: value } })} />}
+        <div>
+          <label htmlFor="agent-max-concurrent" className={label}>Concurrent job limit</label>
+          <input id="agent-max-concurrent" type="number" min={1} max={16} className={input}
+            value={draft.max_concurrent ?? (isLocal(draft.engine.provider) ? 2 : 3)}
+            onChange={(e) => update({ max_concurrent: Number(e.target.value) })} />
+          <p className="mt-1 text-xs text-slate-500">Includes direct jobs, team work and publication reviews and repairs.</p>
+          <FieldMessage error={error} field={at("max_concurrent")} name="max_concurrent" />
+        </div>
         {!isLocal(draft.engine.provider) && <div>
           <label className="flex items-center gap-2 text-sm text-slate-200">
             <input type="checkbox" checked={Boolean(draft.past_usage_gate)}
@@ -487,12 +495,6 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       <p className="text-xs text-slate-400">For the full key list and install steps, see <code>controller/README.md</code> in the deployment checkout. Keep secrets out of <code>install.env</code>.</p>
     </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
       <p className="text-sm text-slate-400">These values are saved in <code>fleet-settings.json</code> without a restart. Later worker launches and capacity decisions can use them in existing jobs too.</p>
-      <div>
-        <label htmlFor="fleet-workers" className={label}>Direct worker limit</label>
-        <input id="fleet-workers" type="number" min={1} max={16} className={input} value={fleet.max_direct_workers}
-          onChange={(e) => setFleet({ ...fleet, max_direct_workers: Number(e.target.value) })} />
-        <FieldMessage error={error} field="fleet.max_direct_workers" name="max_direct_workers" />
-      </div>
       <div>
         <label htmlFor="fleet-running" className={label}>Running agent limit</label>
         <input id="fleet-running" type="number" min={1} max={16} className={input}

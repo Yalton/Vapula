@@ -24,11 +24,14 @@ SAMPLE = {
                     "models": {"claude": "opus", "codex": "gpt-5.6-terra"}},
          "modes": ["direct", "tickets"], "archived": False},
     ],
-    "fleet": {"max_direct_workers": 2, "usage_threshold": 70,
+    "fleet": {"usage_threshold": 70,
               "local_endpoint": "http://172.17.0.1:8787/v1"},
 }
 
-SAMPLE["team"] = fleet_settings.default_team(SAMPLE["agents"], SAMPLE["fleet"]["max_direct_workers"])
+for agent in SAMPLE["agents"]:
+    agent["max_concurrent"] = fleet_settings.default_max_concurrent(agent["engine"]["provider"])
+
+SAMPLE["team"] = fleet_settings.default_team(SAMPLE["agents"])
 
 
 def sample():

@@ -106,7 +106,7 @@ class LiveConfigTests(LiveSettingsCase):
 
     def test_contacts_limits_and_owner_fields(self):
         self.assertEqual([c.id for c in self.cfg.contacts], ["local", "claude", "codex", "frontier"])
-        self.assertEqual(self.cfg.max_direct_workers, 2)  # the settings', not config.json's 9
+        self.assertEqual(self.cfg.contact("local").max_concurrent, 2)
         self.assertEqual(self.cfg.usage_threshold(), 70.0)
         self.assertEqual(self.cfg.repos, ("o/r",))
         self.assertTrue(config.check_password(self.cfg.password_scrypt, "pw"))
@@ -125,10 +125,10 @@ class LiveConfigTests(LiveSettingsCase):
         self.assertEqual(json.loads(fleet_settings.last_good_path(self.path).read_text()), saved)
 
     def test_a_saved_change_is_seen_on_the_next_read(self):
-        self.write(lambda raw: (raw["agents"][0].update(name="Smith"),
-                                raw["fleet"].update(max_direct_workers=5, usage_threshold=40)))
+        self.write(lambda raw: (raw["agents"][0].update(name="Smith", max_concurrent=5),
+                                raw["fleet"].update(usage_threshold=40)))
         self.assertEqual(self.cfg.contact("local").name, "Smith")
-        self.assertEqual(self.cfg.max_direct_workers, 5)
+        self.assertEqual(self.cfg.contact("local").max_concurrent, 5)
         self.assertEqual(self.cfg.usage_threshold(), 40.0)
 
     def test_archived_agents_leave_the_list_but_keep_their_contact(self):

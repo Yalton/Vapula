@@ -100,14 +100,16 @@ class FinalTests(TeamCase):
         self.tick()
         self.assertTrue(self.woke("final-review-failed: the final reviewer ended ERROR: budget exhausted"))
 
-    def test_final_review_waits_for_a_fleet_slot_and_retries(self):
+    def test_final_review_waits_for_its_agent_capacity_and_retries(self):
         self.merged_one()
         for i in range(self.workers):
-            other = self.store.create_direct("local", "o/r", f"other task {i}")
+            other = self.store.create_direct("frontier", "o/r", f"other task {i}")
             self.store.set_state(other, "running", "")
         self.lead_says({"final_review": True})
         self.assertEqual(self.thread()["state"], "epic-final-pending")
         self.assertIsNone(self.live("final-review"))
+        self.assertEqual(self.thread()["reason"],
+                         f"waiting: frontier has {self.workers} jobs running (limit {self.workers})")
         self.store.set_state(other, "merged", "")
         self.tick()
         self.assertEqual(self.thread()["state"], "final-review")
@@ -139,13 +141,17 @@ class FinalTests(TeamCase):
         self.lead_says({"add_pieces": [piece("p1")]})
         path = self.root / "fleet.json"
         raw = json.loads(path.read_text())
-        raw["fleet"]["max_direct_workers"] = 1
+        raw["agents"][-1]["max_concurrent"] = 1
+        occupied = self.store.create_direct("frontier", "o/r", "reviewer busy")
+        self.store.set_state(occupied, "running")
         path.write_text(json.dumps(raw))
         self.store.set_state(self.job, "epic-final-pending", "waiting for review")
         self.finish("builder", "p1")
         self.tick()
         self.assertIsNotNone(self.live("piece-review", "p1"))
         self.assertIsNone(self.live("final-review"))
+        self.assertEqual(self.thread()["reason"], "waiting: frontier has 1 job running (limit 1)")
+        self.store.set_state(occupied, "merged")
         self.review("p1", "approve")
         self.assertIsNotNone(self.live("final-review"))
 

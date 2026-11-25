@@ -308,6 +308,18 @@ class ReadAndSaveTests(SettingsApiCase):
         contacts = self.call("GET", "/api/contacts")[1]
         self.assertEqual(contacts[0]["name"], "Smith")
 
+    def test_agent_concurrency_limit_saves_through_the_settings_api(self):
+        raw = self.settings()
+        raw["agents"][0]["max_concurrent"] = 0
+        status, body = self.put(raw)
+        self.assertEqual((status, body["field"]), (400, "agents.0.max_concurrent"))
+
+        raw["agents"][0]["max_concurrent"] = 5
+        status, body = self.put(raw)
+        self.assertEqual((status, body["settings"]["agents"][0]["max_concurrent"]), (200, 5))
+        self.assertEqual(self.settings()["agents"][0]["max_concurrent"], 5)
+        self.assertTrue(self.wake.is_set())
+
     def test_the_usage_gate_setting_saves_and_shows_in_contacts(self):
         raw = self.settings()
         raw["agents"][1]["past_usage_gate"] = True
@@ -325,12 +337,12 @@ class ReadAndSaveTests(SettingsApiCase):
         write_settings(self.path, raw)
         document, _ = self.read()
         self.assertEqual(document["fleet"]["repo_trusted_labelers"], {"yalt/Vapula": ["ancilla"]})
-        document["fleet"]["max_direct_workers"] = 3
+        document["fleet"]["usage_threshold"] = 80
         status, body = self.put(document)
         self.assertEqual(status, 200)
         saved = json.loads(self.path.read_text())["fleet"]
-        self.assertEqual((saved["max_direct_workers"], saved["trusted_labelers"], saved["repo_trusted_labelers"]),
-                         (3, ["purple-bot"], {"yalt/Vapula": ["ancilla"]}))
+        self.assertEqual((saved["usage_threshold"], saved["trusted_labelers"], saved["repo_trusted_labelers"]),
+                         (80, ["purple-bot"], {"yalt/Vapula": ["ancilla"]}))
 
     def test_a_model_the_broker_would_refuse_saves_with_a_warning(self):
         raw = self.settings()

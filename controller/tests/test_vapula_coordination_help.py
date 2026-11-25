@@ -23,7 +23,7 @@ from settings_fixture import EngineConfig
 
 
 TOKEN = "managed-help-principal-token"
-LOCAL = Contact("local", "Local", "local", None, ("direct",))
+LOCAL = Contact("local", "Local", "local", None, ("direct",), max_concurrent=1)
 FRONTIER = Contact("claude", "Claude", "frontier", "claude", ("direct",))
 
 
@@ -105,6 +105,11 @@ class ManagedHelpTests(unittest.TestCase):
         self.assertEqual(self.help(ref), (200, {**accepted, "created": False}))
         self.assertEqual(self.help(ref, task="different")[1]["code"], "CLIENT_REF_CONFLICT")
 
+    def test_help_worker_capacity_reservations_are_per_agent(self):
+        self.assertEqual(self.help("local-first")[0], 201)
+        self.assertEqual(self.help("local-second")[1]["code"], "WORKER_LIMIT")
+        self.assertEqual(self.help("claude-first", contact="claude")[0], 201)
+
     def test_capacity_and_repository_refusals_create_no_job(self):
         self.slots[0]["is_processing"] = True
         self.assertEqual(self.help("busy")[1]["code"], "LOCAL_BUSY")
@@ -182,7 +187,7 @@ class ManagedHelpTests(unittest.TestCase):
         self.assertEqual(self.help("new-request")[0], 201)
 
     def test_running_helper_keeps_local_slot_reserved_even_while_model_is_idle(self):
-        self.cfg = replace(self.cfg, max_direct_workers=2)
+        self.cfg = replace(self.cfg, contacts=(replace(LOCAL, max_concurrent=2), FRONTIER))
         self.app.cfg = self.eng.cfg = self.cfg
         status, accepted = self.help("first")
         self.assertEqual(status, 201)

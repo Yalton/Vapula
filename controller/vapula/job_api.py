@@ -2,9 +2,9 @@
 
 import json
 import re
-from collections import Counter
 
 from fleet import project
+from vapula import agents as agent_rules
 from vapula import approvals, compute, jobs, orchestrator_handoff, track_record
 from vapula.gitea import GiteaError
 from vapula.store import JobLimit
@@ -238,34 +238,35 @@ class JobApiRoutes(compute.ComputeRoutes):
         """The agents the client may submit to, in its token's order; ?archived=true adds archived ones.
 
         available says whether a direct job given to the agent now would start rather than wait, and
-        waiting why not. It is a hint read without reserving anything: a local model's slots are
-        checked only when the job launches.
+        waiting why not. The counts are a snapshot and reserve no slots. A separate planner
+        and a local model's free slots are checked at launch.
         """
         archived = ((query or {}).get("archived") or [""])[0]
         if archived not in ("", "true", "false"):
             return self._json(400, {"error": "archived must be true or false"})
-        limit = self.cfg.max_direct_workers
-        free = limit - self.engine.running_count()
-        running = Counter(t["contact"] for t in self.store.open_direct() if t["state"] in LIVE_STATES)
+        running = self.store.running_by_agent()
+        free = 0
         agents = []
         for contact_id in client.contacts:
             c = self.cfg.contact(contact_id)
             if c is None or c.archived and archived != "true":
                 continue
+            count = running.get(c.id, 0)
             if c.archived:
                 waiting = "archived"
             elif "direct" not in c.modes:
                 waiting = "works tickets only"
-            elif free <= 0:
-                waiting = f"direct worker limit ({limit}) reached"
             else:
-                provider, reason = self.engine.capacity.decide(c)
-                waiting = "" if provider is not None else reason
+                free += max(0, agent_rules.worker_limit(c) - count)
+                waiting = agent_rules.worker_wait(c, count)
+                if not waiting:
+                    provider, reason = self.engine.capacity.decide(c)
+                    waiting = "" if provider is not None else reason
             agents.append({"id": c.id, "name": c.name, "handle": c.handle or c.id, "tier": c.tier,
                            "provider": c.provider, "engine": c.engine, "modes": list(c.modes),
-                           "archived": c.archived, "running": running[c.id], "available": not waiting,
+                           "archived": c.archived, "running": count, "available": not waiting,
                            "waiting": waiting})
-        return self._json(200, {"agents": agents, "free_workers": max(free, 0)})
+        return self._json(200, {"agents": agents, "free_workers": free})
 
     def _job_get(self, client, job_id, payload=None, query=None):
         row = self._owned(client, job_id)

@@ -52,7 +52,7 @@ class BuildTests(Planned):
         with patch.object(self.cap, "decide", return_value=(None, "claude weekly usage 85% (gate 70%)")):
             self.lead_says({"add_pieces": [piece(f"p{i}") for i in range(4)]})
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "pending")
-        self.assertIn("waiting for a free worker", self.store.piece(self.job, "p3")["note"])
+        self.assertIn("gate 70%", self.store.piece(self.job, "p3")["note"])
         self.assertEqual(self.thread()["state"], "running")
         self.assertEqual(self.thread()["reason"],
                          "waiting for builders: claude weekly usage 85% (gate 70%)")
@@ -317,7 +317,7 @@ class BuildTests(Planned):
         self.tick()
         p = self.store.piece(self.job, "p1")
         self.assertEqual(p["state"], "pending")
-        self.assertIn("waiting for a free worker", p["note"])
+        self.assertEqual(p["note"], f"waiting: local has {self.workers} jobs running (limit {self.workers})")
         for other in others:
             self.store.set_state(other, "merged", "")
         self.tick()
@@ -345,17 +345,34 @@ class BuildTests(Planned):
         self.assertEqual(self.store.attempt(first["id"])["status"], "")
         self.assertEqual(self.live("builder", "p1")["id"], first["id"])
 
-    def test_pieces_wait_for_fleet_slots(self):
+    def test_pieces_wait_for_builder_capacity(self):
         self.store.create_direct("local", "o/r", "something else")  # not running: no slot used
         raw = json.loads((self.root / "fleet.json").read_text())
-        raw["fleet"]["max_direct_workers"] = 2
+        raw["agents"][0]["max_concurrent"] = 2
         (self.root / "fleet.json").write_text(json.dumps(raw))
-        self.tick()  # the lead holds one of the two slots while it runs
+        self.tick()
         self.lead_says({"add_pieces": [piece("p1"), piece("p2"), piece("p3")]})
         states = [p["state"] for p in self.store.pieces(self.job)]
         self.assertEqual(states.count("building"), 2)
         waiting = next(p for p in self.store.pieces(self.job) if p["state"] == "pending")
-        self.assertIn("fleet limit 2", waiting["note"])
+        self.assertEqual(waiting["note"], "waiting: local has 2 jobs running (limit 2)")
+
+
+    def test_worker_capacity_skips_a_busy_builder_and_starts_the_next(self):
+        path = self.root / "fleet.json"
+        raw = json.loads(path.read_text())
+        raw["agents"][0]["max_concurrent"] = 1
+        path.write_text(json.dumps(raw))
+        occupied = self.store.create_direct("local", "o/r", "local direct job")
+        self.store.set_state(occupied, "running")
+        self.plan(piece("p1"), piece("p2", builder="codex"))
+
+        self.assertEqual(self.store.piece(self.job, "p1")["note"], "waiting: local has 1 job running (limit 1)")
+        self.assertEqual(self.live("builder", "p2")["agent"], "codex")
+        self.assertIsNone(self.live("builder", "p1"))
+        self.store.set_state(occupied, "merged")
+        self.tick()
+        self.assertEqual(self.live("builder", "p1")["agent"], "local")
 
 
 class TeamMessageTests(Planned):
@@ -600,15 +617,17 @@ class ReviewTests(Planned):
         self.assertEqual(len([r for r in self.store.reviews(self.job) if r["kind"] == "piece"]), 1)
         self.assertEqual(len(self.eng.team._attempts(self.thread(), "piece-review", "p1")), 1)
 
-    def test_reviewer_defers_when_another_job_fills_fleet(self):
+    def test_reviewer_defers_when_other_jobs_fill_its_worker_capacity(self):
         self.plan(piece("p1"))
         for i in range(self.workers):
-            other = self.store.create_direct("local", "o/r", f"other task {i}")
+            other = self.store.create_direct("claude", "o/r", f"other task {i}")
             self.store.set_state(other, "running", "")
         self.finish("builder", "p1")
         self.tick()
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
         self.assertIsNone(self.live("piece-review", "p1"))
+        self.assertEqual(self.store.piece(self.job, "p1")["note"],
+                         f"waiting: claude has {self.workers} jobs running (limit {self.workers})")
         self.store.set_state(other, "merged", "")
         self.tick()
         self.assertIsNotNone(self.live("piece-review", "p1"))
