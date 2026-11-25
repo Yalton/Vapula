@@ -204,6 +204,7 @@ class OpenCodeRuntime:
                     "FINISHED" if outcome.success else "ERROR",
                     bead_seq=session.bead_seq, series=session.series,
                     piece_id=session.piece_id, role=session.role,
+                    detail=(outcome.error or "")[:500] if not outcome.success else "",
                 )
                 break
         finally:
@@ -418,7 +419,8 @@ class OpenCodeRuntime:
             self.store.settle_opencode_attempt(attempt_id, session.thread_id, terminal,
                                                "FINISHED" if outcome.success else "ERROR",
                                                bead_seq=session.bead_seq, series=session.series,
-                                               piece_id=session.piece_id, role=session.role)
+                                               piece_id=session.piece_id, role=session.role,
+                                               detail=(outcome.error or "")[:500] if not outcome.success else "")
         finally:
             await client.aclose()
             if self.wake is not None:
