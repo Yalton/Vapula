@@ -374,6 +374,19 @@ def choose_host(hosts, free, *, cores, labels=(), pinned="", now, cpus=None, mem
                                       -free[host["name"]], host["name"]))
 
 
+class _BoundedArchive:
+    """Keep the file within its reservation, including writes when gzip closes."""
+
+    def __init__(self, file, limit):
+        self.file = file
+        self.limit = limit
+
+    def write(self, data):
+        if self.file.tell() + len(data) > self.limit:
+            raise Refused(413, "commit archive is too large")
+        return self.file.write(data)
+
+
 class Router:
     """Host registry, host choice, the queue and tickets, over the Store's compute tables.
 
@@ -393,6 +406,7 @@ class Router:
         self.ticket_lifetime = ticket.DEFAULT_LIFETIME
         self._reissued = {}     # client name -> when its recent fresh tickets were signed
         self._lock = threading.RLock()
+        self._reference_archive_reserved = 0
         self._changed = threading.Condition()
         self.pause = self._pause
 
@@ -881,17 +895,35 @@ class Router:
             raise BadInput("commit", "commit must be a full Git commit ID (40 or 64 hexadecimal characters)")
         request = {"command": body["command"], "cpus": 1, "detach": True, "workdir": parts[1]}
         approved = self.approve(client, {"request": request, "repo": repo, "wait": REFERENCE_WAIT})
-        run_id, deadline = self._enqueue(client, approved)
-        worker = threading.Thread(target=self._dispatch_reference, name=f"vapula-compute-{run_id}", daemon=True,
-                                  args=(client, run_id, deadline, repo, commit.lower(), request, gitea))
+        # Reserve before enqueueing so the caller gets an immediate refusal and no run is created.
+        with self._lock:
+            budget = self.config().compute.reference_archive_budget_bytes
+            reservation = min(MAX_ARCHIVE_BYTES, budget)
+            if self._reference_archive_reserved + reservation > budget:
+                raise Refused(429, "the controller's reference archive budget is busy",
+                              {"Retry-After": str(LIMIT_RETRY_SECONDS)}, limit="reference_archive_budget")
+            self._reference_archive_reserved += reservation
         try:
-            worker.start()
-        except RuntimeError:
-            self._reference_failed(run_id, "could not start the reference run dispatcher")
-            raise Refused(503, "could not start the reference run dispatcher") from None
+            run_id, deadline = self._enqueue(client, approved)
+            try:
+                worker = threading.Thread(target=self._dispatch_reference, name=f"vapula-compute-{run_id}",
+                                          daemon=True,
+                                          args=(client, run_id, deadline, repo, commit.lower(), request,
+                                                gitea, reservation))
+                worker.start()
+            except RuntimeError:
+                self._reference_failed(run_id, "could not start the reference run dispatcher")
+                raise Refused(503, "could not start the reference run dispatcher") from None
+        except BaseException:
+            self._release_reference_archive(reservation)
+            raise
         return {"run_id": run_id}
 
-    def _dispatch_reference(self, client, run_id, deadline, repo, commit, request, gitea):
+    def _release_reference_archive(self, reservation):
+        with self._lock:
+            self._reference_archive_reserved -= reservation
+
+    def _dispatch_reference(self, client, run_id, deadline, repo, commit, request, gitea, reservation):
         try:
             status, host, _ = self._assign(run_id, deadline)
             if status != 201:
@@ -900,7 +932,7 @@ class Router:
             with tempfile.TemporaryFile() as archive:
                 with gitea.open_commit_archive(repo, commit) as source:
                     request["workdir"] = self._prepare_archive(source, archive, repo_name=request["workdir"],
-                                                               commit=commit, expires=expires)
+                                                               commit=commit, expires=expires, limit=reservation)
                 size = archive.tell()
                 archive.seek(0)
                 with self._lock:
@@ -919,8 +951,10 @@ class Router:
             self._reference_failed(run_id, "could not prepare the commit archive")
         except Exception:  # a background failure must release the recorded run
             self._reference_failed(run_id, "could not dispatch the reference run")
+        finally:
+            self._release_reference_archive(reservation)
 
-    def _prepare_archive(self, source, destination, *, repo_name, commit, expires):
+    def _prepare_archive(self, source, destination, *, repo_name, commit, expires, limit=MAX_ARCHIVE_BYTES):
         """Verify the Git commit and strip its global PAX metadata, which the runner rejects."""
         with gzip.GzipFile(fileobj=source) as incoming:
             # The global commit comment and the root directory fit in the first few tar blocks.
@@ -936,17 +970,15 @@ class Router:
 
             chunk = prefix[root.offset:]
             size = len(prefix) - len(chunk)
-            with gzip.GzipFile(fileobj=destination, mode="wb", compresslevel=1) as outgoing:
+            with gzip.GzipFile(fileobj=_BoundedArchive(destination, limit), mode="wb", compresslevel=1) as outgoing:
                 while chunk:
                     size += len(chunk)
-                    if size > MAX_ARCHIVE_TAR_BYTES or destination.tell() > MAX_ARCHIVE_BYTES:
+                    if size > MAX_ARCHIVE_TAR_BYTES:
                         raise Refused(413, "commit archive is too large")
                     if self.clock() >= expires:
                         raise Refused(502, "commit archive did not arrive before the start ticket expired")
                     outgoing.write(chunk)
                     chunk = incoming.read1(1 << 16)
-        if destination.tell() > MAX_ARCHIVE_BYTES:
-            raise Refused(413, "commit archive is too large")
         return name
 
     def _reference_failed(self, run_id, reason):
