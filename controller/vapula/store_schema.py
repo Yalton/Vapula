@@ -302,6 +302,18 @@ CREATE TABLE IF NOT EXISTS orchestrator_session_usage (
   reason TEXT NOT NULL DEFAULT '',
   unavailable_until REAL NOT NULL,
   marked_at REAL NOT NULL);
+-- Orchestrator finished-work digest buffer (vap-b526.5).
+CREATE TABLE IF NOT EXISTS orchestrator_finished_buffer (
+  work_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  repo TEXT NOT NULL DEFAULT '',
+  pr_url TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  finished_at REAL NOT NULL,
+  digest_batch_id TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS orchestrator_finished_pending
+  ON orchestrator_finished_buffer (digest_batch_id, finished_at);
 """
 MIGRATIONS = {
     # Existing projects were started before held work was given back: none is owed now.
