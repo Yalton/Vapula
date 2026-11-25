@@ -1,0 +1,131 @@
+// Vapula L4 architecture map — top-level system, containers, external dependencies, and overview views.
+
+model {
+  gitea = external 'Gitea / Forgejo' {
+    description 'Git hosting, issue tracker, pull requests, and CI status'
+  }
+
+  llm_server = external 'Local LLM Server' {
+    description 'OpenAI-compatible inference endpoint for local coding-agent workers'
+  }
+
+  anthropic_api = external 'Anthropic Claude' {
+    description 'Claude subscription API proxied through the credential broker'
+  }
+
+  openai_api = external 'OpenAI Codex' {
+    description 'OpenAI Codex subscription API proxied through the credential broker'
+  }
+
+  beads_server = external 'Shared Beads / Dolt Server' {
+    description 'Optional shared Beads database for atomic workstation and fleet task claiming'
+  }
+
+  docker_engine = external 'Docker Engine' {
+    description 'Container runtime for isolated disposable worker and compute-pool containers'
+  }
+
+  vapula = system 'Vapula' {
+    description 'Self-hosted coding-agent orchestrator, fleet scanner, web UI, credential broker, and container runner'
+    metadata {
+      repo 'agents/Vapula'
+      source 'README.md'
+    }
+
+    state_db = database 'SQLite State & Coord DB' {
+      description 'Local SQLite databases for controller jobs, threads, teams, and coordination mail'
+    }
+
+    controller_app = container 'Controller & Job Server' {
+      description 'HTTP/SSE/MCP server, direct job engine, multi-agent team orchestrator, SQLite store, and compute handoff'
+      metadata {
+        source 'controller/vapula'
+        entry 'controller/vapula/server.py'
+      }
+    }
+
+    fleet_scanner = container 'Fleet Scanner & Harnesses' {
+      description 'Deterministic repository scanner, Beads queue projection, disposable worker harnesses, and upkeep'
+      metadata {
+        source 'controller/fleet, controller/agent-fleet-scan.py, controller/agent-fleet-watchdog.py'
+        entry 'controller/agent-fleet-scan.py'
+      }
+    }
+
+    broker_service = container 'Credential Broker' {
+      description 'Subscription credential proxy and usage meter keeping frontier logins off worker containers'
+      metadata {
+        source 'controller/broker'
+        entry 'controller/broker/proxy.py'
+      }
+    }
+
+    catalog_service = container 'Module Catalog' {
+      description 'HTTP server indexing reusable module repositories across the fleet'
+      metadata {
+        source 'controller/catalog'
+        entry 'controller/catalog/server.py'
+      }
+    }
+
+    evals_ci = container 'Evals & CI Scope' {
+      description 'Agent evaluation benchmark suite and CI path-scoping helper'
+      metadata {
+        source 'controller/evals, .gitea/ci_scope.py'
+        entry 'controller/evals/bench.py'
+      }
+    }
+
+    web_ui = container 'Web UI' {
+      description 'React/TypeScript messaging-style web application for jobs, teams, and fleet settings'
+      metadata {
+        source 'controller/vapula-ui'
+        entry 'controller/vapula-ui/src/App.tsx'
+      }
+    }
+
+    runner_service = container 'Compute Pool Runner' {
+      description 'Remote container execution daemon with warm pools, cache management, and ticket runs'
+      metadata {
+        source 'runner/vapula_runner'
+        entry 'runner/vapula_runner/server.py'
+      }
+    }
+
+    coord_bridge = container 'Coordination Bridge' {
+      description 'Agent-to-agent mailbox MCP server, lifecycle hooks, and Ed25519 message signing'
+      metadata {
+        source 'adapters/coordination-bridge'
+        entry 'adapters/coordination-bridge/bridge.py'
+      }
+    }
+
+    opencode_plugin = container 'OpenCode Vapula Plugin' {
+      description 'OpenCode JS plugin for bead claiming, approvals, presence, mailbox, and handoff'
+      metadata {
+        source 'adapters/opencode-vapula'
+        entry 'adapters/opencode-vapula/index.js'
+      }
+    }
+  }
+}
+
+views {
+  view vapula_context {
+    title 'Vapula — System Context'
+    include vapula
+    include gitea
+    include llm_server
+    include anthropic_api
+    include openai_api
+    include beads_server
+    include docker_engine
+    autoLayout TopBottom
+  }
+
+  view vapula_containers of vapula {
+    title 'Vapula — Containers'
+    include *
+    autoLayout TopBottom
+  }
+}

@@ -1,0 +1,109 @@
+// Vapula compute-pool runner and worker adapter plugins.
+
+model {
+  extend vapula.runner_service {
+    runner_server = component 'Runner HTTP & Control' {
+      description 'Compute-pool HTTP server, core allocation, busy tracking, and control endpoints'
+      metadata {
+        source 'runner/vapula_runner/server.py, runner/vapula_runner/__main__.py, runner/vapula_runner/__init__.py, runner/vapula_runner/control.py, runner/vapula_runner/busy.py, runner/vapula_runner/cores.py'
+        entry 'runner/vapula_runner/server.py'
+      }
+    }
+
+    runner_executor = component 'Runner Executor & Warm Pool' {
+      description 'Containerized command execution, warm container pool, cache management, pruning, and sweeps'
+      metadata {
+        source 'runner/vapula_runner/execute.py, runner/vapula_runner/warm.py, runner/vapula_runner/caches.py, runner/vapula_runner/prune.py, runner/vapula_runner/sweep.py, runner/vapula_runner/ticket.py'
+        entry 'runner/vapula_runner/execute.py'
+      }
+    }
+  }
+
+  extend vapula.coord_bridge {
+    bridge_core = component 'Coordination Bridge Core' {
+      description 'Agent mailbox MCP server, session lifecycle hooks, and Ed25519-signed coordination messages'
+      metadata {
+        source 'adapters/coordination-bridge'
+        entry 'adapters/coordination-bridge/bridge.py'
+      }
+    }
+  }
+
+  extend vapula.opencode_plugin {
+    plugin_core = component 'OpenCode Plugin Core' {
+      description 'OpenCode JS plugin handling bead claims, approvals, presence, mailbox, and session handoff'
+      metadata {
+        source 'adapters/opencode-vapula'
+        entry 'adapters/opencode-vapula/index.js'
+      }
+    }
+  }
+
+  // Static import edges
+  vapula.runner_service.runner_server -> vapula.runner_service.runner_executor 'dispatches container execution'
+  vapula.runner_service.runner_executor -> vapula.runner_service.runner_server 'reports execution status'
+
+  // Runtime & outside dependencies
+  vapula.runner_service.runner_executor -> docker_engine 'runs compute-pool containers' {
+    metadata {
+      runtime 'yes'
+      source 'runner/vapula_runner/execute.py'
+    }
+  }
+  vapula.coord_bridge.bridge_core -> vapula.state_db 'stores coordination mailbox in SQLite' {
+    metadata {
+      runtime 'yes'
+      source 'adapters/coordination-bridge/hook.py'
+    }
+  }
+  vapula.coord_bridge.bridge_core -> vapula.controller_app.api_server 'syncs coordination claims over HTTP' {
+    metadata {
+      runtime 'yes'
+      source 'adapters/coordination-bridge/bridge.py'
+    }
+  }
+  vapula.coord_bridge.bridge_core -> beads_server 'coordinates shared Beads state' {
+    metadata {
+      runtime 'yes'
+      source 'adapters/coordination-bridge/hook.py'
+    }
+  }
+  vapula.opencode_plugin.plugin_core -> vapula.controller_app.api_server 'calls Vapula handoff and approval API' {
+    metadata {
+      runtime 'yes'
+      source 'adapters/opencode-vapula/handoff-client.js'
+    }
+  }
+  vapula.opencode_plugin.plugin_core -> beads_server 'claims beads from OpenCode sessions' {
+    metadata {
+      runtime 'yes'
+      source 'adapters/opencode-vapula/bead-claim.js'
+    }
+  }
+}
+
+views {
+  view runner_overview of vapula.runner_service {
+    title 'Compute Pool Runner — Components'
+    include *
+    autoLayout TopBottom
+  }
+
+  view runner_server_view of vapula.runner_service.runner_server {
+    title 'Runner HTTP & Control'
+    include *
+    autoLayout TopBottom
+  }
+
+  view runner_executor_view of vapula.runner_service.runner_executor {
+    title 'Runner Executor & Warm Pool'
+    include *
+    autoLayout TopBottom
+  }
+
+  view coord_bridge_view of vapula.coord_bridge.bridge_core {
+    title 'Coordination Bridge Core'
+    include *
+    autoLayout TopBottom
+  }
+}

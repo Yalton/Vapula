@@ -1,0 +1,79 @@
+// Vapula Web UI subsystem: React/TypeScript messaging app, OpenHands UI components, and Playwright dev scripts.
+
+model {
+  extend vapula.web_ui {
+    ui_shell = component 'Vapula App Shell' {
+      description 'Main Vapula React routes, thread view, team progress UI, fleet settings pages, and shims'
+      metadata {
+        source 'controller/vapula-ui'
+        entry 'controller/vapula-ui/src/App.tsx'
+      }
+    }
+
+    ui_openhands_components = component 'OpenHands UI Components' {
+      description 'Reusable chat, terminal, file explorer, and modal UI components adapted from OpenHands'
+      metadata {
+        source 'controller/vapula-ui/src/openhands/components'
+        entry 'controller/vapula-ui/src/openhands/components/features/chat/chat-interface.tsx'
+      }
+    }
+
+    ui_openhands_core = component 'OpenHands UI Core & Stores' {
+      description 'OpenHands API client, Zustand state stores, hooks, i18n declarations, themes, and TypeScript types'
+      metadata {
+        source 'controller/vapula-ui/src/openhands'
+        entry 'controller/vapula-ui/src/openhands/stores/use-conversation-store.ts'
+      }
+    }
+
+    ui_scripts = component 'UI Dev & Test Scripts' {
+      description 'Playwright test harness backend and UI build/dev helper scripts'
+      metadata {
+        source 'controller/vapula-ui/scripts'
+        entry 'controller/vapula-ui/scripts/playwright-backend.py'
+      }
+    }
+  }
+
+  // Static import edges
+  vapula.web_ui.ui_shell -> vapula.web_ui.ui_openhands_core 'uses OpenHands stores and types'
+  vapula.web_ui.ui_scripts -> vapula.controller_app.controller_config 'loads backend config'
+  vapula.web_ui.ui_scripts -> vapula.fleet_scanner.fleet_settings 'loads fleet settings'
+  vapula.web_ui.ui_scripts -> vapula.controller_app.job_engine 'stubs or runs job engine'
+  vapula.web_ui.ui_scripts -> vapula.controller_app.state_store 'seeds test SQLite store'
+  vapula.web_ui.ui_scripts -> vapula.fleet_scanner.worker_harness 'reads harness contract'
+
+  // Runtime HTTP/SSE link to controller API
+  vapula.web_ui.ui_shell -> vapula.controller_app.api_server 'calls REST API and streams SSE events' {
+    metadata {
+      runtime 'yes'
+      source 'controller/vapula-ui/src/api.ts'
+    }
+  }
+}
+
+views {
+  view web_ui_overview of vapula.web_ui {
+    title 'Web UI — Components'
+    include *
+    autoLayout TopBottom
+  }
+
+  view web_ui_shell of vapula.web_ui.ui_shell {
+    title 'Vapula App Shell'
+    include *
+    autoLayout TopBottom
+  }
+
+  view web_ui_openhands_components of vapula.web_ui.ui_openhands_components {
+    title 'OpenHands UI Components'
+    include *
+    autoLayout TopBottom
+  }
+
+  view web_ui_openhands_core of vapula.web_ui.ui_openhands_core {
+    title 'OpenHands UI Core & Stores'
+    include *
+    autoLayout TopBottom
+  }
+}
