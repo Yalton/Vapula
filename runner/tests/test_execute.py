@@ -200,6 +200,14 @@ def test_create_argv_is_the_whole_boundary(fake):
     ]
 
 
+def test_create_argv_marks_the_unpacked_git_worktree_safe_for_the_container_user(fake):
+    (fake.workspace / ".git").mkdir()
+    argv = ex.create_argv(fake.spec())
+    assert [argv[index + 1] for index, flag in enumerate(argv) if flag == "--env"] == [
+        "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=/workspace",
+    ]
+
+
 def test_create_argv_mounts_caches_and_owns_the_directories_above_them(fake):
     spec = fake.spec(cpus=0.5, caches=[
         ex.CacheVolume("vrun-cache-nuget", "/home/worker/.nuget/packages"),

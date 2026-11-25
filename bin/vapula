@@ -72,6 +72,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from contextlib import ExitStack
+from itertools import chain
 from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:8800"
@@ -573,7 +575,7 @@ def tree_identity(top, profile=None):
 def load_run_file(top, profile=None):
     """The repository file as a dict with every key present, or None when the tree has none.
 
-    Keys: image, requires, cpus, timeout, network, cache, warm, exclude,
+    Keys: image, requires, cpus, timeout, network, cache, warm, exclude, git_history,
     outputs. Unknown keys are refused, as the runner refuses them in a
     request: a misspelt `exclude` should not pass in silence. With a profile
     the file is .vapula/run.PROFILE.toml, and a tree without it is refused
@@ -644,6 +646,11 @@ def load_run_file(top, profile=None):
     cache = raw.get("cache", {})
     if not isinstance(cache, dict) or any(not isinstance(target, str) or not target for target in cache.values()):
         raise bad("[cache] must map names to paths")
+    snapshot = table("snapshot", ("exclude", "git_history"))
+    git_history = snapshot.get("git_history", 0)
+    # Git reserves 2147483647 as its sentinel for unlimited depth.
+    if type(git_history) is not int or not 0 <= git_history < 2147483647:
+        raise bad("[snapshot] git_history must be an integer between 0 and 2147483646")
     return {
         "image": image,
         "requires": labels(strings(raw.get("requires", []), "requires"), bad),
@@ -652,8 +659,8 @@ def load_run_file(top, profile=None):
         "network": network,
         "cache": dict(cache),
         "warm": warm(strings(table("warm", ("paths",)).get("paths", []), "[warm] paths")),
-        "exclude": patterns(strings(table("snapshot", ("exclude",)).get("exclude", []), "[snapshot] exclude"),
-                            "[snapshot] exclude", True),
+        "exclude": patterns(strings(snapshot.get("exclude", []), "[snapshot] exclude"), "[snapshot] exclude", True),
+        "git_history": git_history,
         "outputs": patterns(strings(table("outputs", ("paths",)).get("paths", []), "[outputs] paths"),
                             "[outputs] paths", False),
     }
@@ -762,6 +769,59 @@ def snapshot_entries(top, exclude=()):
     return entries, left_out
 
 
+def snapshot_git(top, destination, depth):
+    """Build a fresh .git from the two local commit tips, with a HEAD-only index."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1",
+               GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="file")
+
+    def git(directory, *arguments, check=True):
+        command = ["git", "-c", "core.logAllRefUpdates=false", "-c", "core.hooksPath=" + os.devnull, *arguments]
+        try:
+            result = subprocess.run(command, cwd=directory, env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+        except OSError:
+            raise RunError(EX_USAGE, "cannot start Git to prepare the snapshot history") from None
+        if result.returncode and check:
+            raise RunError(EX_USAGE, f"cannot prepare snapshot Git history: git {arguments[0]} failed")
+        return os.fsdecode(result.stdout).strip() if result.returncode == 0 else None
+
+    head = git(top, "rev-parse", "--verify", "HEAD^{commit}", check=False)
+    if head is None:
+        raise RunError(EX_USAGE, "[snapshot] git_history needs a committed HEAD")
+    default = git(top, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", check=False)
+    upstreams = ("refs/remotes/origin/master", "refs/remotes/origin/main")
+    if default == upstreams[1]:
+        upstreams = upstreams[::-1]
+    for upstream in upstreams:
+        base = git(top, "rev-parse", "--verify", upstream + "^{commit}", check=False)
+        if base is not None:
+            break
+    else:
+        raise RunError(EX_USAGE, "[snapshot] git_history needs a local origin/master or origin/main tracking ref")
+
+    upstream_name = upstream.removeprefix("refs/remotes/")
+    source_bases = git(top, "merge-base", "--all", head, base, check=False)
+    if source_bases is None:
+        raise RunError(EX_USAGE, f"local history has no merge base for HEAD and {upstream_name}; check the tracking ref "
+                                 "or deepen the source repository")
+    object_format = git(top, "rev-parse", "--show-object-format")
+    git(destination, "init", "--quiet", "--template=", "--object-format=" + object_format)
+    git(destination, "fetch", "--depth=" + str(depth), "--no-tags", "--no-write-fetch-head", "--no-auto-gc",
+        "--no-recurse-submodules", Path(top).as_uri(), head, f"{base}:{upstream}")
+    git_dir = Path(destination, ".git")
+    (git_dir / "HEAD").write_text(head + "\n", encoding="ascii")
+    snapshot_bases = git(destination, "merge-base", "--all", "HEAD", upstream, check=False)
+    if set((snapshot_bases or "").splitlines()) != set(source_bases.splitlines()):
+        raise RunError(EX_USAGE, f"cannot reproduce the merge base for HEAD and {upstream_name} "
+                                 f"within [snapshot] git_history = {depth}; increase the depth")
+    git(destination, "read-tree", "HEAD")
+    # Package only metadata generated above. In particular, never use the source index,
+    # config, reflogs or loose objects outside the fetched history.
+    return [("file", path.relative_to(destination).as_posix(), path.stat(), "")
+            for path in sorted(git_dir.rglob("*")) if path.is_file()]
+
+
 class _TooLarge(OSError):
     """The snapshot passed its limit. An OSError, so that gzip and tarfile pass it on unchanged."""
 
@@ -771,10 +831,15 @@ class _Limited:
 
     def __init__(self, sink, limit):
         self.sink, self.limit, self.size = sink, limit, 0
+        self.closing = False
 
     def write(self, data):
+        if self.size > self.limit:
+            return len(data)  # The archive is already refused. Let gzip finish closing safely.
         self.size += len(data)
         if self.size > self.limit:
+            if self.closing:
+                return len(data)  # Reject after gzip flushes its final buffer.
             raise _TooLarge()
         return self.sink.write(data)
 
@@ -784,7 +849,7 @@ class _Limited:
 
 
 
-def write_snapshot(top, entries, directory, sink, limit):
+def write_snapshot(top, entries, directory, sink, limit, git_history=0):
     """Write the snapshot to *sink*: one gzip stream holding a pax tar. Returns (members, bytes of file content).
 
     Modification times are kept to the nanosecond the tar can hold, because
@@ -802,9 +867,15 @@ def write_snapshot(top, entries, directory, sink, limit):
 
     counted = _Limited(sink, limit)
     members = content = 0
+    git_entries = []
     try:
-        with gzip.GzipFile(fileobj=counted, mode="wb", compresslevel=1, mtime=0) as zipped, \
+        with ExitStack() as scratch, gzip.GzipFile(fileobj=counted, mode="wb", compresslevel=1, mtime=0) as zipped, \
                 tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            sources = ((top, entry) for entry in entries)
+            if git_history:
+                git_root = scratch.enter_context(tempfile.TemporaryDirectory(dir=_scratch()))
+                git_entries = snapshot_git(top, git_root, git_history)
+                sources = chain(sources, ((git_root, entry) for entry in git_entries))
             parts = directory.split("/") if directory else []
             for depth in range(1, len(parts) + 1):
                 path = "/".join(parts[:depth])
@@ -816,7 +887,7 @@ def write_snapshot(top, entries, directory, sink, limit):
                     raise RunError(EX_USAGE, f"{_show(path)} is not a directory of this tree")
                 archive.addfile(member(path, found, tarfile.DIRTYPE))
                 members += 1
-            for kind, path, found, target in entries:
+            for source, (kind, path, found, target) in sources:
                 if kind == "link":
                     info = member(path, found, tarfile.SYMTYPE)
                     info.linkname = target
@@ -824,7 +895,7 @@ def write_snapshot(top, entries, directory, sink, limit):
                     members += 1
                     continue
                 try:
-                    descriptor = os.open(os.path.join(top, path), os.O_RDONLY | os.O_NOFOLLOW)
+                    descriptor = os.open(os.path.join(source, path), os.O_RDONLY | os.O_NOFOLLOW)
                 except FileNotFoundError:
                     continue            # deleted since it was listed
                 except OSError as error:
@@ -843,11 +914,15 @@ def write_snapshot(top, entries, directory, sink, limit):
                         raise RunError(EX_USAGE, f"{_show(path)} changed while it was being read") from None
                     members += 1
                     content += found.st_size
+            counted.closing = True
+        if counted.size > limit:
+            raise _TooLarge()
     except _TooLarge:
-        largest = sorted(((found.st_size, path) for kind, path, found, _ in entries if kind == "file"),
+        largest = sorted(((found.st_size, path) for kind, path, found, _ in chain(entries, git_entries) if kind == "file"),
                          key=lambda item: (-item[0], item[1]))[:10]
+        suggestion = " or reduce git_history" if git_history else ""
         raise RunError(EX_USAGE, f"the snapshot is larger than {limit} bytes compressed and was not sent; exclude "
-                                 f"paths under [snapshot] in {RUN_FILE}. The ten largest:",
+                                 f"paths under [snapshot] in {RUN_FILE}{suggestion}. The ten largest:",
                        [f"{size:>14}  {_show(path)}" for size, path in largest]) from None
     return members, content
 
@@ -1706,7 +1781,7 @@ def run(args):
                                  "(lower-case letters, digits, - and _, at most 32)")
     repository = load_run_file(top, args.profile)
     described = repository or {"image": "", "requires": [], "cpus": None, "timeout": None, "network": "",
-                               "cache": {}, "warm": [], "exclude": [], "outputs": []}
+                               "cache": {}, "warm": [], "exclude": [], "git_history": 0, "outputs": []}
 
     def bad_option(message):
         return RunError(EX_USAGE, message)
@@ -1818,7 +1893,7 @@ def run(args):
                     raise RunError(EX_USAGE, f"the run request cannot be sent: {error}") from None
                 if len(sent) * 4 > MAX_REQUEST_HEADER * 3:
                     raise RunError(EX_USAGE, "the command line is too long to send; put it in a script in the tree")
-            members, content = write_snapshot(top, entries, directory, snapshot, limit)
+            members, content = write_snapshot(top, entries, directory, snapshot, limit, described["git_history"])
             snapshot.flush()
             size = snapshot.tell()
             for line in left_out[:10]:
