@@ -1915,8 +1915,12 @@ def watch(path):
             log_path.unlink(missing_ok=True)
             # .maillock stays, like .lock: a hook may still hold it, and a new
             # file would let a second delivery start beside that one.
-            for suffix in (".push", ".mail", ".seen", ".watcher", ".queued", ".stopfail", ".model", ".agy"):
+            for suffix in (".push", ".mail", ".seen", ".watcher", ".queued", ".stopfail", ".model"):
                 path.with_suffix(suffix).unlink(missing_ok=True)
+            # Keep .agy while ownerPid is still alive: if the conversation resumes without
+            # running a shell command, capture_antigravity_api cannot recapture LS credentials (vap-hoos).
+            if not live(state):
+                path.with_suffix(".agy").unlink(missing_ok=True)
 
 
 def main(argv=None):

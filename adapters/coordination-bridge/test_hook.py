@@ -985,6 +985,23 @@ class AntigravityIdleLeaseTests(unittest.TestCase):
             self.assertTrue(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
             run.assert_not_called()
 
+    def test_watch_cleanup_preserves_agy_while_owner_pid_lives_and_removes_when_dead(self):
+        """vap-hoos: .agy LS credentials survive watcher exit while ownerPid is still alive."""
+        agy = self.path.with_suffix(".agy")
+        self.path.with_suffix(".stop").write_text("")
+        with patch.object(hook, "live", return_value=True), \
+                patch.object(hook, "code_fingerprint", return_value=()):
+            hook.watch(self.path)
+        self.assertTrue(agy.exists())
+        self.assertFalse(self.path.exists())
+
+        # Once ownerPid is gone, .agy is cleaned up too.
+        self.path.write_text(json.dumps(self.state))
+        with patch.object(hook, "live", return_value=False), \
+                patch.object(hook, "code_fingerprint", return_value=()):
+            hook.watch(self.path)
+        self.assertFalse(agy.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
