@@ -89,7 +89,9 @@ OLD_WATCHER_SECONDS = 60
 OLD_WATCHER_EXIT_WAIT = 3  # Seconds to wait for a stopped old watcher to exit.
 OLD_WATCHER_RETRY_SECONDS = 600  # An old watcher that outlived SIGTERM is not signalled again this long.
 DAEMON_CHECK_SECONDS = 15  # How often a Codex daemon thread's watcher looks for connected front ends.
-ANTIGRAVITY_IDLE_SECONDS = 3600  # No conversation-end hook; an idle turn cannot outlive the CLI process forever.
+ANTIGRAVITY_IDLE_SECONDS = 3600  # Fallback idle timeout when Antigravity LS is unreachable.
+ANTIGRAVITY_LIVENESS_INTERVAL = 60  # Throttle GetConversation liveness probes while idle past 1h.
+_AGY_LIVENESS_CACHE = {}  # state path -> (checked_monotonic, open_bool_or_none)
 DAEMON_ORPHAN_SECONDS = 60  # No client on the daemon this long, while idle: presence ends.
 DAEMON_RESTART_GRACE_SECONDS = 15  # Seconds to wait for a managed Codex daemon to restart.
 # After the watcher queues a message, the turn it starts may fire no UserPromptSubmit or Stop hook
@@ -540,15 +542,74 @@ def live(state):
     return record is not None and record[1] == state["ownerBirth"]
 
 
+def antigravity_conversation_open(path):
+    """Return True if the Antigravity conversation exists and is not archived, False if archived/deleted,
+    or None if the language server is unreachable or credentials are missing (vap-hoos)."""
+    target = read_json(path.with_suffix(".push"))
+    conv = target.get("antigravityConversation")
+    if not isinstance(conv, str) or not THREAD_ID.fullmatch(conv):
+        return None
+    creds = read_json(path.with_suffix(".agy"))
+    address = creds.get("address")
+    token = creds.get("token")
+    if not isinstance(address, str) or not address or not isinstance(token, str) or not token:
+        return None
+    env = os.environ.copy()
+    env["ANTIGRAVITY_LS_ADDRESS"] = address
+    env["ANTIGRAVITY_CSRF_TOKEN"] = token
+    try:
+        done = subprocess.run(
+            [agy_bin(), "agentapi", "get-conversation-metadata", conv],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=CODEX_QUEUE_TIMEOUT, close_fds=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        err = (done.stderr or done.stdout or "").lower()
+        if any(phrase in err for phrase in ("not found", "does not exist", "unknown conversation")):
+            return False
+        return None
+    try:
+        data = json.loads(done.stdout)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    cm = (data.get("response") or {}).get("conversationMetadata")
+    if not isinstance(cm, dict):
+        return None
+    meta = cm.get("metadata") if isinstance(cm.get("metadata"), dict) else {}
+    if cm.get("archived") is True or cm.get("isArchived") is True or meta.get("archived") is True or meta.get("isArchived") is True:
+        return False
+    return True
+
+
 def antigravity_idle_expired(state, path, status_path, status):
-    """An agy process can outlive many closed conversations; Stop is their last signal."""
+    """Keep Antigravity presence alive while ownerPid and its conversation remain open;
+    fall back to ANTIGRAVITY_IDLE_SECONDS only when the language server is unreachable (vap-hoos)."""
     if state["runtime"] != "antigravity" or status != "idle":
         return False
     try:
         last_turn = status_path.stat().st_mtime if status_path.exists() else path.stat().st_mtime
     except OSError:
         return False
-    return time.time() - last_turn >= ANTIGRAVITY_IDLE_SECONDS
+    if time.time() - last_turn < ANTIGRAVITY_IDLE_SECONDS:
+        _AGY_LIVENESS_CACHE.pop(str(path), None)
+        return False
+    if not live(state):
+        return True
+    now = time.monotonic()
+    key = str(path)
+    cached = _AGY_LIVENESS_CACHE.get(key)
+    if cached is not None and now - cached[0] < ANTIGRAVITY_LIVENESS_INTERVAL:
+        is_open = cached[1]
+    else:
+        is_open = antigravity_conversation_open(path)
+        _AGY_LIVENESS_CACHE[key] = (now, is_open)
+    if is_open is True:
+        return False
+    return True
 
 
 def code_files():
