@@ -505,6 +505,8 @@ class Server(Transport):
         return found.id
 
     def _submit_job(self, client, arguments):
+        if not client.may_submit_jobs:
+            raise ToolError("this token may not submit jobs (may_submit_jobs is false) (HTTP 403)")
         kind = arguments.get("kind", "direct")
         if kind not in ("direct", "team", "goal"):
             raise ToolError("kind must be direct, team or goal")

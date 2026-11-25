@@ -139,6 +139,10 @@ class ApiClient:
     max_compute_runs: int = MAX_COMPUTE_RUNS
     max_compute_cores: int = MAX_COMPUTE_CORES
     max_compute_runs_per_hour: int = MAX_COMPUTE_RUNS_PER_HOUR
+    # May submit new fleet jobs (submit_job / POST /api/v1/jobs) and steer/stop jobs (vap-q4d0).
+    # Defaults to True for backwards compatibility; peer/read-only tokens set this to False so they
+    # keep read visibility without being able to queue or modify jobs.
+    may_submit_jobs: bool = True
 
     def may_use_repo(self, repo):
         return any(fnmatchcase(repo, pattern) for pattern in self.repos)
@@ -388,8 +392,12 @@ def _api_client(raw, contact_ids) -> ApiClient:
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
             raise ConfigError(f"api client {name}: {key} must be a positive integer")
         compute_caps.append(value)
+    may_submit = raw.get("may_submit_jobs", True)
+    if not isinstance(may_submit, bool):
+        raise ConfigError(f"api client {name}: may_submit_jobs must be true or false")
     return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap, may_merge,
-                     may_pass_gate, may_report, may_goal, may_hand_off, may_compute, *compute_caps)
+                     may_pass_gate, may_report, may_goal, may_hand_off, may_compute, *compute_caps,
+                     may_submit_jobs=may_submit)
 
 
 def _compute(raw) -> ComputeConfig:

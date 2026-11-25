@@ -83,6 +83,8 @@ class JobApiRoutes(compute.ComputeRoutes):
         return row
 
     def _job_create(self, client, payload=None, query=None):
+        if not client.may_submit_jobs:
+            return self._json(403, {"error": "this token may not submit jobs (may_submit_jobs is false)"})
         if not isinstance(payload, dict):
             return self._json(400, {"error": "body must be a JSON object"})
         contact_id, ref = payload.get("contact"), payload.get("client_ref", "")
@@ -276,11 +278,15 @@ class JobApiRoutes(compute.ComputeRoutes):
 
     def _job_message(self, client, job_id, payload=None, query=None):
         """Steer the client's own job, exactly as the owner's message box does."""
+        if not client.may_submit_jobs:
+            return self._json(403, {"error": "this token may not modify jobs (may_submit_jobs is false)"})
         if self._owned(client, job_id) is None:
             return self._json(404, {"error": "no such job"})
         return self._message(job_id, payload=payload)
 
     def _job_stop(self, client, job_id, payload=None, query=None):
+        if not client.may_submit_jobs:
+            return self._json(403, {"error": "this token may not modify jobs (may_submit_jobs is false)"})
         row = self._owned(client, job_id)
         if row is None:
             return self._json(404, {"error": "no such job"})

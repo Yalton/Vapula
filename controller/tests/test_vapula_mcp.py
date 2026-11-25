@@ -405,6 +405,38 @@ class McpTests(unittest.TestCase):
                               "keep": "best"})["structuredContent"]["job"]
         self.assertEqual(job["goal"]["keep"], "best")
 
+    def test_peer_token_without_may_submit_jobs_is_rejected_on_submit_while_desk_succeeds(self):
+        """vap-q4d0: read-only peer tokens keep read visibility but cannot submit jobs."""
+        self.app.settings_path = Path(self.dir.name) / "fleet.json"
+        write_settings(self.app.settings_path)
+        self.engine.capacity.decide.return_value = ("local", "")
+        peer_tok = "vap_peer-readonly-token"
+        self.app.cfg = dataclasses.replace(self.cfg, api_clients=(
+            client(name="desk", token=TOKEN, contacts=("local", "claude"), may_submit_jobs=True),
+            client(name="peer", token=peer_tok, contacts=("local", "claude"), may_submit_jobs=False),
+        ))
+        # Peer token can read agents and list its jobs.
+        agents_res = self.tool("list_agents", token=peer_tok)
+        self.assertFalse(agents_res["isError"])
+        jobs_res = self.tool("list_my_jobs", token=peer_tok)
+        self.assertFalse(jobs_res["isError"])
+        # Peer token is rejected on submit_job (direct, tier-based, team) and on HTTP POST /api/v1/jobs.
+        for args in (
+            dict(contact="claude", repo="yalt/lab", task="forbidden"),
+            dict(tier="local", repo="yalt/lab", task="forbidden"),
+            dict(kind="team", repos=["yalt/lab"], task="forbidden"),
+        ):
+            self.assertIn("may_submit_jobs", self.refused("submit_job", token=peer_tok, **args))
+        status, _, raw = self.app.handle("POST", "/api/v1/jobs",
+                                         {"Authorization": f"Bearer {peer_tok}", "Content-Type": "application/json"},
+                                         json.dumps({"contact": "local", "repo": "yalt/lab", "instruction": "x"}).encode())
+        self.assertEqual(status, 403)
+        self.assertIn("may_submit_jobs", json.loads(raw)["error"])
+        # Desk/orchestrator token still succeeds.
+        ok = self.tool("submit_job", contact="local", repo="yalt/lab", task="allowed", token=TOKEN)
+        self.assertFalse(ok["isError"])
+        self.assertTrue(ok["structuredContent"]["created"])
+
     def test_submit_merge_review_needs_team_and_scope(self):
         self.app.settings_path = Path(self.dir.name) / "fleet.json"
         write_settings(self.app.settings_path)
