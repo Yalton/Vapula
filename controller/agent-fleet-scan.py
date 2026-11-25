@@ -2276,8 +2276,13 @@ def merge_ready_pulls(repo, branch, bot, token):
 def leave_pull_to_owner(repo, pull, bead, token, reason):
     number = pull["number"]
     url = pull.get("html_url") or f"{_gitea_base()}/{repo}/pulls/{number}"
+    head = (pull.get("head") or {}).get("sha") or ""
     notice = merge.owner_notice(url, reason)
     print(f"  {repo}!{number}: {notice}")
+    try:
+        vapula_client.queue_owner_merge_pr(repo, number, url, str(reason), head=head)
+    except (vapula_client.Unavailable, vapula_client.Refused) as exc:
+        print(f"  {repo}!{number}: Vapula Inbox handoff deferred ({one_line(exc, token)})", file=sys.stderr)
     if not bead or bead.get("status") == "closed":
         # merge_ready_pulls checked the PR for the marker before calling us.
         try:

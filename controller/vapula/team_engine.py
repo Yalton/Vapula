@@ -20,7 +20,7 @@ from pathlib import Path
 from fleet import evidence, isolation, launch, merge, project, recovery, settings as fleet_settings, try_it, usage
 from fleet.opencode_config import team_mcp_url
 from vapula import capacity as capacity_gate, engine as base, workflow_lifecycle
-from vapula import (lead, pieces, plan, publication_review, review, spec_uploads, team as team_rules,
+from vapula import (approvals, lead, pieces, plan, publication_review, review, spec_uploads, team as team_rules,
                     team_messages, team_prompts, track_record)
 from vapula.gitea import RISK_PENDING
 from vapula.store import FINAL, Store, agent_address, hash_team_token, now
@@ -236,8 +236,13 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         if state == "green":
             if self._unverified_for_repo(job, repo):
                 self.e.git.add_label(repo, number, review.OWNER_CHECK_LABEL)
-                self._review_event(job, left_id, merge.owner_notice(
-                    url, "review flagged unverified mechanism(s) for owner check"))
+                reason = "review flagged unverified mechanism(s) for owner check"
+                try:
+                    self.store.queue_owner_merge_pr(repo, number, url, reason, head=head, at=self.e.clock())
+                except approvals.ApprovalError as exc:
+                    self._log_once(job, f"review pull request #{number}: owner Inbox handoff deferred ({exc})")
+                    return False
+                self._review_event(job, left_id, merge.owner_notice(url, reason))
                 return True
             if pull.get("mergeable") is False:
                 state, why = "red", "it does not merge cleanly"
@@ -245,7 +250,11 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 try:
                     self.e.git.merge(repo, number, head=head)
                 except merge.MergeDenied as exc:
-                    self.store.queue_owner_merge_pr(repo, number, url, str(exc), at=self.e.clock())
+                    try:
+                        self.store.queue_owner_merge_pr(repo, number, url, str(exc), head=head, at=self.e.clock())
+                    except approvals.ApprovalError as app_exc:
+                        self._log_once(job, f"review pull request #{number}: owner Inbox handoff deferred ({app_exc})")
+                        return False
                     self._review_event(job, left_id, merge.owner_notice(url, exc))
                     return True
                 except merge.AuthorityUnreadable as exc:
@@ -254,6 +263,11 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 self._review_event(job, merged_id, f"Merged the review pull request: {repo} #{number} {url}".strip())
                 return True
         if state == "red":
+            try:
+                self.store.queue_owner_merge_pr(repo, number, url, why, head=head, at=self.e.clock())
+            except approvals.ApprovalError as exc:
+                self._log_once(job, f"review pull request #{number}: owner Inbox handoff deferred ({exc})")
+                return False
             self._review_event(job, left_id, f"Did not merge the review pull request {repo} #{number} because "
                                              f"{why}; it waits for you: {url}".strip())
             return True
@@ -2051,7 +2065,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             # Pinned to the head whose checks were just read: a push since then makes Gitea refuse (409).
             self.e.git.merge(repo, number, head=head)
         except merge.MergeDenied as exc:
-            return self._finish_for_owner(job, p, exc)
+            return self._finish_for_owner(job, p, exc, head=head)
         except merge.AuthorityUnreadable as exc:
             self._log_once(job, f"piece {p['id']}: merge deferred ({exc})")
             return
@@ -2062,11 +2076,15 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         self._merge_refusals.pop((job["id"], p["id"]), None)
         self._merged(job, p)
 
-    def _finish_for_owner(self, job, piece, reason):
+    def _finish_for_owner(self, job, piece, reason, head=""):
         repo, number = piece["repo"], piece["pr_number"]
         url = piece["pr_url"] or f"{self.e.git.base}/{repo}/pulls/{number}"
+        try:
+            self.store.queue_owner_merge_pr(repo, number, url, str(reason), head=head, at=self.e.clock())
+        except approvals.ApprovalError as exc:
+            self._log_once(job, f"piece {piece['id']}: owner Inbox handoff deferred ({exc})")
+            return False
         notice = merge.owner_notice(url, reason)
-        self.store.queue_owner_merge_pr(repo, number, url, str(reason), at=self.e.clock())
         self._review_event(job, f"owner-merge:{repo}:{number}", notice)
         self.store.set_state(job["id"], "done", notice)
         self.e._drop_wip_refs(job)

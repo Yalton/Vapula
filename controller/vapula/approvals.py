@@ -41,6 +41,7 @@ RETAIN_AFTER = 86400.0
 NOTICE_SENDER = "vapula:owner"
 MAX_LOOSE_IMAGES = 40  # uploaded by one agent and not yet named by a batch
 MAX_OPEN_BATCHES = 50  # one agent's batches still waiting on the owner
+OWNER_MERGE_PREFIX = "owner-merge:"  # informational PR handoffs that never expire while unanswered
 
 
 class ApprovalError(ValueError):
@@ -177,13 +178,15 @@ class ApprovalsMixin:
                         raise ApprovalError(f"image {image_id} is unknown or already used")
             return "created", _batches(db, "b.id = ?", (batch_id,))[0]
 
-    def queue_owner_merge_pr(self, repo, number, url, reason, *, at=None):
-        """Queue a PR that cannot be auto-merged for the owner in the Vapula Inbox (vap-b526.4).
+    def queue_owner_merge_pr(self, repo, number, url, reason, *, head="", at=None):
+        """Queue an informational PR review/merge item for the owner in the Vapula Inbox (vap-b526.4).
 
-        Idempotent per (repo, number). Returns the batch dict, or None if the Inbox rejects it.
+        Idempotent per (repo, number, head); a new head SHA queues a fresh Inbox item. Raises
+        ApprovalError (e.g. at MAX_OPEN_BATCHES) so callers can log and keep the thread retryable.
         """
         ts = time.time() if at is None else at
-        digest = hashlib.sha256(f"{repo}#{int(number)}".encode("utf-8")).hexdigest()[:32]
+        key = f"{repo}#{int(number)}@{head}" if head else f"{repo}#{int(number)}"
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
         session = {
             "id": "orchestrator",
             "instance_id": "orchestrator",
@@ -191,25 +194,18 @@ class ApprovalsMixin:
             "repo": repo,
         }
         item = {
-            "title": f"Review and merge {repo}#{int(number)}?"[:MAX_TITLE],
+            "title": f"Please review/merge {repo}#{int(number)}"[:MAX_TITLE],
             "body": [
-                f"Pull request {url} is ready for owner review because {reason}.",
-                "Vapula did not merge this PR automatically.",
+                f"Please review and merge {url} ({reason}).",
+                "Vapula left this pull request open for the owner.",
             ],
-            "options": [
-                {"key": "merged", "label": "Merged on Forgejo", "rec": True},
-                {"key": "changes", "label": "Needs changes before merge", "rec": False},
-                {"key": "close", "label": "Close without merging", "rec": False},
-            ],
+            "options": [],
             "hands": True,
         }
-        try:
-            _, batch = self.approval_create(
-                session, [item], client_ref=f"owner-merge:{digest}", label="merge-review", at=ts,
-            )
-            return batch
-        except ApprovalError:
-            return None
+        _, batch = self.approval_create(
+            session, [item], client_ref=f"{OWNER_MERGE_PREFIX}{digest}", label="merge-review", at=ts,
+        )
+        return batch
 
     def approval_batch(self, batch_id):
         with closing(self._connect()) as db:
@@ -369,8 +365,9 @@ class ApprovalsMixin:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             ids = [row["id"] for row in db.execute(
-                f"SELECT b.id FROM approval_batches b WHERE {_LIVE} AND b.created_at <= ? AND {_OPEN}",
-                (at - after,))]
+                f"SELECT b.id FROM approval_batches b WHERE {_LIVE} AND b.created_at <= ? AND {_OPEN} "
+                f"AND b.client_ref NOT LIKE ?",
+                (at - after, f"{OWNER_MERGE_PREFIX}%"))]
             for batch_id in ids:
                 db.execute("UPDATE approval_batches SET expired_at = ?, notify_due_at = ? WHERE id = ?",
                            (at, at, batch_id))

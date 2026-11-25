@@ -26,7 +26,7 @@ from pathlib import Path
 
 from fleet import bead_work, broker_client, evidence, isolation, try_it, launch, merge, project, recovery, server_beads, usage
 from fleet import settings as fleet_settings
-from vapula import (agents, capacity, goals, naming, plan, publication_review, review, tidy, track_record,
+from vapula import (agents, approvals, capacity, goals, naming, plan, publication_review, review, tidy, track_record,
                     worker_events, workflow_lifecycle)
 from vapula.config import Contact
 from vapula.gitea import GiteaError, WORKER_EVIDENCE_PENDING, RISK_PENDING
@@ -3338,13 +3338,21 @@ class Engine(workflow_lifecycle.DirectLifecycle):
     def _leave_pull_to_owner(self, thread, pull, reason):
         repo, number = thread["repo"], thread["pr_number"]
         url = pull.get("html_url") or thread["pr_url"] or f"{self.git.base}/{repo}/pulls/{number}"
+        head = (pull.get("head") or {}).get("sha") or ""
+        try:
+            self.store.queue_owner_merge_pr(repo, number, url, str(reason), head=head, at=self.clock())
+        except approvals.ApprovalError as exc:
+            print(f"vapula: {thread['id']} pull request #{number}: owner Inbox handoff deferred ({exc})",
+                  file=sys.stderr)
+            self._wait(thread, f"owner Inbox handoff deferred: {exc}")
+            return False
         notice = merge.owner_notice(url, reason)
         self.store.add_events(thread["id"], [{"id": f"owner-merge:{repo}:{number}",
                                              "timestamp": now(), "type": "fleet.say", "text": notice}],
                               series=thread["followups"])
-        self.store.queue_owner_merge_pr(repo, number, url, str(reason), at=self.clock())
         self.store.set_state(thread["id"], "done", notice, pr_url=url)
         self._drop_wip_refs(thread)
+        return True
 
     def _conflict_confirmed(self, thread, sha):
         """Gitea reports false while it is still checking: believe it only when

@@ -5,7 +5,7 @@ import re
 from collections import Counter
 
 from fleet import project
-from vapula import compute, jobs, orchestrator_handoff, track_record
+from vapula import approvals, compute, jobs, orchestrator_handoff, track_record
 from vapula.gitea import GiteaError
 from vapula.store import JobLimit
 from vapula.http_errors import BadInput
@@ -50,6 +50,7 @@ class JobApiRoutes(compute.ComputeRoutes):
             ("GET", r"/api/v1/track-record", self._track_record),
             ("GET", r"/api/v1/track-record/pulls", self._track_record_pulls),
             ("POST", r"/api/v1/track-record/pulls", self._track_record_report),
+            ("POST", r"/api/v1/owner-merge", self._owner_merge_queue),
         ]
         # /api/v1/compute/...: POST runs, GET runs, GET runs/{id}, POST runs/{id}/stop, GET pool
         # (clients with may_run_compute); POST hosts/register, hosts/heartbeat, runs/{id}/result
@@ -329,3 +330,33 @@ class JobApiRoutes(compute.ComputeRoutes):
         except ValueError as exc:
             return f"rejected: {str(exc)[:200]}"
         return self.store.settle_fleet_pull(report)
+
+    def _owner_merge_queue(self, client, payload=None, query=None):
+        """Queue a PR left to the owner into Vapula's Inbox (vap-b526.4)."""
+        if not client.may_report_outcomes:
+            return self._json(403, {"error": "this client may not queue owner-merge items"})
+        if not isinstance(payload, dict):
+            return self._json(400, {"error": "body must be a JSON object"})
+        repo = payload.get("repo")
+        number = payload.get("number")
+        url = payload.get("url")
+        reason = payload.get("reason")
+        head = payload.get("head") or ""
+        if not isinstance(repo, str) or not track_record.REPO.fullmatch(repo):
+            return self._json(400, {"error": "repo must be owner/name"})
+        if type(number) is not int or number <= 0:
+            return self._json(400, {"error": "number must be a positive integer"})
+        if not isinstance(url, str) or not url.strip():
+            return self._json(400, {"error": "url must be non-empty text"})
+        if not isinstance(reason, str) or not reason.strip():
+            return self._json(400, {"error": "reason must be non-empty text"})
+        if not isinstance(head, str):
+            return self._json(400, {"error": "head must be text"})
+        try:
+            batch = self.store.queue_owner_merge_pr(
+                repo, number, url.strip(), reason.strip(), head=head.strip(), at=self.coord_clock(),
+            )
+        except approvals.ApprovalError as exc:
+            code = 429 if "too many" in str(exc) else 400
+            return self._json(code, {"error": str(exc)})
+        return self._json(200, {"id": batch["id"]})
