@@ -778,6 +778,50 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_the_first_prompt_after_an_abort_disposes(self):
         await self._stopped_turn()
         self.assertTrue((await self._finish_next()).success)
+
+    async def test_noop_edit_loop_aborts_turn_with_error_detail(self):
+        """vap-fd1o: repeated no-op edit (oldString == newString) aborts instead of spinning."""
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m-loop", "fix tests"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "asst-1", "role": "assistant", "parentID": self.client.user_id}}})
+        for i in range(3):
+            await self.client.queue.put({"type": "message.part.updated", "properties": {"part": {
+                "id": f"prt-{i}", "sessionID": "ses_1", "messageID": "asst-1", "type": "tool",
+                "callID": f"call-{i}", "tool": "edit",
+                "state": {"status": "completed", "input": {
+                    "filePath": "/workspace/tests/test_server.py",
+                    "oldString": "(monpatch):", "newString": "(monpatch):", "replaceAll": True,
+                }}}}})
+        outcome = await asyncio.wait_for(running, 2)
+        self.assertFalse(outcome.success)
+        self.assertFalse(outcome.cancelled)
+        self.assertIn("no-op edit loop", outcome.error)
+        self.assertIn("test_server.py", outcome.error)
+        self.assertIn("abort", self.client.calls)
+
+    async def test_repeating_two_step_tool_cycle_aborts_turn(self):
+        """vap-fd1o: repeating 2-step identical tool cycle aborts with clear detail."""
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m-cyc", "check"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "asst-1", "role": "assistant", "parentID": self.client.user_id}}})
+        for r in range(3):
+            for idx, (tool, inp) in enumerate((
+                ("read", {"filePath": "/workspace/a.py"}),
+                ("grep", {"pattern": "foo", "path": "/workspace"}),
+            )):
+                n = r * 2 + idx
+                await self.client.queue.put({"type": "message.part.updated", "properties": {"part": {
+                    "id": f"prt-{n}", "sessionID": "ses_1", "messageID": "asst-1", "type": "tool",
+                    "callID": f"call-{n}", "tool": tool,
+                    "state": {"status": "completed", "input": inp}}}})
+        outcome = await asyncio.wait_for(running, 2)
+        self.assertFalse(outcome.success)
+        self.assertIn("2-step tool-call cycle", outcome.error)
+        self.assertIn("abort", self.client.calls)
         self.client.posted.clear()
         self.assertTrue((await self._finish_next()).success)
         self.assertEqual(self.client.calls.count("dispose"), 1)
