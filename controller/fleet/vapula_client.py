@@ -83,3 +83,10 @@ def job(job_id):
 def post_message(job_id, text):
     """Put *text* in the job's thread; the lead reads it. Refused (409) once the job is finished."""
     return call("POST", f"/api/v1/jobs/{job_id}/messages", {"text": text})[1]
+
+
+def queue_owner_merge_pr(repo, number, url, reason, head=""):
+    """Queue a PR left to the owner in Vapula's Inbox (vap-b526.4)."""
+    return call("POST", "/api/v1/owner-merge", {
+        "repo": repo, "number": int(number), "url": url, "reason": str(reason), "head": head or "",
+    })[1]
