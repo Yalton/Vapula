@@ -159,17 +159,21 @@ PY
   fi
 fi
 
-# A partial deploy waiting only on a broker restart may be finished by a plain
-# rerun once the broker has restarted (its InvocationID changed): the broker
-# step below then records the deploy active, or marks the restart pending again
-# when the broker it would install differs from the one that restarted.
+# A partial deploy waiting on deferred service restarts (fleet-broker.service
+# and/or vapula.service) may be finished by a plain rerun once every pending
+# service has restarted (its InvocationID changed) and the staged commit is an
+# ancestor of HEAD.
 preflight_broker_invocation=""
+preflight_vapula_invocation=""
 if [ -n "$stamp" ]; then
   preflight_broker_invocation="$(ssh "$HOST" "systemctl --user show -p InvocationID --value fleet-broker.service" \
     2>/dev/null)" || preflight_broker_invocation=""
+  preflight_vapula_invocation="$(ssh "$HOST" "systemctl --user show -p InvocationID --value vapula.service" \
+    2>/dev/null)" || preflight_vapula_invocation=""
 fi
 refusal="$(STAMP="$stamp" HEAD_SHA="$head" LOCAL_DIRTY="$local_dirty" SRC="$SRC" TARGET_HOST="$HOST" \
-  FIRST_INSTALL="$first_install" INSTALLED="$installed" BROKER_INVOCATION="$preflight_broker_invocation" \
+  FIRST_INSTALL="$first_install" INSTALLED="$installed" \
+  BROKER_INVOCATION="$preflight_broker_invocation" VAPULA_INVOCATION="$preflight_vapula_invocation" \
   python3 - <<'PY'
 import json, os, subprocess
 stamp, head, src = os.environ["STAMP"].strip(), os.environ["HEAD_SHA"], os.environ["SRC"]
@@ -196,19 +200,25 @@ else:
         status = deployed.get("status")
         staged_commit = deployed.get("staged", {}).get("commit")
         pending = deployed.get("pending_restarts", [])
-        stamped_invocation = deployed.get("broker_invocation")
+        stamped_broker = deployed.get("broker_invocation")
+        stamped_vapula = deployed.get("vapula_invocation")
     except (ValueError, KeyError, TypeError, AttributeError):
         print(f"{host}'s deploy stamp is unreadable; check what it runs, then rerun with --force")
     else:
-        invocation = os.environ.get("BROKER_INVOCATION", "").strip()
-        broker_restarted = (
-            status == "partial" and pending == ["fleet-broker.service"]
-            and isinstance(stamped_invocation, str) and stamped_invocation
-            and invocation and invocation != stamped_invocation
+        invocations = {
+            "fleet-broker.service": (stamped_broker, os.environ.get("BROKER_INVOCATION", "").strip()),
+            "vapula.service": (stamped_vapula, os.environ.get("VAPULA_INVOCATION", "").strip()),
+        }
+        pending_restarted = (
+            status == "partial" and isinstance(pending, list) and bool(pending)
+            and all(svc in invocations
+                    and isinstance(invocations[svc][0], str) and invocations[svc][0]
+                    and invocations[svc][1] and invocations[svc][1] != invocations[svc][0]
+                    for svc in pending)
             and isinstance(staged_commit, str) and staged_commit
             and subprocess.run(["git", "-C", src, "merge-base", "--is-ancestor", staged_commit, head],
                                capture_output=True).returncode == 0)
-        if status == "partial" and pending and not broker_restarted:
+        if status == "partial" and pending and not pending_restarted:
             print(f"{host} has a partial deploy pending restart for {', '.join(pending)} "
                   f"(running {commit[:12]}, staged {str(staged_commit)[:12]}); finish the restart or rerun with --force")
         elif dirty:
@@ -408,7 +418,9 @@ body = json.dumps({"commit": os.environ["HEAD_SHA"], "branch": os.environ["BRANC
                               "status": "running" if prior_commit else "none"},
                    "pending_restarts": pending,
                    **({"broker_invocation": None, "broker_pending_fingerprint": None}
-                      if broker_pending else {})})
+                      if broker_pending else {}),
+                   **({"vapula_invocation": None}
+                      if "vapula.service" in pending else {})})
 dest = os.environ["DEST"]
 print(f"printf '%s\\n' {shlex.quote(body)} > {dest}/DEPLOYED.json.tmp"
       f" && mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
@@ -680,6 +692,7 @@ ssh "$HOST" "mkdir -p -m 0700 \$HOME/agent-fleet/broker \
   && systemctl --user enable --now fleet-broker.service"
 broker_after="$(broker_fingerprint after)"
 pending_restarts=()
+vapula_invocation=""
 broker_invocation="$(ssh "$HOST" "systemctl --user show -p InvocationID --value fleet-broker.service" 2>/dev/null)" \
   || broker_invocation=""
 read -r prior_broker_pending prior_broker_invocation prior_broker_fingerprint < <(STAMP="$stamp" python3 - <<'PY'
@@ -922,6 +935,8 @@ if [[ "$vapula_state" == *"vapula: enabled"* || "$vapula_state" == *"vapula: mig
     ssh "$HOST" "rm -rf ${DEST}/messenger ${DEST}/fleet/messenger_client.py"
   else
     pending_restarts+=(vapula.service)
+    vapula_invocation="$(ssh "$HOST" "systemctl --user show -p InvocationID --value vapula.service" 2>/dev/null)" \
+      || vapula_invocation=""
     echo "vapula restart pending: direct workers cannot all be reattached." >&2
     # Name each blocker and say whether Vapula's store knows it. Vapula
     # reaps only containers it recorded (Docker is shared), so an unrecorded
@@ -999,7 +1014,7 @@ case "$sysbox_state" in
 esac
 echo "root actions: $(IFS=';'; echo "${root_actions[*]}" | sed 's/;/; /g')"
 if [ "${#pending_restarts[@]}" -gt 0 ]; then
-  partial_stamp="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" STAMP="$stamp" PENDING="${pending_restarts[*]}" BROKER_INVOCATION="$broker_invocation" BROKER_FINGERPRINT="$broker_after" python3 - <<'PY'
+  partial_stamp="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" STAMP="$stamp" PENDING="${pending_restarts[*]}" BROKER_INVOCATION="$broker_invocation" BROKER_FINGERPRINT="$broker_after" VAPULA_INVOCATION="$vapula_invocation" python3 - <<'PY'
 import json, os, shlex, time
 stamp_str = os.environ.get("STAMP", "").strip()
 prior = {}
@@ -1034,6 +1049,8 @@ body = json.dumps({
        if "fleet-broker.service" in pending else {}),
     **({"broker_pending_fingerprint": os.environ.get("BROKER_FINGERPRINT") or None}
        if "fleet-broker.service" in pending else {}),
+    **({"vapula_invocation": os.environ.get("VAPULA_INVOCATION") or None}
+       if "vapula.service" in pending else {}),
 })
 dest = os.environ["DEST"]
 print(f"printf '%s\\n' {shlex.quote(body)} > {dest}/DEPLOYED.json.tmp"

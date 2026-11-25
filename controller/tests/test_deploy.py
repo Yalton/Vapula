@@ -117,6 +117,9 @@ FAKE_SSH = textwrap.dedent("""\
     if command.startswith("systemctl --user show -p InvocationID --value fleet-broker.service"):
         print(os.environ["FAKE_BROKER_INVOCATION"])
         sys.exit(0)
+    if command.startswith("systemctl --user show -p InvocationID --value vapula.service"):
+        print(os.environ.get("FAKE_VAPULA_INVOCATION", ""))
+        sys.exit(0)
     if "| sha256sum" in command:
         seen = state / "fingerprints"
         count = int(seen.read_text()) if seen.exists() else 0
@@ -339,6 +342,7 @@ class DeployTests(unittest.TestCase):
                installed="no", install_config=None, host_tools="tools:\nuv:/usr/bin/uv", ui_install=None,
                tools_home=None, tools_path=None, ownership=None,
                race_grant=False, broker_invocation="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+               vapula_invocation="11111111111111111111111111111111",
                installed_before=None, operator_config=DEVBOX_INSTALL, workspace_home=None,
                broker_restart_rc=0):
         with tempfile.TemporaryDirectory() as tmp:
@@ -403,6 +407,7 @@ class DeployTests(unittest.TestCase):
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
                    "FAKE_RACE_GRANT": "yes" if race_grant else "no",
                    "FAKE_BROKER_INVOCATION": broker_invocation,
+                   "FAKE_VAPULA_INVOCATION": vapula_invocation,
                    "FAKE_ICC": icc, "FAKE_TIMER": timer,
                    "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
                    "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version, "FAKE_HOST_TOOLS": host_tools,
@@ -1934,6 +1939,52 @@ class DeployGuardTests(unittest.TestCase):
     def test_a_partial_deploy_staged_from_another_branch_is_refused_after_a_restart(self):
         result, log = self.partial("b" * 32, staged=self.side)
         self.assert_refused(result, log, "partial deploy pending restart")
+
+    def partial_vapula(self, vapula_inv, *, staged=None, pending=("vapula.service",),
+                       stamped_vapula="1" * 32, broker_inv="a" * 32, stamped_broker="a" * 32):
+        stamp = {"commit": self.deployed, "branch": "master", "dirty": False, "status": "partial",
+                 "staged": {"commit": staged or self.rev("HEAD")}, "pending_restarts": list(pending),
+                 "vapula_invocation": stamped_vapula}
+        if "fleet-broker.service" in pending:
+            stamp["broker_invocation"] = stamped_broker
+        return self.deploy(script=self.script, ok=False, stamp=json.dumps(stamp), args=(),
+                           broker_invocation=broker_inv, vapula_invocation=vapula_inv)
+
+    def test_a_partial_deploy_whose_vapula_restarted_passes_the_guard(self):
+        # vap-rq4m: devhost rebooted or vapula.service restarted; next deploy continues without --force.
+        result, log = self.partial_vapula("2" * 32)
+        self.assertNotIn("refusing", result.stderr)
+        self.assertNotIn("WARNING: --force", result.stderr)
+        self.assertTrue(any("is-active --quiet fleet-broker" in line for line in log), log)
+
+    def test_a_partial_deploy_is_refused_until_vapula_restarts(self):
+        for case in (dict(vapula_inv="1" * 32),                              # same vapula process
+                     dict(vapula_inv=""),                                    # InvocationID unreadable
+                     dict(vapula_inv="2" * 32, stamped_vapula=None),         # no invocation stamped
+                     dict(vapula_inv="2" * 32, staged=self.side),            # staged commit not ancestor
+                     dict(vapula_inv="2" * 32,
+                          pending=("fleet-broker.service", "vapula.service"),
+                          broker_inv="a" * 32)):                             # broker still un-restarted
+            with self.subTest(**{k: v for k, v in case.items() if k != "vapula_inv"},
+                              vapula_inv=case["vapula_inv"][:4]):
+                result, log = self.partial_vapula(**case)
+                self.assert_refused(result, log, "partial deploy pending restart")
+
+    def test_a_partial_deploy_waiting_on_both_services_passes_once_both_restart(self):
+        result, log = self.partial_vapula("2" * 32, pending=("fleet-broker.service", "vapula.service"),
+                                          broker_inv="b" * 32)
+        self.assertNotIn("refusing", result.stderr)
+        self.assertNotIn("WARNING: --force", result.stderr)
+        self.assertTrue(any("is-active --quiet fleet-broker" in line for line in log), log)
+
+    def test_deferred_vapula_restart_stamps_vapula_invocation(self):
+        result, log = self.deploy(direct="fleet-direct-abc123", ok=False, vapula_invocation="9" * 32)
+        self.assertEqual(result.returncode, 3)
+        stamps = [json.loads(line.split("printf '%s\\n' '", 1)[1].split("' > ", 1)[0])
+                  for line in log if "DEPLOYED.json.tmp" in line and "printf" in line]
+        self.assertEqual(stamps[-1]["status"], "partial")
+        self.assertIn("vapula.service", stamps[-1]["pending_restarts"])
+        self.assertEqual(stamps[-1]["vapula_invocation"], "9" * 32)
 
     def finish(self, invocation="b" * 32, **kwargs):
         stamp = {"commit": self.deployed, "branch": "master", "dirty": False, "status": "partial",
