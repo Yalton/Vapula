@@ -152,7 +152,17 @@ def read_needs_owner(workspace, starting_sha):
     if (not (path.exists() or path.is_symlink()) or not (Path(workspace) / ".git").is_dir()
             or recovery.tracked(workspace, starting_sha, bead_work.NEEDS_OWNER_FILE)):
         return None
-    return publication_review.read_note(workspace, bead_work.NEEDS_OWNER_FILE)
+    text = publication_review.read_note(workspace, bead_work.NEEDS_OWNER_FILE)
+    if not text:
+        return text
+    # Plan beads inside a Vapula thread run in series, so strip the scanner's structured
+    # `fleet-reason: waits_for <ids>` header line from the owner-facing question (vap-o4nl).
+    waits = bead_work.handback_waits(text)
+    if waits:
+        stripped = text.strip()
+        body = stripped.split("\n", 1)[1].strip() if "\n" in stripped else ""
+        return body or f"Waiting on {', '.join(waits)}."
+    return text
 
 
 def drop_needs_owner(workspace):
