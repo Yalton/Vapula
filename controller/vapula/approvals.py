@@ -41,7 +41,10 @@ RETAIN_AFTER = 86400.0
 NOTICE_SENDER = "vapula:owner"
 MAX_LOOSE_IMAGES = 40  # uploaded by one agent and not yet named by a batch
 MAX_OPEN_BATCHES = 50  # one agent's batches still waiting on the owner
-OWNER_MERGE_PREFIX = "owner-merge:"  # informational PR handoffs that never expire while unanswered
+OWNER_MERGE_PREFIX = "owner-merge:"
+ORCH_BLOCK_PREFIX = "orch-block:"
+ORCH_DIGEST_PREFIX = "orch-digest:"
+NON_EXPIRING_PREFIXES = (OWNER_MERGE_PREFIX, ORCH_BLOCK_PREFIX, ORCH_DIGEST_PREFIX)
 
 
 class ApprovalError(ValueError):
@@ -143,40 +146,44 @@ class ApprovalsMixin:
                        (image_id, principal_id, alt, png, at))
         return image_id
 
-    def approval_create(self, session, items, *, client_ref, label="", at):
-        """Queue a batch for the owner: ('created' | 'existing', batch). Retrying client_ref is safe."""
+    def _approval_create_in_tx(self, db, session, items, *, client_ref, label="", at):
+        """Insert an approval batch inside an already-started BEGIN IMMEDIATE transaction."""
         items = _clean(items)
         _text(label, MAX_LABEL, "label")
         _text(client_ref, 80, "client_ref", required=True)
+        old = db.execute("SELECT id FROM approval_batches WHERE principal_id = ? AND client_ref = ?",
+                         (session["principal_id"], client_ref)).fetchone()
+        if old is not None:
+            return "existing", _batches(db, "b.id = ?", (old["id"],))[0]
+        waiting = db.execute(f"SELECT COUNT(*) FROM approval_batches b WHERE b.principal_id = ? "
+                             f"AND {_LIVE} AND {_OPEN}", (session["principal_id"],)).fetchone()[0]
+        if waiting >= MAX_OPEN_BATCHES:
+            raise ApprovalError("too many batches are already waiting on the owner; withdraw some")
+        batch_id = f"ab-{secrets.token_hex(12)}"
+        db.execute("INSERT INTO approval_batches (id, session_id, instance_id, principal_id, repo, "
+                   "session_label, client_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (batch_id, session["id"], session["instance_id"], session["principal_id"],
+                    session["repo"], label, client_ref, at))
+        for position, item in enumerate(items):
+            item_id = f"ai-{secrets.token_hex(12)}"
+            db.execute("INSERT INTO approval_items (id, batch_id, position, title, body, options, hands) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (item_id, batch_id, position, item["title"], json.dumps(item["body"]),
+                        json.dumps(item["options"]), int(item["hands"])))
+            for place, image_id in enumerate(item["images"]):
+                taken = db.execute("UPDATE approval_images SET item_id = ?, position = ? WHERE id = ? "
+                                   "AND principal_id = ? AND item_id IS NULL",
+                                   (item_id, place, image_id, session["principal_id"]))
+                if not taken.rowcount:
+                    # Leaving the with block on an exception rolls the whole batch back.
+                    raise ApprovalError(f"image {image_id} is unknown or already used")
+        return "created", _batches(db, "b.id = ?", (batch_id,))[0]
+
+    def approval_create(self, session, items, *, client_ref, label="", at):
+        """Queue a batch for the owner: ('created' | 'existing', batch). Retrying client_ref is safe."""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            old = db.execute("SELECT id FROM approval_batches WHERE principal_id = ? AND client_ref = ?",
-                             (session["principal_id"], client_ref)).fetchone()
-            if old is not None:
-                return "existing", _batches(db, "b.id = ?", (old["id"],))[0]
-            waiting = db.execute(f"SELECT COUNT(*) FROM approval_batches b WHERE b.principal_id = ? "
-                                 f"AND {_LIVE} AND {_OPEN}", (session["principal_id"],)).fetchone()[0]
-            if waiting >= MAX_OPEN_BATCHES:
-                raise ApprovalError("too many batches are already waiting on the owner; withdraw some")
-            batch_id = f"ab-{secrets.token_hex(12)}"
-            db.execute("INSERT INTO approval_batches (id, session_id, instance_id, principal_id, repo, "
-                       "session_label, client_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                       (batch_id, session["id"], session["instance_id"], session["principal_id"],
-                        session["repo"], label, client_ref, at))
-            for position, item in enumerate(items):
-                item_id = f"ai-{secrets.token_hex(12)}"
-                db.execute("INSERT INTO approval_items (id, batch_id, position, title, body, options, hands) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                           (item_id, batch_id, position, item["title"], json.dumps(item["body"]),
-                            json.dumps(item["options"]), int(item["hands"])))
-                for place, image_id in enumerate(item["images"]):
-                    taken = db.execute("UPDATE approval_images SET item_id = ?, position = ? WHERE id = ? "
-                                       "AND principal_id = ? AND item_id IS NULL",
-                                       (item_id, place, image_id, session["principal_id"]))
-                    if not taken.rowcount:
-                        # Leaving the with block on an exception rolls the whole batch back.
-                        raise ApprovalError(f"image {image_id} is unknown or already used")
-            return "created", _batches(db, "b.id = ?", (batch_id,))[0]
+            return self._approval_create_in_tx(db, session, items, client_ref=client_ref, label=label, at=at)
 
     def queue_owner_merge_pr(self, repo, number, url, reason, *, head="", at=None):
         """Queue an informational PR review/merge item for the owner in the Vapula Inbox (vap-b526.4).
@@ -362,12 +369,13 @@ class ApprovalsMixin:
     def approval_expire(self, at, *, after=EXPIRE_AFTER):
         """Take batches still waiting on the owner *after* seconds out of the Inbox; their sessions
         are due a notice at once. Returns the ids of the batches that expired."""
+        exempt = " AND ".join("b.client_ref NOT LIKE ?" for _ in NON_EXPIRING_PREFIXES)
+        params = (at - after, *(f"{prefix}%" for prefix in NON_EXPIRING_PREFIXES))
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             ids = [row["id"] for row in db.execute(
-                f"SELECT b.id FROM approval_batches b WHERE {_LIVE} AND b.created_at <= ? AND {_OPEN} "
-                f"AND b.client_ref NOT LIKE ?",
-                (at - after, f"{OWNER_MERGE_PREFIX}%"))]
+                f"SELECT b.id FROM approval_batches b WHERE {_LIVE} AND b.created_at <= ? AND {_OPEN} AND {exempt}",
+                params)]
             for batch_id in ids:
                 db.execute("UPDATE approval_batches SET expired_at = ?, notify_due_at = ? WHERE id = ?",
                            (at, at, batch_id))
