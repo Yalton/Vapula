@@ -19,6 +19,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -76,8 +77,13 @@ WORKER_RUNTIMES = {name: runtime for runtime, name in ATTEMPT_RUNTIMES.items()}
 NO_CHANGE = "the agent finished with no change"
 # What a finished worker's checkout gave: the verified candidate, what consume() read, and why it was refused.
 # pending: the project's verification is still running off the engine thread; step again later.
-Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pending", defaults=(False,))
+# note: caveat to surface in the PR body when verification passed despite a pre-existing base failure or no tests/.
+Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pending note", defaults=(False, ""))
 VERIFYING = "verifying the candidate"
+# Disposable checkouts of a job's starting commit (vap-v352), under the workspace root.
+BASE_VERIFY_PREFIX = "vapula-base-verify-"
+# Well beyond two verify timeouts; anything older was left by an interrupted controller.
+BASE_VERIFY_MAX_AGE_SECONDS = 24 * 3600
 MEASURING_BASELINE = "measuring the goal's baseline before iteration 1"
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
 ANTIGRAVITY_QUEUED = "message queued: Antigravity takes it when its current turn ends"
@@ -447,6 +453,30 @@ class Verifications:
     def forget(self, trusted):
         with self._lock:
             self._runs.pop(str(trusted), None)
+
+
+_VERIFICATION_NOTE = "> **Verification note:** "
+
+
+def _same_verification_failure(candidate, base):
+    """True only when the base commit failed the same verifier in exactly the same way.
+
+    Compares the digest of each run's whole output (elapsed times masked), not the
+    12000-character tail kept in detail, so a change that breaks a different test
+    early in a long output still counts as a new failure. A run that printed
+    nothing never matches: an empty failure says nothing about which check failed.
+    """
+    if base is None or base.passed or base.timed_out or candidate.exit_code != base.exit_code:
+        return False
+    if not candidate.detail.strip() or not base.detail.strip():
+        return False
+    return candidate.output_digest is not None and candidate.output_digest == base.output_digest
+
+
+def _with_verification_note(body, note):
+    if not note:
+        return body
+    return body.rstrip() + "\n\n" + _VERIFICATION_NOTE + note
 
 
 class Engine(workflow_lifecycle.DirectLifecycle):
@@ -1969,7 +1999,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                   detail=fallback_detail if switched else attempt["detail"], finished_at=now())
         return switched
 
-    def gate(self, attempt, trusted, clone, settings, consume=lambda workspace: None, *, verify_repos=()):
+    def gate(self, attempt, trusted, clone, settings, consume=lambda workspace: None, *,
+             verify_repos=(), verification_base=None):
         """Import a finished worker's checkout into *trusted* and run every publication check.
 
         The verify itself may run off the engine thread: until it finishes the
@@ -2018,7 +2049,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     raise ValueError("invalid verification repository destination")
                 recovery.prepare(candidate.workspace / destination, repo_url, source,
                                  token=self.token, source=source)
-        polled = self._verify(trusted, attempt, (candidate, consumed), candidate, settings)
+        polled = self._verify(trusted, attempt, (candidate, consumed), candidate, settings,
+                              verification_base=verification_base)
         if polled is Verifications.RUNNING:
             return Gate(candidate, consumed, VERIFYING, False, True)
         return self._verified(candidate, consumed, polled[1], settings, attempt)
@@ -2027,7 +2059,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if not verification.passed:
             return Gate(candidate, consumed, self._asked_reason(
                 attempt, self._verification_reason(verification.detail, settings)), False)
-        return Gate(candidate, consumed, "", False)
+        return Gate(candidate, consumed, "", False, False, verification.note)
 
     def _take_needs_owner(self, attempt, workspace):
         """Remove a needs-owner note from a run that has no bead to hand off (a direct task, a goal
@@ -2054,14 +2086,94 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         question = self._asked.get(attempt.get("id")) if attempt else None
         return f"{reason}; {OWNER_ASKED}{one_line(question)}" if question else reason
 
-    def _verify(self, trusted, attempt, payload, candidate, settings):
+    def _reap_base_checkouts(self, max_age_seconds=BASE_VERIFY_MAX_AGE_SECONDS):
+        """Remove base checkouts a controller restart left behind mid-verification."""
+        cutoff = time.time() - max_age_seconds
+        for leftover in self.workspace_root.glob(BASE_VERIFY_PREFIX + "*"):
+            try:
+                if leftover.is_dir() and not leftover.is_symlink() and leftover.stat().st_mtime < cutoff:
+                    shutil.rmtree(leftover, ignore_errors=True)
+            except OSError:
+                pass
+
+    def _verify_base(self, workspace, starting_sha, command, timeout):
+        """Run the same verifier on a disposable standalone checkout of the starting commit."""
+        try:
+            self._reap_base_checkouts()
+            with tempfile.TemporaryDirectory(prefix=BASE_VERIFY_PREFIX, dir=self.workspace_root) as directory:
+                # The verifier copies the checkout into its container. A linked worktree's
+                # .git file would point outside that mount and break git-based commands.
+                base = Path(directory) / "repo"
+                base.mkdir()
+                shutil.copytree(workspace / ".git", base / ".git", symlinks=True)
+                recovery._git(base, "reset", "--hard", starting_sha)
+                cache = workspace / recovery.TOOL_CACHE
+                base_cache = base / recovery.TOOL_CACHE
+                if (cache.is_dir() and not cache.is_symlink()
+                        and not base_cache.exists() and not base_cache.is_symlink()):
+                    shutil.copytree(cache, base_cache, symlinks=True)
+                return recovery.verify(recovery.Candidate(base, starting_sha, False, "base"), command,
+                                       timeout_seconds=timeout, capture_exit_code=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"vapula: base verification unavailable ({self._clean(exc, 200)})", file=sys.stderr)
+            return None
+
+    @staticmethod
+    def _default_tests_absent(workspace, starting_sha, command):
+        if command != project.DEFAULT_VERIFY_COMMAND or (workspace / "tests").is_dir():
+            return False
+        # The default command must be the repository's choice, not project.config's fallback
+        # for a .fleet.json it could not read: a broken file must not waive verification.
+        shown = recovery._git(workspace, "show", f"{starting_sha}:.fleet.json", check=False)
+        if shown.returncode == 0:
+            try:
+                declared = json.loads(shown.stdout)
+            except ValueError:
+                return False
+            if not isinstance(declared, dict) or "verify_command" in declared:
+                return False
+        # Removing the base tree's tests must still fail verification.
+        entry = recovery._git(workspace, "ls-tree", starting_sha, "--", "tests", check=False)
+        return entry.returncode == 0 and not entry.stdout
+
+    def _verify(self, trusted, attempt, payload, candidate, settings, *, verification_base=None):
         """Start the project's verification of *candidate*; poll() it at once (inline runs are done)."""
         command, timeout = settings["verify_command"], settings.get("verify_timeout_seconds")
-        self.verifications.start(trusted, attempt.get("id"), payload,
-                                 lambda: recovery.verify(candidate, command, timeout_seconds=timeout,
-                                                         **({"e2e_command": settings["e2e_command"],
-                                                             "e2e_timeout_seconds": settings.get("e2e_timeout_seconds")}
-                                                            if settings.get("e2e_command") else {})))
+        e2e_kwargs = ({"e2e_command": settings["e2e_command"],
+                       "e2e_timeout_seconds": settings.get("e2e_timeout_seconds")}
+                      if settings.get("e2e_command") else {})
+
+        def accept_with_note(note):
+            if e2e_kwargs:
+                result = recovery.verify(candidate, command, timeout_seconds=timeout,
+                                         skip_tests=True, **e2e_kwargs)
+                if not result.passed:
+                    return result
+            return recovery.Verification(True, "", note=note)
+
+        def run():
+            if not verification_base:
+                return recovery.verify(candidate, command, timeout_seconds=timeout, **e2e_kwargs)
+            workspace = Path(candidate.workspace)
+            if self._default_tests_absent(workspace, verification_base, command):
+                return accept_with_note("nothing to verify: repository has no `tests/` directory "
+                                        f"for default command `{command}`")
+            result = recovery.verify(candidate, command, timeout_seconds=timeout,
+                                     capture_exit_code=True, **e2e_kwargs)
+            if result.passed or result.timed_out or result.exit_code in (None, 0):
+                return result
+            if command == project.DEFAULT_VERIFY_COMMAND and any(sign in result.detail for sign in NO_TESTS_SIGNS):
+                return result
+            base = self._verify_base(workspace, verification_base, command, timeout)
+            if not _same_verification_failure(result, base):
+                return result
+            detail = self._clean(base.detail, len(base.detail) + 200)
+            lines = [line.strip() for line in detail.splitlines() if line.strip()]
+            snippet = " | ".join(lines[:3])
+            snippet = neutralize(re.sub(r"([\\`*_\[\]<>])", r"\\\1", snippet[:300]))
+            return accept_with_note(f"verification fails on base too: {snippet or f'exit {base.exit_code}'}")
+
+        self.verifications.start(trusted, attempt.get("id"), payload, run)
         return self.verifications.poll(trusted, attempt.get("id"))
 
     def _deliver_pending(self, thread, attempt):
@@ -2274,7 +2386,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             def consume(workspace):
                 return (extract_assumptions(workspace),
                         naming.read_request(workspace) if thread["repo_created"] else None)
-            gated = self.gate(attempt, trusted, self.git.clone_url(repo), settings, consume)
+            verification_base = None if thread["repo_created"] else attempt["starting_sha"]
+            gated = self.gate(attempt, trusted, self.git.clone_url(repo), settings, consume,
+                              verification_base=verification_base)
             if gated.pending:
                 return self._verifying(thread)
             if gated.reason:
@@ -2289,6 +2403,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             _write_private(review_input_path(trusted), json.dumps({
                 "intent": body, "assumptions": assumptions,
                 "summary": self._builder_summary(attempt), "verification": settings["verify_command"],
+                "verification_note": gated.note,
                 "tried_it": try_it.read(worker_evidence_path(trusted))}))
             if request is not None:
                 name, description, note = request
@@ -2324,6 +2439,12 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         # failed. open_pull returns the existing pull request.
         if attempt["stage"] in {"pushed", "pr"}:
             body = read_bookkeeping(trusted, pr_body_path(trusted), PR_BODY) or pr_body(thread, "", self._steering(thread))
+            raw = _read_regular(review_input_path(trusted))
+            try:
+                note = json.loads(raw).get("verification_note") if raw else None
+            except (ValueError, AttributeError):
+                note = None  # a torn or foreign review input: publish without the note
+            body = _with_verification_note(body, note)
             risk_review = next((row for row in reversed(self.store.reviews(thread["id"]))
                                 if row["kind"] == "publication"
                                 and row["piece_id"] == str(attempt["id"])
@@ -2547,7 +2668,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             _write_private(review_contracts_path(trusted), json.dumps(
                 {"sha": builder["commit_sha"], "summary": contracts["summary"]}))
             text = publication_review.prompt(
-                intent=inputs.get("intent", ""), summary=inputs.get("summary", ""),
+                intent=_with_verification_note(inputs.get("intent", ""), inputs.get("verification_note")),
+                summary=inputs.get("summary", ""),
                 assumptions=inputs.get("assumptions", ""),
                 verification=inputs.get("verification", settings["verify_command"]),
                 changed=changed, patch=patch, sha=builder["commit_sha"],
@@ -2610,7 +2732,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if status != "FINISHED":
             self.store.set_state(thread["id"], "stalled", f"review repair ended with {status}")
             return False
-        gated = self.gate(attempt, trusted, str(Path(f"{trusted}-repair-base")), settings)
+        verification_base = None if thread["repo_created"] or (
+            self.series_repo(thread) and builder["bead_seq"] >= 1) else builder["starting_sha"]
+        gated = self.gate(attempt, trusted, str(Path(f"{trusted}-repair-base")), settings,
+                          verification_base=verification_base)
         if gated.pending:
             return self._verifying(thread)
         if gated.no_change:
@@ -2628,6 +2753,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if raw:
             inputs = json.loads(raw)
             inputs["summary"] = self._builder_summary(attempt)
+            inputs["verification_note"] = gated.note
             _write_private(review_input_path(trusted), json.dumps(inputs))
         return False
 

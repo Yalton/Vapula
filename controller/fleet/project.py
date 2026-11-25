@@ -316,6 +316,7 @@ TIERS = ("local", "frontier")
 # The retired Nemotron tier. A .fleet.json "tier" or "ladder" that still names
 # it is read as local, with a note, rather than discarded for the defaults.
 RETIRED_TIER = "local-small"
+DEFAULT_VERIFY_COMMAND = "python -m unittest discover -s tests -v"
 
 DEFAULTS = {
     "integration_branch": "integration",
@@ -323,7 +324,7 @@ DEFAULTS = {
     "ladder": list(TIERS),
     # The controller, not a candidate-authored test, decides publication.  A
     # repository may override this with its documented CI-equivalent command.
-    "verify_command": "python -m unittest discover -s tests -v",
+    "verify_command": DEFAULT_VERIFY_COMMAND,
     # An optional product-level check after the normal suite passes.
     "e2e_command": None,
     # Walk each finished epic's user journeys before it closes (fleet/journey_walk.py, vap-c6o8).

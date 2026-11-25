@@ -38,6 +38,11 @@ class Verification:
     timed_out: bool = False
     # Tests that failed once and passed when rerun alone (vap-p82y); empty when none did.
     flaky: tuple[str, ...] = ()
+    # Non-empty when verification passed with a caveat (e.g. pre-existing base failure or no tests/, vap-v352).
+    note: str = ""
+    exit_code: int | None = None
+    # SHA-256 of the primary command's whole output, elapsed times masked (isolation.output_digest).
+    output_digest: str | None = None
 
 
 # The most a rerun of a failed verification's failing tests may take (vap-p82y): a few
@@ -219,7 +224,8 @@ def publication_rejected(candidate: Candidate) -> bool:
 
 def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None = None,
            ecosystem: str | None = None, e2e_command: str | None = None,
-           e2e_timeout_seconds: float | None = None, rerun_seconds=None) -> Verification:
+           e2e_timeout_seconds: float | None = None, rerun_seconds=None,
+           capture_exit_code: bool = False, skip_tests: bool = False) -> Verification:
     """Verify a frozen candidate copy in a fresh no-network container.
 
     *timeout_seconds* is the project's .fleet.json verify_timeout_seconds;
@@ -227,10 +233,18 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
     enrolled ecosystem (isolation.verify); None for every other candidate.
     *rerun_seconds*, when given, returns how long a rerun of failing tests may take
     (the scanner's deadline); see fleet/flaky.py.
+    *capture_exit_code* records the primary command's status for base comparison.
+    *skip_tests* runs only the configured E2E check after a publication waiver.
     """
     timeout = VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
-    passed, detail = isolation.verify(candidate.workspace, command, timeout_seconds=timeout,
-                                      **({"ecosystem": ecosystem} if ecosystem else {}))
+    options = {"timeout_seconds": timeout, **({"ecosystem": ecosystem} if ecosystem else {})}
+    exit_code = digest = None
+    if skip_tests:
+        passed, detail = True, ""
+    elif capture_exit_code:
+        passed, detail, exit_code, digest = isolation.verify_with_status(candidate.workspace, command, **options)
+    else:
+        passed, detail = isolation.verify(candidate.workspace, command, **options)
     flaky_tests = ()
     rerun = None if passed or _timed_out(passed, detail) else flaky.rerun_command(command, detail)
     rerun_timeout = rerun and flaky_rerun_timeout(timeout, rerun_seconds() if rerun_seconds else None)
@@ -250,7 +264,9 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
     if passed and "unittest" in command and _ZERO_UNITTESTS.search(detail):
         return Verification(False, f"verification rejected: unittest discovered zero tests\n{detail}".strip())
     if not passed or not e2e_command:
-        return Verification(passed, detail, _timed_out(passed, detail), flaky_tests)
+        return Verification(passed, detail, _timed_out(passed, detail), flaky_tests,
+                            exit_code=None if passed else exit_code,
+                            output_digest=None if passed else digest)
     try:
         destination = evidence.new_run(candidate.workspace)
     except ValueError as exc:
