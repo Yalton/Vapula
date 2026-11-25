@@ -175,10 +175,10 @@ class OrchestratorReporter:
             ).fetchall()
             skip_keys = {r["block_key"] for r in live_rows}
 
-            # 2) Dismissed items (or seeded historic markers with batch_id = '') silence re-asking
+            # 2) Dismissed, answered, or seeded historic markers (batch_id = '') silence re-asking
             #    until the thread's updated_at changes.
             silenced_rows = db.execute(
-                f"SELECT a.block_key, a.batch_id, a.thread_updated_at, i.dismissed_at "
+                f"SELECT a.block_key, a.batch_id, a.thread_updated_at, i.dismissed_at, i.answered_at "
                 f"FROM orchestrator_thread_blocks a "
                 f"LEFT JOIN approval_items i ON i.id = a.item_id "
                 f"WHERE a.block_key IN ({marks})",
@@ -186,7 +186,7 @@ class OrchestratorReporter:
             ).fetchall()
             silenced_at: dict[str, str] = {}
             for r in silenced_rows:
-                if r["batch_id"] == "" or r["dismissed_at"] is not None:
+                if r["batch_id"] == "" or r["dismissed_at"] is not None or r["answered_at"] is not None:
                     silenced_at[r["block_key"]] = r["thread_updated_at"] or ""
 
             pending = []
@@ -495,12 +495,26 @@ class OrchestratorReportLoop:
                 note = (item.get("note") or "").strip()
                 if not answer and not note:
                     continue
+                work_id = ""
                 try:
-                    _, thread_id, asked_updated_at = self._lookup_block_target(item["id"])
+                    work_id, thread_id, asked_updated_at = self._lookup_block_target(item["id"])
                     acted_text = self._act_on_answer(thread_id, asked_updated_at, answer, note)
                 except Exception as exc:  # noqa: BLE001 - isolate bad item so loop never stalls
                     print(f"vapula: orchestrator answer {item['id']} failed ({exc})", file=sys.stderr)
                     acted_text = f"error acting on answer: {exc}"
+                    try:
+                        self.reporter.record_finished(
+                            FinishedItem(
+                                work_id=work_id or item["id"],
+                                title=f"Action failed: {item['title']}",
+                                summary=f"Could not apply Inbox answer {answer or 'note'}: {exc}",
+                                thread_id=f"err-{item['id']}",
+                            ),
+                            at=at,
+                        )
+                    except Exception as rec_exc:  # noqa: BLE001 - best-effort owner notice
+                        print(f"vapula: could not buffer failure notice for {item['id']} ({rec_exc})",
+                              file=sys.stderr)
                 res = self.store.approval_acted(
                     item["id"], BLOCK_PRINCIPAL, ORCHESTRATOR_SCOPE,
                     acted_text[: approvals.MAX_ACTED], at=at,
@@ -637,13 +651,16 @@ class OrchestratorReportLoop:
                     finished_recorded += 1
 
         blocks_reported = 0
+        blocks_deferred = False
         if blocked_items:
             try:
                 batches = self.reporter.report_blocks(blocked_items, at=at)
                 blocks_reported = sum(len(b["items"]) for b in batches)
             except approvals.ApprovalError as exc:
+                blocks_deferred = True
                 self._log_cap_throttled(f"vapula: orchestrator block report deferred ({exc})", at)
-        self._advance_scan_since(high_water, scan_since)
+        if not blocks_deferred:
+            self._advance_scan_since(high_water, scan_since)
         return blocks_reported, finished_recorded
 
     def _record_finished_once(self, thread_id: str, followups: int, item: FinishedItem, *, at: float) -> bool:

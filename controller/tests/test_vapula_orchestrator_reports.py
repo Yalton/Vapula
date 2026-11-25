@@ -539,6 +539,52 @@ class OrchestratorReportLoopIntegrationTests(unittest.TestCase):
         res = self.loop.run_once()
         self.assertEqual(res["answers_acted"], 2)
         self.assertEqual(self.store.thread(t2)["state"], "stopped")
+        # Failure notice for t1 was buffered for the next digest so the owner hears about it.
+        pending_titles = [r["title"] for r in self.loop.reporter.pending_finished()]
+        self.assertTrue(any("Action failed" in t and "Iso 1" in t for t in pending_titles))
+
+    def test_deferred_block_at_cap_is_reported_once_cap_clears(self):
+        # Saturate BLOCK_PRINCIPAL at MAX_OPEN_BATCHES so the next block report is deferred.
+        created_batches = []
+        for i in range(approvals.MAX_OPEN_BATCHES):
+            _, batch = self.store.approval_create(
+                {"id": BLOCK_PRINCIPAL, "instance_id": BLOCK_PRINCIPAL, "principal_id": BLOCK_PRINCIPAL,
+                 "repo": ORCHESTRATOR_SCOPE},
+                [{"title": f"Existing block {i}", "body": ["waiting"], "options": []}],
+                client_ref=f"{approvals.ORCH_BLOCK_PREFIX}cap-{i}", label="orchestrator", at=self.now[0] + i,
+            )
+            created_batches.append(batch)
+
+        self._create_handoff_direct("map-cap-wait", "Deferred at cap", "stalled", reason="Needs owner")
+        # Cap hit -> deferred, scan_since must NOT advance past this thread.
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 0)
+
+        # Clear one slot in the cap -> next pass picks up and reports the deferred block!
+        self.assertEqual(
+            self.store.approval_answer(created_batches[0]["items"][0]["id"], dismissed=True, at=self.now[0] + 100),
+            "ok",
+        )
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 1)
+        titles = [b["items"][0]["title"] for b in self.store.approvals_for_owner()["open"]]
+        self.assertTrue(any("Deferred at cap" in t for t in titles))
+
+    def test_answered_item_with_no_state_change_is_silenced_until_thread_updates(self):
+        tid = self._create_handoff_direct("map-noop", "No-op answer", "stalled", reason="Stuck")
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 1)
+        item = self.store.approvals_for_owner()["open"][0]["items"][0]
+
+        # Answer with a custom/no-op outcome that leaves the thread stalled at the same updated_at.
+        self.store.approval_answer(item["id"], note="", answer="unblock", at=self.now[0] + 5)
+        self.loop._act_on_answer = lambda *_args: "retry had no effect"
+        self.assertEqual(self.loop.run_once()["answers_acted"], 1)
+        # Must NOT immediately re-ask while thread updated_at is unchanged.
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 0)
+        self.assertEqual(self.store.approvals_for_owner()["open"], [])
+
+        # Once the thread updates, a fresh block question IS asked.
+        with self.store._connect() as db, db:
+            db.execute("UPDATE threads SET updated_at = '2099-02-01T00:00:00Z' WHERE id = ?", (tid,))
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 1)
 
 
 if __name__ == "__main__":
