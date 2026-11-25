@@ -275,13 +275,14 @@ class Mail:
                                           "yet; try again in a few seconds.")
             time.sleep(POLL)
 
-    def request(self, path, method="GET", body=None, *, sign=None, **upload):
+    def request(self, path, method="GET", body=None, *, sign=None, sign_recipient=None, **upload):
         """Call the coordinator as this session; retry once if the watcher renewed its credential.
         *upload* is bridge.request's raw, content_type and timeout."""
         def send_as(state):
             payload = body
             if sign is not None:
-                metadata = sign(state["sessionId"], body["to"]["sessionId"], body["body"])
+                recipient = sign_recipient or body["to"]["sessionId"]
+                metadata = sign(state["sessionId"], recipient, body["body"])
                 payload = {**body, "metadata": metadata}
             return bridge.request(self.url, path, state["sessionToken"], method, payload, **upload)
 
@@ -381,10 +382,16 @@ class Mail:
         for target in targets:
             # One clientRef per recipient: the coordinator ties a clientRef to one message and recipient.
             ref = f"{client_ref}:{target['sessionId']}" if broadcast else client_ref
+            # Offline targets are held by the coordinator in the agent's repository mailbox, so
+            # bind the signature to that mailbox instead of the stale session id (vap-6g0f).
+            sign_recipient = (
+                mail_signing.mailbox_recipient(target.get("agentId"), target.get("repository"))
+                if not target.get("online", True) else None
+            )
             try:
                 _, reply = self.request("/messages", "POST", {
                     "to": {"sessionId": target["sessionId"]}, "body": body, "priority": priority,
-                    "clientRef": ref}, sign=sign)
+                    "clientRef": ref}, sign=sign, sign_recipient=sign_recipient)
                 sent.append({"to": target["name"], "sessionId": target["sessionId"],
                              "messageId": reply.get("messageId"), "created": reply.get("created"),
                              "held": reply.get("held") is True, "repository": target["repository"]})
