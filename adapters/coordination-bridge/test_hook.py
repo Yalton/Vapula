@@ -939,5 +939,69 @@ class ClientSettingTests(unittest.TestCase):
         self.assertIsNone(hook.repository(str(repo)))
 
 
+class AntigravityIdleLeaseTests(unittest.TestCase):
+    """vap-hoos: keep Antigravity presence alive past 1h idle while process and conversation are open."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.path = self.root / "antigravity-abc-123.json"
+        self.status_path = self.path.with_suffix(".status")
+        self.state = {"runtime": "antigravity", "ownerPid": 123, "ownerBirth": 456}
+        self.path.write_text(json.dumps(self.state))
+        self.status_path.write_text("idle")
+        old = time.time() - hook.ANTIGRAVITY_IDLE_SECONDS - 600
+        os.utime(self.status_path, (old, old))
+        self.path.with_suffix(".push").write_text(json.dumps({"antigravityConversation": "0df6549f-9f7d-4796-a98b-0355df6931b1"}))
+        self.path.with_suffix(".agy").write_text(json.dumps({"address": "127.0.0.1:41234", "token": "tok"}))
+        hook._AGY_LIVENESS_CACHE.clear()
+
+    def test_open_conversation_keeps_lease_alive_past_idle_timeout(self):
+        meta = json.dumps({"response": {"conversationMetadata": {"metadata": {"createdAt": "2026-11-25T00:00:00Z"}}}})
+        done = subprocess.CompletedProcess([], 0, stdout=meta, stderr="")
+        with patch.object(hook, "live", return_value=True), \
+                patch("subprocess.run", return_value=done) as run:
+            self.assertFalse(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
+            # Cached within ANTIGRAVITY_LIVENESS_INTERVAL: second call does not re-spawn subprocess.
+            self.assertFalse(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
+            self.assertEqual(run.call_count, 1)
+
+    def test_archived_or_missing_conversation_or_unreachable_ls_expires_lease(self):
+        archived = subprocess.CompletedProcess([], 0, stdout=json.dumps(
+            {"response": {"conversationMetadata": {"archived": True, "metadata": {}}}}), stderr="")
+        missing = subprocess.CompletedProcess([], 1, stdout="", stderr="conversation not found")
+        unreachable = subprocess.CompletedProcess([], 1, stdout="", stderr="connection refused")
+        for label, result in (("archived", archived), ("missing", missing), ("unreachable", unreachable)):
+            with self.subTest(label):
+                hook._AGY_LIVENESS_CACHE.clear()
+                with patch.object(hook, "live", return_value=True), \
+                        patch("subprocess.run", return_value=result):
+                    self.assertTrue(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
+
+    def test_dead_owner_pid_expires_lease_without_querying_ls(self):
+        with patch.object(hook, "live", return_value=False), \
+                patch("subprocess.run") as run:
+            self.assertTrue(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
+            run.assert_not_called()
+
+    def test_watch_cleanup_preserves_agy_while_owner_pid_lives_and_removes_when_dead(self):
+        """vap-hoos: .agy LS credentials survive watcher exit while ownerPid is still alive."""
+        agy = self.path.with_suffix(".agy")
+        self.path.with_suffix(".stop").write_text("")
+        with patch.object(hook, "live", return_value=True), \
+                patch.object(hook, "code_fingerprint", return_value=()):
+            hook.watch(self.path)
+        self.assertTrue(agy.exists())
+        self.assertFalse(self.path.exists())
+
+        # Once ownerPid is gone, .agy is cleaned up too.
+        self.path.write_text(json.dumps(self.state))
+        with patch.object(hook, "live", return_value=False), \
+                patch.object(hook, "code_fingerprint", return_value=()):
+            hook.watch(self.path)
+        self.assertFalse(agy.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
