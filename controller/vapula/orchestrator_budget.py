@@ -22,14 +22,19 @@ and ``max_open_jobs`` continue to apply on top of this brake:
 
 from __future__ import annotations
 
+import math
 import time
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from fleet import usage
+
 KINDS = frozenset({"job_start", "reprompt"})
 DEFAULT_USAGE_OUT_SECONDS = 2 * 60 * 60  # 2 hours (e.g. Antigravity/Claude/Codex reset window)
+FRONTIER_PROVIDERS = tuple(usage.PROVIDERS)  # ("claude", "codex", "antigravity")
+UMBRELLA_ALIASES = frozenset({"frontier", "auto", "nova"})
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,35 @@ class BudgetDecision:
     cap: int
     day: str = ""
     reason: str = ""
+    provider: str = ""
+
+
+@dataclass(frozen=True)
+class ProviderSliceStatus:
+    provider: str
+    day: str
+    measured: bool
+    available: bool
+    baseline_pct: float | None
+    current_pct: float | None
+    burned_pct: float | None
+    remaining_pct: float | None
+    limit_pct: float
+    reason: str = ""
+
+    def as_dict(self) -> dict:
+        return {
+            "provider": self.provider,
+            "day": self.day,
+            "measured": self.measured,
+            "available": self.available,
+            "baseline_pct": self.baseline_pct,
+            "current_pct": self.current_pct,
+            "burned_pct": self.burned_pct,
+            "remaining_pct": self.remaining_pct,
+            "limit_pct": self.limit_pct,
+            "reason": self.reason,
+        }
 
 
 @dataclass(frozen=True)
@@ -48,22 +82,194 @@ class RouteDecision:
     reason: str = ""
 
 
-class OrchestratorBudget:
-    """Persistent daily orchestrator brake and live-session usage-out tracker backed by Vapula's Store."""
+def _finite_pct(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) and 0.0 <= f <= 100.0 else None
 
-    def __init__(self, store, cfg, *, clock=time.time, tz=None):
+
+def _reset_epoch(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        f = float(value)
+        return f if math.isfinite(f) else None
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+class OrchestratorBudget:
+    """Persistent daily orchestrator brake, per-provider weekly-slice gate, and usage-out tracker."""
+
+    def __init__(self, store, cfg, *, clock=time.time, tz=None, capacity=None, status=None):
         self.store = store
         self.cfg = cfg
         self.clock = clock
         self.tz = tz if tz is not None else ZoneInfo(cfg.orchestrator.timezone)
+        self.capacity = capacity
+        self._status = status  # optional broker_client.status-like callable
 
     @property
     def daily_cap(self) -> int:
         return self.cfg.orchestrator.daily_cap
 
+    @property
+    def max_daily_weekly_pct(self) -> float:
+        return float(self.cfg.orchestrator.max_daily_weekly_pct)
+
     def day_key(self, at: float | None = None) -> str:
         ts = self.clock() if at is None else at
         return datetime.fromtimestamp(ts, tz=self.tz).strftime("%Y-%m-%d")
+
+    def _read_provider_window(self, provider: str) -> tuple[float | None, float | None, str]:
+        """Return (seven_day_pct, reset_at_epoch, error) for *provider*."""
+        window = None
+        if self.capacity is not None:
+            used, error = self.capacity._usage()
+            if error:
+                return None, None, error
+            window = used.get(provider)
+        elif self._status is not None:
+            try:
+                providers = self._status() or {}
+            except Exception as exc:  # noqa: BLE001
+                return None, None, str(exc)
+            report = providers.get(provider) or {}
+            window = report.get("window") if report.get("state") == "ok" else None
+        else:
+            return None, None, ""
+        if not isinstance(window, dict):
+            return None, None, f"{provider} 7-day usage window unavailable"
+        pct = _finite_pct(window.get("seven_day"))
+        if pct is None:
+            return None, None, f"{provider} 7-day usage percentage missing"
+        reset = _reset_epoch(window.get("seven_day_resets_at"))
+        return pct, reset, ""
+
+    def provider_slice(self, provider: str, *, at: float | None = None) -> ProviderSliceStatus:
+        """Snapshot/update *provider*'s start-of-day 7-day baseline and return its daily slice status.
+
+        Handles mid-day 7-day window resets cleanly: if current utilization drops below the
+        stored baseline or last observed value, re-baselines to 0.0% so post-reset burn is
+        measured from 0% without falsely allowing unlimited spend or blocking on stale state.
+        """
+        ts = self.clock() if at is None else at
+        day = self.day_key(ts)
+        limit = self.max_daily_weekly_pct
+        current_pct, reset_at, error = self._read_provider_window(provider)
+        if current_pct is None:
+            return ProviderSliceStatus(
+                provider=provider,
+                day=day,
+                measured=False,
+                available=not bool(error),
+                baseline_pct=None,
+                current_pct=None,
+                burned_pct=None,
+                remaining_pct=None,
+                limit_pct=limit,
+                reason=error,
+            )
+        with closing(self.store._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT baseline_pct, reset_at, last_pct FROM orchestrator_provider_baselines "
+                "WHERE day = ? AND provider = ?",
+                (day, provider),
+            ).fetchone()
+            if row is None:
+                baseline_pct = current_pct
+                db.execute(
+                    "INSERT INTO orchestrator_provider_baselines "
+                    "(day, provider, baseline_pct, reset_at, last_pct, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (day, provider, baseline_pct, reset_at, current_pct, ts),
+                )
+            else:
+                baseline_pct = float(row["baseline_pct"])
+                last_pct = float(row["last_pct"])
+                stored_reset = float(row["reset_at"]) if row["reset_at"] is not None else None
+                reset_changed = (
+                    reset_at is not None and stored_reset is not None
+                    and abs(reset_at - stored_reset) > 3600
+                    and current_pct <= last_pct
+                )
+                if current_pct < baseline_pct or current_pct < last_pct or reset_changed:
+                    # Mid-day 7-day window reset: re-baseline to 0% cleanly.
+                    baseline_pct = 0.0
+                db.execute(
+                    "UPDATE orchestrator_provider_baselines "
+                    "SET baseline_pct = ?, reset_at = ?, last_pct = ?, updated_at = ? "
+                    "WHERE day = ? AND provider = ?",
+                    (baseline_pct, reset_at, current_pct, ts, day, provider),
+                )
+        burned = round(max(0.0, current_pct - baseline_pct), 4)
+        remaining = round(max(0.0, limit - burned), 4)
+        available = burned < limit
+        reason = (
+            "" if available else
+            f"{provider} daily orchestrator slice reached ({burned:.1f}%/{limit:.1f}% of 7d window for {day}); "
+            "work waits until the next day"
+        )
+        return ProviderSliceStatus(
+            provider=provider,
+            day=day,
+            measured=True,
+            available=available,
+            baseline_pct=round(baseline_pct, 4),
+            current_pct=round(current_pct, 4),
+            burned_pct=burned,
+            remaining_pct=remaining,
+            limit_pct=limit,
+            reason=reason,
+        )
+
+    def pick_frontier_provider(
+        self,
+        *,
+        candidates: tuple[str, ...] = usage.AUTO_PROVIDERS,
+        at: float | None = None,
+    ) -> tuple[str | None, str]:
+        """Choose the frontier provider with the most daily slice room remaining (vap-9tdg)."""
+        ts = self.clock() if at is None else at
+        day = self.day_key(ts)
+        slices = [self.provider_slice(p, at=ts) for p in candidates]
+        eligible = [s for s in slices if s.available]
+        if not eligible:
+            limit = self.max_daily_weekly_pct
+            return None, (
+                f"all frontier providers reached the {limit:.1f}% daily weekly-window slice for {day}; "
+                "work waits until the next day"
+            )
+        # Prefer measured providers with the most remaining daily slice, then lowest current 7d usage.
+        eligible.sort(key=lambda s: (
+            not s.measured,
+            -(s.remaining_pct if s.remaining_pct is not None else -1.0),
+            s.current_pct if s.current_pct is not None else 101.0,
+            s.provider,
+        ))
+        return eligible[0].provider, ""
+
+    def status(self, *, at: float | None = None, providers: tuple[str, ...] = FRONTIER_PROVIDERS) -> dict:
+        """Current daily cap and per-provider 7-day weekly slice status for the API (vap-9tdg)."""
+        ts = self.clock() if at is None else at
+        day = self.day_key(ts)
+        used = self.used_today(ts)
+        cap = self.daily_cap
+        return {
+            "day": day,
+            "timezone": self.cfg.orchestrator.timezone,
+            "daily_cap": cap,
+            "used_today": used,
+            "remaining_runs": max(0, cap - used),
+            "max_daily_weekly_pct": self.max_daily_weekly_pct,
+            "providers": {p: self.provider_slice(p, at=ts).as_dict() for p in providers},
+        }
 
     def used_today(self, at: float | None = None) -> int:
         day = self.day_key(at)
@@ -82,6 +288,7 @@ class OrchestratorBudget:
         kind: str = "job_start",
         budget_class: str = "frontier",
         target: str = "",
+        provider: str | None = None,
         at: float | None = None,
     ) -> BudgetDecision:
         """Reserve one orchestrator frontier slot (idempotent per day/kind/work_id/attempt) or refuse until tomorrow."""
@@ -97,6 +304,27 @@ class OrchestratorBudget:
         if budget_class != "frontier":
             return BudgetDecision(allowed=True, used=self.used_today(ts), cap=cap, day=day)
 
+        chosen_provider = ""
+        if provider and (self.capacity is not None or self._status is not None):
+            norm = provider.strip().lower()
+            if norm in UMBRELLA_ALIASES:
+                picked, why = self.pick_frontier_provider(at=ts)
+                if picked is None:
+                    return BudgetDecision(allowed=False, used=self.used_today(ts), cap=cap, day=day, reason=why)
+                chosen_provider = picked
+            else:
+                slice_state = self.provider_slice(norm, at=ts)
+                if not slice_state.available:
+                    return BudgetDecision(
+                        allowed=False,
+                        used=self.used_today(ts),
+                        cap=cap,
+                        day=day,
+                        reason=slice_state.reason,
+                        provider=norm,
+                    )
+                chosen_provider = norm
+
         with closing(self.store._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             used = int(db.execute(
@@ -109,16 +337,16 @@ class OrchestratorBudget:
                 (day, kind, work_id, attempt_key),
             ).fetchone()
             if already is not None:
-                return BudgetDecision(allowed=True, used=used, cap=cap, day=day)
+                return BudgetDecision(allowed=True, used=used, cap=cap, day=day, provider=chosen_provider)
 
             if used < cap:
                 db.execute(
                     "INSERT INTO orchestrator_budget_events "
                     "(day, kind, work_id, attempt, target, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
-                    (day, kind, work_id, attempt_key, target, ts),
+                    (day, kind, work_id, attempt_key, target or chosen_provider, ts),
                 )
-                return BudgetDecision(allowed=True, used=used + 1, cap=cap, day=day)
+                return BudgetDecision(allowed=True, used=used + 1, cap=cap, day=day, provider=chosen_provider)
 
         return BudgetDecision(
             allowed=False,
@@ -126,6 +354,7 @@ class OrchestratorBudget:
             cap=cap,
             day=day,
             reason=f"daily orchestrator cap reached ({used}/{cap} for {day}); work waits until the next day",
+            provider=chosen_provider,
         )
 
     def release(

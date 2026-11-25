@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import tempfile
@@ -134,6 +135,152 @@ class OrchestratorBudgetTests(unittest.TestCase):
         self.now[0] += 7201
         self.assertTrue(budget.is_session_available("agy-1"))
         self.assertEqual(budget.route_work("work-a", "agy-1").destination, "session")
+
+    def test_config_max_daily_weekly_pct_defaults_and_validates(self):
+        cfg_path = self.root / "config.json"
+        base = {
+            "contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["direct"]}],
+            "repos": ["yalt/demo"],
+            "password_scrypt": config.hash_password("pw"),
+        }
+        cfg_path.write_text(json.dumps(base))
+        self.assertEqual(config.load(cfg_path).orchestrator.max_daily_weekly_pct, 7.5)
+        cfg_path.write_text(json.dumps({**base, "orchestrator": {"max_daily_weekly_pct": 10}}))
+        self.assertEqual(config.load(cfg_path).orchestrator.max_daily_weekly_pct, 10.0)
+        for bad in (0, -2.5, 100.5, True, "7.5", None):
+            cfg_path.write_text(json.dumps({**base, "orchestrator": {"max_daily_weekly_pct": bad}}))
+            with self.assertRaises(config.ConfigError, msg=f"accepted {bad!r}"):
+                config.load(cfg_path)
+
+    def test_daily_weekly_slice_gates_provider_and_resets_next_day(self):
+        """vap-9tdg: gate unattended orchestrator frontier spend at max_daily_weekly_pct per day."""
+        windows = {"claude": 40.0, "codex": 20.0, "antigravity": 10.0}
+
+        def fake_status():
+            return {p: {"state": "ok", "window": {"seven_day": v}} for p, v in windows.items()}
+
+        cfg = dataclasses.replace(self._cfg(20), orchestrator=OrchestratorConfig(
+            daily_cap=20, timezone="America/Chicago", max_daily_weekly_pct=7.5))
+        budget = orchestrator_budget.OrchestratorBudget(
+            self.store, cfg, clock=lambda: self.now[0], status=fake_status,
+        )
+        # First call snapshots baseline at 40.0% -> burned=0.0%, allowed.
+        d1 = budget.check_and_reserve("w1", attempt="a1", provider="claude")
+        self.assertTrue(d1.allowed)
+        self.assertEqual(d1.provider, "claude")
+        # Burn 5.0% -> still under 7.5%, allowed.
+        windows["claude"] = 45.0
+        d2 = budget.check_and_reserve("w2", attempt="a1", provider="claude")
+        self.assertTrue(d2.allowed)
+        # Burn 7.5% -> reached daily slice, refused.
+        windows["claude"] = 47.5
+        d3 = budget.check_and_reserve("w3", attempt="a1", provider="claude")
+        self.assertFalse(d3.allowed)
+        self.assertIn("7.5%/7.5%", d3.reason)
+        # Next America/Chicago day snapshots fresh baseline at 47.5% -> allowed again.
+        self.now[0] += 86400
+        d4 = budget.check_and_reserve("w3", attempt="a2", provider="claude")
+        self.assertTrue(d4.allowed)
+
+    def test_midday_weekly_window_reset_rebaselines_to_zero(self):
+        """vap-9tdg: a mid-day 7d window reset re-baselines to 0% cleanly."""
+        windows = {"claude": 55.0, "codex": 10.0, "antigravity": 0.0}
+
+        def fake_status():
+            return {p: {"state": "ok", "window": {"seven_day": v}} for p, v in windows.items()}
+
+        cfg = dataclasses.replace(self._cfg(20), orchestrator=OrchestratorConfig(
+            daily_cap=20, timezone="America/Chicago", max_daily_weekly_pct=7.5))
+        budget = orchestrator_budget.OrchestratorBudget(
+            self.store, cfg, clock=lambda: self.now[0], status=fake_status,
+        )
+        s0 = budget.provider_slice("claude")
+        self.assertEqual((s0.baseline_pct, s0.burned_pct, s0.remaining_pct), (55.0, 0.0, 7.5))
+        windows["claude"] = 58.0
+        s1 = budget.provider_slice("claude")
+        self.assertEqual((s1.baseline_pct, s1.burned_pct, s1.remaining_pct), (55.0, 3.0, 4.5))
+        # Mid-day 7d window reset: utilization drops from 58% to 2.0% -> re-baseline to 0.0%.
+        windows["claude"] = 2.0
+        s2 = budget.provider_slice("claude")
+        self.assertTrue(s2.available)
+        self.assertEqual((s2.baseline_pct, s2.burned_pct, s2.remaining_pct), (0.0, 2.0, 5.5))
+        # Burning up to 7.5% post-reset still triggers the daily slice gate.
+        windows["claude"] = 7.5
+        s3 = budget.provider_slice("claude")
+        self.assertFalse(s3.available)
+        self.assertEqual((s3.baseline_pct, s3.burned_pct, s3.remaining_pct), (0.0, 7.5, 0.0))
+
+    def test_umbrella_frontier_routes_to_provider_with_slice_room_and_pauses_when_all_full(self):
+        """vap-9tdg: umbrella Frontier/Nova routes around an exhausted provider, pauses when all full."""
+        windows = {"claude": 30.0, "codex": 30.0, "antigravity": 0.0}
+
+        def fake_status():
+            return {p: {"state": "ok", "window": {"seven_day": v}} for p, v in windows.items()}
+
+        cfg = dataclasses.replace(self._cfg(20), orchestrator=OrchestratorConfig(
+            daily_cap=20, timezone="America/Chicago", max_daily_weekly_pct=7.5))
+        budget = orchestrator_budget.OrchestratorBudget(
+            self.store, cfg, clock=lambda: self.now[0], status=fake_status,
+        )
+        # Snapshot both baselines at 30%.
+        budget.status()
+        # Claude burns 8% (>= 7.5%), Codex burns only 2% -> umbrella routes to Codex.
+        windows["claude"] = 38.0
+        windows["codex"] = 32.0
+        d1 = budget.check_and_reserve("w1", attempt="a1", provider="frontier")
+        self.assertTrue(d1.allowed)
+        self.assertEqual(d1.provider, "codex")
+        # Codex also hits 7.5% -> umbrella refuses until tomorrow.
+        windows["codex"] = 37.5
+        d2 = budget.check_and_reserve("w2", attempt="a1", provider="nova")
+        self.assertFalse(d2.allowed)
+        self.assertIn("all frontier providers reached", d2.reason)
+
+    def test_orchestrator_budget_api_endpoint_exposes_daily_slice_status(self):
+        """vap-9tdg: GET /api/v1/orchestrator/budget exposes daily slice burn & remaining % per provider."""
+        import hashlib
+        from unittest.mock import MagicMock
+        from vapula import capacity, server
+
+        token = "vap_orch-budget-test"
+        client = config.ApiClient(
+            "hermes", hashlib.sha256(token.encode()).hexdigest(),
+            ("local",), ("yalt/*",), False, (), "s" * 40,
+        )
+        cfg = dataclasses.replace(
+            self._cfg(20),
+            api_clients=(client,),
+            orchestrator=OrchestratorConfig(daily_cap=15, timezone="America/Chicago", max_daily_weekly_pct=7.5),
+        )
+        windows = {"claude": 25.0, "codex": 10.0, "antigravity": 5.0}
+        cap = capacity.Capacity(
+            status=lambda: {p: {"state": "ok", "window": {"seven_day": v, "five_hour": v}}
+                            for p, v in windows.items()},
+            ttl=0.0,
+        )
+        eng = MagicMock()
+        eng.capacity = cap
+        app = server.App(cfg, self.store, eng, wake=lambda: None, ui_dir=self.root)
+        status_code, _, raw = app.handle(
+            "GET", "/api/v1/orchestrator/budget", {"Authorization": f"Bearer {token}"}, b"",
+        )
+        self.assertEqual(status_code, 200)
+        body = json.loads(raw)
+        self.assertEqual(body["daily_cap"], 15)
+        self.assertEqual(body["max_daily_weekly_pct"], 7.5)
+        self.assertEqual(body["providers"]["claude"]["baseline_pct"], 25.0)
+        self.assertEqual(body["providers"]["claude"]["burned_pct"], 0.0)
+        self.assertEqual(body["providers"]["claude"]["remaining_pct"], 7.5)
+        self.assertTrue(body["providers"]["claude"]["available"])
+
+        windows["claude"] = 29.5
+        status_code, _, raw = app.handle(
+            "GET", "/api/v1/orchestrator/budget", {"Authorization": f"Bearer {token}"}, b"",
+        )
+        self.assertEqual(status_code, 200)
+        body2 = json.loads(raw)
+        self.assertEqual(body2["providers"]["claude"]["burned_pct"], 4.5)
+        self.assertEqual(body2["providers"]["claude"]["remaining_pct"], 3.0)
 
 
 if __name__ == "__main__":
