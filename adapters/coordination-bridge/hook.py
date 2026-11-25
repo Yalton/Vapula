@@ -1589,7 +1589,7 @@ class MailWatch:
             if fresh and status == "idle":
                 batch = take_batch(fresh)
                 ids = [m["messageId"] for m in batch]
-                if self.push(url, token, batch, state.get("sessionId")):
+                if self.push(url, token, batch, mail_signing.recipient_identities(state)):
                     self.delivered.update(ids)  # Never pushed again, even if .seen cannot be written.
                     try:
                         remember(self.path, seen, ids)
@@ -1677,7 +1677,8 @@ def deliver(runtime, event):
             log_to_session(path, warning)
 
         nonces = mail_signing.DeliveryNonces(path.parent / "mail-nonces.sqlite3")
-        text = mail_text(batch, names, recipient=state.get("sessionId"), nonces=nonces, log=log)
+        text = mail_text(batch, names, recipient=mail_signing.recipient_identities(state),
+                         nonces=nonces, log=log)
         print(json.dumps({"hookSpecificOutput": {"hookEventName": hook_event, "additionalContext": text}}),
               flush=True)
         nonces.reserve(log)

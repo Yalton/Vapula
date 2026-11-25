@@ -295,3 +295,115 @@ def test_trust_file_others_can_write_is_refused(mailbox, capsys, target):
     rendered = context(capsys)
     assert MARKING not in rendered
     assert "Vapula mail signature rejected: trusted signers configuration unavailable." in rendered
+
+
+def test_signed_held_mail_verifies_after_reconnect_and_rejects_wrong_target_or_replay(tmp_path, monkeypatch, capsys):
+    """vap-6g0f: signed mail held for an offline session verifies on the agent's next session in that repo."""
+    rows = []
+    seq = [0]
+    sender = {"sessionId": SENDER, "sessionToken": "sender", "repository": "example-owner/example-repo"}
+    offline = {"sessionId": "cs-61e9", "agentId": "antigravity-local", "runtime": "antigravity",
+               "repository": "agents/Vapula", "online": False}
+    reconnected = {"sessionId": "cs-a524", "sessionToken": "recipient", "agentId": "antigravity-local",
+                   "runtime": "claude-code", "repository": "agents/Vapula"}
+    for key in ("VAPULA_MAIL_SIGNING_KEY_FILE", "VAPULA_MAIL_SIGNING_KEY_ID", "VAPULA_MAIL_TRUSTED_SIGNERS"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("VAPULA_CLIENT_CONFIG", str(tmp_path / "client.env"))
+    monkeypatch.setenv("VAPULA_MAIL_TRUSTED_SIGNERS", str(tmp_path / "trusted.json"))
+    state = tmp_path / "session.json"
+    bridge.save_state(state, reconnected)
+    monkeypatch.setattr(hook, "own_state", lambda *_: state)
+
+    def request(_url, endpoint, token, method="GET", payload=None, **_kwargs):
+        if endpoint == "/agents":
+            return [sender]
+        if endpoint == "/agents?recent=1":
+            return [sender, offline]
+        if endpoint == "/messages" and method == "POST":
+            assert payload["to"] == {"sessionId": "cs-61e9"}
+            seq[0] += 1
+            message_id = f"cm-{seq[0]:x}"
+            rows.append({"messageId": message_id, "from": {"sessionId": SENDER},
+                         "createdAt": 1700000000, "body": payload["body"], "priority": payload["priority"],
+                         **({"metadata": payload["metadata"]} if "metadata" in payload else {})})
+            return {"messageId": message_id, "created": True, "held": True}
+        if endpoint == "/inbox":
+            return {"messages": rows[:]}
+        message_id = endpoint.split("/")[-2]
+        rows[:] = [row for row in rows if row["messageId"] != message_id]
+        return {"messageId": message_id, "state": "surfaced"}
+
+    monkeypatch.setattr(bridge, "request", request)
+    key = tmp_path / "signer.pem"
+    process = subprocess.run(
+        [sys.executable, mail_signing.__file__, "desk-1", "desk", str(key)],
+        check=True, capture_output=True, text=True,
+    )
+    (tmp_path / "trusted.json").write_text(process.stdout)
+    monkeypatch.setenv("VAPULA_MAIL_SIGNING_KEY_FILE", str(key))
+    monkeypatch.setenv("VAPULA_MAIL_SIGNING_KEY_ID", "desk-1")
+
+    mail = mail_mcp.Mail(url="http://unused")
+    monkeypatch.setattr(mail, "identity", lambda **_: sender)
+    _, result = mail.send({"to": "agy-61e9", "body": BODY})
+    assert result["sent"][0]["held"] is True
+    held_msg = {**rows[0]}
+
+    # 1. Wrong agent in same repo must reject.
+    bridge.save_state(state, {**reconnected, "agentId": "claude-local"})
+    hook.set_unread(state, len(rows))
+    hook.deliver("claude-code", {"hook_event_name": "PostToolUse"})
+    rendered = context(capsys)
+    assert "Vapula mail signature rejected: signature verification failed." in rendered
+    assert MARKING not in rendered
+
+    # 2. Same agent in wrong repo must reject.
+    rows.append({**held_msg, "messageId": "cm-wrong-repo"})
+    bridge.save_state(state, {**reconnected, "repository": "example-owner/example-repo"})
+    hook.set_unread(state, len(rows))
+    hook.deliver("claude-code", {"hook_event_name": "PostToolUse"})
+    rendered = context(capsys)
+    assert "Vapula mail signature rejected: signature verification failed." in rendered
+    assert MARKING not in rendered
+
+    # 3. Correct agent + repo with a brand-new sessionId verifies as signed mail!
+    rows.append({**held_msg, "messageId": "cm-reconnected"})
+    bridge.save_state(state, reconnected)
+    hook.set_unread(state, len(rows))
+    hook.deliver("claude-code", {"hook_event_name": "PostToolUse"})
+    rendered = context(capsys)
+    assert f"Signed by desk desk-1, {MARKING}" in rendered
+    assert BODY in rendered
+
+    # 4. Replaying the same held message to another reconnected session is rejected by nonce check.
+    rows.append({**held_msg, "messageId": "cm-replay"})
+    bridge.save_state(state, {**reconnected, "sessionId": "cs-a525"})
+    hook.set_unread(state, len(rows))
+    hook.deliver("claude-code", {"hook_event_name": "PostToolUse"})
+    rendered = context(capsys)
+    assert "Vapula mail signature rejected: signature nonce already used." in rendered
+    assert MARKING not in rendered
+
+    # 5. Idle watcher push path also verifies a fresh held signed message after reconnect.
+    _, result2 = mail.send({"to": "agy-61e9", "body": BODY})
+    assert result2["sent"][0]["held"] is True
+    bridge.save_state(state, reconnected)
+    bridge.save_state(state.with_suffix(".push"), {"socket": "test"})
+    pushed = []
+    monkeypatch.setattr(hook, "push_socket", lambda _, __, text, ___: pushed.append(text) or True)
+    hook.MailWatch(state, reconnected, pytest.fail).check("http://unused", reconnected, "idle")
+    assert len(pushed) == 1
+    assert f"Signed by desk desk-1, {MARKING}" in pushed[0]
+
+
+def test_live_signed_mail_still_rejects_other_session_in_same_agent_and_repo(mailbox, capsys):
+    """A live-session signature stays bound to that exact sessionId, not the shared mailbox."""
+    mail, rows, path, provision, deliver = mailbox
+    provision("desk")
+    mail.send({"to": RECIPIENT, "body": BODY})
+    bridge.save_state(path, {**hook.read_json(path), "sessionId": "cs-c3",
+                             "agentId": "claude-local", "repository": "yalt/Vapula"})
+    deliver()
+    rendered = context(capsys)
+    assert "Vapula mail signature rejected: signature verification failed." in rendered
+    assert MARKING not in rendered

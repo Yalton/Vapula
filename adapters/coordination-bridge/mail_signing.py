@@ -29,6 +29,27 @@ def canonical(sender, recipient, sent_at, body, nonce, key_id):
     ).encode("ascii")
 
 
+def mailbox_recipient(agent_id, repository):
+    """Canonical recipient address for mail held in an offline agent's repository mailbox."""
+    if isinstance(agent_id, str) and agent_id and isinstance(repository, str) and repository:
+        return f"p:{agent_id}:{repository}"
+    return None
+
+
+def recipient_identities(state):
+    """All local recipient addresses this session legitimately receives mail under."""
+    if not isinstance(state, dict):
+        return ()
+    identities = []
+    session_id = state.get("sessionId")
+    if isinstance(session_id, str) and session_id:
+        identities.append(session_id)
+    mailbox = mailbox_recipient(state.get("agentId"), state.get("repository"))
+    if mailbox:
+        identities.append(mailbox)
+    return tuple(identities)
+
+
 def configured_signer():
     """Read signing credentials only from the sending process's environment."""
     path = os.environ.get("VAPULA_MAIL_SIGNING_KEY_FILE")
@@ -97,7 +118,13 @@ def verify(message, recipient, *, now):
     metadata = message["metadata"]
     sender = message.get("from")
     sender = sender.get("sessionId") if isinstance(sender, dict) else None
-    if (not isinstance(sender, str) or not sender or not isinstance(recipient, str) or not recipient
+    if isinstance(recipient, str):
+        recipients = (recipient,) if recipient else ()
+    elif isinstance(recipient, (tuple, list, set, frozenset)):
+        recipients = tuple(r for r in recipient if isinstance(r, str) and r)
+    else:
+        recipients = ()
+    if (not isinstance(sender, str) or not sender or not recipients
             or not isinstance(metadata, dict) or set(metadata) != METADATA_FIELDS):
         raise ValueError("invalid signature metadata")
     key_id, signature = metadata["keyId"], metadata["signature"]
@@ -133,11 +160,16 @@ def verify(message, recipient, *, now):
         raise ValueError("Ed25519 verification dependency unavailable") from None
     try:
         public_key = Ed25519PublicKey.from_public_bytes(base64.b64decode(entry["publicKey"], validate=True))
-        public_key.verify(base64.b64decode(signature, validate=True),
-                          canonical(sender, recipient, sent_at, message["body"], nonce, key_id))
-    except (InvalidSignature, UnsupportedAlgorithm, KeyError, ValueError, TypeError):
+        sig_bytes = base64.b64decode(signature, validate=True)
+    except (UnsupportedAlgorithm, KeyError, ValueError, TypeError):
         raise ValueError("signature verification failed") from None
-    return entry["role"], key_id
+    for candidate in recipients:
+        try:
+            public_key.verify(sig_bytes, canonical(sender, candidate, sent_at, message["body"], nonce, key_id))
+            return entry["role"], key_id
+        except InvalidSignature:
+            continue
+    raise ValueError("signature verification failed") from None
 
 
 def check_private(path):
