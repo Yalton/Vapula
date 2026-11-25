@@ -61,6 +61,7 @@ COMPUTE_IMAGE = re.compile(r"[!-~]{1,255}")  # an image name on compute.images, 
 # tasks, so it means the same on a host of 8 cores and one of 32 and is not divided by the cores.
 # 20 is the value the warm-slot rule already used; it has not been measured on a pool host.
 COMPUTE_HIGH_PRESSURE = 20.0
+COMPUTE_REFERENCE_ARCHIVE_BUDGET_BYTES = 2 << 30
 COMPUTE_LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")  # a host label, as vapula.compute reads one
 MAX_COMPUTE_EXCLUSIVE_LABELS = 32
 RUNNER_TOKEN_PREFIX = "vaprun_"  # a pool host's runner token; never an API client's
@@ -225,6 +226,7 @@ class ComputeConfig:
     # A host whose CPU pressure is above this is given no run (COMPUTE_HIGH_PRESSURE above says
     # what is measured); a run waits for one below it. 100 is never exceeded: the rule is off.
     high_pressure: float = COMPUTE_HIGH_PRESSURE
+    reference_archive_budget_bytes: int = COMPUTE_REFERENCE_ARCHIVE_BUDGET_BYTES
 
     def runner(self, token):
         """The runner holding bearer *token*, or None; always None while compute is off."""
@@ -388,9 +390,13 @@ def _api_client(raw, contact_ids) -> ApiClient:
 
 def _compute(raw) -> ComputeConfig:
     if not isinstance(raw, dict) or set(raw) - {"enabled", "runners", "images", "exclusive_labels",
-                                                "high_pressure"}:
+                                                "high_pressure", "reference_archive_budget_bytes"}:
         raise ConfigError("compute must contain only enabled, runners, images, exclusive_labels "
-                          "and high_pressure")
+                          "high_pressure and reference_archive_budget_bytes")
+
+    archive_budget = raw.get("reference_archive_budget_bytes", COMPUTE_REFERENCE_ARCHIVE_BUDGET_BYTES)
+    if type(archive_budget) is not int or archive_budget < 1:
+        raise ConfigError("compute.reference_archive_budget_bytes must be a positive integer")
 
     def pressure(value, where):
         if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
@@ -444,7 +450,8 @@ def _compute(raw) -> ComputeConfig:
     # One secret per runner: a shared one would let a ticket for one host open another.
     if len({r.ticket_secret for r in runners}) != len(runners):
         raise ConfigError("two compute runners share a ticket_secret")
-    return ComputeConfig(enabled, tuple(runners), tuple(images), tuple(sorted(exclusive)), high_pressure)
+    return ComputeConfig(enabled, tuple(runners), tuple(images), tuple(sorted(exclusive)), high_pressure,
+                         reference_archive_budget_bytes=archive_budget)
 
 
 def _coordination(raw) -> CoordinationConfig:

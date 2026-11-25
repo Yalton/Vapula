@@ -245,9 +245,21 @@ dominating short runs, the follow-up is a manifest exchange (client sends
 paths and hashes, runner asks only for what it lacks); it is deliberately
 not in version 1.
 
-Shallow history is supported for CLI uploads. By-reference submission
-(repository plus commit) is planned for MCP. Its proposed Gitea archive
-contains files only. Runners never hold Gitea credentials.
+Shallow history is supported for CLI uploads. MCP by-reference submission
+accepts a repository and commit. The controller fetches a files-only Gitea
+archive and buffers the compressed snapshot in a temporary file for upload
+to the runner. Runners never hold Gitea credentials.
+
+Set `compute.reference_archive_budget_bytes` in the controller's
+`config.json` to limit the total compressed temporary-file bytes across all
+clients. It takes a positive integer and defaults to 2 GiB (2147483648
+bytes). Each reference run reserves 1 GiB, or the entire budget if it is
+smaller, before entering the host queue. That reservation is also the
+maximum compressed archive size for the run. The controller releases it
+when dispatch ends and the temporary file is closed. If the reservation
+would exceed the budget, the controller returns HTTP 429 with
+`Retry-After: 60` and creates no run. CLI snapshot uploads go directly to
+the runner and use none of this budget.
 
 ## Router
 

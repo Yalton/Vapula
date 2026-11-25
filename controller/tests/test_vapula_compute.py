@@ -3,21 +3,25 @@ the may_run_compute scope with its limits, and runner tokens. All of it inert wh
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
+import queue
 import sqlite3
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import broker_client
-from vapula import __main__ as entry, apitoken, compute_admin, config, server
+from vapula import __main__ as entry, apitoken, compute, compute_admin, config, server
 from vapula.config import ComputeConfig, ComputeRunner, Config, Contact
 from vapula.store import ComputeDisabled, ComputeLimit, Store
 from test_vapula_jobapi import OTHER_TOKEN, TOKEN, client, sha
@@ -79,6 +83,16 @@ class ComputeConfigTests(unittest.TestCase):
         self.assertTrue(found.may_run_compute)
         self.assertEqual((found.max_compute_runs, found.max_compute_cores, found.max_compute_runs_per_hour),
                          (4, 16, 7))
+
+    def test_reference_archive_budget_defaults_and_validates(self):
+        self.assertEqual(self.load().compute.reference_archive_budget_bytes, 2 << 30)
+        self.data["compute"] = {"reference_archive_budget_bytes": 128 << 10}
+        self.assertEqual(self.load().compute.reference_archive_budget_bytes, 128 << 10)
+        for value in (0, -1, True, 1.5, "1024", None):
+            with self.subTest(value=value), self.assertRaisesRegex(config.ConfigError,
+                                                                 "compute.reference_archive_budget_bytes"):
+                self.data["compute"] = {"reference_archive_budget_bytes": value}
+                self.load()
 
     def test_a_client_runs_compute_only_with_the_scope_and_the_feature_on(self):
         granted = {**self.data["api_clients"][0], "may_run_compute": True}
@@ -558,10 +572,8 @@ class ComputeStoreTests(unittest.TestCase):
         self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock, **caps)
 
 
-class ComputeApiInertTests(unittest.TestCase):
-    """The HTTP and MCP surface while compute is off: no compute route or tool. On or off, a runner
-    token opens no job route and no client route. The routes themselves (vap-oq6f.7) are tested in
-    test_compute_router.py."""
+class ComputeApiTests(unittest.TestCase):
+    """Compute API feature gating, token isolation, and the shared reference archive budget."""
 
     def app(self, compute):
         directory = tempfile.TemporaryDirectory()
@@ -581,10 +593,13 @@ class ComputeApiInertTests(unittest.TestCase):
                           wake=threading.Event(), ui_dir=None, gitea_url="https://repo.example/")
 
     @staticmethod
-    def call(app, method, path, body=None, token=TOKEN):
+    def call(app, method, path, body=None, token=TOKEN, *, raw=False):
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    "Authorization": f"Bearer {token}"}
-        status, _, payload = app.handle(method, path, headers, json.dumps(body).encode() if body is not None else b"")
+        status, response_headers, payload = app.handle(method, path, headers,
+                                                       json.dumps(body).encode() if body is not None else b"")
+        if raw:
+            return status, response_headers, json.loads(payload or b"null")
         return status, json.loads(payload or b"null")
 
     def test_with_the_flag_off_no_compute_route_or_tool_exists(self):
@@ -623,6 +638,80 @@ class ComputeApiInertTests(unittest.TestCase):
                     self.assertEqual(status, 401)
             self.assertEqual(app.store.client_jobs("mlbox"), [])
             self.assertEqual(self.call(app, "GET", "/api/v1/jobs")[0], 200)  # a client's token still works
+
+    @staticmethod
+    def archive(commit, size):
+        compressed = io.BytesIO()
+        with tarfile.open(fileobj=compressed, mode="w:gz", format=tarfile.PAX_FORMAT,
+                          pax_headers={"comment": commit}) as tar:
+            root = tarfile.TarInfo("lab")
+            root.type = tarfile.DIRTYPE
+            tar.addfile(root)
+            member = tarfile.TarInfo("lab/data")
+            member.size = size
+            tar.addfile(member, io.BytesIO(hashlib.shake_256(b"snapshot").digest(size)))
+        return compressed.getvalue()
+
+    def test_reference_archive_budget_is_shared_and_released_after_failed_upload(self):
+        app = self.app(True)
+        budget = 128 << 10
+        app.cfg = replace(app.cfg, compute=replace(app.cfg.compute, reference_archive_budget_bytes=budget),
+                          api_clients=(app.cfg.api_client(TOKEN), client("other", OTHER_TOKEN, may_run_compute=True)))
+        call = self.call
+        status, body = call(app, "POST", "/api/v1/compute/hosts/register",
+                            {"labels": [], "cores": 4, "memory_mb": 4096, "version": "0.1",
+                             "data_url": "http://mlbox.lan:8787"}, token=RUNNER_TOKEN)
+        self.assertEqual(status, 200, body)
+        payload = {"repository": "yalt/lab", "commit": "a" * 40, "command": ["true"]}
+        archive = self.archive(payload["commit"], 96 << 10)
+        app.engine.git.open_commit_archive.side_effect = lambda *_: io.BytesIO(archive)
+        uploads = queue.Queue()
+        release = threading.Event()
+
+        def hold_upload(_url, _run_id, _signed, _request, _archive, size, _expires):
+            uploads.put((threading.current_thread(), size))
+            release.wait(5)
+            raise OSError("test upload failure")
+
+        path = "/api/v1/compute/runs/by-reference"
+        with patch.object(app.compute_router, "_upload_reference", side_effect=hold_upload):
+            status, first = call(app, "POST", path, payload)
+            self.assertEqual(status, 202, first)
+            worker, size = uploads.get(timeout=5)
+            try:
+                self.assertLessEqual(size, budget)
+                self.assertGreater(2 * size, budget)
+                status, headers, refusal = call(app, "POST", path, payload, token=OTHER_TOKEN, raw=True)
+                self.assertEqual(status, 429, refusal)
+                self.assertEqual(headers["Retry-After"], "60")
+                self.assertEqual(refusal["limit"], "reference_archive_budget")
+                self.assertEqual(call(app, "GET", "/api/v1/compute/runs", token=OTHER_TOKEN),
+                                 (200, {"runs": []}))
+                app.engine.git.open_commit_archive.assert_called_once()
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(app.store.compute_run(first["run_id"])["state"], "failed")
+
+            status, retry = call(app, "POST", path, payload, token=OTHER_TOKEN)
+            self.assertEqual(status, 202, retry)
+            worker, _ = uploads.get(timeout=5)
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+
+    def test_archive_gzip_trailer_cannot_write_past_its_reservation(self):
+        commit = "a" * 40
+        archive = self.archive(commit, 96 << 10)
+        router = self.app(True).compute_router
+        complete = io.BytesIO()
+        args = {"repo_name": "lab", "commit": commit, "expires": router.clock() + 5}
+        router._prepare_archive(io.BytesIO(archive), complete, **args)
+        limit = complete.tell() - 1
+        bounded = io.BytesIO()
+        with self.assertRaisesRegex(compute.Refused, "commit archive is too large"):
+            router._prepare_archive(io.BytesIO(archive), bounded, **args, limit=limit)
+        self.assertLessEqual(bounded.tell(), limit)
 
 
 class ComputeStartupTests(unittest.TestCase):
