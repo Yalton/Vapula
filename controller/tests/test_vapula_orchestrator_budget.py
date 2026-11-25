@@ -29,7 +29,6 @@ class OrchestratorBudgetTests(unittest.TestCase):
              Contact("claude", "Claude", "frontier", "claude", ("direct",))),
             ("yalt/*",),
             config.hash_password("pw"),
-            2,
             orchestrator=OrchestratorConfig(daily_cap=cap, timezone=tz),
         )
 

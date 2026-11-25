@@ -637,7 +637,10 @@ The caps that exist:
   own limit for direct jobs, team attempts and publication reviews and repairs.
   It defaults to 2 for local agents and 3 for frontier agents. During this
   release, the old `fleet.max_direct_workers` value fills missing per-agent
-  limits when the controller upgrades the settings file.
+  limits when the controller upgrades the settings file. `GET /api/v1/agents`
+  reports `free_workers` as a per-visible-agent hint summing remaining
+  `max_concurrent` slots across the token's visible direct agents (ignoring
+  capacity and usage gates).
 - The usage gate (below) stops new frontier work as a subscription window
   fills.
 

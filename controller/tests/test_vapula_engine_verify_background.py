@@ -21,7 +21,7 @@ from vapula.store import Store
 from test_vapula_engine_beads import CALC, TEST_CALC, BeadFixture, run_unittests
 from test_vapula_engine_beads import CFG as CFG_BEADS
 
-CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
+CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y")
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test"}
 WAIT = 10
 

@@ -24,7 +24,7 @@ from vapula.store import Store
 
 CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),
               Contact("claude", "Claude", "frontier", "claude", ("direct",))),
-             ("o/r",), "x:y", 2)
+             ("o/r",), "x:y")
 SETTINGS = {"integration_branch": "integration", "verify_command": "python -m unittest discover -s tests -v",
             "broker_budget": 3_000_000, "broker_deadline_seconds": 7200}
 PLANNER = Worker("fleet-direct-0123456789abcdef", "http://e", "k", "conv")
@@ -971,7 +971,7 @@ class EngineCfg(Config):
 
 
 def engine_cfg(*extra):
-    return EngineCfg(CFG.contacts + extra, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
+    return EngineCfg(CFG.contacts + extra, CFG.repos, CFG.password_scrypt)
 
 
 class RetiredSmallTierBeadTests(BeadFixture, unittest.TestCase):
@@ -1119,7 +1119,7 @@ class SettingsPlanningTests(unittest.TestCase):
                         "local": ResolvedEngine("opencode", "local", "qwen3-coder:30b",
                                                 "http://mlbox:11434/v1")}[provider]
 
-        cfg = Cfg(CFG.contacts, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
+        cfg = Cfg(CFG.contacts, CFG.repos, CFG.password_scrypt)
         self.eng = engine.Engine(self.store, cfg, self.git, self.cap, workspace_root=self.root, token="T",
                                  mirror=MagicMock(), beads=True)
         self.tid = self.store.create_direct("local", "o/r", "Make a calculator")
@@ -1187,7 +1187,7 @@ class SettingsPlanningTests(unittest.TestCase):
             def settings(self):
                 return Settings()
 
-        self.eng.cfg = LiveCfg(CFG.contacts, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
+        self.eng.cfg = LiveCfg(CFG.contacts, CFG.repos, CFG.password_scrypt)
         self.cap.decide.return_value = ("local", "")
         self.eng.step(self.store.thread(self.tid))
         self.assertEqual(self.store.thread(self.tid)["state"], "stalled")

@@ -575,7 +575,7 @@ class RealWorkerRestartTests(unittest.TestCase):
             isolation.make_worker_writable(workspace)
             store = Store(Path(root) / "vapula.db")
             cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
-                         ("o/r",), config.hash_password("test-password"), 2)
+                         ("o/r",), config.hash_password("test-password"))
             app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None)
             status, headers, _ = app.handle("POST", "/login", {"Content-Type": "application/json"},
                                             b'{"password":"test-password"}')

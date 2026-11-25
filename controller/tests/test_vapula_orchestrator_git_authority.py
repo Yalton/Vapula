@@ -38,7 +38,6 @@ class OrchestratorGitAuthorityTests(unittest.TestCase):
             (Contact("local", "Local", "local", None, ("direct",)),),
             ("yalt/*", "business/*", "Mirrors/*"),
             config.hash_password("pw"),
-            2,
             api_clients=(
                 ApiClient("scanner", hashlib.sha256(b"scan-tok").hexdigest(), ("local",), ("*",),
                           may_report_outcomes=True),

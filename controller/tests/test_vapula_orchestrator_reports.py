@@ -265,7 +265,6 @@ class OrchestratorReportLoopIntegrationTests(unittest.TestCase):
             (Contact("local", "Local", "local", None, ("direct",)),),
             ("yalt/*", "business/*"),
             config.hash_password("pw"),
-            2,
             public_url="https://vapula.test",
             orchestrator=OrchestratorConfig(daily_cap=20, timezone="America/Chicago", digest_interval_seconds=600),
         )

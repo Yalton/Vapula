@@ -31,7 +31,7 @@ class MessengerClientTests(unittest.TestCase):
         cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),
                       Contact("claude", "Claude", "frontier", "claude", ("direct",)),
                       Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
-                     (), config.hash_password("pw"), 2,
+                     (), config.hash_password("pw"),
                      api_clients=(client("fleet", contacts=("local", "claude", "frontier")),
                                   client("other", OTHER_TOKEN)))
         self.engine = MagicMock()

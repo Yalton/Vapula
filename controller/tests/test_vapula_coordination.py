@@ -51,7 +51,7 @@ class PresenceTests(unittest.TestCase):
         self.store = Store(Path(self.tmp.name) / "vapula.db")
         self.addCleanup(self.store.close)
         self.now = [1000.0]
-        self.cfg = Config((), (), "x:y", 2, api_clients=(
+        self.cfg = Config((), (), "x:y", api_clients=(
             config.ApiClient("job", digest(JOB_TOKEN), (), ("yalt/*",)),),
             coordination=CoordinationConfig(True, 10, 30, (
                 CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",), ("register", "discover")),
@@ -149,7 +149,7 @@ class PresenceTests(unittest.TestCase):
         _, old = self.register("revoked")
         _, peer = self.register("kept", token=PEER_TOKEN)
         self.assertEqual(len(self.call("GET", "/api/coordination/agents", cookie=True)[1]), 2)
-        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.app.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
                                   ("register", "discover", "message")),
         )))
@@ -174,14 +174,14 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual(len(self.call("GET", "/api/v1/coordination/agents", first["sessionToken"])[1]), 1)
         self.assertEqual(len(self.call("GET", "/api/v1/coordination/agents", second["sessionToken"])[1]), 1)
         self.assertEqual(self.call("GET", "/api/v1/jobs", first["sessionToken"])[0], 401)
-        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest("rotated"), ("yalt/*",), ("register", "discover")),)))
         self.app.cfg = self.cfg
         self.assertEqual(self.call("GET", "/api/v1/coordination/agents", first["sessionToken"])[0], 401)
         self.assertEqual(self.call("GET", "/api/coordination/agents", cookie=True), (200, []))
 
     def test_disabled_by_default(self):
-        self.app.cfg = Config((), (), "x:y", 2)
+        self.app.cfg = Config((), (), "x:y")
         self.assertEqual(self.register("x")[0], 404)
         self.assertEqual(self.call("GET", "/api/coordination/agents", cookie=True)[0], 404)
 
@@ -355,7 +355,7 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual((status, len(json.loads(raw))), (200, 1))
 
     def test_generic_bridge_through_real_http_listener(self):
-        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
                                   ("register", "discover", "message")),
             CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
@@ -479,7 +479,7 @@ class PresenceTests(unittest.TestCase):
         self.assertNotIn("metadata", peer)
 
     def test_mailbox_replay_scopes_idempotency_and_retention(self):
-        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
                                   ("register", "discover", "message")),
             CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
@@ -549,7 +549,7 @@ class PresenceTests(unittest.TestCase):
 
     def test_mail_to_an_offline_session_waits_for_that_agent_in_that_repository(self):
         """vap-z4yi: an offline session's mail goes to its agent's mailbox in that repository."""
-        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
                                   ("register", "discover", "message")),
             CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
@@ -594,7 +594,7 @@ class PresenceTests(unittest.TestCase):
 
     def test_mail_to_offline_session_without_repository_is_refused_and_never_leaks(self):
         """vap-y1xv: offline session with repository=null must not hold mail in a shared empty-repo bucket."""
-        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
                                   ("register", "discover", "message", "message:any-repo")),
             CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
@@ -624,7 +624,7 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual(hb["mail"]["unread"], 0)
 
     def test_mailbox_repository_switch_revocation_and_cursor_bound(self):
-        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
                                   ("register", "discover", "message")),)))
         self.app.cfg = self.cfg
@@ -648,7 +648,7 @@ class PresenceTests(unittest.TestCase):
                                    sender["sessionToken"])[0], 200)
         narrowed = CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/project-b",),
                                          ("register", "discover", "message"))
-        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (narrowed,)))
+        self.app.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (narrowed,)))
         self.assertEqual(self.call("GET", "/api/v1/coordination/inbox", sender["sessionToken"])[0], 401)
         self.assertEqual(self.call("POST", "/api/v1/coordination/messages",
                                    sender["sessionToken"], payload)[0], 401)
@@ -699,7 +699,7 @@ class PresenceTests(unittest.TestCase):
     def test_owner_sessions_mail_across_repositories_and_without_one(self):
         codex, claude, handoff = "codex-principal-credential", "claude-principal-credential", "handoff-credential"
         owner = ("register", "discover", "message", "message:any-repo")
-        self.cfg = Config((), (), "x:y", 2, api_clients=(
+        self.cfg = Config((), (), "x:y", api_clients=(
             config.ApiClient("job", digest(JOB_TOKEN), (), ("yalt/*",)),),
             coordination=CoordinationConfig(True, 10, 30, (
                 CoordinationPrincipal("codex", digest(codex), ("yalt/*",), owner),
@@ -782,7 +782,7 @@ class PresenceTests(unittest.TestCase):
                                                   "scopes": ["register", "message:any-repo"]}]})
 
     def test_mailbox_through_http_listener(self):
-        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
                                   ("register", "discover", "message")),)))
         self.app.cfg = self.cfg
@@ -829,7 +829,7 @@ class PresenceTests(unittest.TestCase):
         version = subprocess.run(["opencode", "--version"], capture_output=True, text=True, check=True).stdout
         if "v2." not in version:
             self.skipTest("OpenCode v2 required")
-        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
                                   ("register", "discover", "message")),)))
         self.app.cfg = self.cfg
@@ -916,7 +916,7 @@ class SharedBeadsApiTests(unittest.TestCase):
 
     def setUp(self):
         PresenceTests.setUp(self)
-        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.app.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
                                   ("register", "beads:claim"), beads_actor="alice"),
             CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",), ("register",)),
@@ -1049,7 +1049,7 @@ class SharedBeadsApiTests(unittest.TestCase):
                 self.assertEqual(status, 400)
 
     def test_owner_beads_hidden_when_coordination_is_disabled(self):
-        self.app.cfg = Config((), (), "x:y", 2)
+        self.app.cfg = Config((), (), "x:y")
         self.assertEqual(self.call("GET", "/api/coordination/beads", cookie=True)[0], 404)
 
     def test_claim_requires_scope_matching_session_repository_and_enrollment(self):
@@ -1135,7 +1135,7 @@ class SharedBeadsApiTests(unittest.TestCase):
         self.assertEqual(self.store.coordination_claim("workstation", "blank-reply")["state"], "pending")
 
         # A different principal can still get an explicitly empty ready queue.
-        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.app.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             *self.app.cfg.coordination.principals,
             CoordinationPrincipal("second", digest(OTHER_TOKEN), ("yalt/*",),
                                   ("register", "beads:claim"), beads_actor="bob"),
@@ -1170,7 +1170,7 @@ class DelegationOfferTests(unittest.TestCase):
     register = PresenceTests.register
     def setUp(self):
         PresenceTests.setUp(self)
-        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        self.app.cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
                                   ("register", "delegate:offer"), beads_actor="alice"),
             CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),

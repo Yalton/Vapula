@@ -24,7 +24,7 @@ from vapula.store import Store
 _STATE_TMP = tempfile.TemporaryDirectory()
 os.environ["FLEET_OPENCODE_UNCONFIRMED"] = os.path.join(_STATE_TMP.name, "opencode-unconfirmed.json")
 
-CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
+CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y")
 
 
 def setUpModule():

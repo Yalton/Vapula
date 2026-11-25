@@ -795,6 +795,28 @@ class UpgradeTests(FileCase):
         self.assertNotIn("max_direct_workers", json.loads(self.path.read_text())["fleet"])
         self.assertEqual(fleet_settings.load(self.path), saved)
 
+    def test_upgrade_clamps_or_ignores_stale_out_of_range_max_direct_workers(self):
+        # vap-tdtb: stale/out-of-range legacy fleet.max_direct_workers must never crash startup.
+        raw = sample()
+        raw["fleet"]["max_direct_workers"] = 99
+        upgraded = fleet_settings.upgrade(raw)
+        self.assertNotIn("max_direct_workers", upgraded["fleet"])
+        # Agents already had max_concurrent, so they keep their own values.
+        self.assertEqual(upgraded["agents"][0]["max_concurrent"], sample()["agents"][0]["max_concurrent"])
+        # When an agent lacks max_concurrent, an out-of-range legacy int is clamped to [1, MAX_CONCURRENT].
+        raw2 = sample()
+        raw2["fleet"]["max_direct_workers"] = 99
+        del raw2["agents"][0]["max_concurrent"]
+        upgraded2 = fleet_settings.upgrade(raw2)
+        self.assertEqual(upgraded2["agents"][0]["max_concurrent"], fleet_settings.MAX_CONCURRENT)
+        # Non-int stale value is ignored so defaults apply.
+        raw3 = sample()
+        raw3["fleet"]["max_direct_workers"] = "bad"
+        del raw3["agents"][0]["max_concurrent"]
+        upgraded3 = fleet_settings.upgrade(raw3)
+        self.assertNotIn("max_direct_workers", upgraded3["fleet"])
+        self.assertNotIn("max_concurrent", upgraded3["agents"][0])
+
     def test_a_file_without_a_team_gains_the_default_team(self):
         raw = sample()
         raw["fleet"]["local_small_endpoint"] = "http://mlbox:8787/v1"  # after the second engine, before the team

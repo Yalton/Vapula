@@ -34,7 +34,7 @@ class ServerCase(unittest.TestCase):
         self.settings_path = Path(self.dir.name) / "fleet.json"
         write_settings(self.settings_path)
         self.store = Store(Path(self.dir.name) / "m.db")
-        self.cfg = agents.LiveConfig(Config((), ("o/r",), config.hash_password("pw"), 2), self.settings_path)
+        self.cfg = agents.LiveConfig(Config((), ("o/r",), config.hash_password("pw")), self.settings_path)
         self.engine = MagicMock()
         self.engine.post_message.return_value = "queued"
         self.wake = threading.Event()
@@ -60,7 +60,7 @@ class BlankRepositoryJobTests(TeamCase):
 
     def setUp(self):
         super().setUp()
-        owner = agents.LiveConfig(Config((), ("o/r", "o/kit"), config.hash_password("pw"), 4),
+        owner = agents.LiveConfig(Config((), ("o/r", "o/kit"), config.hash_password("pw")),
                                   self.root / "fleet.json")
         self.app = server.App(owner, self.store, self.eng, wake=threading.Event(), ui_dir=None,
                               can_write=lambda repo: repo in {"o/r", "o/kit"},
@@ -478,7 +478,7 @@ class OwnerAgentMessageTests(ServerCase):
 
     def setUp(self):
         super().setUp()
-        self.cfg = agents.LiveConfig(Config((), ("o/r",), config.hash_password("pw"), 2,
+        self.cfg = agents.LiveConfig(Config((), ("o/r",), config.hash_password("pw"),
                                             api_clients=(client(repos=("o/*",)),),
                                             team_limits=(("messages_per_job", 4),)), self.settings_path)
         self.app.cfg = self.cfg

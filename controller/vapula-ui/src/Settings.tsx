@@ -199,6 +199,11 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
 
   const saveAgent = (agent: AgentSettings) => {
     if (!settings || !engineOptions) return;
+    const limit = agent.max_concurrent;
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 16) {
+      setError({ field: at("max_concurrent"), message: "Concurrent job limit must be an integer between 1 and 16." });
+      return;
+    }
     begin();
     const exists = agent.id !== "" && settings.agents.some((a) => a.id === agent.id);
     const agents = exists ? settings.agents.map((a) => (a.id === agent.id ? agent : a)) : [...settings.agents, agent];
@@ -438,9 +443,12 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             onChange={(value) => update({ engine: { ...draft.engine, model: value } })} />}
         <div>
           <label htmlFor="agent-max-concurrent" className={label}>Concurrent job limit</label>
-          <input id="agent-max-concurrent" type="number" min={1} max={16} className={input}
-            value={draft.max_concurrent ?? (isLocal(draft.engine.provider) ? 2 : 3)}
-            onChange={(e) => update({ max_concurrent: Number(e.target.value) })} />
+          <input id="agent-max-concurrent" type="number" min={1} max={16} required className={input}
+            value={draft.max_concurrent ? draft.max_concurrent : ""}
+            onChange={(e) => {
+              const raw = e.target.value.trim();
+              update({ max_concurrent: raw === "" ? 0 : Number(raw) });
+            }} />
           <p className="mt-1 text-xs text-slate-500">Includes direct jobs, team work and publication reviews and repairs.</p>
           <FieldMessage error={error} field={at("max_concurrent")} name="max_concurrent" />
         </div>

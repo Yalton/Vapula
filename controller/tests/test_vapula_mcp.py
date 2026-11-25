@@ -44,7 +44,7 @@ class McpTests(unittest.TestCase):
         self.cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),
                            Contact("claude", "Claude", "frontier", "claude", ("direct",)),
                            Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
-                          (), config.hash_password("pw"), 2,
+                          (), config.hash_password("pw"),
                           api_clients=(client(contacts=("local", "claude", "frontier"),
                                               callback_hosts=("ancilla.lan",)),
                                        client("other", OTHER_TOKEN, contacts=("local",))),
@@ -265,8 +265,8 @@ class McpTests(unittest.TestCase):
                 self.rpc("ping", headers={"Origin": origin})
 
     def test_an_empty_or_opaque_origin_never_passes(self):
-        for cfg in (self.cfg, Config(self.cfg.contacts, (), "x:y", 2, api_clients=self.cfg.api_clients),
-                    Config(self.cfg.contacts, (), "x:y", 2, api_clients=self.cfg.api_clients, public_url="nonsense")):
+        for cfg in (self.cfg, Config(self.cfg.contacts, (), "x:y", api_clients=self.cfg.api_clients),
+                    Config(self.cfg.contacts, (), "x:y", api_clients=self.cfg.api_clients, public_url="nonsense")):
             self.app.cfg = cfg
             for origin in ("", "null", " ", "http://"):
                 with self.subTest(public_url=cfg.public_url, origin=origin):
@@ -502,7 +502,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.store.client_jobs("ancilla") + self.store.client_jobs("other"), [])
 
     def test_the_open_job_cap_reads_as_a_retryable_error(self):
-        self.app.cfg = Config(self.cfg.contacts, (), "x:y", 2, api_clients=(client(max_open_jobs=1),))
+        self.app.cfg = Config(self.cfg.contacts, (), "x:y", api_clients=(client(max_open_jobs=1),))
         self.submit()
         self.assertIn("retry after 60 s", self.refused("submit_job", contact="local", repo="yalt/lab", task="x"))
 
@@ -636,7 +636,7 @@ class McpTests(unittest.TestCase):
     def agents_config(self):
         """The setUp contacts plus an archived one, all in the first token's scope, in reverse order."""
         contacts = self.cfg.contacts + (Contact("old", "Old", "local", None, ("direct",), archived=True),)
-        self.app.cfg = Config(contacts, (), self.cfg.password_scrypt, 2,
+        self.app.cfg = Config(contacts, (), self.cfg.password_scrypt,
                               api_clients=(client(contacts=("old", "frontier", "claude", "local")),
                                            client("other", OTHER_TOKEN, contacts=("local",))))
         self.engine.capacity.decide.side_effect = lambda c: (
@@ -1081,7 +1081,7 @@ class McpOverHttpTests(unittest.TestCase):
     def test_initialize_and_call_over_a_socket(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp) / "m.db")
-            cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y", 2,
+            cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y",
                          api_clients=(client(),))
             app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None)
             ready = []
@@ -1124,7 +1124,7 @@ class VapulaCliTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         cfg = Config((Contact("local", "Local", "local", None, ("direct",), engine="OpenCode · local"),
-                      Contact("old", "Old", "local", None, ("direct",), archived=True)), (), "x:y", 2,
+                      Contact("old", "Old", "local", None, ("direct",), archived=True)), (), "x:y",
                      api_clients=(client(contacts=("local", "old")),))
         engine = MagicMock()
         engine.running_count.return_value = 0
@@ -1200,8 +1200,7 @@ class TeamMcpTests(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.store = Store(Path(self.dir.name) / "m.db")
-        self.cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), config.hash_password("pw"),
-                          2, api_clients=(client(contacts=("local",)),),
+        self.cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), config.hash_password("pw"), api_clients=(client(contacts=("local",)),),
                           team_limits=(("message_interval_seconds", 0),))
         self.team = mcp.TeamServer(self.store, self.cfg)
         self.ids = iter(range(1, 10_000))
@@ -1357,7 +1356,7 @@ class TeamMcpTests(unittest.TestCase):
         self.assertTrue(store_module._team_refusal(result["structuredContent"]))
 
     def test_a_rate_refusal_says_when_to_retry(self):
-        team = mcp.TeamServer(self.store, Config((), (), "x:y", 1))  # the default 10 s spacing
+        team = mcp.TeamServer(self.store, Config((), (), "x:y"))  # the default 10 s spacing
         self.team = team
         self.ok(self.a_p1, "send_to_agent", to="lead", text="one")
         refused = self.refused(self.a_p1, "send_to_agent", to="lead", text="two")
@@ -1506,7 +1505,7 @@ class TeamMcpListenerTests(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.store = Store(Path(self.dir.name) / "m.db")
-        self.team = team = mcp.TeamServer(self.store, Config((), (), "x:y", 1,
+        self.team = team = mcp.TeamServer(self.store, Config((), (), "x:y",
                                                              team_limits=(("message_interval_seconds", 0),)))
         self.tid = self.store.create_team("yalt/lab", "Job", TEAM, ["yalt/lab"])
         self.store.add_pieces(self.tid, [dict(PIECE, id="p1", title="t")])

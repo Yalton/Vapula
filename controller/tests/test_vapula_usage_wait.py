@@ -22,7 +22,7 @@ from test_vapula_engine_beads import BeadFixture, git
 from vapula.store import Store, now
 
 CODEX = Contact("codex", "Codex", "frontier", "codex", ("direct",))
-CFG = EngineConfig((CODEX,), ("o/r",), "x:y", 1)
+CFG = EngineConfig((CODEX,), ("o/r",), "x:y")
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
             "broker_budget": 10, "broker_deadline_seconds": 60}
 NOW = 1_800_000_000.0
@@ -124,7 +124,7 @@ class UsageWaitTests(unittest.TestCase):
                          ("usage-wait", iso(NOW + capacity.USAGE_RECHECK_SECONDS)))
 
     def test_auto_contact_resumes_at_once_on_the_other_provider(self):
-        self.eng.cfg = EngineConfig((Contact("codex", "Nova", "frontier", None, ("direct",)),), ("o/r",), "x:y", 1)
+        self.eng.cfg = EngineConfig((Contact("codex", "Nova", "frontier", None, ("direct",)),), ("o/r",), "x:y")
         self.cap.decide.return_value = ("claude", "")
         tid, _ = self.running()
         self.finish(tid)
@@ -184,7 +184,7 @@ class UsageWaitTests(unittest.TestCase):
                              ("usage-wait", iso(RESET), 0))
 
     def test_auto_contact_waits_when_the_free_pick_is_the_blocked_provider(self):
-        self.eng.cfg = EngineConfig((Contact("codex", "Nova", "frontier", None, ("direct",)),), ("o/r",), "x:y", 1)
+        self.eng.cfg = EngineConfig((Contact("codex", "Nova", "frontier", None, ("direct",)),), ("o/r",), "x:y")
         self.cap.decide.return_value = ("codex", "")
         self.cap.blocked_until.side_effect = lambda c: RESET if c.provider == "codex" else None
         tid, _ = self.running()
@@ -216,7 +216,7 @@ class UsageWaitTests(unittest.TestCase):
 
     def test_local_fallback_contact_still_switches(self):
         self.eng.cfg = EngineConfig((Contact("codex", "Codex", "frontier", "codex", ("direct",),
-                                             local_fallback=True),), ("o/r",), "x:y", 1)
+                                             local_fallback=True),), ("o/r",), "x:y")
         self.cap.decide.return_value = ("local", "")
         tid, aid = self.running()
         save, _ = self.finish(tid)
@@ -333,7 +333,7 @@ class UsageWaitTests(unittest.TestCase):
 
     def test_usage_wait_falls_back_to_local_when_the_contact_allows_it(self):
         self.eng.cfg = EngineConfig((Contact("codex", "Nova", "frontier", None, ("direct",), local_fallback=True),),
-                                    ("o/r",), "x:y", 1)
+                                    ("o/r",), "x:y")
         tid, _ = self.paused(iso(NOW - 60))
         self.cap.decide.return_value = ("local", "")
         self.cap.blocked_until.return_value = RESET  # both frontier providers are still blocked
@@ -385,7 +385,7 @@ class UsageWaitTests(unittest.TestCase):
 
     def test_a_job_switched_off_waits_although_its_agent_may_pass_the_gate(self):
         from dataclasses import replace
-        self.eng.cfg = EngineConfig((replace(CODEX, past_gate=True),), ("o/r",), "x:y", 1)
+        self.eng.cfg = EngineConfig((replace(CODEX, past_gate=True),), ("o/r",), "x:y")
         self.over_the_gate()
         inherit = self.store.create_direct("codex", "o/r", "build it")
         off = self.store.create_direct("codex", "o/r", "build it", past_gate="off")
@@ -827,7 +827,7 @@ class PlannerUsageWaitTests(unittest.TestCase):
 
     def test_local_fallback_planner_still_switches_to_local(self):
         self.eng.cfg = EngineConfig((Contact("codex", "Codex", "frontier", "codex", ("direct",),
-                                             local_fallback=True),), ("o/r",), "x:y", 1)
+                                             local_fallback=True),), ("o/r",), "x:y")
         self.step()
         first = self.store.current_attempt(self.tid)
         self.store.add_events(self.tid, [{"id": "planner-limit", "type": "error",

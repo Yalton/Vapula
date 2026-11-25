@@ -20,7 +20,7 @@ from settings_fixture import EngineConfig
 from vapula.gitea import GiteaError
 from vapula.store import Store
 
-CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y", 2, "fleet")
+CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y", "fleet")
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
             "broker_budget": 10, "broker_deadline_seconds": 60}
 W = Worker("fleet-direct-0123456789abcdef", "http://e", "k", "conv")

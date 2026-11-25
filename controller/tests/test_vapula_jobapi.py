@@ -239,7 +239,7 @@ class JobApiTests(unittest.TestCase):
         self.cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),
                            Contact("claude", "Claude", "frontier", "claude", ("direct",)),
                            Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
-                          (), config.hash_password("pw"), 2,
+                          (), config.hash_password("pw"),
                           api_clients=(client(contacts=("local", "claude", "frontier"),
                                               callback_hosts=("ancilla.lan",)),
                                        client("other", OTHER_TOKEN, may_create_repo=True)),
@@ -384,7 +384,7 @@ class JobApiTests(unittest.TestCase):
         git("checkout", "-q", "main")
 
         forge = gitea.Client("https://repo.example", "bot")
-        cfg = EngineConfig(self.cfg.contacts, self.cfg.repos, self.cfg.password_scrypt, 2)
+        cfg = EngineConfig(self.cfg.contacts, self.cfg.repos, self.cfg.password_scrypt)
         capacity = MagicMock()
         capacity.decide.return_value = ("local", "")
         eng = engine.Engine(self.store, cfg, forge, capacity, workspace_root=root / "workers", token="")
@@ -594,7 +594,7 @@ class JobApiTests(unittest.TestCase):
         self.assertTrue(all(r.limit == 3 and r.open_jobs == 3 for r in results if isinstance(r, JobLimit)))
 
     def test_a_client_past_max_open_jobs_gets_429(self):
-        self.cfg = Config(self.cfg.contacts, (), "x:y", 2,
+        self.cfg = Config(self.cfg.contacts, (), "x:y",
                           api_clients=(client(max_open_jobs=2), client("other", OTHER_TOKEN)))
         self.app.cfg = self.cfg
         self.store.create_direct("local", "yalt/lab", "the owner's own")  # not a client job: not counted
@@ -770,7 +770,7 @@ class JobApiTests(unittest.TestCase):
 
     def test_team_jobs_count_against_max_open_jobs(self):
         self.team_settings()
-        self.cfg = Config(self.cfg.contacts, (), "x:y", 2,
+        self.cfg = Config(self.cfg.contacts, (), "x:y",
                           api_clients=(client(max_open_jobs=2, contacts=("local", "frontier")),
                                        client("other", OTHER_TOKEN)))
         self.app.cfg = self.cfg
@@ -993,7 +993,7 @@ class TrackRecordApiTests(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         self.store = Store(Path(self.dir.name) / "m.db")
         self.cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),), (),
-                          config.hash_password("pw"), 2,
+                          config.hash_password("pw"),
                           api_clients=(client("scanner", TOKEN, may_report_outcomes=True),
                                        client("other", OTHER_TOKEN)))
         self.app = server.App(self.cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None,

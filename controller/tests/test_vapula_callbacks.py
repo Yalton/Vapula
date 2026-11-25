@@ -109,7 +109,7 @@ class DelivererTests(unittest.TestCase):
         self.receiver = Receiver()
         self.addCleanup(self.receiver.close)
         self.store = Store(Path(self.dir.name) / "m.db")
-        self.cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y", 2,
+        self.cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y",
                           api_clients=(client(callback_hosts=("127.0.0.1",)),), public_url="http://devhost:8800")
         self.clock, self.alerts = Clock(), []
         self.deliverer = callbacks.Deliverer(self.store, self.cfg, gitea_url="https://repo.example",
@@ -271,9 +271,9 @@ class DelivererTests(unittest.TestCase):
         self.assertEqual(self.store.callbacks(self.tid)[0]["status"], "pending")
 
     def test_revoked_or_rescoped_client_gives_up_at_once(self):
-        for cfg in (Config(self.cfg.contacts, (), "x:y", 2),
-                    Config(self.cfg.contacts, (), "x:y", 2, api_clients=(client(callback_secret=""),)),
-                    Config(self.cfg.contacts, (), "x:y", 2, api_clients=(client(callback_hosts=("other.lan",)),))):
+        for cfg in (Config(self.cfg.contacts, (), "x:y"),
+                    Config(self.cfg.contacts, (), "x:y", api_clients=(client(callback_secret=""),)),
+                    Config(self.cfg.contacts, (), "x:y", api_clients=(client(callback_hosts=("other.lan",)),))):
             with self.subTest(cfg=cfg):
                 self.store.set_state(self.tid, "queued")
                 self.store.set_state(self.tid, "failed")
@@ -334,7 +334,7 @@ class ApiSecretTests(unittest.TestCase):
     def test_a_callback_needs_a_client_secret(self):
         with tempfile.TemporaryDirectory() as d, patch.object(broker_client, "SOCKET", Path(d) / "none.sock"):
             store = Store(Path(d) / "m.db")
-            cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y", 2,
+            cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y",
                          api_clients=(client(callback_secret="", callback_hosts=("h",)),))
             app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None)
             body = {"contact": "local", "repo": "yalt/lab", "instruction": "x", "callback_url": "http://h/hook"}

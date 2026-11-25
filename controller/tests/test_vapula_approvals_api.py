@@ -45,7 +45,7 @@ class ApprovalApiTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.now = [1000.0]
         scopes = ("register", "discover", "message")
-        cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+        cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
             CoordinationPrincipal("claude-code", digest(CLAUDE), ("yalt/*",), scopes + ("message:any-repo",)),
             CoordinationPrincipal("codex", digest(CODEX), ("yalt/*",), scopes),
             CoordinationPrincipal("mute", digest(MUTE), ("yalt/*",), ("register",)),

@@ -49,7 +49,7 @@ class SettingsApiCase(unittest.TestCase):
         self.wake = threading.Event()
         self.token = "vap_" + "b" * 60  # a real job-API token
         clients = (ApiClient("ancilla", hashlib.sha256(self.token.encode()).hexdigest(), ("codex",), ("o/*",)),)
-        cfg = config.Config((), ("o/r",), config.hash_password("pw"), 2, api_clients=clients)
+        cfg = config.Config((), ("o/r",), config.hash_password("pw"), api_clients=clients)
         self.app = server.App(agents.LiveConfig(cfg, self.path), self.store, MagicMock(), wake=self.wake,
                               ui_dir=None, settings_path=self.path,
                               model_list=models.ModelList(fetch=self.fetch))
