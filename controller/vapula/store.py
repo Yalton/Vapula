@@ -995,7 +995,7 @@ class Store(ApprovalsMixin):
                                        past_gate, goal, base_branch)
 
     def _insert_direct(self, db, contact, repo, instruction, api_client, client_ref, callback_url,
-                       past_gate="inherit", goal=None, base_branch=""):
+                       past_gate="inherit", goal=None, base_branch="", handoff=False):
         if past_gate not in PAST_GATE:
             raise ValueError(f"past_gate must be one of {', '.join(PAST_GATE)}")
         if goal is not None:
@@ -1003,10 +1003,10 @@ class Store(ApprovalsMixin):
         tid = f"d-{secrets.token_hex(6)}"
         v, at = self._bump(db), now()
         db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, api_client,"
-                   " client_ref, callback_url, past_gate, goal_json, base_branch, created_at, updated_at, version)"
-                   " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   " client_ref, callback_url, past_gate, goal_json, base_branch, handoff, created_at, updated_at, version)"
+                   " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                    (tid, contact, repo, instruction, api_client, client_ref, callback_url, past_gate,
-                    json.dumps(goal) if goal is not None else "", base_branch, at, at, v))
+                    json.dumps(goal) if goal is not None else "", base_branch, int(bool(handoff)), at, at, v))
         return tid
 
     def set_past_gate(self, thread_id, value):
@@ -1017,7 +1017,7 @@ class Store(ApprovalsMixin):
                     (value,))
 
     def create_job(self, api_client, client_ref, contact, repo, instruction, callback_url="", max_open=None,
-                   past_gate="inherit", goal=None, base_branch=""):
+                   past_gate="inherit", goal=None, base_branch="", handoff=False, retire_id=None):
         """A direct thread for an API client: (id, True), or (existing id, False) when
         the client already has a job under *client_ref*. Raises JobLimit when the
         client already has *max_open* jobs that are not done.
@@ -1027,21 +1027,27 @@ class Store(ApprovalsMixin):
         job past the cap can slip in between two concurrent submissions."""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            existing = self._claim_job(db, api_client, client_ref, max_open)
+            existing = self._claim_job(db, api_client, client_ref, max_open, retire_id=retire_id)
             if existing is not None:
                 return existing, False
             return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url,
-                                       past_gate, goal, base_branch), True
+                                       past_gate, goal, base_branch, handoff=handoff), True
 
     @staticmethod
-    def _claim_job(db, api_client, client_ref, max_open):
+    def _claim_job(db, api_client, client_ref, max_open, retire_id=None):
         """Inside a BEGIN IMMEDIATE: the id already filed under *client_ref*, else None
-        once JobLimit is ruled out. Direct and team jobs share one open-job limit."""
+        once JobLimit is ruled out. Direct and team jobs share one open-job limit.
+        If *retire_id* matches the existing terminal row, retires its client_ref only
+        after JobLimit passes so a 429 leaves the dead job's client_ref untouched."""
+        existing_id = None
         if client_ref:
             existing = db.execute("SELECT id FROM threads WHERE api_client = ? AND client_ref = ?",
                                   (api_client, client_ref)).fetchone()
             if existing is not None:
-                return existing["id"]
+                if retire_id and existing["id"] == retire_id:
+                    existing_id = existing["id"]
+                else:
+                    return existing["id"]
         if max_open is not None:
             marks = ",".join("?" for _ in JOB_DONE)
             open_jobs = db.execute(f"SELECT COUNT(*) FROM threads WHERE kind IN ('direct', 'team')"
@@ -1049,6 +1055,8 @@ class Store(ApprovalsMixin):
                                    (api_client, *sorted(JOB_DONE))).fetchone()[0]
             if open_jobs >= max_open:
                 raise JobLimit(open_jobs, max_open)
+        if existing_id is not None:
+            db.execute("UPDATE threads SET client_ref = '' WHERE id = ?", (existing_id,))
         return None
 
     def client_jobs(self, api_client, *, done=None, limit=20):
@@ -1064,6 +1072,11 @@ class Store(ApprovalsMixin):
         rows = self._rows("SELECT * FROM threads WHERE api_client = ? AND client_ref = ?",
                           (api_client, client_ref))
         return rows[0] if rows else None
+
+    def retire_client_ref(self, thread_id):
+        """Clear client_ref on a terminal job so a re-issued handoff with a new approval_id can reuse work_id."""
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE threads SET client_ref = '' WHERE id = ?", (thread_id,))
 
     def upsert_ticket(self, thread_id, *, contact_tier, repo, title, issue, container,
                       started_at, stopped_at, contact_id=None, bead="", attempt="", outcome="",
@@ -1908,7 +1921,7 @@ class Store(ApprovalsMixin):
 
     def create_team_job(self, repo, instruction, team, repos, *, api_client="", client_ref="", callback_url="",
                         max_open=None, epic_mode=False, standing_team_id="", spec_uploads_json="",
-                        spec_upload_note="", merge_review=False):
+                        spec_upload_note="", merge_review=False, handoff=False, retire_id=None):
         """(id, True) for a new team job. For an API client: (existing id, False) when
         it already has a job under *client_ref*; JobLimit when it has *max_open* jobs
         that are not done."""
@@ -1917,7 +1930,7 @@ class Store(ApprovalsMixin):
         with closing(self._connect()) as db, db:
             if api_client:
                 db.execute("BEGIN IMMEDIATE")
-                existing = self._claim_job(db, api_client, client_ref, max_open)
+                existing = self._claim_job(db, api_client, client_ref, max_open, retire_id=retire_id)
                 if existing is not None:
                     return existing, False
             version = self._bump(db)
@@ -1934,11 +1947,11 @@ class Store(ApprovalsMixin):
                            (team_key, json.dumps(team), json.dumps(context), stamp))
             db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, team_json, "
                        "repos_json, api_client, client_ref, callback_url, epic_mode, standing_team_id, "
-                       "merge_review, context_json, created_at, updated_at, version) "
-                       "VALUES (?, 'team', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       "merge_review, handoff, context_json, created_at, updated_at, version) "
+                       "VALUES (?, 'team', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (tid, team["lead"], repo, instruction, json.dumps(team), json.dumps(repos),
                         api_client, client_ref, callback_url, int(epic_mode), standing_team_id, int(merge_review),
-                        json.dumps(context), stamp, stamp, version))
+                        int(bool(handoff)), json.dumps(context), stamp, stamp, version))
             if spec_uploads_json:
                 db.execute("INSERT INTO team_specs (thread_id, docs_json, note) VALUES (?, ?, ?)",
                            (tid, spec_uploads_json, spec_upload_note))

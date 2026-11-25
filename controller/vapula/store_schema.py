@@ -355,7 +355,9 @@ MIGRATIONS = {
                 "project_id": "TEXT NOT NULL DEFAULT ''",
                 # A goal job (vap-ec0r.9): its stop condition and caps as JSON, '' for every other chat;
                 # goal_outcome: '' while looping, then 'met' or 'not met: <why>'.
-                "goal_json": "TEXT NOT NULL DEFAULT ''", "goal_outcome": "TEXT NOT NULL DEFAULT ''"},
+                "goal_json": "TEXT NOT NULL DEFAULT ''", "goal_outcome": "TEXT NOT NULL DEFAULT ''",
+                # 1 when the job was explicitly submitted as an operation-map handoff (vap-b526.1).
+                "handoff": "INTEGER NOT NULL DEFAULT 0"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # Written before each OpenCode prompt submission so a new process can observe,
