@@ -1,193 +1,215 @@
-"""Tests for pre-existing base verification failures and missing tests/ directory (vap-v352)."""
-
-from __future__ import annotations
+"""Direct publication with a pre-existing verification failure or no test suite."""
 
 import subprocess
-import sys
-import tempfile
-import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-sys.path.insert(0, str(Path(__file__).parent))
-from fleet import project, recovery
-from fleet.recovery import Candidate, Verification
+import pytest
+
+from fleet import isolation, project, recovery
 from vapula import config, engine
-from vapula.config import Config, Contact
 from vapula.store import Store
 
 
-def _git(repo: Path, *args: str) -> str:
-    res = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
-    return res.stdout.strip()
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
 
 
-def _init_git_repo(path: Path, *, with_tests: bool = False) -> str:
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-b", "main")
-    _git(path, "config", "user.email", "test@example.com")
-    _git(path, "config", "user.name", "Test")
-    (path / "README.md").write_text("# demo\n")
-    if with_tests:
-        (path / "tests").mkdir()
-        (path / "tests" / "test_demo.py").write_text("import unittest\n")
-    _git(path, "add", ".")
-    _git(path, "commit", "-m", "initial")
-    return _git(path, "rev-parse", "HEAD")
+@pytest.fixture
+def publication(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    root = tmp_path
+    remote = root / "source"
+    remote.mkdir()
+    git(remote, "init", "-b", "integration")
+    git(remote, "config", "user.email", "test@example.com")
+    git(remote, "config", "user.name", "Test")
+    store = Store(root / "vapula.db")
+    cfg = config.Config(
+        (config.Contact("local", "Local", "local", None, ("direct",)),),
+        ("yalt/*",), config.hash_password("pw"), 2,
+    )
+    forge = MagicMock()
+    forge.clone_url.return_value = str(remote)
+    forge.open_pull.return_value = {"number": 15, "html_url": "https://gitea.test/yalt/demo/pulls/15"}
+    eng = engine.Engine(store, cfg, forge, MagicMock(), workspace_root=root, token="fixture-token")
+    commands, base_paths = [], []
+    base_unavailable = False
+    launches = {}
+    run = subprocess.run
+    verify_base = eng._verify_base
+
+    def run_base(*args):
+        try:
+            return verify_base(*args)
+        finally:
+            assert all(not path.exists() for path in base_paths)
+
+    def docker(args, **kwargs):
+        if args[0] == isolation.DOCKER:
+            if args[1] == "create":
+                launches[args[args.index("--name") + 1]] = args
+            elif args[1] == "inspect":
+                return subprocess.CompletedProcess(args, 1, "", "No such container")
+            elif args[1] == "rm":
+                launches.pop(args[-1])
+            else:
+                raise AssertionError(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if Path(args[0]).name == "limited-docker":
+            launch = launches[args[-1]]
+            mount = next(arg for arg in launch if arg.endswith(",dst=/workspace"))
+            snapshot = Path(mount.removeprefix("type=bind,src=").removesuffix(",dst=/workspace"))
+            commands.append((launch[-1], launch[-3], launch[launch.index("--network") + 1],
+                             launch[launch.index("--workdir") + 1], kwargs["timeout"]))
+            result = run(["/bin/sh", "-c", launch[-1]], cwd=snapshot, capture_output=True, text=True)
+            return subprocess.CompletedProcess(args, result.returncode, result.stdout, result.stderr)
+        if args[:2] == ["sudo", "chown"]:
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return run(args, **kwargs)
+
+    launch_verify = isolation.verify_with_status
+
+    def capture_base(path, *args, **kwargs):
+        if Path(path).parent.name.startswith("vapula-base-verify-"):
+            base_paths.append(Path(path).parent)
+            if base_unavailable:
+                raise OSError("base verifier unavailable")
+        return launch_verify(path, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    monkeypatch.setattr(isolation, "verify_with_status", capture_base)
+    monkeypatch.setattr(eng, "_verify_base", run_base)
+
+    def publish(*, base_script=None, branch_script=None, command=project.DEFAULT_VERIFY_COMMAND,
+                base_tests=False, delete_tests=False, created=False, base_error=False, **settings):
+        nonlocal base_unavailable
+        base_unavailable = base_error
+        (remote / "README.md").write_text("# demo\n")
+        if base_script is not None:
+            (remote / "verify.sh").write_text(base_script)
+        if base_tests:
+            (remote / "tests").mkdir()
+            (remote / "tests/test_ok.py").write_text(
+                "import unittest\nclass Example(unittest.TestCase):\n    def test_ok(self): pass\n")
+        git(remote, "add", ".")
+        git(remote, "commit", "-m", "starting commit")
+        base = git(remote, "rev-parse", "HEAD")
+        worker = root / "worker"
+        git(root, "clone", str(remote), str(worker))
+        # The original SHA, rather than the current head of the integration branch, is the baseline.
+        (remote / "README.md").write_text("# later\n")
+        git(remote, "commit", "-am", "advance integration")
+        if branch_script is not None:
+            (worker / "verify.sh").write_text(branch_script)
+        if delete_tests:
+            (worker / "tests/test_ok.py").unlink()
+            (worker / "tests").rmdir()
+        (worker / "architecture").mkdir()
+        (worker / "architecture/demo.c4").write_text("model {}\n")
+        (worker / recovery.TOOL_CACHE).mkdir()
+        (worker / recovery.TOOL_CACHE / "marker").touch()
+        repo = "yalt/demo"
+        forge.settings.return_value = dict(project.DEFAULTS, verify_command=command,
+                                          publication_review=False, **settings)
+        tid = store.create_direct("local", repo, "Add architecture map")
+        store.set_repo(tid, repo, created=created)
+        store.set_state(tid, "publishing", retries_used=1)
+        attempt = store.new_attempt(tid, "fleet/arch-map", str(worker), "local", model="m")
+        store.update_attempt(attempt, starting_sha=base, stage="launched", status="FINISHED",
+                             finished_at="2026-11-24T00:00:00Z")
+        eng.step(store.thread(tid))
+        thread = store.thread(tid)
+        body = ""
+        if forge.open_pull.called:
+            assert git(remote, "show", "fleet/arch-map:architecture/demo.c4") == "model {}"
+            body = forge.open_pull.call_args.kwargs["body"]
+        assert not launches
+        return thread, body, commands, base_paths
+
+    return publish
 
 
-class PreexistingVerificationFailureTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.store = Store(self.root / "vapula.db")
-        self.cfg = Config(
-            (Contact("local", "Local", "local", None, ("direct",)),),
-            ("yalt/*", "ancilla/*", "agents/*"),
-            config.hash_password("pw"),
-            2,
-        )
-        self.git = MagicMock()
-        self.git.clone_url.return_value = "https://gitea.test/ancilla/hermes-ancilla.git"
-        self.eng = engine.Engine(
-            self.store, self.cfg, self.git, MagicMock(), workspace_root=self.root, token="tok",
-        )
-
-    def _setup_publishing_thread(
-        self,
-        repo: str,
-        *,
-        verify_command: str = project.DEFAULTS["verify_command"],
-        with_tests: bool = True,
-        repo_created: bool = False,
-    ):
-        ws = self.root / "worker"
-        trusted = Path(str(ws) + "-controller")
-        base_sha = _init_git_repo(trusted, with_tests=with_tests)
-        # Agent adds a docs-only file in trusted candidate checkout.
-        (trusted / "architecture").mkdir(exist_ok=True)
-        (trusted / "architecture" / "map.c4").write_text("model {}\n")
-        ws.mkdir(parents=True, exist_ok=True)
-
-        tid = self.store.create_direct("local", repo, "Add architecture map")
-        self.store.set_state(tid, "publishing", retries_used=1, repo_created=repo_created)
-        aid = self.store.create_attempt(
-            tid, provider="local", model="m", branch="fleet/arch-map",
-            starting_sha=base_sha, workspace=str(ws), container="c1",
-        )
-        self.store.update_attempt(aid, stage="launched", status="FINISHED", finished_at="2026-11-24T00:00:00Z")
-        settings = dict(project.DEFAULTS, verify_command=verify_command, publication_review=False)
-        self.git.settings.return_value = settings
-        self.git.open_pull.return_value = {"number": 15, "html_url": f"https://gitea.test/{repo}/pulls/15", "body": ""}
-        candidate = Candidate(trusted, base_sha, True, "candidate")
-        return tid, aid, trusted, base_sha, candidate
-
-    def test_preexisting_base_failure_publishes_pr_with_note_and_cleans_up_worktree(self):
-        cases = (
-            ("ancilla/hermes-ancilla", "pytest -q",
-             "ERROR collecting tests/test_a.py\nModuleNotFoundError: No module named 'ancilla_lib'"),
-            ("yalt/Anima", "docker compose run test",
-             "/bin/sh: 1: docker: not found"),
-            ("agents/Eyesol8", "uv run pytest",
-             "error: Failed to download Python\nCaused by: Temporary failure in name resolution"),
-        )
-        for idx, (repo, cmd, err_detail) in enumerate(cases):
-            with self.subTest(repo=repo):
-                # Use a fresh subdir per subtest so trusted checkouts don't collide.
-                sub_root = self.root / f"case-{idx}"
-                sub_root.mkdir()
-                self.eng.workspace_root = sub_root
-                self.root_backup = self.root
-                self.root = sub_root
-                try:
-                    tid, _, trusted, _, candidate = self._setup_publishing_thread(repo, verify_command=cmd)
-                finally:
-                    self.root = self.root_backup
-
-                seen_workspaces = []
-
-                def fake_verify(cand, command, **_kwargs):
-                    seen_workspaces.append(cand.workspace)
-                    return Verification(False, err_detail)
-
-                with patch("fleet.recovery.import_candidate", return_value=candidate), \
-                        patch("fleet.recovery.publication_rejected", return_value=False), \
-                        patch("fleet.recovery.verify", side_effect=fake_verify), \
-                        patch("fleet.recovery.commit", return_value="deadbeef"), \
-                        patch("fleet.recovery.push"):
-                    self.eng.step(self.store.thread(tid))
-
-                # Called once for candidate, once for base worktree.
-                self.assertEqual(len(seen_workspaces), 2)
-                self.assertEqual(seen_workspaces[0], trusted)
-                self.assertNotEqual(seen_workspaces[1], trusted)
-                # PR was published (not stalled) with clear verification note in body.
-                self.assertEqual(self.store.thread(tid)["state"], "awaiting-ci")
-                pr_body = self.git.open_pull.call_args.kwargs["body"]
-                self.assertIn("verification fails on base too:", pr_body)
-                self.assertIn(err_detail.splitlines()[0], pr_body)
-                # Disposable base worktree was cleaned up.
-                worktrees = _git(trusted, "worktree", "list")
-                self.assertEqual(len(worktrees.splitlines()), 1)
-
-    def test_branch_introduced_failure_when_base_passes_still_stalls(self):
-        tid, _, trusted, _, candidate = self._setup_publishing_thread(
-            "yalt/Vikman", verify_command="pytest -q",
-        )
-
-        def fake_verify(cand, command, **_kwargs):
-            if cand.workspace == trusted:
-                return Verification(False, "FAILED tests/test_core.py::test_x - AssertionError: 1 != 2")
-            return Verification(True, "10 passed")
-
-        with patch("fleet.recovery.import_candidate", return_value=candidate), \
-                patch("fleet.recovery.publication_rejected", return_value=False), \
-                patch("fleet.recovery.verify", side_effect=fake_verify):
-            self.eng.step(self.store.thread(tid))
-
-        self.assertEqual(self.store.thread(tid)["state"], "stalled")
-        self.git.open_pull.assert_not_called()
-
-    def test_different_failure_class_on_branch_than_base_still_stalls(self):
-        tid, _, trusted, _, candidate = self._setup_publishing_thread(
-            "yalt/Vikman", verify_command="pytest -q",
-        )
-
-        def fake_verify(cand, command, **_kwargs):
-            if cand.workspace == trusted:
-                return Verification(False, "SyntaxError: invalid syntax (app.py, line 3)")
-            return Verification(False, "ModuleNotFoundError: No module named 'vikman'")
-
-        with patch("fleet.recovery.import_candidate", return_value=candidate), \
-                patch("fleet.recovery.publication_rejected", return_value=False), \
-                patch("fleet.recovery.verify", side_effect=fake_verify):
-            self.eng.step(self.store.thread(tid))
-
-        self.assertEqual(self.store.thread(tid)["state"], "stalled")
-        self.git.open_pull.assert_not_called()
-
-    def test_no_tests_directory_with_default_command_passes_with_note(self):
-        tid, _, trusted, _, candidate = self._setup_publishing_thread(
-            "ancilla/inference-router",
-            verify_command=project.DEFAULTS["verify_command"],
-            with_tests=False,
-        )
-        detail = "ImportError: Start directory is not importable: 'tests'"
-        with patch("fleet.recovery.import_candidate", return_value=candidate), \
-                patch("fleet.recovery.publication_rejected", return_value=False), \
-                patch("fleet.recovery.verify", return_value=Verification(False, detail)) as mock_verify, \
-                patch("fleet.recovery.commit", return_value="cafebabe"), \
-                patch("fleet.recovery.push"):
-            self.eng.step(self.store.thread(tid))
-
-        # No need for a second container run when repo has no tests/ dir for the default command.
-        mock_verify.assert_called_once()
-        self.assertEqual(self.store.thread(tid)["state"], "awaiting-ci")
-        pr_body = self.git.open_pull.call_args.kwargs["body"]
-        self.assertIn("nothing to verify", pr_body)
-        self.assertIn("tests/", pr_body)
+def test_verify_base_failure_publishes_with_note_and_same_verifier_environment(publication):
+    script = """set -e
+git rev-parse --is-inside-work-tree >/dev/null
+git rev-parse refs/remotes/origin/integration >/dev/null
+test -f .fleet-cache/marker
+grep -qx '# demo' README.md
+echo "ModuleNotFoundError: No module named 'ancilla_lib'"
+elapsed=0.3
+if test -f architecture/demo.c4; then elapsed=0.7; fi
+echo "===== 78 errors in ${elapsed}s ====="
+exit 1
+"""
+    thread, body, commands, base_paths = publication(
+        base_script=script, command="sh verify.sh", verify_timeout_seconds=120,
+    )
+    assert thread["state"] == "awaiting-ci", thread["reason"]
+    assert "verification fails on base too: ModuleNotFoundError" in body
+    assert len(base_paths) == 1
+    assert commands == [("umask 0007; sh verify.sh", isolation.IMAGE, "none", "/workspace", 120)] * 2
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.parametrize("base_script", [
+    "exit 0",
+    "echo 'assertion failed in another test'; exit 1",
+    "echo 'assertion failed'; exit 2",
+])
+def test_verify_branch_failure_stalls_when_base_passes_or_fails_differently(publication, base_script):
+    thread, body, commands, base_paths = publication(
+        base_script=base_script, branch_script="echo 'assertion failed'; exit 1", command="sh verify.sh",
+    )
+    assert thread["state"] == "stalled", thread["reason"]
+    assert "assertion failed" in thread["reason"]
+    assert not body
+    assert len(commands) == 2 and len(base_paths) == 1
+
+
+def test_verify_success_does_not_run_base(publication):
+    thread, body, commands, base_paths = publication(
+        base_script="exit 1", branch_script="exit 0", command="sh verify.sh",
+    )
+    assert thread["state"] == "awaiting-ci", thread["reason"]
+    assert "Verification note" not in body
+    assert len(commands) == 1 and not base_paths
+
+
+def test_verify_base_error_cleans_up_and_keeps_the_branch_failure(publication):
+    thread, body, commands, base_paths = publication(
+        base_script="echo 'branch failure'; exit 1", command="sh verify.sh", base_error=True,
+    )
+    assert thread["state"] == "stalled", thread["reason"]
+    assert "branch failure" in thread["reason"]
+    assert not body
+    assert len(commands) == 1 and len(base_paths) == 1
+
+
+def test_verify_default_with_no_tests_directory_publishes_with_note(publication):
+    thread, body, commands, base_paths = publication()
+    assert thread["state"] == "awaiting-ci", thread["reason"]
+    assert "nothing to verify: repository has no `tests/` directory" in body
+    assert not commands and not base_paths
+
+
+@pytest.mark.parametrize("created", [False, True])
+def test_verify_default_requires_tests_when_deleted_or_creating_repo(publication, created):
+    thread, body, commands, base_paths = publication(
+        created=created, base_tests=not created, delete_tests=not created,
+    )
+    assert thread["state"] == "stalled", thread["reason"]
+    assert "no tests found" in thread["reason"]
+    assert not body
+    assert len(commands) == 1 and not base_paths
+
+
+@pytest.mark.parametrize("base_script", [None, "echo 'missing dependency'; exit 1"])
+def test_verify_waiver_still_requires_configured_e2e(publication, base_script):
+    command = project.DEFAULT_VERIFY_COMMAND if base_script is None else "sh verify.sh"
+    thread, body, commands, _ = publication(base_script=base_script, command=command,
+                                             e2e_command="echo 'product check failed'; exit 1")
+    assert thread["state"] == "stalled", thread["reason"]
+    assert "product check failed" in thread["reason"]
+    assert not body
+    assert commands[-1][0] == "umask 0007; echo 'product check failed'; exit 1"

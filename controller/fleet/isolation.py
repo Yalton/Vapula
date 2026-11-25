@@ -736,15 +736,25 @@ def _pypi_answers(directory: Path, image: str) -> bool:
 
 def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None = None,
            ecosystem: str | None = None, evidence_dir: Path | None = None) -> tuple[bool, str]:
+    """Run a verifier and return its verdict and diagnostic."""
+    passed, detail, _ = verify_with_status(workspace, command, timeout_seconds=timeout_seconds,
+                                          ecosystem=ecosystem, evidence_dir=evidence_dir)
+    return passed, detail
+
+
+def verify_with_status(workspace: str | Path, command: str, *, timeout_seconds: float | None = None,
+                       ecosystem: str | None = None,
+                       evidence_dir: Path | None = None) -> tuple[bool, str, int | None]:
     """Run *command* in a fresh, network-isolated snapshot of a candidate.
 
     *ecosystem* is a maintenance candidate's enrolled ecosystem. Only "python"
     changes anything: the dependencies are prefetched into a wheelhouse and the
     command runs in a pinned Python image after an offline install. Everything
-    else verifies in the worker image as it always has.
+    else verifies in the worker image as it always has. The exit status is
+    available only when the verifier command ran to completion.
     """
     if not isinstance(command, str) or not command.strip():
-        return False, "verification command is empty"
+        return False, "verification command is empty", None
     source = Path(workspace)
     with tempfile.TemporaryDirectory(prefix="fleet-verify-") as directory:
         snapshot = Path(directory) / "candidate"
@@ -761,14 +771,14 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
         # without changing the retained candidate source.
         make_worker_writable(snapshot)
         if (snapshot / "vendor").is_symlink():
-            return False, "Go vendor directory cannot be a symlink"
+            return False, "Go vendor directory cannot be a symlink", None
         timeout = VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
         image, script, python_mounts = IMAGE, "umask 0007; " + command, []
         if ecosystem == "python":
             try:
                 image = python_image(snapshot)
             except ValueError as exc:  # the candidate's manifest; endoflife.date errors propagate
-                return False, f"no Python image for this candidate: {exc}"
+                return False, f"no Python image for this candidate: {exc}", None
             # Outside the verify timeout the scan's deadline allows. Only the
             # lowest supported minor of each project is pulled: a few slim
             # images at most.
@@ -778,7 +788,7 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
             failure, complete, any_lines = _python_prefetch(snapshot, wheelhouse, requirements,
                                                             image, timeout)
             if failure:
-                return False, failure
+                return False, failure, None
             python_mounts = ["--mount", f"type=bind,src={requirements},dst={PYTHON_REQUIREMENTS},readonly"]
             install = ""
             if any_lines:
@@ -810,23 +820,23 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
                     created = True
                 except subprocess.TimeoutExpired:
                     _await_container(vendor_name, CREATE_GRACE_SECONDS)
-                    return False, "Go module vendoring container could not be created in time"
+                    return False, "Go module vendoring container could not be created in time", None
                 except subprocess.CalledProcessError as exc:
-                    return False, "Go module vendoring container failed: " + (exc.stderr or "")[-2000:]
+                    return False, "Go module vendoring container failed: " + (exc.stderr or "")[-2000:], None
                 vendor = subprocess.run([DOCKER, "start", "--attach", vendor_name], text=True,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         timeout=timeout)
             except subprocess.TimeoutExpired:
-                return False, "Go module vendoring timed out"
+                return False, "Go module vendoring timed out", None
             finally:
                 if not created:
                     _await_container(vendor_name, CREATE_GRACE_SECONDS)
                 stop_worker(vendor_name)
             if vendor.returncode:
-                return False, "Go module vendoring failed: " + (vendor.stdout + vendor.stderr)[-2000:]
+                return False, "Go module vendoring failed: " + (vendor.stdout + vendor.stderr)[-2000:], None
             if any(((snapshot / item).read_bytes() if (snapshot / item).exists() else None)
                    != before for item, before in manifests.items()):
-                return False, "Go vendoring changed the submitted module manifests"
+                return False, "Go vendoring changed the submitted module manifests", None
         name = _name("verifier")
         args = _hardening_args(name, snapshot, network="none", detached=False, create=True) + [
             # Ahead of agent workers when the host is busy (vap-p82y): a verdict waits on the
@@ -873,12 +883,12 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
                                timeout=CREATE_TIMEOUT_SECONDS)
             except subprocess.CalledProcessError as exc:
                 detail = (exc.stderr or exc.stdout or "").strip()[-2000:]
-                return False, f"could not create verifier: {detail}"
+                return False, f"could not create verifier: {detail}", None
             except subprocess.TimeoutExpired:
                 # The same race, one step earlier; reap_stale_verifiers is the
                 # backstop if the container lands after this grace period.
                 _await_container(name, CREATE_GRACE_SECONDS)
-                return False, f"verifier could not be created within {CREATE_TIMEOUT_SECONDS}s"
+                return False, f"verifier could not be created within {CREATE_TIMEOUT_SECONDS}s", None
             with output_path.open("w+b") as output_file:
                 try:
                     process = subprocess.run([str(limited_docker), "start", "--attach", name], text=True,
@@ -886,7 +896,7 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
                                              timeout=timeout)
                 except subprocess.TimeoutExpired as exc:
                     output = output_tail(timeout_error=exc)
-                    result = (False, f"{output}\n{TIMED_OUT} {timeout}s".strip())
+                    result = (False, f"{output}\n{TIMED_OUT} {timeout}s".strip(), None)
         finally:
             try:
                 try:
@@ -914,7 +924,7 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
             detail = output_tail(process)
             if output_path.stat().st_size >= VERIFY_OUTPUT_LIMIT:
                 detail += f"\nverifier output exceeded {VERIFY_OUTPUT_LIMIT} bytes"
-            result = (process.returncode == 0, detail[-12000:])
+            result = (process.returncode == 0, detail[-12000:], process.returncode)
         if evidence_dir is not None:
             from fleet import evidence
             files, omitted = evidence.collect(snapshot, evidence_dir)
