@@ -52,7 +52,7 @@ class VapulaThroughApp:
 
     def __init__(self, store, may_report=True):
         cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),), (),
-                     config.hash_password("pw"), 2,
+                     config.hash_password("pw"),
                      api_clients=(client("scanner", TOKEN, may_report_outcomes=may_report),))
         self.app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None,
                               can_write=lambda repo: True)

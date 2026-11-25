@@ -28,7 +28,7 @@ def publication(tmp_path, monkeypatch):
     store = Store(root / "vapula.db")
     cfg = config.Config(
         (config.Contact("local", "Local", "local", None, ("direct",)),),
-        ("yalt/*",), config.hash_password("pw"), 2,
+        ("yalt/*",), config.hash_password("pw"),
     )
     forge = MagicMock()
     forge.clone_url.return_value = str(remote)

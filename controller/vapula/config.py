@@ -268,7 +268,6 @@ class Config:
     contacts: tuple[Contact, ...]
     repos: tuple[str, ...]
     password_scrypt: str
-    max_direct_workers: int
     new_repo_org: str = "fleet"
     api_clients: tuple[ApiClient, ...] = ()
     public_url: str = ""  # Vapula's own address, for links handed to API clients
@@ -521,8 +520,8 @@ def _coordination(raw) -> CoordinationConfig:
 
 
 def load(path: Path | None = None, *, agent_ids=None) -> Config:
-    """config.json. With *agent_ids* (the fleet settings' agents) its contacts and
-    max_direct_workers are superseded and skipped; API client contacts must be agents."""
+    """config.json. With *agent_ids* (the fleet settings' agents) its contacts are
+    superseded and skipped; API client contacts must be agents."""
     path = path or default_path()
     try:
         raw = json.loads(Path(path).read_text())
@@ -545,9 +544,6 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
     org = raw.get("new_repo_org", "fleet")
     if not isinstance(org, str) or not ORG.match(org):
         raise ConfigError("new_repo_org must be a Gitea org name")
-    workers = raw.get("max_direct_workers", 2) if agent_ids is None else 2
-    if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
-        raise ConfigError("max_direct_workers must be a positive integer")
     stored = raw.get("password_scrypt")
     if not (isinstance(stored, str) and ":" in stored):
         raise ConfigError("password_scrypt missing; run: python3 -m vapula.passwd")
@@ -592,7 +588,7 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
             raise ConfigError(f"compute runner {runner.name}: ticket_secret is a bearer token; "
                               f"run: python3 -m vapula.apitoken --runner {runner.name}")
     orchestrator = _orchestrator(raw.get("orchestrator"))
-    return Config(contacts, tuple(repos), stored, workers, org, clients, public_url.rstrip("/"),
+    return Config(contacts, tuple(repos), stored, org, clients, public_url.rstrip("/"),
                   tuple(team.items()), tuple(origin(o) for o in origins), coordination, compute,
                   orchestrator)
 

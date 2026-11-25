@@ -30,7 +30,7 @@ class NoticeTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.now = [1000.0]
         scopes = ("register", "discover", "message")
-        cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 10 ** 6, (
+        cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 10 ** 6, (
             CoordinationPrincipal("claude-code", digest(CLAUDE), ("yalt/*",), scopes),
             CoordinationPrincipal("codex", digest(CODEX), ("yalt/*",), scopes))))
         self.app = server.App(cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None,

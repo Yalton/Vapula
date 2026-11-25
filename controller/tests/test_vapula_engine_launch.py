@@ -22,7 +22,7 @@ from vapula.store import Store, now
 
 CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",), max_concurrent=1),
               Contact("claude", "Claude", "frontier", "claude", ("direct",))),
-             ("o/r",), "x:y", 1)
+             ("o/r",), "x:y")
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
             "broker_budget": 10, "broker_deadline_seconds": 60}
 
@@ -37,7 +37,7 @@ class SettingsCfg(Config):
         return {("local", "local"): LOCAL_ENGINE, ("claude", "claude"): CLAUDE_ENGINE}.get((contact_id, provider))
 
 
-SETTINGS_CFG = SettingsCfg(CFG.contacts, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
+SETTINGS_CFG = SettingsCfg(CFG.contacts, CFG.repos, CFG.password_scrypt)
 
 
 class LaunchTests(unittest.TestCase):
@@ -100,7 +100,7 @@ class LaunchTests(unittest.TestCase):
             def settings(self):
                 return Settings()
 
-        self.eng.cfg = LiveConfig(CFG.contacts, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
+        self.eng.cfg = LiveConfig(CFG.contacts, CFG.repos, CFG.password_scrypt)
         tid = self.store.create_direct("local", "o/r", "add a flag")
         _, start = self.launch(tid)
         start.assert_not_called()
@@ -110,7 +110,7 @@ class LaunchTests(unittest.TestCase):
 
     def test_non_beaded_quota_handoff_uses_a_new_workspace(self):
         self.eng.cfg = EngineConfig((Contact("auto", "Nova", "frontier", None, ("direct",),
-                                       local_fallback=True),), ("o/r",), "x:y", 1)
+                                       local_fallback=True),), ("o/r",), "x:y")
         tid = self.store.create_direct("auto", "o/r", "finish task")
         old_workspace = self.eng.workspace_root / f"o-r-{tid}-1"
         old_workspace.mkdir(parents=True)
@@ -150,7 +150,7 @@ class LaunchTests(unittest.TestCase):
 
     def test_usage_cap_error_qualifies_but_per_grant_budget_does_not(self):
         self.eng.cfg = Config((Contact("auto", "Nova", "frontier", None, ("direct",),
-                                       local_fallback=True),), ("o/r",), "x:y", 1)
+                                       local_fallback=True),), ("o/r",), "x:y")
         tid = self.store.create_direct("auto", "o/r", "finish task")
         attempt_id = self.store.new_attempt(tid, f"direct/{tid}", "/tmp/unused", "claude")
         attempt = self.store.attempt(attempt_id)
@@ -201,7 +201,7 @@ class LaunchTests(unittest.TestCase):
     def test_worker_capacity_is_independent_for_each_agent(self):
         codex = Contact("codex", "Vector", "frontier", "codex", ("direct",), max_concurrent=1)
         scope = client(contacts=("local", "claude", "codex"), repos=("o/r",))
-        self.eng.cfg = EngineConfig((*CFG.contacts, codex), CFG.repos, CFG.password_scrypt, 1,
+        self.eng.cfg = EngineConfig((*CFG.contacts, codex), CFG.repos, CFG.password_scrypt,
                                     api_clients=(scope,))
         self.cap.decide.side_effect = lambda contact: (contact.provider or contact.tier, "")
         app = server.App(self.eng.cfg, self.store, self.eng, wake=MagicMock(), ui_dir=None,
@@ -772,8 +772,7 @@ class SettingsEngineTests(unittest.TestCase):
         self.assertEqual(self.store.current_attempt(tid)["model"], "qwen3-coder:30b")
 
     def test_without_an_agent_engine_nothing_runs_on_a_default_model(self):
-        tid, start = self.step(self.engine(Config(CFG.contacts, CFG.repos, CFG.password_scrypt,
-                                                  CFG.max_direct_workers)), "local", "local")
+        tid, start = self.step(self.engine(Config(CFG.contacts, CFG.repos, CFG.password_scrypt)), "local", "local")
         start.assert_not_called()
         thread = self.store.thread(tid)
         self.assertEqual(thread["state"], "stalled")
@@ -858,7 +857,7 @@ class AntigravityDirectTests(unittest.TestCase):
         self.git.clone_url.return_value = "https://g/o/r.git"
         self.cap = MagicMock()
         self.cap.decide.return_value = ("antigravity", "")
-        cfg = EngineConfig((Contact("argon", "Argon", "frontier", "antigravity", ("direct",)),), ("o/r",), "x:y", 1)
+        cfg = EngineConfig((Contact("argon", "Argon", "frontier", "antigravity", ("direct",)),), ("o/r",), "x:y")
         self.eng = engine.Engine(self.store, cfg, self.git, self.cap, workspace_root=self.root, token="T")
 
     def tearDown(self):

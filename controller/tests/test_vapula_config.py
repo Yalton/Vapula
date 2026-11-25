@@ -52,7 +52,6 @@ class ConfigTests(unittest.TestCase):
             ("provider on local", lambda d: d["contacts"][0].update(provider="claude")),
             ("unknown mode", lambda d: d["contacts"][0].update(modes=["chat"])),
             ("bad repo", lambda d: d.update(repos=["not a repo"])),
-            ("bad workers", lambda d: d.update(max_direct_workers=0)),
             ("missing hash", lambda d: d.update(password_scrypt="")),
         ]
         for label, mutate in cases:

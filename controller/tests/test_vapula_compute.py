@@ -582,7 +582,7 @@ class ComputeApiTests(unittest.TestCase):
         no_broker.start()
         self.addCleanup(no_broker.stop)
         cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),), (),
-                     config.hash_password("pw"), 2,
+                     config.hash_password("pw"),
                      api_clients=(client(may_run_compute=True), client("other", OTHER_TOKEN)),
                      public_url="http://devhost:8800",
                      compute=ComputeConfig(compute, (ComputeRunner("mlbox", sha(RUNNER_TOKEN), TICKET_SECRET),)))

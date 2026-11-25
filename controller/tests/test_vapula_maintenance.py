@@ -106,7 +106,7 @@ class EnrollmentAPITests(unittest.TestCase):
         engine = MagicMock()
         engine.git = self.git
         cfg = Config((Contact("forge", "Forge", "local", None, ("direct",)),),
-                     ("o/go",), config.hash_password("pw"), 2)
+                     ("o/go",), config.hash_password("pw"))
         self.store = Store(Path(self.tmp.name) / "messenger.db")
         self.app = server.App(cfg, self.store, engine, wake=threading.Event(),
                               ui_dir=None, gitea_url="https://gitea.test")

@@ -53,7 +53,7 @@ class OpenCodeRecoveryTests(unittest.TestCase):
             message_id = store.add_message(thread_id, "steer once")
             runtime = OpenCodeRuntime(store, model="unused", base_url="http://127.0.0.1:1/v1")
             cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
-                         ("lab/repo",), "password-hash", 1)
+                         ("lab/repo",), "password-hash")
             eng = engine.Engine(store, cfg, MagicMock(), MagicMock(), workspace_root=Path(temp),
                                 token="test", opencode_runtime=runtime)
             harness = MagicMock()
@@ -109,7 +109,7 @@ class OpenCodeRecoveryTests(unittest.TestCase):
             store.set_state(thread_id, "running")
             runtime = OpenCodeRuntime(store, model="unused", base_url="http://127.0.0.1:1/v1")
             cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
-                         ("lab/repo",), "password-hash", 1)
+                         ("lab/repo",), "password-hash")
             eng = engine.Engine(store, cfg, MagicMock(), MagicMock(), workspace_root=Path(temp),
                                 token="test", opencode_runtime=runtime)
             try:
@@ -167,7 +167,7 @@ class OpenCodeRecoveryTests(unittest.TestCase):
             store.set_state(thread_id, "running")
             runtime = OpenCodeRuntime(store, model="unused", base_url="http://127.0.0.1:1/v1")
             cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
-                         ("lab/repo",), "password-hash", 1)
+                         ("lab/repo",), "password-hash")
             eng = engine.Engine(store, cfg, MagicMock(), MagicMock(), workspace_root=Path(temp),
                                 token="test", opencode_runtime=runtime)
             try:

@@ -806,13 +806,14 @@ def upgrade(raw) -> dict:
                     data["team"] = scrub_team(data["team"], agent.get("id"), agents)
                 except (KeyError, TypeError, SettingsError):
                     pass  # a malformed team fails validation, naming its own field
-    legacy_limit = _legacy_worker_limit(fleet)
-    if legacy_limit is not None:
-        if isinstance(agents, list):
-            for agent in agents:
-                if isinstance(agent, dict):
-                    agent.setdefault("max_concurrent", legacy_limit)
-        del fleet[LEGACY_WORKER_LIMIT]
+    if LEGACY_WORKER_LIMIT in fleet:
+        raw_limit = fleet.pop(LEGACY_WORKER_LIMIT)
+        if isinstance(agents, list) and any(isinstance(a, dict) and "max_concurrent" not in a for a in agents):
+            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool):
+                clamped = max(1, min(MAX_CONCURRENT, raw_limit))
+                for agent in agents:
+                    if isinstance(agent, dict):
+                        agent.setdefault("max_concurrent", clamped)
     if "team" not in data and isinstance(agents, list) and all(isinstance(a, dict) for a in agents) and agents:
         data["team"] = default_team(agents)
     return data

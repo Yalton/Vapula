@@ -77,7 +77,7 @@ class RouterCase(unittest.TestCase):
     def make_config(self, **scope):
         scope = {"max_compute_runs": 4, "max_compute_cores": 8, "max_compute_runs_per_hour": 50, **scope}
         return Config((Contact("local", "Local", "local", None, ("tickets", "direct")),), (),
-                      config.hash_password("pw"), 2,
+                      config.hash_password("pw"),
                       api_clients=(self.api_client("ancilla", TOKEN, **scope),
                                    self.api_client("other", OTHER_TOKEN, **scope),
                                    client("plain", PLAIN_TOKEN)),

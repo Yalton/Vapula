@@ -25,7 +25,7 @@ CLAUDE = Contact("claude", "Claude", "frontier", "claude", ("direct",))
 LOCAL = Contact("local", "Local", "local", None, ("direct",))
 TICKETS = Contact("scanner", "Scanner", "local", None, ("tickets",))
 RETIRED = Contact("retired", "Retired", "frontier", "claude", ("direct",), archived=True)
-CFG = EngineConfig((CODEX, CLAUDE, LOCAL, TICKETS, RETIRED), ("o/r",), "x:y", 1)
+CFG = EngineConfig((CODEX, CLAUDE, LOCAL, TICKETS, RETIRED), ("o/r",), "x:y")
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
             "broker_budget": 10, "broker_deadline_seconds": 60}
 NOW = 1_800_000_000.0

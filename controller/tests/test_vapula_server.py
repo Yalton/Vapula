@@ -31,7 +31,7 @@ class ServerTests(unittest.TestCase):
         self.store = Store(Path(self.dir.name) / "m.db")
         self.cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),
                            Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
-                          ("o/r",), config.hash_password("pw"), 2)
+                          ("o/r",), config.hash_password("pw"))
         self.engine = MagicMock()
         self.engine.post_message.return_value = "delivered"
         self.wake = threading.Event()
@@ -764,7 +764,7 @@ class AlertTests(unittest.TestCase):
         self.store = Store(Path(self.dir.name) / "m.db")
         cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),
                       Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
-                     ("o/r",), config.hash_password("pw"), 2)
+                     ("o/r",), config.hash_password("pw"))
         self.app = server.App(cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None)
         _, headers, _ = self.app.handle("POST", "/login", {"Content-Type": "application/json"},
                                         json.dumps({"password": "pw"}).encode())
@@ -873,7 +873,7 @@ class LiveUsageTests(unittest.TestCase):
         self.addCleanup(no_broker.stop)
         self.store = Store(Path(self.dir.name) / "m.db")
         self.cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),),
-                          ("o/r",), config.hash_password("pw"), 2)
+                          ("o/r",), config.hash_password("pw"))
         self.calls = []
         self.grants = {"fleet-direct-1": dict(GRANT), "fleet-ticket-1": {**GRANT, "worker": "fleet-ticket-1",
                                                                          "input_tokens": 9}}
@@ -1016,7 +1016,7 @@ class StreamTests(unittest.TestCase):
         self.addCleanup(no_broker.stop)
         self.store = Store(Path(self.dir.name) / "m.db")
         cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),),
-                     ("o/r",), config.hash_password("pw"), 2)
+                     ("o/r",), config.hash_password("pw"))
         self.app = server.App(cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None)
         self.tid = self.store.create_direct("local", "o/r", "x")
 
@@ -1101,7 +1101,7 @@ class ServeConnectionTests(unittest.TestCase):
         store = Store(Path(self.dir.name) / "m.db")
         self.addCleanup(store.close)
         cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),),
-                     ("o/r",), config.hash_password("pw"), 2)
+                     ("o/r",), config.hash_password("pw"))
         self.app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None)
 
     def test_proxy_http_listener_sets_secure_cookie_and_guards_stream(self):

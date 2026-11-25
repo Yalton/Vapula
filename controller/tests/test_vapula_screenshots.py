@@ -36,7 +36,7 @@ class ScreenshotTests(unittest.TestCase):
 
     def test_finish_persists_one_image_and_authenticated_route_survives_workspace_removal(self):
         self.image.write_bytes(png())
-        cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
+        cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y")
         eng = engine.Engine(self.store, cfg, MagicMock(), MagicMock(),
                             workspace_root=self.root, token="t")
         with patch.object(eng, "_cache_final_events"), patch.object(eng, "_stop_attempt") as stop, \
@@ -73,7 +73,7 @@ class ScreenshotTests(unittest.TestCase):
 
     def test_failed_stop_cannot_ingest_worker_image(self):
         self.image.write_bytes(png())
-        cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
+        cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y")
         eng = engine.Engine(self.store, cfg, MagicMock(), MagicMock(),
                             workspace_root=self.root, token="t")
         with patch.object(eng, "_cache_final_events"), \

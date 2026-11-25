@@ -240,8 +240,10 @@ class JobApiRoutes(compute.ComputeRoutes):
         """The agents the client may submit to, in its token's order; ?archived=true adds archived ones.
 
         available says whether a direct job given to the agent now would start rather than wait, and
-        waiting why not. The counts are a snapshot and reserve no slots. A separate planner
-        and a local model's free slots are checked at launch.
+        waiting why not. free_workers is a per-visible-agent hint summing remaining max_concurrent
+        slots across the token's visible direct agents; it ignores capacity and usage gates. The
+        counts are a snapshot and reserve no slots. A separate planner and a local model's free slots
+        are checked at launch.
         """
         archived = ((query or {}).get("archived") or [""])[0]
         if archived not in ("", "true", "false"):

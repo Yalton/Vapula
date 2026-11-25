@@ -93,7 +93,7 @@ class AvatarRouteTests(unittest.TestCase):
         no_broker.start()
         self.addCleanup(no_broker.stop)
         write_settings(self.path)
-        cfg = config.Config((), ("o/r",), config.hash_password("pw"), 2)
+        cfg = config.Config((), ("o/r",), config.hash_password("pw"))
         self.app = server.App(agents.LiveConfig(cfg, self.path), Store(root / "m.db"), MagicMock(),
                               wake=threading.Event(), ui_dir=None, settings_path=self.path,
                               avatars_dir=self.avatars)

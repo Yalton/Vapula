@@ -15,7 +15,7 @@ from vapula import engine
 from vapula.config import Config, Contact
 from vapula.store import Store
 
-CFG = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
+CFG = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y")
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test"}
 
 

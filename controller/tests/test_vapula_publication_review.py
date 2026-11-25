@@ -37,7 +37,7 @@ class PublicationReviewTests(unittest.TestCase):
                                           "publication_review": True}
         self.git.open_pull.return_value = {"number": 4, "html_url": "https://g/pulls/4"}
         cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
-                     ("o/r",), "x:y", 2)
+                     ("o/r",), "x:y")
         self.eng = engine.Engine(self.store, cfg, self.git, MagicMock(),
                                  workspace_root=self.root, token="T")
         self.tid = self.store.create_direct("local", "o/r", "add flag")
@@ -718,7 +718,7 @@ def test_direct_job_default_branch_merge_authority(tmp_path, config, reason):
     tid = store.create_direct("local", "o/r", "add flag")
     store.set_state(tid, "awaiting-ci", pr_number=4, pr_url="https://g/o/r/pulls/4")
     cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
-                 ("o/r",), "x:y", 2)
+                 ("o/r",), "x:y")
     client = gitea.Client("https://g", "token")
     eng = engine.Engine(store, cfg, client, MagicMock(), workspace_root=tmp_path, token="token")
 
@@ -761,7 +761,7 @@ def test_direct_job_retries_unreadable_merge_authority(tmp_path, error, mergeabl
     store = Store(tmp_path / "store.db")
     tid = store.create_direct("local", "o/r", "add flag")
     store.set_state(tid, "awaiting-ci", pr_number=4)
-    cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
+    cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y")
     client = gitea.Client("https://g", "token")
     eng = engine.Engine(store, cfg, client, MagicMock(), workspace_root=tmp_path, token="token")
     config = '{"git_authority":{"merge":"agent"}}'

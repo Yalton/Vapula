@@ -63,7 +63,7 @@ class EndToEnd(ClientCase):
         self.addCleanup(no_broker.stop)
         caller = dataclasses.replace(client("laptop", API_TOKEN, may_run_compute=True),
                                      max_compute_runs=4, max_compute_cores=8, max_compute_runs_per_hour=50)
-        cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), config.hash_password("pw"), 2,
+        cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), config.hash_password("pw"),
                      api_clients=(caller,),
                      compute=ComputeConfig(True, tuple(ComputeRunner(name, sha(token), secret)
                                                        for name, (token, secret) in RUNNERS.items()), (IMAGE,)))

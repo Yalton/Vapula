@@ -32,7 +32,7 @@ class OwnerApprovalTests(unittest.TestCase):
         self.addCleanup(no_broker.stop)
         self.store = Store(Path(temp.name) / "m.db")
         cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",),
-                     config.hash_password("pw"), 2)
+                     config.hash_password("pw"))
         self.now = [500.0]
         self.app = server.App(cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None,
                               coord_clock=lambda: self.now[0])

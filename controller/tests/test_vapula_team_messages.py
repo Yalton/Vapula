@@ -26,8 +26,7 @@ PIECE = {"repo": "o/r", "title": "t", "description": "d", "acceptance": "a", "bu
 
 
 def config(**limits):
-    return Config(contacts=(), repos=("o/r",), password_scrypt="", max_direct_workers=1,
-                  team_limits=tuple(limits.items()))
+    return Config(contacts=(), repos=("o/r",), password_scrypt="", team_limits=tuple(limits.items()))
 
 
 class AddressTests(unittest.TestCase):

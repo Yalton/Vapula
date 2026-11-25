@@ -141,7 +141,6 @@ class HandoffRoundTripTests(unittest.TestCase):
             ),
             ("business/*",),
             config.hash_password("pw"),
-            2,
             api_clients=(self.client,),
             public_url="http://devhost:8080",
         )

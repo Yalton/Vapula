@@ -1129,7 +1129,7 @@ class RealServerTests(_RealServerCase):
             runner = handoff_runner.HandoffRunner(self.root / "handoff.sqlite")
             self.addCleanup(self._remove_handoff_containers, runner.path)
             token_a, token_b = "cli-sender-secret", "cli-receiver-secret"
-            cfg = vapula_config.Config((), (), "x:y", 2, coordination=vapula_config.CoordinationConfig(
+            cfg = vapula_config.Config((), (), "x:y", coordination=vapula_config.CoordinationConfig(
                 True, 10, 120, (
                     vapula_config.CoordinationPrincipal("sender", hashlib.sha256(token_a.encode()).hexdigest(),
                                                          ("yalt/*",), ("register", "delegate:offer"), beads_actor="sender"),
@@ -1449,7 +1449,7 @@ class RealServerTests(_RealServerCase):
             self.addCleanup(service.close)
             self.addCleanup(service.store.close)
             token_a, token_b = "sender-secret", "receiver-secret"
-            cfg = vapula_config.Config((), (), "x:y", 2, coordination=vapula_config.CoordinationConfig(
+            cfg = vapula_config.Config((), (), "x:y", coordination=vapula_config.CoordinationConfig(
                 True, 10, 120, (
                     vapula_config.CoordinationPrincipal("sender", hashlib.sha256(token_a.encode()).hexdigest(),
                                                          ("yalt/*",), ("register", "delegate:offer"), beads_actor="sender"),
@@ -2381,7 +2381,7 @@ class RealServerTests(_RealServerCase):
                 name, hashlib.sha256(token.encode()).hexdigest(), ("yalt/shared",),
                 ("register", "beads:claim"), beads_actor=name)
                 for name, token in (("alice", token_a), ("bob", token_b)))
-            cfg = vapula_config.Config((), (), "x:y", 2,
+            cfg = vapula_config.Config((), (), "x:y",
                                         coordination=vapula_config.CoordinationConfig(True, 10, 30, principals))
             store_path = self.root / "coordination.db"
             store = Store(store_path)
