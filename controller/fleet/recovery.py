@@ -41,6 +41,8 @@ class Verification:
     # Non-empty when verification passed with a caveat (e.g. pre-existing base failure or no tests/, vap-v352).
     note: str = ""
     exit_code: int | None = None
+    # SHA-256 of the primary command's whole output, elapsed times masked (isolation.output_digest).
+    output_digest: str | None = None
 
 
 # The most a rerun of a failed verification's failing tests may take (vap-p82y): a few
@@ -236,11 +238,11 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
     """
     timeout = VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     options = {"timeout_seconds": timeout, **({"ecosystem": ecosystem} if ecosystem else {})}
-    exit_code = None
+    exit_code = digest = None
     if skip_tests:
         passed, detail = True, ""
     elif capture_exit_code:
-        passed, detail, exit_code = isolation.verify_with_status(candidate.workspace, command, **options)
+        passed, detail, exit_code, digest = isolation.verify_with_status(candidate.workspace, command, **options)
     else:
         passed, detail = isolation.verify(candidate.workspace, command, **options)
     flaky_tests = ()
@@ -263,7 +265,8 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
         return Verification(False, f"verification rejected: unittest discovered zero tests\n{detail}".strip())
     if not passed or not e2e_command:
         return Verification(passed, detail, _timed_out(passed, detail), flaky_tests,
-                            exit_code=None if passed else exit_code)
+                            exit_code=None if passed else exit_code,
+                            output_digest=None if passed else digest)
     try:
         destination = evidence.new_run(candidate.workspace)
     except ValueError as exc:

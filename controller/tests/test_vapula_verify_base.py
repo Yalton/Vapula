@@ -83,12 +83,15 @@ def publication(tmp_path, monkeypatch):
     monkeypatch.setattr(eng, "_verify_base", run_base)
 
     def publish(*, base_script=None, branch_script=None, command=project.DEFAULT_VERIFY_COMMAND,
-                base_tests=False, delete_tests=False, created=False, base_error=False, **settings):
+                base_tests=False, delete_tests=False, created=False, base_error=False,
+                fleet_json=None, **settings):
         nonlocal base_unavailable
         base_unavailable = base_error
         (remote / "README.md").write_text("# demo\n")
         if base_script is not None:
             (remote / "verify.sh").write_text(base_script)
+        if fleet_json is not None:
+            (remote / ".fleet.json").write_text(fleet_json)
         if base_tests:
             (remote / "tests").mkdir()
             (remote / "tests/test_ok.py").write_text(
@@ -213,3 +216,50 @@ def test_verify_waiver_still_requires_configured_e2e(publication, base_script):
     assert "product check failed" in thread["reason"]
     assert not body
     assert commands[-1][0] == "umask 0007; echo 'product check failed'; exit 1"
+
+
+def test_verify_silent_failure_on_both_sides_still_stalls(publication):
+    # An exit status alone does not say which check failed (review of #473).
+    thread, body, commands, base_paths = publication(base_script="exit 1", command="sh verify.sh")
+    assert thread["state"] == "stalled", thread["reason"]
+    assert not body
+    assert len(commands) == 2 and len(base_paths) == 1
+
+
+def test_verify_compares_whole_output_not_only_the_kept_tail(publication):
+    # Detail keeps only the last 12000 characters; a different failure before that must still count.
+    tail = "x" * 13000
+    thread, body, _, base_paths = publication(
+        base_script=f"echo 'FAIL test_a'; echo '{tail}'; exit 1",
+        branch_script=f"echo 'FAIL test_b'; echo '{tail}'; exit 1",
+        command="sh verify.sh",
+    )
+    assert thread["state"] == "stalled", thread["reason"]
+    assert not body
+    assert len(base_paths) == 1
+
+
+@pytest.mark.parametrize("fleet_json", ["{not json", "[]", '{"verify_command": "python -m unittest discover -s tests -v"}'])
+def test_verify_no_tests_waiver_needs_a_deliberate_default(publication, fleet_json):
+    # A .fleet.json project.config could not read falls back to the default command; that must not waive.
+    thread, body, _, _ = publication(fleet_json=fleet_json)
+    assert thread["state"] == "stalled", thread["reason"]
+    assert not body
+
+
+def test_verify_no_tests_waiver_with_fleet_json_that_sets_no_command(publication):
+    thread, body, _, _ = publication(fleet_json='{"types": ["web-service"]}')
+    assert thread["state"] == "awaiting-ci", thread["reason"]
+    assert "nothing to verify" in body
+
+
+def test_stale_base_checkouts_are_reaped(publication, tmp_path):
+    import os, time
+    stale = tmp_path / (engine.BASE_VERIFY_PREFIX + "old")
+    (stale / "repo").mkdir(parents=True)
+    old = time.time() - engine.BASE_VERIFY_MAX_AGE_SECONDS - 60
+    os.utime(stale, (old, old))
+    fresh = tmp_path / (engine.BASE_VERIFY_PREFIX + "new")
+    fresh.mkdir()
+    publication(base_script="echo 'missing dependency'; exit 1", command="sh verify.sh")
+    assert not stale.exists() and fresh.exists()

@@ -80,6 +80,10 @@ NO_CHANGE = "the agent finished with no change"
 # note: caveat to surface in the PR body when verification passed despite a pre-existing base failure or no tests/.
 Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pending note", defaults=(False, ""))
 VERIFYING = "verifying the candidate"
+# Disposable checkouts of a job's starting commit (vap-v352), under the workspace root.
+BASE_VERIFY_PREFIX = "vapula-base-verify-"
+# Well beyond two verify timeouts; anything older was left by an interrupted controller.
+BASE_VERIFY_MAX_AGE_SECONDS = 24 * 3600
 MEASURING_BASELINE = "measuring the goal's baseline before iteration 1"
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
 ANTIGRAVITY_QUEUED = "message queued: Antigravity takes it when its current turn ends"
@@ -451,20 +455,22 @@ class Verifications:
             self._runs.pop(str(trusted), None)
 
 
-# Test runners include elapsed time even when reporting identical failures.
-_VERIFY_ELAPSED = re.compile(
-    r"(?m)^(Ran \d+ tests? in |[= ]*(?:\d+ [\w -]+, )*\d+ [\w -]+ in )"
-    r"\d+(?:\.\d+)?s(?=[ =]*$)"
-)
 _VERIFICATION_NOTE = "> **Verification note:** "
 
 
 def _same_verification_failure(candidate, base):
-    # Two test failures can have the same exit status while implicating different tests.
+    """True only when the base commit failed the same verifier in exactly the same way.
+
+    Compares the digest of each run's whole output (elapsed times masked), not the
+    12000-character tail kept in detail, so a change that breaks a different test
+    early in a long output still counts as a new failure. A run that printed
+    nothing never matches: an empty failure says nothing about which check failed.
+    """
     if base is None or base.passed or base.timed_out or candidate.exit_code != base.exit_code:
         return False
-    return (_VERIFY_ELAPSED.sub(r"\1<elapsed>", candidate.detail.strip())
-            == _VERIFY_ELAPSED.sub(r"\1<elapsed>", base.detail.strip()))
+    if not candidate.detail.strip() or not base.detail.strip():
+        return False
+    return candidate.output_digest is not None and candidate.output_digest == base.output_digest
 
 
 def _with_verification_note(body, note):
@@ -2080,10 +2086,21 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         question = self._asked.get(attempt.get("id")) if attempt else None
         return f"{reason}; {OWNER_ASKED}{one_line(question)}" if question else reason
 
+    def _reap_base_checkouts(self, max_age_seconds=BASE_VERIFY_MAX_AGE_SECONDS):
+        """Remove base checkouts a controller restart left behind mid-verification."""
+        cutoff = time.time() - max_age_seconds
+        for leftover in self.workspace_root.glob(BASE_VERIFY_PREFIX + "*"):
+            try:
+                if leftover.is_dir() and not leftover.is_symlink() and leftover.stat().st_mtime < cutoff:
+                    shutil.rmtree(leftover, ignore_errors=True)
+            except OSError:
+                pass
+
     def _verify_base(self, workspace, starting_sha, command, timeout):
         """Run the same verifier on a disposable standalone checkout of the starting commit."""
         try:
-            with tempfile.TemporaryDirectory(prefix="vapula-base-verify-") as directory:
+            self._reap_base_checkouts()
+            with tempfile.TemporaryDirectory(prefix=BASE_VERIFY_PREFIX, dir=self.workspace_root) as directory:
                 # The verifier copies the checkout into its container. A linked worktree's
                 # .git file would point outside that mount and break git-based commands.
                 base = Path(directory) / "repo"
@@ -2105,6 +2122,16 @@ class Engine(workflow_lifecycle.DirectLifecycle):
     def _default_tests_absent(workspace, starting_sha, command):
         if command != project.DEFAULT_VERIFY_COMMAND or (workspace / "tests").is_dir():
             return False
+        # The default command must be the repository's choice, not project.config's fallback
+        # for a .fleet.json it could not read: a broken file must not waive verification.
+        shown = recovery._git(workspace, "show", f"{starting_sha}:.fleet.json", check=False)
+        if shown.returncode == 0:
+            try:
+                declared = json.loads(shown.stdout)
+            except ValueError:
+                return False
+            if not isinstance(declared, dict) or "verify_command" in declared:
+                return False
         # Removing the base tree's tests must still fail verification.
         entry = recovery._git(workspace, "ls-tree", starting_sha, "--", "tests", check=False)
         return entry.returncode == 0 and not entry.stdout
@@ -2413,8 +2440,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if attempt["stage"] in {"pushed", "pr"}:
             body = read_bookkeeping(trusted, pr_body_path(trusted), PR_BODY) or pr_body(thread, "", self._steering(thread))
             raw = _read_regular(review_input_path(trusted))
-            if raw:
-                body = _with_verification_note(body, json.loads(raw).get("verification_note"))
+            try:
+                note = json.loads(raw).get("verification_note") if raw else None
+            except (ValueError, AttributeError):
+                note = None  # a torn or foreign review input: publish without the note
+            body = _with_verification_note(body, note)
             risk_review = next((row for row in reversed(self.store.reviews(thread["id"]))
                                 if row["kind"] == "publication"
                                 and row["piece_id"] == str(attempt["id"])
