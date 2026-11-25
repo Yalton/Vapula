@@ -545,6 +545,50 @@ async def reconcile_transcript(client: OpenCodeClient, session_id: str, prompt_u
     return last_assistant if started else None
 
 
+TOOL_LOOP_IDENTICAL_LIMIT = 4  # consecutive identical (tool, args) calls before aborting
+TOOL_LOOP_NOOP_EDIT_LIMIT = 3  # consecutive no-op edits (oldString == newString) before aborting
+TOOL_LOOP_CYCLE_REPEATS = 3    # repeats of a 2- or 3-step identical tool-call cycle before aborting
+
+
+class _ToolLoopDetector:
+    """Detect degenerate local-model tool-call loops in real time (vap-fd1o)."""
+
+    def __init__(self) -> None:
+        self._recent: list[tuple[str, str]] = []
+        self._noop_edits = 0
+
+    def observe(self, activity: dict[str, Any]) -> str | None:
+        if activity.get("type") != "tool_call" or activity.get("childSessionId"):
+            return None
+        tool = str(activity.get("tool") or "")
+        args = activity.get("args")
+        if (tool == "edit" and isinstance(args, dict)
+                and isinstance(args.get("oldString"), str)
+                and args.get("oldString") == args.get("newString")):
+            self._noop_edits += 1
+            if self._noop_edits >= TOOL_LOOP_NOOP_EDIT_LIMIT:
+                target = args.get("filePath") or "file"
+                return f"aborted: agent stuck in repeated no-op edit loop on {target}"
+        else:
+            self._noop_edits = 0
+        sig = (tool, json.dumps(args, sort_keys=True, separators=(",", ":"), default=str))
+        self._recent.append(sig)
+        if len(self._recent) > 24:
+            self._recent = self._recent[-24:]
+        if (len(self._recent) >= TOOL_LOOP_IDENTICAL_LIMIT
+                and all(item == sig for item in self._recent[-TOOL_LOOP_IDENTICAL_LIMIT:])):
+            return f"aborted: agent stuck in repeated tool-call loop ({tool})"
+        for period in (2, 3):
+            need = period * TOOL_LOOP_CYCLE_REPEATS
+            if len(self._recent) >= need:
+                tail = self._recent[-need:]
+                unit = tail[:period]
+                if len(set(unit)) > 1 and all(tail[i] == unit[i % period] for i in range(need)):
+                    tools = " -> ".join(item[0] for item in unit)
+                    return f"aborted: agent stuck in repeating {period}-step tool-call cycle ({tools})"
+        return None
+
+
 @dataclass
 class _TurnState:
     session_id: str
@@ -711,6 +755,7 @@ class OpenCodeHarness:
         # ones OpenCode created strictly after this instant.
         translator = OpenCodeEventTranslator(self.session_id, user_id, prompt.message_id,
                                              prompt_started_epoch_ms=started_epoch_ms or int(time.time() * 1000))
+        loop_detector = _ToolLoopDetector()
         turn.translator = translator
         translator.register_input(user_id, prompt.text)
         model = prompt.model or self.model
@@ -763,8 +808,15 @@ class OpenCodeHarness:
                     if event.get("type") == "permission.asked":
                         await self._reject_permission(event)
                     activities, done = translator.feed(event, cancelled=turn.abort_requested)
+                    loop_reason = None
                     for source_id, activity in activities:
                         await forward_activity(activity, emit, message_id=prompt.message_id, source_event_id=source_id)
+                        if loop_reason is None:
+                            loop_reason = loop_detector.observe(activity)
+                    if loop_reason is not None and not turn.abort_requested:
+                        if turn.may_have_submitted:
+                            await self._abort_after_failure(turn)
+                        return TurnOutcome(success=False, error=loop_reason)
                     if done:
                         if turn.abort_requested:
                             await turn.abort_done.wait()
