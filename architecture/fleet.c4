@@ -1,0 +1,204 @@
+// Vapula fleet subsystem: scanner daemon, Beads queue, worker harnesses, upkeep maintenance, broker, catalog, and evals.
+
+model {
+  extend vapula.fleet_scanner {
+    scanner_daemon = component 'Fleet Scanner Daemon' {
+      description 'Deterministic oneshot scheduler, watchdog, repo discovery, CI log checks, and PR reconciliation'
+      metadata {
+        source 'controller/agent-fleet-scan.py, controller/agent-fleet-watchdog.py, controller/fleet/scanner_ci.py, controller/fleet/scanner_discovery.py, controller/fleet/scanner_maintenance.py, controller/fleet/scanner_trust.py, controller/fleet/sync.py, controller/fleet/recovery.py, controller/fleet/ci_logs.py, controller/fleet/merge.py, controller/fleet/pull_outcomes.py, controller/fleet/repo_moved.py, controller/fleet/sibling_order.py'
+        entry 'controller/agent-fleet-scan.py'
+      }
+    }
+
+    beads_queue = component 'Beads Queue Client' {
+      description 'Local and shared Beads queue integration, Gitea issue projection, and atomic bd claiming'
+      metadata {
+        source 'controller/fleet/beads.py, controller/fleet/bead_work.py, controller/fleet/server_beads.py, controller/fleet/server_stub.py, controller/fleet/project.py'
+        entry 'controller/fleet/beads.py'
+      }
+    }
+
+    worker_harness = component 'Worker Harnesses & Isolation' {
+      description 'Disposable container isolation, OpenCode/Claude/Antigravity harnesses, evidence capture, and tamper checks'
+      metadata {
+        source 'controller/fleet/launch.py, controller/fleet/isolation.py, controller/fleet/harness_contract.py, controller/fleet/opencode_harness.py, controller/fleet/opencode_worker.py, controller/fleet/opencode_docker.py, controller/fleet/opencode_client.py, controller/fleet/opencode_config.py, controller/fleet/opencode_attribution.py, controller/fleet/opencode_event_size.py, controller/fleet/opencode_identifier.py, controller/fleet/claude_worker.py, controller/fleet/antigravity.py, controller/fleet/antigravity_worker.py, controller/fleet/broker_client.py, controller/fleet/remote_mcp.py, controller/fleet/pin_worker_image.py, controller/fleet/pinned_images.py, controller/fleet/image_smoke.py, controller/fleet/worker_transcript.py, controller/fleet/evidence.py, controller/fleet/try_it.py, controller/fleet/tamper.py, controller/fleet/live_check.py, controller/fleet/journey_walk.py, controller/fleet/bug_outcome.py, controller/fleet/flaky.py, controller/fleet/core_dumps.py, controller/fleet/eol.py'
+        entry 'controller/fleet/launch.py'
+      }
+    }
+
+    fleet_maintenance = component 'Repository Maintenance' {
+      description 'Opt-in fork upkeep, dependency and security advisory scanning, and ecosystem updaters'
+      metadata {
+        source 'controller/fleet/maintenance.py, controller/fleet/maintenance_abandoned.py, controller/fleet/maintenance_choice.py, controller/fleet/maintenance_ci.py, controller/fleet/maintenance_ecosystems.py, controller/fleet/maintenance_go.py, controller/fleet/maintenance_host.py, controller/fleet/maintenance_leads.py, controller/fleet/maintenance_live.py, controller/fleet/maintenance_python.py, controller/fleet/maintenance_scenario.py, controller/fleet/maintenance_upkeep.py, controller/fleet/maintenance_view.py, controller/fleet/review_mining.py'
+        entry 'controller/fleet/maintenance.py'
+      }
+    }
+
+    fleet_settings = component 'Fleet Settings & Usage' {
+      description 'Install configuration, agent roster settings, subscription usage tracking, and view registry'
+      metadata {
+        source 'controller/fleet/settings.py, controller/fleet/install_config.py, controller/fleet/subscription.py, controller/fleet/usage.py, controller/fleet/vapula_client.py, controller/fleet/view_registry.py, controller/fleet/__init__.py'
+        entry 'controller/fleet/settings.py'
+      }
+    }
+  }
+
+  extend vapula.broker_service {
+    credential_broker = component 'Credential Broker Core' {
+      description 'HTTP proxy, grant store, credential vault, and usage metering for frontier agent subscriptions'
+      metadata {
+        source 'controller/broker'
+        entry 'controller/broker/proxy.py'
+      }
+    }
+  }
+
+  extend vapula.catalog_service {
+    module_catalog = component 'Module Catalog Server' {
+      description 'HTTP index serving reusable module repository metadata and tags'
+      metadata {
+        source 'controller/catalog'
+        entry 'controller/catalog/server.py'
+      }
+    }
+  }
+
+  extend vapula.evals_ci {
+    eval_bench = component 'Eval Benchmark Suite' {
+      description 'Agent evaluation runner, task definitions, checks, and test fixtures'
+      metadata {
+        source 'controller/evals'
+        entry 'controller/evals/bench.py'
+      }
+    }
+
+    ci_scope = component 'CI Scope Selector' {
+      description 'Determines affected controller test targets from changed files in CI'
+      metadata {
+        source '.gitea/ci_scope.py'
+        entry '.gitea/ci_scope.py'
+      }
+    }
+  }
+
+  // Static import edges from scanner_daemon
+  vapula.fleet_scanner.scanner_daemon -> vapula.fleet_scanner.beads_queue 'projects and claims beads'
+  vapula.fleet_scanner.scanner_daemon -> vapula.controller_app.controller_config 'reads Gitea and config'
+  vapula.fleet_scanner.scanner_daemon -> vapula.fleet_scanner.fleet_maintenance 'schedules upkeep runs'
+  vapula.fleet_scanner.scanner_daemon -> vapula.fleet_scanner.fleet_settings 'reads fleet settings'
+  vapula.fleet_scanner.scanner_daemon -> vapula.controller_app.job_engine 'triggers ticket jobs'
+  vapula.fleet_scanner.scanner_daemon -> vapula.controller_app.mcp_gateway 'notifies MCP callbacks'
+  vapula.fleet_scanner.scanner_daemon -> vapula.fleet_scanner.worker_harness 'launches ticket workers'
+
+  // Static import edges from beads_queue
+  vapula.fleet_scanner.beads_queue -> vapula.fleet_scanner.fleet_maintenance 'tracks maintenance beads'
+  vapula.fleet_scanner.beads_queue -> vapula.fleet_scanner.fleet_settings 'reads Beads server settings'
+  vapula.fleet_scanner.beads_queue -> vapula.fleet_scanner.worker_harness 'passes bead context'
+
+  // Static import edges from worker_harness
+  vapula.fleet_scanner.worker_harness -> vapula.fleet_scanner.beads_queue 'updates bead status'
+  vapula.fleet_scanner.worker_harness -> vapula.fleet_scanner.fleet_maintenance 'runs maintenance checks'
+  vapula.fleet_scanner.worker_harness -> vapula.fleet_scanner.fleet_settings 'reads harness settings'
+
+  // Static import edges from fleet_maintenance
+  vapula.fleet_scanner.fleet_maintenance -> vapula.fleet_scanner.beads_queue 'files upkeep beads'
+  vapula.fleet_scanner.fleet_maintenance -> vapula.fleet_scanner.fleet_settings 'reads upkeep policy'
+  vapula.fleet_scanner.fleet_maintenance -> vapula.fleet_scanner.scanner_daemon 'coordinates upkeep scans'
+  vapula.fleet_scanner.fleet_maintenance -> vapula.fleet_scanner.worker_harness 'runs upkeep workers'
+
+  // Static import edges from broker, evals
+  vapula.broker_service.credential_broker -> vapula.fleet_scanner.fleet_settings 'reads subscription config'
+  vapula.broker_service.credential_broker -> vapula.fleet_scanner.worker_harness 'validates worker grants'
+  vapula.evals_ci.eval_bench -> vapula.fleet_scanner.fleet_maintenance 'evaluates maintenance tasks'
+  vapula.evals_ci.eval_bench -> vapula.fleet_scanner.fleet_settings 'loads eval settings'
+  vapula.evals_ci.eval_bench -> vapula.controller_app.job_engine 'exercises job engine'
+  vapula.evals_ci.eval_bench -> vapula.fleet_scanner.worker_harness 'exercises worker harnesses'
+
+  // Runtime & outside dependencies
+  vapula.fleet_scanner.beads_queue -> beads_server 'claims and syncs beads via bd/Dolt' {
+    metadata {
+      runtime 'yes'
+      source 'controller/fleet/server_beads.py'
+    }
+  }
+  vapula.fleet_scanner.worker_harness -> docker_engine 'runs disposable worker containers' {
+    metadata {
+      runtime 'yes'
+      source 'controller/fleet/isolation.py'
+    }
+  }
+  vapula.fleet_scanner.worker_harness -> llm_server 'connects local workers to OpenAI-compatible LLM' {
+    metadata {
+      runtime 'yes'
+      source 'controller/fleet/opencode_config.py'
+    }
+  }
+  vapula.fleet_scanner.worker_harness -> vapula.broker_service.credential_broker 'requests frontier API proxy' {
+    metadata {
+      runtime 'yes'
+      source 'controller/fleet/broker_client.py'
+    }
+  }
+  vapula.broker_service.credential_broker -> anthropic_api 'proxies Claude API requests' {
+    metadata {
+      runtime 'yes'
+      source 'controller/broker/proxy.py'
+    }
+  }
+  vapula.broker_service.credential_broker -> openai_api 'proxies OpenAI Codex API requests' {
+    metadata {
+      runtime 'yes'
+      source 'controller/broker/proxy.py'
+    }
+  }
+  vapula.fleet_scanner.scanner_daemon -> gitea 'polls issues and updates PRs' {
+    metadata {
+      runtime 'yes'
+      source 'controller/agent-fleet-scan.py'
+    }
+  }
+  vapula.fleet_scanner.fleet_maintenance -> gitea 'checks advisories and opens upkeep PRs' {
+    metadata {
+      runtime 'yes'
+      source 'controller/fleet/maintenance.py'
+    }
+  }
+}
+
+views {
+  view fleet_overview of vapula.fleet_scanner {
+    title 'Fleet Scanner — Components'
+    include *
+    autoLayout TopBottom
+  }
+
+  view fleet_scanner_daemon of vapula.fleet_scanner.scanner_daemon {
+    title 'Fleet Scanner Daemon'
+    include *
+    autoLayout TopBottom
+  }
+
+  view fleet_beads_queue of vapula.fleet_scanner.beads_queue {
+    title 'Beads Queue Client'
+    include *
+    autoLayout TopBottom
+  }
+
+  view fleet_worker_harness of vapula.fleet_scanner.worker_harness {
+    title 'Worker Harnesses & Isolation'
+    include *
+    autoLayout TopBottom
+  }
+
+  view fleet_maintenance_view of vapula.fleet_scanner.fleet_maintenance {
+    title 'Repository Maintenance'
+    include *
+    autoLayout TopBottom
+  }
+
+  view fleet_settings_view of vapula.fleet_scanner.fleet_settings {
+    title 'Fleet Settings & Usage'
+    include *
+    autoLayout TopBottom
+  }
+}
