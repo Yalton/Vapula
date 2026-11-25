@@ -238,6 +238,21 @@ class ComputeConfig:
         return found
 
 
+DEFAULT_ORCHESTRATOR_DAILY_CAP = 20
+
+
+@dataclass(frozen=True)
+class OrchestratorConfig:
+    """Owner-set orchestrator daily brake (vap-b526.3).
+
+    daily_cap caps combined orchestrator-initiated frontier job starts and live-session
+    re-prompts per day in timezone (default 20, America/Chicago). When reached, work
+    waits until the next day (no Inbox ask).
+    """
+    daily_cap: int = DEFAULT_ORCHESTRATOR_DAILY_CAP
+    timezone: str = "America/Chicago"
+
+
 @dataclass(frozen=True)
 class Config:
     contacts: tuple[Contact, ...]
@@ -252,6 +267,7 @@ class Config:
     mcp_origins: tuple[str, ...] = ()
     coordination: CoordinationConfig = field(default_factory=CoordinationConfig)
     compute: ComputeConfig = field(default_factory=ComputeConfig)
+    orchestrator: OrchestratorConfig = field(default_factory=OrchestratorConfig)
 
     def may_run_compute(self, client):
         """Whether *client* may use the compute routes: the feature is on and it holds the scope."""
@@ -556,8 +572,32 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
         if hashlib.sha256(runner.ticket_secret.encode()).hexdigest() in tokens:
             raise ConfigError(f"compute runner {runner.name}: ticket_secret is a bearer token; "
                               f"run: python3 -m vapula.apitoken --runner {runner.name}")
+    orchestrator = _orchestrator(raw.get("orchestrator"))
     return Config(contacts, tuple(repos), stored, workers, org, clients, public_url.rstrip("/"),
-                  tuple(team.items()), tuple(origin(o) for o in origins), coordination, compute)
+                  tuple(team.items()), tuple(origin(o) for o in origins), coordination, compute,
+                  orchestrator)
+
+
+def _orchestrator(raw) -> OrchestratorConfig:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    if raw is None:
+        return OrchestratorConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("orchestrator must be an object")
+    unknown = set(raw) - {"daily_cap", "timezone"}
+    if unknown:
+        raise ConfigError(f"orchestrator: unknown key(s): {', '.join(sorted(unknown))}")
+    cap = raw.get("daily_cap", DEFAULT_ORCHESTRATOR_DAILY_CAP)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
+        raise ConfigError("orchestrator.daily_cap must be a non-negative integer")
+    tz = raw.get("timezone", "America/Chicago")
+    if not isinstance(tz, str) or not tz.strip():
+        raise ConfigError("orchestrator.timezone must be an IANA timezone name")
+    try:
+        ZoneInfo(tz.strip())
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        raise ConfigError(f"orchestrator.timezone {tz!r} is not a valid IANA timezone") from None
+    return OrchestratorConfig(daily_cap=cap, timezone=tz.strip())
 
 
 def origin(url):
