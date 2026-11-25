@@ -2789,8 +2789,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                       if finished["detail"] else f"review repair ended with {status}")
             self.store.set_state(thread["id"], "stalled", reason)
             return False
-        verification_base = None if thread["repo_created"] or (
-            self.series_repo(thread) and builder["bead_seq"] >= 1) else builder["starting_sha"]
+        verification_base = None if thread["repo_created"] else builder["starting_sha"]
         gated = self.gate(attempt, trusted, str(Path(f"{trusted}-repair-base")), settings,
                           verification_base=verification_base)
         if gated.pending:
@@ -2863,7 +2862,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                         worker_evidence_path(thread_repo, n))
                 # Save consumed worker metadata before the commit/merge checkpoint.
                 _write_private(bead_metadata_path(thread_repo, n), json.dumps(
-                    {"assumptions": assumptions, "request": request}))
+                    {"assumptions": assumptions, "request": request,
+                     "verification_note": verification.note}))
                 sha = recovery.commit(candidate, f"{neutralize(bead['title'])} (fleet {tid}, bead {n}/{total})")
                 self.store.update_attempt(attempt["id"], commit_sha=sha)
                 # Both paths are controller-owned and local: no credential, no worker git.
@@ -2992,10 +2992,21 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         summary = evidence.render(thread_repo)
         if summary:
             body += "\n\n" + summary
+        notes = []
+        for i in range(1, total + 1):
+            raw_meta = _read_regular(bead_metadata_path(thread_repo, i))
+            if raw_meta:
+                vnote = json.loads(raw_meta).get("verification_note", "")
+                if vnote and vnote not in notes:
+                    notes.append(vnote)
+        verification_note = "; ".join(notes)
+        if verification_note:
+            body += f"\n\n**Verification note**\n\n{neutralize(verification_note)}"
         _write_private(pr_body_path(thread_repo), body)
         _write_private(review_input_path(thread_repo), json.dumps({
             "intent": body, "assumptions": collected,
-            "summary": self._builder_summary(attempt), "verification": settings["verify_command"]}))
+            "summary": self._builder_summary(attempt), "verification": settings["verify_command"],
+            **({"verification_note": verification_note} if verification_note else {})}))
         self.store.update_attempt(attempt["id"], stage="committed", commit_sha=self._head(thread_repo))
         self.store.set_state(tid, "publishing", note, bead_seq=total + 1)
 
@@ -3039,7 +3050,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if not done_already:
                 return self._fail_attempt(thread, attempt, "the agent finished with no change")
             return (None, assumptions, request), why
-        return self._verify(trusted, attempt, (candidate, assumptions, request), candidate, settings)
+        verification_base = None if thread["repo_created"] else start
+        return self._verify(trusted, attempt, (candidate, assumptions, request), candidate, settings,
+                            verification_base=verification_base)
 
     def _verifying(self, thread):
         """Leave a thread publishing while its verification runs, saying so once."""

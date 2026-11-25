@@ -263,3 +263,83 @@ def test_stale_base_checkouts_are_reaped(publication, tmp_path):
     fresh.mkdir()
     publication(base_script="echo 'missing dependency'; exit 1", command="sh verify.sh")
     assert not stale.exists() and fresh.exists()
+
+
+def test_beaded_job_waives_pre_existing_base_verification_failure_and_notes_pr(tmp_path, monkeypatch):
+    """vap-o7ih: beaded direct jobs (all Forge/local jobs) use the same base-failure waiver as single-session jobs."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    root = tmp_path
+    remote = root / "source"
+    remote.mkdir()
+    git(remote, "init", "-b", "integration")
+    git(remote, "config", "user.email", "test@example.com")
+    git(remote, "config", "user.name", "Test")
+    (remote / "README.md").write_text("# demo\n")
+    (remote / "verify.sh").write_text("echo \"ModuleNotFoundError: No module named 'vikman'\"; exit 1\n")
+    git(remote, "add", ".")
+    git(remote, "commit", "-m", "starting commit")
+    base = git(remote, "rev-parse", "HEAD")
+
+    store = Store(root / "vapula.db")
+    cfg = config.Config(
+        (config.Contact("local", "Local", "local", None, ("direct",)),),
+        ("yalt/*",), config.hash_password("pw"),
+    )
+    forge = MagicMock()
+    forge.clone_url.return_value = str(remote)
+    forge.open_pull.return_value = {"number": 22, "html_url": "https://gitea.test/yalt/vikman/pulls/22"}
+    forge.settings.return_value = dict(project.DEFAULTS, verify_command="sh verify.sh",
+                                       publication_review=False)
+    eng = engine.Engine(store, cfg, forge, MagicMock(), workspace_root=root, token="fixture-token", beads=True)
+
+    launches = {}
+    run = subprocess.run
+
+    def docker(args, **kwargs):
+        if args[0] == isolation.DOCKER:
+            if args[1] == "create":
+                launches[args[args.index("--name") + 1]] = args
+            elif args[1] == "inspect":
+                return subprocess.CompletedProcess(args, 1, "", "No such container")
+            elif args[1] == "rm":
+                launches.pop(args[-1])
+            else:
+                raise AssertionError(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if Path(args[0]).name == "limited-docker":
+            launch = launches[args[-1]]
+            mount = next(arg for arg in launch if arg.endswith(",dst=/workspace"))
+            snapshot = Path(mount.removeprefix("type=bind,src=").removesuffix(",dst=/workspace"))
+            result = run(["/bin/sh", "-c", launch[-1]], cwd=snapshot, capture_output=True, text=True)
+            return subprocess.CompletedProcess(args, result.returncode, result.stdout, result.stderr)
+        if args[:2] == ["sudo", "chown"]:
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", docker)
+
+    tid = store.create_direct("local", "yalt/vikman", "Delete unused helpers")
+    store.set_plan(tid, 0, [{"title": "Delete unused helpers", "description": "Delete dead code",
+                             "acceptance": "Helpers removed"}], "planner")
+    thread_repo = root / f"{tid}-1-thread"
+    git(root, "clone", str(remote), str(thread_repo))
+    worker = root / f"{tid}-1-bead1-1"
+    git(root, "clone", str(thread_repo), str(worker))
+    (worker / "README.md").write_text("# demo updated\n")
+
+    store.set_state(tid, "publishing", bead_seq=1, retries_used=1)
+    attempt = store.new_attempt(tid, f"direct/{tid}", str(worker), "local", bead_seq=1, model="m")
+    store.update_attempt(attempt, starting_sha=base, stage="launched", status="FINISHED",
+                         finished_at="2026-11-25T00:00:00Z")
+
+    # Step 1: _publish_bead verifies, compares with base, waives pre-existing ModuleNotFoundError, lands series.
+    eng.step(store.thread(tid))
+    assert store.thread(tid)["state"] == "publishing"
+    assert store.thread(tid)["bead_seq"] == 2
+    # Step 2: push and open PR with Verification note.
+    eng.step(store.thread(tid))
+    thread = store.thread(tid)
+    assert thread["state"] == "awaiting-ci", thread["reason"]
+    body = forge.open_pull.call_args.kwargs["body"]
+    assert "Verification note" in body
+    assert "verification fails on base too: ModuleNotFoundError" in body
