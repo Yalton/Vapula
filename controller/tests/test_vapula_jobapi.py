@@ -39,7 +39,8 @@ def client(name="ancilla", token=TOKEN, **scope):
                      scope.get("max_open_jobs", config.MAX_OPEN_JOBS), scope.get("may_merge_review", False),
                      scope.get("may_pass_usage_gate", False), scope.get("may_report_outcomes", False),
                      scope.get("may_submit_goal_jobs", False), scope.get("may_hand_off_projects", False),
-                     scope.get("may_run_compute", False))
+                     scope.get("may_run_compute", False),
+                     may_submit_jobs=scope.get("may_submit_jobs", True))
 
 
 class ConfigTests(unittest.TestCase):
@@ -197,6 +198,15 @@ class ApiTokenCliTests(unittest.TestCase):
         self.assertFalse(json.loads(self.path.read_text())["api_clients"][0]["may_submit_goal_jobs"])
         token = self.run_cli("ancilla", "--may-submit-goal-jobs").strip().splitlines()[-1]
         self.assertTrue(config.load(self.path).api_client(token).may_submit_goal_jobs)
+
+    def test_may_submit_jobs_defaults_true_and_can_be_revoked_for_peer_tokens(self):
+        token = self.run_cli("desk", "--contact", "local", "--repo", "yalt/*").strip().splitlines()[-1]
+        self.assertTrue(config.load(self.path).api_client(token).may_submit_jobs)
+        peer = self.run_cli("peer-ro", "--no-may-submit-jobs").strip().splitlines()[-1]
+        loaded = config.load(self.path).api_client(peer)
+        self.assertFalse(loaded.may_submit_jobs)
+        self.assertEqual(loaded.contacts, ())
+        self.assertEqual(loaded.repos, ())
 
     def test_project_handoff_defaults_off_and_is_granted_without_rotating_the_token(self):
         # vap-uxa7: the owner grants an existing MCP client project handoff; its token keeps working.

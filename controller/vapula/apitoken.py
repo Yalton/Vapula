@@ -160,6 +160,9 @@ def main(argv=None, path=None) -> None:
                         help="direct jobs may set past_usage_gate on and run past the usage gate (default off)")
     parser.add_argument("--may-report-outcomes", action=argparse.BooleanOptionalAction, default=None,
                         help="may report closed fleet pull requests for the track record (the scanner; default off)")
+    parser.add_argument("--may-submit-jobs", action=argparse.BooleanOptionalAction, default=None,
+                        help="may submit or modify fleet jobs (default on; pass --no-may-submit-jobs for a "
+                             "read-only peer token)")
     parser.add_argument("--may-submit-goal-jobs", action=argparse.BooleanOptionalAction, default=None,
                         help="may submit goal jobs, loops that run iterations until a stop condition or a "
                              "cap (default off)")
@@ -210,14 +213,15 @@ def main(argv=None, path=None) -> None:
         print(f"revoked {args.name} in {path}; restart vapula.service to apply")
         return
     if entry is None:
-        if not args.contact or not (args.repo or args.may_create_repo):
-            raise SystemExit("a new client needs --contact and --repo (or --may-create-repo)")
+        if args.may_submit_jobs is not False and (not args.contact or not (args.repo or args.may_create_repo)):
+            raise SystemExit("a new client needs --contact and --repo (or --may-create-repo, or --no-may-submit-jobs)")
         entry = {"name": args.name}
         clients.append(entry)
     for key, value in (("contacts", args.contact), ("repos", args.repo),
                        ("may_create_repo", args.may_create_repo), ("may_merge_review", args.may_merge_review),
                        ("may_pass_usage_gate", args.may_pass_usage_gate),
                        ("may_report_outcomes", args.may_report_outcomes),
+                       ("may_submit_jobs", args.may_submit_jobs),
                        ("may_submit_goal_jobs", args.may_submit_goal_jobs),
                        ("may_hand_off_projects", args.may_hand_off_projects),
                        ("may_run_compute", args.may_run_compute),
@@ -234,6 +238,7 @@ def main(argv=None, path=None) -> None:
     entry.setdefault("may_merge_review", False)
     entry.setdefault("may_pass_usage_gate", False)
     entry.setdefault("may_report_outcomes", False)
+    entry.setdefault("may_submit_jobs", True)
     entry.setdefault("may_submit_goal_jobs", False)
     entry.setdefault("may_hand_off_projects", False)
     entry.setdefault("may_run_compute", False)
