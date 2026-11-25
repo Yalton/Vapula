@@ -3389,7 +3389,7 @@ class Store(ApprovalsMixin):
         return rows[0]["png"] if rows else None
 
     def settle_opencode_attempt(self, attempt_id, thread_id, event, status, *, bead_seq=0, series=0,
-                                piece_id="", role=""):
+                                piece_id="", role="", detail=""):
         """Commit the last turn event and worker outcome before publishing can observe it."""
         if status not in {"FINISHED", "ERROR"}:
             raise ValueError("invalid OpenCode attempt outcome")
@@ -3404,7 +3404,11 @@ class Store(ApprovalsMixin):
                        " piece_id, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                        (thread_id, event["id"], event.get("timestamp"), json.dumps(event), bead_seq, series,
                         piece_id, role))
-            db.execute("UPDATE attempts SET status = ?, team_token_hash = '' WHERE id = ?", (status, attempt_id))
+            if detail:
+                db.execute("UPDATE attempts SET status = ?, detail = ?, team_token_hash = '' WHERE id = ?",
+                           (status, detail, attempt_id))
+            else:
+                db.execute("UPDATE attempts SET status = ?, team_token_hash = '' WHERE id = ?", (status, attempt_id))
             self._release_pushes(db, attempt_id)
             v = self._bump(db)
             db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, thread_id))

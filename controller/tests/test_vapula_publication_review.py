@@ -465,6 +465,78 @@ class PublicationReviewTests(unittest.TestCase):
                                  f"refs/heads/{branch}"], capture_output=True, text=True)
         return result.stdout.strip() if result.returncode == 0 else ""
 
+    def test_publication_repair_error_records_detail_on_attempt_and_stall_reason(self):
+        """vap-7isd: ERROR attempts persist their last error message on attempt.detail and stall reason."""
+        resolved = fleet_settings.ResolvedEngine("opencode", "codex", "gpt-5", "http://local")
+        worker = isolation.Worker("fleet-direct-repair", "http://e", "k", "c", isolation.OPENCODE)
+        builder = self.store.current_attempt(self.tid)
+        with self.store._connect() as db:
+            db.execute("UPDATE attempts SET provider = 'codex' WHERE id = ?", (builder["id"],))
+        self.store.add_review(self.tid, str(builder["id"]), "publication", 1, "local", "m",
+                              "changes", ["fix bug"], scope_hash=self.head, risk="low", risk_reasons=[])
+
+        def cache_error(thread, attempt):
+            self.store.add_events(thread["id"], [{"id": "err-1", "type": "error", "timestamp": "t",
+                                                  "error": "upstream 502 bad gateway"}],
+                                  bead_seq=attempt["bead_seq"], series=attempt["series"],
+                                  piece_id=attempt["piece_id"], role=attempt["role"])
+
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker), \
+                patch.object(self.eng, "worker_status", return_value="ERROR"), \
+                patch.object(self.eng, "_cache_final_events", side_effect=cache_error), \
+                patch.object(self.eng, "_stop_attempt"), \
+                patch("fleet.isolation.reclaim_candidate"):
+            self.eng.step(self.store.thread(self.tid))  # start repair
+            self.eng.step(self.store.thread(self.tid))  # settle ERROR
+        repair = next(a for a in self.store.attempts(self.tid) if a["role"] == "publication-repair")
+        self.assertEqual(repair["status"], "ERROR")
+        self.assertEqual(repair["detail"], "upstream 502 bad gateway")
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "stalled")
+        self.assertIn("upstream 502 bad gateway", thread["reason"])
+
+    def test_publication_repair_usage_limit_enters_usage_wait_and_resumes_publishing(self):
+        """vap-7isd: usage-limit ERROR during publication repair enters usage-wait and resumes publishing."""
+        resolved = fleet_settings.ResolvedEngine("opencode", "codex", "gpt-5", "http://local")
+        worker = isolation.Worker("fleet-direct-repair", "http://e", "k", "c", isolation.OPENCODE)
+        builder = self.store.current_attempt(self.tid)
+        with self.store._connect() as db:
+            db.execute("UPDATE attempts SET provider = 'codex' WHERE id = ?", (builder["id"],))
+        self.store.add_review(self.tid, str(builder["id"]), "publication", 1, "local", "m",
+                              "changes", ["fix bug"], scope_hash=self.head, risk="low", risk_reasons=[])
+
+        def cache_limit(thread, attempt):
+            self.store.add_events(thread["id"], [{"id": "err-limit", "type": "error", "timestamp": "t",
+                                                  "error": "You have hit your usage limit for Codex"}],
+                                  bead_seq=attempt["bead_seq"], series=attempt["series"],
+                                  piece_id=attempt["piece_id"], role=attempt["role"])
+
+        self.eng.capacity.decide = lambda _c: (None, "codex at 100%")
+        self.eng.capacity.blocked_until = lambda _c: self.eng.clock() + 3600
+        with patch.object(self.eng, "_publication_engine", return_value=resolved), \
+                patch.object(self.eng, "spawn", return_value=worker), \
+                patch.object(self.eng, "worker_status", return_value="ERROR"), \
+                patch.object(self.eng, "_cache_final_events", side_effect=cache_limit), \
+                patch.object(self.eng, "_stop_attempt"), \
+                patch("fleet.isolation.reclaim_candidate"):
+            self.eng.step(self.store.thread(self.tid))  # start repair
+            self.eng.step(self.store.thread(self.tid))  # hit usage limit -> usage-wait
+        repair = next(a for a in self.store.attempts(self.tid) if a["role"] == "publication-repair")
+        self.assertEqual(repair["status"], "usage-wait")
+        self.assertIn("usage limit", repair["detail"])
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "usage-wait")
+        self.assertTrue(thread["resume_at"])
+
+        # Once usage is available again, _on_usage_wait resumes back to publishing (not queued).
+        self.eng.clock = lambda: 4_000_000_000
+        self.eng.capacity.decide = lambda _c: ("codex", "")
+        self.eng.capacity.blocked_until = lambda _c: None
+        self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(self.store.thread(self.tid)["state"], "publishing")
+        self.assertIsNone(self.eng._publication_attempt(self.store.thread(self.tid), builder, "publication-repair"))
+
 
 class ContractReviewTests(unittest.TestCase):
     """vap-ec0r.8: the reviewer sees declared readers and writers of what a diff touches."""

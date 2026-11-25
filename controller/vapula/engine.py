@@ -1070,9 +1070,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         return provider == "local"
 
     def usage_limit_hit(self, attempt):
-        """True when the attempt's own events carry a subscription usage-limit error."""
+        """True when the attempt's own events or recorded error detail carry a subscription usage-limit error."""
         events = [event for word in usage.LIMIT_SEARCH for event in self.store.attempt_events_saying(attempt, word)]
-        return usage.limit_hit(events)
+        if usage.limit_hit(events):
+            return True
+        return bool(attempt.get("detail") and usage.limit_error(attempt["detail"]))
 
     def sign_in_expired(self, attempt):
         """True when an Antigravity attempt ended on agy's expired sign-in."""
@@ -1304,7 +1306,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         # A local pick (an Auto contact that falls back) never waits for frontier usage.
         blocked = self._blocked_until(contact) if provider in usage.PROVIDERS else None
         if provider is not None and (blocked is None or blocked <= self.clock()):
-            self.store.set_state(thread["id"], "queued", "usage available again; resuming", resume_at="")
+            attempts = self.store.attempts(thread["id"])
+            latest = attempts[-1] if attempts else None
+            target = ("publishing" if latest and latest["status"] == "usage-wait"
+                      and latest["role"] in {"publication-review", "publication-repair"} else "queued")
+            self.store.set_state(thread["id"], target, "usage available again; resuming", resume_at="")
             return
         resume_at = self._recheck_at(blocked) if provider is not None else self._resume_at(contact)
         if resume_at != thread["resume_at"]:
@@ -1973,6 +1979,25 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return capacity.LOCAL_SLOT_WAIT
         return f"{self._clean(exc, 300)}{cleanup}"
 
+    def _last_error_detail(self, attempt):
+        """Last top-level error message recorded for *attempt*, or '' when none exists (vap-7isd)."""
+        last = ""
+        after = attempt["event_seq"]
+        while True:
+            batch = self.store.events(attempt["thread_id"], after=after)
+            for row in batch:
+                after = row["seq"]
+                event = row["event"]
+                if (row["role"] == attempt["role"] and row["piece_id"] == attempt["piece_id"]
+                        and (attempt["bead_seq"] < 1 or (row["bead_seq"], row["series"])
+                             == (attempt["bead_seq"], attempt["series"]))
+                        and event.get("type") == "error" and not event.get("childSessionId")):
+                    text = event.get("error") or event.get("detail")
+                    if isinstance(text, str) and text.strip():
+                        last = text.strip()
+            if len(batch) < 500:
+                return self._clean(last, 500) if last else ""
+
     def finish_worker(self, thread, attempt, status, *, fallback_agent=None):
         """Stop a worker and durably record an eligible quota handoff; StopFailed propagates."""
         if attempt["runtime"] != "opencode":
@@ -1981,10 +2006,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         switched = (attempt["detail"] == fallback_detail or
                     status != "FINISHED" and fallback_agent is not None and self.quota_fallback(
                         thread, attempt, fallback_agent))
+        error_detail = attempt["detail"]
+        if status != "FINISHED" and not switched and not error_detail:
+            error_detail = self._last_error_detail(attempt)
         # A failed Docker stop leaves this attempt live for retry. Persist the
         # observed result first so a later poll cannot replace an approval.
         self.store.update_attempt(attempt["id"], status=status,
-                                  detail=fallback_detail if switched else attempt["detail"])
+                                  detail=fallback_detail if switched else error_detail)
         self._stop_attempt(attempt)
         if not self.store.coordination_help_reservation(thread["id"]):
             isolation.reclaim_candidate(attempt["workspace"])
@@ -2000,7 +2028,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 png, width, height = captured
                 self.store.add_screenshot(attempt["id"], png, width, height)
         self.store.update_attempt(attempt["id"], status="quota-switch" if switched else status,
-                                  detail=fallback_detail if switched else attempt["detail"], finished_at=now())
+                                  detail=fallback_detail if switched else error_detail, finished_at=now())
         return switched
 
     def gate(self, attempt, trusted, clone, settings, consume=lambda workspace: None, *,
@@ -2284,9 +2312,12 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 return
             if self._retry_capacity(thread, self.store.attempt(attempt["id"])):
                 return
-            if attempt["provider"] in usage.PROVIDERS and self.usage_limit_hit(attempt):
-                return self._pause_for_usage(thread, self.store.attempt(attempt["id"]))
-            return self._fail_attempt(thread, self.store.attempt(attempt["id"]), f"the agent ended {status}")
+            finished = self.store.attempt(attempt["id"])
+            if finished["provider"] in usage.PROVIDERS and self.usage_limit_hit(finished):
+                return self._pause_for_usage(thread, finished)
+            reason = (f"the agent ended {status}: {self._clean(finished['detail'], 200)}"
+                      if finished["detail"] else f"the agent ended {status}")
+            return self._fail_attempt(thread, finished, reason)
         self.store.set_state(thread["id"], "publishing", usage_pauses=0)
 
     def _resume_claude(self, thread, attempt):
@@ -2491,7 +2522,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         for row in reversed(self.store.attempts(thread["id"])):
             if row["role"] != role or row["continuation_of"] != builder["id"]:
                 continue
-            if row["status"] == "launch-failed":
+            if row["status"] in {"launch-failed", "usage-wait"}:
                 continue
             if not row["finished_at"] and row["stage"] != "launched":
                 # A restart between recording the container name and its worker
@@ -2687,13 +2718,19 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self.finish_worker(thread, attempt, status)
         if status != "FINISHED":
             spent = self._goal_review_spent(thread, builder)
+            finished = self.store.attempt(attempt["id"])
+            if finished["provider"] in usage.PROVIDERS and self.usage_limit_hit(finished):
+                self._pause_for_usage(thread, finished, save=False)
+                return False
             if spent:  # a Retry would only start another reviewer the budget cannot pay for
                 earlier = [row for row in self.store.reviews(thread["id"])
                            if row["kind"] == "publication" and row["piece_id"] == str(builder["id"])]
                 return self._publication_skipped(thread, trusted, builder["commit_sha"],
                                                  f"the reviewer ended {status} and {spent}",
                                                  earlier[-1] if earlier else None)
-            self.store.set_state(thread["id"], "stalled", f"reviewer ended with {status}")
+            reason = (f"reviewer ended with {status}: {self._clean(finished['detail'], 200)}"
+                      if finished["detail"] else f"reviewer ended with {status}")
+            self.store.set_state(thread["id"], "stalled", reason)
             return False
         saved = review_result_path(trusted, round_)
         if not saved.exists():
@@ -2734,7 +2771,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if status == "no-change":
             return False
         if status != "FINISHED":
-            self.store.set_state(thread["id"], "stalled", f"review repair ended with {status}")
+            finished = self.store.attempt(attempt["id"])
+            if finished["provider"] in usage.PROVIDERS and self.usage_limit_hit(finished):
+                self._pause_for_usage(thread, finished, save=False)
+                return False
+            reason = (f"review repair ended with {status}: {self._clean(finished['detail'], 200)}"
+                      if finished["detail"] else f"review repair ended with {status}")
+            self.store.set_state(thread["id"], "stalled", reason)
             return False
         verification_base = None if thread["repo_created"] or (
             self.series_repo(thread) and builder["bead_seq"] >= 1) else builder["starting_sha"]
