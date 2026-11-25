@@ -18,18 +18,22 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import sys
 import time
 from contextlib import closing
 from dataclasses import dataclass
 from typing import Sequence
 
-from vapula import approvals
+from vapula import approvals, config, jobs, orchestrator_handoff
 
 BLOCK_PRINCIPAL = "orchestrator-blocks"
 DIGEST_PRINCIPAL = "orchestrator-digests"
 ORCHESTRATOR_SCOPE = "orchestrator"
 MAX_DIGEST_SUMMARY = 200
 MAX_DIGEST_LINE = 400
+# Raw thread states that represent genuine owner-facing blockers.
+# usage-wait is deliberately excluded: daily brake / usage-gate waits never ask the Inbox (vap-b526.3).
+BLOCKED_STATES = frozenset({"stalled", "needs-you", "failed"})
 
 DEFAULT_BLOCK_OPTIONS = (
     {"key": "unblock", "label": "I resolved the blocker — resume work", "rec": True},
@@ -46,6 +50,7 @@ class BlockedItem:
     repo: str = ""
     url: str = ""
     options: Sequence[dict] | None = None
+    thread_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -165,13 +170,14 @@ class OrchestratorReporter:
                     client_ref=f"{approvals.ORCH_BLOCK_PREFIX}{digest}",
                     label=label, at=ts,
                 )
-                for block, _ in chunk:
+                for (block, _), created_item in zip(chunk, batch["items"]):
                     db.execute(
-                        "INSERT INTO orchestrator_active_blocks (work_id, batch_id, created_at) "
-                        "VALUES (?, ?, ?) "
+                        "INSERT INTO orchestrator_active_blocks (work_id, batch_id, thread_id, item_id, created_at) "
+                        "VALUES (?, ?, ?, ?, ?) "
                         "ON CONFLICT(work_id) DO UPDATE SET batch_id = excluded.batch_id, "
+                        "thread_id = excluded.thread_id, item_id = excluded.item_id, "
                         "created_at = excluded.created_at",
-                        (block.work_id, batch["id"], ts),
+                        (block.work_id, batch["id"], block.thread_id, created_item["id"], ts),
                     )
                 created.append(batch)
         return created
@@ -283,3 +289,227 @@ class OrchestratorReporter:
                 )
                 created.append(batch)
         return created
+
+
+def _thread_meta(thread: dict) -> tuple[str, str, str]:
+    """Return (work_id, title, tracker_url) for a handoff thread."""
+    order = None
+    try:
+        order = orchestrator_handoff.extract_work_order(thread.get("instruction"))
+    except orchestrator_handoff.HandoffError:
+        order = None
+    if order is not None:
+        tracker_url = (order.get("tracker_ref") or {}).get("url") or ""
+        return order["work_id"], order["title"], tracker_url
+    work_id = thread.get("client_ref") or thread["id"]
+    first_line = next((line.strip() for line in (thread.get("instruction") or "").splitlines() if line.strip()), "")
+    return work_id, first_line or work_id, ""
+
+
+class OrchestratorReportLoop:
+    """Periodic runtime loop wiring OrchestratorReporter into Vapula (vap-hca3).
+
+    Each pass:
+    1. Consumes owner answers to blocked-item Inbox questions and acts on the thread.
+    2. Scans orchestrator-tracked (handoff=1) threads for new blockers and finished work.
+    3. Flushes buffered finished work into a short Inbox digest on the configured cadence.
+    """
+
+    def __init__(
+        self,
+        store,
+        engine,
+        cfg=None,
+        *,
+        gitea_url: str = "",
+        clock=time.time,
+        digest_interval: float | None = None,
+    ):
+        self.store = store
+        self.engine = engine
+        self.cfg = cfg
+        self.gitea_url = gitea_url
+        self.clock = clock
+        self.reporter = OrchestratorReporter(store, clock=clock)
+        if digest_interval is not None:
+            self.digest_interval = float(digest_interval)
+        elif cfg is not None and getattr(cfg, "orchestrator", None) is not None:
+            self.digest_interval = float(cfg.orchestrator.digest_interval_seconds)
+        else:
+            self.digest_interval = float(config.DEFAULT_ORCHESTRATOR_DIGEST_INTERVAL)
+
+    def run_once(self, *, force_digest: bool = False) -> dict[str, int]:
+        """Run one pass: consume answers, detect blocks & finished work, and flush digest if due."""
+        at = self.clock()
+        answers_acted = self._consume_block_answers(at)
+        blocks_reported, finished_recorded = self._scan_handoff_threads(at)
+        digests_flushed = self._maybe_flush_digest(at, force=force_digest)
+        return {
+            "answers_acted": answers_acted,
+            "blocks_reported": blocks_reported,
+            "finished_recorded": finished_recorded,
+            "digests_flushed": digests_flushed,
+        }
+
+    def _lookup_block_target(self, item_id: str) -> tuple[str, str]:
+        """Return (work_id, thread_id) for a blocked approval item, or ('', '')."""
+        with closing(self.store._connect()) as db:
+            row = db.execute(
+                "SELECT work_id, thread_id FROM orchestrator_active_blocks WHERE item_id = ?",
+                (item_id,),
+            ).fetchone()
+            if row is not None:
+                return row["work_id"], row["thread_id"]
+        return "", ""
+
+    def _consume_block_answers(self, at: float) -> int:
+        acted = 0
+        for batch in self.reporter.read_block_answers():
+            for item in batch["items"]:
+                if item["acted_at"] is not None or item["dismissed"]:
+                    continue
+                answer = (item.get("answer") or "").strip()
+                note = (item.get("note") or "").strip()
+                if not answer and not note:
+                    continue
+                _, thread_id = self._lookup_block_target(item["id"])
+                acted_text = self._act_on_answer(thread_id, answer, note)
+                res = self.store.approval_acted(
+                    item["id"], BLOCK_PRINCIPAL, ORCHESTRATOR_SCOPE, acted_text[: approvals.MAX_ACTED], at=at,
+                )
+                if res == "ok":
+                    acted += 1
+        return acted
+
+    def _act_on_answer(self, thread_id: str, answer: str, note: str) -> str:
+        if not thread_id:
+            return f"noted owner answer {answer or 'note'} (no linked thread)"
+        thread = self.store.thread(thread_id)
+        if thread is None:
+            return f"noted owner answer {answer or 'note'} (thread {thread_id} missing)"
+
+        if note and answer != "cancel":
+            try:
+                self.engine.post_message(thread_id, f"[Owner Inbox answer]: {note}")
+            except (PermissionError, ValueError, KeyError):
+                pass
+
+        if answer == "unblock" or (not answer and note):
+            try:
+                self.engine.retry(thread_id)
+                return f"resumed {thread_id}"
+            except (ValueError, KeyError) as exc:
+                return f"noted unblock for {thread_id} ({exc})"
+        if answer in ("reassign", "cancel"):
+            stop_reason = ("Stopped for reassignment via Inbox" if answer == "reassign"
+                           else "Cancelled by owner via Inbox")
+            if thread["kind"] == "direct" and thread["state"] in {"stalled", "failed"}:
+                self.store.set_state(thread_id, "stopped", stop_reason)
+                return f"{'stopped' if answer == 'reassign' else 'cancelled'} {thread_id}"
+            try:
+                self.engine.stop(thread_id)
+                return (f"stopped {thread_id} for reassignment" if answer == "reassign"
+                        else f"cancelled {thread_id}")
+            except (ValueError, KeyError) as exc:
+                return f"noted {answer} for {thread_id} ({exc})"
+        return f"recorded answer {answer!r} for {thread_id}"
+
+    def _scan_handoff_threads(self, at: float) -> tuple[int, int]:
+        public_url = getattr(self.cfg, "public_url", "") if self.cfg is not None else ""
+        blocked_items: list[BlockedItem] = []
+        finished_recorded = 0
+        for thread in self.store.handoff_threads():
+            work_id, title, tracker_url = _thread_meta(thread)
+            pieces = self.store.pieces(thread["id"]) if thread.get("kind") == "team" else ()
+            view = jobs.view(thread, gitea_url=self.gitea_url, public_url=public_url, pieces=pieces)
+            raw_state = (thread.get("state") or "").strip().lower()
+            link = view.get("url") or tracker_url
+
+            retry_pending = bool(thread.get("retry_requested")) or (thread.get("reason") or "") == "retry requested"
+            if raw_state in BLOCKED_STATES and not retry_pending:
+                reason = (thread.get("reason") or "").strip() or f"job {raw_state}"
+                blocked_items.append(BlockedItem(
+                    work_id=work_id,
+                    title=title,
+                    reason=reason,
+                    repo=thread.get("repo") or "",
+                    url=link,
+                    thread_id=thread["id"],
+                ))
+                continue
+
+            if orchestrator_handoff.map_job_state(view) == "done":
+                followups = int(thread.get("followups") or 0)
+                if self._record_finished_once(
+                    thread["id"], followups,
+                    FinishedItem(
+                        work_id=work_id,
+                        title=title,
+                        repo=thread.get("repo") or "",
+                        pr_url=view.get("pr_url") or "",
+                        url=link,
+                        summary=(thread.get("reason") or "").strip(),
+                    ),
+                    at=at,
+                ):
+                    finished_recorded += 1
+
+        blocks_reported = 0
+        if blocked_items:
+            try:
+                batches = self.reporter.report_blocks(blocked_items, at=at)
+                blocks_reported = sum(len(b["items"]) for b in batches)
+            except approvals.ApprovalError as exc:
+                print(f"vapula: orchestrator block report deferred ({exc})", file=sys.stderr)
+        return blocks_reported, finished_recorded
+
+    def _record_finished_once(self, thread_id: str, followups: int, item: FinishedItem, *, at: float) -> bool:
+        """Record a finished thread at most once per (thread_id, followups) inside one transaction."""
+        with closing(self.store._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            seen = db.execute(
+                "SELECT 1 FROM orchestrator_reported_finished WHERE thread_id = ? AND followups = ?",
+                (thread_id, followups),
+            ).fetchone()
+            if seen is not None:
+                return False
+            db.execute(
+                "INSERT INTO orchestrator_reported_finished (thread_id, followups, recorded_at) VALUES (?, ?, ?)",
+                (thread_id, followups, at),
+            )
+            db.execute(
+                "INSERT INTO orchestrator_finished_buffer "
+                "(work_id, title, repo, pr_url, url, summary, finished_at, digest_batch_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, '') "
+                "ON CONFLICT(work_id) WHERE digest_batch_id = '' DO UPDATE SET "
+                "title = excluded.title, repo = excluded.repo, pr_url = excluded.pr_url, "
+                "url = excluded.url, summary = excluded.summary, finished_at = excluded.finished_at",
+                (item.work_id, item.title, item.repo, item.pr_url, item.url, item.summary, at),
+            )
+            return True
+
+    def _last_digest_at(self) -> float | None:
+        with closing(self.store._connect()) as db:
+            row = db.execute(
+                "SELECT MAX(created_at) AS latest FROM approval_batches WHERE principal_id = ?",
+                (DIGEST_PRINCIPAL,),
+            ).fetchone()
+            return float(row["latest"]) if row is not None and row["latest"] is not None else None
+
+    def _maybe_flush_digest(self, at: float, *, force: bool = False) -> int:
+        pending = self.reporter.pending_finished()
+        if not pending:
+            return 0
+        if not force:
+            oldest = float(pending[0]["finished_at"])
+            if at - oldest < self.digest_interval:
+                return 0
+            last_flush = self._last_digest_at()
+            if last_flush is not None and at - last_flush < self.digest_interval:
+                return 0
+        try:
+            batches = self.reporter.flush_digest(at=at)
+            return len(batches)
+        except approvals.ApprovalError as exc:
+            print(f"vapula: orchestrator digest flush deferred ({exc})", file=sys.stderr)
+            return 0

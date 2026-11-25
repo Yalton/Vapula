@@ -320,7 +320,14 @@ CREATE INDEX IF NOT EXISTS orchestrator_finished_pending
 CREATE TABLE IF NOT EXISTS orchestrator_active_blocks (
   work_id TEXT PRIMARY KEY,
   batch_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL DEFAULT '',
+  item_id TEXT NOT NULL DEFAULT '',
   created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS orchestrator_reported_finished (
+  thread_id TEXT NOT NULL,
+  followups INTEGER NOT NULL DEFAULT 0,
+  recorded_at REAL NOT NULL,
+  PRIMARY KEY (thread_id, followups));
 """
 MIGRATIONS = {
     # Existing projects were started before held work was given back: none is owed now.
@@ -452,6 +459,8 @@ MIGRATIONS = {
         "source_branch": "TEXT NOT NULL DEFAULT ''", "starting_sha": "TEXT NOT NULL DEFAULT ''"},
     "coordination_claims": {"database_name": "TEXT NOT NULL DEFAULT ''",
                             "request_token": "TEXT NOT NULL DEFAULT ''"},
+    "orchestrator_active_blocks": {"thread_id": "TEXT NOT NULL DEFAULT ''",
+                                   "item_id": "TEXT NOT NULL DEFAULT ''"},
 }
 # After MIGRATIONS: an upgraded database has no api_client column until then.
 INDEXES = """

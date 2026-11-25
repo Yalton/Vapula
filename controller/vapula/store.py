@@ -1078,6 +1078,12 @@ class Store(ApprovalsMixin):
         with closing(self._connect()) as db, db:
             db.execute("UPDATE threads SET client_ref = '' WHERE id = ?", (thread_id,))
 
+    def handoff_threads(self):
+        """All orchestrator-tracked (handoff=1) direct and team threads, oldest update first."""
+        return self._rows(
+            "SELECT * FROM threads WHERE handoff = 1 AND kind IN ('direct', 'team') ORDER BY updated_at, id",
+        )
+
     def upsert_ticket(self, thread_id, *, contact_tier, repo, title, issue, container,
                       started_at, stopped_at, contact_id=None, bead="", attempt="", outcome="",
                       tokens=None):

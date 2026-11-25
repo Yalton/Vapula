@@ -6,9 +6,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent))
-from vapula import approvals, orchestrator_reports
+from vapula import approvals, config, engine, orchestrator_handoff, orchestrator_reports
+from vapula.config import Config, Contact, OrchestratorConfig
 from vapula.orchestrator_reports import (
     BLOCK_PRINCIPAL,
     DIGEST_PRINCIPAL,
@@ -16,6 +18,7 @@ from vapula.orchestrator_reports import (
     ORCHESTRATOR_SCOPE,
     BlockedItem,
     FinishedItem,
+    OrchestratorReportLoop,
     OrchestratorReporter,
 )
 from vapula.store import Store
@@ -234,6 +237,176 @@ class OrchestratorReportingTests(unittest.TestCase):
                     {"key": "b", "label": "B", "rec": False},
                 ]),
             ])
+
+
+def _handoff_instruction(work_id: str, title: str, repo: str = "example-owner/example-repo") -> str:
+    return orchestrator_handoff.format_work_order_task({
+        "contract_version": "1.0",
+        "work_id": work_id,
+        "approval_id": f"app-{work_id}",
+        "title": title,
+        "description": f"Work on {title}",
+        "repo": repo,
+        "done_when": {"command": "pytest -q"},
+        "goals": ["g1"],
+        "budget_class": "standard",
+        "git_authority_source": ".fleet.json",
+        "created_at": "2026-11-24T12:00:00Z",
+    })
+
+
+class OrchestratorReportLoopIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.store = Store(self.root / "vapula.db")
+        self.cfg = Config(
+            (Contact("local", "Local", "local", None, ("direct",)),),
+            ("yalt/*", "business/*"),
+            config.hash_password("pw"),
+            2,
+            public_url="https://vapula.test",
+            orchestrator=OrchestratorConfig(daily_cap=20, timezone="America/Chicago", digest_interval_seconds=600),
+        )
+        self.eng = engine.Engine(
+            self.store, self.cfg, MagicMock(), MagicMock(), workspace_root=self.root, token="tok",
+        )
+        self.now = [1_795_500_000.0]
+        self.loop = OrchestratorReportLoop(
+            self.store, self.eng, self.cfg, gitea_url="https://gitea.example", clock=lambda: self.now[0],
+        )
+
+    def _create_handoff_direct(self, work_id: str, title: str, state: str, *, reason: str = "",
+                               repo: str = "example-owner/example-repo", pr_url: str = "", pr_state: str = "") -> str:
+        tid, _ = self.store.create_job(
+            "desk", f"ref-{work_id}-{self.now[0]}", "local", repo,
+            _handoff_instruction(work_id, title, repo=repo), handoff=True,
+        )
+        kwargs = {}
+        if pr_url:
+            kwargs["pr_url"] = pr_url
+            kwargs["pr_number"] = 42
+        if pr_state:
+            kwargs["pr_closed"] = pr_state == "closed"
+        self.store.set_state(tid, state, reason, **kwargs)
+        return tid
+
+    def test_blocked_detection_skips_usage_wait_and_unblock_answer_resumes_thread(self):
+        stalled_tid = self._create_handoff_direct(
+            "map-blk-1", "Fix LLCBox token", "stalled", reason="Missing bearer token",
+            repo="example-owner/example-app",
+        )
+        # usage-wait must NOT generate an Inbox question (vap-b526.3).
+        self._create_handoff_direct(
+            "map-wait-1", "Waiting on daily cap", "usage-wait", reason="Usage gate paused",
+        )
+        # Non-handoff thread is ignored by orchestrator loop.
+        non_handoff = self.store.create_direct("local", "example-owner/example-repo", "normal chat")
+        self.store.set_state(non_handoff, "stalled", "ordinary stall")
+
+        summary = self.loop.run_once()
+        self.assertEqual(summary["blocks_reported"], 1)
+        inbox = self.store.approvals_for_owner()["open"]
+        self.assertEqual(len(inbox), 1)
+        self.assertEqual(inbox[0]["principal_id"], BLOCK_PRINCIPAL)
+        q = inbox[0]["items"][0]
+        self.assertIn("Fix LLCBox token", q["title"])
+
+        # Repeated tick does not duplicate.
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 0)
+
+        # Owner answers "unblock" with guidance note -> note posted, thread retried, answer marked acted.
+        self.assertEqual(
+            self.store.approval_answer(q["id"], answer="unblock", note="Token is now in /etc/llcbox",
+                                       at=self.now[0] + 10),
+            "ok",
+        )
+        res = self.loop.run_once()
+        self.assertEqual(res["answers_acted"], 1)
+        self.assertEqual(res["blocks_reported"], 0)
+        # Direct thread is marked retry requested (not re-reported as blocked) and owner note is delivered.
+        self.assertEqual(self.store.thread(stalled_tid)["reason"], engine.RETRY_REQUESTED)
+        msgs = self.store.messages(stalled_tid)
+        self.assertTrue(any("Token is now in /etc/llcbox" in m["text"] for m in msgs))
+        # Answer is locked so a subsequent tick does not act again.
+        self.assertEqual(self.loop.run_once()["answers_acted"], 0)
+        self.assertEqual(self.loop.reporter.read_block_answers(), [])
+
+    def test_cancel_and_reassign_answers_stop_blocked_threads(self):
+        cancel_tid = self._create_handoff_direct("map-can", "Cancel me", "stalled", reason="Stuck")
+        reassign_tid = self._create_handoff_direct("map-rea", "Reassign me", "stalled", reason="Wrong approach")
+
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 2)
+        items = self.store.approvals_for_owner()["open"][0]["items"]
+        by_title = {i["title"]: i["id"] for i in items}
+
+        self.store.approval_answer(by_title["Blocked: Cancel me"], answer="cancel", at=self.now[0] + 5)
+        self.store.approval_answer(by_title["Blocked: Reassign me"], answer="reassign",
+                                   note="Use local model instead", at=self.now[0] + 6)
+        res = self.loop.run_once()
+        self.assertEqual(res["answers_acted"], 2)
+        self.assertEqual(self.store.thread(cancel_tid)["state"], "stopped")
+        self.assertEqual(self.store.thread(reassign_tid)["state"], "stopped")
+        self.assertTrue(any("Use local model instead" in m["text"] for m in self.store.messages(reassign_tid)))
+
+    def test_finished_handoff_threads_batch_into_cadenced_digest_and_skip_open_prs(self):
+        # 5 merged handoff threads should wait for digest_interval, then flush as 1 digest.
+        for i in range(1, 6):
+            self.now[0] += 5
+            self._create_handoff_direct(
+                f"map-fin-{i}", f"Completed bead {i}", "merged",
+                reason=f"Merged PR #{100 + i}",
+                pr_url=f"https://gitea.example/example-owner/example-repo/pulls/{100 + i}",
+            )
+        # A 'done' thread with an open PR (pr_open) is NOT finished yet.
+        self._create_handoff_direct(
+            "map-open-pr", "Waiting on owner merge", "done",
+            pr_url="https://gitea.example/example-owner/example-repo/pulls/999",
+        )
+
+        first = self.loop.run_once()
+        self.assertEqual(first["finished_recorded"], 5)
+        self.assertEqual(first["digests_flushed"], 0)
+        self.assertEqual(self.store.approvals_for_owner()["open"], [])
+
+        # Before digest_interval (600s), no flush and no duplicate recording.
+        self.now[0] += 300
+        mid = self.loop.run_once()
+        self.assertEqual(mid["finished_recorded"], 0)
+        self.assertEqual(mid["digests_flushed"], 0)
+
+        # Past digest_interval -> 1 short digest for all 5 merged beads.
+        self.now[0] += 350
+        flushed = self.loop.run_once()
+        self.assertEqual(flushed["digests_flushed"], 1)
+        inbox = self.store.approvals_for_owner()["open"]
+        self.assertEqual(len(inbox), 1)
+        self.assertEqual(inbox[0]["principal_id"], DIGEST_PRINCIPAL)
+        body = "\n".join(inbox[0]["items"][0]["body"])
+        for i in range(1, 6):
+            self.assertIn(f"map-fin-{i}", body)
+        self.assertNotIn("map-open-pr", body)
+
+        # Subsequent passes do NOT re-record or re-digest the same finished threads.
+        self.now[0] += 1000
+        again = self.loop.run_once()
+        self.assertEqual(again["finished_recorded"], 0)
+        self.assertEqual(again["digests_flushed"], 0)
+
+        # A reopened bead (new thread for map-fin-1) DOES get recorded and flushed on next cadence.
+        self._create_handoff_direct("map-fin-1", "Completed bead 1 (reopened)", "merged", reason="Second merge")
+        self.assertEqual(self.loop.run_once()["finished_recorded"], 1)
+        self.now[0] += 650
+        self.assertEqual(self.loop.run_once()["digests_flushed"], 1)
+
+    def test_orchestrator_config_validates_digest_interval_seconds(self):
+        cfg = config._orchestrator({"daily_cap": 15, "timezone": "America/Chicago", "digest_interval_seconds": 900})
+        self.assertEqual(cfg.digest_interval_seconds, 900)
+        with self.assertRaises(config.ConfigError):
+            config._orchestrator({"digest_interval_seconds": 0})
+        with self.assertRaises(config.ConfigError):
+            config._orchestrator({"digest_interval_seconds": True})
 
 
 if __name__ == "__main__":
