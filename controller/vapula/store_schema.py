@@ -302,10 +302,11 @@ CREATE TABLE IF NOT EXISTS orchestrator_session_usage (
   reason TEXT NOT NULL DEFAULT '',
   unavailable_until REAL NOT NULL,
   marked_at REAL NOT NULL);
--- Orchestrator finished-work digest buffer and active block tracking (vap-b526.5).
+-- Orchestrator finished-work digest buffer and active block tracking (vap-b526.5, vap-hca3).
 CREATE TABLE IF NOT EXISTS orchestrator_finished_buffer (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   work_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL DEFAULT '',
   title TEXT NOT NULL,
   repo TEXT NOT NULL DEFAULT '',
   pr_url TEXT NOT NULL DEFAULT '',
@@ -313,14 +314,32 @@ CREATE TABLE IF NOT EXISTS orchestrator_finished_buffer (
   summary TEXT NOT NULL DEFAULT '',
   finished_at REAL NOT NULL,
   digest_batch_id TEXT NOT NULL DEFAULT '');
-CREATE UNIQUE INDEX IF NOT EXISTS orchestrator_finished_undigested_work
-  ON orchestrator_finished_buffer (work_id) WHERE digest_batch_id = '';
 CREATE INDEX IF NOT EXISTS orchestrator_finished_pending
   ON orchestrator_finished_buffer (digest_batch_id, finished_at);
 CREATE TABLE IF NOT EXISTS orchestrator_active_blocks (
   work_id TEXT PRIMARY KEY,
   batch_id TEXT NOT NULL,
   created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS orchestrator_thread_blocks (
+  block_key TEXT PRIMARY KEY,
+  work_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL DEFAULT '',
+  batch_id TEXT NOT NULL,
+  item_id TEXT NOT NULL DEFAULT '',
+  thread_updated_at TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS orchestrator_thread_blocks_item
+  ON orchestrator_thread_blocks (item_id);
+CREATE INDEX IF NOT EXISTS orchestrator_thread_blocks_work
+  ON orchestrator_thread_blocks (work_id);
+CREATE TABLE IF NOT EXISTS orchestrator_reported_finished (
+  thread_id TEXT NOT NULL,
+  followups INTEGER NOT NULL DEFAULT 0,
+  recorded_at REAL NOT NULL,
+  PRIMARY KEY (thread_id, followups));
+CREATE TABLE IF NOT EXISTS orchestrator_report_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL);
 """
 MIGRATIONS = {
     # Existing projects were started before held work was given back: none is owed now.
@@ -452,11 +471,15 @@ MIGRATIONS = {
         "source_branch": "TEXT NOT NULL DEFAULT ''", "starting_sha": "TEXT NOT NULL DEFAULT ''"},
     "coordination_claims": {"database_name": "TEXT NOT NULL DEFAULT ''",
                             "request_token": "TEXT NOT NULL DEFAULT ''"},
+    "orchestrator_finished_buffer": {"thread_id": "TEXT NOT NULL DEFAULT ''"},
 }
 # After MIGRATIONS: an upgraded database has no api_client column until then.
 INDEXES = """
 CREATE UNIQUE INDEX IF NOT EXISTS threads_client_ref ON threads (api_client, client_ref)
   WHERE api_client != '' AND client_ref != '';
+DROP INDEX IF EXISTS orchestrator_finished_undigested_work;
+CREATE UNIQUE INDEX IF NOT EXISTS orchestrator_finished_undigested_key
+  ON orchestrator_finished_buffer (work_id, thread_id) WHERE digest_batch_id = '';
 CREATE UNIQUE INDEX IF NOT EXISTS coordination_claim_request_token
   ON coordination_claims (request_token) WHERE request_token != '';
 -- A database from before the pulls table: keep the current PR of each thread.

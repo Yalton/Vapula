@@ -10,8 +10,8 @@ import time
 from pathlib import Path
 
 from fleet import settings as fleet_settings
-from vapula import (agents, callbacks, capacity, config, container_exits, engine, gitea, mcp, models, scan_trigger, server, tickets,
-                    worker_events)
+from vapula import (agents, callbacks, capacity, config, container_exits, engine, gitea, mcp, models,
+                    orchestrator_reports, scan_trigger, server, tickets, worker_events)
 from vapula.bd_mirror import BeadsMirror
 from vapula.opencode_runtime import OpenCodeRuntime
 from vapula.handoff_runner import HandoffRunner
@@ -166,6 +166,11 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
     # Job callbacks on their own loop: a slow receiver never delays the engine.
     deliverer = callbacks.Deliverer(store, cfg, gitea_url=gitea_url)
     threading.Thread(target=_loop, args=("callbacks", 5, None, deliverer.run_once, eng._clean), daemon=True).start()
+    # Orchestrator Inbox reporting: surface blocked handoff work as questions, act on owner answers,
+    # record finished work, and flush short digests on cadence (vap-hca3).
+    reporter_loop = orchestrator_reports.OrchestratorReportLoop(store, eng, cfg, gitea_url=gitea_url)
+    threading.Thread(target=_loop, args=("orchestrator-reports", 5, None, reporter_loop.run_once, eng._clean),
+                     daemon=True).start()
     handoff = None
     handoff_file = os.environ.get("VAPULA_HANDOFF_CONFIG")
     if handoff_file:

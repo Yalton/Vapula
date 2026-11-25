@@ -241,18 +241,21 @@ class ComputeConfig:
 
 
 DEFAULT_ORCHESTRATOR_DAILY_CAP = 20
+DEFAULT_ORCHESTRATOR_DIGEST_INTERVAL = 3600
 
 
 @dataclass(frozen=True)
 class OrchestratorConfig:
-    """Owner-set orchestrator daily brake (vap-b526.3).
+    """Owner-set orchestrator daily brake and reporting cadence (vap-b526.3, vap-hca3).
 
     daily_cap caps combined orchestrator-initiated frontier job starts and live-session
     re-prompts per day in timezone (default 20, America/Chicago). When reached, work
-    waits until the next day (no Inbox ask).
+    waits until the next day (no Inbox ask). digest_interval_seconds controls how often
+    buffered finished work is flushed into a short Inbox digest (default 3600 s).
     """
     daily_cap: int = DEFAULT_ORCHESTRATOR_DAILY_CAP
     timezone: str = "America/Chicago"
+    digest_interval_seconds: int = DEFAULT_ORCHESTRATOR_DIGEST_INTERVAL
 
 
 @dataclass(frozen=True)
@@ -591,7 +594,7 @@ def _orchestrator(raw) -> OrchestratorConfig:
         return OrchestratorConfig()
     if not isinstance(raw, dict):
         raise ConfigError("orchestrator must be an object")
-    unknown = set(raw) - {"daily_cap", "timezone"}
+    unknown = set(raw) - {"daily_cap", "timezone", "digest_interval_seconds"}
     if unknown:
         raise ConfigError(f"orchestrator: unknown key(s): {', '.join(sorted(unknown))}")
     cap = raw.get("daily_cap", DEFAULT_ORCHESTRATOR_DAILY_CAP)
@@ -604,7 +607,10 @@ def _orchestrator(raw) -> OrchestratorConfig:
         ZoneInfo(tz.strip())
     except (ZoneInfoNotFoundError, KeyError, ValueError):
         raise ConfigError(f"orchestrator.timezone {tz!r} is not a valid IANA timezone") from None
-    return OrchestratorConfig(daily_cap=cap, timezone=tz.strip())
+    digest_interval = raw.get("digest_interval_seconds", DEFAULT_ORCHESTRATOR_DIGEST_INTERVAL)
+    if isinstance(digest_interval, bool) or not isinstance(digest_interval, int) or digest_interval < 1:
+        raise ConfigError("orchestrator.digest_interval_seconds must be a positive integer")
+    return OrchestratorConfig(daily_cap=cap, timezone=tz.strip(), digest_interval_seconds=digest_interval)
 
 
 def origin(url):

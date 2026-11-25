@@ -6,9 +6,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent))
-from vapula import approvals, orchestrator_reports
+from vapula import approvals, config, engine, orchestrator_handoff, orchestrator_reports
+from vapula.config import Config, Contact, OrchestratorConfig
 from vapula.orchestrator_reports import (
     BLOCK_PRINCIPAL,
     DIGEST_PRINCIPAL,
@@ -16,6 +18,7 @@ from vapula.orchestrator_reports import (
     ORCHESTRATOR_SCOPE,
     BlockedItem,
     FinishedItem,
+    OrchestratorReportLoop,
     OrchestratorReporter,
 )
 from vapula.store import Store
@@ -234,6 +237,354 @@ class OrchestratorReportingTests(unittest.TestCase):
                     {"key": "b", "label": "B", "rec": False},
                 ]),
             ])
+
+
+def _handoff_instruction(work_id: str, title: str, repo: str = "example-owner/example-repo") -> str:
+    return orchestrator_handoff.format_work_order_task({
+        "contract_version": "1.0",
+        "work_id": work_id,
+        "approval_id": f"app-{work_id}",
+        "title": title,
+        "description": f"Work on {title}",
+        "repo": repo,
+        "done_when": {"command": "pytest -q"},
+        "goals": ["g1"],
+        "budget_class": "standard",
+        "git_authority_source": ".fleet.json",
+        "created_at": "2026-11-24T12:00:00Z",
+    })
+
+
+class OrchestratorReportLoopIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.store = Store(self.root / "vapula.db")
+        self.cfg = Config(
+            (Contact("local", "Local", "local", None, ("direct",)),),
+            ("yalt/*", "business/*"),
+            config.hash_password("pw"),
+            2,
+            public_url="https://vapula.test",
+            orchestrator=OrchestratorConfig(daily_cap=20, timezone="America/Chicago", digest_interval_seconds=600),
+        )
+        self.eng = engine.Engine(
+            self.store, self.cfg, MagicMock(), MagicMock(), workspace_root=self.root, token="tok",
+        )
+        self.now = [1_795_500_000.0]
+        self.loop = OrchestratorReportLoop(
+            self.store, self.eng, self.cfg, gitea_url="https://gitea.example", clock=lambda: self.now[0],
+        )
+        # Seed empty DB so subsequent threads created in each test are post-deploy.
+        self.loop.run_once()
+
+    def _create_handoff_direct(self, work_id: str, title: str, state: str, *, reason: str = "",
+                               repo: str = "example-owner/example-repo", pr_url: str = "", pr_state: str = "",
+                               pr_number: int = 42) -> str:
+        tid, _ = self.store.create_job(
+            "desk", f"ref-{work_id}-{self.now[0]}", "local", repo,
+            _handoff_instruction(work_id, title, repo=repo), handoff=True,
+        )
+        kwargs = {}
+        if pr_url:
+            kwargs["pr_url"] = pr_url
+            kwargs["pr_number"] = pr_number
+        if pr_state:
+            kwargs["pr_closed"] = pr_state == "closed"
+        self.store.set_state(tid, state, reason, **kwargs)
+        if pr_url:
+            pull_state = pr_state or ("merged" if state == "merged" else "open")
+            self.store.record_pull(tid, 0, pr_number, pr_url, state=pull_state)
+        return tid
+
+    def test_blocked_detection_skips_usage_wait_and_unblock_answer_resumes_thread(self):
+        stalled_tid = self._create_handoff_direct(
+            "map-blk-1", "Fix LLCBox token", "stalled", reason="Missing bearer token",
+            repo="example-owner/example-app",
+        )
+        # usage-wait must NOT generate an Inbox question (vap-b526.3).
+        self._create_handoff_direct(
+            "map-wait-1", "Waiting on daily cap", "usage-wait", reason="Usage gate paused",
+        )
+        # Non-handoff thread is ignored by orchestrator loop.
+        non_handoff = self.store.create_direct("local", "example-owner/example-repo", "normal chat")
+        self.store.set_state(non_handoff, "stalled", "ordinary stall")
+
+        summary = self.loop.run_once()
+        self.assertEqual(summary["blocks_reported"], 1)
+        inbox = self.store.approvals_for_owner()["open"]
+        self.assertEqual(len(inbox), 1)
+        self.assertEqual(inbox[0]["principal_id"], BLOCK_PRINCIPAL)
+        q = inbox[0]["items"][0]
+        self.assertIn("Fix LLCBox token", q["title"])
+
+        # Repeated tick does not duplicate.
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 0)
+
+        # Owner answers "unblock" with guidance note -> note posted, thread retried, answer marked acted.
+        self.assertEqual(
+            self.store.approval_answer(q["id"], answer="unblock", note="Token is now in /etc/llcbox",
+                                       at=self.now[0] + 10),
+            "ok",
+        )
+        res = self.loop.run_once()
+        self.assertEqual(res["answers_acted"], 1)
+        self.assertEqual(res["blocks_reported"], 0)
+        # Direct thread is marked retry requested (not re-reported as blocked) and owner note is delivered.
+        self.assertEqual(self.store.thread(stalled_tid)["reason"], engine.RETRY_REQUESTED)
+        msgs = self.store.messages(stalled_tid)
+        self.assertTrue(any("Token is now in /etc/llcbox" in m["text"] for m in msgs))
+        # Answer is locked so a subsequent tick does not act again.
+        self.assertEqual(self.loop.run_once()["answers_acted"], 0)
+        self.assertEqual(self.loop.reporter.read_block_answers(), [])
+
+    def test_cancel_and_reassign_answers_stop_blocked_threads(self):
+        cancel_tid = self._create_handoff_direct("map-can", "Cancel me", "stalled", reason="Stuck")
+        reassign_tid = self._create_handoff_direct("map-rea", "Reassign me", "stalled", reason="Wrong approach")
+
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 2)
+        items = self.store.approvals_for_owner()["open"][0]["items"]
+        by_title = {i["title"]: i["id"] for i in items}
+
+        self.store.approval_answer(by_title["Blocked: Cancel me"], answer="cancel", at=self.now[0] + 5)
+        self.store.approval_answer(by_title["Blocked: Reassign me"], answer="reassign",
+                                   note="Use local model instead", at=self.now[0] + 6)
+        res = self.loop.run_once()
+        self.assertEqual(res["answers_acted"], 2)
+        self.assertEqual(self.store.thread(cancel_tid)["state"], "stopped")
+        self.assertEqual(self.store.thread(reassign_tid)["state"], "stopped")
+        self.assertTrue(any("Use local model instead" in m["text"] for m in self.store.messages(reassign_tid)))
+
+    def test_finished_handoff_threads_batch_into_cadenced_digest_and_skip_open_prs(self):
+        # 5 merged handoff threads should wait for digest_interval, then flush as 1 digest.
+        for i in range(1, 6):
+            self.now[0] += 5
+            self._create_handoff_direct(
+                f"map-fin-{i}", f"Completed bead {i}", "merged",
+                reason=f"Merged PR #{100 + i}",
+                pr_url=f"https://gitea.example/example-owner/example-repo/pulls/{100 + i}",
+            )
+        # A 'done' thread with an open PR (pr_open) is NOT finished yet.
+        self._create_handoff_direct(
+            "map-open-pr", "Waiting on owner merge", "done",
+            pr_url="https://gitea.example/example-owner/example-repo/pulls/999",
+        )
+
+        first = self.loop.run_once()
+        self.assertEqual(first["finished_recorded"], 5)
+        self.assertEqual(first["digests_flushed"], 0)
+        self.assertEqual(self.store.approvals_for_owner()["open"], [])
+
+        # Before digest_interval (600s), no flush and no duplicate recording.
+        self.now[0] += 300
+        mid = self.loop.run_once()
+        self.assertEqual(mid["finished_recorded"], 0)
+        self.assertEqual(mid["digests_flushed"], 0)
+
+        # Past digest_interval -> 1 short digest for all 5 merged beads.
+        self.now[0] += 350
+        flushed = self.loop.run_once()
+        self.assertEqual(flushed["digests_flushed"], 1)
+        inbox = self.store.approvals_for_owner()["open"]
+        self.assertEqual(len(inbox), 1)
+        self.assertEqual(inbox[0]["principal_id"], DIGEST_PRINCIPAL)
+        body = "\n".join(inbox[0]["items"][0]["body"])
+        for i in range(1, 6):
+            self.assertIn(f"map-fin-{i}", body)
+        self.assertNotIn("map-open-pr", body)
+
+        # Subsequent passes do NOT re-record or re-digest the same finished threads.
+        self.now[0] += 1000
+        again = self.loop.run_once()
+        self.assertEqual(again["finished_recorded"], 0)
+        self.assertEqual(again["digests_flushed"], 0)
+
+        # A reopened bead (new thread for map-fin-1) DOES get recorded and flushed on next cadence.
+        self._create_handoff_direct("map-fin-1", "Completed bead 1 (reopened)", "merged", reason="Second merge")
+        self.assertEqual(self.loop.run_once()["finished_recorded"], 1)
+        self.now[0] += 650
+        self.assertEqual(self.loop.run_once()["digests_flushed"], 1)
+
+    def test_orchestrator_config_validates_digest_interval_seconds(self):
+        cfg = config._orchestrator({"daily_cap": 15, "timezone": "America/Chicago", "digest_interval_seconds": 900})
+        self.assertEqual(cfg.digest_interval_seconds, 900)
+        with self.assertRaises(config.ConfigError):
+            config._orchestrator({"digest_interval_seconds": 0})
+        with self.assertRaises(config.ConfigError):
+            config._orchestrator({"digest_interval_seconds": True})
+
+    def test_stale_answer_is_ignored_when_thread_already_resumed_or_updated(self):
+        tid = self._create_handoff_direct("map-stale", "Stale test", "stalled", reason="Temp hiccup")
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 1)
+        item = self.store.approvals_for_owner()["open"][0]["items"][0]
+
+        # Thread recovers to running before owner answers late "cancel".
+        self.store.set_state(tid, "running", "Recovered")
+        self.store.approval_answer(item["id"], answer="cancel", at=self.now[0] + 10)
+        res = self.loop.run_once()
+        self.assertEqual(res["answers_acted"], 1)
+        # Healthy running thread must NOT be stopped by a stale cancel!
+        self.assertEqual(self.store.thread(tid)["state"], "running")
+        acted_item = self.store.approval_batch(item["batch_id"])["items"][0]
+        self.assertIn("stale, ignored", acted_item["acted"])
+
+    def test_failed_thread_offers_only_reassign_or_cancel_and_refuses_unblock(self):
+        tid = self._create_handoff_direct("map-fail", "Broken build", "failed", reason="Unrecoverable")
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 1)
+        item = self.store.approvals_for_owner()["open"][0]["items"][0]
+        option_keys = [o["key"] for o in item["options"]]
+        self.assertEqual(option_keys, ["reassign", "cancel"])
+
+        # Direct call to _act_on_answer with "unblock" on a failed thread never falsely claims "resumed".
+        asked_at = self.store.thread(tid)["updated_at"]
+        outcome = self.loop._act_on_answer(tid, asked_at, "unblock", "")
+        self.assertIn("cannot resume", outcome)
+        self.assertEqual(self.store.thread(tid)["state"], "failed")
+
+    def test_first_deploy_seeds_historic_threads_without_flooding_inbox(self):
+        fresh_store = Store(self.root / "fresh.db")
+        fresh_eng = engine.Engine(
+            fresh_store, self.cfg, MagicMock(), MagicMock(), workspace_root=self.root, token="tok",
+        )
+        # Pre-populate historic stalled, failed, and merged handoff threads before loop ever runs.
+        for wid, st in (("map-old-1", "stalled"), ("map-old-2", "failed"), ("map-old-3", "merged")):
+            tid, _ = fresh_store.create_job(
+                "desk", f"old-{wid}", "local", "example-owner/example-repo", _handoff_instruction(wid, wid), handoff=True,
+            )
+            fresh_store.set_state(tid, st, f"historic {st}")
+
+        now = [1_795_500_000.0]
+        fresh_loop = OrchestratorReportLoop(fresh_store, fresh_eng, self.cfg, clock=lambda: now[0])
+        first = fresh_loop.run_once(force_digest=True)
+        self.assertEqual(first["blocks_reported"], 0)
+        self.assertEqual(first["finished_recorded"], 0)
+        self.assertEqual(first["digests_flushed"], 0)
+        self.assertEqual(fresh_store.approvals_for_owner()["open"], [])
+
+        # A brand-new thread after first deploy IS reported normally.
+        new_tid, _ = fresh_store.create_job(
+            "desk", "new-1", "local", "example-owner/example-repo", _handoff_instruction("map-new", "New blocker"), handoff=True,
+        )
+        fresh_store.set_state(new_tid, "stalled", "New problem")
+        second = fresh_loop.run_once()
+        self.assertEqual(second["blocks_reported"], 1)
+
+    def test_two_threads_for_same_work_id_do_not_collide_in_blocks_or_finished(self):
+        t1 = self._create_handoff_direct("map-dup", "Dup work attempt 1", "stalled", reason="Stall 1")
+        self.now[0] += 1
+        t2 = self._create_handoff_direct("map-dup", "Dup work attempt 2", "stalled", reason="Stall 2")
+
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 2)
+        items = self.store.approvals_for_owner()["open"][0]["items"]
+        self.assertEqual(len(items), 2)
+        by_title = {i["title"]: i["id"] for i in items}
+
+        # Answering the older thread acts on t1 without dropping or touching t2.
+        self.store.approval_answer(by_title["Blocked: Dup work attempt 1"], answer="cancel", at=self.now[0] + 5)
+        self.assertEqual(self.loop.run_once()["answers_acted"], 1)
+        self.assertEqual(self.store.thread(t1)["state"], "stopped")
+        self.assertEqual(self.store.thread(t2)["state"], "stalled")
+
+        # Two distinct threads for the same work_id finishing in the same digest window both stay buffered.
+        self.now[0] += 1
+        f1 = self._create_handoff_direct("map-dup-fin", "Fin 1", "merged", reason="Merged 1")
+        self.now[0] += 1
+        f2 = self._create_handoff_direct("map-dup-fin", "Fin 2", "merged", reason="Merged 2")
+        self.assertNotEqual(f1, f2)
+        self.assertEqual(self.loop.run_once()["finished_recorded"], 2)
+        self.assertEqual(len(self.loop.reporter.pending_finished()), 2)
+
+    def test_dismissed_block_silences_reask_until_thread_updates(self):
+        tid = self._create_handoff_direct("map-dis", "Dismiss me", "stalled", reason="Noisy stall")
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 1)
+        item = self.store.approvals_for_owner()["open"][0]["items"][0]
+
+        # Owner dismisses -> must NOT re-ask on subsequent ticks while thread is unchanged.
+        self.assertEqual(self.store.approval_answer(item["id"], dismissed=True, at=self.now[0] + 5), "ok")
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 0)
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 0)
+        self.assertEqual(self.store.approvals_for_owner()["open"], [])
+
+        # Once the thread updates (new updated_at), a new stall IS reported again.
+        with self.store._connect() as db, db:
+            db.execute("UPDATE threads SET updated_at = '2099-01-01T00:00:00Z', reason = 'New stall' WHERE id = ?",
+                       (tid,))
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 1)
+
+    def test_closed_pr_is_recognized_as_finished_and_answer_errors_are_isolated(self):
+        # A 'done' thread whose PR was closed unmerged has pr_state='closed' via job_details -> finished.
+        self._create_handoff_direct(
+            "map-closed-pr", "Closed PR work", "done",
+            pr_url="https://gitea.example/example-owner/example-repo/pulls/77", pr_state="closed", pr_number=77,
+        )
+        self.assertEqual(self.loop.run_once()["finished_recorded"], 1)
+
+        # Per-item exception isolation in _consume_block_answers: one raising item does not stall the second.
+        t1 = self._create_handoff_direct("map-iso-1", "Iso 1", "stalled", reason="S1")
+        self.now[0] += 1
+        t2 = self._create_handoff_direct("map-iso-2", "Iso 2", "stalled", reason="S2")
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 2)
+        items = self.store.approvals_for_owner()["open"][0]["items"]
+        self.store.approval_answer(items[0]["id"], answer="cancel", at=self.now[0] + 5)
+        self.store.approval_answer(items[1]["id"], answer="cancel", at=self.now[0] + 6)
+        orig = self.loop._act_on_answer
+
+        def flaky(thread_id, asked_at, answer, note):
+            if thread_id == t1:
+                raise RuntimeError("boom")
+            return orig(thread_id, asked_at, answer, note)
+
+        self.loop._act_on_answer = flaky
+        res = self.loop.run_once()
+        self.assertEqual(res["answers_acted"], 2)
+        self.assertEqual(self.store.thread(t2)["state"], "stopped")
+        # Failure notice for t1 was buffered for the next digest so the owner hears about it.
+        pending_titles = [r["title"] for r in self.loop.reporter.pending_finished()]
+        self.assertTrue(any("Action failed" in t and "Iso 1" in t for t in pending_titles))
+
+    def test_deferred_block_at_cap_is_reported_once_cap_clears(self):
+        # Saturate BLOCK_PRINCIPAL at MAX_OPEN_BATCHES so the next block report is deferred.
+        created_batches = []
+        for i in range(approvals.MAX_OPEN_BATCHES):
+            _, batch = self.store.approval_create(
+                {"id": BLOCK_PRINCIPAL, "instance_id": BLOCK_PRINCIPAL, "principal_id": BLOCK_PRINCIPAL,
+                 "repo": ORCHESTRATOR_SCOPE},
+                [{"title": f"Existing block {i}", "body": ["waiting"], "options": []}],
+                client_ref=f"{approvals.ORCH_BLOCK_PREFIX}cap-{i}", label="orchestrator", at=self.now[0] + i,
+            )
+            created_batches.append(batch)
+
+        self._create_handoff_direct("map-cap-wait", "Deferred at cap", "stalled", reason="Needs owner")
+        # Cap hit -> deferred, scan_since must NOT advance past this thread.
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 0)
+
+        # Clear one slot in the cap -> next pass picks up and reports the deferred block!
+        self.assertEqual(
+            self.store.approval_answer(created_batches[0]["items"][0]["id"], dismissed=True, at=self.now[0] + 100),
+            "ok",
+        )
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 1)
+        titles = [b["items"][0]["title"] for b in self.store.approvals_for_owner()["open"]]
+        self.assertTrue(any("Deferred at cap" in t for t in titles))
+
+    def test_answered_item_with_no_state_change_is_silenced_until_thread_updates(self):
+        tid = self._create_handoff_direct("map-noop", "No-op answer", "stalled", reason="Stuck")
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 1)
+        item = self.store.approvals_for_owner()["open"][0]["items"][0]
+
+        # Answer with a custom/no-op outcome that leaves the thread stalled at the same updated_at.
+        self.store.approval_answer(item["id"], note="", answer="unblock", at=self.now[0] + 5)
+        self.loop._act_on_answer = lambda *_args: "retry had no effect"
+        self.assertEqual(self.loop.run_once()["answers_acted"], 1)
+        # Must NOT immediately re-ask while thread updated_at is unchanged.
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 0)
+        self.assertEqual(self.store.approvals_for_owner()["open"], [])
+
+        # Once the thread updates, a fresh block question IS asked.
+        with self.store._connect() as db, db:
+            db.execute("UPDATE threads SET updated_at = '2099-02-01T00:00:00Z' WHERE id = ?", (tid,))
+        self.assertEqual(self.loop.run_once()["blocks_reported"], 1)
 
 
 if __name__ == "__main__":
