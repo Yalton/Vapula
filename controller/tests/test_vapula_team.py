@@ -56,9 +56,11 @@ class CheckTests(unittest.TestCase):
         self.assertIn(("team.piece_reviewer", "Forge is archived"), problems)
         self.assertIn(("team.final_reviewer", "no agent ghost"), problems)
 
-    def test_team_rules_use_distinct_active_roster_limits_for_parallel_pieces(self):
+    def test_team_rules_use_distinct_active_builder_limits_for_parallel_pieces(self):
         settings = settings_with(local={"max_concurrent": 1}, frontier={"max_concurrent": 2})
-        roster = {**GOOD, "max_parallel": 8}
+        # The lead and reviewers don't run pieces, so only the builders' limits count.
+        self.assertEqual(team.effective_parallel({**GOOD, "max_parallel": 8}, settings), 1)
+        roster = {**GOOD, "builders": ["local", "frontier"], "max_parallel": 8}
         self.assertEqual(team.effective_parallel(roster, settings), 3)
         self.assertEqual(team.effective_parallel({**roster, "max_parallel": 2}, settings), 2)
         settings = settings_with(local={"max_concurrent": 1}, frontier={"archived": True})

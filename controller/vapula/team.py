@@ -62,7 +62,8 @@ def check(team, settings):
 
 
 def effective_parallel(team, settings):
-    roster = {agent_id for _, agent_id in _slots(team)}
+    # Only builders run pieces in parallel; the lead and the reviewers don't add piece slots.
+    roster = set(team["builders"])
     slots = sum(agent.max_concurrent for agent_id in roster
                 if (agent := settings.agent(agent_id)) is not None
                 and not agent.archived and "direct" in agent.modes)
