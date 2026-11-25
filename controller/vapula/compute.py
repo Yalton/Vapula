@@ -59,8 +59,7 @@ RUNNER_ROUTES = (                           # the only requests a runner token i
 
 HEARTBEAT_FRESH_SECONDS = 15    # spec: a host is chosen only if it heartbeated within this
 RUNNER_LOST_SECONDS = 30        # spec: a run whose runner is silent this long has failed
-# A run given a host is expected at the runner while its ticket can still start it. After that,
-# one the runner's heartbeat does not list will never start, and stops holding the host's cores.
+# Give the runner time to list an assigned run before the controller releases its cores.
 START_GRACE_SECONDS = ticket.DEFAULT_LIFETIME + 30
 MAX_WAIT_SECONDS = 600          # the longest a POST /runs may queue for a host (and hold a thread)
 QUEUE_POLL_SECONDS = 1.0        # how often a queued POST /runs looks again and checks its client
@@ -665,10 +664,10 @@ class Router:
                 elif now - run["started_at"] > START_GRACE_SECONDS:
                     ended |= self.store.compute_end_run(run["id"], "failed", failure_reason=RUN_MISSING,
                                                         clock=self.clock)
-            # A run cancelled here that the runner still has (it arrived after the stop).
+            # The runner can list a run after the controller has already ended it.
             for run_id in listed - {run["id"] for run in mine}:
                 run = self.store.compute_run(run_id)
-                if run is not None and run["host"] == runner.name and run["state"] == "cancelled":
+                if run is not None and run["host"] == runner.name and run["state"] in ("cancelled", "failed"):
                     stop.append(run_id)
         self._wake()
         return {"stop": sorted(stop)}
@@ -911,7 +910,7 @@ class Router:
                     if self.clock() >= expires:
                         raise Refused(502, "commit archive did not arrive before the start ticket expired")
                     signed = self._start_ticket(client, run_id, host["host"], expires, request, repo)
-                self._upload_reference(host["data_url"], run_id, signed, request, archive, size)
+                self._upload_reference(host["data_url"], run_id, signed, request, archive, size, expires)
         except Refused as exc:
             self._reference_failed(run_id, exc.message)
         except GiteaError as exc:
@@ -964,50 +963,94 @@ class Router:
         address = urlsplit(url)
         return http.client.HTTPConnection(address.hostname, address.port, timeout=RUNNER_IO_TIMEOUT)
 
-    def _upload_reference(self, url, run_id, signed, request, archive, size):
+    def _upload_reference(self, url, run_id, signed, request, archive, size, expires):
         headers = {"Authorization": f"Vapula-Ticket {signed}", "Content-Length": str(size),
                    "Content-Type": "application/gzip",
                    "Vapula-Run": base64.urlsafe_b64encode(ticket.canonical_request(request)).rstrip(b"=").decode()}
+        deadline = time.monotonic() + (expires - self.clock())
+
+        def upload_timeout():
+            remaining = min(expires - self.clock(), deadline - time.monotonic())
+            if remaining <= 0:
+                raise Refused(502, "commit archive upload exceeded the start ticket deadline")
+            return min(remaining, RUNNER_IO_TIMEOUT)
+
         connection = self._runner_connection(url)
-        connected = False
         try:
-            connection.connect()
-            connected = True
-            connection.request("POST", f"/v1/runs/{run_id}", body=archive, headers=headers)
-            with connection.getresponse() as response:
-                if response.status != 202:
-                    raise Refused(502, f"runner refused the commit archive (HTTP {response.status})")
-        except (OSError, http.client.HTTPException):
-            # The runner may already have accepted the upload and lost its response. Keep the
-            # reservation so its result or the heartbeat's missing-run check can settle it.
-            if not connected:
-                # A failed connect has sent no request.
+            connection.timeout = upload_timeout()
+            try:
+                connection.connect()
+            except (OSError, http.client.HTTPException):
+                upload_timeout()
                 raise Refused(502, "could not connect to the runner") from None
+
+            sent = False
+            try:
+                connection.sock.settimeout(upload_timeout())
+                # Send the body separately to apply the remaining budget before each write.
+                connection.request("POST", f"/v1/runs/{run_id}", headers=headers)
+                while chunk := archive.read(1 << 16):
+                    connection.sock.settimeout(upload_timeout())
+                    connection.send(chunk)
+                sent = True
+            except OSError:
+                # An early refusal can close the write side while its response is still readable.
+                pass
+
+            try:
+                connection.sock.settimeout(RUNNER_IO_TIMEOUT if sent else upload_timeout())
+                with connection.getresponse() as response:
+                    if 400 <= response.status < 500:
+                        raise self._runner_upload_refusal(response)
+                    if sent and response.status != 202:
+                        raise Refused(502, f"runner refused the commit archive (HTTP {response.status})")
+            except (OSError, http.client.HTTPException):
+                if not sent:
+                    upload_timeout()
+                # Without a response the runner may already have accepted the upload.
+                # Its result or the heartbeat's missing-run check will settle the reservation.
         finally:
             connection.close()
 
-    def output_tail(self, client, run_id):
+    @staticmethod
+    def _runner_upload_refusal(response):
+        message = f"runner refused the commit archive (HTTP {response.status})"
+        try:
+            body = json.loads(response.read(4096))
+        except (OSError, ValueError, RecursionError, http.client.HTTPException):
+            body = None
+        detail = body.get("error") if isinstance(body, dict) else None
+        if isinstance(detail, str) and detail.isprintable():
+            message = f"{message}: {detail}"[:MAX_REASON]
+        return Refused(response.status, message)
+
+    def output_tail_fields(self, client, run_id):
+        missing = {"output_tail": None}
         try:
             issued = self.reissue(client, run_id)
             if issued is None:
-                return None
+                return missing
             connection = self._runner_connection(issued["data_url"])
             try:
                 connection.request("GET", f"/v1/runs/{run_id}",
                                    headers={"Authorization": f"Vapula-Ticket {issued['ticket']}"})
                 with connection.getresponse() as response:
                     if response.status != 200:
-                        return None
+                        return missing
                     raw = response.read(MAX_STATUS_BYTES + 1)
                     if len(raw) > MAX_STATUS_BYTES:
-                        return None
+                        return missing
                     status = json.loads(raw)
                     tail = status.get("output_tail") if isinstance(status, dict) else None
-                    return tail if isinstance(tail, str) else None
+                    return {"output_tail": tail} if isinstance(tail, str) else missing
             finally:
                 connection.close()
-        except (Refused, OSError, ValueError, http.client.HTTPException):
-            return None
+        except Refused as exc:
+            if exc.status == 429:
+                return {**missing, "output_tail_unavailable": "rate limited"}
+            return missing
+        except (OSError, ValueError, http.client.HTTPException):
+            return missing
 
     def reissue(self, client, run_id):
         """POST /runs/ID/ticket: a fresh ticket for the client's own run, or None for a run not
@@ -1162,10 +1205,10 @@ class ComputeRoutes:
         if run is None:
             return self._json(404, {"error": "no such run"})
         if (query or {}).get("output") == ["tail"]:
-            tail = self.compute_router.output_tail(client, run_id)
+            tail_fields = self.compute_router.output_tail_fields(client, run_id)
             # The runner may have reported an exit while serving the tail.
             run = self.compute_router.owned(client, run_id) or run
-            return self._json(200, {**self.compute_router.view(run), "output_tail": tail})
+            return self._json(200, {**self.compute_router.view(run), **tail_fields})
         return self._json(200, self.compute_router.view(run))
 
     def _compute_stop(self, client, run_id, payload=None, query=None):
