@@ -25,7 +25,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, broker_client, evidence, isolation, try_it, launch, merge, project, recovery, server_beads, usage
+from fleet import (bead_work, broker_client, evidence, isolation, try_it, launch, merge, project, recovery,
+                   server_beads, usage, view_registry)
 from fleet import settings as fleet_settings
 from vapula import (agents, approvals, capacity, goals, naming, plan, publication_review, review, tidy, track_record,
                     worker_events, workflow_lifecycle)
@@ -45,11 +46,12 @@ ASSUMPTIONS = ".fleet-assumptions.md"
 ASSUMPTION_LIMIT = 4000
 MAX_STEP_FAILURES = 5  # consecutive raising steps before a thread is given up...
 GIVE_UP_AFTER_SECONDS = 1800  # ...and only once this long has passed since the first of them
-WORKSPACE_RETENTION = timedelta(days=7)  # how long a merged or failed thread keeps its checkouts
-PRUNABLE = {"done", "merged", "failed"}
+WORKSPACE_RETENTION = timedelta(days=7)  # grace period before pruning ended, stopped or stalled checkouts
+PRUNABLE = {"done", "merged", "failed", "stopped", "stalled"}
 # A project's planning chat: every turn clones afresh, so nothing in its checkouts is ever resumed.
 PROJECT_PRUNABLE = {"stopped", "stalled", "planned"}
 PRUNE_PER_PASS = 10  # threads whose checkouts one sweep removes; a backlog takes several sweeps
+WORKSPACE_DISK_ALERT_PERCENT = 85  # alert before the workspace filesystem passes 90%
 MERGEABILITY_CONFIRM_SECONDS = 120
 MIRROR_LINKS_PER_PASS = 5  # beads whose missing bd dependency links one reconcile pass adds
 REPO_REQUEST = ".fleet-repo-request.json"  # pre-upgrade location, inside the checkout
@@ -481,12 +483,14 @@ def _with_verification_note(body, note):
 
 class Engine(workflow_lifecycle.DirectLifecycle):
     def __init__(self, store, cfg, gitea_client, capacity, *, workspace_root, token, clock=time.time,
-                 wake=None, mirror=None, beads=False, opencode_runtime=None, background_verify=False):
+                 wake=None, mirror=None, beads=False, opencode_runtime=None, background_verify=False,
+                 alert=view_registry.record_alert, disk_usage=shutil.disk_usage):
         self.store, self.cfg, self.git, self.capacity = store, cfg, gitea_client, capacity
         # beads: plan Local direct tasks into beads. mirror: a BeadsMirror, or None to skip mirroring.
         self.beads, self.mirror = beads, mirror
         self.opencode_runtime = opencode_runtime
         self.workspace_root, self.token, self.clock = Path(workspace_root), token, clock
+        self.alert, self.disk_usage = alert, disk_usage
         # Serializes the engine's own passes (tick, recover). HTTP handlers never
         # take it: they only record a request and wake the engine.
         self.lock = threading.RLock()
@@ -3804,13 +3808,16 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     del self._unmergeable[key]
 
     def prune_workspaces(self):
-        """Remove the checkouts of chats and team jobs that ended over WORKSPACE_RETENTION ago.
+        """Remove checkouts of finished, stopped and stalled jobs after WORKSPACE_RETENTION.
 
-        Only merged and failed ones: a stalled or stopped thread can be retried, so its
-        checkouts stay until the owner deletes it. The thread and its history stay; only
-        delete forgets it. Without this the workspace root grew to 11 GB (vap-nf4a).
+        Finished (done, merged, failed) and stopped jobs lose every checkout; stalled
+        direct jobs keep their newest workspace so they can still be resumed. Project
+        planning chats keep nothing (every turn clones afresh). The thread and its
+        history stay; only delete forgets it. Also reaps stale base-verification
+        checkouts left by an interrupted controller.
         Each thread's removal holds the engine lock, so one pass removes at most
         PRUNE_PER_PASS threads' checkouts. Returns the ids whose checkouts were removed."""
+        self._reap_base_checkouts()
         before = (datetime.fromtimestamp(self.clock(), timezone.utc)
                   - WORKSPACE_RETENTION).isoformat(timespec="seconds")
         pruned = []
@@ -3826,34 +3833,96 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                         else self.store.delete_problem(thread["id"])):
                     continue
                 try:
-                    if self._remove_workspaces(thread):
+                    keep = self._keep_for_stalled(thread, self.store.attempts(thread["id"]))
+                    if self._remove_workspaces(thread, keep=keep, prune_only=True):
                         pruned.append(thread["id"])
                 except Exception as exc:  # noqa: BLE001 - try again at the next sweep
                     print(f"vapula: could not remove the checkouts of {thread['id']}: {self._clean(exc)}",
                           file=sys.stderr)
         return pruned
 
+    def check_workspace_disk(self, threshold_percent=WORKSPACE_DISK_ALERT_PERCENT):
+        """Record an alert when the workspace filesystem reaches *threshold_percent* full.
+
+        Uses (total - free) / total rather than used / total so Linux ext4 root-reserved
+        blocks are accounted for: non-root services fail when *free* hits zero.
+        Returns the alert message when recorded, or None when below threshold or unavailable."""
+        target = self.workspace_root
+        while not target.exists() and target.parent != target:
+            target = target.parent
+        try:
+            usage_info = self.disk_usage(target)
+        except OSError:
+            return None
+        if usage_info.total <= 0:
+            return None
+        used_pct = ((usage_info.total - usage_info.free) / usage_info.total) * 100.0
+        if used_pct < threshold_percent:
+            return None
+        free_gib = usage_info.free / (1024 ** 3)
+        free_label = f"{free_gib:.0f}" if free_gib >= 10 else f"{free_gib:.1f}"
+        message = (f"Workspace disk usage at {self.workspace_root} is {int(used_pct)}% "
+                   f"({free_label} GiB free, alert threshold {threshold_percent}%)")
+        print(f"vapula: {message}", file=sys.stderr)
+        try:
+            self.alert(message)
+        except Exception as exc:  # noqa: BLE001 - alert visibility must not break the engine loop
+            print(f"vapula: could not record disk alert ({self._clean(exc)})", file=sys.stderr)
+        return message
+
+    def _keep_for_stalled(self, thread, attempts):
+        """Return the single newest workspace (and its side files) to keep for resuming a stalled job."""
+        if thread["state"] != "stalled" or thread.get("project_id") or thread["kind"] != "direct":
+            return set()
+        current_repo = self.thread_repo(thread)
+        current_series = [a for a in attempts if a["series"] == thread["followups"]]
+        # If a beaded/goal series already landed commits in its thread repo, keep that repo:
+        # it holds the committed work that is not on Gitea yet.
+        if (self.series_repo(thread) and current_repo.is_dir()
+                and (thread["bead_seq"] > 1 or any(a["commit_sha"] for a in current_series))):
+            keep = {current_repo, assumptions_path(current_repo), pr_body_path(current_repo),
+                    repo_request_path(current_repo)}
+            keep.update(self.workspace_root.resolve().glob(f"{current_repo.name}.bead*.json"))
+            return keep
+        chosen = next((Path(a["workspace"]) for a in reversed(attempts)
+                       if not a["role"] and Path(a["workspace"]).is_dir()), None)
+        if chosen is None:
+            chosen = next((Path(a["workspace"]) for a in reversed(attempts)
+                           if Path(a["workspace"]).is_dir()), None)
+        if chosen is not None:
+            return {chosen, Path(f"{chosen}.claude-state"),
+                    pr_body_path(chosen), repo_request_path(chosen)}
+        if self.series_repo(thread) and current_repo.is_dir():
+            keep = {current_repo, assumptions_path(current_repo), pr_body_path(current_repo),
+                    repo_request_path(current_repo)}
+            keep.update(self.workspace_root.resolve().glob(f"{current_repo.name}.bead*.json"))
+            return keep
+        return set()
+
     @staticmethod
     def _prunable(thread):
-        """Merged and failed chats; and a project's planning chat whenever it waits, since
-        no turn ever reuses a checkout."""
+        """Finished, stopped and stalled chats/jobs; and a project's planning chat whenever it waits."""
         return (thread["state"] in PRUNABLE
                 or (bool(thread.get("project_id")) and thread["state"] in PROJECT_PRUNABLE))
 
-    def _remove_workspaces(self, thread):
-        """Remove every checkout and side file the controller made for a finished chat or team job.
+    def _remove_workspaces(self, thread, *, keep=None, prune_only=False):
+        """Remove checkouts and side files the controller made for a chat or team job.
 
-        Returns whether anything was there. Raises ValueError, removing nothing, while a
-        verification still runs in one of its checkouts."""
+        *keep* is a set of paths to preserve (used when pruning stalled jobs so the newest
+        workspace stays for resume). Returns whether anything was removed. Raises ValueError,
+        removing nothing, while a verification still runs in one of its checkouts."""
         thread_id = thread["id"]
         root = self.workspace_root.resolve()
         paths = set()
+        safe_id = bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", thread_id))
         if thread["kind"] == "team":
             # Every team checkout (lead, build, review, final review and their trusted copies)
             # is named after the job: workspace_root / f"{job id}-...".
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", thread_id):
+            if not safe_id:
                 raise ValueError("team job id is not a safe workspace prefix")
             paths.update(root.glob(f"{thread_id}-*"))
+        elif safe_id:
+            paths.update(root.glob(f"{thread_id}-release-*"))
         attempts = self.store.attempts(thread_id)
         if any(Path(a["workspace"]).parent.resolve() != root for a in attempts):
             raise ValueError("chat workspace is outside the fleet workspace")
@@ -3863,6 +3932,23 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         checkouts.update(str(path) for path in [*paths, *thread_repos])  # bead verifications run in a thread repo
         if any(self.verifications.busy(path) for path in sorted(checkouts)):
             raise ValueError("its verification is still running; delete it when that finishes")
+        for attempt in attempts:
+            workdir = Path(attempt["workspace"])
+            trusted = Path(str(workdir) + "-controller")
+            paths.update((workdir, trusted, Path(f"{trusted}-repair-base"), Path(f"{workdir}-wip"),
+                          Path(str(workdir) + ".claude-state"),
+                          pr_body_path(workdir), repo_request_path(workdir),
+                          pr_body_path(trusted), repo_request_path(trusted)))
+        for repo in thread_repos:
+            paths.update((repo, Path(str(repo) + ".tmp"), Path(f"{repo}-repair-base"),
+                          assumptions_path(repo), pr_body_path(repo), repo_request_path(repo)))
+            paths.update(root.glob(f"{repo.name}.bead*.json"))
+        if keep:
+            kept = {Path(p).resolve(strict=False) for p in keep}
+            paths = {p for p in paths if p.resolve(strict=False) not in kept}
+        existing = [p for p in sorted(paths, key=str) if p.is_symlink() or p.exists()]
+        if prune_only and not existing:
+            return False
         # One Docker listing, not an inspect per attempt: a long team job has a hundred
         # attempts, and inspecting each held the engine lock for about ten seconds.
         unproven = [a["container"] for a in attempts
@@ -3871,18 +3957,11 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         for attempt in attempts:
             self._quiesce_attempt(attempt, states)
         for attempt in self.store.attempts(thread_id):
-            workdir = Path(attempt["workspace"])
-            trusted = Path(str(workdir) + "-controller")
-            self.verifications.forget(trusted)  # a finished run nobody will take
-            paths.update((workdir, trusted, Path(str(workdir) + ".claude-state"),
-                          pr_body_path(workdir), repo_request_path(workdir),
-                          pr_body_path(trusted), repo_request_path(trusted)))
-        for repo in thread_repos:
-            paths.update((repo, Path(str(repo) + ".tmp"), assumptions_path(repo),
-                          pr_body_path(repo), repo_request_path(repo)))
-            paths.update(root.glob(f"{repo.name}.bead*.json"))
+            trusted = Path(str(attempt["workspace"]) + "-controller")
+            if not keep or trusted.resolve(strict=False) not in kept:
+                self.verifications.forget(trusted)  # a finished run nobody will take
         found = False
-        for path in sorted(paths, key=str):
+        for path in existing:
             if path.is_symlink() or not path.is_dir():
                 found = found or path.is_symlink() or path.exists()
                 path.unlink(missing_ok=True)

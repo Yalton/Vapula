@@ -399,8 +399,8 @@ class CiTests(unittest.TestCase):
                 self.assertEqual(len(self.store.attempts(self.tid)), 1)
                 self.assertEqual(self.eng.prune_workspaces(), [])  # nothing left to remove
 
-    def test_recent_or_retryable_chats_keep_their_checkouts(self):
-        for state, days in (("merged", 6), ("failed", 6), ("stalled", 30), ("stopped", 30)):
+    def test_recent_and_running_chats_keep_their_checkouts(self):
+        for state, days in (("merged", 6), ("failed", 6), ("stopped", 6), ("stalled", 6), ("running", 30)):
             with self.subTest(state=state, days=days):
                 made = self.checkouts()
                 self.ended(state, days)
@@ -408,6 +408,99 @@ class CiTests(unittest.TestCase):
                 for path in made:
                     self.assertTrue(path.exists(), path)
                     shutil.rmtree(path) if path.is_dir() else path.unlink()
+
+    def test_stopped_chat_checkouts_and_repair_base_are_removed_after_grace_period(self):
+        made = self.checkouts()
+        workdir = Path(self.store.attempt(self.aid)["workspace"])
+        repair_base = self.root / f"{workdir.name}-controller-repair-base"
+        thread_repair_base = self.root / f"{self.tid}-1-thread-repair-base"
+        wip = self.root / f"{workdir.name}-wip"
+        for extra in (repair_base, thread_repair_base, wip):
+            extra.mkdir()
+            (extra / "x.txt").write_text("x")
+            made.append(extra)
+        self.ended("stopped", days=8)
+        self.assertEqual(self.eng.prune_workspaces(), [self.tid])
+        for path in made:
+            self.assertFalse(path.exists(), path)
+        self.assertEqual(self.eng.prune_workspaces(), [])
+
+    def test_stalled_direct_chat_keeps_only_newest_workspace_for_resume(self):
+        old_dir = self.root / f"o-r-{self.tid}-1-old"
+        new_dir = self.root / f"o-r-{self.tid}-1-new"
+        review_dir = self.root / f"{new_dir.name}-controller-publication-review-1"
+        repair_dir = self.root / f"{new_dir.name}-controller-publication-repair-1"
+        repair_base = self.root / f"{new_dir.name}-controller-repair-base"
+        with sqlite3.connect(self.root / "m.db") as db:
+            db.execute("UPDATE attempts SET workspace = ? WHERE id = ?", (str(old_dir), self.aid))
+        new_id = self.store.new_attempt(self.tid, f"direct/{self.tid}", str(new_dir), "local")
+        self.store.update_attempt(new_id, finished_at="t")
+        rev_id = self.store.new_attempt(self.tid, f"direct/{self.tid}", str(review_dir), "local",
+                                        role="publication-review", continuation_of=new_id)
+        self.store.update_attempt(rev_id, finished_at="t")
+        rep_id = self.store.new_attempt(self.tid, f"direct/{self.tid}", str(repair_dir), "local",
+                                        role="publication-repair", continuation_of=new_id)
+        self.store.update_attempt(rep_id, finished_at="t")
+        pruned_dirs = [old_dir, self.root / f"{old_dir.name}-controller",
+                       self.root / f"{new_dir.name}-controller", repair_base, review_dir, repair_dir]
+        for path in [new_dir, *pruned_dirs]:
+            path.mkdir()
+            (path / "work.txt").write_text("work")
+        self.ended("stalled", days=8)
+        self.assertEqual(self.eng.prune_workspaces(), [self.tid])
+        self.assertTrue(new_dir.exists())
+        for path in pruned_dirs:
+            self.assertFalse(path.exists(), path)
+        # Second sweep sees only the kept workspace and does nothing.
+        self.assertEqual(self.eng.prune_workspaces(), [])
+        self.assertTrue(new_dir.exists())
+
+    def test_stalled_beaded_chat_with_committed_work_keeps_thread_repo_and_prunes_copies(self):
+        self.eng.beads = True
+        thread_repo = self.root / f"{self.tid}-1-thread"
+        plan_dir = self.root / f"{self.tid}-1-plan"
+        bead_dir = self.root / f"{self.tid}-1-bead1-4"
+        bead_ctrl = self.root / f"{bead_dir.name}-controller"
+        repair_base = self.root / f"{thread_repo.name}-repair-base"
+        review_dir = self.root / f"{thread_repo.name}-publication-review-1"
+        repair_dir = self.root / f"{thread_repo.name}-publication-repair-1"
+        with sqlite3.connect(self.root / "m.db") as db:
+            db.execute("UPDATE attempts SET workspace = ?, role = 'plan' WHERE id = ?",
+                       (str(plan_dir), self.aid))
+        bead_id = self.store.new_attempt(self.tid, f"direct/{self.tid}", str(bead_dir), "local", bead_seq=1)
+        self.store.update_attempt(bead_id, finished_at="t", commit_sha="abc1234")
+        rev_id = self.store.new_attempt(self.tid, f"direct/{self.tid}", str(review_dir), "local",
+                                        bead_seq=1, role="publication-review", continuation_of=bead_id)
+        self.store.update_attempt(rev_id, finished_at="t")
+        rep_id = self.store.new_attempt(self.tid, f"direct/{self.tid}", str(repair_dir), "local",
+                                        bead_seq=1, role="publication-repair", continuation_of=bead_id)
+        self.store.update_attempt(rep_id, finished_at="t")
+        pruned_dirs = [plan_dir, bead_dir, bead_ctrl, repair_base, review_dir, repair_dir]
+        for path in [thread_repo, *pruned_dirs]:
+            path.mkdir()
+            (path / "work.txt").write_text("work")
+        self.ended("stalled", days=8)
+        self.assertEqual(self.eng.prune_workspaces(), [self.tid])
+        self.assertTrue(thread_repo.exists())
+        for path in pruned_dirs:
+            self.assertFalse(path.exists(), path)
+        self.assertEqual(self.eng.prune_workspaces(), [])
+
+    def test_workspace_disk_alert_fires_before_90_percent(self):
+        Usage = shutil._ntuple_diskusage
+        gib = 1024 ** 3
+        alerts = []
+        self.eng.alert = alerts.append
+        self.eng.disk_usage = lambda _p: Usage(100 * gib, 84 * gib, 16 * gib)
+        self.assertIsNone(self.eng.check_workspace_disk())
+        self.assertEqual(alerts, [])
+        # Linux ext4 reserves ~5% for root: used=82 GiB, free=13 GiB -> 87% full for non-root.
+        self.eng.disk_usage = lambda _p: Usage(100 * gib, 82 * gib, 13 * gib)
+        with patch("sys.stderr"):
+            msg = self.eng.check_workspace_disk()
+        self.assertIsNotNone(msg)
+        self.assertIn("87%", msg)
+        self.assertEqual(alerts, [msg])
 
     def test_a_chat_with_a_running_worker_or_verification_keeps_its_checkouts(self):
         made = self.checkouts()

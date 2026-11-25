@@ -121,14 +121,18 @@ class TeamDeleteTests(TeamCase):
         self.assertEqual(self.store.thread(self.job)["state"], "merged")
         self.assertEqual(count(self.store, "pieces", self.job), 1)
 
-    def test_a_stopped_team_job_keeps_its_checkouts(self):
+    def test_a_stopped_team_job_prunes_its_checkouts_after_grace_period(self):
         self.finish_job("stopped")
         lead = self.root / "ws" / f"{self.job}-lead1"
         lead.mkdir(parents=True)
-        later = datetime.fromisoformat(self.store.thread(self.job)["updated_at"]) + timedelta(days=30)
-        self.eng.clock = later.timestamp
+        within = datetime.fromisoformat(self.store.thread(self.job)["updated_at"]) + timedelta(days=6)
+        self.eng.clock = within.timestamp
         self.assertEqual(self.eng.prune_workspaces(), [])
         self.assertTrue(lead.exists())
+        later = datetime.fromisoformat(self.store.thread(self.job)["updated_at"]) + timedelta(days=8)
+        self.eng.clock = later.timestamp
+        self.assertEqual(self.eng.prune_workspaces(), [self.job])
+        self.assertFalse(lead.exists())
 
     def set_thread(self, **fields):
         with sqlite3.connect(self.store.path) as db:

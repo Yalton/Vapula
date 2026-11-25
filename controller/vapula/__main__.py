@@ -141,6 +141,7 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
 
     last_reap = [time.monotonic()]
     last_prune = [None]  # the first sweep runs at the first pass after a start
+    last_disk_check = [None]
 
     def run_engine():
         eng.tick()
@@ -151,9 +152,14 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
         if last_prune[0] is None or time.monotonic() - last_prune[0] > 3600:
             pruned = eng.prune_workspaces()
             for thread_id in pruned:
-                print(f"vapula: removed the checkouts of {thread_id}, ended over a week ago", file=sys.stderr)
+                print(f"vapula: removed old checkouts of {thread_id}", file=sys.stderr)
+            eng.check_workspace_disk()
+            last_disk_check[0] = time.monotonic()
             # A full pass may have left a backlog: sweep again in a minute rather than an hour.
             last_prune[0] = time.monotonic() - (3600 - 60 if len(pruned) >= engine.PRUNE_PER_PASS else 0)
+        elif last_disk_check[0] is None or time.monotonic() - last_disk_check[0] > 600:
+            eng.check_workspace_disk()
+            last_disk_check[0] = time.monotonic()
 
     threading.Thread(target=_loop, args=("engine", 5, wake, run_engine, eng._clean), daemon=True).start()
     threading.Thread(target=_loop, args=("poller", 2, None, poll, eng._clean), daemon=True).start()
