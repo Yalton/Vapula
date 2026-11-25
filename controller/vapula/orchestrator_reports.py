@@ -1,17 +1,25 @@
-"""Orchestrator owner reporting through the Vapula Inbox (vap-b526.5).
+"""Orchestrator owner reporting through the Vapula Inbox (vap-b526.5, vap-hca3).
 
-Library module (wiring into the orchestrator runtime is tracked in vap-hca3):
 - Blocks and owner decisions go to the Vapula Inbox immediately as ``ask_owner``
   questions (chunked into batches of <= MAX_ITEMS, each item carrying >= 2 options
-  and exactly 1 recommendation), deduplicated per ``work_id`` against live open
-  batches and exempt from 24 h Inbox expiry.
-- Finished work accumulates in ``orchestrator_finished_buffer`` and is flushed as
-  short digest batch(es) (chunked to fit ``MAX_BODY`` without dropping rows,
-  atomically marked digested in the same transaction, and exempt from expiry).
+  and exactly 1 recommendation), deduplicated per ``block_key`` (``thread_id`` when
+  linked to a thread, else ``work_id``) against live open batches and dismissed
+  questions for the same thread state, and exempt from 24 h Inbox expiry.
+- Finished work accumulates in ``orchestrator_finished_buffer`` (keyed by
+  ``(work_id, thread_id)`` while undigested) and is flushed as short digest
+  batch(es) (chunked to fit ``MAX_BODY`` without dropping rows, atomically marked
+  digested in the same transaction, and exempt from expiry).
 - Separate principals (``orchestrator-blocks`` and ``orchestrator-digests``) isolate
   block/digest Inbox quotas from non-expiring ``owner-merge:`` PR handoffs, and a
   fixed ``ORCHESTRATOR_SCOPE`` ensures multi-repo batches are always readable via
   ``read_block_answers()``.
+- ``OrchestratorReportLoop`` wires reporting into Vapula's daemon loops: consumes
+  owner answers under ``engine.lock`` with stale-answer guards, scans handoff
+  threads (with first-deploy seeding and high-water-mark filtering), and flushes
+  digests on ``OrchestratorConfig.digest_interval_seconds``.
+  (PR #469 shipped ``OrchestratorReporter`` as a library with no runtime callers, so
+  no legacy ``orchestrator_active_blocks`` rows exist in production; ``orchestrator_thread_blocks``
+  supersedes it cleanly.)
 """
 
 from __future__ import annotations
@@ -31,6 +39,7 @@ DIGEST_PRINCIPAL = "orchestrator-digests"
 ORCHESTRATOR_SCOPE = "orchestrator"
 MAX_DIGEST_SUMMARY = 200
 MAX_DIGEST_LINE = 400
+CAP_LOG_INTERVAL = 300.0
 # Raw thread states that represent genuine owner-facing blockers.
 # usage-wait is deliberately excluded: daily brake / usage-gate waits never ask the Inbox (vap-b526.3).
 BLOCKED_STATES = frozenset({"stalled", "needs-you", "failed"})
@@ -38,6 +47,12 @@ BLOCKED_STATES = frozenset({"stalled", "needs-you", "failed"})
 DEFAULT_BLOCK_OPTIONS = (
     {"key": "unblock", "label": "I resolved the blocker — resume work", "rec": True},
     {"key": "reassign", "label": "Change approach or reassign", "rec": False},
+    {"key": "cancel", "label": "Cancel this work item", "rec": False},
+)
+
+# Failed threads cannot be retried via request_retry; offer only reassign or cancel.
+FAILED_BLOCK_OPTIONS = (
+    {"key": "reassign", "label": "Change approach or reassign", "rec": True},
     {"key": "cancel", "label": "Cancel this work item", "rec": False},
 )
 
@@ -51,6 +66,7 @@ class BlockedItem:
     url: str = ""
     options: Sequence[dict] | None = None
     thread_id: str = ""
+    thread_updated_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -61,6 +77,12 @@ class FinishedItem:
     pr_url: str = ""
     url: str = ""
     summary: str = ""
+    thread_id: str = ""
+
+
+def _block_key(block: BlockedItem) -> str:
+    """Distinct key per thread when thread_id is set, else per work_id."""
+    return block.thread_id or block.work_id
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -108,29 +130,30 @@ class OrchestratorReporter:
         label: str = "orchestrator",
         at: float | None = None,
     ) -> list[dict]:
-        """Queue Inbox batch(es) for blocked/decision items not already in a live open batch.
+        """Queue Inbox batch(es) for blocked/decision items not already live or dismissed for this state.
 
-        Returns the list of newly created batches (empty if all items already have a live batch).
+        Returns the list of newly created batches (empty if all items are already live/silenced).
         """
         if not blocks:
             return []
         ts = self.clock() if at is None else at
 
-        # Deduplicate within the call by work_id and validate options upfront.
-        deduped: list[tuple[BlockedItem, list[dict]]] = []
-        seen_ids: set[str] = set()
+        # Deduplicate within the call by block_key (thread_id or work_id) and validate options upfront.
+        deduped: list[tuple[str, BlockedItem, list[dict]]] = []
+        seen_keys: set[str] = set()
         for block in blocks:
             if not block.work_id or not block.title:
                 raise approvals.ApprovalError("work_id and title are required for blocked items")
-            if block.work_id in seen_ids:
+            key = _block_key(block)
+            if key in seen_keys:
                 continue
-            seen_ids.add(block.work_id)
+            seen_keys.add(key)
             opts = list(block.options) if block.options is not None else [dict(o) for o in DEFAULT_BLOCK_OPTIONS]
             if len(opts) < 2:
                 raise approvals.ApprovalError("each blocked question must offer at least 2 options")
             if sum(1 for o in opts if o.get("rec")) != 1:
                 raise approvals.ApprovalError("each blocked question must have exactly 1 recommended option")
-            deduped.append((block, opts))
+            deduped.append((key, block, opts))
 
         session = {
             "id": BLOCK_PRINCIPAL,
@@ -142,14 +165,37 @@ class OrchestratorReporter:
         with closing(self.store._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             marks = ",".join("?" for _ in deduped)
+            keys = [k for k, _, _ in deduped]
+            # 1) Live open batches for any of these keys.
             live_rows = db.execute(
-                f"SELECT a.work_id FROM orchestrator_active_blocks a "
+                f"SELECT a.block_key FROM orchestrator_thread_blocks a "
                 f"JOIN approval_batches b ON b.id = a.batch_id "
-                f"WHERE a.work_id IN ({marks}) AND {approvals._LIVE} AND {approvals._OPEN}",
-                [b.work_id for b, _ in deduped],
+                f"WHERE a.block_key IN ({marks}) AND {approvals._LIVE} AND {approvals._OPEN}",
+                keys,
             ).fetchall()
-            live_ids = {r["work_id"] for r in live_rows}
-            pending = [(b, opts) for b, opts in deduped if b.work_id not in live_ids]
+            skip_keys = {r["block_key"] for r in live_rows}
+
+            # 2) Dismissed items (or seeded historic markers with batch_id = '') silence re-asking
+            #    until the thread's updated_at changes.
+            silenced_rows = db.execute(
+                f"SELECT a.block_key, a.batch_id, a.thread_updated_at, i.dismissed_at "
+                f"FROM orchestrator_thread_blocks a "
+                f"LEFT JOIN approval_items i ON i.id = a.item_id "
+                f"WHERE a.block_key IN ({marks})",
+                keys,
+            ).fetchall()
+            silenced_at: dict[str, str] = {}
+            for r in silenced_rows:
+                if r["batch_id"] == "" or r["dismissed_at"] is not None:
+                    silenced_at[r["block_key"]] = r["thread_updated_at"] or ""
+
+            pending = []
+            for key, block, opts in deduped:
+                if key in skip_keys:
+                    continue
+                if key in silenced_at and block.thread_updated_at and silenced_at[key] == block.thread_updated_at:
+                    continue
+                pending.append((key, block, opts))
             if not pending:
                 return []
 
@@ -161,23 +207,26 @@ class OrchestratorReporter:
                         "body": _block_body(block),
                         "options": opts,
                     }
-                    for block, opts in chunk
+                    for _, block, opts in chunk
                 ]
-                key_src = "\0".join(b.work_id for b, _ in chunk) + "\0" + secrets.token_hex(6)
+                key_src = "\0".join(k for k, _, _ in chunk) + "\0" + secrets.token_hex(6)
                 digest = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:32]
                 _, batch = self.store._approval_create_in_tx(
                     db, session, items,
                     client_ref=f"{approvals.ORCH_BLOCK_PREFIX}{digest}",
                     label=label, at=ts,
                 )
-                for (block, _), created_item in zip(chunk, batch["items"]):
+                for (key, block, _), created_item in zip(chunk, batch["items"]):
                     db.execute(
-                        "INSERT INTO orchestrator_active_blocks (work_id, batch_id, thread_id, item_id, created_at) "
-                        "VALUES (?, ?, ?, ?, ?) "
-                        "ON CONFLICT(work_id) DO UPDATE SET batch_id = excluded.batch_id, "
-                        "thread_id = excluded.thread_id, item_id = excluded.item_id, "
-                        "created_at = excluded.created_at",
-                        (block.work_id, batch["id"], block.thread_id, created_item["id"], ts),
+                        "INSERT INTO orchestrator_thread_blocks "
+                        "(block_key, work_id, thread_id, batch_id, item_id, thread_updated_at, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(block_key) DO UPDATE SET "
+                        "work_id = excluded.work_id, thread_id = excluded.thread_id, "
+                        "batch_id = excluded.batch_id, item_id = excluded.item_id, "
+                        "thread_updated_at = excluded.thread_updated_at, created_at = excluded.created_at",
+                        (key, block.work_id, block.thread_id, batch["id"], created_item["id"],
+                         block.thread_updated_at, ts),
                     )
                 created.append(batch)
         return created
@@ -189,8 +238,9 @@ class OrchestratorReporter:
     def record_finished(self, item: FinishedItem, *, at: float | None = None) -> None:
         """Buffer a finished work item for the next short digest (never one message per bead).
 
-        If the same work_id was already digested earlier (e.g. reopened and finished again),
-        a new pending row is inserted. While still undigested, metadata and finished_at refresh.
+        If the same (work_id, thread_id) was already digested earlier (e.g. reopened and finished
+        again), a new pending row is inserted. While still undigested, metadata and finished_at
+        refresh. Distinct thread_ids for the same work_id do not collide.
         """
         if not item.work_id or not item.title:
             raise ValueError("work_id and title are required")
@@ -198,12 +248,12 @@ class OrchestratorReporter:
         with closing(self.store._connect()) as db, db:
             db.execute(
                 "INSERT INTO orchestrator_finished_buffer "
-                "(work_id, title, repo, pr_url, url, summary, finished_at, digest_batch_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, '') "
-                "ON CONFLICT(work_id) WHERE digest_batch_id = '' DO UPDATE SET "
+                "(work_id, thread_id, title, repo, pr_url, url, summary, finished_at, digest_batch_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '') "
+                "ON CONFLICT(work_id, thread_id) WHERE digest_batch_id = '' DO UPDATE SET "
                 "title = excluded.title, repo = excluded.repo, pr_url = excluded.pr_url, "
                 "url = excluded.url, summary = excluded.summary, finished_at = excluded.finished_at",
-                (item.work_id, item.title, item.repo, item.pr_url, item.url, item.summary, ts),
+                (item.work_id, item.thread_id, item.title, item.repo, item.pr_url, item.url, item.summary, ts),
             )
 
     def pending_finished(self) -> list[dict]:
@@ -310,8 +360,13 @@ class OrchestratorReportLoop:
     """Periodic runtime loop wiring OrchestratorReporter into Vapula (vap-hca3).
 
     Each pass:
-    1. Consumes owner answers to blocked-item Inbox questions and acts on the thread.
-    2. Scans orchestrator-tracked (handoff=1) threads for new blockers and finished work.
+    0. On first deploy (no ``started_at`` marker in ``orchestrator_report_state``), seeds
+       existing historic handoff threads into the dedupe tables so historic blocked/finished
+       threads never flood the Inbox.
+    1. Consumes owner answers to blocked-item Inbox questions under ``engine.lock`` with
+       stale-answer checks and per-item exception isolation.
+    2. Scans recently updated orchestrator-tracked (handoff=1) threads (enriched with
+       ``store.job_details`` so closed PRs are recognized) for new blockers and finished work.
     3. Flushes buffered finished work into a short Inbox digest on the configured cadence.
     """
 
@@ -331,6 +386,7 @@ class OrchestratorReportLoop:
         self.gitea_url = gitea_url
         self.clock = clock
         self.reporter = OrchestratorReporter(store, clock=clock)
+        self._last_cap_log_at: float | None = None
         if digest_interval is not None:
             self.digest_interval = float(digest_interval)
         elif cfg is not None and getattr(cfg, "orchestrator", None) is not None:
@@ -338,11 +394,77 @@ class OrchestratorReportLoop:
         else:
             self.digest_interval = float(config.DEFAULT_ORCHESTRATOR_DIGEST_INTERVAL)
 
+    def _log_cap_throttled(self, message: str, at: float) -> None:
+        if self._last_cap_log_at is not None and (at - self._last_cap_log_at) < CAP_LOG_INTERVAL:
+            return
+        self._last_cap_log_at = at
+        print(message, file=sys.stderr)
+
+    def _ensure_seeded(self, at: float) -> str:
+        """Seed existing historic handoff threads on first run; returns the scan high-water mark."""
+        with closing(self.store._connect()) as db:
+            row = db.execute(
+                "SELECT value FROM orchestrator_report_state WHERE key = 'scan_since'",
+            ).fetchone()
+            if row is not None:
+                return row["value"]
+
+        # First deploy: load all existing handoff threads and seed dedupe tables so historic
+        # stalled/failed/done threads do not flood the Inbox.
+        existing = self.store.job_details(self.store.handoff_threads())
+        public_url = getattr(self.cfg, "public_url", "") if self.cfg is not None else ""
+        high_water = ""
+        with closing(self.store._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT value FROM orchestrator_report_state WHERE key = 'scan_since'",
+            ).fetchone()
+            if row is not None:
+                return row["value"]
+            for thread in existing:
+                updated = thread.get("updated_at") or ""
+                if updated > high_water:
+                    high_water = updated
+                work_id, _, _ = _thread_meta(thread)
+                raw_state = (thread.get("state") or "").strip().lower()
+                if raw_state in BLOCKED_STATES:
+                    db.execute(
+                        "INSERT OR IGNORE INTO orchestrator_thread_blocks "
+                        "(block_key, work_id, thread_id, batch_id, item_id, thread_updated_at, created_at) "
+                        "VALUES (?, ?, ?, '', '', ?, ?)",
+                        (thread["id"], work_id, thread["id"], updated, at),
+                    )
+                pieces = self.store.pieces(thread["id"]) if thread.get("kind") == "team" else ()
+                view = jobs.view(thread, gitea_url=self.gitea_url, public_url=public_url, pieces=pieces)
+                if orchestrator_handoff.map_job_state(view) == "done":
+                    followups = int(thread.get("followups") or 0)
+                    db.execute(
+                        "INSERT OR IGNORE INTO orchestrator_reported_finished "
+                        "(thread_id, followups, recorded_at) VALUES (?, ?, ?)",
+                        (thread["id"], followups, at),
+                    )
+            db.execute(
+                "INSERT INTO orchestrator_report_state (key, value) VALUES ('scan_since', ?)",
+                (high_water,),
+            )
+        return high_water
+
+    def _advance_scan_since(self, high_water: str, prev: str) -> None:
+        if not high_water or high_water <= prev:
+            return
+        with closing(self.store._connect()) as db, db:
+            db.execute(
+                "INSERT INTO orchestrator_report_state (key, value) VALUES ('scan_since', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE excluded.value > value",
+                (high_water,),
+            )
+
     def run_once(self, *, force_digest: bool = False) -> dict[str, int]:
-        """Run one pass: consume answers, detect blocks & finished work, and flush digest if due."""
+        """Run one pass: seed on first deploy, consume answers, detect blocks & finished work, flush digest."""
         at = self.clock()
+        scan_since = self._ensure_seeded(at)
         answers_acted = self._consume_block_answers(at)
-        blocks_reported, finished_recorded = self._scan_handoff_threads(at)
+        blocks_reported, finished_recorded = self._scan_handoff_threads(at, scan_since)
         digests_flushed = self._maybe_flush_digest(at, force=force_digest)
         return {
             "answers_acted": answers_acted,
@@ -351,16 +473,17 @@ class OrchestratorReportLoop:
             "digests_flushed": digests_flushed,
         }
 
-    def _lookup_block_target(self, item_id: str) -> tuple[str, str]:
-        """Return (work_id, thread_id) for a blocked approval item, or ('', '')."""
+    def _lookup_block_target(self, item_id: str) -> tuple[str, str, str]:
+        """Return (work_id, thread_id, thread_updated_at) for a blocked approval item."""
         with closing(self.store._connect()) as db:
             row = db.execute(
-                "SELECT work_id, thread_id FROM orchestrator_active_blocks WHERE item_id = ?",
+                "SELECT work_id, thread_id, thread_updated_at "
+                "FROM orchestrator_thread_blocks WHERE item_id = ?",
                 (item_id,),
             ).fetchone()
             if row is not None:
-                return row["work_id"], row["thread_id"]
-        return "", ""
+                return row["work_id"], row["thread_id"], row["thread_updated_at"] or ""
+        return "", "", ""
 
     def _consume_block_answers(self, at: float) -> int:
         acted = 0
@@ -372,53 +495,105 @@ class OrchestratorReportLoop:
                 note = (item.get("note") or "").strip()
                 if not answer and not note:
                     continue
-                _, thread_id = self._lookup_block_target(item["id"])
-                acted_text = self._act_on_answer(thread_id, answer, note)
+                try:
+                    _, thread_id, asked_updated_at = self._lookup_block_target(item["id"])
+                    acted_text = self._act_on_answer(thread_id, asked_updated_at, answer, note)
+                except Exception as exc:  # noqa: BLE001 - isolate bad item so loop never stalls
+                    print(f"vapula: orchestrator answer {item['id']} failed ({exc})", file=sys.stderr)
+                    acted_text = f"error acting on answer: {exc}"
                 res = self.store.approval_acted(
-                    item["id"], BLOCK_PRINCIPAL, ORCHESTRATOR_SCOPE, acted_text[: approvals.MAX_ACTED], at=at,
+                    item["id"], BLOCK_PRINCIPAL, ORCHESTRATOR_SCOPE,
+                    acted_text[: approvals.MAX_ACTED], at=at,
                 )
                 if res == "ok":
                     acted += 1
         return acted
 
-    def _act_on_answer(self, thread_id: str, answer: str, note: str) -> str:
+    def _act_on_answer(self, thread_id: str, asked_updated_at: str, answer: str, note: str) -> str:
         if not thread_id:
             return f"noted owner answer {answer or 'note'} (no linked thread)"
-        thread = self.store.thread(thread_id)
-        if thread is None:
-            return f"noted owner answer {answer or 'note'} (thread {thread_id} missing)"
+        with self.engine.lock:
+            thread = self.store.thread(thread_id)
+            if thread is None:
+                return f"noted owner answer {answer or 'note'} (thread {thread_id} missing)"
+            current_state = (thread.get("state") or "").strip().lower()
+            current_updated = thread.get("updated_at") or ""
+            # Stale-answer guard: thread must still be blocked at the same update timestamp.
+            if current_state not in BLOCKED_STATES or (asked_updated_at and current_updated != asked_updated_at):
+                return f"stale, ignored ({thread_id} is now {current_state})"
 
-        if note and answer != "cancel":
-            try:
-                self.engine.post_message(thread_id, f"[Owner Inbox answer]: {note}")
-            except (PermissionError, ValueError, KeyError):
-                pass
-
-        if answer == "unblock" or (not answer and note):
-            try:
-                self.engine.retry(thread_id)
+            if answer == "unblock" or (not answer and note):
+                if thread["kind"] == "direct" and current_state == "failed":
+                    return f"cannot resume failed direct thread {thread_id}"
+                if note:
+                    try:
+                        self.engine.post_message(thread_id, f"[Owner Inbox answer]: {note}")
+                    except (PermissionError, ValueError, KeyError):
+                        pass
+                try:
+                    self.engine.retry(thread_id)
+                except (ValueError, KeyError) as exc:
+                    return f"retry refused for {thread_id} ({exc})"
+                after = self.store.thread(thread_id) or {}
+                retried = (
+                    (after.get("reason") or "") == "retry requested"
+                    or bool(after.get("retry_requested"))
+                    or (after.get("state") or "") != current_state
+                )
+                if not retried:
+                    return f"retry had no effect on {thread_id} (state {after.get('state')})"
                 return f"resumed {thread_id}"
-            except (ValueError, KeyError) as exc:
-                return f"noted unblock for {thread_id} ({exc})"
-        if answer in ("reassign", "cancel"):
-            stop_reason = ("Stopped for reassignment via Inbox" if answer == "reassign"
-                           else "Cancelled by owner via Inbox")
-            if thread["kind"] == "direct" and thread["state"] in {"stalled", "failed"}:
-                self.store.set_state(thread_id, "stopped", stop_reason)
-                return f"{'stopped' if answer == 'reassign' else 'cancelled'} {thread_id}"
-            try:
-                self.engine.stop(thread_id)
-                return (f"stopped {thread_id} for reassignment" if answer == "reassign"
-                        else f"cancelled {thread_id}")
-            except (ValueError, KeyError) as exc:
-                return f"noted {answer} for {thread_id} ({exc})"
-        return f"recorded answer {answer!r} for {thread_id}"
 
-    def _scan_handoff_threads(self, at: float) -> tuple[int, int]:
+            if answer in ("reassign", "cancel"):
+                if note and answer == "reassign":
+                    try:
+                        self.engine.post_message(thread_id, f"[Owner Inbox answer]: {note}")
+                    except (PermissionError, ValueError, KeyError):
+                        pass
+                stop_reason = ("Stopped for reassignment via Inbox" if answer == "reassign"
+                               else "Cancelled by owner via Inbox")
+                # Under self.engine.lock after re-reading current_state in BLOCKED_STATES:
+                # direct stalled/failed threads have no live worker and engine.stop rejects FINAL states.
+                if thread["kind"] == "direct" and current_state in {"stalled", "failed"}:
+                    self.store.set_state(thread_id, "stopped", stop_reason)
+                    return (f"stopped {thread_id} for reassignment" if answer == "reassign"
+                            else f"cancelled {thread_id}")
+                try:
+                    self.engine.stop(thread_id)
+                    return (f"stopped {thread_id} for reassignment" if answer == "reassign"
+                            else f"cancelled {thread_id}")
+                except (ValueError, KeyError) as exc:
+                    return f"noted {answer} for {thread_id} ({exc})"
+
+            if note:
+                try:
+                    self.engine.post_message(thread_id, f"[Owner Inbox answer]: {note}")
+                except (PermissionError, ValueError, KeyError):
+                    pass
+            return f"recorded answer {answer!r} for {thread_id}"
+
+    def _reported_finished_set(self) -> set[tuple[str, int]]:
+        with closing(self.store._connect()) as db:
+            return {
+                (r["thread_id"], int(r["followups"]))
+                for r in db.execute("SELECT thread_id, followups FROM orchestrator_reported_finished")
+            }
+
+    def _scan_handoff_threads(self, at: float, scan_since: str) -> tuple[int, int]:
+        raw_threads = self.store.handoff_threads(since=scan_since)
+        if not raw_threads:
+            return 0, 0
+        threads = self.store.job_details(raw_threads)
+        reported_finished = self._reported_finished_set()
         public_url = getattr(self.cfg, "public_url", "") if self.cfg is not None else ""
         blocked_items: list[BlockedItem] = []
         finished_recorded = 0
-        for thread in self.store.handoff_threads():
+        high_water = scan_since
+
+        for thread in threads:
+            updated = thread.get("updated_at") or ""
+            if updated > high_water:
+                high_water = updated
             work_id, title, tracker_url = _thread_meta(thread)
             pieces = self.store.pieces(thread["id"]) if thread.get("kind") == "team" else ()
             view = jobs.view(thread, gitea_url=self.gitea_url, public_url=public_url, pieces=pieces)
@@ -428,18 +603,23 @@ class OrchestratorReportLoop:
             retry_pending = bool(thread.get("retry_requested")) or (thread.get("reason") or "") == "retry requested"
             if raw_state in BLOCKED_STATES and not retry_pending:
                 reason = (thread.get("reason") or "").strip() or f"job {raw_state}"
+                opts = FAILED_BLOCK_OPTIONS if raw_state == "failed" else None
                 blocked_items.append(BlockedItem(
                     work_id=work_id,
                     title=title,
                     reason=reason,
                     repo=thread.get("repo") or "",
                     url=link,
+                    options=opts,
                     thread_id=thread["id"],
+                    thread_updated_at=updated,
                 ))
                 continue
 
             if orchestrator_handoff.map_job_state(view) == "done":
                 followups = int(thread.get("followups") or 0)
+                if (thread["id"], followups) in reported_finished:
+                    continue
                 if self._record_finished_once(
                     thread["id"], followups,
                     FinishedItem(
@@ -449,9 +629,11 @@ class OrchestratorReportLoop:
                         pr_url=view.get("pr_url") or "",
                         url=link,
                         summary=(thread.get("reason") or "").strip(),
+                        thread_id=thread["id"],
                     ),
                     at=at,
                 ):
+                    reported_finished.add((thread["id"], followups))
                     finished_recorded += 1
 
         blocks_reported = 0
@@ -460,7 +642,8 @@ class OrchestratorReportLoop:
                 batches = self.reporter.report_blocks(blocked_items, at=at)
                 blocks_reported = sum(len(b["items"]) for b in batches)
             except approvals.ApprovalError as exc:
-                print(f"vapula: orchestrator block report deferred ({exc})", file=sys.stderr)
+                self._log_cap_throttled(f"vapula: orchestrator block report deferred ({exc})", at)
+        self._advance_scan_since(high_water, scan_since)
         return blocks_reported, finished_recorded
 
     def _record_finished_once(self, thread_id: str, followups: int, item: FinishedItem, *, at: float) -> bool:
@@ -479,12 +662,12 @@ class OrchestratorReportLoop:
             )
             db.execute(
                 "INSERT INTO orchestrator_finished_buffer "
-                "(work_id, title, repo, pr_url, url, summary, finished_at, digest_batch_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, '') "
-                "ON CONFLICT(work_id) WHERE digest_batch_id = '' DO UPDATE SET "
+                "(work_id, thread_id, title, repo, pr_url, url, summary, finished_at, digest_batch_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '') "
+                "ON CONFLICT(work_id, thread_id) WHERE digest_batch_id = '' DO UPDATE SET "
                 "title = excluded.title, repo = excluded.repo, pr_url = excluded.pr_url, "
                 "url = excluded.url, summary = excluded.summary, finished_at = excluded.finished_at",
-                (item.work_id, item.title, item.repo, item.pr_url, item.url, item.summary, at),
+                (item.work_id, item.thread_id, item.title, item.repo, item.pr_url, item.url, item.summary, at),
             )
             return True
 
@@ -511,5 +694,5 @@ class OrchestratorReportLoop:
             batches = self.reporter.flush_digest(at=at)
             return len(batches)
         except approvals.ApprovalError as exc:
-            print(f"vapula: orchestrator digest flush deferred ({exc})", file=sys.stderr)
+            self._log_cap_throttled(f"vapula: orchestrator digest flush deferred ({exc})", at)
             return 0

@@ -1078,8 +1078,17 @@ class Store(ApprovalsMixin):
         with closing(self._connect()) as db, db:
             db.execute("UPDATE threads SET client_ref = '' WHERE id = ?", (thread_id,))
 
-    def handoff_threads(self):
-        """All orchestrator-tracked (handoff=1) direct and team threads, oldest update first."""
+    def handoff_threads(self, *, since: str = ""):
+        """Orchestrator-tracked (handoff=1) direct and team threads, oldest update first.
+
+        When *since* (ISO timestamp) is given, limits the scan to threads updated at or after *since*.
+        """
+        if since:
+            return self._rows(
+                "SELECT * FROM threads WHERE handoff = 1 AND kind IN ('direct', 'team') "
+                "AND updated_at >= ? ORDER BY updated_at, id",
+                (since,),
+            )
         return self._rows(
             "SELECT * FROM threads WHERE handoff = 1 AND kind IN ('direct', 'team') ORDER BY updated_at, id",
         )
