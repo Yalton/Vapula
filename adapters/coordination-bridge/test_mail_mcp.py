@@ -645,5 +645,59 @@ class MailTests(unittest.TestCase):
                          "not started by Codex|no Vapula presence state")
 
 
+class AntigravityIdentityTests(unittest.TestCase):
+    """vap-mkha: disambiguate multiple Antigravity conversations sharing one daemon PID."""
+
+    def test_matches_antigravity_conversation_id_via_push_file_or_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_home = root / "state"
+            state_home.mkdir()
+            dir_a, dir_b = root / "repo-a", root / "repo-b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            pid, birth = 4242, 99999
+            s1 = state_home / f"antigravity-aaa-{pid}.json"
+            s2 = state_home / f"antigravity-bbb-{pid}.json"
+            s1.write_text(json.dumps({"ownerPid": pid, "ownerBirth": birth, "sessionId": "cs-1111",
+                                      "sessionToken": "tok-1", "cwd": str(dir_a)}))
+            s1.with_suffix(".push").write_text(json.dumps({"antigravityConversation": "conv-aaa"}))
+            s2.write_text(json.dumps({"ownerPid": pid, "ownerBirth": birth, "sessionId": "cs-2222",
+                                      "sessionToken": "tok-2", "cwd": str(dir_b)}))
+            s2.with_suffix(".push").write_text(json.dumps({"antigravityConversation": "conv-bbb"}))
+            # Make s2 newer than s1 so picking live[0] would return the wrong sibling.
+            os.utime(s1, (1000, 1000))
+            os.utime(s2, (2000, 2000))
+
+            with patch.object(mail_mcp, "state_dir", return_value=state_home):
+                # 1. Exact ANTIGRAVITY_CONVERSATION_ID picks s1 even though s2 is newer.
+                with patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-aaa"}):
+                    state, err = mail_mcp.load_identity(("antigravity", pid, birth))
+                self.assertIsNone(err)
+                self.assertEqual(state["sessionId"], "cs-1111")
+
+                # 2. Unknown ANTIGRAVITY_CONVERSATION_ID refuses instead of acting as a sibling.
+                with patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-missing"}):
+                    state, err = mail_mcp.load_identity(("antigravity", pid, birth))
+                self.assertIsNone(state)
+                self.assertIn("conv-missing", err)
+
+                # 3. Without ANTIGRAVITY_CONVERSATION_ID, unique cwd disambiguates.
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+                    with patch("os.getcwd", return_value=str(dir_a)):
+                        state, err = mail_mcp.load_identity(("antigravity", pid, birth))
+                self.assertIsNone(err)
+                self.assertEqual(state["sessionId"], "cs-1111")
+
+                # 4. Ambiguous cwd without ANTIGRAVITY_CONVERSATION_ID refuses rather than acting as sibling.
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+                    with patch("os.getcwd", return_value=str(root)):
+                        state, err = mail_mcp.load_identity(("antigravity", pid, birth))
+                self.assertIsNone(state)
+                self.assertIn("Antigravity conversations share process", err)
+
+
 if __name__ == "__main__":
     unittest.main()

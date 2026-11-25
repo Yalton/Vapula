@@ -203,18 +203,47 @@ def load_identity(harness):
             continue
         if (isinstance(state, dict) and state.get("ownerPid") == pid and state.get("ownerBirth") == birth
                 and not path.with_suffix(".stop").exists()):
-            candidates.append((written, state))
+            candidates.append((written, path, state))
     if not candidates:
         return None, (f"no Vapula presence state for this {runtime} session (pid {pid}) in {state_dir()}; "
                       "is hook.py installed as its SessionStart hook? A session started before the hook "
                       "was installed needs a restart or resume.")
-    live = [state for _, state in sorted(candidates, key=lambda item: item[0], reverse=True)
+    live = [(path, state) for _, path, state in sorted(candidates, key=lambda item: item[0], reverse=True)
             if state.get("sessionId") and state.get("sessionToken")]
+    if runtime == "antigravity" and live:
+        return antigravity_conversation_state(live, pid)
     if len(live) > 1 and hook.codex_daemon(pid):
-        return daemon_thread_state(live, pid)
+        return daemon_thread_state([state for _, state in live], pid)
     if live:
-        return live[0], None
+        return live[0][1], None
     return None, "this session is not connected to Vapula yet (the presence watcher has no lease; is the coordinator reachable?)"
+
+
+def antigravity_conversation_state(live, pid):
+    """Match an Antigravity MCP server to its own conversation when multiple conversations share *pid* (vap-mkha)."""
+    conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if conv_id:
+        matches = [
+            state for path, state in live
+            if state.get("conversationId") == conv_id
+            or hook.read_json(path.with_suffix(".push")).get("antigravityConversation") == conv_id
+        ]
+        if len(matches) == 1:
+            return matches[0], None
+        if len(matches) > 1:
+            return matches[0], None
+        return None, (f"no live Vapula presence state for Antigravity conversation {conv_id} (pid {pid}); "
+                      "waiting for its presence watcher to register")
+    if len(live) == 1:
+        return live[0][1], None
+    here = same_directory_key(os.getcwd())
+    matches = [state for _, state in live if same_directory_key(state.get("cwd")) == here]
+    if len(matches) == 1:
+        return matches[0], None
+    which = "none of them runs" if not matches else f"{len(matches)} of them run"
+    return None, (f"{len(live)} Antigravity conversations share process {pid} and {which} in this "
+                  f"MCP server's directory ({os.getcwd()}), and ANTIGRAVITY_CONVERSATION_ID is not set, "
+                  "so vapula-mail cannot tell which conversation it belongs to and will not act as a sibling.")
 
 
 def daemon_thread_state(live, pid):
