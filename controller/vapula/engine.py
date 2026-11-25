@@ -19,6 +19,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -76,7 +77,8 @@ WORKER_RUNTIMES = {name: runtime for runtime, name in ATTEMPT_RUNTIMES.items()}
 NO_CHANGE = "the agent finished with no change"
 # What a finished worker's checkout gave: the verified candidate, what consume() read, and why it was refused.
 # pending: the project's verification is still running off the engine thread; step again later.
-Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pending", defaults=(False,))
+# note: caveat to surface in the PR body when verification passed despite a pre-existing base failure or no tests/.
+Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pending note", defaults=(False, ""))
 VERIFYING = "verifying the candidate"
 MEASURING_BASELINE = "measuring the goal's baseline before iteration 1"
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
@@ -447,6 +449,65 @@ class Verifications:
     def forget(self, trusted):
         with self._lock:
             self._runs.pop(str(trusted), None)
+
+
+_MODULE_NOT_FOUND_RE = re.compile(r"No module named ['\"]([^'\"]+)['\"]")
+_NETWORK_FAILURE_SIGNS = (
+    "Temporary failure in name resolution",
+    "Name or service not known",
+    "nodename nor servname",
+    "Could not resolve host",
+    "Network is unreachable",
+    "Failed to download",
+    "Failed to fetch",
+    "Connection refused",
+    "dns error",
+)
+_COMMAND_NOT_FOUND_SIGNS = (
+    "command not found",
+    ": not found",
+    "No such file or directory",
+)
+
+
+def _first_lines(detail: str, *, max_lines: int = 3, max_chars: int = 300) -> str:
+    """First non-empty lines of verifier output, bounded for PR notes."""
+    lines = [line.strip() for line in (detail or "").splitlines() if line.strip()]
+    snippet = " | ".join(lines[:max_lines])
+    if len(snippet) > max_chars:
+        snippet = snippet[: max_chars - 3] + "..."
+    return snippet or "(no output)"
+
+
+def _failure_class(verification: recovery.Verification) -> str:
+    """Coarse exit/error class of a failed verification so pre-existing base failures can be matched."""
+    if verification.timed_out:
+        return "timeout"
+    detail = verification.detail or ""
+    if any(sign in detail for sign in NO_TESTS_SIGNS):
+        return "no-tests"
+    if any(sign in detail for sign in _NETWORK_FAILURE_SIGNS):
+        return "network"
+    mod = _MODULE_NOT_FOUND_RE.search(detail)
+    if mod:
+        return f"import-error:{mod.group(1)}"
+    if "ModuleNotFoundError" in detail or "ImportError" in detail:
+        return "import-error"
+    if "SyntaxError" in detail or "IndentationError" in detail:
+        return "syntax-error"
+    if any(sign in detail for sign in _COMMAND_NOT_FOUND_SIGNS):
+        return "command-not-found"
+    if any(tok in detail for tok in ("AssertionError", "FAILED", "--- FAIL:", "FAIL\t", "ERROR:")):
+        return "test-failure"
+    return "other"
+
+
+def _same_failure_class(candidate_v: recovery.Verification, base_v: recovery.Verification) -> bool:
+    """Whether candidate and base failed with the same exit/error class (vap-v352)."""
+    if candidate_v.passed or base_v.passed or candidate_v.timed_out or base_v.timed_out:
+        return False
+    cand_cls, base_cls = _failure_class(candidate_v), _failure_class(base_v)
+    return cand_cls == base_cls
 
 
 class Engine(workflow_lifecycle.DirectLifecycle):
@@ -1969,7 +2030,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                   detail=fallback_detail if switched else attempt["detail"], finished_at=now())
         return switched
 
-    def gate(self, attempt, trusted, clone, settings, consume=lambda workspace: None, *, verify_repos=()):
+    def gate(self, attempt, trusted, clone, settings, consume=lambda workspace: None, *,
+             verify_repos=(), repo_created=False):
         """Import a finished worker's checkout into *trusted* and run every publication check.
 
         The verify itself may run off the engine thread: until it finishes the
@@ -2018,7 +2080,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                     raise ValueError("invalid verification repository destination")
                 recovery.prepare(candidate.workspace / destination, repo_url, source,
                                  token=self.token, source=source)
-        polled = self._verify(trusted, attempt, (candidate, consumed), candidate, settings)
+        polled = self._verify(trusted, attempt, (candidate, consumed), candidate, settings,
+                              repo_created=repo_created)
         if polled is Verifications.RUNNING:
             return Gate(candidate, consumed, VERIFYING, False, True)
         return self._verified(candidate, consumed, polled[1], settings, attempt)
@@ -2027,7 +2090,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if not verification.passed:
             return Gate(candidate, consumed, self._asked_reason(
                 attempt, self._verification_reason(verification.detail, settings)), False)
-        return Gate(candidate, consumed, "", False)
+        return Gate(candidate, consumed, "", False, False, getattr(verification, "note", "") or "")
 
     def _take_needs_owner(self, attempt, workspace):
         """Remove a needs-owner note from a run that has no bead to hand off (a direct task, a goal
@@ -2054,14 +2117,73 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         question = self._asked.get(attempt.get("id")) if attempt else None
         return f"{reason}; {OWNER_ASKED}{one_line(question)}" if question else reason
 
-    def _verify(self, trusted, attempt, payload, candidate, settings):
+    def _verify_base(self, candidate, starting_sha, command, *, timeout_seconds, e2e_kwargs):
+        """Run *command* on *starting_sha* in a disposable worktree to detect pre-existing base failures."""
+        workspace = Path(candidate.workspace)
+        if not starting_sha or not (workspace / ".git").exists():
+            return None
+        check = subprocess.run(
+            ["git", "-C", str(workspace), "rev-parse", "--verify", f"{starting_sha}^{{commit}}"],
+            capture_output=True, text=True,
+        )
+        if check.returncode != 0:
+            return None
+        base_parent = Path(tempfile.mkdtemp(prefix="vapula-base-verify-"))
+        base_repo = base_parent / "repo"
+        added = False
+        try:
+            subprocess.run(
+                ["git", "-C", str(workspace), "worktree", "add", "--detach", str(base_repo), starting_sha],
+                check=True, capture_output=True, text=True,
+            )
+            added = True
+            fixtures = workspace / ".fleet-repos"
+            if fixtures.is_dir() and not fixtures.is_symlink():
+                shutil.copytree(fixtures, base_repo / ".fleet-repos", symlinks=True)
+            base_candidate = recovery.Candidate(base_repo, starting_sha, False, "base")
+            return recovery.verify(base_candidate, command, timeout_seconds=timeout_seconds, **e2e_kwargs)
+        except Exception as exc:  # noqa: BLE001 - base check failure falls back to original candidate verdict
+            print(f"vapula: base verification check skipped ({self._clean(exc, 200)})", file=sys.stderr)
+            return None
+        finally:
+            if added:
+                subprocess.run(
+                    ["git", "-C", str(workspace), "worktree", "remove", "--force", str(base_repo)],
+                    capture_output=True, text=True,
+                )
+            shutil.rmtree(base_parent, ignore_errors=True)
+
+    def _verify(self, trusted, attempt, payload, candidate, settings, *, repo_created=False):
         """Start the project's verification of *candidate*; poll() it at once (inline runs are done)."""
         command, timeout = settings["verify_command"], settings.get("verify_timeout_seconds")
-        self.verifications.start(trusted, attempt.get("id"), payload,
-                                 lambda: recovery.verify(candidate, command, timeout_seconds=timeout,
-                                                         **({"e2e_command": settings["e2e_command"],
-                                                             "e2e_timeout_seconds": settings.get("e2e_timeout_seconds")}
-                                                            if settings.get("e2e_command") else {})))
+        e2e_kwargs = ({"e2e_command": settings["e2e_command"],
+                       "e2e_timeout_seconds": settings.get("e2e_timeout_seconds")}
+                      if settings.get("e2e_command") else {})
+        starting_sha = attempt.get("starting_sha") if attempt else ""
+
+        def run():
+            verification = recovery.verify(candidate, command, timeout_seconds=timeout, **e2e_kwargs)
+            if verification.passed or verification.timed_out or repo_created:
+                return verification
+            # Existing repo with default verify_command and no tests/ directory: nothing to verify (vap-v352).
+            if (command == project.DEFAULTS["verify_command"]
+                    and any(sign in (verification.detail or "") for sign in NO_TESTS_SIGNS)
+                    and not (Path(candidate.workspace) / "tests").is_dir()):
+                return recovery.Verification(
+                    True, verification.detail,
+                    note=f"nothing to verify: repository has no `tests/` directory for default command `{command}`",
+                )
+            # Check if the base branch fails with the same exit/error class (vap-v352).
+            base_v = self._verify_base(candidate, starting_sha, command,
+                                       timeout_seconds=timeout, e2e_kwargs=e2e_kwargs)
+            if base_v is not None and _same_failure_class(verification, base_v):
+                return recovery.Verification(
+                    True, verification.detail,
+                    note=f"verification fails on base too: {_first_lines(base_v.detail)}",
+                )
+            return verification
+
+        self.verifications.start(trusted, attempt.get("id"), payload, run)
         return self.verifications.poll(trusted, attempt.get("id"))
 
     def _deliver_pending(self, thread, attempt):
@@ -2274,7 +2396,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             def consume(workspace):
                 return (extract_assumptions(workspace),
                         naming.read_request(workspace) if thread["repo_created"] else None)
-            gated = self.gate(attempt, trusted, self.git.clone_url(repo), settings, consume)
+            gated = self.gate(attempt, trusted, self.git.clone_url(repo), settings, consume,
+                              repo_created=bool(thread["repo_created"]))
             if gated.pending:
                 return self._verifying(thread)
             if gated.reason:
@@ -2284,11 +2407,14 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             subject = neutralize(thread["instruction"].splitlines()[0][:60])
             sha = recovery.commit(candidate, f"{subject} (fleet {thread['id']})")
             body = pr_body(thread, assumptions, self._steering(thread))
+            if gated.note:
+                body = body.rstrip() + "\n\n> **Verification note:** " + gated.note
             summary = evidence.render(trusted)
             _write_private(pr_body_path(trusted), body + ("\n\n" + summary if summary else ""))
             _write_private(review_input_path(trusted), json.dumps({
                 "intent": body, "assumptions": assumptions,
                 "summary": self._builder_summary(attempt), "verification": settings["verify_command"],
+                "verification_note": gated.note,
                 "tried_it": try_it.read(worker_evidence_path(trusted))}))
             if request is not None:
                 name, description, note = request

@@ -38,6 +38,8 @@ class Verification:
     timed_out: bool = False
     # Tests that failed once and passed when rerun alone (vap-p82y); empty when none did.
     flaky: tuple[str, ...] = ()
+    # Non-empty when verification passed with a caveat (e.g. pre-existing base failure or no tests/, vap-v352).
+    note: str = ""
 
 
 # The most a rerun of a failed verification's failing tests may take (vap-p82y): a few
