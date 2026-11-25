@@ -42,7 +42,8 @@ class TeamCase(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         self.root = Path(self.dir.name)
         raw = sample()
-        raw["fleet"]["max_direct_workers"] = self.workers
+        for agent in raw["agents"]:
+            agent["max_concurrent"] = self.workers
         raw["team"] = dict(TEAM)
         (self.root / "fleet.json").write_text(json.dumps(raw))
         self.cfg = agents.LiveConfig(Config((), ("o/r", "o/kit"), "x:y", self.workers), self.root / "fleet.json")

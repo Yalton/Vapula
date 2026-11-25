@@ -32,10 +32,25 @@ class StartTests(TeamCase):
         self.assertIsNotNone(self.live("lead"))
         self.assertEqual(self.thread()["lead_runs"], 1)
 
+    def test_lead_waits_for_its_worker_capacity_without_spending_a_run(self):
+        others = [self.store.create_direct("frontier", "o/r", f"other task {i}")
+                  for i in range(self.workers)]
+        for other in others:
+            self.store.set_state(other, "running")
+        self.tick()
+        self.assertIsNone(self.live("lead"))
+        self.assertEqual(self.thread()["lead_runs"], 0)
+        self.assertEqual(self.thread()["reason"],
+                         f"waiting: frontier has {self.workers} jobs running (limit {self.workers})")
+        self.store.set_state(others[0], "merged")
+        self.tick()
+        self.assertEqual(self.live("lead")["agent"], "frontier")
+
     def test_lead_knows_one_builder_can_fill_parallel_worker_slots(self):
         raw = json.loads((self.root / "fleet.json").read_text())
         raw["team"]["builders"] = ["local"]
-        raw["fleet"]["max_direct_workers"] = 2
+        raw["agents"][0]["max_concurrent"] = 2
+        raw["team"]["max_parallel"] = 2
         (self.root / "fleet.json").write_text(json.dumps(raw))
         self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
         self.tick()

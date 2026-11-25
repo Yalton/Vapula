@@ -1093,7 +1093,7 @@ class TrustedLabelerTests(unittest.TestCase):
     @staticmethod
     def fleet(trusted=(), per_repo=(), org_owners=()):
         """Fleet settings with these trusted labelers, as validate() would build them."""
-        return MagicMock(fleet=scan.fleet_settings.Fleet(2, 90, "http://x:1/v1", tuple(trusted),
+        return MagicMock(fleet=scan.fleet_settings.Fleet(90, "http://x:1/v1", tuple(trusted),
                                                          tuple(per_repo), org_owners=tuple(org_owners)))
 
     def gate(self, numbers, existing=None, fleet=None, repo=REPO, updated_at=LABELLED_AT):

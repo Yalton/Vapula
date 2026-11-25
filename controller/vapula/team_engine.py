@@ -820,7 +820,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         if not paused or self.store.live_attempts(job["id"]):
             return None
         # A ready piece the usage gate holds waits on usage too; any other ready piece can start.
-        if any(not p["note"].startswith("waiting: ") for p in self._startable(job, rows)):
+        if any(not p["note"].startswith("waiting: ") or self.e.worker_wait(p["builder"])
+               for p in self._startable(job, rows)):
             return None
         untils = []
         for prior, agent in paused:
@@ -1174,6 +1175,10 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
     def _start_lead(self, job, team, settings_doc):
         if self._parked:
             return
+        if wait := self.e.worker_wait(team["lead"]):
+            if job["reason"] != wait:
+                self.store.set_state(job["id"], job["state"], wait)
+            return
         contact = self.e.cfg.contact(team["lead"])
         prior = self._quota_prior(job, "lead")
         if prior is not None and prior["status"] == "usage-wait":
@@ -1236,7 +1241,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 epic_mode=bool(job["epic_mode"]),
                 checkpoint="; ".join(checkpoints), agent_messages=inbox, message_refusals=refusals,
                 limits={"pieces_left": self.e.cfg.limit("pieces") - len(lead.unfinished(p["state"] for p in rows)),
-                        "parallel_pieces": team_rules.effective_parallel(team, settings_doc.fleet.max_direct_workers),
+                        "parallel_pieces": team_rules.effective_parallel(team, settings_doc),
                         "lead_runs_left": self.e.cfg.limit("lead_runs") - n,
                         "final_reviews_left": self.e.cfg.limit("final_rounds") - job["final_rounds"],
                         "agent_wakes_left": self.store.agent_wakes_left(job["id"], self.e.cfg)})
@@ -1328,7 +1333,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                                      piece_limit=self.e.cfg.limit("pieces"), approved=self._approved(job),
                                      epic_mode=bool(job["epic_mode"]), epics=self.store.epics(job["id"]),
                                      parallel_pieces=team_rules.effective_parallel(
-                                         team, settings_doc.fleet.max_direct_workers),
+                                         team, settings_doc),
                                      messages_left=self.e.cfg.limit("messages_per_job")
                                      - len(self.store.agent_messages(job["id"])), lead_sent=self._lead_sent(job))
         if problems:
@@ -1503,17 +1508,15 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             return
         rows = self.store.pieces(job["id"])
         startable = self._startable(job, rows)
-        limit = settings_doc.fleet.max_direct_workers
+        parallel = team_rules.effective_parallel(team, settings_doc)
         # A paused piece waiting for a reset holds no slot; one whose usage is back keeps its place in line.
         working = [p for p in pieces.active(rows) if not self._piece_paused(job, p) or self._resume_ready(job, p)]
-        free = min(team_rules.effective_parallel(team, limit) - len(working),
-                   limit - self.e.running_count())
-        for p in startable[:max(0, free)]:
-            self._start_build(job, p, team)
-        for p in startable[max(0, free):]:
-            note = f"waiting for a free worker (fleet limit {limit})"
-            if p["note"] != note:
-                self.store.update_piece(job["id"], p["id"], note=note)
+        free = parallel - len(working)
+        for p in startable:
+            if free <= 0:
+                self._wait_for_piece_slot(job, p, team, settings_doc, p["builder"], team_full=True)
+            elif self._start_build(job, p, team, settings_doc):
+                free -= 1
 
     def _piece_paused(self, job, p):
         """Whether the piece's current worker waits for a usage reset (it holds no parallel slot)."""
@@ -1534,31 +1537,26 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 and (not job["epic_mode"] or current is not None and p["epic_id"] == current["epic_id"])
                 and p["note"] != BUILDER_GONE]
 
-    def _piece_slot_available(self, job, team):
-        limit = self.e.cfg.max_direct_workers
-        parallel = team_rules.effective_parallel(team, limit)
-        live = self.store.live_attempts(job["id"])
-        return (self.e.running_count() < limit
-                and sum(bool(a["piece_id"]) for a in live) < parallel)
-
-    def _wait_for_piece_slot(self, job, p, team):
-        if self._piece_slot_available(job, team):
-            return False
-        note = f"waiting for a free worker (fleet limit {self.e.cfg.max_direct_workers})"
-        if p["note"] != note:
+    def _wait_for_piece_slot(self, job, p, team, settings_doc, agent_id, *, team_full=False):
+        note = self.e.worker_wait(agent_id)
+        if not note:
+            parallel = team_rules.effective_parallel(team, settings_doc)
+            if team_full or sum(bool(a["piece_id"]) for a in self.store.live_attempts(job["id"])) >= parallel:
+                note = f"waiting for a free worker (team parallel piece limit {parallel})"
+        if note and p["note"] != note:
             self.store.update_piece(job["id"], p["id"], note=note)
-        return True
+        return bool(note)
 
-    def _start_build(self, job, p, team):
+    def _start_build(self, job, p, team, settings_doc):
         if self._parked:
-            return
-        if self._wait_for_piece_slot(job, p, team):
             return
         contact = self.e.cfg.contact(p["builder"])
         if contact is None or contact.archived or "direct" not in contact.modes or p["builder"] not in team["builders"]:
             if p["note"] != BUILDER_GONE:
                 self.store.update_piece(job["id"], p["id"], note=BUILDER_GONE)
                 self._wake(job, f"builder-removed:{p['builder']}:{p['id']}")
+            return
+        if self._wait_for_piece_slot(job, p, team, settings_doc, p["builder"]):
             return
         prior = self._quota_prior(job, "builder", p["id"])
         if prior is not None and prior["status"] == "usage-wait":
@@ -1618,6 +1616,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         starting = p["starting_sha"] or self.store.attempt(attempt_id)["starting_sha"]
         self.store.update_piece(job["id"], p["id"], state="building", branch=branch, note="",
                                 starting_sha=starting, last_failure="")
+        return True
 
     def _building(self, job, p, team, settings_doc):
         attempt = self._live(job, "builder", p["id"])
@@ -1632,7 +1631,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 r["id"] > previous["id"] for r in self._attempts(job, "piece-review", p["id"])))
             if (previous is None or previous["status"] != "FINISHED" or not previous["finished_at"]
                     or reviewed_after):
-                return self._start_build(job, p, team)  # a restart before launch, or no capacity yet
+                self._start_build(job, p, team, settings_doc)  # a restart before launch, or no capacity yet
+                return
             # Gitea settings or the publication gate may have failed after the
             # worker finished. Reuse its frozen checkout on the next tick.
             attempt = previous
@@ -1649,7 +1649,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             if status != "FINISHED":
                 paused = self._usage_pause(job, self.store.attempt(attempt["id"]), "the builder")
                 if paused == "":
-                    return self._start_build(job, self.store.piece(job["id"], p["id"]), team)  # notes the wait
+                    self._start_build(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
+                    return
                 if paused:
                     reason = f"piece {p['id']}: {paused}; retry to continue"
                     self.store.update_piece(job["id"], p["id"], note=reason)
@@ -1711,8 +1712,6 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
 
     def _start_review(self, job, p, team, settings_doc, note=""):
         if self._parked:
-            return
-        if self._wait_for_piece_slot(job, p, team):
             return
         reviewer = team["piece_reviewer"]
         builder_models = self._builder_models(job, p["id"])
@@ -1825,6 +1824,8 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             # The owner's chosen reviewer always reviews (vap-28n9); a shared model is only noted.
             if chosen.model in builder_models:
                 same_model = chosen.model
+        if self._wait_for_piece_slot(job, p, team, settings_doc, reviewer):
+            return
         settings = self._repo_settings(p["repo"])
         n = len(self._attempts(job, "piece-review", p["id"])) + 1
         detail, notice = "", None
@@ -1915,7 +1916,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         if round_ >= self.e.cfg.limit("review_rounds"):
             return self._stuck(job, p, f"the reviewer still asked for changes after {round_} rounds")
         self.store.update_piece(job["id"], p["id"], state="building", review_rounds=round_, failures=0, note="")
-        self._start_build(job, self.store.piece(job["id"], p["id"]), team)
+        self._start_build(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
 
     def _reviewer_failed(self, job, p, team, settings_doc, problem, model):
         """Retry once with another reviewer, or the same local reviewer after a timeout."""
@@ -2023,7 +2024,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         state = self.e.git.check_state(repo, head)
         if state == "red":
             if head and self._changed_outside(p, head):
-                return self._outside_change(job, p, team, number, head)
+                return self._outside_change(job, p, team, settings_doc, number, head)
             return self._stuck(job, p, f"CI failed on pull request #{number}")
         if state == "none":
             if head and not self._has_ci(job, p, head):
@@ -2054,7 +2055,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             self.e._unmergeable.pop(key["id"], None)
             if p["rebases"] >= 1:
                 return self._stuck(job, p, f"pull request #{number} conflicted again after a rebuild")
-            return self._rebuild(job, p, team, f"Conflicts with {repo}'s integration branch; "
+            return self._rebuild(job, p, team, settings_doc, f"Conflicts with {repo}'s integration branch; "
                                                f"Vapula rebuilds piece {p['id']} of job {job['id']}.",
                                  "rebuilding on the new integration after a merge conflict")
         self.e._unmergeable.pop(key["id"], None)
@@ -2121,7 +2122,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         self.store.update_piece(job["id"], p["id"], note=note)
         self._needs_you(job, f"piece {p['id']}: {note}; fix it in Gitea, then retry")
 
-    def _rebuild(self, job, p, team, comment, note, last_failure=""):
+    def _rebuild(self, job, p, team, settings_doc, comment, note, last_failure=""):
         """Close the piece's pull request and build it afresh from the integration branch."""
         self.e.git.close_pull(p["repo"], p["pr_number"], comment)
         self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="closed", repo=p["repo"])
@@ -2129,18 +2130,18 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         self.store.update_piece(job["id"], p["id"], state="building", rebases=p["rebases"] + 1, branch="",
                                 commit_sha="", checkout="", starting_sha="", pr_number=None, pr_url="",
                                 review_rounds=0, failures=0, note=note, last_failure=last_failure)
-        return self._start_build(job, self.store.piece(job["id"], p["id"]), team)
+        self._start_build(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
 
     @staticmethod
     def _changed_outside(p, head):
         """The piece is held on a head the fleet did not push (its note names that head)."""
         return head != p["commit_sha"] and p["note"].startswith(OUTSIDE_NOTE) and head[:12] in p["note"]
 
-    def _outside_change(self, job, p, team, number, head):
+    def _outside_change(self, job, p, team, settings_doc, number, head):
         """A no-CI piece whose branch changed outside the fleet waits for the owner; a retry rebuilds it."""
         if self._parked or self.store.thread(job["id"])["state"] == "needs-you":
             return
-        self._rebuild(job, p, team, f"The branch of piece {p['id']} changed outside Vapula, so the "
+        self._rebuild(job, p, team, settings_doc, f"The branch of piece {p['id']} changed outside Vapula, so the "
                                     f"fleet never verified its head; the owner retried and the piece is rebuilt.",
                       "rebuilding: the branch changed outside the fleet",
                       last_failure=f"pull request #{number}'s branch changed outside the fleet (head {head[:12]}); "
@@ -2314,8 +2315,10 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
     def _start_final(self, job, team, settings_doc):
         if self._parked:
             return
-        if self.e.running_count() >= self.e.cfg.max_direct_workers:
-            self.store.set_state(job["id"], "epic-final-pending", "waiting for a free worker for final review")
+        reviewer = team["final_reviewer"]
+        if wait := self.e.worker_wait(reviewer):
+            if job["state"] != "epic-final-pending" or job["reason"] != wait:
+                self.store.set_state(job["id"], "epic-final-pending", wait)
             return
         epic = self.store.active_epic(job["id"]) if job["epic_mode"] else None
         current_scope = self._review_scope(job, epic)
@@ -2330,7 +2333,6 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         if job["final_rounds"] >= self.e.cfg.limit("final_rounds") and not resuming:
             return self._needs_you(job, f"the final review ran {job['final_rounds']} times; "
                                         f"send a message or retry to continue")
-        reviewer = team["final_reviewer"]
         paused = prior is not None and prior["status"] == "usage-wait"
         if paused:
             provider, until = self._usage_ready(job, prior, reviewer)
@@ -2381,7 +2383,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 team_tools=self.team_tools) + self._spec_hint(job, repos[0]))
         if attempt_id is None:
             if problem == capacity_gate.LOCAL_SLOT_WAIT:
-                # This pending state is also used when the fleet worker limit is full.
+                # This pending state is also used when the reviewer is at its concurrency limit.
                 # It retries the final review on each tick without re-running the lead.
                 self.store.set_state(job["id"], "epic-final-pending", f"waiting for final review: {problem}")
                 return

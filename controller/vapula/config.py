@@ -98,6 +98,7 @@ class Contact:
     # Allowed past the usage gate: admitted until a window reaches the vendor limit (100%), not the
     # fleet threshold. The agent's setting, or a job's override (vapula.agents.job_contact).
     past_gate: bool = False
+    max_concurrent: int | None = None
 
 
 @dataclass(frozen=True)

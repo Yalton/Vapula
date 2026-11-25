@@ -438,7 +438,7 @@ without case). Neither list can remove the defaults. Edit them under Scanner
 trust rules on the settings page's Other configuration tab, or in the file:
 
 ```json
-"fleet": {"max_direct_workers": 2, "usage_threshold": 70,
+"fleet": {"usage_threshold": 70,
           "local_endpoint": "http://model-host.example.net:8080/v1",
           "trusted_labelers": ["review-bot"],
           "repo_trusted_labelers": {"acme/tools": ["dev-login"]},
@@ -586,7 +586,7 @@ there before you create the owner token. The settings page does not edit it;
 edit the file, and a later save from the page keeps it:
 
 ```json
-"fleet": {"max_direct_workers": 2, "usage_threshold": 70,
+"fleet": {"usage_threshold": 70,
           "local_endpoint": "http://model-host.example.net:8080/v1",
           "bot_grant_skip": ["example-owner/private-notes", "example-owner/website"]}
 ```
@@ -806,14 +806,19 @@ repositories. In Vapula, open Team jobs, then New team job, describe the
 request and pick the repositories. A lead agent splits the request into
 pieces; builders build them; a piece reviewer checks each one; a final reviewer
 checks the whole. Everything runs through the same Vapula as chats and
-direct tasks, so the usual usage gating and the fleet worker limit apply.
+direct tasks. The usual usage gate applies, and each active worker uses a slot
+on the agent that runs it. Set the **Concurrent job limit** for each contact in
+**Settings → Agents**. The default is 2 for local agents and 3 for frontier
+agents. When an older file has `fleet.max_direct_workers`, the upgrade copies
+that value to agents without an explicit limit and removes the legacy key.
 
 ### The team
 
 A team is a lead, one to eight builders, a piece reviewer, a final reviewer and
-`max_parallel` (1 to 8), the number of pieces built at once. It is also capped
-by the fleet's `max_direct_workers`, since every worker of every team job counts
-against that limit. The default team is the **Default team** tab in Settings
+`max_parallel` (1 to 8), the number of pieces built at once. Its effective cap
+is bounded by the combined limits of the distinct active agents on its roster.
+Each piece still needs a slot on its assigned builder or reviewer. The default
+team is the **Default team** tab in Settings
 (the `team` section of the fleet settings; `GET /api/settings` returns it, and
 an old settings file gets one filled in on upgrade). A new job copies the
 default team and keeps its own copy, so changing the default never touches jobs

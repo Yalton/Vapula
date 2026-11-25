@@ -13,13 +13,14 @@ sys.path.insert(0, str(Path(__file__).parent))
 from fleet import launch as launch_mod
 from fleet.isolation import Worker
 from fleet.settings import ResolvedEngine
-from vapula import capacity, engine
+from vapula import capacity, engine, server
 from vapula.config import Config, Contact
 from settings_fixture import EngineConfig
+from test_vapula_jobapi import TOKEN, client
 from vapula.opencode_runtime import RuntimeWorker
 from vapula.store import Store, now
 
-CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),
+CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",), max_concurrent=1),
               Contact("claude", "Claude", "frontier", "claude", ("direct",))),
              ("o/r",), "x:y", 1)
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
@@ -195,7 +196,41 @@ class LaunchTests(unittest.TestCase):
         second = self.store.create_direct("local", "o/r", "b")
         _, start = self.launch(second)
         start.assert_not_called()
-        self.assertIn("direct worker limit", self.store.thread(second)["reason"])
+        self.assertEqual(self.store.thread(second)["reason"], "waiting: local has 1 job running (limit 1)")
+
+    def test_worker_capacity_is_independent_for_each_agent(self):
+        codex = Contact("codex", "Vector", "frontier", "codex", ("direct",), max_concurrent=1)
+        scope = client(contacts=("local", "claude", "codex"), repos=("o/r",))
+        self.eng.cfg = EngineConfig((*CFG.contacts, codex), CFG.repos, CFG.password_scrypt, 1,
+                                    api_clients=(scope,))
+        self.cap.decide.side_effect = lambda contact: (contact.provider or contact.tier, "")
+        app = server.App(self.eng.cfg, self.store, self.eng, wake=MagicMock(), ui_dir=None,
+                         can_write=lambda repo: repo == "o/r")
+        headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+
+        def submit(agent, instruction):
+            payload = {"contact": agent, "repo": "o/r", "instruction": instruction}
+            status, _, body = app.handle("POST", "/api/v1/jobs", headers, json.dumps(payload).encode())
+            self.assertEqual(status, 201, body)
+            return json.loads(body)["id"]
+
+        for agent in ("local", "claude"):
+            limit = self.eng.cfg.contact(agent).max_concurrent or 3
+            for index in range(limit):
+                tid = submit(agent, f"job {agent}-{index}")
+                self.launch(tid)[1].assert_called_once()
+                self.assertEqual(self.store.thread(tid)["state"], "running")
+            waiting = submit(agent, "one more")
+            self.launch(waiting)[1].assert_not_called()
+            row = self.store.thread(waiting)
+            jobs = "job" if limit == 1 else "jobs"
+            self.assertEqual((row["state"], row["reason"]),
+                             ("queued", f"waiting: {agent} has {limit} {jobs} running (limit {limit})"))
+
+        third = submit("codex", "start independently")
+        self.launch(third)[1].assert_called_once()
+        self.assertEqual(self.store.thread(third)["state"], "running")
+        self.assertEqual(self.store.running_by_agent(), {"local": 1, "claude": 3, "codex": 1})
 
     def test_launch_failure_requeues_and_revokes(self):
         tid = self.store.create_direct("claude", "o/r", "x")

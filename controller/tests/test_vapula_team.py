@@ -56,9 +56,13 @@ class CheckTests(unittest.TestCase):
         self.assertIn(("team.piece_reviewer", "Forge is archived"), problems)
         self.assertIn(("team.final_reviewer", "no agent ghost"), problems)
 
-    def test_effective_parallel_never_exceeds_the_fleet_limit(self):
-        self.assertEqual(team.effective_parallel(GOOD, 2), 2)
-        self.assertEqual(team.effective_parallel(GOOD, 10), 3)
+    def test_team_rules_use_distinct_active_roster_limits_for_parallel_pieces(self):
+        settings = settings_with(local={"max_concurrent": 1}, frontier={"max_concurrent": 2})
+        roster = {**GOOD, "max_parallel": 8}
+        self.assertEqual(team.effective_parallel(roster, settings), 3)
+        self.assertEqual(team.effective_parallel({**roster, "max_parallel": 2}, settings), 2)
+        settings = settings_with(local={"max_concurrent": 1}, frontier={"archived": True})
+        self.assertEqual(team.effective_parallel(roster, settings), 1)
 
 
 class OrderTests(unittest.TestCase):

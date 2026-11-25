@@ -289,11 +289,12 @@ export type EngineOption = { value: string; runtime: string; provider: string; m
 export type EngineOptions = { engines: EngineOption[]; default_models: Record<string, string> };
 export type AgentSettings = {
   id: string; name: string; handle: string; avatar: string; engine: EngineSettings; modes: string[]; archived: boolean;
+  max_concurrent?: number;
   /** Omitted when off. */
   past_usage_gate?: boolean;
 };
 export type FleetLimits = {
-  max_direct_workers: number; usage_threshold: number; local_endpoint: string;
+  usage_threshold: number; local_endpoint: string;
   /** Agent containers allowed on the host at once; absent means the default (fleet/settings.py). */
   max_running_agents?: number;
   /** Extra Gitea logins whose `agent` label the scanner accepts; edited in the file, kept by a UI save. */

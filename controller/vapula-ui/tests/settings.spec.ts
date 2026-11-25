@@ -390,10 +390,15 @@ test("a refused field shows its error beside the field", async ({ page }) => {
   await page.getByLabel("Handle").fill("forge");
   await page.getByRole("button", { name: "Save agent" }).click();
   await expect(page.getByTestId("error-handle")).toHaveText("@forge is taken by Forge");
-  await page.getByRole("tab", { name: "Fleet" }).click();
-  await page.getByLabel("Direct worker limit").fill("0");
-  await page.getByRole("button", { name: "Save fleet settings" }).click();
-  await expect(page.getByTestId("error-max_direct_workers")).toHaveText("must be an integer 1-16");
+  await page.getByLabel("Handle").fill("anvil");
+  await page.getByLabel("Concurrent job limit").fill("0");
+  await page.getByRole("button", { name: "Save agent" }).click();
+  await expect(page.getByTestId("error-max_concurrent")).toHaveText("must be an integer 1-16");
+  await page.getByLabel("Concurrent job limit").fill("4");
+  await page.getByRole("button", { name: "Save agent" }).click();
+  await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
+  await editAnvil(page);
+  await expect(page.getByLabel("Concurrent job limit")).toHaveValue("4");
 });
 
 test("a save after another change elsewhere asks for a reload", async ({ page }) => {

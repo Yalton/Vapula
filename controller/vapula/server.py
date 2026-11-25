@@ -1032,8 +1032,8 @@ class App(job_api.JobApiRoutes):
                 try:
                     outcome, thread_id = self.store.coordination_help_create(
                         session, principal.id, client_ref, fingerprint, contact_id, repo, instruction,
-                        provider, slot_key, running_count=self.engine.running_count(),
-                        worker_limit=self.cfg.max_direct_workers, local_free=local_free, clock=self.coord_clock)
+                        provider, slot_key, running_count=self.engine.running_count(contact_id),
+                        worker_limit=agents.worker_limit(contact), local_free=local_free, clock=self.coord_clock)
                 except JobLimit:
                     return self._json(429, {"code": "REQUEST_LIMIT", "error": "too many open help requests"})
                 if outcome == "session_expired":
@@ -2410,8 +2410,7 @@ class App(job_api.JobApiRoutes):
                                                    " give team to start one.")
         if raw is None:
             document = settings.to_json()
-            raw = document.get("team") or fleet_settings.default_team(document["agents"],
-                                                                      document["fleet"]["max_direct_workers"])
+            raw = document.get("team") or fleet_settings.default_team(document["agents"])
         try:
             chosen = team.parse(raw)
         except team.TeamError as exc:
@@ -2631,8 +2630,7 @@ class App(job_api.JobApiRoutes):
                                              "change their teams or let them finish first"})
         raw = current.to_json()
         raw["agents"] = [item for item in raw["agents"] if item["id"] != agent_id]
-        raw["team"] = fleet_settings.scrub_team(raw["team"], agent_id, raw["agents"],
-                                                raw["fleet"]["max_direct_workers"])
+        raw["team"] = fleet_settings.scrub_team(raw["team"], agent_id, raw["agents"])
         with self.avatar_lock:
             saved = self._saved(raw, current.version)
             if not isinstance(saved, fleet_settings.Settings):

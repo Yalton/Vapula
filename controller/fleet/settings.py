@@ -1,4 +1,4 @@
-"""Fleet settings: the agents, their engines and three fleet limits, in one owner-edited file.
+"""Fleet settings: agents, engines, limits and the default team in one owner-edited file.
 
 Vapula writes it (from its settings page); Vapula and the scanner read
 it. It holds no secrets: the owner password and API clients stay in
@@ -68,10 +68,12 @@ TEAM_PARALLEL = 8
 TIER_COST = {"local": 1, "codex": 2, "claude": 2, "antigravity": 2, "frontier": 3}
 AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
 # Optional agent keys: a settings file written before them stays valid.
-AGENT_OPTIONAL_KEYS = {"past_usage_gate"}
-FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint"}
+AGENT_OPTIONAL_KEYS = {"past_usage_gate", "max_concurrent"}
+MAX_CONCURRENT = 16
+FLEET_KEYS = {"usage_threshold", "local_endpoint"}
+LEGACY_WORKER_LIMIT = "max_direct_workers"
 # Optional fleet keys: a settings file written before them stays valid.
-FLEET_OPTIONAL_KEYS = {"trusted_labelers", "repo_trusted_labelers", "bot_grant_skip", "org_owners",
+FLEET_OPTIONAL_KEYS = {LEGACY_WORKER_LIMIT, "trusted_labelers", "repo_trusted_labelers", "bot_grant_skip", "org_owners",
                        "max_running_agents"}
 # fleet.max_running_agents: how many agent containers (scan workers, reviews, repairs, direct
 # tasks, evals) may run on the host at once. Each scan launches until that many run (vap-emhw.1).
@@ -160,6 +162,7 @@ class Agent:
     avatar: str
     engine: Engine
     modes: tuple[str, ...]
+    max_concurrent: int
     archived: bool = False
     # Allowed past the usage gate: this agent's work ignores fleet.usage_threshold and runs until
     # the vendor refuses (fleet.usage.VENDOR_LIMIT). A job may override it either way.
@@ -167,7 +170,8 @@ class Agent:
 
     def to_json(self):
         data = {"id": self.id, "name": self.name, "handle": self.handle, "avatar": self.avatar,
-                "engine": self.engine.to_json(), "modes": list(self.modes), "archived": self.archived}
+                "engine": self.engine.to_json(), "modes": list(self.modes), "archived": self.archived,
+                "max_concurrent": self.max_concurrent}
         if self.past_usage_gate:
             data["past_usage_gate"] = True
         return data
@@ -175,7 +179,6 @@ class Agent:
 
 @dataclass(frozen=True)
 class Fleet:
-    max_direct_workers: int
     usage_threshold: int
     local_endpoint: str
     trusted_labelers: tuple[str, ...] = ()
@@ -212,7 +215,7 @@ class Fleet:
         return self.local_endpoint if provider in LOCAL_PROVIDERS else ""
 
     def to_json(self):
-        data = {"max_direct_workers": self.max_direct_workers, "usage_threshold": self.usage_threshold,
+        data = {"usage_threshold": self.usage_threshold,
                 "local_endpoint": self.local_endpoint}
         if self.trusted_labelers:
             data["trusted_labelers"] = list(self.trusted_labelers)
@@ -408,7 +411,17 @@ def _endpoint(value, field):
     return value.rstrip("/")
 
 
-def _agent(item, field):
+def default_max_concurrent(provider):
+    return 2 if provider in LOCAL_PROVIDERS else 3
+
+
+def _legacy_worker_limit(fleet):
+    if LEGACY_WORKER_LIMIT in fleet:
+        return _int(fleet[LEGACY_WORKER_LIMIT], 1, MAX_CONCURRENT, f"fleet.{LEGACY_WORKER_LIMIT}")
+    return None
+
+
+def _agent(item, field, legacy_limit):
     _object(item, AGENT_KEYS, field, AGENT_OPTIONAL_KEYS)
     agent_id = item["id"]
     if not isinstance(agent_id, str) or not ID.fullmatch(agent_id):
@@ -431,7 +444,9 @@ def _agent(item, field):
     past_gate = item.get("past_usage_gate", False)
     if not isinstance(past_gate, bool):
         raise SettingsError("past_usage_gate must be true or false", f"{field}.past_usage_gate")
-    return Agent(agent_id, name, handle, avatar, engine, tuple(modes), archived, past_gate)
+    default = legacy_limit if legacy_limit is not None else default_max_concurrent(engine.provider)
+    limit = _int(item.get("max_concurrent", default), 1, MAX_CONCURRENT, f"{field}.max_concurrent")
+    return Agent(agent_id, name, handle, avatar, engine, tuple(modes), limit, archived, past_gate)
 
 
 def _team(raw, agents, field="team"):
@@ -463,9 +478,11 @@ def validate(raw) -> Settings:
     items = raw["agents"]
     if not isinstance(items, list) or not items:
         raise SettingsError("at least one agent is required", "agents")
+    fleet_raw = _object(raw["fleet"], FLEET_KEYS, "fleet", FLEET_OPTIONAL_KEYS)
+    legacy_limit = _legacy_worker_limit(fleet_raw)
     agents, ids = [], set()
     for index, item in enumerate(items):
-        agent = _agent(item, f"agents.{index}")
+        agent = _agent(item, f"agents.{index}", legacy_limit)
         if agent.id in ids:
             raise SettingsError(f"duplicate id {agent.id}", f"agents.{index}.id")
         ids.add(agent.id)
@@ -487,9 +504,7 @@ def validate(raw) -> Settings:
         index = next((i for i, a in enumerate(agents) if "direct" in a.modes), None)
         raise SettingsError("at least one active agent must take direct tasks",
                             f"agents.{index}.archived" if index is not None else "agents.0.modes")
-    fleet_raw = _object(raw["fleet"], FLEET_KEYS, "fleet", FLEET_OPTIONAL_KEYS)
-    fleet = Fleet(_int(fleet_raw["max_direct_workers"], 1, 16, "fleet.max_direct_workers"),
-                  _int(fleet_raw["usage_threshold"], 1, 100, "fleet.usage_threshold"),
+    fleet = Fleet(_int(fleet_raw["usage_threshold"], 1, 100, "fleet.usage_threshold"),
                   _endpoint(fleet_raw["local_endpoint"], "fleet.local_endpoint"),
                   _labelers(fleet_raw.get("trusted_labelers", []), "fleet.trusted_labelers"),
                   _repo_labelers(fleet_raw.get("repo_trusted_labelers", {}), "fleet.repo_trusted_labelers"),
@@ -637,7 +652,7 @@ def _provider(agent):
     return agent.get("engine", {}).get("provider", "")
 
 
-def default_team(agents, max_direct_workers):
+def default_team(agents):
     """The team a fresh install or an upgraded file starts with (spec: The team)."""
     if not agents:
         raise SettingsError("at least one agent is required", "agents")
@@ -658,14 +673,14 @@ def default_team(agents, max_direct_workers):
         leader = next(a for a in agents if a["id"] == lead)
         reviewer = lead if local and leader.get("engine", {}).get("model", "") != common else builders[0]
     return {"lead": lead, "builders": builders[:TEAM_BUILDERS], "piece_reviewer": reviewer,
-            "final_reviewer": lead, "max_parallel": max(1, min(3, max_direct_workers))}
+            "final_reviewer": lead, "max_parallel": 3}
 
 
-def scrub_team(team, agent_id, agents, max_direct_workers):
+def scrub_team(team, agent_id, agents):
     """*team* with *agent_id* (being deleted) replaced by the defaults for *agents*."""
     if not agents:
         return dict(team)  # nothing to fall back to; saving refuses a fleet with no agents
-    fallback = default_team(agents, max_direct_workers)
+    fallback = default_team(agents)
     scrubbed = dict(team)
     scrubbed["builders"] = [b for b in team["builders"] if b != agent_id] or fallback["builders"]
     for role in TEAM_ROLES:
@@ -678,7 +693,7 @@ def migrate(vapula_config=None, *, ui=None, avatars=None, copy_avatars=True) -> 
     """Today's fleet as a settings document (version 1).
 
     config.json contacts (or today's four when it has none) with the
-    hard-coded personas, the env/default models, the worker limit and the
+    hard-coded personas, the env/default models, per-agent limits and the
     usage threshold. Every ticket tier keeps an agent, because the scanner
     works local and frontier tickets today whatever the contacts say.
     *copy_avatars* copies the bundled portraits from the UI build into the
@@ -691,9 +706,11 @@ def migrate(vapula_config=None, *, ui=None, avatars=None, copy_avatars=True) -> 
     raw = raw if isinstance(raw, dict) else {}
     contacts = ([c for c in raw.get("contacts") or [] if isinstance(c, dict)]
                 or [dict(c) for c in DEFAULT_CONTACTS])
-    workers = raw.get("max_direct_workers", 2)
-    if not isinstance(workers, int) or isinstance(workers, bool):
-        workers = 2
+    workers = raw.get(LEGACY_WORKER_LIMIT)
+    if isinstance(workers, int) and not isinstance(workers, bool):
+        workers = min(max(workers, 1), MAX_CONCURRENT)
+    else:
+        workers = None
     models = default_models()
     agents = []
     for contact in contacts:
@@ -716,11 +733,12 @@ def migrate(vapula_config=None, *, ui=None, avatars=None, copy_avatars=True) -> 
         agents.append({"id": provider, "name": name, "handle": handle,
                        "avatar": _portrait(provider, portrait, ui, avatars) if copy_avatars else "",
                        "engine": _contact_engine(contact, models), "modes": ["tickets"], "archived": False})
+    for agent in agents:
+        agent["max_concurrent"] = workers if workers is not None else default_max_concurrent(_provider(agent))
     document = {"version": 1, "agents": agents,
-                "fleet": {"max_direct_workers": min(max(workers, 1), 16),
-                          "usage_threshold": min(max(int(round(usage.THRESHOLD)), 1), 100),
+                "fleet": {"usage_threshold": min(max(int(round(usage.THRESHOLD)), 1), 100),
                           "local_endpoint": default_endpoint()}}
-    document["team"] = default_team(agents, document["fleet"]["max_direct_workers"])
+    document["team"] = default_team(agents)
     return document
 
 
@@ -739,12 +757,13 @@ def needs_upgrade(raw):
 
     That is one from before the team, one that still names the retired
     local-small tier (fleet.local_small_endpoint or an agent on it), or one
-    with a local agent still on the removed Nemotron model.
+    with a local agent still on the removed Nemotron model, or one with the
+    legacy fleet worker limit.
     """
     if not (isinstance(raw, dict) and isinstance(raw.get("fleet"), dict)):
         return False
     agents = raw.get("agents")
-    return ("team" not in raw or RETIRED_FLEET_KEY in raw["fleet"]
+    return ("team" not in raw or RETIRED_FLEET_KEY in raw["fleet"] or LEGACY_WORKER_LIMIT in raw["fleet"]
             or isinstance(agents, list) and any(_retired_agent(a) or _old_model_agent(a) for a in agents))
 
 
@@ -760,7 +779,8 @@ def upgrade(raw) -> dict:
     The retired local-small tier is dropped with a warning: its endpoint and
     every agent on it (Pip), who also leaves the team. A document without a
     team gets the default one. The version is unchanged: load() writes the
-    result as the next version.
+    result as the next version. The legacy fleet worker limit fills missing
+    per-agent limits and is removed.
     """
     data = copy.deepcopy(raw)
     fleet = data["fleet"]
@@ -783,12 +803,18 @@ def upgrade(raw) -> dict:
                   "local-small tier is retired and its tickets run on local", file=sys.stderr)
             if isinstance(data.get("team"), dict) and agents and all(isinstance(a, dict) for a in agents):
                 try:
-                    data["team"] = scrub_team(data["team"], agent.get("id"), agents,
-                                              fleet.get("max_direct_workers", 2))
+                    data["team"] = scrub_team(data["team"], agent.get("id"), agents)
                 except (KeyError, TypeError, SettingsError):
                     pass  # a malformed team fails validation, naming its own field
+    legacy_limit = _legacy_worker_limit(fleet)
+    if legacy_limit is not None:
+        if isinstance(agents, list):
+            for agent in agents:
+                if isinstance(agent, dict):
+                    agent.setdefault("max_concurrent", legacy_limit)
+        del fleet[LEGACY_WORKER_LIMIT]
     if "team" not in data and isinstance(agents, list) and all(isinstance(a, dict) for a in agents) and agents:
-        data["team"] = default_team(agents, fleet.get("max_direct_workers", 2))
+        data["team"] = default_team(agents)
     return data
 
 

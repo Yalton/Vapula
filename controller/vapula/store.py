@@ -963,8 +963,8 @@ class Store(ApprovalsMixin):
                 return ("existing", old["thread_id"]) if old["fingerprint"] == fingerprint else ("conflict", None)
             queued = db.execute("SELECT COUNT(*) FROM coordination_help_reservations r "
                                 "JOIN threads t ON t.id = r.thread_id "
-                                "WHERE r.released_at IS NULL AND r.expires_at > ? AND t.state = 'queued'",
-                                (at,)).fetchone()[0]
+                                "WHERE r.released_at IS NULL AND r.expires_at > ? AND t.state = 'queued' "
+                                "AND t.contact = ?", (at, contact)).fetchone()[0]
             if running_count + queued >= worker_limit:
                 return "workers_busy", None
             if local_free is not None:
@@ -1881,17 +1881,27 @@ class Store(ApprovalsMixin):
         return self._rows("SELECT * FROM attempts WHERE runtime = 'opencode' AND finished_at IS NULL"
                           " AND container != '' AND endpoint != '' AND conversation != '' ORDER BY id")
 
-    def live_team_attempts(self):
-        """Unfinished attempts of team jobs: workers that count against the fleet limit."""
-        return self._rows("SELECT COUNT(*) AS n FROM attempts JOIN threads ON threads.id = attempts.thread_id"
-                          " WHERE threads.kind = 'team' AND attempts.finished_at IS NULL")[0]["n"]
-
-    def live_publication_attempts(self):
-        """Review and repair workers share the same direct worker capacity."""
-        return self._rows("SELECT COUNT(*) AS n FROM attempts JOIN threads ON threads.id = attempts.thread_id"
-                          " WHERE threads.kind = 'direct' AND attempts.role IN"
-                          " ('publication-review', 'publication-repair')"
-                          " AND attempts.finished_at IS NULL AND attempts.container != ''")[0]["n"]
+    def running_by_agent(self):
+        """Slots occupied by live direct threads and team or publication workers."""
+        rows = self._rows("""
+            SELECT agent, COUNT(*) AS n FROM (
+                SELECT COALESCE(NULLIF(a.agent, ''), t.contact) AS agent
+                FROM threads t LEFT JOIN attempts a ON a.id = (
+                    SELECT id FROM attempts
+                    WHERE thread_id = t.id AND role = '' AND finished_at IS NULL
+                    ORDER BY id DESC LIMIT 1
+                )
+                WHERE t.kind = 'direct' AND t.state IN ('starting', 'planning', 'running')
+                UNION ALL
+                SELECT COALESCE(NULLIF(a.agent, ''), t.contact) AS agent
+                FROM attempts a JOIN threads t ON t.id = a.thread_id
+                WHERE a.finished_at IS NULL AND (
+                    t.kind = 'team' OR (t.kind = 'direct'
+                    AND a.role IN ('publication-review', 'publication-repair'))
+                )
+            ) GROUP BY agent
+        """)
+        return {row["agent"]: row["n"] for row in rows}
 
     # -- team jobs
     def record_review_pull(self, thread_id, repo, number, url, *, primary):

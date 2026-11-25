@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   event_seq INTEGER NOT NULL DEFAULT 0, continuation_of INTEGER NOT NULL DEFAULT 0,
   cleanup_done INTEGER NOT NULL DEFAULT 0, review_scope_hash TEXT NOT NULL DEFAULT '',
   team_token_hash TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS live_attempts_by_thread ON attempts (thread_id, id) WHERE finished_at IS NULL;
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
   created_at TEXT NOT NULL, attempt_id INTEGER, delivery_kind TEXT NOT NULL DEFAULT '');

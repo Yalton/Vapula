@@ -29,7 +29,7 @@ export function useTeamLimits(): TeamLimits {
 }
 
 /** default_team in fleet/settings.py: the team a fleet starts with, for *agents* in settings order. */
-export function defaultTeam(agents: Contact[], maxDirectWorkers: number, maxBuilders = DEFAULT_TEAM_LIMITS.builders): Team {
+export function defaultTeam(agents: Contact[], maxBuilders = DEFAULT_TEAM_LIMITS.builders): Team {
   const live = agents.filter((a) => !a.archived);
   const usable = [live.filter((a) => a.modes.includes("direct")), live, agents].find((list) => list.length > 0) ?? [];
   const first = usable[0]?.id ?? "";
@@ -46,7 +46,7 @@ export function defaultTeam(agents: Contact[], maxDirectWorkers: number, maxBuil
     ? [...alternatives].sort((a, b) => count(modelOf(a)) - count(modelOf(b)))[0].id
     : local.length > 0 && modelOf(usable.find((a) => a.id === lead)!) !== common ? lead : builders[0];
   return { lead, builders: builders.slice(0, maxBuilders), piece_reviewer: reviewer, final_reviewer: lead,
-    max_parallel: Math.max(1, Math.min(3, maxDirectWorkers)) };
+    max_parallel: 3 };
 }
 
 type Role = "lead" | "piece_reviewer" | "final_reviewer";

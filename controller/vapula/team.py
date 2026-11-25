@@ -61,8 +61,12 @@ def check(team, settings):
     return problems
 
 
-def effective_parallel(team, max_direct_workers):
-    return max(1, min(team["max_parallel"], max_direct_workers))
+def effective_parallel(team, settings):
+    roster = {agent_id for _, agent_id in _slots(team)}
+    slots = sum(agent.max_concurrent for agent_id in roster
+                if (agent := settings.agent(agent_id)) is not None
+                and not agent.archived and "direct" in agent.modes)
+    return max(1, min(team["max_parallel"], slots))
 
 
 def builder_order(team, settings):

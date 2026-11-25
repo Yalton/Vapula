@@ -450,7 +450,7 @@ have a trusted labeler reapply `agent` after changing the base label.
 ### Where to change settings after bootstrap
 
 The Settings page edits agent identities, engines and models, the default team,
-the direct worker limit, usage threshold, local endpoint and scanner trust rules. Vapula validates
+per-agent concurrency limits, the usage threshold, the local endpoint and scanner trust rules. Vapula validates
 these changes and saves them in
 `~/.config/agent-fleet/fleet-settings.json`; later worker launches and capacity
 decisions use them without a restart, including within an existing team job.
@@ -460,7 +460,7 @@ or restart is still needed.
 
 | Setting | Source of truth after bootstrap | Apply step |
 | --- | --- | --- |
-| Agents, models, default team, direct worker limit, usage threshold, local endpoint | Settings page → `fleet-settings.json` | Save in UI; later worker launches and capacity decisions use the new values. |
+| Agents, models, default team, per-agent concurrency limits, usage threshold, local endpoint | Settings page → `fleet-settings.json` | Save in UI; later worker launches and capacity decisions use the new values. |
 | Scanner `trusted_labelers`, `repo_trusted_labelers`, `bot_grant_skip` | Settings page → `fleet-settings.json` under `fleet` | Save in the Other configuration tab; the next scanner run reads the new rules. `bot_grant_skip` lists the `owner/name` repositories the scan never grants the bot write access on; it defaults to none. |
 | Deploy destination (`FLEET_HOST`) | `~/.config/agent-fleet/deploy.env` (or `controller/install.env`, or `FLEET_INSTALL_CONFIG`) on the deploying machine | Choose the target when running `controller/deploy.sh`; the running host cannot change its own deploy destination. |
 | Gitea URL, catalog/ops repositories, broker upstream, model service defaults, search, Beads host/backup, skills, Eyesol8, Beelze, Docker bridge and browser exposure/origin | Settings page → `~/.config/agent-fleet/install.env.pending` on the host after the first UI save | Save in Other configuration, then run the guarded `controller/deploy.sh` and verify affected services. A marker makes later deploys read the UI-managed host values, so an older deploy-machine file cannot silently replace them. |

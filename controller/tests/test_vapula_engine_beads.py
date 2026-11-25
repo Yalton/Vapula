@@ -17,9 +17,9 @@ from fleet import recovery
 from fleet import isolation
 from fleet.isolation import Worker
 from fleet.settings import ResolvedEngine
-from vapula import engine
+from vapula import agents, engine
 from vapula.config import Config, Contact
-from settings_fixture import EngineConfig
+from settings_fixture import EngineConfig, sample, write_settings
 from vapula.store import Store
 
 CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),
@@ -1151,6 +1151,29 @@ class SettingsPlanningTests(unittest.TestCase):
         self.assertEqual(self.start.call_args.args[2], "local")
         self.assertEqual(self.store.current_attempt(self.tid)["model"], "qwen3-coder:30b")
         self.assertEqual(self.store.current_attempt(self.tid)["agent"], "local")
+
+    def test_planner_worker_capacity_follows_the_agent_that_runs_it(self):
+        raw = sample()
+        raw["agents"][-1]["max_concurrent"] = 1
+        path = self.root / "fleet.json"
+        write_settings(path, raw)
+        self.eng.cfg = agents.LiveConfig(self.eng.cfg, path)
+        self.cap.decide.side_effect = lambda c: ("claude", "") if c.tier == "frontier" else ("local", "")
+        other = self.store.create_direct("frontier", "o/r", "planning slot occupied")
+        self.store.set_state(other, "running")
+
+        self.eng.step(self.store.thread(self.tid))
+        self.start.assert_not_called()
+        row = self.store.thread(self.tid)
+        self.assertEqual((row["state"], row["reason"]),
+                         ("queued", "waiting: frontier has 1 job running (limit 1)"))
+
+        self.store.set_state(other, "merged")
+        self.eng.step(self.store.thread(self.tid))
+        self.start.assert_called_once()
+        self.assertEqual(self.store.thread(self.tid)["state"], "planning")
+        self.assertEqual(self.store.current_attempt(self.tid)["agent"], "frontier")
+        self.assertEqual(self.store.running_by_agent(), {"frontier": 1})
 
     def test_live_settings_with_no_planner_agent_stall_the_thread_visibly(self):
         class Settings:

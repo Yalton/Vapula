@@ -421,7 +421,7 @@ test("the seeded running bead task survives engine ticks without an error banner
   })).json());
   await expect.poll(async () => (await page.evaluate(async (id) =>
     (await fetch(`/api/threads/${id}`)).json(), created.id)).reason, { timeout: 20_000 })
-    .toMatch(/direct worker limit/);
+    .toMatch(/waiting: local has \d+ jobs? running \(limit 1\)/);
   await page.reload();
   const row = page.getByRole("button", { name: /Beaded progress task/ });
   await expect(row.locator(".state-pill")).toHaveText("running");

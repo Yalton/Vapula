@@ -110,14 +110,14 @@ class ValidationTests(unittest.TestCase):
             {"id": "old", "engine": {"runtime": "opencode", "provider": "local", "model": "qwen"},
              "modes": ["direct"], "archived": True},
         ]
-        self.assertEqual(fleet_settings.default_team(agents, 2),
+        self.assertEqual(fleet_settings.default_team(agents),
                          {"lead": "nova", "builders": ["forge", "pip", "vector"],
-                          "piece_reviewer": "pip", "final_reviewer": "nova", "max_parallel": 2})
+                          "piece_reviewer": "pip", "final_reviewer": "nova", "max_parallel": 3})
 
     def test_default_team_without_frontier_or_local_agents_uses_the_first_direct_agent(self):
         agents = [{"id": "clio", "engine": {"runtime": "claude-code", "provider": "claude", "model": "m"},
                    "modes": ["direct"], "archived": False}]
-        self.assertEqual(fleet_settings.default_team(agents, 4),
+        self.assertEqual(fleet_settings.default_team(agents),
                          {"lead": "clio", "builders": ["clio"], "piece_reviewer": "clio",
                           "final_reviewer": "clio", "max_parallel": 3})
 
@@ -127,7 +127,7 @@ class ValidationTests(unittest.TestCase):
              "modes": ["direct"], "archived": False}
             for agent_id, model in (("a1", "a"), ("a2", "a"), ("b1", "b"), ("b2", "b"), ("rare", "c"))
         ]
-        self.assertEqual(fleet_settings.default_team(agents, 2)["piece_reviewer"], "rare")
+        self.assertEqual(fleet_settings.default_team(agents)["piece_reviewer"], "rare")
 
     def test_default_team_uses_frontier_when_all_local_builders_share_a_model(self):
         agents = [
@@ -137,24 +137,24 @@ class ValidationTests(unittest.TestCase):
             for agent_id, provider, model in (("forge", "local", "qwen"), ("atlas", "local", "qwen"),
                                                ("nova", "claude", "opus"))
         ]
-        self.assertEqual(fleet_settings.default_team(agents, 2)["piece_reviewer"], "nova")
+        self.assertEqual(fleet_settings.default_team(agents)["piece_reviewer"], "nova")
 
     def test_scrub_team_replaces_a_deleted_agent(self):
         raw = sample()
         team = {"lead": "frontier", "builders": ["local", "codex"], "piece_reviewer": "codex",
                 "final_reviewer": "frontier", "max_parallel": 3}
         left = [a for a in raw["agents"] if a["id"] != "codex"]
-        scrubbed = fleet_settings.scrub_team(team, "codex", left, 2)
+        scrubbed = fleet_settings.scrub_team(team, "codex", left)
         self.assertEqual(scrubbed["builders"], ["local"])
-        self.assertEqual(scrubbed["piece_reviewer"], fleet_settings.default_team(left, 2)["piece_reviewer"])
+        self.assertEqual(scrubbed["piece_reviewer"], fleet_settings.default_team(left)["piece_reviewer"])
         self.assertEqual(scrubbed["lead"], "frontier")
 
     def test_no_agents_have_no_default_team(self):
         with self.assertRaises(fleet_settings.SettingsError) as caught:
-            fleet_settings.default_team([], 2)
+            fleet_settings.default_team([])
         self.assertEqual(caught.exception.field, "agents")
         team = {"lead": "a", "builders": ["a"], "piece_reviewer": "a", "final_reviewer": "a", "max_parallel": 1}
-        self.assertEqual(fleet_settings.scrub_team(team, "a", [], 2), team)
+        self.assertEqual(fleet_settings.scrub_team(team, "a", []), team)
 
     def test_every_bad_field_is_named(self):
         cases = [
@@ -187,6 +187,9 @@ class ValidationTests(unittest.TestCase):
             (lambda r: r["agents"][0]["engine"].update(model=""), "agents.0.engine.model"),
             (lambda r: r["agents"][0]["engine"].update(model="m" * 201), "agents.0.engine.model"),
             (lambda r: r["agents"][3]["engine"]["models"].pop("codex"), "agents.3.engine.models"),
+            (lambda r: r["agents"][0].update(max_concurrent=0), "agents.0.max_concurrent"),
+            (lambda r: r["agents"][0].update(max_concurrent=17), "agents.0.max_concurrent"),
+            (lambda r: r["agents"][0].update(max_concurrent=True), "agents.0.max_concurrent"),
             (lambda r: r["fleet"].update(max_direct_workers=0), "fleet.max_direct_workers"),
             (lambda r: r["fleet"].update(max_direct_workers=17), "fleet.max_direct_workers"),
             (lambda r: r["fleet"].update(max_direct_workers=True), "fleet.max_direct_workers"),
@@ -464,7 +467,8 @@ class FileTests(FileCase):
         self.assertEqual(settings.agent("claude").engine.model, "opus")
         self.assertEqual(dict(settings.agent("frontier").engine.models), {"claude": "opus", "codex": "gpt-5.6-terra"})
         self.assertEqual(settings.agent("frontier").modes, ("tickets",))
-        self.assertEqual((settings.fleet.max_direct_workers, settings.fleet.usage_threshold), (3, 70))
+        self.assertEqual([a.max_concurrent for a in settings.agents], [3, 3, 3])
+        self.assertEqual(settings.fleet.usage_threshold, 70)
         forge = settings.agent("local").avatar
         self.assertRegex(forge, r"^local-[0-9a-f]{12}\.webp$")
         self.assertEqual((self.avatars / forge).read_bytes(), b"portrait-forge")
@@ -520,7 +524,7 @@ class FileTests(FileCase):
 
     def test_save_validates_before_writing(self):
         first = fleet_settings.load()
-        bad = replace(first, fleet=replace(first.fleet, max_direct_workers=99))
+        bad = replace(first, agents=(replace(first.agents[0], max_concurrent=99), *first.agents[1:]))
         with self.assertRaises(fleet_settings.SettingsError):
             fleet_settings.save(bad, first.version)
         self.assertEqual(fleet_settings.load().version, 1)
@@ -766,6 +770,31 @@ class UpgradeTests(FileCase):
         fleet_settings.last_good_path(self.path).write_text(json.dumps(raw))
         return raw
 
+    def test_agent_concurrency_defaults_without_legacy_limit(self):
+        raw = sample()
+        for agent in raw["agents"]:
+            del agent["max_concurrent"]
+        settings = fleet_settings.validate(raw)
+        self.assertEqual([agent.max_concurrent for agent in settings.agents], [2, 3, 3, 3])
+
+    def test_legacy_worker_limit_fills_only_missing_agent_limits_once(self):
+        raw = sample()
+        raw["fleet"]["max_direct_workers"] = 5
+        for agent in raw["agents"]:
+            del agent["max_concurrent"]
+        raw["agents"][1]["max_concurrent"] = 1
+        self.assertFalse(fleet_settings.needs_upgrade(fleet_settings.upgrade(raw)))
+        self.write_old(raw)
+        read_only = fleet_settings.load(self.path, create=False)
+        self.assertEqual([agent.max_concurrent for agent in read_only.agents], [5, 1, 5, 5])
+        self.assertEqual(json.loads(self.path.read_text()), raw)
+
+        saved = fleet_settings.load(self.path)
+        self.assertEqual(saved.version, raw["version"] + 1)
+        self.assertEqual([agent.max_concurrent for agent in saved.agents], [5, 1, 5, 5])
+        self.assertNotIn("max_direct_workers", json.loads(self.path.read_text())["fleet"])
+        self.assertEqual(fleet_settings.load(self.path), saved)
+
     def test_a_file_without_a_team_gains_the_default_team(self):
         raw = sample()
         raw["fleet"]["local_small_endpoint"] = "http://mlbox:8787/v1"  # after the second engine, before the team
@@ -773,7 +802,7 @@ class UpgradeTests(FileCase):
         self.path.write_text(json.dumps(raw))
         settings = fleet_settings.load(self.path)
         self.assertEqual(settings.team.to_json(),
-                         fleet_settings.default_team(raw["agents"], raw["fleet"]["max_direct_workers"]))
+                         fleet_settings.default_team(raw["agents"]))
         self.assertEqual(settings.fleet.local_endpoint, raw["fleet"]["local_endpoint"])  # not a pre-engine file
 
     def test_a_local_agent_on_nemotron_moves_to_the_default_model_in_any_file(self):
@@ -795,7 +824,7 @@ class UpgradeTests(FileCase):
         self.write_old()
         settings = fleet_settings.load()
         self.assertEqual(settings.fleet.local_endpoint, ENDPOINT)
-        self.assertEqual(set(settings.to_json()["fleet"]), {"max_direct_workers", "usage_threshold", "local_endpoint"})
+        self.assertEqual(set(settings.to_json()["fleet"]), {"usage_threshold", "local_endpoint"})
         self.assertIsNone(settings.agent("pip"))  # the upgrade no longer adds the retired small agent
 
     def test_old_default_models_move_to_ornith_and_custom_models_stay(self):
@@ -815,8 +844,7 @@ class UpgradeTests(FileCase):
             settings = fleet_settings.load()
         self.assertEqual(settings.version, 13)
         self.assertEqual([a.id for a in settings.agents], ["local", "claude", "codex", "frontier"])
-        self.assertEqual(settings.fleet.to_json(), {"max_direct_workers": 2, "usage_threshold": 70,
-                                                    "local_endpoint": ENDPOINT})
+        self.assertEqual(settings.fleet.to_json(), {"usage_threshold": 70, "local_endpoint": ENDPOINT})
         self.assertEqual(settings.agent("local").engine.model, "ornith-1.5-q4")  # the owner's model stays
         self.assertEqual(settings.team.to_json(), LIVE_BEFORE_RETIREMENT["team"])
         self.assertIsNone(settings.ticket_agent("local-small"))
@@ -956,7 +984,7 @@ class AntigravityEngineTests(unittest.TestCase):
         agents = [a for a in self.raw()["agents"]]
         agents.insert(0, agents.pop())  # Argon first
         alone = [agents[0], {**agents[1], "modes": ["direct"]}]
-        team = fleet_settings.default_team([alone[0]], 2)
+        team = fleet_settings.default_team([alone[0]])
         self.assertEqual(team["lead"], "argon")
 
 

@@ -1,10 +1,8 @@
 """Vapula's live view of the fleet settings: agents as contacts, limits and engines.
 
-LiveConfig wraps Vapula.json Config. Agents, the direct worker
-limit, the usage threshold and every agent's engine come from
-fleet.settings.current() on each read, so a saved change applies to the
-next task without a restart. Everything else (password, repos, API
-clients) is config.json's.
+LiveConfig wraps Vapula's config.json. Agents, their limits and engines, and
+the usage threshold are read from fleet settings, so a saved change applies
+to the next task without a restart.
 """
 
 from __future__ import annotations
@@ -28,8 +26,21 @@ def contact(agent, label=None) -> Contact:
         tier, pinned = "frontier", provider
     return Contact(agent.id, agent.name, tier, pinned, agent.modes, agent.handle, agent.avatar,
                    agent.engine.summary(label), agent.archived, bool(agent.engine.fallback_model),
-                   agent.engine.fallback_model, agent.engine.model_for(), agent.past_usage_gate)
+                   agent.engine.fallback_model, agent.engine.model_for(), agent.past_usage_gate,
+                   max_concurrent=agent.max_concurrent)
 
+
+def worker_limit(contact):
+    return (contact.max_concurrent if contact.max_concurrent is not None
+            else fleet_settings.default_max_concurrent(contact.tier))
+
+
+def worker_wait(contact, running):
+    limit = worker_limit(contact)
+    if running < limit:
+        return ""
+    jobs = "job" if running == 1 else "jobs"
+    return f"waiting: {contact.id} has {running} {jobs} running (limit {limit})"
 
 
 def job_contact(contact, override):
@@ -67,10 +78,6 @@ class LiveConfig:
     def all_contacts(self):
         """Every agent, archived ones included: what the UI lists. Dispatch uses `contacts`."""
         return tuple(contact(agent, self.model_label) for agent in self.settings().agents)
-
-    @property
-    def max_direct_workers(self):
-        return self.settings().fleet.max_direct_workers
 
     def contact(self, contact_id):
         """Any agent, archived ones included, so their threads still open."""

@@ -633,8 +633,11 @@ The caps that exist:
   Reviews and repairs of work already built go first, then merge-conflict
   repairs and CI fixes, and only then new claims. Workers are detached and
   outlive the scan. `--max-spawn N` overrides the count for one run.
-- `fleet.max_direct_workers` in `fleet-settings.json` caps Vapula's direct and
-  team workers together.
+- `agents[].max_concurrent` in `fleet-settings.json` gives each contact its
+  own limit for direct jobs, team attempts and publication reviews and repairs.
+  It defaults to 2 for local agents and 3 for frontier agents. During this
+  release, the old `fleet.max_direct_workers` value fills missing per-agent
+  limits when the controller upgrades the settings file.
 - The usage gate (below) stops new frontier work as a subscription window
   fills.
 
