@@ -5,6 +5,7 @@ time pass. Tickets are checked with the runner's own code, loaded from runner/."
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import dataclasses
 import io
@@ -33,13 +34,15 @@ from vapula_runner import server as runner_server  # noqa: E402
 from vapula_runner import ticket as runner_ticket  # noqa: E402
 from vapula_runner import warm as runner_warm  # noqa: E402
 from test_vapula_jobapi import OTHER_TOKEN, TOKEN, client, sha  # noqa: E402
+from test_vapula_run import git  # noqa: E402
 
 PLAIN_TOKEN = "vap_test-token-three"
 MLBOX_TOKEN, MEDIABOX_TOKEN = "vaprun_test-mlbox", "vaprun_test-mediahost"
 MLBOX_SECRET, MEDIABOX_SECRET = "5" * 64, "6" * 64
 IMAGE = "gitea.example/fleet/run-python:latest"
 BASE = "/api/v1/compute"
-CLIENT_ROUTES = (("POST", "/runs"), ("GET", "/runs"), ("GET", "/runs/r-1"), ("POST", "/runs/r-1/stop"),
+CLIENT_ROUTES = (("POST", "/runs"), ("POST", "/runs/by-reference"), ("GET", "/runs"),
+                 ("GET", "/runs/r-1"), ("POST", "/runs/r-1/stop"),
                  ("POST", "/runs/r-1/ticket"), ("GET", "/pool"))
 RUNNER_ROUTES = (("POST", "/hosts/register"), ("POST", "/hosts/heartbeat"), ("POST", "/runs/r-1/result"))
 
@@ -180,9 +183,86 @@ class DisabledTests(RouterCase):
         self.assertIsNone(self.app.compute_runner({"authorization": f"Bearer {MLBOX_TOKEN}"}, "POST",
                                                   BASE + "/hosts/register"))
         self.assertFalse(self.store.compute)
-        self.assertFalse({tool["name"] for tool in mcp.TOOLS}
-                         & {"compute_pool", "list_runs", "run_status", "stop_run", "submit_run"})
+        status, body = self.call("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        self.assertEqual(status, 200)
+        self.assertFalse({tool["name"] for tool in body["result"]["tools"]} & mcp._COMPUTE_TOOL_NAMES)
         self.assertEqual(self.call("GET", "/api/v1/jobs"), (200, {"jobs": []}))
+
+
+class ReferenceDispatchTests(RouterCase):
+    def test_reference_archive_ticket_runner_result_and_tail(self):
+        self.register()
+        repo = Path(self.dir.name) / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        source = repo / "committed.txt"
+        source.write_bytes(b"yes")
+        git(repo, "add", source.name)
+        git(repo, "commit", "-qm", "fixture")
+        commit = git(repo, "rev-parse", "HEAD").decode().strip()
+        archive = git(repo, "archive", "--format=tar.gz", "--prefix=lab/", commit)
+        source.write_bytes(b"uncommitted change")
+        self.app.engine.git.open_commit_archive.return_value = io.BytesIO(archive)
+        with self.assertRaisesRegex(compute.Refused, "does not match the requested commit"):
+            self.router._prepare_archive(io.BytesIO(archive), io.BytesIO(), repo_name="lab",
+                                         commit="0" * 40, expires=self.clock() + 10)
+
+        connection = MagicMock()
+        response = connection.getresponse.return_value.__enter__.return_value
+        response.status = 202
+        transferred = []
+
+        def record_upload(method, path, *, body, headers):
+            transferred.append((method, path, body.read(), headers))
+
+        connection.request.side_effect = record_upload
+        settled = threading.Event()
+        dispatch = self.router._dispatch_reference
+
+        def notify(*args):
+            try:
+                return dispatch(*args)
+            finally:
+                settled.set()
+
+        with patch.object(self.router, "_dispatch_reference", side_effect=notify), \
+                patch.object(self.router, "_runner_connection", return_value=connection):
+            status, submit = self.call("POST", "/runs/by-reference",
+                                       {"repository": "yalt/lab", "commit": commit, "command": ["false"]})
+            self.assertTrue(settled.wait(5))
+        self.assertEqual(status, 202, submit)
+        run_id = submit["run_id"]
+        self.assertEqual(submit, {"run_id": run_id})
+        self.app.engine.git.open_commit_archive.assert_called_once_with("yalt/lab", commit)
+        self.assertEqual(len(transferred), 1, self.run_row(run_id))
+        method, path, body, headers = transferred[0]
+        self.assertEqual((method, path), ("POST", f"/v1/runs/{run_id}"))
+        self.assertEqual(headers["Content-Length"], str(len(body)))
+        request = base64.urlsafe_b64decode(headers["Vapula-Run"] + "===")
+        found = runner_ticket.verify(MLBOX_SECRET, headers["Authorization"].split()[1], run_id, now=self.clock())
+        runner_ticket.check_request(found, request)
+        self.assertEqual((found.run_id, found.client, found.repo), (run_id, "ancilla", "yalt/lab"))
+        self.assertEqual(json.loads(request), {"command": ["false"], "cpus": 1, "detach": True, "workdir": "lab"})
+        workspace = Path(self.dir.name) / "unpacked"
+        workspace.mkdir()
+        runner_server.unpack_snapshot(io.BytesIO(body), workspace, max_unpacked_bytes=1024, max_members=10)
+        self.assertEqual((workspace / "lab" / "committed.txt").read_bytes(), b"yes")
+        self.assertEqual(self.report(run_id, exit_status=1)[0], 200)
+
+        connection.request.side_effect = None
+        response.status = 200
+        response.read.return_value = b'{"output_tail": "last line"}'
+        with patch.object(self.router, "_runner_connection", return_value=connection) as dial:
+            self.assertEqual(self.call("GET", f"/runs/{run_id}?output=tail", token=OTHER_TOKEN)[0], 404)
+            dial.assert_not_called()
+            status, run = self.call("GET", f"/runs/{run_id}?output=tail")
+        self.assertEqual((status, run["state"], run["exit_status"], run["output_tail"]),
+                         (200, "finished", 1, "last line"))
+        method, path = connection.request.call_args.args
+        self.assertEqual((method, path), ("GET", f"/v1/runs/{run_id}"))
+        signed = connection.request.call_args.kwargs["headers"]["Authorization"].split()[1]
+        found = runner_ticket.verify(MLBOX_SECRET, signed, run_id, now=self.clock())
+        self.assertEqual((found.run_id, found.client, found.request), (run_id, "ancilla", ""))
 
 
 class AuthTests(RouterCase):
@@ -2332,7 +2412,8 @@ class DocsTests(unittest.TestCase):
         start = text.index("## Compute offload (experimental)")
         section = text[start:]
         self.assertNotIn("\n## ", section[1:])  # the last section, so the rest of the page does not name it
-        for route in ("POST /api/v1/compute/runs", "GET /api/v1/compute/runs/{id}",
+        for route in ("POST /api/v1/compute/runs", "POST /api/v1/compute/runs/by-reference",
+                      "GET /api/v1/compute/runs/{id}",
                       "POST /api/v1/compute/runs/{id}/stop", "POST /api/v1/compute/runs/{id}/ticket",
                       "GET /api/v1/compute/runs",
                       "GET /api/v1/compute/pool", "POST /api/v1/compute/hosts/register",

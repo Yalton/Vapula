@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
+import urllib.response
 from pathlib import Path
 from unittest.mock import patch
 
@@ -39,6 +41,26 @@ class GiteaTests(unittest.TestCase):
         req = opened.call_args.args[0]
         self.assertEqual(req.get_header("Authorization"), "token SECRET")
         self.assertEqual(req.full_url, "https://git.example/api/v1/user")
+
+    def test_commit_archive_refuses_redirects_before_requesting_another_repository(self):
+        commit = "a" * 40
+        starts = []
+
+        def redirect(_handler, request):
+            starts.append((request.full_url, request.get_header("Authorization")))
+            response = urllib.response.addinfourl(io.BytesIO(b""), {"location": "/api/v1/repos/o/private/archive"},
+                                                 request.full_url, 302)
+            response.msg = "Found"
+            return response
+
+        with patch.object(urllib.request.HTTPSHandler, "https_open", autospec=True, side_effect=redirect):
+            with self.assertRaises(gitea.GiteaError) as caught:
+                self.client.open_commit_archive("o/allowed", commit)
+
+        self.assertEqual(caught.exception.status, 302)
+        self.assertEqual(starts, [(f"https://git.example/api/v1/repos/o/allowed/archive/{commit}.tar.gz",
+                                   "token SECRET")])
+        self.assertNotIn("SECRET", str(caught.exception))
 
     def test_worker_artifact_upload_uses_bounded_multipart_and_token_header(self):
         with patch("urllib.request.urlopen", return_value=reply({"browser_download_url":

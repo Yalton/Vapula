@@ -32,7 +32,7 @@ import sys
 import threading
 from collections import Counter
 
-from vapula import config, team_messages
+from vapula import compute, config, team_messages
 from vapula.store import INBOX_MESSAGES, JOB_DONE, agent_address, hash_team_token
 
 PATH = "/mcp"
@@ -238,6 +238,29 @@ PROJECT_TOOLS = [
 ]
 TOOLS += PROJECT_TOOLS
 
+_RUN = {"run_id": {"type": "string", "pattern": f"^{compute.RUN_ID}$"}}
+COMPUTE_TOOLS = [
+    {"name": "compute_pool", "description": "Show compute hosts, available cores, and queue length.",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "list_runs", "description": "List this client's recent compute runs, newest first.",
+     "inputSchema": {"type": "object", "properties": {
+         "limit": {"type": "integer", "minimum": 1, "maximum": compute.RUN_LIST_LIMIT, "default": 20}},
+         "additionalProperties": False}},
+    {"name": "run_status", "description": "Read a compute run's state, exit status, and recent output.",
+     "inputSchema": {"type": "object", "properties": _RUN, "required": ["run_id"], "additionalProperties": False}},
+    {"name": "stop_run", "description": "Request cancellation of this client's compute run.",
+     "inputSchema": {"type": "object", "properties": _RUN, "required": ["run_id"], "additionalProperties": False}},
+    {"name": "submit_run", "description": "Queue a command against a committed Gitea tree and return its run ID.",
+     "inputSchema": {"type": "object", "properties": {
+         "repository": _REPO,
+         "commit": {"type": "string", "description": "Full Git commit ID (40 or 64 hexadecimal characters)"},
+         "command": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                     "description": "Command and arguments"}},
+         "required": ["repository", "commit", "command"], "additionalProperties": False}},
+]
+TOOLS += COMPUTE_TOOLS
+_COMPUTE_TOOL_NAMES = frozenset(tool["name"] for tool in COMPUTE_TOOLS)
+
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32700, -32600, -32601, -32602, -32603
 
 
@@ -285,9 +308,6 @@ class Transport:
     INSTRUCTIONS = INSTRUCTIONS
     TOOLS = TOOLS
 
-    def __init__(self):
-        self.tool_names = {tool["name"] for tool in self.TOOLS}
-
     def handle(self, method, headers, body, connected=None):
         h = {k.lower(): v for k, v in headers.items()}
         if not self._origin_allowed(h.get("origin")):
@@ -334,6 +354,9 @@ class Transport:
     def _origin_allowed(self, origin):
         raise NotImplementedError
 
+    def tools(self, caller):
+        return self.TOOLS
+
     def _request(self, caller, message_id, method, params):
         if method == "initialize":
             asked = params.get("protocolVersion")
@@ -344,10 +367,10 @@ class Transport:
         if method == "ping":
             return _rpc(200, message_id, result={})
         if method == "tools/list":
-            return _rpc(200, message_id, result={"tools": self.TOOLS})
+            return _rpc(200, message_id, result={"tools": self.tools(caller)})
         if method == "tools/call":
             name, arguments = params.get("name"), params.get("arguments", {})
-            if not isinstance(name, str) or name not in self.tool_names:
+            if not isinstance(name, str) or not any(tool["name"] == name for tool in self.tools(caller)):
                 return _rpc(200, message_id, error={"code": INVALID_PARAMS, "message": f"unknown tool: {name}"})
             if not isinstance(arguments, dict):
                 return _rpc(200, message_id, error={"code": INVALID_PARAMS, "message": "arguments must be an object"})
@@ -392,6 +415,11 @@ class Server(Transport):
     def unauthorized(self):
         return self.app.unauthorized()
 
+    def tools(self, caller):
+        if self.app.cfg.may_run_compute(caller):
+            return self.TOOLS
+        return [tool for tool in self.TOOLS if tool["name"] not in _COMPUTE_TOOL_NAMES]
+
     def _origin_allowed(self, origin):
         if origin is None:
             return True  # not a browser: no rebinding to defend against
@@ -410,7 +438,7 @@ class Server(Transport):
         except ToolError as exc:
             return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
         content = [{"type": "text", "text": json.dumps(data)}]
-        job = data.get("job") if isinstance(data.get("job"), dict) else data if "state" in data else None
+        job = data.get("job") if isinstance(data.get("job"), dict) else data if "state" in data and "url" in data else None
         if job is not None:
             content.insert(0, {"type": "text", "text": describe(job)})
         return {"content": content, "structuredContent": data, "isError": False}
@@ -437,6 +465,34 @@ class Server(Transport):
 
     def _job_id(self, arguments):
         return self._text(arguments, "job_id", required=True)
+
+    def _compute_route(self, handler, client, *args, ok=(200,), **kwargs):
+        return self._route(self.app._for_client(handler)(client, *args, **kwargs), ok=ok)[1]
+
+    def _compute_pool(self, client, arguments):
+        return self._compute_route(self.app._compute_pool, client)
+
+    def _list_runs(self, client, arguments):
+        limit = arguments.get("limit", 20)
+        if type(limit) is not int or not 1 <= limit <= compute.RUN_LIST_LIMIT:
+            raise ToolError(f"limit must be 1-{compute.RUN_LIST_LIMIT}")
+        return self._compute_route(self.app._compute_list, client, query={"limit": [str(limit)]})
+
+    def _run_id(self, arguments):
+        run_id = self._text(arguments, "run_id", required=True)
+        if not re.fullmatch(compute.RUN_ID, run_id):
+            raise ToolError("invalid run_id")
+        return run_id
+
+    def _run_status(self, client, arguments):
+        return self._compute_route(self.app._compute_get, client, self._run_id(arguments),
+                                   query={"output": ["tail"]})
+
+    def _stop_run(self, client, arguments):
+        return self._compute_route(self.app._compute_stop, client, self._run_id(arguments))
+
+    def _submit_run(self, client, arguments):
+        return self._compute_route(self.app._compute_submit_reference, client, payload=arguments, ok=(202,))
 
     def _contact_for(self, client, tier):
         """The first of the client's contacts, in its token's order, that takes direct tasks and is

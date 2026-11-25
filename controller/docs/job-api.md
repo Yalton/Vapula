@@ -449,7 +449,7 @@ The hour counts the runs that were given a host, however they ended, and the run
 
 | Token | Routes | Otherwise |
 | --- | --- | --- |
-| An API client with `may_run_compute` | the six client routes | 403 without the scope; 403 on a runner route |
+| An API client with `may_run_compute` | the seven client routes | 403 without the scope; 403 on a runner route |
 | A runner (`vaprun_...`) | the three runner routes, for its own host and its own runs | 401 everywhere else, as an unknown token; another host's run reads as 404 |
 
 A client sees and stops only its own runs; any other run id reads as 404. Times are seconds since the Unix epoch.
@@ -499,6 +499,28 @@ Running runs are counted from Vapula's own record: every run it gave the host th
 
 A run that no host could ever take does not queue: it is answered 503 `no host can take the run` at once. That is judged against the hosts that are registered, enabled and in `compute.runners` at that moment, busy or silent or not: no such host has the labels (or `host` is not one of them), or `cpus` is above each one's cores and limit for one run, or `memory` is above each one's limit. A host that registers or is enabled a moment later is not waited for; ask again. An exclusive run whose hosts are all busy is not such a run: it queues.
 
+### POST /api/v1/compute/runs/by-reference
+
+```json
+{"repository": "example-owner/lab", "commit": "0123456789abcdef0123456789abcdef01234567", "command": ["pytest", "-q"]}
+```
+
+Requires a repository in the client's configured repository globs, a full Git commit ID (40 or 64 hexadecimal characters), and a command as an argument array. Returns HTTP 202 with `{"run_id": "r-..."}` as soon as the run is recorded. The same client limits apply as for `POST /runs`. The dispatcher waits up to 120 seconds for a host, using one core and the runner's default image and limits. The command runs at the repository root. The CLI handles working-tree snapshots and `.vapula/run.toml` profiles.
+
+The controller fetches the commit's gzip tar archive from Gitea with the controller's existing bot credentials. The archive must include the repository directory prefix and the requested commit ID in its Git tar metadata. The controller refuses archive redirects, verifies the commit ID, and removes the global tar metadata before handing the snapshot to the runner. The prepared snapshot is capped at 1 GiB compressed. The controller sends it with a runner ticket and starts a detached run. Check run status for placement, archive, or runner failures. If the controller restarts before handoff, the pending dispatch is lost and the run eventually settles through the router's queue and runner expiry checks.
+
+### Compute MCP tools
+
+The `/mcp` endpoint offers these tools when compute is enabled and the token has `may_run_compute`.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `compute_pool` | None | Pool hosts and queue length |
+| `list_runs` | Optional `limit` (1–100, default 20) | The caller's recent runs, newest first |
+| `submit_run` | `repository`, `commit`, `command` | The new run ID, with placement and dispatch continuing in the background |
+| `run_status` | `run_id` | Run state, exit status, and output tail |
+| `stop_run` | `run_id` | Updated run status after requesting cancellation |
+
 ### GET /api/v1/compute/runs/{id}
 
 ```json
@@ -509,6 +531,8 @@ A run that no host could ever take does not queue: it is answered 503 `no host c
 ```
 
 `state` is `queued`, `running` (given a host), `finished` (`exit_status` is the command's), `failed` (`failure_reason` says why) or `cancelled`. Reasons the router gives: `no host free`; `runner lost` (the run's runner sent no heartbeat for 30 seconds; `vapula run` exits 70); `runner does not have the run` (five and a half minutes after it was given a host the runner still does not list it, so its ticket can no longer start it). The last two are replaced by the runner's own result if one arrives later. These are found when any compute route is called, not on a timer. No ticket is ever in this answer.
+
+With `?output=tail`, used by MCP `run_status`, the response also includes `output_tail` (up to the last 64 KiB of runner output). The controller uses the same per-client ticket rate limit as the ticket route. The field is null while the queue has no runner, after the runner's retention period, or when the tail cannot be retrieved. The run's recorded state and result remain available.
 
 ### GET /api/v1/compute/runs
 

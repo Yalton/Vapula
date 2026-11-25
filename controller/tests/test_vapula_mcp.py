@@ -122,6 +122,83 @@ class McpTests(unittest.TestCase):
             self.assertTrue(tool["description"])
             self.assertTrue(set(tool["inputSchema"].get("required", [])) <= set(tool["inputSchema"]["properties"]))
 
+    def enable_compute(self):
+        self.app.cfg = dataclasses.replace(self.app.cfg, compute=config.ComputeConfig(enabled=True))
+        self.store = Store(Path(self.dir.name) / "compute.db", compute=True)
+        self.app.store = self.app.compute_router.store = self.store
+
+    def grant_compute(self, repos=("yalt/lab-*",)):
+        caller, other = self.app.cfg.api_clients
+        self.app.cfg = dataclasses.replace(
+            self.app.cfg, api_clients=(dataclasses.replace(caller, may_run_compute=True, repos=repos), other))
+
+    def test_compute_tools_require_both_the_flag_and_the_scope(self):
+        names = {"compute_pool", "list_runs", "run_status", "stop_run", "submit_run"}
+        self.grant_compute()
+        listed = {tool["name"] for tool in self.rpc("tools/list")["result"]["tools"]}
+        self.assertFalse(names & listed)
+        for name in names:
+            call = self.rpc("tools/call", {"name": name})["error"]
+            self.assertEqual(call["code"], mcp.INVALID_PARAMS)
+
+        self.enable_compute()
+        listed = {tool["name"] for tool in self.rpc("tools/list")["result"]["tools"]}
+        self.assertTrue(names <= listed)
+        listed = {tool["name"] for tool in self.rpc("tools/list", token=OTHER_TOKEN)["result"]["tools"]}
+        self.assertFalse(names & listed)
+        for name in names:
+            call = self.rpc("tools/call", {"name": name}, token=OTHER_TOKEN)["error"]
+            self.assertEqual(call["code"], mcp.INVALID_PARAMS)
+        self.assertEqual(self.tool("compute_pool")["structuredContent"]["hosts"], [])
+        self.assertEqual(self.tool("list_runs")["structuredContent"], {"runs": []})
+
+    def test_compute_submit_enforces_repository_globs_and_validates_the_commit(self):
+        self.grant_compute()
+        self.enable_compute()
+        inputs = {"commit": "a" * 40, "command": ["pytest", "-q"]}
+        for repository in ("yalt/private", "someone/lab-allowed"):
+            reason = self.refused("submit_run", repository=repository, **inputs)
+            self.assertIn("HTTP 403", reason)
+        self.assertIn("HTTP 400", self.refused("submit_run", repository="yalt/..", **inputs))
+        self.assertIn("HTTP 400", self.refused("submit_run", repository="yalt/lab-allowed",
+                                              commit="main", command=["true"]))
+        self.engine.git.open_commit_archive.assert_not_called()
+        self.assertEqual(self.tool("list_runs")["structuredContent"], {"runs": []})
+        run_id = self.tool("submit_run", repository="yalt/lab-allowed", **inputs)["structuredContent"]["run_id"]
+        status = self.tool("run_status", run_id=run_id)["structuredContent"]
+        self.assertEqual(status["repo"], "yalt/lab-allowed")
+        self.assertIsNone(status["output_tail"])
+
+    def test_submit_returns_while_the_run_is_waiting_and_stop_releases_it(self):
+        self.grant_compute()
+        self.enable_compute()
+        router = self.app.compute_router
+        waiting, release, finished = threading.Event(), threading.Event(), threading.Event()
+        assign = router._assign
+
+        def wait_before_assign(*args):
+            waiting.set()
+            try:
+                release.wait(5)
+                return assign(*args)
+            finally:
+                finished.set()
+
+        with patch.object(router, "_assign", side_effect=wait_before_assign):
+            started = time.monotonic()
+            result = self.tool("submit_run", repository="yalt/lab-allowed", commit="c" * 40, command=["true"])
+            try:
+                self.assertLess(time.monotonic() - started, 4)
+                self.assertTrue(waiting.wait(2))
+                run_id = result["structuredContent"]["run_id"]
+                self.assertEqual(self.tool("run_status", run_id=run_id)["structuredContent"]["state"], "queued")
+                self.assertEqual(self.tool("list_runs", limit=1)["structuredContent"]["runs"][0]["id"], run_id)
+                self.assertEqual(self.tool("stop_run", run_id=run_id)["structuredContent"]["state"], "cancelled")
+            finally:
+                release.set()
+                self.assertTrue(finished.wait(5))
+        self.engine.git.open_commit_archive.assert_not_called()
+
     def test_protocol_errors(self):
         self.assertEqual(self.rpc("resources/list")["error"]["code"], mcp.METHOD_NOT_FOUND)
         self.assertEqual(self.rpc("tools/call", {"name": "rm_rf"})["error"]["code"], mcp.INVALID_PARAMS)
