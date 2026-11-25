@@ -24,9 +24,16 @@ ticket that cannot start a run. No ticket is stored, logged or put in any other 
 
 from __future__ import annotations
 
+import base64
+import gzip
+import http.client
+import io
 import ipaddress
+import json
 import math
 import re
+import tarfile
+import tempfile
 import threading
 import time
 from collections import Counter, deque
@@ -37,6 +44,7 @@ from urllib.parse import urlsplit
 # tests/test_compute_router.py fails unless the two files are the same bytes.
 from vapula import run_ticket as ticket
 from vapula.config import COMPUTE_HIGH_PRESSURE, ApiClient, ComputeRunner
+from vapula.gitea import GiteaError
 from vapula.http_errors import BadInput
 from vapula.store import COMPUTE_ATTEMPT_SECONDS as ATTEMPT_WINDOW_SECONDS
 from vapula.store import ComputeLimit
@@ -51,8 +59,7 @@ RUNNER_ROUTES = (                           # the only requests a runner token i
 
 HEARTBEAT_FRESH_SECONDS = 15    # spec: a host is chosen only if it heartbeated within this
 RUNNER_LOST_SECONDS = 30        # spec: a run whose runner is silent this long has failed
-# A run given a host is expected at the runner while its ticket can still start it. After that,
-# one the runner's heartbeat does not list will never start, and stops holding the host's cores.
+# Give the runner time to list an assigned run before the controller releases its cores.
 START_GRACE_SECONDS = ticket.DEFAULT_LIFETIME + 30
 MAX_WAIT_SECONDS = 600          # the longest a POST /runs may queue for a host (and hold a thread)
 QUEUE_POLL_SECONDS = 1.0        # how often a queued POST /runs looks again and checks its client
@@ -69,6 +76,11 @@ RUN_RETENTION_SECONDS = 7 * 86400   # longer than hourly/attempt caps and TICKET
 TICKETS_PER_MINUTE = 30         # fresh tickets one client may be signed in any 60 seconds
 TICKET_WINDOW_SECONDS = 60
 MAX_REQUEST_BYTES = 45000       # the request travels base64url in one header line of about 64 kB
+REFERENCE_WAIT = 120
+MAX_ARCHIVE_BYTES = 1 << 30
+MAX_ARCHIVE_TAR_BYTES = 9 << 30  # payload and tar overhead before the runner applies its own limits
+MAX_STATUS_BYTES = 512 << 10
+RUNNER_IO_TIMEOUT = 10
 MAX_LABELS = 32
 MAX_RUNNING_RUNS = 256
 MAX_REASON = 500
@@ -93,6 +105,8 @@ TICKET_TOO_OLD = "run ended too long ago"
 _LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
 _HOST_NAME = re.compile(r"[a-z0-9-]{1,40}")
 _RUN_ID = re.compile(RUN_ID)
+_REPO_PART = re.compile(r"[A-Za-z0-9_.-]+")
+_COMMIT_ID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _DISK_KEYS = ("warm_bytes", "cache_bytes")
 MAX_SLOTS = 64                  # warm slots one heartbeat may list (runner/vapula_runner/warm.py, MAX_REPORTED)
 _SLOT_KEY = re.compile(r"[0-9a-f]{32}")         # ticket.slot_key
@@ -650,10 +664,10 @@ class Router:
                 elif now - run["started_at"] > START_GRACE_SECONDS:
                     ended |= self.store.compute_end_run(run["id"], "failed", failure_reason=RUN_MISSING,
                                                         clock=self.clock)
-            # A run cancelled here that the runner still has (it arrived after the stop).
+            # The runner can list a run after the controller has already ended it.
             for run_id in listed - {run["id"] for run in mine}:
                 run = self.store.compute_run(run_id)
-                if run is not None and run["host"] == runner.name and run["state"] == "cancelled":
+                if run is not None and run["host"] == runner.name and run["state"] in ("cancelled", "failed"):
                     stop.append(run_id)
         self._wake()
         return {"stop": sorted(stop)}
@@ -784,8 +798,19 @@ class Router:
         waiting request is one of its client's live runs, so max_compute_runs bounds how many
         threads a client can hold. *connected*() says whether the client is still there.
         """
-        request, labels, wait, pinned, repo, cores, cpus, memory, key = self.approve(client, payload)
+        approved = self.approve(client, payload)
         cont = _line(payload.get("continue", ""), "continue", 64) if isinstance(payload, dict) else ""
+        run_id, deadline = self._enqueue(client, approved, cont)
+        status, body, headers = self._assign(run_id, deadline, connected)
+        if status == 201:
+            expires = int(self.clock()) + self.ticket_lifetime
+            request, _, _, _, repo, *_ = approved
+            body.update(ticket=self._start_ticket(client, run_id, body["host"], expires, request, repo),
+                        ticket_expires=expires)
+        return status, body, headers
+
+    def _enqueue(self, client, approved, cont=""):
+        request, labels, wait, pinned, repo, cores, cpus, memory, key = approved
         queued_at = None
         if cont:
             prev = self.owned(client, cont)
@@ -809,8 +834,13 @@ class Router:
             which = {"concurrent": "max_compute_runs", "hourly": "max_compute_runs_per_hour"}[exc.limit]
             raise Refused(429, f"this client is at its {exc.limit} run limit ({which} {exc.cap})",
                           {"Retry-After": str(LIMIT_RETRY_SECONDS)}, limit=exc.limit) from None
+        return run_id, deadline
+
+    def _assign(self, run_id, deadline, connected=None):
         # A run no host could ever take is answered now: waiting would not find it a host.
-        why = self._unplaceable(cores=cores, labels=labels, pinned=pinned, cpus=cpus, memory=memory)
+        run = self.store.compute_run(run_id)
+        why = self._unplaceable(cores=run["cores"], labels=run["labels"], pinned=run["pinned_host"],
+                                cpus=run["cpus"], memory=run["memory_bytes"])
         if why:
             self.store.compute_end_run(run_id, "failed", failure_reason=NO_FIT, clock=self.clock)
             self._wake()
@@ -831,11 +861,196 @@ class Router:
             if last_pos is not None:
                 body["queue_position"] = last_pos
             return 503, body, {"Retry-After": str(NO_HOST_RETRY_SECONDS)}
-        expires = int(self.clock()) + self.ticket_lifetime
-        signed = ticket.sign(self._signable()[host["name"]].ticket_secret, run_id, client.name, expires,
-                             ticket.canonical_request(request), repo=repo)
-        return 201, {"run": self.view(run), "host": host["name"], "data_url": host["data_url"],
-                     "ticket": signed, "ticket_expires": expires}, {}
+        return 201, {"run": self.view(run), "host": host["name"], "data_url": host["data_url"]}, {}
+
+    def _start_ticket(self, client, run_id, host, expires, request, repo):
+        return ticket.sign(self._signable()[host].ticket_secret, run_id, client.name, expires,
+                           ticket.canonical_request(request), repo=repo)
+
+    def submit_reference(self, client, payload, gitea):
+        body = _object(payload, "body", ("repository", "commit", "command"),
+                       ("repository", "commit", "command"))
+        repo = _line(body["repository"], "repository", 200)
+        parts = repo.split("/")
+        if len(parts) != 2 or any(not _REPO_PART.fullmatch(part) or part in (".", "..") for part in parts):
+            raise BadInput("repository", "repository must be owner/name")
+        if not client.may_use_repo(repo):
+            raise Refused(403, "repository is outside this client's scope")
+        commit = body["commit"]
+        if not isinstance(commit, str) or not _COMMIT_ID.fullmatch(commit):
+            raise BadInput("commit", "commit must be a full Git commit ID (40 or 64 hexadecimal characters)")
+        request = {"command": body["command"], "cpus": 1, "detach": True, "workdir": parts[1]}
+        approved = self.approve(client, {"request": request, "repo": repo, "wait": REFERENCE_WAIT})
+        run_id, deadline = self._enqueue(client, approved)
+        worker = threading.Thread(target=self._dispatch_reference, name=f"vapula-compute-{run_id}", daemon=True,
+                                  args=(client, run_id, deadline, repo, commit.lower(), request, gitea))
+        try:
+            worker.start()
+        except RuntimeError:
+            self._reference_failed(run_id, "could not start the reference run dispatcher")
+            raise Refused(503, "could not start the reference run dispatcher") from None
+        return {"run_id": run_id}
+
+    def _dispatch_reference(self, client, run_id, deadline, repo, commit, request, gitea):
+        try:
+            status, host, _ = self._assign(run_id, deadline)
+            if status != 201:
+                return
+            expires = int(self.clock()) + self.ticket_lifetime
+            with tempfile.TemporaryFile() as archive:
+                with gitea.open_commit_archive(repo, commit) as source:
+                    request["workdir"] = self._prepare_archive(source, archive, repo_name=request["workdir"],
+                                                               commit=commit, expires=expires)
+                size = archive.tell()
+                archive.seek(0)
+                with self._lock:
+                    run = self.store.compute_run(run_id)
+                    if run["state"] != "running" or run["stop_requested_at"] is not None:
+                        return
+                    if self.clock() >= expires:
+                        raise Refused(502, "commit archive did not arrive before the start ticket expired")
+                    signed = self._start_ticket(client, run_id, host["host"], expires, request, repo)
+                self._upload_reference(host["data_url"], run_id, signed, request, archive, size, expires)
+        except Refused as exc:
+            self._reference_failed(run_id, exc.message)
+        except GiteaError as exc:
+            self._reference_failed(run_id, f"could not fetch the commit archive (Gitea status {exc.status})")
+        except (OSError, ValueError, tarfile.TarError, EOFError, http.client.HTTPException):
+            self._reference_failed(run_id, "could not prepare the commit archive")
+        except Exception:  # a background failure must release the recorded run
+            self._reference_failed(run_id, "could not dispatch the reference run")
+
+    def _prepare_archive(self, source, destination, *, repo_name, commit, expires):
+        """Verify the Git commit and strip its global PAX metadata, which the runner rejects."""
+        with gzip.GzipFile(fileobj=source) as incoming:
+            # The global commit comment and the root directory fit in the first few tar blocks.
+            # Parse only a bounded prefix. The runner validates every member at extraction.
+            prefix = incoming.read(1 << 16)
+            with tarfile.open(fileobj=io.BytesIO(prefix), mode="r:") as tar:
+                root = tar.next()
+                if tar.pax_headers != {"comment": commit}:
+                    raise Refused(502, "commit archive does not match the requested commit")
+            name = root.name.rstrip("/") if root and root.isdir() else ""
+            if name.lower() != repo_name.lower() or not name.isascii():
+                raise Refused(502, "commit archive has no repository directory")
+
+            chunk = prefix[root.offset:]
+            size = len(prefix) - len(chunk)
+            with gzip.GzipFile(fileobj=destination, mode="wb", compresslevel=1) as outgoing:
+                while chunk:
+                    size += len(chunk)
+                    if size > MAX_ARCHIVE_TAR_BYTES or destination.tell() > MAX_ARCHIVE_BYTES:
+                        raise Refused(413, "commit archive is too large")
+                    if self.clock() >= expires:
+                        raise Refused(502, "commit archive did not arrive before the start ticket expired")
+                    outgoing.write(chunk)
+                    chunk = incoming.read1(1 << 16)
+        if destination.tell() > MAX_ARCHIVE_BYTES:
+            raise Refused(413, "commit archive is too large")
+        return name
+
+    def _reference_failed(self, run_id, reason):
+        with self._lock:
+            run = self.store.compute_run(run_id)
+            if run["stop_requested_at"] is not None:
+                self.store.compute_end_run(run_id, "cancelled", clock=self.clock)
+            else:
+                self.store.compute_end_run(run_id, "failed", failure_reason=reason, clock=self.clock)
+        self._wake()
+
+    @staticmethod
+    def _runner_connection(url):
+        address = urlsplit(url)
+        return http.client.HTTPConnection(address.hostname, address.port, timeout=RUNNER_IO_TIMEOUT)
+
+    def _upload_reference(self, url, run_id, signed, request, archive, size, expires):
+        headers = {"Authorization": f"Vapula-Ticket {signed}", "Content-Length": str(size),
+                   "Content-Type": "application/gzip",
+                   "Vapula-Run": base64.urlsafe_b64encode(ticket.canonical_request(request)).rstrip(b"=").decode()}
+        deadline = time.monotonic() + (expires - self.clock())
+
+        def upload_timeout():
+            remaining = min(expires - self.clock(), deadline - time.monotonic())
+            if remaining <= 0:
+                raise Refused(502, "commit archive upload exceeded the start ticket deadline")
+            return min(remaining, RUNNER_IO_TIMEOUT)
+
+        connection = self._runner_connection(url)
+        try:
+            connection.timeout = upload_timeout()
+            try:
+                connection.connect()
+            except (OSError, http.client.HTTPException):
+                upload_timeout()
+                raise Refused(502, "could not connect to the runner") from None
+
+            sent = False
+            try:
+                connection.sock.settimeout(upload_timeout())
+                # Send the body separately to apply the remaining budget before each write.
+                connection.request("POST", f"/v1/runs/{run_id}", headers=headers)
+                while chunk := archive.read(1 << 16):
+                    connection.sock.settimeout(upload_timeout())
+                    connection.send(chunk)
+                sent = True
+            except OSError:
+                # An early refusal can close the write side while its response is still readable.
+                pass
+
+            try:
+                connection.sock.settimeout(RUNNER_IO_TIMEOUT if sent else upload_timeout())
+                with connection.getresponse() as response:
+                    if 400 <= response.status < 500:
+                        raise self._runner_upload_refusal(response)
+                    if sent and response.status != 202:
+                        raise Refused(502, f"runner refused the commit archive (HTTP {response.status})")
+            except (OSError, http.client.HTTPException):
+                if not sent:
+                    upload_timeout()
+                # Without a response the runner may already have accepted the upload.
+                # Its result or the heartbeat's missing-run check will settle the reservation.
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _runner_upload_refusal(response):
+        message = f"runner refused the commit archive (HTTP {response.status})"
+        try:
+            body = json.loads(response.read(4096))
+        except (OSError, ValueError, RecursionError, http.client.HTTPException):
+            body = None
+        detail = body.get("error") if isinstance(body, dict) else None
+        if isinstance(detail, str) and detail.isprintable():
+            message = f"{message}: {detail}"[:MAX_REASON]
+        return Refused(response.status, message)
+
+    def output_tail_fields(self, client, run_id):
+        missing = {"output_tail": None}
+        try:
+            issued = self.reissue(client, run_id)
+            if issued is None:
+                return missing
+            connection = self._runner_connection(issued["data_url"])
+            try:
+                connection.request("GET", f"/v1/runs/{run_id}",
+                                   headers={"Authorization": f"Vapula-Ticket {issued['ticket']}"})
+                with connection.getresponse() as response:
+                    if response.status != 200:
+                        return missing
+                    raw = response.read(MAX_STATUS_BYTES + 1)
+                    if len(raw) > MAX_STATUS_BYTES:
+                        return missing
+                    status = json.loads(raw)
+                    tail = status.get("output_tail") if isinstance(status, dict) else None
+                    return {"output_tail": tail} if isinstance(tail, str) else missing
+            finally:
+                connection.close()
+        except Refused as exc:
+            if exc.status == 429:
+                return {**missing, "output_tail_unavailable": "rate limited"}
+            return missing
+        except (OSError, ValueError, http.client.HTTPException):
+            return missing
 
     def reissue(self, client, run_id):
         """POST /runs/ID/ticket: a fresh ticket for the client's own run, or None for a run not
@@ -938,6 +1153,7 @@ class ComputeRoutes:
 
         return [
             ("POST", PREFIX + r"/runs", self._for_client(create)),
+            ("POST", PREFIX + r"/runs/by-reference", self._for_client(self._compute_submit_reference)),
             ("GET", PREFIX + r"/runs", self._for_client(self._compute_list)),
             ("GET", PREFIX + rf"/runs/{run}", self._for_client(self._compute_get)),
             ("POST", PREFIX + rf"/runs/{run}/stop", self._for_client(self._compute_stop)),
@@ -955,6 +1171,8 @@ class ComputeRoutes:
             self.compute_router.sweep()
             try:
                 return handler(caller, *args, payload=payload, query=query)
+            except BadInput as exc:
+                return self._json(400, {"error": exc.message, "field": exc.field})
             except Refused as exc:
                 return self._json(exc.status, {"error": exc.message, **exc.more}, exc.headers)
         return guarded
@@ -972,6 +1190,9 @@ class ComputeRoutes:
         status, body, headers = self.compute_router.create(client, payload, connected)
         return self._json(status, body, headers)
 
+    def _compute_submit_reference(self, client, payload=None, query=None):
+        return self._json(202, self.compute_router.submit_reference(client, payload, self.engine.git))
+
     def _compute_list(self, client, payload=None, query=None):
         """The client's own runs, newest first; ?limit= caps (1-100, default 20)."""
         limit = ((query or {}).get("limit") or ["20"])[0]
@@ -983,6 +1204,11 @@ class ComputeRoutes:
         run = self.compute_router.owned(client, run_id)
         if run is None:
             return self._json(404, {"error": "no such run"})
+        if (query or {}).get("output") == ["tail"]:
+            tail_fields = self.compute_router.output_tail_fields(client, run_id)
+            # The runner may have reported an exit while serving the tail.
+            run = self.compute_router.owned(client, run_id) or run
+            return self._json(200, {**self.compute_router.view(run), **tail_fields})
         return self._json(200, self.compute_router.view(run))
 
     def _compute_stop(self, client, run_id, payload=None, query=None):

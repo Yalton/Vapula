@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import broker_client
-from vapula import __main__ as entry, apitoken, compute_admin, config, mcp, server
+from vapula import __main__ as entry, apitoken, compute_admin, config, server
 from vapula.config import ComputeConfig, ComputeRunner, Config, Contact
 from vapula.store import ComputeDisabled, ComputeLimit, Store
 from test_vapula_jobapi import OTHER_TOKEN, TOKEN, client, sha
@@ -590,7 +590,8 @@ class ComputeApiInertTests(unittest.TestCase):
     def test_with_the_flag_off_no_compute_route_or_tool_exists(self):
         app = self.app(False)
         for method, path in (("GET", "/api/v1/compute/pool"), ("GET", "/api/v1/compute/runs"),
-                             ("POST", "/api/v1/compute/runs"), ("POST", "/api/v1/compute/hosts/register"),
+                             ("POST", "/api/v1/compute/runs"), ("POST", "/api/v1/compute/runs/by-reference"),
+                             ("POST", "/api/v1/compute/hosts/register"),
                              ("POST", "/api/v1/compute/hosts/heartbeat")):
             with self.subTest(path=path):
                 self.assertEqual(self.call(app, method, path, {} if method == "POST" else None),
@@ -599,8 +600,6 @@ class ComputeApiInertTests(unittest.TestCase):
         self.assertEqual(status, 200)
         names = {tool["name"] for tool in body["result"]["tools"]}
         self.assertEqual({name for name in names if "run" in name or "compute" in name or "pool" in name}, set())
-        self.assertEqual({tool["name"] for tool in mcp.TOOLS} & {"compute_pool", "list_runs", "run_status",
-                                                               "stop_run", "submit_run"}, set())
 
     def test_the_job_api_answers_as_before_for_a_client_with_the_scope(self):
         app = self.app(False)

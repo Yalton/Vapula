@@ -28,6 +28,7 @@ import threading
 import time
 import unittest
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -36,14 +37,14 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "runner"))
 
 from fleet import broker_client  # noqa: E402
-from vapula import compute_admin, config, server  # noqa: E402
+from vapula import compute_admin, config, gitea, server  # noqa: E402
 from vapula.config import ComputeConfig, ComputeRunner, Config, Contact  # noqa: E402
 from vapula.store import Store  # noqa: E402
 from vapula_runner import control as runner_control  # noqa: E402
 from vapula_runner import execute as runner_execute  # noqa: E402
 from vapula_runner import server as runner_server  # noqa: E402
 from test_vapula_jobapi import client, sha  # noqa: E402
-from test_vapula_run import IMAGE, ClientCase, _docker, _fake_docker_source, _image_present  # noqa: E402
+from test_vapula_run import IMAGE, ClientCase, _docker, _fake_docker_source, _image_present, git  # noqa: E402
 
 API_TOKEN = "vap_end-to-end-job-token-never-printed"
 RUNNER_TOKEN = "vaprun_end-to-end-runner-token-never-printed"
@@ -156,6 +157,61 @@ class EndToEnd(ClientCase):
         env.start()
         self.addCleanup(env.stop)
         return [sys.executable, str(script)]
+
+    def test_mcp_reference_runs_a_gitea_archive_and_reads_runner_output(self):
+        commit = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        archive = git(self.repo, "archive", "--format=tar.gz", "--prefix=lab/", commit)
+        self.write("sub/run.sh", "uncommitted change\n")
+        bot_token = "gitea-fixture-bot"
+        requested, release = threading.Event(), threading.Event()
+        received = []
+
+        class GiteaArchive(BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append((self.path, self.headers["Authorization"]))
+                requested.set()
+                release.wait(10)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(archive)))
+                self.end_headers()
+                self.wfile.write(archive)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), GiteaArchive)
+        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread.start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream_thread.join)
+        self.addCleanup(upstream.shutdown)
+        self.addCleanup(release.set)
+        self.app.engine.git = gitea.Client(f"http://127.0.0.1:{upstream.server_port}", bot_token)
+        port, _ = self.start_runner(self.fake_docker("exit:7"))
+
+        def tool(name, **arguments):
+            request = urllib.request.Request(self.url + "/mcp", headers={"Authorization": f"Bearer {API_TOKEN}",
+                                                                        "Content-Type": "application/json"},
+                                             data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                              "params": {"name": name, "arguments": arguments}}).encode())
+            with urllib.request.urlopen(request, timeout=5) as response:
+                reply = json.load(response)
+            self.assertIn("result", reply, reply)
+            self.assertFalse(reply["result"]["isError"], reply)
+            return reply["result"]["structuredContent"]
+
+        answer = tool("submit_run", repository="yalt/lab", commit=commit, command=["pytest", "-q"])
+        run_id = answer["run_id"]
+        self.assertEqual(answer, {"run_id": run_id})
+        self.assertTrue(requested.wait(5))
+        self.assertEqual(received, [(f"/api/v1/repos/yalt/lab/archive/{commit}.tar.gz", f"token {bot_token}")])
+        self.assertEqual(tool("run_status", run_id=run_id)["state"], "running")
+        self.assertFalse(port.service._records)
+        release.set()
+        self.recorded(run_id, "finished")
+        status = tool("run_status", run_id=run_id)
+        self.assertEqual((status["state"], status["exit_status"]), ("finished", 7))
+        self.assertEqual(sorted(status["output_tail"].split()), ["err", "out"])
+        record = port.service._records[run_id]
+        self.assertEqual((record.client, record.request.workdir, record.request.command, record.request.detach),
+                         ("laptop", "lab", ["pytest", "-q"], True))
 
     def test_a_run_goes_through_the_router_to_the_runner_and_its_result_is_recorded(self):
         port, loop = self.start_runner(self.fake_docker("exit:7"))

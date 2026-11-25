@@ -33,6 +33,12 @@ class GiteaError(RuntimeError):
         self.status = status
 
 
+class _NoArchiveRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The caller authorized this repository name. A moved repository may be out of scope.
+        return None
+
+
 class Client:
     def __init__(self, base, token):
         self.base = base.rstrip("/")
@@ -40,6 +46,20 @@ class Client:
 
     def request(self, path, method="GET", payload=None):
         return self._request(path, method, payload)[0]
+
+    def open_commit_archive(self, repo, commit):
+        """Open the gzip archive of an already authorized repository and validated commit ID."""
+        owner, name = (quote(part, safe="") for part in repo.split("/"))
+        url = f"{self.base}/api/v1/repos/{owner}/{name}/archive/{quote(commit, safe='')}.tar.gz"
+        req = urllib.request.Request(url)
+        req.add_unredirected_header("Authorization", f"token {self.token}")
+        try:
+            return urllib.request.build_opener(_NoArchiveRedirect()).open(req, timeout=30)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise GiteaError(exc.code, "commit archive unavailable") from None
+        except urllib.error.URLError:
+            raise GiteaError(0, "could not reach the archive service") from None
 
     def _request(self, path, method="GET", payload=None):
         """(decoded body, the URL that answered): after a redirect, the URL it landed on."""
