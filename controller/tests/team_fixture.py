@@ -46,7 +46,7 @@ class TeamCase(unittest.TestCase):
             agent["max_concurrent"] = self.workers
         raw["team"] = dict(TEAM)
         (self.root / "fleet.json").write_text(json.dumps(raw))
-        self.cfg = agents.LiveConfig(Config((), ("o/r", "o/kit"), "x:y", self.workers), self.root / "fleet.json")
+        self.cfg = agents.LiveConfig(Config((), ("o/r", "o/kit"), "x:y"), self.root / "fleet.json")
         self.store = Store(self.root / "m.db")
         self.git = MagicMock()
         self.git.settings.return_value = SETTINGS
