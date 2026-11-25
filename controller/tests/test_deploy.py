@@ -297,9 +297,25 @@ def snapshot_source() -> Path:
     if _SNAPSHOT is None:
         _SNAPSHOT = tempfile.TemporaryDirectory()
         root = Path(_SNAPSHOT.name) / "controller"
-        listed = subprocess.run(["git", "-C", str(SRC), "ls-files", "-co", "--exclude-standard", "-z", "."],
-                                check=True, capture_output=True, text=True).stdout.split("\0")
-        for relative in filter(None, listed):
+        has_git = (SRC.parent / ".git").exists() or (SRC / ".git").exists()
+        if has_git:
+            listed = [p for p in subprocess.run(
+                ["git", "-C", str(SRC), "ls-files", "-co", "--exclude-standard", "-z", "."],
+                check=True, capture_output=True, text=True).stdout.split("\0") if p]
+        else:
+            # Running in an unpacked snapshot without .git (e.g. vapula run):
+            # the snapshot is already filtered by git ls-files on the client.
+            skip_dirs = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv"}
+            skip_files = {"install.env"}
+            listed = []
+            for dirpath, dirnames, filenames in os.walk(SRC):
+                dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                rel_dir = Path(dirpath).relative_to(SRC)
+                for fname in filenames:
+                    if fname in skip_files or fname.endswith(".pyc"):
+                        continue
+                    listed.append(str(rel_dir / fname) if str(rel_dir) != "." else fname)
+        for relative in listed:
             source = SRC / relative
             if source.is_file() and not source.is_symlink():
                 (root / relative).parent.mkdir(parents=True, exist_ok=True)
