@@ -14,8 +14,10 @@ withdrawn) is deleted with its questions and images RETAIN_AFTER seconds after i
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
+import time
 from contextlib import closing
 
 MAX_ITEMS = 20
@@ -174,6 +176,40 @@ class ApprovalsMixin:
                         # Leaving the with block on an exception rolls the whole batch back.
                         raise ApprovalError(f"image {image_id} is unknown or already used")
             return "created", _batches(db, "b.id = ?", (batch_id,))[0]
+
+    def queue_owner_merge_pr(self, repo, number, url, reason, *, at=None):
+        """Queue a PR that cannot be auto-merged for the owner in the Vapula Inbox (vap-b526.4).
+
+        Idempotent per (repo, number). Returns the batch dict, or None if the Inbox rejects it.
+        """
+        ts = time.time() if at is None else at
+        digest = hashlib.sha256(f"{repo}#{int(number)}".encode("utf-8")).hexdigest()[:32]
+        session = {
+            "id": "orchestrator",
+            "instance_id": "orchestrator",
+            "principal_id": "orchestrator",
+            "repo": repo,
+        }
+        item = {
+            "title": f"Review and merge {repo}#{int(number)}?"[:MAX_TITLE],
+            "body": [
+                f"Pull request {url} is ready for owner review because {reason}.",
+                "Vapula did not merge this PR automatically.",
+            ],
+            "options": [
+                {"key": "merged", "label": "Merged on Forgejo", "rec": True},
+                {"key": "changes", "label": "Needs changes before merge", "rec": False},
+                {"key": "close", "label": "Close without merging", "rec": False},
+            ],
+            "hands": True,
+        }
+        try:
+            _, batch = self.approval_create(
+                session, [item], client_ref=f"owner-merge:{digest}", label="merge-review", at=ts,
+            )
+            return batch
+        except ApprovalError:
+            return None
 
     def approval_batch(self, batch_id):
         with closing(self._connect()) as db:

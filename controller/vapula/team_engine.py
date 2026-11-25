@@ -245,6 +245,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
                 try:
                     self.e.git.merge(repo, number, head=head)
                 except merge.MergeDenied as exc:
+                    self.store.queue_owner_merge_pr(repo, number, url, str(exc), at=self.e.clock())
                     self._review_event(job, left_id, merge.owner_notice(url, exc))
                     return True
                 except merge.AuthorityUnreadable as exc:
@@ -2065,6 +2066,7 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
         repo, number = piece["repo"], piece["pr_number"]
         url = piece["pr_url"] or f"{self.e.git.base}/{repo}/pulls/{number}"
         notice = merge.owner_notice(url, reason)
+        self.store.queue_owner_merge_pr(repo, number, url, str(reason), at=self.e.clock())
         self._review_event(job, f"owner-merge:{repo}:{number}", notice)
         self.store.set_state(job["id"], "done", notice)
         self.e._drop_wip_refs(job)

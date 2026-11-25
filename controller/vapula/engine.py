@@ -3342,6 +3342,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         self.store.add_events(thread["id"], [{"id": f"owner-merge:{repo}:{number}",
                                              "timestamp": now(), "type": "fleet.say", "text": notice}],
                               series=thread["followups"])
+        self.store.queue_owner_merge_pr(repo, number, url, str(reason), at=self.clock())
         self.store.set_state(thread["id"], "done", notice, pr_url=url)
         self._drop_wip_refs(thread)
 
