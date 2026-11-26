@@ -3478,6 +3478,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if state == "red":
             self.store.set_state(thread["id"], "stalled", f"CI failed on pull request #{number}")
         elif state == "none":
+            if head and not self._pr_has_ci(thread, pull, head):
+                self._leave_pull_to_owner(thread, pull, "repository has no CI checks configured")
+                return
             created = datetime.fromisoformat(pull["created_at"].replace("Z", "+00:00")).timestamp()
             if self.clock() - created > NO_CHECKS_SECONDS:
                 self.store.set_state(thread["id"], "stalled",
@@ -3537,6 +3540,25 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if latest["verdict"] != "approve":
             return "the goal's current head has no approving publication review"
         return ""
+
+    def _pr_has_ci(self, thread, pull, head):
+        """False when Gitea Actions is disabled or no workflow files exist on the PR's base/head."""
+        base_info = pull.get("base") if isinstance(pull.get("base"), dict) else {}
+        base_repo = base_info.get("repo") if isinstance(base_info.get("repo"), dict) else {}
+        if base_repo.get("has_actions") is False:
+            return False
+        has_workflows = getattr(self.git, "has_workflows", None)
+        if not callable(has_workflows):
+            return True
+        repo = thread["repo"]
+        refs = [head]
+        base_ref = base_info.get("ref")
+        if isinstance(base_ref, str) and base_ref and base_ref != head:
+            refs.append(base_ref)
+        try:
+            return any(has_workflows(repo, ref) is not False for ref in refs)
+        except Exception:  # noqa: BLE001 - conservative: keep waiting on transient Gitea errors
+            return True
 
     def _leave_pull_to_owner(self, thread, pull, reason):
         repo, number = thread["repo"], thread["pr_number"]
