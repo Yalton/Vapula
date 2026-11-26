@@ -59,71 +59,23 @@ model {
     }
   }
 
-  // Static import edges from api_server
-  vapula.controller_app.api_server -> vapula.fleet_scanner.beads_queue 'queries Beads queue'
+  // Primary request & dispatch flow
+  vapula.controller_app.api_server -> vapula.controller_app.job_engine 'starts and steers direct jobs'
+  vapula.controller_app.api_server -> vapula.controller_app.team_orchestrator 'starts and steers team runs'
   vapula.controller_app.api_server -> vapula.controller_app.compute_handoff 'dispatches handoffs and compute'
-  vapula.controller_app.api_server -> vapula.controller_app.controller_config 'reads config and Gitea'
-  vapula.controller_app.api_server -> vapula.broker_service.credential_broker 'manages broker grants'
-  vapula.controller_app.api_server -> vapula.fleet_scanner.fleet_maintenance 'reads upkeep status'
-  vapula.controller_app.api_server -> vapula.fleet_scanner.fleet_settings 'reads fleet settings'
-  vapula.controller_app.api_server -> vapula.controller_app.job_engine 'starts and steers jobs'
-  vapula.controller_app.api_server -> vapula.controller_app.mcp_gateway 'routes MCP requests'
-  vapula.controller_app.api_server -> vapula.fleet_scanner.scanner_daemon 'triggers scans'
-  vapula.controller_app.api_server -> vapula.controller_app.state_store 'persists jobs and threads'
-  vapula.controller_app.api_server -> vapula.controller_app.team_orchestrator 'starts and steers teams'
+  vapula.controller_app.api_server -> vapula.controller_app.mcp_gateway 'routes /mcp and /team-mcp requests'
 
-  // Static import edges from mcp_gateway
-  vapula.controller_app.mcp_gateway -> vapula.controller_app.api_server 'calls job API handlers'
-  vapula.controller_app.mcp_gateway -> vapula.controller_app.compute_handoff 'handles handoff tools'
-  vapula.controller_app.mcp_gateway -> vapula.controller_app.controller_config 'reads MCP config'
-  vapula.controller_app.mcp_gateway -> vapula.fleet_scanner.fleet_settings 'reads agent settings'
-  vapula.controller_app.mcp_gateway -> vapula.controller_app.job_engine 'submits and inspects jobs'
-  vapula.controller_app.mcp_gateway -> vapula.controller_app.state_store 'reads job and project state'
-  vapula.controller_app.mcp_gateway -> vapula.controller_app.team_orchestrator 'posts team messages'
-  vapula.controller_app.mcp_gateway -> vapula.fleet_scanner.worker_harness 'verifies worker callbacks'
-
-  // Static import edges from job_engine
-  vapula.controller_app.job_engine -> vapula.controller_app.api_server 'posts thread updates'
-  vapula.controller_app.job_engine -> vapula.fleet_scanner.beads_queue 'claims and updates beads'
-  vapula.controller_app.job_engine -> vapula.controller_app.controller_config 'reads config and Gitea'
-  vapula.controller_app.job_engine -> vapula.fleet_scanner.fleet_settings 'reads agent and install settings'
-  vapula.controller_app.job_engine -> vapula.controller_app.mcp_gateway 'registers worker MCP'
-  vapula.controller_app.job_engine -> vapula.fleet_scanner.scanner_daemon 'coordinates ticket runs'
-  vapula.controller_app.job_engine -> vapula.controller_app.state_store 'persists job state'
-  vapula.controller_app.job_engine -> vapula.controller_app.team_orchestrator 'delegates team runs'
-  vapula.controller_app.job_engine -> vapula.fleet_scanner.worker_harness 'launches isolated workers'
-
-  // Static import edges from team_orchestrator
-  vapula.controller_app.team_orchestrator -> vapula.controller_app.api_server 'broadcasts team events'
-  vapula.controller_app.team_orchestrator -> vapula.fleet_scanner.beads_queue 'manages team epic beads'
-  vapula.controller_app.team_orchestrator -> vapula.controller_app.controller_config 'reads config and Gitea'
-  vapula.controller_app.team_orchestrator -> vapula.fleet_scanner.fleet_settings 'reads team roster'
+  // Orchestration & execution boundaries
   vapula.controller_app.team_orchestrator -> vapula.controller_app.job_engine 'runs member worker jobs'
-  vapula.controller_app.team_orchestrator -> vapula.fleet_scanner.scanner_daemon 'merges and reconciles'
-  vapula.controller_app.team_orchestrator -> vapula.controller_app.state_store 'persists team state'
-  vapula.controller_app.team_orchestrator -> vapula.fleet_scanner.worker_harness 'launches team workers'
+  vapula.controller_app.job_engine -> vapula.fleet_scanner.worker_harness 'launches isolated workers'
+  vapula.controller_app.job_engine -> vapula.controller_app.state_store 'persists jobs and threads'
+  vapula.controller_app.team_orchestrator -> vapula.controller_app.state_store 'persists team and budget state'
 
-  // Static import edges from state_store
-  vapula.controller_app.state_store -> vapula.controller_app.controller_config 'reads DB path config'
-  vapula.controller_app.state_store -> vapula.controller_app.job_engine 'references job models'
-  vapula.controller_app.state_store -> vapula.controller_app.team_orchestrator 'references team models'
-  vapula.controller_app.state_store -> vapula.fleet_scanner.worker_harness 'records worker metadata'
-
-  // Static import edges from compute_handoff
-  vapula.controller_app.compute_handoff -> vapula.controller_app.api_server 'serves handoff routes'
-  vapula.controller_app.compute_handoff -> vapula.fleet_scanner.beads_queue 'tracks handoff beads'
-  vapula.controller_app.compute_handoff -> vapula.controller_app.controller_config 'reads pool and handoff config'
-  vapula.controller_app.compute_handoff -> vapula.controller_app.job_engine 'integrates handoff jobs'
-  vapula.controller_app.compute_handoff -> vapula.fleet_scanner.scanner_daemon 'coordinates claims'
-  vapula.controller_app.compute_handoff -> vapula.controller_app.state_store 'persists claims and metrics'
-  vapula.controller_app.compute_handoff -> vapula.fleet_scanner.worker_harness 'executes handoff workers'
-
-  // Static import edges from controller_config
-  vapula.controller_app.controller_config -> vapula.fleet_scanner.beads_queue 'bootstraps Beads'
-  vapula.controller_app.controller_config -> vapula.fleet_scanner.fleet_maintenance 'configures upkeep repos'
-  vapula.controller_app.controller_config -> vapula.fleet_scanner.fleet_settings 'loads install settings'
-  vapula.controller_app.controller_config -> vapula.fleet_scanner.scanner_daemon 'configures scanner'
-  vapula.controller_app.controller_config -> vapula.fleet_scanner.worker_harness 'configures worker images'
+  // MCP, Auth & Coordination boundaries
+  vapula.controller_app.mcp_gateway -> vapula.controller_app.job_engine 'submits and inspects jobs'
+  vapula.controller_app.mcp_gateway -> vapula.controller_app.compute_handoff 'handles handoff tools'
+  vapula.controller_app.api_server -> vapula.broker_service.credential_broker 'manages broker grants'
+  vapula.controller_app.api_server -> vapula.controller_app.controller_config 'loads config and Gitea client'
 
   // Runtime & outside dependencies
   vapula.controller_app.state_store -> vapula.state_db 'reads and writes SQLite' {
@@ -153,45 +105,29 @@ model {
 }
 
 views {
-  view controller_overview of vapula.controller_app {
-    title 'Controller App — Components'
-    include *
-    autoLayout TopBottom
+  view controller_dispatch of vapula.controller_app {
+    title 'Controller — Request & Dispatch Pipeline'
+    include vapula.web_ui
+    include vapula.controller_app.api_server
+    include vapula.controller_app.job_engine
+    include vapula.controller_app.team_orchestrator
+    include vapula.controller_app.compute_handoff
+    include vapula.controller_app.state_store
+    include vapula.fleet_scanner
+    include vapula.runner_service
+    autoLayout TopBottom 90 90
   }
 
-  view controller_api_server of vapula.controller_app.api_server {
-    title 'API & Web Server'
-    include *
-    autoLayout TopBottom
-  }
-
-  view controller_job_engine of vapula.controller_app.job_engine {
-    title 'Direct Job Engine'
-    include *
-    autoLayout TopBottom
-  }
-
-  view controller_team_orchestrator of vapula.controller_app.team_orchestrator {
-    title 'Team Orchestrator'
-    include *
-    autoLayout TopBottom
-  }
-
-  view controller_state_store of vapula.controller_app.state_store {
-    title 'State Store'
-    include *
-    autoLayout TopBottom
-  }
-
-  view controller_compute_handoff of vapula.controller_app.compute_handoff {
-    title 'Compute & Handoff'
-    include *
-    autoLayout TopBottom
-  }
-
-  view controller_config_view of vapula.controller_app.controller_config {
-    title 'Controller Config & Gitea'
-    include *
-    autoLayout TopBottom
+  view controller_coordination of vapula.controller_app {
+    title 'Controller — MCP, Auth & Coordination'
+    include vapula.coord_bridge
+    include vapula.opencode_plugin
+    include vapula.controller_app.api_server
+    include vapula.controller_app.mcp_gateway
+    include vapula.controller_app.compute_handoff
+    include vapula.controller_app.controller_config
+    include vapula.broker_service
+    include gitea
+    autoLayout TopBottom 90 90
   }
 }

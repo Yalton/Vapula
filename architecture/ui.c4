@@ -35,13 +35,10 @@ model {
     }
   }
 
-  // Static import edges
+  // Static component dependencies
+  vapula.web_ui.ui_shell -> vapula.web_ui.ui_openhands_components 'renders chat and workspace views'
   vapula.web_ui.ui_shell -> vapula.web_ui.ui_openhands_core 'uses OpenHands stores and types'
-  vapula.web_ui.ui_scripts -> vapula.controller_app.controller_config 'loads backend config'
-  vapula.web_ui.ui_scripts -> vapula.fleet_scanner.fleet_settings 'loads fleet settings'
-  vapula.web_ui.ui_scripts -> vapula.controller_app.job_engine 'stubs or runs job engine'
-  vapula.web_ui.ui_scripts -> vapula.controller_app.state_store 'seeds test SQLite store'
-  vapula.web_ui.ui_scripts -> vapula.fleet_scanner.worker_harness 'reads harness contract'
+  vapula.web_ui.ui_openhands_components -> vapula.web_ui.ui_openhands_core 'reads conversation state'
 
   // Runtime HTTP/SSE link to controller API
   vapula.web_ui.ui_shell -> vapula.controller_app.api_server 'calls REST API and streams SSE events' {
@@ -55,25 +52,11 @@ model {
 views {
   view web_ui_overview of vapula.web_ui {
     title 'Web UI — Components'
-    include *
-    autoLayout TopBottom
-  }
-
-  view web_ui_shell of vapula.web_ui.ui_shell {
-    title 'Vapula App Shell'
-    include *
-    autoLayout TopBottom
-  }
-
-  view web_ui_openhands_components of vapula.web_ui.ui_openhands_components {
-    title 'OpenHands UI Components'
-    include *
-    autoLayout TopBottom
-  }
-
-  view web_ui_openhands_core of vapula.web_ui.ui_openhands_core {
-    title 'OpenHands UI Core & Stores'
-    include *
-    autoLayout TopBottom
+    include vapula.web_ui.ui_shell
+    include vapula.web_ui.ui_openhands_components
+    include vapula.web_ui.ui_openhands_core
+    include vapula.web_ui.ui_scripts
+    include vapula.controller_app.api_server
+    autoLayout TopBottom 90 90
   }
 }
