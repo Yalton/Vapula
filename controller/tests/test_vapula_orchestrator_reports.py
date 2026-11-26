@@ -585,6 +585,30 @@ class OrchestratorReportLoopIntegrationTests(unittest.TestCase):
             db.execute("UPDATE threads SET updated_at = '2099-02-01T00:00:00Z' WHERE id = ?", (tid,))
         self.assertEqual(self.loop.run_once()["blocks_reported"], 1)
 
+    def test_env_blocked_faults_never_create_human_inbox_cards(self):
+        """vap-5bc4: container/infra faults (submodules, unmounted /data, ModuleNotFoundError, SSH) stay out of Inbox."""
+        env_reasons = [
+            "git submodule update --init chef attempted to clone git@gitea.example:example-owner/example-sub.git",
+            "## Blocker: `chef/` submodule (`example-owner/example-sub`) is not checked out in `/workspace`",
+            "/data/projects/example-skills does not exist because /data is not mounted in this environment",
+            "bead 1/1: verification failed: ModuleNotFoundError: No module named 'pydantic'",
+            "Host key verification failed.",
+            "env_blocked: missing runtime binary",
+        ]
+        for idx, reason in enumerate(env_reasons):
+            self.assertTrue(orchestrator_reports.is_env_blocked(reason), msg=reason)
+            self._create_handoff_direct(f"env-{idx}", f"Env fault {idx}", "stalled", reason=reason)
+        # Genuine human product/design question must STILL create a human Inbox card.
+        human_reason = "Should the export button default to CSV or JSON for operator downloads?"
+        self.assertFalse(orchestrator_reports.is_env_blocked(human_reason))
+        self._create_handoff_direct("human-1", "Choose export format", "stalled", reason=human_reason)
+
+        res = self.loop.run_once()
+        self.assertEqual(res["blocks_reported"], 1)
+        open_batches = self.store.approvals_for_owner()["open"]
+        self.assertEqual(len(open_batches), 1)
+        self.assertIn("Choose export format", open_batches[0]["items"][0]["title"])
+
 
 if __name__ == "__main__":
     unittest.main()
