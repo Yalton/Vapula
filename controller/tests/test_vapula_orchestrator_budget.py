@@ -211,33 +211,44 @@ class OrchestratorBudgetTests(unittest.TestCase):
         self.assertEqual((s3.baseline_pct, s3.burned_pct, s3.remaining_pct), (0.0, 7.5, 0.0))
 
     def test_umbrella_frontier_routes_to_provider_with_slice_room_and_pauses_when_all_full(self):
-        """vap-9tdg: umbrella Frontier/Nova routes around an exhausted provider, pauses when all full."""
-        windows = {"claude": 30.0, "codex": 30.0, "antigravity": 0.0}
+        """vap-9tdg + vap-5x9m: umbrella Frontier/Nova picks highest headroom across claude/codex/antigravity and respects 7.5%/day slice."""
+        windows = {
+            "claude": {"seven_day": 30.0},
+            "codex": {"seven_day": 30.0},
+            "antigravity": {"quota": 20.0},
+        }
 
         def fake_status():
-            return {p: {"state": "ok", "window": {"seven_day": v}} for p, v in windows.items()}
+            return {p: {"state": "ok", "window": dict(w)} for p, w in windows.items()}
 
         cfg = dataclasses.replace(self._cfg(20), orchestrator=OrchestratorConfig(
             daily_cap=20, timezone="America/Chicago", max_daily_weekly_pct=7.5))
         budget = orchestrator_budget.OrchestratorBudget(
             self.store, cfg, clock=lambda: self.now[0], status=fake_status,
         )
-        # Snapshot both baselines at 30%.
-        budget.status()
-        # Claude burns 8% (>= 7.5%), Codex burns only 2% -> umbrella routes to Codex.
-        windows["claude"] = 38.0
-        windows["codex"] = 32.0
+        # Snapshot baselines across all three providers (including antigravity quota).
+        st = budget.status()
+        self.assertEqual(st["providers"]["antigravity"]["baseline_pct"], 20.0)
+        self.assertEqual(st["providers"]["antigravity"]["headroom_pct"], 80.0)
+        # Antigravity has the most headroom (80%) -> umbrella picks antigravity first.
+        d0 = budget.check_and_reserve("w0", attempt="a1", provider="frontier")
+        self.assertTrue(d0.allowed)
+        self.assertEqual(d0.provider, "antigravity")
+        # Antigravity burns 8% (>= 7.5%) and Claude burns 8% (>= 7.5%), Codex burns 2% -> routes to Codex.
+        windows["antigravity"]["quota"] = 28.0
+        windows["claude"]["seven_day"] = 38.0
+        windows["codex"]["seven_day"] = 32.0
         d1 = budget.check_and_reserve("w1", attempt="a1", provider="frontier")
         self.assertTrue(d1.allowed)
         self.assertEqual(d1.provider, "codex")
-        # Codex also hits 7.5% -> umbrella refuses until tomorrow.
-        windows["codex"] = 37.5
+        # Codex also hits 7.5% -> all three frontier providers exhausted, umbrella refuses until tomorrow.
+        windows["codex"]["seven_day"] = 37.5
         d2 = budget.check_and_reserve("w2", attempt="a1", provider="nova")
         self.assertFalse(d2.allowed)
         self.assertIn("all frontier providers reached", d2.reason)
 
     def test_orchestrator_budget_api_endpoint_exposes_daily_slice_status(self):
-        """vap-9tdg: GET /api/v1/orchestrator/budget exposes daily slice burn & remaining % per provider."""
+        """vap-9tdg + vap-5x9m: GET /api/v1/orchestrator/budget exposes daily slice burn, headroom & remaining % for all 3 providers."""
         import hashlib
         from unittest.mock import MagicMock
         from vapula import capacity, server
@@ -252,10 +263,13 @@ class OrchestratorBudgetTests(unittest.TestCase):
             api_clients=(client,),
             orchestrator=OrchestratorConfig(daily_cap=15, timezone="America/Chicago", max_daily_weekly_pct=7.5),
         )
-        windows = {"claude": 25.0, "codex": 10.0, "antigravity": 5.0}
+        windows = {"claude": 25.0, "codex": 10.0, "antigravity": 52.5}
         cap = capacity.Capacity(
-            status=lambda: {p: {"state": "ok", "window": {"seven_day": v, "five_hour": v}}
-                            for p, v in windows.items()},
+            status=lambda: {
+                "claude": {"state": "ok", "window": {"seven_day": windows["claude"], "five_hour": windows["claude"]}},
+                "codex": {"state": "ok", "window": {"seven_day": windows["codex"]}},
+                "antigravity": {"state": "ok", "window": {"quota": windows["antigravity"], "resets_at": {"quota": 1796233930.0}}},
+            },
             ttl=0.0,
         )
         eng = MagicMock()
@@ -269,11 +283,17 @@ class OrchestratorBudgetTests(unittest.TestCase):
         self.assertEqual(body["daily_cap"], 15)
         self.assertEqual(body["max_daily_weekly_pct"], 7.5)
         self.assertEqual(body["providers"]["claude"]["baseline_pct"], 25.0)
+        self.assertEqual(body["providers"]["claude"]["headroom_pct"], 75.0)
         self.assertEqual(body["providers"]["claude"]["burned_pct"], 0.0)
         self.assertEqual(body["providers"]["claude"]["remaining_pct"], 7.5)
         self.assertTrue(body["providers"]["claude"]["available"])
+        self.assertTrue(body["providers"]["antigravity"]["measured"])
+        self.assertEqual(body["providers"]["antigravity"]["baseline_pct"], 52.5)
+        self.assertEqual(body["providers"]["antigravity"]["headroom_pct"], 47.5)
+        self.assertEqual(body["providers"]["antigravity"]["remaining_pct"], 7.5)
 
         windows["claude"] = 29.5
+        windows["antigravity"] = 56.0
         status_code, _, raw = app.handle(
             "GET", "/api/v1/orchestrator/budget", {"Authorization": f"Bearer {token}"}, b"",
         )
@@ -281,6 +301,8 @@ class OrchestratorBudgetTests(unittest.TestCase):
         body2 = json.loads(raw)
         self.assertEqual(body2["providers"]["claude"]["burned_pct"], 4.5)
         self.assertEqual(body2["providers"]["claude"]["remaining_pct"], 3.0)
+        self.assertEqual(body2["providers"]["antigravity"]["burned_pct"], 3.5)
+        self.assertEqual(body2["providers"]["antigravity"]["remaining_pct"], 4.0)
 
 
 if __name__ == "__main__":

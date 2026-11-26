@@ -986,10 +986,19 @@ class AntigravityEngineTests(unittest.TestCase):
         self.assertEqual((choice["model_field"], choice["label"]), ("model", "Antigravity · antigravity"))
         self.assertEqual(options["default_models"]["antigravity"], fleet_settings.DEFAULT_ANTIGRAVITY_MODEL)
 
-    def test_an_auto_engine_never_resolves_to_antigravity(self):
+    def test_an_auto_engine_resolves_to_antigravity_with_default_or_configured_model(self):
         settings = fleet_settings.validate(self.raw())
-        with self.assertRaises(ValueError):
-            settings.engine_for(settings.agent("frontier"), "antigravity")
+        self.assertEqual(
+            settings.engine_for(settings.agent("frontier"), "antigravity"),
+            fleet_settings.ResolvedEngine("antigravity", "antigravity", fleet_settings.default_models()["antigravity"]),
+        )
+        custom = self.raw()
+        custom["agents"][3]["engine"]["models"]["antigravity"] = "gemini-3.8-flash-medium"
+        settings_custom = fleet_settings.validate(custom)
+        self.assertEqual(
+            settings_custom.engine_for(settings_custom.agent("frontier"), "antigravity"),
+            fleet_settings.ResolvedEngine("antigravity", "antigravity", "gemini-3.8-flash-medium"),
+        )
 
 
     def test_an_antigravity_agent_takes_any_team_role(self):

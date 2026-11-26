@@ -32,7 +32,8 @@ LOCAL_PROVIDERS = usage.LOCAL_TIERS
 # A new engine type is added here (and taught to fleet/launch.py), nowhere else.
 ENGINES = {("opencode", "local"): "model", ("opencode", "codex"): "model", ("claude-code", "claude"): "model",
            ("antigravity", "antigravity"): "model", ("auto", "frontier"): "models"}
-AUTO_PROVIDERS = ("claude", "codex")
+AUTO_PROVIDERS = ("claude", "codex", "antigravity")
+AUTO_RUNTIMES = {"claude": "claude-code", "codex": "opencode", "antigravity": "antigravity"}
 RUNTIME_LABELS = {"opencode": "OpenCode", "claude-code": "Claude Code", "antigravity": "Antigravity", "auto": "Auto"}
 MODEL_LIMIT = 200
 NAME_LIMIT = 40
@@ -136,7 +137,7 @@ class Engine:
             return (label(provider, model) if label else None) or model
         if self.runtime == "auto":
             models = dict(self.models)
-            model = " / ".join(shown(name, models[name]) for name in AUTO_PROVIDERS)
+            model = " / ".join(shown(name, models[name]) for name in AUTO_PROVIDERS if name in models)
             if self.fallback_model:
                 model += f" / local {shown('local', self.fallback_model)}"
         else:
@@ -281,9 +282,10 @@ class Settings:
             if provider == "local" and engine.fallback_model:
                 return ResolvedEngine("opencode", "local", engine.fallback_model, self.fleet.local_endpoint)
             if provider not in AUTO_PROVIDERS:
-                raise ValueError(f"{agent.id}: an auto engine needs claude or codex, not {provider!r}")
-            runtime = "claude-code" if provider == "claude" else "opencode"
-            return ResolvedEngine(runtime, provider, engine.model_for(provider))
+                raise ValueError(f"{agent.id}: an auto engine needs claude, codex or antigravity, not {provider!r}")
+            runtime = AUTO_RUNTIMES[provider]
+            model = engine.model_for(provider) or default_models()[provider]
+            return ResolvedEngine(runtime, provider, model)
         if provider not in (None, engine.provider):
             raise ValueError(f"{agent.id} runs {engine.provider}, not {provider}")
         endpoint = self.fleet.endpoint(engine.provider)
@@ -333,14 +335,17 @@ def _engine(raw, field):
     _object(raw, {"runtime", "provider", kind} | ({"fallback_model"} if kind == "models" and "fallback_model" in raw else set()), field)
     if kind == "model":
         return Engine(runtime, provider, _text(raw["model"], f"{field}.model", MODEL_LIMIT, "model"))
-    models = _object(raw["models"], set(AUTO_PROVIDERS), f"{field}.models")
+    models = _object(raw["models"], {"claude", "codex"}, f"{field}.models", optional={"antigravity"})
     fallback = raw.get("fallback_model", "")
     if fallback:
         fallback = _text(fallback, f"{field}.fallback_model", MODEL_LIMIT, "fallback model")
     elif fallback != "":
         raise SettingsError("fallback model must be a string", f"{field}.fallback_model")
-    return Engine(runtime, provider, "", tuple(
-        (name, _text(models[name], f"{field}.models.{name}", MODEL_LIMIT, "model")) for name in AUTO_PROVIDERS), fallback)
+    resolved_models = []
+    for name in AUTO_PROVIDERS:
+        if name in models:
+            resolved_models.append((name, _text(models[name], f"{field}.models.{name}", MODEL_LIMIT, "model")))
+    return Engine(runtime, provider, "", tuple(resolved_models), fallback)
 
 
 def _labelers(value, field):

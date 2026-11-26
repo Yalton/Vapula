@@ -102,11 +102,11 @@ class AntigravityScannerTests(unittest.TestCase):
             self.assertIsNone(scan.launch_tier(self.bead, "frontier", {**self.FREE, "antigravity": None}))
         self.assertEqual(scan.usage_wait_providers(self.bead), ("antigravity",))
 
-    def test_auto_never_picks_antigravity(self):
+    def test_auto_picks_antigravity_when_other_frontiers_are_full(self):
         full = {"claude": {"five_hour": 99.0, "seven_day": 99.0}, "codex": {"seven_day": 99.0},
                 "antigravity": {"quota": 0.0}}
-        self.assertIsNone(scan.launch_tier({"id": "b", "labels": ["tier:frontier"]}, "frontier", full))
-        self.assertEqual(scan.usage_wait_providers({"id": "b", "labels": []}), ("claude", "codex"))
+        self.assertEqual(scan.launch_tier({"id": "b", "labels": ["tier:frontier"]}, "frontier", full), "antigravity")
+        self.assertEqual(scan.usage_wait_providers({"id": "b", "labels": []}), ("claude", "codex", "antigravity"))
         self.assertEqual(scan.ticket_provider("antigravity"), "frontier")
         self.assertEqual(scan.current_tier({"labels": ["tier:antigravity"]}), "frontier")
 

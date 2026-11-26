@@ -61,6 +61,7 @@ class ProviderSliceStatus:
     reason: str = ""
 
     def as_dict(self) -> dict:
+        headroom = round(max(0.0, 100.0 - self.current_pct), 4) if self.current_pct is not None else None
         return {
             "provider": self.provider,
             "day": self.day,
@@ -68,6 +69,7 @@ class ProviderSliceStatus:
             "available": self.available,
             "baseline_pct": self.baseline_pct,
             "current_pct": self.current_pct,
+            "headroom_pct": headroom,
             "burned_pct": self.burned_pct,
             "remaining_pct": self.remaining_pct,
             "limit_pct": self.limit_pct,
@@ -127,7 +129,7 @@ class OrchestratorBudget:
         return datetime.fromtimestamp(ts, tz=self.tz).strftime("%Y-%m-%d")
 
     def _read_provider_window(self, provider: str) -> tuple[float | None, float | None, str]:
-        """Return (seven_day_pct, reset_at_epoch, error) for *provider*."""
+        """Return (primary_pct, reset_at_epoch, error) for *provider* (seven_day or quota)."""
         window = None
         if self.capacity is not None:
             used, error = self.capacity._usage()
@@ -144,11 +146,19 @@ class OrchestratorBudget:
         else:
             return None, None, ""
         if not isinstance(window, dict):
-            return None, None, f"{provider} 7-day usage window unavailable"
-        pct = _finite_pct(window.get("seven_day"))
-        if pct is None:
-            return None, None, f"{provider} 7-day usage percentage missing"
-        reset = _reset_epoch(window.get("seven_day_resets_at"))
+            return None, None, f"{provider} usage window unavailable"
+        preferred = usage.PRIMARY_WINDOW.get(provider, "seven_day")
+        window_key = None
+        pct = None
+        for key in (preferred, "seven_day", "quota"):
+            pct = _finite_pct(window.get(key))
+            if pct is not None:
+                window_key = key
+                break
+        if pct is None or window_key is None:
+            return None, None, f"{provider} usage percentage missing"
+        resets_map = window.get("resets_at") if isinstance(window.get("resets_at"), dict) else {}
+        reset = _reset_epoch(resets_map.get(window_key) or window.get(f"{window_key}_resets_at"))
         return pct, reset, ""
 
     def provider_slice(self, provider: str, *, at: float | None = None) -> ProviderSliceStatus:
@@ -246,11 +256,12 @@ class OrchestratorBudget:
                 f"all frontier providers reached the {limit:.1f}% daily weekly-window slice for {day}; "
                 "work waits until the next day"
             )
-        # Prefer measured providers with the most remaining daily slice, then lowest current 7d usage.
+        # Prefer measured providers with the highest available remaining headroom (lowest current usage),
+        # then most remaining daily slice, then stable alphabetical provider name.
         eligible.sort(key=lambda s: (
             not s.measured,
-            -(s.remaining_pct if s.remaining_pct is not None else -1.0),
             s.current_pct if s.current_pct is not None else 101.0,
+            -(s.remaining_pct if s.remaining_pct is not None else -1.0),
             s.provider,
         ))
         return eligible[0].provider, ""

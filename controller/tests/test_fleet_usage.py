@@ -92,11 +92,11 @@ class FinalLimitHitTests(unittest.TestCase):
 
 
 class AntigravityUsageTests(unittest.TestCase):
-    """Antigravity (agy) is usage-gated on its worst quota bucket, never picked by Auto (vap-ysdr)."""
+    """Antigravity (agy) is usage-gated on its worst quota bucket and included in Auto (vap-5x9m)."""
 
-    def test_antigravity_is_gated_but_not_metered_or_auto(self):
+    def test_antigravity_is_gated_and_in_auto_but_not_metered(self):
         self.assertEqual(usage.PROVIDERS, ("claude", "codex", "antigravity"))
-        self.assertEqual(usage.AUTO_PROVIDERS, ("claude", "codex"))
+        self.assertEqual(usage.AUTO_PROVIDERS, ("claude", "codex", "antigravity"))
         self.assertEqual(usage.METERED, ("claude", "codex"))
 
     def test_its_quota_window_gates_it(self):
@@ -109,11 +109,20 @@ class AntigravityUsageTests(unittest.TestCase):
         self.assertTrue(usage.measured({"quota": 5.0}, "antigravity"))
         self.assertFalse(usage.measured({"quota": float("nan")}, "antigravity"))
 
-    def test_auto_never_picks_antigravity(self):
+    def test_auto_picks_highest_headroom_across_claude_codex_and_antigravity(self):
         used = {"claude": None, "codex": None, "antigravity": {"quota": 0.0}}
-        self.assertIsNone(usage.choose_provider(used))
-        self.assertIsNone(usage.choose_provider(used, allowed=usage.PROVIDERS))
-        self.assertEqual(usage.unavailable_tiers(used), ["tier:frontier"])
+        self.assertEqual(usage.choose_provider(used), "antigravity")
+        self.assertEqual(usage.unavailable_tiers(used), [])
+        # Antigravity wins when its quota headroom beats Claude/Codex 7-day headroom.
+        mixed = {"claude": window(10, 40), "codex": window(0, 30), "antigravity": {"quota": 15.0}}
+        self.assertEqual(usage.choose_provider(mixed), "antigravity")
+        # Codex wins when its 7-day headroom beats Antigravity quota headroom.
+        mixed_codex = {"claude": window(10, 40), "codex": window(0, 10), "antigravity": {"quota": 25.0}}
+        self.assertEqual(usage.choose_provider(mixed_codex), "codex")
+        # All three over gate -> frontier unavailable.
+        all_full = {"claude": window(0, 75), "codex": window(0, 80), "antigravity": {"quota": 70.0}}
+        self.assertIsNone(usage.choose_provider(all_full))
+        self.assertEqual(usage.unavailable_tiers(all_full), ["tier:frontier"])
 
     def test_it_clears_when_its_quota_resets(self):
         window = {"quota": 100.0, "resets_at": {"quota": 500.0}}
