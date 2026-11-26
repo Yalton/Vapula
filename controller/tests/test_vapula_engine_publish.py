@@ -398,6 +398,50 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(thread["state"], "running")
         self.assertIn("cannot prove stopped", thread["reason"])
 
+    def test_direct_opencode_attempt_past_wall_clock_limit_times_out_and_stops(self):
+        from datetime import datetime
+        from unittest.mock import MagicMock
+
+        self.store.update_attempt(self.aid, runtime="opencode")
+        created_ts = datetime.fromisoformat(self.store.attempt(self.aid)["created_at"]).timestamp()
+        runtime = MagicMock()
+        runtime.status.return_value = None
+        self.eng.opencode_runtime = runtime
+        self.eng.clock = lambda: created_ts + engine.DIRECT_OPENCODE_MAX_SECONDS + 5
+        with patch("fleet.isolation.reclaim_candidate"):
+            self.eng.step(self.store.thread(self.tid))
+        runtime.stop.assert_called_once()
+        att = self.store.attempt(self.aid)
+        self.assertEqual(att["status"], "TIMED_OUT")
+        self.assertIn("wall-clock limit", att["detail"])
+        thread = self.store.thread(self.tid)
+        self.assertNotEqual(thread["state"], "running")
+        self.assertIn("TIMED_OUT", thread["reason"])
+
+    def test_direct_opencode_attempt_within_wall_clock_limit_keeps_running(self):
+        from datetime import datetime
+        from unittest.mock import MagicMock
+
+        self.store.update_attempt(self.aid, runtime="opencode")
+        created_ts = datetime.fromisoformat(self.store.attempt(self.aid)["created_at"]).timestamp()
+        runtime = MagicMock()
+        runtime.status.return_value = None
+        self.eng.opencode_runtime = runtime
+        self.eng.clock = lambda: created_ts + engine.DIRECT_OPENCODE_MAX_SECONDS - 60
+        self.eng.step(self.store.thread(self.tid))
+        runtime.stop.assert_not_called()
+        self.assertEqual(self.store.thread(self.tid)["state"], "running")
+
+    def test_direct_opencode_attempt_without_runtime_fails_and_stops_container(self):
+        self.store.update_attempt(self.aid, runtime="opencode")
+        self.eng.opencode_runtime = None
+        with patch("fleet.isolation.reclaim_candidate"), \
+             patch("fleet.launch.stop_and_revoke") as stop:
+            self.eng.step(self.store.thread(self.tid))
+        stop.assert_called_once_with("fleet-direct-a")
+        self.assertEqual(self.store.attempt(self.aid)["status"], "ERROR")
+        self.assertNotEqual(self.store.thread(self.tid)["state"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()

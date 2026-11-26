@@ -76,6 +76,13 @@ GIT_NETWORK_SIGNS = ("Could not resolve host", "Failed to connect", "Connection 
 ATTEMPT_RUNTIMES = {isolation.LEGACY: "openhands", isolation.OPENCODE: "opencode-worker",
                     isolation.CLAUDE_CODE: "claude-code", isolation.ANTIGRAVITY: "antigravity"}
 WORKER_RUNTIMES = {name: runtime for runtime, name in ATTEMPT_RUNTIMES.items()}
+# Wall-clock cap for direct in-process OpenCode attempts (vap-vorr): matches fleet/opencode_worker
+# and fleet/claude_worker so a stuck polling loop never wedges the local slot indefinitely.
+# Team builders are governed by team_engine.py's per-role limits instead.
+DIRECT_OPENCODE_MAX_SECONDS = int(
+    os.environ.get("VAPULA_DIRECT_OPENCODE_MAX_SECONDS",
+                   os.environ.get("FLEET_OPENCODE_MAX_SECONDS", "3600"))
+)
 NO_CHANGE = "the agent finished with no change"
 # What a finished worker's checkout gave: the verified candidate, what consume() read, and why it was refused.
 # pending: the project's verification is still running off the engine thread; step again later.
@@ -1401,7 +1408,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             print(f"vapula: could not save transcript for {container}: {self._clean(exc)}", file=sys.stderr)
 
     def _stop_attempt(self, attempt):
-        if attempt["runtime"] == "opencode":
+        if attempt["runtime"] == "opencode" and self.opencode_runtime is not None:
             self.opencode_runtime.stop(attempt)
         else:
             self._save_worker_transcript(attempt["container"], work=attempt.get("thread_id", ""), attempt=attempt)
@@ -1904,8 +1911,23 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if attempt["finished_at"] is None and attempt["status"] in {"FINISHED", "ERROR", "TIMED_OUT"}:
             return attempt["status"]  # Cleanup failed after the terminal result was observed.
         if attempt["runtime"] == "opencode":
+            if self.opencode_runtime is None:
+                return "ERROR"
             return self.opencode_runtime.status(attempt)
         return self._worker_outcome(self.worker(attempt))
+
+    def _direct_opencode_timed_out(self, attempt) -> bool:
+        """Whether a direct in-process OpenCode attempt has exceeded its wall-clock cap."""
+        if attempt.get("runtime") != "opencode" or DIRECT_OPENCODE_MAX_SECONDS <= 0:
+            return False
+        created = attempt.get("created_at")
+        if not created:
+            return False
+        try:
+            started = datetime.fromisoformat(created).timestamp()
+        except ValueError:
+            return False
+        return self.clock() - started >= DIRECT_OPENCODE_MAX_SECONDS
 
     def continuation_interrupted(self, attempt):
         return (bool(attempt["continuation_of"]) and attempt["provider"] == "local"
@@ -2300,12 +2322,20 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                  "local continuation interrupted by restart; resuming saved workspace")
             return
         status = self.worker_status(attempt)
+        if not status and self._direct_opencode_timed_out(attempt):
+            if not attempt.get("detail"):
+                self.store.update_attempt(
+                    attempt["id"],
+                    detail=f"direct worker exceeded wall-clock limit ({DIRECT_OPENCODE_MAX_SECONDS}s)",
+                )
+                attempt = self.store.attempt(attempt["id"])
+            status = "TIMED_OUT"
         if not status:
             # Still working: steer it now. A terminal worker never gets a message
             # (it would be lost); it stays pending and becomes a follow-up.
             self._deliver_pending(thread, attempt)
             return
-        if attempt["runtime"] == "opencode" and not self._deliver_pending(thread, attempt):
+        if status != "TIMED_OUT" and attempt["runtime"] == "opencode" and not self._deliver_pending(thread, attempt):
             return  # An accepted turn still needs its durable delivery mark.
         if (status == "FINISHED" and attempt["runtime"] == "claude-code" and attempt["status"] != "FINISHED"
                 and self._resume_claude(thread, attempt)):
