@@ -247,20 +247,25 @@ class ComputeConfig:
 
 DEFAULT_ORCHESTRATOR_DAILY_CAP = 20
 DEFAULT_ORCHESTRATOR_DIGEST_INTERVAL = 3600
+DEFAULT_ORCHESTRATOR_MAX_DAILY_WEEKLY_PCT = 7.5
 
 
 @dataclass(frozen=True)
 class OrchestratorConfig:
-    """Owner-set orchestrator daily brake and reporting cadence (vap-b526.3, vap-hca3).
+    """Owner-set orchestrator daily brake and reporting cadence (vap-b526.3, vap-hca3, vap-9tdg).
 
     daily_cap caps combined orchestrator-initiated frontier job starts and live-session
-    re-prompts per day in timezone (default 20, America/Chicago). When reached, work
-    waits until the next day (no Inbox ask). digest_interval_seconds controls how often
-    buffered finished work is flushed into a short Inbox digest (default 3600 s).
+    re-prompts per day in timezone (default 20, America/Chicago) as a hard safety ceiling.
+    max_daily_weekly_pct caps unattended orchestrator frontier spend per provider at a
+    percentage of that provider's 7-day weekly usage window per day (default 7.5%, e.g. 5-10%).
+    When reached, work routes to another frontier provider with room or waits until the next
+    day (no Inbox ask). digest_interval_seconds controls how often buffered finished work is
+    flushed into a short Inbox digest (default 3600 s).
     """
     daily_cap: int = DEFAULT_ORCHESTRATOR_DAILY_CAP
     timezone: str = "America/Chicago"
     digest_interval_seconds: int = DEFAULT_ORCHESTRATOR_DIGEST_INTERVAL
+    max_daily_weekly_pct: float = DEFAULT_ORCHESTRATOR_MAX_DAILY_WEEKLY_PCT
 
 
 @dataclass(frozen=True)
@@ -599,7 +604,7 @@ def _orchestrator(raw) -> OrchestratorConfig:
         return OrchestratorConfig()
     if not isinstance(raw, dict):
         raise ConfigError("orchestrator must be an object")
-    unknown = set(raw) - {"daily_cap", "timezone", "digest_interval_seconds"}
+    unknown = set(raw) - {"daily_cap", "timezone", "digest_interval_seconds", "max_daily_weekly_pct"}
     if unknown:
         raise ConfigError(f"orchestrator: unknown key(s): {', '.join(sorted(unknown))}")
     cap = raw.get("daily_cap", DEFAULT_ORCHESTRATOR_DAILY_CAP)
@@ -615,7 +620,16 @@ def _orchestrator(raw) -> OrchestratorConfig:
     digest_interval = raw.get("digest_interval_seconds", DEFAULT_ORCHESTRATOR_DIGEST_INTERVAL)
     if isinstance(digest_interval, bool) or not isinstance(digest_interval, int) or digest_interval < 1:
         raise ConfigError("orchestrator.digest_interval_seconds must be a positive integer")
-    return OrchestratorConfig(daily_cap=cap, timezone=tz.strip(), digest_interval_seconds=digest_interval)
+    max_pct = raw.get("max_daily_weekly_pct", DEFAULT_ORCHESTRATOR_MAX_DAILY_WEEKLY_PCT)
+    if (isinstance(max_pct, bool) or not isinstance(max_pct, (int, float))
+            or not (0 < float(max_pct) <= 100.0)):
+        raise ConfigError("orchestrator.max_daily_weekly_pct must be a number in (0, 100]")
+    return OrchestratorConfig(
+        daily_cap=cap,
+        timezone=tz.strip(),
+        digest_interval_seconds=digest_interval,
+        max_daily_weekly_pct=float(max_pct),
+    )
 
 
 def origin(url):

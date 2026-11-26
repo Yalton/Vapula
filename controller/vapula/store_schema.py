@@ -303,6 +303,14 @@ CREATE TABLE IF NOT EXISTS orchestrator_session_usage (
   reason TEXT NOT NULL DEFAULT '',
   unavailable_until REAL NOT NULL,
   marked_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS orchestrator_provider_baselines (
+  day TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  baseline_pct REAL NOT NULL,
+  reset_at REAL,
+  last_pct REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (day, provider));
 -- Orchestrator finished-work digest buffer and active block tracking (vap-b526.5, vap-hca3).
 CREATE TABLE IF NOT EXISTS orchestrator_finished_buffer (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

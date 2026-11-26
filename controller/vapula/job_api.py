@@ -5,7 +5,7 @@ import re
 
 from fleet import project
 from vapula import agents as agent_rules
-from vapula import approvals, compute, jobs, orchestrator_handoff, track_record
+from vapula import approvals, compute, jobs, orchestrator_budget, orchestrator_handoff, track_record
 from vapula.gitea import GiteaError
 from vapula.store import JobLimit
 from vapula.http_errors import BadInput
@@ -51,6 +51,7 @@ class JobApiRoutes(compute.ComputeRoutes):
             ("GET", r"/api/v1/track-record/pulls", self._track_record_pulls),
             ("POST", r"/api/v1/track-record/pulls", self._track_record_report),
             ("POST", r"/api/v1/owner-merge", self._owner_merge_queue),
+            ("GET", r"/api/v1/orchestrator/budget", self._orchestrator_budget_status),
         ]
         # /api/v1/compute/...: POST runs, GET runs, GET runs/{id}, POST runs/{id}/stop, GET pool
         # (clients with may_run_compute); POST hosts/register, hosts/heartbeat, runs/{id}/result
@@ -308,6 +309,15 @@ class JobApiRoutes(compute.ComputeRoutes):
     def _track_record(self, client, payload=None, query=None):
         """Counts and rates per risk level, tier and model; read-only, for any client."""
         return self._json(200, self.store.track_record())
+
+    def _orchestrator_budget_status(self, client, payload=None, query=None):
+        """Current orchestrator daily cap and per-provider 7-day weekly slice status (vap-9tdg)."""
+        budget = getattr(self, "orchestrator_budget", None)
+        if budget is None:
+            budget = orchestrator_budget.OrchestratorBudget(
+                self.store, self.cfg, capacity=getattr(self.engine, "capacity", None),
+            )
+        return self._json(200, budget.status())
 
     def _track_record_pulls(self, client, payload=None, query=None):
         """?repo=: the numbers already settled and the open ones Vapula noted, with their pushed commit.
