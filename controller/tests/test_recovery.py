@@ -1081,5 +1081,92 @@ class VerifyTimeoutTests(unittest.TestCase):
         self.assertEqual((result.passed, result.timed_out), (False, True))
 
 
+class SubmodulePrepareTests(unittest.TestCase):
+    """vap-wdxo: initialize same-host git submodules on host checkout without leaking credentials."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.root = Path(self.tempdir.name)
+
+    def _run_git(self, cwd: Path, *args: str, env=None):
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            check=True, capture_output=True, text=True, env=env,
+        )
+
+    def test_same_host_matching_and_ephemeral_env(self):
+        origin = "https://gitea.example/example-owner/example-app.git"
+        self.assertTrue(recovery._submodule_same_host("git@gitea.example:example-owner/example-sub.git", origin))
+        self.assertTrue(recovery._submodule_same_host("ssh://git@gitea.example/slop/auto-clipper.git", origin))
+        self.assertTrue(recovery._submodule_same_host("https://gitea.example/slop/slop-infra.git", origin))
+        self.assertTrue(recovery._submodule_same_host("../slop-chef.git", origin))
+        self.assertFalse(recovery._submodule_same_host("git@github.com:other/repo.git", origin))
+        self.assertFalse(recovery._submodule_same_host("https://github.com/other/repo.git", origin))
+
+        env = recovery._submodule_env("secret-tok-123", origin)
+        pairs = {
+            env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"]
+            for i in range(int(env["GIT_CONFIG_COUNT"]))
+        }
+        self.assertIn("http.https://gitea.example/.extraheader", pairs)
+        self.assertEqual(pairs["url.https://gitea.example/.insteadOf"], "ssh://git@gitea.example/")
+        values = [env[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))]
+        self.assertIn("git@gitea.example:", values)
+        self.assertIn("ssh://git@gitea.example/", values)
+
+    def test_prepare_initializes_submodules_and_persists_zero_credentials(self):
+        # Create bare submodule repo with one committed file.
+        sub_bare = self.root / "slop-chef.git"
+        sub_bare.mkdir()
+        self._run_git(sub_bare, "init", "--bare", "-b", "main")
+        sub_work = self.root / "sub_work"
+        sub_work.mkdir()
+        self._run_git(sub_work, "init", "-b", "main")
+        self._run_git(sub_work, "config", "user.email", "t@example.com")
+        self._run_git(sub_work, "config", "user.name", "Test")
+        (sub_work / "chef.py").write_text("print('ready')\n")
+        self._run_git(sub_work, "add", "chef.py")
+        self._run_git(sub_work, "commit", "-m", "init submodule")
+        self._run_git(sub_work, "remote", "add", "origin", str(sub_bare))
+        self._run_git(sub_work, "push", "origin", "main")
+
+        # Create bare superrepo referencing the submodule.
+        super_bare = self.root / "SlopSuite.git"
+        super_bare.mkdir()
+        self._run_git(super_bare, "init", "--bare", "-b", "main")
+        super_work = self.root / "super_work"
+        super_work.mkdir()
+        self._run_git(super_work, "init", "-b", "main")
+        self._run_git(super_work, "config", "user.email", "t@example.com")
+        self._run_git(super_work, "config", "user.name", "Test")
+        (super_work / "README.md").write_text("# SlopSuite\n")
+        self._run_git(super_work, "add", "README.md")
+        self._run_git(super_work, "commit", "-m", "init superrepo")
+        self._run_git(super_work, "-c", "protocol.file.allow=always",
+                      "submodule", "add", str(sub_bare), "chef")
+        self._run_git(super_work, "commit", "-m", "add chef submodule")
+        self._run_git(super_work, "remote", "add", "origin", str(super_bare))
+        self._run_git(super_work, "push", "origin", "main")
+
+        # Prepare workspace via recovery.prepare() and verify submodule populated + zero credentials on disk.
+        token = "super-secret-gitea-token-xyz"
+        ws, _ = recovery.prepare(
+            self.root / "workspace", str(super_bare), "direct/test-1",
+            token=token, source="main",
+        )
+        self.assertTrue((ws / "chef" / "chef.py").is_file())
+        self.assertEqual((ws / "chef" / "chef.py").read_text(), "print('ready')\n")
+
+        # Verify ZERO credentials or extraheader persisted in .git/config or .git/modules/**/config.
+        configs = [ws / ".git" / "config", *(ws / ".git" / "modules").rglob("config")]
+        self.assertGreaterEqual(len(configs), 2)
+        for cfg in configs:
+            text = cfg.read_text()
+            self.assertNotIn(token, text, f"token leaked into {cfg}")
+            self.assertNotIn("extraheader", text.lower(), f"extraheader leaked into {cfg}")
+            self.assertNotIn("x-access-token", text.lower(), f"x-access-token leaked into {cfg}")
+
+
 if __name__ == "__main__":
     unittest.main()
