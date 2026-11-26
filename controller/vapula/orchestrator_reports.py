@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 import sys
 import time
@@ -43,6 +44,45 @@ CAP_LOG_INTERVAL = 300.0
 # Raw thread states that represent genuine owner-facing blockers.
 # usage-wait is deliberately excluded: daily brake / usage-gate waits never ask the Inbox (vap-b526.3).
 BLOCKED_STATES = frozenset({"stalled", "needs-you", "failed"})
+
+# Patterns matching container/infrastructure environment faults (vap-5bc4).
+# These are classified as env_blocked and must NEVER create human Inbox cards.
+ENV_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("env_blocked", re.compile(r"^\s*env_blocked\b", re.IGNORECASE)),
+    ("uninitialized git submodule", re.compile(
+        r"(?:git\s+submodule\s+update|submodule[^.\n]{0,80}(?:not\s+checked\s+out|not\s+initialized|uninitialized|empty)|"
+        r"initialized\s+[`'\"]?[a-z0-9_./-]+\s+submodule|git@repo\.example\.co)",
+        re.IGNORECASE,
+    )),
+    ("unmounted host path", re.compile(
+        r"(?:/data\s+is\s+not\s+mounted|not\s+mounted\s+in\s+this\s+environment|"
+        r"(?:/data/projects/|/home/user/)[^\n]{0,160}(?:does\s+not\s+exist|do\s+not\s+exist|not\s+found|unavailable|not\s+mounted))",
+        re.IGNORECASE,
+    )),
+    ("ssh auth/host-key failure", re.compile(
+        r"(?:host\s+key\s+verification\s+failed|permission\s+denied\s*\(publickey\)|trusted\s+host\s+key)",
+        re.IGNORECASE,
+    )),
+    ("missing runtime dependency", re.compile(
+        r"(?:ModuleNotFoundError:|No\s+module\s+named\s+['\"][^'\"]+['\"]|No\s+space\s+left\s+on\s+device)",
+        re.IGNORECASE,
+    )),
+)
+
+
+def classify_env_blocker(text: str) -> str:
+    """Return a short env-fault category if *text* describes a container/infra fault, else ''."""
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    for label, pattern in ENV_BLOCKED_PATTERNS:
+        if pattern.search(text):
+            return label
+    return ""
+
+
+def is_env_blocked(text: str) -> bool:
+    """True when *text* describes an automated container/environment fault rather than a human decision."""
+    return bool(classify_env_blocker(text))
 
 DEFAULT_BLOCK_OPTIONS = (
     {"key": "unblock", "label": "I resolved the blocker — resume work", "rec": True},
@@ -144,6 +184,9 @@ class OrchestratorReporter:
         for block in blocks:
             if not block.work_id or not block.title:
                 raise approvals.ApprovalError("work_id and title are required for blocked items")
+            # Container/infra faults are classified as env_blocked and never create human Inbox cards (vap-5bc4).
+            if is_env_blocked(block.reason):
+                continue
             key = _block_key(block)
             if key in seen_keys:
                 continue
@@ -154,6 +197,8 @@ class OrchestratorReporter:
             if sum(1 for o in opts if o.get("rec")) != 1:
                 raise approvals.ApprovalError("each blocked question must have exactly 1 recommended option")
             deduped.append((key, block, opts))
+        if not deduped:
+            return []
 
         session = {
             "id": BLOCK_PRINCIPAL,
@@ -617,6 +662,8 @@ class OrchestratorReportLoop:
             retry_pending = bool(thread.get("retry_requested")) or (thread.get("reason") or "") == "retry requested"
             if raw_state in BLOCKED_STATES and not retry_pending:
                 reason = (thread.get("reason") or "").strip() or f"job {raw_state}"
+                if is_env_blocked(reason):
+                    continue
                 opts = FAILED_BLOCK_OPTIONS if raw_state == "failed" else None
                 blocked_items.append(BlockedItem(
                     work_id=work_id,
