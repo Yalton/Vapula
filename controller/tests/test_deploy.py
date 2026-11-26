@@ -19,6 +19,21 @@ sys.path.insert(0, str(Path(__file__).parent))
 SRC = Path(__file__).resolve().parents[1]
 UNITS = SRC / "systemd"
 SCRIPTS = SRC / "scripts"
+FAKE_SSH_SH = textwrap.dedent("""\
+    #!/bin/sh
+    for cmd in "$@"; do :; done
+    case "$cmd" in
+      "sha256sum "*)
+        printf '%s\\n' "$cmd" >> "$FAKE_STATE/log"
+        set -- $cmd
+        rel="${2#*/controller/}"
+        digest=$(sha256sum "$FAKE_SRC/$rel")
+        printf '%s  %s\\n' "${digest%% *}" "$rel"
+        exit 0
+        ;;
+    esac
+    exec python3 "$(dirname "$0")/_fake_ssh.py" "$@"
+""")
 FAKE_SSH = textwrap.dedent("""\
     #!/usr/bin/env python3
     import hashlib, os, sys
@@ -359,8 +374,8 @@ class DeployTests(unittest.TestCase):
                 (operator_home / ".config/agent-fleet/deploy.env").write_text(operator_config)
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
-            for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("npm", FAKE_NPM),
-                               ("docker", FAKE_DOCKER), ("systemctl", FAKE_SYSTEMCTL)):
+            for name, body in (("ssh", FAKE_SSH_SH), ("_fake_ssh.py", FAKE_SSH), ("scp", FAKE_SCP),
+                               ("npm", FAKE_NPM), ("docker", FAKE_DOCKER), ("systemctl", FAKE_SYSTEMCTL)):
                 (bin_dir / name).write_text(body)
                 (bin_dir / name).chmod(0o755)
             beads_env = {}
