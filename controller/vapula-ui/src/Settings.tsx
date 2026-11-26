@@ -84,7 +84,7 @@ function cropToAvatar(file: File): Promise<string> {
   });
 }
 
-type ModelProvider = "local" | "claude" | "codex";
+type ModelProvider = "local" | "claude" | "codex" | "antigravity";
 const OTHER = "__other__";
 
 /** A model select over one provider's list, ending in "Other…" for a typed id. */
@@ -424,8 +424,13 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             title={provider === "claude" ? "Claude model" : provider === "codex" ? "Codex model" : "Antigravity (Gemini) model"}
             textLabel={`Custom model ID (${provider})`} value={draft.engine.models?.[provider] ?? ""} listing={models[provider]}
             error={<FieldMessage error={error} field={at(`engine.models.${provider}`)} name={`model-${provider}`} />}
-            onChange={(value) => update({ engine: { ...draft.engine, models: { claude: "", codex: "", antigravity: "",
-              ...draft.engine.models, [provider]: value } } })} />)}
+            onChange={(value) => {
+              const next: { claude: string; codex: string; antigravity?: string } = {
+                claude: "", codex: "", ...draft.engine.models, [provider]: value,
+              };
+              if (!next.antigravity) delete next.antigravity;
+              update({ engine: { ...draft.engine, models: next } });
+            }} />)}
           <label className="flex items-center gap-2 text-sm text-slate-200">
             <input type="checkbox" checked={Boolean(draft.engine.fallback_model)}
               onChange={(e) => update({ engine: { ...draft.engine,
