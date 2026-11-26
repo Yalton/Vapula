@@ -2028,7 +2028,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         error_detail = attempt["detail"]
         if status != "FINISHED" and not switched and not error_detail:
             error_detail = self._last_error_detail(attempt)
-        if status != "FINISHED" and not switched and not error_detail and attempt.get("container"):
+        if (status != "FINISHED" and not switched and not error_detail
+                and attempt.get("container")
+                and attempt.get("runtime") not in ("openhands", isolation.LEGACY)):
             error_detail = self._clean(isolation.container_error_detail(attempt["container"]), 500)
         # A failed Docker stop leaves this attempt live for retry. Persist the
         # observed result first so a later poll cannot replace an approval.
