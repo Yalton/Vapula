@@ -105,6 +105,9 @@ def _candidate_paths(source: Path):
                 yield current / name
 
 
+_SCP_URL = re.compile(r"^(?:[^@/\s]+@)?([^:/\s]+):(.+)$")
+
+
 def _credential_env(token: str, remote_url: str) -> dict[str, str]:
     parsed = urlsplit(remote_url)
     if parsed.scheme != "https" or not parsed.netloc:
@@ -113,6 +116,96 @@ def _credential_env(token: str, remote_url: str) -> dict[str, str]:
     return {**os.environ, "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"http.{parsed.scheme}://{parsed.netloc}/.extraheader",
             "GIT_CONFIG_VALUE_0": f"Authorization: Basic {credential}"}
+
+
+def _parse_gitmodules(workspace: Path) -> list[tuple[str, str]]:
+    """Read (path, url) pairs from .gitmodules without running repository hooks."""
+    gitmodules = workspace / ".gitmodules"
+    if not gitmodules.is_file():
+        return []
+    res = subprocess.run(
+        ["git", "config", "--file", str(gitmodules), "--get-regexp", r"^submodule\..*\.(path|url)$"],
+        text=True, capture_output=True, check=False,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    entries: dict[str, dict[str, str]] = {}
+    for line in res.stdout.splitlines():
+        key, sep, value = line.partition(" ")
+        if not sep:
+            continue
+        if key.startswith("submodule.") and key.endswith(".path"):
+            name = key[len("submodule."):-len(".path")]
+            entries.setdefault(name, {})["path"] = value.strip()
+        elif key.startswith("submodule.") and key.endswith(".url"):
+            name = key[len("submodule."):-len(".url")]
+            entries.setdefault(name, {})["url"] = value.strip()
+    return [(item["path"], item["url"]) for item in entries.values() if item.get("path") and item.get("url")]
+
+
+def _submodule_same_host(sub_url: str, clean_url: str) -> bool:
+    """True when *sub_url* targets the same host as *clean_url* (or is relative to it)."""
+    sub_url = (sub_url or "").strip()
+    if not sub_url:
+        return False
+    parsed = urlsplit(clean_url)
+    if parsed.scheme in ("http", "https") and parsed.hostname:
+        host = parsed.hostname.casefold()
+        if sub_url.startswith(("./", "../")):
+            return True
+        if "://" in sub_url:
+            sub_parsed = urlsplit(sub_url)
+            return sub_parsed.scheme in ("http", "https", "ssh") and (sub_parsed.hostname or "").casefold() == host
+        scp = _SCP_URL.match(sub_url)
+        if scp:
+            return scp.group(1).casefold() == host
+        return False
+    if parsed.scheme in ("", "file"):
+        if sub_url.startswith(("./", "../", "file://")):
+            return True
+        if "://" not in sub_url and not _SCP_URL.match(sub_url):
+            return True
+    return False
+
+
+def _submodule_env(token: str, clean_url: str) -> dict[str, str]:
+    """Ephemeral GIT_CONFIG_* env for same-host submodule fetch (never persisted to .git/config)."""
+    parsed = urlsplit(clean_url)
+    pairs: list[tuple[str, str]] = []
+    if parsed.scheme in ("http", "https") and parsed.netloc and parsed.hostname:
+        base = f"{parsed.scheme}://{parsed.netloc}/"
+        host = parsed.hostname
+        if token and parsed.scheme == "https":
+            credential = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            pairs.append((f"http.{base}.extraheader", f"Authorization: Basic {credential}"))
+        pairs.append((f"url.{base}.insteadOf", f"git@{host}:"))
+        pairs.append((f"url.{base}.insteadOf", f"ssh://git@{host}/"))
+        if parsed.port:
+            pairs.append((f"url.{base}.insteadOf", f"ssh://git@{host}:{parsed.port}/"))
+    elif parsed.scheme in ("", "file"):
+        pairs.append(("protocol.file.allow", "always"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+    if pairs:
+        env["GIT_CONFIG_COUNT"] = str(len(pairs))
+        for idx, (key, value) in enumerate(pairs):
+            env[f"GIT_CONFIG_KEY_{idx}"] = key
+            env[f"GIT_CONFIG_VALUE_{idx}"] = value
+    return env
+
+
+def _init_same_host_submodules(workspace: Path, clean_url: str, *, token: str) -> list[str]:
+    """Initialize same-host git submodules on the host using ephemeral credentials/URL rewrites."""
+    entries = _parse_gitmodules(workspace)
+    paths = [path for path, url in entries if _submodule_same_host(url, clean_url)]
+    if not paths:
+        return []
+    subprocess.run(
+        ["git", "-c", "maintenance.auto=false", "-C", str(workspace),
+         "submodule", "update", "--init", "--recursive", "--", *paths],
+        check=True, capture_output=True, text=True,
+        env=_submodule_env(token, clean_url),
+    )
+    return paths
 
 
 def _git(workspace: Path, *args: str, check: bool = True,
@@ -416,6 +509,7 @@ def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
     if fetch_ref is not None:
         _git(workspace, "fetch", "origin", fetch_ref, token=token, remote_url=clean_url)
     _git(workspace, "checkout", "-B", branch, source_ref)
+    _init_same_host_submodules(workspace, clean_url, token=token)
     with (workspace / ".git" / "info" / "exclude").open("a") as exclude:
         exclude.write(f"\n/{TOOL_CACHE}/\n")
     # This is a fresh controller-owned checkout.  Do not repeat this after a
