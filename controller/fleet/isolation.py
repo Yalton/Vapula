@@ -405,6 +405,49 @@ def running_workers() -> set[str]:
     return running_containers("fleet-worker-")
 
 
+def container_error_detail(container: str) -> str:
+    """Best-effort exit code, OOM status, and tail log lines for a failed worker container (vap-h1bh).
+
+    Uses ``DOCKER`` so unit tests shielded by ``fleet_test_guard`` never touch the host daemon
+    and cleanly receive ``""``.
+    """
+    if not container:
+        return ""
+    parts: list[str] = []
+    try:
+        inspected = subprocess.run(
+            [DOCKER, "inspect", "--format", "{{.State.ExitCode}}\t{{.State.OOMKilled}}\t{{.State.Error}}", container],
+            text=True, capture_output=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if inspected.returncode != 0:
+        return ""
+    fields = (inspected.stdout.strip() or "").split("\t")
+    exit_code = fields[0].strip() if len(fields) > 0 else ""
+    oom = fields[1].strip().lower() == "true" if len(fields) > 1 else False
+    state_err = fields[2].strip() if len(fields) > 2 else ""
+    if oom:
+        parts.append(f"container OOMKilled (exit {exit_code or 137})")
+    elif exit_code and exit_code != "0":
+        parts.append(f"container exited {exit_code}")
+    if state_err:
+        parts.append(state_err[:200])
+    try:
+        logged = subprocess.run(
+            [DOCKER, "logs", "--tail", "8", container],
+            text=True, capture_output=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        logged = None
+    if logged is not None and logged.returncode == 0:
+        combined = "\n".join(s for s in (logged.stderr, logged.stdout) if s)
+        tail_lines = [line.strip() for line in combined.splitlines() if line.strip()][-3:]
+        if tail_lines:
+            parts.append(" | ".join(tail_lines)[:300])
+    return "; ".join(parts)
+
+
 def stop_worker(container: str) -> None:
     """Prove the exact worker container is gone before its claim may be reused.
 
