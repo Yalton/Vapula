@@ -119,6 +119,26 @@ class CiTests(unittest.TestCase):
         self.eng.step(self.store.thread(self.tid))
         self.assertIn("no CI checks", self.store.thread(self.tid)["reason"])
 
+    def test_no_workflows_finishes_to_owner_inbox_instead_of_stalling(self):
+        self.pull(base={"ref": "main", "repo": {"has_actions": True}}, html_url="https://g/o/r/pulls/9")
+        self.git.check_state.return_value = "none"
+        self.git.has_workflows.return_value = False
+        self.eng.step(self.store.thread(self.tid))
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "done")
+        self.assertIn("no CI checks configured", thread["reason"])
+        self.git.merge.assert_not_called()
+
+    def test_actions_disabled_finishes_to_owner_inbox_without_workflow_lookup(self):
+        self.pull(base={"ref": "main", "repo": {"has_actions": False}}, html_url="https://g/o/r/pulls/9")
+        self.git.check_state.return_value = "none"
+        self.eng.step(self.store.thread(self.tid))
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "done")
+        self.assertIn("no CI checks configured", thread["reason"])
+        self.git.has_workflows.assert_not_called()
+        self.git.merge.assert_not_called()
+
     def make_running(self):
         self.store.set_state(self.tid, "running")
         self.store.update_attempt(self.aid, container="fleet-direct-a", endpoint="http://e", key="k",
