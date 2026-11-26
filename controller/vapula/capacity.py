@@ -168,7 +168,7 @@ class Capacity:
         times = [self._provider_clears_at(name, used.get(name), gate) for name in providers]
         return None if any(t is None for t in times) else min(times)
 
-    def decide(self, contact):
+    def decide(self, contact, *, work=None):
         if contact.tier in usage.LOCAL_TIERS:
             return contact.tier, ""
         used, error = self._usage()
@@ -186,6 +186,8 @@ class Capacity:
         chosen = usage.choose_provider(used, threshold=gate)
         if chosen:
             return chosen, ""
+        if usage.requires_frontier_model(work, pinned_provider=contact.provider):
+            return None, "no frontier provider under the usage gate (frontier model required)"
         if contact.local_fallback and sum(self._measured(used.get(name), name) for name in usage.AUTO_PROVIDERS) >= 2:
             return "local", "frontier providers are above the usage gate; using local fallback"
         return None, "no frontier provider under the usage gate (usage unknown for at least one provider)"

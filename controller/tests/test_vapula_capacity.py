@@ -286,3 +286,8 @@ class AntigravityCapacityTests(unittest.TestCase):
         cap_all_full = capacity.Capacity(status=lambda: {"claude": full, "codex": full, "antigravity": agy_full})
         self.assertIsNone(cap_all_full.decide(contact("frontier"))[0])
         self.assertEqual(cap_all_full.decide(auto_fallback())[0], "local")
+        # Frontier-required work (size:l / require_frontier) waits instead of falling back to local.
+        self.assertIsNone(cap_all_full.decide(auto_fallback(), work={"labels": ["size:l"]})[0])
+        self.assertIsNone(cap_all_full.decide(auto_fallback(), work={"context_json": '{"require_frontier": true}'})[0])
+        # Normal unpinned S/M Auto work falls back to local ($0).
+        self.assertEqual(cap_all_full.decide(auto_fallback(), work={"labels": ["size:s"]})[0], "local")
