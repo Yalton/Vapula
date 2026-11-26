@@ -113,6 +113,7 @@ model {
 views {
   view vapula_context {
     title 'Vapula — System Context'
+    description 'Top-level Vapula system boundary and its external infrastructure dependencies.'
     include vapula
     include gitea
     include llm_server
@@ -125,6 +126,7 @@ views {
 
   view vapula_containers of vapula {
     title 'Vapula — Containers'
+    description 'C3 container overview of Vapula core services, bridges, and SQLite state store.'
     include vapula.web_ui
     include vapula.controller_app
     include vapula.fleet_scanner

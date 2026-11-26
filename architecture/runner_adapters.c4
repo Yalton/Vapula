@@ -84,6 +84,7 @@ model {
 views {
   view runner_overview of vapula.runner_service {
     title 'Compute Pool Runner — Components'
+    description 'Remote compute-pool HTTP control plane, warm container executor, and Docker runtime.'
     include vapula.controller_app.compute_handoff
     include vapula.runner_service.runner_server
     include vapula.runner_service.runner_executor
@@ -93,6 +94,7 @@ views {
 
   view coord_bridge_view of vapula.coord_bridge {
     title 'Coordination Bridge & Adapters'
+    description 'Agent mailbox MCP bridge and OpenCode plugin interacting with the controller, SQLite, and Beads.'
     include vapula.coord_bridge.bridge_core
     include vapula.opencode_plugin.plugin_core
     include vapula.controller_app.api_server

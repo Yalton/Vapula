@@ -145,6 +145,7 @@ model {
 views {
   view fleet_overview of vapula.fleet_scanner {
     title 'Fleet Scanner — Components'
+    description 'Scanner daemon, Beads queue client, disposable worker harnesses, maintenance, and runtime dependencies.'
     include vapula.fleet_scanner.scanner_daemon
     include vapula.fleet_scanner.beads_queue
     include vapula.fleet_scanner.worker_harness
@@ -158,6 +159,7 @@ views {
 
   view broker_overview of vapula.broker_service {
     title 'Credential Broker — Upstream Proxy'
+    description 'Subscription credential proxy mediating frontier provider traffic for workers and the controller.'
     include vapula.fleet_scanner
     include vapula.controller_app
     include vapula.broker_service.credential_broker

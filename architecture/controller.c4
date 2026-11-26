@@ -107,6 +107,7 @@ model {
 views {
   view controller_dispatch of vapula.controller_app {
     title 'Controller — Request & Dispatch Pipeline'
+    description 'HTTP request intake, direct job and team orchestration, compute offload, and SQLite persistence.'
     include vapula.web_ui
     include vapula.controller_app.api_server
     include vapula.controller_app.job_engine
@@ -120,6 +121,7 @@ views {
 
   view controller_coordination of vapula.controller_app {
     title 'Controller — MCP, Auth & Coordination'
+    description 'MCP gateway, agent coordination adapters, credential broker grants, and Gitea integration.'
     include vapula.coord_bridge
     include vapula.opencode_plugin
     include vapula.controller_app.api_server

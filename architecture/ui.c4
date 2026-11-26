@@ -52,6 +52,7 @@ model {
 views {
   view web_ui_overview of vapula.web_ui {
     title 'Web UI — Components'
+    description 'React application shell, OpenHands UI components and stores, and controller REST/SSE boundary.'
     include vapula.web_ui.ui_shell
     include vapula.web_ui.ui_openhands_components
     include vapula.web_ui.ui_openhands_core
