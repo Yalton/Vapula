@@ -781,3 +781,38 @@ def test_direct_job_retries_unreadable_merge_authority(tmp_path, error, mergeabl
     assert store.thread(tid)["state"] == "merged"
     api.assert_called_once_with("/repos/o/r/pulls/4/merge", "POST",
                                 {"Do": "merge", "head_commit_id": "candidate"})
+
+
+
+def test_container_error_detail_formats_oom_and_stderr_tail():
+    from fleet import isolation
+    import subprocess
+
+    inspect_out = subprocess.CompletedProcess([], 0, "137\ttrue\t\n", "")
+    logs_out = subprocess.CompletedProcess([], 0, "", "npm install likec4\nKilled\n")
+    with patch.object(isolation.subprocess, "run", side_effect=[inspect_out, logs_out]):
+        detail = isolation.container_error_detail("fleet-direct-abc")
+    assert "container OOMKilled (exit 137)" in detail
+    assert "Killed" in detail
+
+
+def test_finish_worker_records_container_error_detail_when_no_error_event(tmp_path):
+    from fleet import isolation
+
+    store = Store(tmp_path / "store.db")
+    tid = store.create_direct("codex", "o/r", "repair skill")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    aid = store.new_attempt(tid, f"direct/{tid}", str(ws), "codex", role="publication-repair")
+    store.update_attempt(aid, container="fleet-direct-565", runtime="opencode-worker")
+    cfg = Config((Contact("codex", "Codex", "frontier", "codex", ("direct",)),), ("o/r",), "x:y")
+    eng = engine.Engine(store, cfg, MagicMock(), MagicMock(), workspace_root=tmp_path, token="token")
+
+    with patch.object(isolation, "container_error_detail", return_value="container OOMKilled (exit 137); Killed"), \
+            patch.object(eng, "_stop_attempt"), \
+            patch.object(isolation, "reclaim_candidate"):
+        eng.finish_worker(store.thread(tid), store.attempt(aid), "ERROR")
+
+    att = store.attempt(aid)
+    assert att["status"] == "ERROR"
+    assert "container OOMKilled (exit 137)" in att["detail"]
