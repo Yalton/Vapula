@@ -1579,6 +1579,34 @@ class AbandonmentTests(unittest.TestCase):
         self.assertEqual(body.count("<!--"), 1)  # only the controller's own marker
         self.assertTrue(body.endswith("<!-- maintenance-outcome:bead-1 -->"))
 
+    def test_assessment_comment_replays_with_repeating_gitea_pages(self):
+        comments = [{"id": i, "body": f"older comment {i}"} for i in range(60)]
+        calls = []
+        def gitea(path, token, method="GET", payload=None):
+            calls.append((path, method))
+            if method == "POST":
+                comments.append({"id": 61, "body": payload["body"]})
+                return comments[-1]
+            if path.endswith("/issues/2"):
+                return {"comments": len(comments)}
+            self.assertIn("limit=1000&page=1", path)
+            return comments
+        outcome = {"status": "unresolved", "evidence": "No compatible patch is currently known."}
+        maintenance.post_assessment("mine/watchtower", 2, "bead-1", outcome, "token", gitea)
+        maintenance.post_assessment("mine/watchtower", 2, "bead-1", outcome, "token", gitea)
+        self.assertEqual(sum(method == "POST" for _, method in calls), 1)
+
+    def test_assessment_refuses_to_post_if_comment_read_is_capped(self):
+        def gitea(path, token, method="GET", payload=None):
+            if method == "POST":
+                self.fail("comment absence was not proven")
+            return {"comments": 60} if path.endswith("/issues/2") else [
+                {"id": i, "body": f"older comment {i}"} for i in range(50)]
+        with self.assertRaisesRegex(ValueError, "absence unproven"):
+            maintenance.post_assessment("mine/watchtower", 2, "bead-1",
+                                        {"status": "unresolved", "evidence": "No safe patch exists."},
+                                        "token", gitea)
+
 
 
 def _git(root, *args):

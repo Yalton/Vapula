@@ -1834,6 +1834,10 @@ class CrossRepoBlockerDispatchTests(unittest.TestCase):
         self.assertEqual(self._claim(), "gitea-o/a#1")
         self.assertIsNone(self._claim())
 
+
+class RetainedRepairAndExcerptTests(unittest.TestCase):
+    """Pure retained-repair tier advancement and failure_excerpt tests (no bd/git fixture needed)."""
+
     def test_a_promoted_retained_repair_keeps_every_other_label(self):
         bead = {"id": "fleet-1", "labels": ["tier:local", scan.sync.WAITING_LABEL, "x"],
                 "metadata": {"repo": "o/r", "issue": 1, "attempts_local": scan.MAX_ATTEMPTS_PER_TIER}}
