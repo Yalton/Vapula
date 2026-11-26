@@ -81,37 +81,14 @@ model {
     }
   }
 
-  // Static import edges from scanner_daemon
+  // Primary fleet scanner & harness flow
   vapula.fleet_scanner.scanner_daemon -> vapula.fleet_scanner.beads_queue 'projects and claims beads'
-  vapula.fleet_scanner.scanner_daemon -> vapula.controller_app.controller_config 'reads Gitea and config'
   vapula.fleet_scanner.scanner_daemon -> vapula.fleet_scanner.fleet_maintenance 'schedules upkeep runs'
-  vapula.fleet_scanner.scanner_daemon -> vapula.fleet_scanner.fleet_settings 'reads fleet settings'
-  vapula.fleet_scanner.scanner_daemon -> vapula.controller_app.job_engine 'triggers ticket jobs'
-  vapula.fleet_scanner.scanner_daemon -> vapula.controller_app.mcp_gateway 'notifies MCP callbacks'
   vapula.fleet_scanner.scanner_daemon -> vapula.fleet_scanner.worker_harness 'launches ticket workers'
-
-  // Static import edges from beads_queue
-  vapula.fleet_scanner.beads_queue -> vapula.fleet_scanner.fleet_maintenance 'tracks maintenance beads'
-  vapula.fleet_scanner.beads_queue -> vapula.fleet_scanner.fleet_settings 'reads Beads server settings'
-  vapula.fleet_scanner.beads_queue -> vapula.fleet_scanner.worker_harness 'passes bead context'
-
-  // Static import edges from worker_harness
-  vapula.fleet_scanner.worker_harness -> vapula.fleet_scanner.beads_queue 'updates bead status'
-  vapula.fleet_scanner.worker_harness -> vapula.fleet_scanner.fleet_maintenance 'runs maintenance checks'
-  vapula.fleet_scanner.worker_harness -> vapula.fleet_scanner.fleet_settings 'reads harness settings'
-
-  // Static import edges from fleet_maintenance
+  vapula.fleet_scanner.scanner_daemon -> vapula.fleet_scanner.fleet_settings 'reads roster and usage gate'
   vapula.fleet_scanner.fleet_maintenance -> vapula.fleet_scanner.beads_queue 'files upkeep beads'
-  vapula.fleet_scanner.fleet_maintenance -> vapula.fleet_scanner.fleet_settings 'reads upkeep policy'
-  vapula.fleet_scanner.fleet_maintenance -> vapula.fleet_scanner.scanner_daemon 'coordinates upkeep scans'
-  vapula.fleet_scanner.fleet_maintenance -> vapula.fleet_scanner.worker_harness 'runs upkeep workers'
 
-  // Static import edges from broker, evals
-  vapula.broker_service.credential_broker -> vapula.fleet_scanner.fleet_settings 'reads subscription config'
-  vapula.broker_service.credential_broker -> vapula.fleet_scanner.worker_harness 'validates worker grants'
-  vapula.evals_ci.eval_bench -> vapula.fleet_scanner.fleet_maintenance 'evaluates maintenance tasks'
-  vapula.evals_ci.eval_bench -> vapula.fleet_scanner.fleet_settings 'loads eval settings'
-  vapula.evals_ci.eval_bench -> vapula.controller_app.job_engine 'exercises job engine'
+  // Evals harness entry
   vapula.evals_ci.eval_bench -> vapula.fleet_scanner.worker_harness 'exercises worker harnesses'
 
   // Runtime & outside dependencies
@@ -168,37 +145,26 @@ model {
 views {
   view fleet_overview of vapula.fleet_scanner {
     title 'Fleet Scanner — Components'
-    include *
-    autoLayout TopBottom
+    description 'Scanner daemon, Beads queue client, disposable worker harnesses, maintenance, and runtime dependencies.'
+    include vapula.fleet_scanner.scanner_daemon
+    include vapula.fleet_scanner.beads_queue
+    include vapula.fleet_scanner.worker_harness
+    include vapula.fleet_scanner.fleet_maintenance
+    include vapula.fleet_scanner.fleet_settings
+    include vapula.broker_service
+    include beads_server
+    include docker_engine
+    autoLayout TopBottom 90 90
   }
 
-  view fleet_scanner_daemon of vapula.fleet_scanner.scanner_daemon {
-    title 'Fleet Scanner Daemon'
-    include *
-    autoLayout TopBottom
-  }
-
-  view fleet_beads_queue of vapula.fleet_scanner.beads_queue {
-    title 'Beads Queue Client'
-    include *
-    autoLayout TopBottom
-  }
-
-  view fleet_worker_harness of vapula.fleet_scanner.worker_harness {
-    title 'Worker Harnesses & Isolation'
-    include *
-    autoLayout TopBottom
-  }
-
-  view fleet_maintenance_view of vapula.fleet_scanner.fleet_maintenance {
-    title 'Repository Maintenance'
-    include *
-    autoLayout TopBottom
-  }
-
-  view fleet_settings_view of vapula.fleet_scanner.fleet_settings {
-    title 'Fleet Settings & Usage'
-    include *
-    autoLayout TopBottom
+  view broker_overview of vapula.broker_service {
+    title 'Credential Broker — Upstream Proxy'
+    description 'Subscription credential proxy mediating frontier provider traffic for workers and the controller.'
+    include vapula.fleet_scanner
+    include vapula.controller_app
+    include vapula.broker_service.credential_broker
+    include anthropic_api
+    include openai_api
+    autoLayout TopBottom 90 90
   }
 }

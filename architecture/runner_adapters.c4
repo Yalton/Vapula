@@ -39,9 +39,8 @@ model {
     }
   }
 
-  // Static import edges
+  // Primary runner flow
   vapula.runner_service.runner_server -> vapula.runner_service.runner_executor 'dispatches container execution'
-  vapula.runner_service.runner_executor -> vapula.runner_service.runner_server 'reports execution status'
 
   // Runtime & outside dependencies
   vapula.runner_service.runner_executor -> docker_engine 'runs compute-pool containers' {
@@ -85,25 +84,22 @@ model {
 views {
   view runner_overview of vapula.runner_service {
     title 'Compute Pool Runner — Components'
-    include *
-    autoLayout TopBottom
+    description 'Remote compute-pool HTTP control plane, warm container executor, and Docker runtime.'
+    include vapula.controller_app.compute_handoff
+    include vapula.runner_service.runner_server
+    include vapula.runner_service.runner_executor
+    include docker_engine
+    autoLayout TopBottom 90 90
   }
 
-  view runner_server_view of vapula.runner_service.runner_server {
-    title 'Runner HTTP & Control'
-    include *
-    autoLayout TopBottom
-  }
-
-  view runner_executor_view of vapula.runner_service.runner_executor {
-    title 'Runner Executor & Warm Pool'
-    include *
-    autoLayout TopBottom
-  }
-
-  view coord_bridge_view of vapula.coord_bridge.bridge_core {
-    title 'Coordination Bridge Core'
-    include *
-    autoLayout TopBottom
+  view coord_bridge_view of vapula.coord_bridge {
+    title 'Coordination Bridge & Adapters'
+    description 'Agent mailbox MCP bridge and OpenCode plugin interacting with the controller, SQLite, and Beads.'
+    include vapula.coord_bridge.bridge_core
+    include vapula.opencode_plugin.plugin_core
+    include vapula.controller_app.api_server
+    include vapula.state_db
+    include beads_server
+    autoLayout TopBottom 90 90
   }
 }
