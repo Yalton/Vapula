@@ -4461,9 +4461,16 @@ def pins_past_the_gate():
             if agent.engine.provider in (*usage.PROVIDERS, "frontier") and past_usage_gate(agent)]
 
 
-def _can_fallback_local(bead, agent):
+def _can_fallback_local(bead, agent, used):
     """True when an unpinned/Auto bead can fall back to the local ($0) OpenCode tier."""
     if "local" in avoided_providers(bead):
+        return False
+    # Never fall back to local when broker usage is unknown/down; require measured frontier exhaustion.
+    if sum(usage.measured((used or {}).get(name), name) for name in usage.AUTO_PROVIDERS) < 2:
+        return False
+    # Never silently downgrade an in-progress retained/CI repair mid-flight.
+    meta = (bead or {}).get("metadata") or {}
+    if meta.get("candidate_workspace") or meta.get("phase") in {"verification-failed", "ci-failed"}:
         return False
     if agent is not None and agent.engine.runtime == "auto":
         return bool(agent.engine.fallback_model)
@@ -4494,7 +4501,7 @@ def launch_tier(bead, tier, used):
         name for name in usage.AUTO_PROVIDERS if name not in avoided_providers(bead)))
     if chosen is not None:
         return chosen
-    if not usage.requires_frontier_model(bead) and _can_fallback_local(bead, agent):
+    if not usage.requires_frontier_model(bead) and _can_fallback_local(bead, agent, used):
         return "local"
     return None
 

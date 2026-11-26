@@ -66,7 +66,10 @@ def available(name, window, threshold=None):
 
 # Labels that mark a bead/job as explicitly requiring a frontier model (must wait on frontier
 # usage reset instead of falling back to local $0 when all frontier providers are gated).
-FRONTIER_REQUIRED_LABELS = frozenset({"size:l", "size:xl", "frontier_only", "require_frontier", "frontier"})
+FRONTIER_REQUIRED_LABELS = frozenset({
+    "size:l", "size:xl", "frontier_only", "require_frontier", "frontier",
+    "tier:claude", "tier:codex", "tier:antigravity",
+})
 
 
 def requires_frontier_model(work=None, *, pinned_provider=None) -> bool:
