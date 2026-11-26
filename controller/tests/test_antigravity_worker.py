@@ -398,6 +398,22 @@ class LaunchStartTests(unittest.TestCase):
             launch.start("/w", "p", "antigravity", settings={}, name=NAME, engine=ENGINE, team_token="team-secret-1")
         self.assertNotIn("team-secret-1", str(caught.exception))
 
+    def test_auto_frontier_agent_resolves_and_launches_antigravity_worker(self):
+        from fleet import settings as fleet_settings
+        from test_fleet_settings import sample
+        raw = sample()
+        raw["agents"][3]["engine"]["models"]["antigravity"] = "gemini-3.8-flash-medium"
+        doc = fleet_settings.validate(raw)
+        resolved = doc.engine_for(doc.agent("frontier"), "antigravity")
+        self.assertEqual(resolved, ResolvedEngine("antigravity", "antigravity", "gemini-3.8-flash-medium"))
+        with patch("fleet.broker_client.register") as register, \
+                patch("fleet.antigravity.running", return_value=0), \
+                patch("fleet.antigravity_worker.start", return_value=WORKER) as start:
+            got = launch.start("/w", "p", "antigravity", settings={}, name=NAME, engine=resolved)
+        register.assert_not_called()
+        self.assertEqual(got, (WORKER, ""))
+        start.assert_called_once_with("/w", "p", name=NAME, model="gemini-3.8-flash-medium")
+
 
 if __name__ == "__main__":
     unittest.main()

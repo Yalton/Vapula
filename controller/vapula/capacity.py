@@ -156,8 +156,15 @@ class Capacity:
         if error:
             return None
         gate = self._gate(contact)
-        # Auto (the umbrella contact) never picks Antigravity; only a pinned contact waits for it.
         providers = (contact.provider,) if contact.provider else usage.AUTO_PROVIDERS
+        if not contact.provider:
+            if usage.choose_provider(used, threshold=gate) is not None:
+                return None
+            measured = [name for name in providers if self._measured(used.get(name), name)]
+            if not measured:
+                return None
+            times = [self._provider_clears_at(name, used.get(name), gate) for name in measured]
+            return None if any(t is None for t in times) else min(times)
         times = [self._provider_clears_at(name, used.get(name), gate) for name in providers]
         return None if any(t is None for t in times) else min(times)
 
@@ -179,8 +186,8 @@ class Capacity:
         chosen = usage.choose_provider(used, threshold=gate)
         if chosen:
             return chosen, ""
-        if contact.local_fallback and all(self._measured(used.get(name), name) for name in usage.AUTO_PROVIDERS):
-            return "local", "both frontier providers are above the usage gate; using local fallback"
+        if contact.local_fallback and sum(self._measured(used.get(name), name) for name in usage.AUTO_PROVIDERS) >= 2:
+            return "local", "frontier providers are above the usage gate; using local fallback"
         return None, "no frontier provider under the usage gate (usage unknown for at least one provider)"
 
     def _contact_available(self, used, contact, fleet_gate):
@@ -223,8 +230,9 @@ class Capacity:
                                 for name in usage.AUTO_PROVIDERS if self._measured(used.get(name), name)) or None
             available = usage.choose_provider(used, threshold=effective_gate) is not None
             if is_measured and not available:
-                times = [self._provider_clears_at(name, used.get(name), effective_gate) for name in usage.AUTO_PROVIDERS]
-                clears = None if any(t is None for t in times) else min(times)
+                measured = [name for name in usage.AUTO_PROVIDERS if self._measured(used.get(name), name)]
+                times = [self._provider_clears_at(name, used.get(name), effective_gate) for name in measured]
+                clears = None if not times or any(t is None for t in times) else min(times)
             else:
                 clears = None
         over_gate = bool(is_measured and not available)

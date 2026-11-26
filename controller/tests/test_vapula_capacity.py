@@ -276,9 +276,13 @@ class AntigravityCapacityTests(unittest.TestCase):
                 self.assertEqual(cap.decide(contact("frontier", "antigravity")),
                                  (None, "antigravity usage unknown (needs login?)"))
 
-    def test_auto_ignores_antigravity(self):
+    def test_auto_picks_antigravity_and_falls_back_when_all_three_full(self):
         free = {"state": "ok", "window": {"quota": 0.0}}
         full = {"state": "ok", "window": {"five_hour": 92, "seven_day": 92}}
+        agy_full = {"state": "ok", "window": {"quota": 92.0}}
         cap = capacity.Capacity(status=lambda: {"claude": full, "codex": full, "antigravity": free})
-        self.assertIsNone(cap.decide(contact("frontier"))[0])
-        self.assertEqual(cap.decide(auto_fallback())[0], "local")
+        self.assertEqual(cap.decide(contact("frontier"))[0], "antigravity")
+        self.assertEqual(cap.decide(auto_fallback())[0], "antigravity")
+        cap_all_full = capacity.Capacity(status=lambda: {"claude": full, "codex": full, "antigravity": agy_full})
+        self.assertIsNone(cap_all_full.decide(contact("frontier"))[0])
+        self.assertEqual(cap_all_full.decide(auto_fallback())[0], "local")

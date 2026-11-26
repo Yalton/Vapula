@@ -9,8 +9,8 @@ import re
 # gated like the others but never metered: no broker grant carries its traffic (vap-ysdr).
 PROVIDERS = ("claude", "codex", "antigravity")
 # The providers the umbrella Frontier tier (an Auto agent, an unpinned frontier ticket) picks
-# between. Antigravity runs only for an agent that names it, so it is off until the owner adds one.
-AUTO_PROVIDERS = ("claude", "codex")
+# between, sorted by highest available remaining usage headroom.
+AUTO_PROVIDERS = ("claude", "codex", "antigravity")
 # The providers whose workers spend through a broker grant, so a goal job's token budget meters
 # them. Every other worker (local, antigravity) is charged nothing and bounded by its caps.
 METERED = ("claude", "codex")
@@ -18,6 +18,7 @@ METERED = ("claude", "codex")
 # optional five_hour still blocks clears_at when reported. Antigravity's "quota" is its worst
 # per-model bucket (fleet/subscription.antigravity_window).
 WINDOWS = {"claude": ("five_hour", "seven_day"), "codex": ("seven_day",), "antigravity": ("quota",)}
+PRIMARY_WINDOW = {"claude": "seven_day", "codex": "seven_day", "antigravity": "quota"}
 WINDOW_LABELS = {"five_hour": "5h", "seven_day": "7d", "quota": "quota"}
 # Ticket tiers (and settings providers) that run OpenCode on a fleet endpoint: never usage-gated.
 LOCAL_TIERS = ("local",)
@@ -62,11 +63,28 @@ def available(name, window, threshold=None):
     return all(window[key] < threshold for key in keys)
 
 
+def primary_used(name, window):
+    """Primary utilization percentage (0..100) for *name* (seven_day for claude/codex, quota for antigravity)."""
+    if isinstance(window, (float, int)) and not isinstance(window, bool):
+        return float(window)
+    if not isinstance(window, dict):
+        return None
+    preferred = PRIMARY_WINDOW.get(name, "seven_day")
+    for key in (preferred, "seven_day", "quota"):
+        if _number(window.get(key)):
+            return float(window[key])
+    return None
+
+
 def choose_provider(used, allowed=AUTO_PROVIDERS, threshold=None):
-    """The Auto pick: the AUTO_PROVIDERS member with the most weekly headroom under the gate."""
-    candidates = [(100.0 - (used[name] if isinstance(used[name], (float, int)) else used[name]["seven_day"]), name)
-                  for name in AUTO_PROVIDERS
-                  if name in allowed and available(name, used.get(name), threshold)]
+    """The Auto pick: the AUTO_PROVIDERS member with the most remaining headroom under the gate."""
+    candidates = []
+    for name in AUTO_PROVIDERS:
+        if name not in allowed or not available(name, used.get(name), threshold):
+            continue
+        pct = primary_used(name, used.get(name))
+        if pct is not None:
+            candidates.append((100.0 - pct, name))
     return sorted(candidates, key=lambda item: (-item[0], item[1]))[0][1] if candidates else None
 
 

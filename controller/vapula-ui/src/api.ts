@@ -281,7 +281,7 @@ export type AgentMessageResult = { ok: true; messages: { id: number; to: string;
 export type LocalProvider = "local";
 export type EngineSettings = {
   runtime: string; provider: string;
-  model?: string; models?: { claude: string; codex: string };
+  model?: string; models?: { claude: string; codex: string; antigravity?: string };
   fallback_model?: string;
 };
 /** Choices and defaults come from fleet/settings.py in the owner-only settings reply. */
@@ -453,7 +453,7 @@ export const api = {
       settings: reply.settings, warnings: (reply.warnings ?? []).map((w) => w.message) })),
   // The server answers 204 with no body; call() reads that as {}.
   deleteAgent: (id: string) => call<Record<string, never>>(`/api/agents/${id}`, { method: "DELETE" }),
-  models: (provider: LocalProvider | "claude" | "codex" = "local") => call<ModelsReply>(`/api/models?provider=${provider}`),
+  models: (provider: LocalProvider | "claude" | "codex" | "antigravity" = "local") => call<ModelsReply>(`/api/models?provider=${provider}`),
   uploadAvatar: (id: string, image: string) =>
     call<AvatarReply>(`/api/agents/${id}/avatar`, { method: "POST", body: JSON.stringify({ image }) }),
 };
