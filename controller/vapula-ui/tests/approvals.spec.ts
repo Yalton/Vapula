@@ -173,3 +173,25 @@ test("a dismissal can be undone, and dismissing the last question returns to the
   await expect(page.getByTestId("inbox-approvals-yalt/Sundering")).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Inbox" })).toBeVisible();
 });
+
+test("PR URLs in approval body text render as clickable external links", async ({ page }) => {
+  await approvals(page, [
+    { id: "ab-pr", repo: "example-owner/example-app", session_label: "merge-review", items: [
+      item("ai-pr", "ab-pr", "Please review/merge example-owner/example-app#34", {
+        hands: true,
+        options: [],
+        body: [
+          "Please review and merge https://gitea.example/example-owner/example-app/pulls/34 (review flagged unverified mechanism(s) for owner check).",
+          "Vapula left this pull request open for the owner.",
+        ],
+      }),
+    ] },
+  ]);
+  const main = await openProject(page, "example-owner/example-app");
+  const card = main.getByRole("article", { name: "Please review/merge example-owner/example-app#34" });
+  const link = card.getByRole("link", { name: "https://gitea.example/example-owner/example-app/pulls/34" });
+  await expect(link).toBeVisible();
+  await expect(link).toHaveAttribute("href", "https://gitea.example/example-owner/example-app/pulls/34");
+  await expect(link).toHaveAttribute("target", "_blank");
+  await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+});
