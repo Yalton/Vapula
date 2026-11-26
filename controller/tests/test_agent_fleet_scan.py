@@ -11921,7 +11921,8 @@ class PinnedDispatchTests(unittest.TestCase):
         self.assertEqual(scan.launch_tier(self.bead("claude", "frontier"), "frontier", over), "claude")
         self.assertEqual(scan.launch_tier(self.bead("frontier", "frontier"), "frontier", over), "claude")
         self.assertIsNone(scan.launch_tier(self.bead("codex", "frontier"), "frontier", over))
-        self.assertIsNone(scan.launch_tier(mirror(), "frontier", over))  # unpinned: the fleet gate
+        self.assertEqual(scan.launch_tier(mirror(), "frontier", over), "local")  # unpinned S/M falls back to local
+        self.assertIsNone(scan.launch_tier({**mirror(), "labels": ["size:l"]}, "frontier", over))  # unpinned size:l: waits on fleet gate
         self.assertEqual(scan.pins_without_usage(full), ["agent:claude", "agent:codex", "agent:frontier"])
         self.assertIsNone(scan.launch_tier(self.bead("claude", "frontier"), "frontier", full))
 

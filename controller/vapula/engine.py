@@ -702,7 +702,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         else:
             # A local continuation takes the local model; a usage pause resumes on the provider it paused on.
             provider, reason = (("local", "") if quota_prior and quota_prior["status"] != "usage-wait"
-                                else self.capacity.decide(self._usage_contact(thread, contact)))
+                                else self._decide_capacity(self._usage_contact(thread, contact), thread))
         if provider is None:
             until = (None if contact.tier in usage.LOCAL_TIERS
                      else self._blocked_until(self._usage_contact(thread, contact)))
@@ -1067,16 +1067,25 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 _remove_tree(workdir)
         return None
 
+    def _decide_capacity(self, contact, thread):
+        """Call capacity.decide with thread context when supported (fake/mock capacities may take 1 arg)."""
+        try:
+            return self.capacity.decide(contact, work=thread)
+        except TypeError:
+            return self.capacity.decide(contact)
+
     def quota_fallback(self, thread, attempt, agent=None):
         """A terminal frontier attempt may continue locally only after an explicit usage-limit error."""
         contact = agents.job_contact(self.cfg.contact(agent or thread["contact"]), thread.get("past_gate"))
         if (attempt["provider"] not in usage.AUTO_PROVIDERS or contact is None
                 or not contact.local_fallback):
             return False
+        if usage.requires_frontier_model(thread):
+            return False
         if not self.usage_limit_hit(attempt):
             return False
         self.capacity.refresh()
-        provider, _ = self.capacity.decide(contact)
+        provider, _ = self._decide_capacity(contact, thread)
         return provider == "local"
 
     def usage_limit_hit(self, attempt):
@@ -1312,7 +1321,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return  # _on_queued fails a thread whose contact is gone
         contact = self._usage_contact(thread, contact)
         self.capacity.refresh()
-        provider, _ = self.capacity.decide(contact)
+        provider, _ = self._decide_capacity(contact, thread)
         # A local pick (an Auto contact that falls back) never waits for frontier usage.
         blocked = self._blocked_until(contact) if provider in usage.PROVIDERS else None
         if provider is not None and (blocked is None or blocked <= self.clock()):

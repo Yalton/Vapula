@@ -110,6 +110,15 @@ class AntigravityScannerTests(unittest.TestCase):
         self.assertEqual(scan.ticket_provider("antigravity"), "frontier")
         self.assertEqual(scan.current_tier({"labels": ["tier:antigravity"]}), "frontier")
 
+    def test_auto_smart_local_fallback_respects_frontier_required_labels(self):
+        all_full = {"claude": {"five_hour": 99.0, "seven_day": 99.0}, "codex": {"seven_day": 99.0},
+                    "antigravity": {"quota": 99.0}}
+        # size:l / frontier_only must wait for frontier reset (returns None).
+        self.assertIsNone(scan.launch_tier({"id": "b1", "labels": ["tier:frontier", "size:l"]}, "frontier", all_full))
+        self.assertIsNone(scan.launch_tier({"id": "b2", "labels": ["tier:frontier", "frontier_only"]}, "frontier", all_full))
+        # Normal S/M unpinned Auto bead falls back to local ($0) when a local ticket agent is configured.
+        self.assertEqual(scan.launch_tier({"id": "b3", "labels": ["tier:frontier"]}, "frontier", all_full), "local")
+
     def test_its_review_tier_is_antigravity(self):
         worker = scan.isolation.Worker("fleet-worker-0123456789abcdef", "docker:logs", "none", "s",
                                        scan.isolation.ANTIGRAVITY)

@@ -4461,11 +4461,24 @@ def pins_past_the_gate():
             if agent.engine.provider in (*usage.PROVIDERS, "frontier") and past_usage_gate(agent)]
 
 
+def _can_fallback_local(bead, agent):
+    """True when an unpinned/Auto bead can fall back to the local ($0) OpenCode tier."""
+    if "local" in avoided_providers(bead):
+        return False
+    if agent is not None and agent.engine.runtime == "auto":
+        return bool(agent.engine.fallback_model)
+    if FLEET_SETTINGS is None:
+        return False
+    return FLEET_SETTINGS.ticket_agent("local") is not None
+
+
 def launch_tier(bead, tier, used):
     """The concrete tier one launch of *bead* runs on, or None when its provider
-    has no usage left. Frontier resolves through the usage gate, except that a
-    bead pinned to a claude or codex agent waits for that provider only, and a
-    pin to an agent allowed past the gate runs until the vendor limit."""
+    has no usage left. Frontier resolves through the usage gate (picking lowest-usage
+    across AUTO_PROVIDERS), except that a bead pinned to a specific frontier provider
+    waits for that provider only. When no frontier provider is available under the gate,
+    an unpinned/Auto bead that does not explicitly require a frontier model falls back
+    to local ($0) if a local worker is configured."""
     if tier != "frontier":
         return tier
     pinned = pinned_agent_id(bead)
@@ -4477,8 +4490,13 @@ def launch_tier(bead, tier, used):
             return None
         # Antigravity has its own worker cap (antigravity.MAX_WORKERS): a full cap waits like usage.
         return None if provider == "antigravity" and antigravity_busy() else provider
-    return usage.choose_provider(used or {}, threshold=gate, allowed=tuple(
+    chosen = usage.choose_provider(used or {}, threshold=gate, allowed=tuple(
         name for name in usage.AUTO_PROVIDERS if name not in avoided_providers(bead)))
+    if chosen is not None:
+        return chosen
+    if not usage.requires_frontier_model(bead) and _can_fallback_local(bead, agent):
+        return "local"
+    return None
 
 
 def antigravity_busy():

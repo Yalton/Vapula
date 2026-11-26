@@ -124,6 +124,24 @@ class AntigravityUsageTests(unittest.TestCase):
         self.assertIsNone(usage.choose_provider(all_full))
         self.assertEqual(usage.unavailable_tiers(all_full), ["tier:frontier"])
 
+    def test_requires_frontier_model_distinguishes_frontier_required_from_auto_fallback(self):
+        # Pinned frontier providers always require frontier.
+        for p in ("claude", "codex", "antigravity"):
+            self.assertTrue(usage.requires_frontier_model({}, pinned_provider=p))
+        # Frontier-required labels wait for frontier reset.
+        for label in ("size:l", "size:xl", "frontier_only", "require_frontier", "frontier"):
+            self.assertTrue(usage.requires_frontier_model({"labels": [label]}), msg=label)
+        # Work-order / context_json flags.
+        self.assertTrue(usage.requires_frontier_model({"require_frontier": True}))
+        self.assertTrue(usage.requires_frontier_model({"context_json": '{"require_frontier": true}'}))
+        self.assertTrue(usage.requires_frontier_model({"context_json": '{"budget_class": "frontier"}'}))
+        self.assertFalse(usage.requires_frontier_model(
+            {"context_json": '{"budget_class": "frontier", "allow_local_fallback": true}'}))
+        # Normal unpinned Auto S/M tasks do NOT require frontier.
+        self.assertFalse(usage.requires_frontier_model({"labels": ["tier:frontier", "size:s"]}))
+        self.assertFalse(usage.requires_frontier_model({"labels": []}))
+        self.assertFalse(usage.requires_frontier_model(None))
+
     def test_it_clears_when_its_quota_resets(self):
         window = {"quota": 100.0, "resets_at": {"quota": 500.0}}
         self.assertEqual(usage.clears_at("antigravity", window, 70), 500.0)

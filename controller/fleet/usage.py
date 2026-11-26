@@ -1,6 +1,7 @@
 """Pure admission rules for directly measured frontier usage."""
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -61,6 +62,50 @@ def available(name, window, threshold=None):
     if not all(key in window for key in keys):
         return False
     return all(window[key] < threshold for key in keys)
+
+
+# Labels that mark a bead/job as explicitly requiring a frontier model (must wait on frontier
+# usage reset instead of falling back to local $0 when all frontier providers are gated).
+FRONTIER_REQUIRED_LABELS = frozenset({"size:l", "size:xl", "frontier_only", "require_frontier", "frontier"})
+
+
+def requires_frontier_model(work=None, *, pinned_provider=None) -> bool:
+    """True when *work* (bead, thread, or work-order mapping) explicitly requires a frontier model."""
+    if pinned_provider in PROVIDERS:
+        return True
+    if work is None:
+        return False
+    try:
+        mapping = work if isinstance(work, dict) else dict(work)
+    except (TypeError, ValueError):
+        return False
+    objects = [mapping]
+    meta = mapping.get("metadata")
+    if isinstance(meta, dict):
+        objects.append(meta)
+    ctx_raw = mapping.get("context_json")
+    if isinstance(ctx_raw, dict):
+        objects.append(ctx_raw)
+    elif isinstance(ctx_raw, str) and ctx_raw.strip():
+        try:
+            parsed = json.loads(ctx_raw)
+            if isinstance(parsed, dict):
+                objects.append(parsed)
+        except ValueError:
+            pass
+    for obj in objects:
+        labels = obj.get("labels")
+        if isinstance(labels, (list, tuple, set, frozenset)):
+            for label in labels:
+                if isinstance(label, str) and label.strip().lower() in FRONTIER_REQUIRED_LABELS:
+                    return True
+        if obj.get("require_frontier") is True or obj.get("frontier_only") is True:
+            return True
+        budget_class = obj.get("budget_class")
+        if isinstance(budget_class, str) and budget_class.strip().lower() == "frontier":
+            if obj.get("allow_local_fallback") is not True:
+                return True
+    return False
 
 
 def primary_used(name, window):
