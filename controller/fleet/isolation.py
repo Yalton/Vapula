@@ -785,6 +785,20 @@ _ELAPSED = re.compile(
 )
 
 
+_POOL_VERIFIER = None
+
+
+def set_pool_verifier(verifier):
+    """Register an optional compute-pool verifier for verify_with_status (vap-oq6f.15).
+
+    *verifier* is called as verifier(snapshot, command, timeout_seconds=timeout,
+    output_limit=VERIFY_OUTPUT_LIMIT, output_digest=output_digest) and returns either a
+    (passed, detail, returncode, digest) tuple or None to fall back to local Docker.
+    """
+    global _POOL_VERIFIER
+    _POOL_VERIFIER = verifier
+
+
 def output_digest(text: str) -> str:
     """SHA-256 of a verifier's whole output with elapsed times masked, to compare two runs."""
     return hashlib.sha256(_ELAPSED.sub(r"\1<elapsed>", text.strip()).encode()).hexdigest()
@@ -829,6 +843,17 @@ def verify_with_status(workspace: str | Path, command: str, *, timeout_seconds: 
         if (snapshot / "vendor").is_symlink():
             return False, "Go vendor directory cannot be a symlink", None, None
         timeout = VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+        needs_go_vendor = ((snapshot / "go.mod").is_file() and "go test" in command
+                           and not (snapshot / "vendor").exists())
+        pool_fn = _POOL_VERIFIER
+        if pool_fn is not None and ecosystem != "python" and evidence_dir is None and not needs_go_vendor:
+            try:
+                pool_result = pool_fn(snapshot, command, timeout_seconds=timeout,
+                                      output_limit=VERIFY_OUTPUT_LIMIT, output_digest=output_digest)
+            except Exception:  # noqa: BLE001 - pool failures fall back to local verify
+                pool_result = None
+            if pool_result is not None:
+                return pool_result
         image, script, python_mounts = IMAGE, "umask 0007; " + command, []
         if ecosystem == "python":
             try:

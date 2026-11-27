@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from fleet import isolation as fleet_isolation
 from fleet import settings as fleet_settings
 from vapula import (agents, callbacks, capacity, config, container_exits, engine, gitea, mcp, models,
                     orchestrator_reports, scan_trigger, server, tickets, worker_events)
@@ -245,6 +246,7 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
                                            "vapula": Path(os.environ.get("FLEET_GITEA_TOKEN_FILE") or
                                                           Path.home() / ".config/vapula/gitea-token")},
                      browser_bind_host=os.environ.get("VAPULA_HOST", "127.0.0.1"))
+    fleet_isolation.set_pool_verifier(app.compute_router.verify_snapshot)
     if handoff is not None:
         threading.Thread(target=_loop, args=("handoff", 2, wake, handoff.tick), daemon=True).start()
     server.serve(app, os.environ.get("VAPULA_HOST", "127.0.0.1"),

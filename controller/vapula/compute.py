@@ -32,7 +32,13 @@ import ipaddress
 import json
 import math
 import re
+import socket
 import tarfile
+import tempfile
+import threading
+import time
+import tomllib
+from pathlib import Path
 import tempfile
 import threading
 import time
@@ -1160,6 +1166,160 @@ class Router:
             run = self.store.compute_run(run_id)
         self._wake()
         return self.view(run)
+
+    # --- Controller verify offload (vap-oq6f.15) --------------------------------------
+
+    class _VerifyClient:
+        name = "vapula-verify"
+        max_compute_cores = 64
+        max_compute_runs = 32
+        max_compute_runs_per_hour = 1000
+
+    VERIFY_CLIENT = _VerifyClient()
+    VERIFY_MAX_FRAME = 1 << 20
+
+    def _verify_image_and_cpus(self, snapshot: Path, cfg) -> tuple[str, int] | None:
+        """Pick an allowlisted image and CPU count for verifying *snapshot*, or None."""
+        allowed = list(cfg.images)
+        if not allowed:
+            return None
+        image = None
+        cpus = 4
+        run_toml = snapshot / ".vapula" / "run.toml"
+        if run_toml.is_file():
+            try:
+                parsed = tomllib.loads(run_toml.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                parsed = {}
+            if isinstance(parsed, dict):
+                cand = parsed.get("image")
+                if isinstance(cand, str) and cand in allowed:
+                    image = cand
+                raw_cpus = parsed.get("cpus")
+                if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool) and 1 <= raw_cpus <= 64:
+                    cpus = raw_cpus
+        if image is None:
+            if "run-python:local" in allowed:
+                image = "run-python:local"
+            else:
+                image = allowed[0]
+        return image, cpus
+
+    @staticmethod
+    def _tar_snapshot(snapshot: Path, destination, *, limit: int = MAX_ARCHIVE_BYTES) -> int:
+        """Pack *snapshot* into a gzip tar file at *destination*; raise Refused if it exceeds *limit*."""
+        bounded = _BoundedArchive(destination, limit)
+        with tarfile.open(fileobj=bounded, mode="w|gz", format=tarfile.PAX_FORMAT) as archive:
+            for item in sorted(snapshot.iterdir()):
+                archive.add(item, arcname=item.name, recursive=True)
+        destination.flush()
+        size = destination.tell()
+        destination.seek(0)
+        return size
+
+    def _stream_verify(self, url, run_id, signed, request, archive, size, expires, *,
+                       timeout_seconds: float, output_limit: int) -> tuple[bytes, bool, dict] | None:
+        """Upload *archive* and read the runner's 5-byte framed stream; return (output, truncated, final) or None."""
+        headers = {"Authorization": f"Vapula-Ticket {signed}", "Content-Length": str(size),
+                   "Content-Type": "application/gzip",
+                   "Vapula-Run": base64.urlsafe_b64encode(ticket.canonical_request(request)).rstrip(b"=").decode()}
+        connection = self._runner_connection(url)
+        try:
+            connection.timeout = min(RUNNER_IO_TIMEOUT, max(1.0, expires - self.clock()))
+            connection.connect()
+            connection.request("POST", f"/v1/runs/{run_id}", headers=headers)
+            while chunk := archive.read(1 << 16):
+                connection.send(chunk)
+            connection.sock.settimeout(max(RUNNER_IO_TIMEOUT, float(timeout_seconds) + 30.0))
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    return None
+                buf = bytearray()
+                truncated = False
+
+                def exactly(count):
+                    data = response.read(count) if count else b""
+                    if len(data) != count:
+                        raise EOFError("stream ended before final frame")
+                    return data
+
+                while True:
+                    head = exactly(5)
+                    kind, frame_size = head[:1], int.from_bytes(head[1:], "big")
+                    if frame_size > self.VERIFY_MAX_FRAME or kind not in (b"O", b"K", b"X", b"E"):
+                        return None
+                    payload = exactly(frame_size)
+                    if kind == b"O":
+                        room = output_limit - len(buf)
+                        if room > 0:
+                            buf.extend(payload[:room])
+                        if len(payload) > room:
+                            truncated = True
+                    elif kind == b"K":
+                        continue
+                    elif kind == b"E":
+                        return None
+                    else:  # b"X"
+                        final = json.loads(payload)
+                        if not isinstance(final, dict):
+                            return None
+                        return bytes(buf), truncated, final
+        except (OSError, ValueError, EOFError, socket.timeout, http.client.HTTPException):
+            return None
+        finally:
+            connection.close()
+
+    def verify_snapshot(self, snapshot: Path, command: str, *, timeout_seconds: float,
+                        output_limit: int = 1048576, output_digest=None):
+        """Run a clean, network-isolated verification on a free pool host, or return None to fall back locally."""
+        cfg = self.config().compute
+        if not cfg.enabled:
+            return None
+        choice = self._verify_image_and_cpus(snapshot, cfg)
+        if choice is None:
+            return None
+        image, cpus = choice
+        run_timeout = max(1, int(math.ceil(timeout_seconds)))
+        # Clean, offline verify: network="none", no caches, never a warm slot, wait=0 (never queue).
+        request = {
+            "image": image,
+            "command": ["/bin/sh", "-c", "umask 0007; " + command],
+            "cpus": cpus,
+            "timeout": run_timeout,
+            "network": "none",
+            "caches": {},
+        }
+        try:
+            status, created, _headers = self.create(self.VERIFY_CLIENT, {"request": request, "wait": 0})
+        except (Refused, BadInput):
+            return None
+        if status != 201:
+            return None
+        run_id = created["run"]["id"]
+        runner_url = created["data_url"]
+        signed = created["ticket"]
+        expires = created["ticket_expires"]
+        try:
+            with tempfile.TemporaryFile() as archive:
+                size = self._tar_snapshot(snapshot, archive)
+                streamed = self._stream_verify(runner_url, run_id, signed, request, archive, size, expires,
+                                               timeout_seconds=timeout_seconds, output_limit=output_limit)
+        except (Refused, OSError, tarfile.TarError):
+            streamed = None
+        if streamed is None:
+            self._reference_failed(run_id, "controller verify fell back to local")
+            return None
+        raw_output, truncated, final = streamed
+        whole = raw_output.decode("utf-8", errors="replace")
+        if final.get("timed_out") or final.get("exit_code") is None:
+            detail = f"{whole[-12000:]}\nverification timed out after {timeout_seconds}s".strip()
+            return False, detail, None, None
+        code = int(final["exit_code"])
+        detail = whole[-12000:]
+        if truncated:
+            detail += f"\nverifier output exceeded {output_limit} bytes"
+        digest = output_digest(whole) if output_digest is not None else None
+        return code == 0, detail[-12000:], code, digest
 
 
 class ComputeRoutes:
