@@ -32,17 +32,15 @@ import ipaddress
 import json
 import math
 import re
+import secrets
 import socket
 import tarfile
 import tempfile
 import threading
 import time
 import tomllib
-from pathlib import Path
-import tempfile
-import threading
-import time
 from collections import Counter, deque
+from pathlib import Path
 from urllib.parse import urlsplit
 
 # The runner's ticket code. deploy.sh ships controller/ only, so the controller cannot import the
@@ -415,6 +413,8 @@ class Router:
         self._reference_archive_reserved = 0
         self._changed = threading.Condition()
         self.pause = self._pause
+        self._prune_requests = {}
+        self._prune_results = {}
 
     def _pause(self, seconds):
         with self._changed:
@@ -639,7 +639,7 @@ class Router:
 
     def heartbeat(self, runner, payload):
         body = _object(payload, "body", ("pressure", "running_runs", "disk", "slots", "busy", "busy_reason",
-                                         "host_cores", "cores_in_use_elsewhere"),
+                                         "host_cores", "cores_in_use_elsewhere", "prune_result"),
                        ("pressure", "running_runs"))
         busy, busy_reason = _busy(body)
         host_cores, in_use = _in_use(body)
@@ -691,8 +691,37 @@ class Router:
                 run = self.store.compute_run(run_id)
                 if run is not None and run["host"] == runner.name and run["state"] in ("cancelled", "failed"):
                     stop.append(run_id)
+            prune_res = body.get("prune_result")
+            if isinstance(prune_res, dict) and isinstance(prune_res.get("id"), str):
+                self._prune_results[runner.name] = prune_res
+                pending = self._prune_requests.get(runner.name)
+                if pending is not None and pending["id"] == prune_res["id"]:
+                    self._prune_requests.pop(runner.name, None)
+            pending_prune = self._prune_requests.get(runner.name)
         self._wake()
-        return {"stop": sorted(stop)}
+        answer = {"stop": sorted(stop)}
+        if pending_prune is not None:
+            answer["prune"] = {"id": pending_prune["id"], "all": pending_prune["all"]}
+        return answer
+
+    def request_prune(self, host=None, *, all_volumes=False):
+        """Queue an on-demand prune on *host* (or every registered host); delivered on next heartbeat."""
+        if host is not None:
+            if not isinstance(host, str) or not _HOST_NAME.fullmatch(host):
+                raise BadInput("host", "host must be a pool host's name")
+            if self.store.compute_host(host) is None:
+                raise Refused(404, f"no such pool host: {host}")
+            targets = [host]
+        else:
+            targets = [row["name"] for row in self.store.compute_hosts()]
+        queued = []
+        with self._lock:
+            for name in targets:
+                pid = secrets.token_hex(6)
+                entry = {"id": pid, "all": bool(all_volumes), "requested_at": self.clock()}
+                self._prune_requests[name] = entry
+                queued.append({"host": name, "id": pid, "all": entry["all"]})
+        return {"queued": queued}
 
     def result(self, runner, run_id, payload):
         body = _object(payload, "body", ("state", "exit_status", "reason", "timings"), ("state",))
@@ -1356,6 +1385,7 @@ class ComputeRoutes:
             ("POST", PREFIX + rf"/runs/{run}/stop", self._for_client(self._compute_stop)),
             ("POST", PREFIX + rf"/runs/{run}/ticket", self._for_client(self._compute_ticket)),
             ("GET", PREFIX + r"/pool", self._for_pool_reader(self._compute_pool)),
+            ("POST", PREFIX + r"/pool/prune", self._for_manager(self._compute_pool_prune)),
             ("POST", PREFIX + rf"/hosts/{host}/(disable|enable)", self._for_manager(self._compute_set_host_enabled)),
             ("POST", PREFIX + r"/hosts/register", self._for_runner(self._compute_register)),
             ("POST", PREFIX + r"/hosts/heartbeat", self._for_runner(self._compute_heartbeat)),
@@ -1456,6 +1486,21 @@ class ComputeRoutes:
         if not self.compute_router.store.compute_set_host_enabled(name, enabled, reason):
             raise Refused(404, f"no such pool host: {name}")
         return self._json(200, {"host": name, "enabled": enabled, "disabled_reason": "" if enabled else reason})
+
+    def _compute_pool_prune(self, _client, payload=None, query=None):
+        body = {} if payload is None else payload
+        if not isinstance(body, dict):
+            raise BadInput("body", "body must be a JSON object")
+        unknown = sorted(set(body) - {"host", "all"})
+        if unknown:
+            raise BadInput("body", f"body has unknown key {unknown[0][:40]!r}")
+        host = body.get("host")
+        if host == "":
+            host = None
+        all_volumes = body.get("all", False)
+        if not isinstance(all_volumes, bool):
+            raise BadInput("all", "all must be a boolean")
+        return self._json(202, self.compute_router.request_prune(host, all_volumes=all_volumes))
 
     # -- runner routes
     def _compute_register(self, runner, payload=None, query=None):

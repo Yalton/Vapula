@@ -251,6 +251,9 @@ class Control:
         self._next_beat = clock()
         self._next_report = clock()
         self._stopped: set = set()          # runs already cancelled on the controller's word
+        self.on_prune: Optional[Callable[[bool], dict]] = None
+        self._prune_seen: Optional[str] = None
+        self._prune_result: Optional[dict] = None
         self._wake = threading.Event()
         self._closing = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -494,6 +497,10 @@ class Control:
                     # What the slots and caches held when last measured; never asks Docker and never waits.
                     "disk": {"warm_bytes": self.service.slots.total_bytes(),
                              "cache_bytes": caches.total_bytes() if caches is not None else 0}}
+            with self._lock:
+                prune_result = self._prune_result
+            if prune_result is not None:
+                beat["prune_result"] = prune_result
             # A controller that took less than everything is offered everything again from time
             # to time: it may have been replaced by a newer one, which says nothing of it.
             again = self._knows < FULL and self._clock() >= self._retry_newer
@@ -544,6 +551,29 @@ class Control:
                     self._stopped.add(run_id)
                     log.info("run %s: stopped at the controller's request", _line(run_id, 64))
             self._stopped &= set(listed)
+            if prune_result is not None:
+                with self._lock:
+                    if self._prune_result is prune_result:
+                        self._prune_result = None
+            prune_cmd = answer.get("prune")
+            if (isinstance(prune_cmd, dict) and isinstance(prune_cmd.get("id"), str)
+                    and prune_cmd["id"] != self._prune_seen and self.on_prune is not None):
+                pid = prune_cmd["id"]
+                all_volumes = bool(prune_cmd.get("all", False))
+                self._prune_seen = pid
+                cb = self.on_prune
+
+                def _run_prune():
+                    try:
+                        counts = cb(all_volumes)
+                    except Exception:  # noqa: BLE001
+                        log.exception("on-demand prune %s failed", pid)
+                        counts = {"slots_removed": 0, "caches_removed": 0, "images_removed": 0, "failures": 1}
+                    with self._lock:
+                        self._prune_result = {"id": pid, **counts}
+                    self._wake.set()
+
+                threading.Thread(target=_run_prune, name=f"vapula-prune-{pid}", daemon=True).start()
             return ""
         return "heartbeat: the controller does not keep this host registered"
 

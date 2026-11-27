@@ -68,6 +68,8 @@ def main(argv=None) -> int:
     sweeper.start()
     pruner = Pruner(server.service)
     server.service.disk_short = pruner.ask
+    if control is not None:
+        control.on_prune = lambda all_volumes: pruner.prune_now(all_volumes=all_volumes)
     pruner.start()
     try:
         server.serve_forever()

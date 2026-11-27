@@ -256,6 +256,28 @@ class Pruner:
         ASKED_MIN_SECONDS."""
         self._wake.set()
 
+    def prune_now(self, *, all_volumes: bool = False) -> dict:
+        """Run an on-demand prune pass (vap-oq6f.46) and return counts of removed volumes.
+
+        With *all_volumes* true, removes every unheld warm slot and cache volume regardless of
+        age (never touching any volume held by a live run, and only this runner's own labelled
+        volumes). Never raises for Docker errors.
+        """
+        age = 0 if all_volumes else self.max_age
+        self._last = self._clock()
+        done = self.slots.prune(age, stop=self._stop.is_set)
+        cache_done = self.caches.prune(age, stop=self._stop.is_set) if self.caches is not None else warm.Pruned()
+        if not all_volumes:
+            self._prune_budget(done, cache_done)
+        images_done = (self.images.prune(self.image_max_age, stop=self._stop.is_set)
+                       if self.images is not None and self.image_max_age > 0 else ImagesPruned())
+        return {
+            "slots_removed": len(done.removed),
+            "caches_removed": len(cache_done.removed),
+            "images_removed": len(images_done.removed),
+            "failures": done.failures + cache_done.failures + images_done.failures,
+        }
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             listed = True
