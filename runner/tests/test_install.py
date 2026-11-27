@@ -611,3 +611,33 @@ def test_the_unit_file_in_the_repository_is_the_hand_install_plus_the_wait(host)
     assert "ExecStart=@PYTHON@ -u -m vapula_runner --config %h/.config/vapula-runner/config.json\n" in unit
     assert unit.count("@PYTHON@") == 1
     assert "[Unit]" in unit and "[Service]" in unit and unit.rstrip().endswith("WantedBy=default.target")
+
+
+def test_fence_apply_falls_back_to_nftables_when_docker_user_is_absent(host, tmp_path):
+    conf = tmp_path / "fence.conf"
+    conf.write_text("user=nobody\nport=8787\nfence=1\nallow=10.1.2.3:8081\ndns=10.0.0.2\n")
+    # Put a fake nft on PATH and hide iptables-restore so --dry-run selects nftables without invoking iptables.
+    bin_dir = tmp_path / "nftbin"
+    bin_dir.mkdir()
+    for name in ("bash", "cat", "chmod", "cp", "dirname", "grep", "head", "mkdir", "mv", "rm", "rmdir", "sed", "touch"):
+        src = Path("/usr/bin") / name
+        if not src.exists():
+            src = Path("/bin") / name
+        if src.exists():
+            (bin_dir / name).symlink_to(src)
+    (bin_dir / "id").write_text("#!/bin/sh\necho 0\n")
+    (bin_dir / "id").chmod(0o755)
+    nft = bin_dir / "nft"
+    nft.write_text("#!/bin/sh\nexit 0\n")
+    nft.chmod(0o755)
+    env = {"PATH": str(bin_dir), "HOME": str(host.home)}
+    done = subprocess.run(["bash", str(RUNNER / "install.sh"), "fence-apply", "--dry-run", "--conf", str(conf)],
+                          env=env, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, said(done)
+    assert "+ nft -f -, with:" in done.stdout
+    assert "table inet vapula_run_fence {" in done.stdout
+    assert 'iifname "vaprun0" ip daddr 10.1.2.3 tcp dport 8081 accept' in done.stdout
+    assert 'iifname "vaprun0" ip daddr 10.0.0.2 udp dport 53 accept' in done.stdout
+    assert 'iifname "vaprun0" ip daddr 10.0.0.0/8 reject with icmpx type port-unreachable' in done.stdout
+    assert 'iifname "vaprun0" meta nfproto ipv6 reject with icmpx type port-unreachable' in done.stdout
+    assert "the fence is in place for the run network (vaprun0, nftables)" in done.stdout
