@@ -47,6 +47,7 @@ RUN groupadd --gid 10001 worker \
     && install -d -o worker -g worker /workspace /home/worker/.nuget \
         /home/worker/.nuget/packages
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK=1 \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 USER 10001:1000
