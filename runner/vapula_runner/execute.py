@@ -153,7 +153,7 @@ class RunSpec:
     network: str = "bridge"         # a Docker network name, or "none"
     caches: Sequence[CacheVolume] = ()
     warm: Sequence[WarmMount] = ()  # from warm.Slots.acquire(), never from a request as it is
-    pids_limit: int = 256
+    pids_limit: int = 1024          # measured dotnet8 8-core peak ~522 threads (vap-oq6f.21)
     # The container's group. It must own the workspace files, so by default it
     # is the group the runner itself runs as (1000 on the fleet's hosts).
     gid: int | None = None
