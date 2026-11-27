@@ -1594,10 +1594,15 @@ class Store(ApprovalsMixin):
         return self._rows(f"SELECT * FROM threads WHERE kind = 'direct' AND state IN ({marks})"
                           f" ORDER BY created_at, id", tuple(states))
 
-    def ended_threads(self, states, before):
-        """Chats and team jobs in *states* last changed before *before* (an ISO timestamp from now())."""
+    def ended_threads(self, states, before=None):
+        """Chats and team jobs in *states* last changed before *before* (an ISO timestamp from now()).
+
+        When *before* is None, return all matching threads oldest-first (used under disk pressure)."""
         states = sorted(states)
         marks = ",".join("?" for _ in states)
+        if before is None:
+            return self._rows(f"SELECT * FROM threads WHERE kind IN ('direct', 'team') AND state IN ({marks})"
+                              f" ORDER BY updated_at, id", tuple(states))
         return self._rows(f"SELECT * FROM threads WHERE kind IN ('direct', 'team') AND state IN ({marks})"
                           f" AND updated_at < ? ORDER BY updated_at, id", (*states, before))
 
