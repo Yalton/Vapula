@@ -420,7 +420,8 @@ class CiTests(unittest.TestCase):
                 self.assertEqual(self.eng.prune_workspaces(), [])  # nothing left to remove
 
     def test_recent_and_running_chats_keep_their_checkouts(self):
-        for state, days in (("merged", 6), ("failed", 6), ("stopped", 6), ("stalled", 6), ("running", 30)):
+        for state, days in (("done", 0), ("merged", 0), ("failed", 0), ("stopped", 0),
+                            ("stalled", 6), ("running", 30)):
             with self.subTest(state=state, days=days):
                 made = self.checkouts()
                 self.ended(state, days)
@@ -428,6 +429,25 @@ class CiTests(unittest.TestCase):
                 for path in made:
                     self.assertTrue(path.exists(), path)
                     shutil.rmtree(path) if path.is_dir() else path.unlink()
+
+    def test_finished_and_stopped_chats_prune_after_one_day_and_clean_review_side_files(self):
+        for state in ("done", "merged", "failed", "stopped"):
+            with self.subTest(state=state):
+                made = self.checkouts()
+                thread_repo = self.root / f"{self.tid}-1-thread"
+                side_files = [
+                    self.root / f"{thread_repo.name}.review-contracts.json",
+                    self.root / f"{thread_repo.name}.review-1.json",
+                    self.root / f"{thread_repo.name}.worker-evidence.bead-1",
+                ]
+                for sf in side_files:
+                    sf.write_text("{}")
+                    made.append(sf)
+                self.ended(state, days=2)
+                self.assertEqual(self.eng.prune_workspaces(), [self.tid])
+                for path in made:
+                    self.assertFalse(path.exists(), path)
+                self.assertEqual(self.eng.prune_workspaces(), [])
 
     def test_stopped_chat_checkouts_and_repair_base_are_removed_after_grace_period(self):
         made = self.checkouts()
@@ -521,6 +541,70 @@ class CiTests(unittest.TestCase):
         self.assertIsNotNone(msg)
         self.assertIn("87%", msg)
         self.assertEqual(alerts, [msg])
+
+    def test_disk_pressure_prunes_oldest_checkouts_ignoring_grace_until_target(self):
+        Usage = shutil._ntuple_diskusage
+        gib = 1024 ** 3
+        # Below trigger threshold: pressure pruning is a no-op.
+        self.eng.disk_usage = lambda _p: Usage(100 * gib, 80 * gib, 20 * gib)
+        made0 = self.checkouts()
+        self.ended("stopped", days=0)
+        self.assertEqual(self.eng.prune_workspaces_under_pressure(), [])
+        self.assertTrue(all(p.exists() for p in made0))
+
+        # Create three recent (0-day-old) threads: oldest stopped, middle stalled (with 2 checkouts),
+        # newest stopped, plus an active running thread.
+        older_tid = self.tid
+        stalled_tid = self.store.create_direct("local", "o/r", "stalled job")
+        stalled_old = self.root / f"o-r-{stalled_tid}-1-old"
+        stalled_new = self.root / f"o-r-{stalled_tid}-1-new"
+        a1 = self.store.new_attempt(stalled_tid, f"direct/{stalled_tid}", str(stalled_old), "local")
+        self.store.update_attempt(a1, finished_at="t")
+        a2 = self.store.new_attempt(stalled_tid, f"direct/{stalled_tid}", str(stalled_new), "local")
+        self.store.update_attempt(a2, finished_at="t")
+        for p in (stalled_old, stalled_new):
+            p.mkdir()
+            (p / "work.txt").write_text("work")
+        self.store.set_state(stalled_tid, "stalled")
+
+        newest_tid = self.store.create_direct("local", "o/r", "newest stopped")
+        newest_dir = self.root / f"o-r-{newest_tid}-1"
+        a3 = self.store.new_attempt(newest_tid, f"direct/{newest_tid}", str(newest_dir), "local")
+        self.store.update_attempt(a3, finished_at="t")
+        newest_dir.mkdir()
+        self.store.set_state(newest_tid, "stopped")
+
+        running_tid = self.store.create_direct("local", "o/r", "active job")
+        running_dir = self.root / f"o-r-{running_tid}-1"
+        self.store.new_attempt(running_tid, f"direct/{running_tid}", str(running_dir), "local")
+        running_dir.mkdir()
+        self.store.set_state(running_tid, "running")
+
+        with sqlite3.connect(self.root / "m.db") as db:
+            db.execute("UPDATE threads SET updated_at = '2026-10-01T01:00:00+00:00' WHERE id = ?", (older_tid,))
+            db.execute("UPDATE threads SET updated_at = '2026-10-01T02:00:00+00:00' WHERE id = ?", (stalled_tid,))
+            db.execute("UPDATE threads SET updated_at = '2026-10-01T03:00:00+00:00' WHERE id = ?", (newest_tid,))
+            db.execute("UPDATE threads SET updated_at = '2026-10-01T00:00:00+00:00' WHERE id = ?", (running_tid,))
+
+        # Simulate disk usage dropping as checkouts are removed:
+        # starts at 90% (10 GiB free); removing older_tid frees 10 GiB -> 80% (still >= 75%);
+        # removing stalled_old frees 10 GiB -> 70% (< 75% target), so newest_tid is spared.
+        def fake_usage(_p):
+            used = 70
+            if any(p.exists() for p in made0):
+                used += 10
+            if stalled_old.exists():
+                used += 10
+            return Usage(100 * gib, used * gib, (100 - used) * gib)
+
+        self.eng.disk_usage = fake_usage
+        pruned = self.eng.prune_workspaces_under_pressure()
+        self.assertEqual(pruned, [older_tid, stalled_tid])
+        self.assertFalse(any(p.exists() for p in made0))
+        self.assertFalse(stalled_old.exists())
+        self.assertTrue(stalled_new.exists())  # stalled resume workspace preserved even under pressure
+        self.assertTrue(newest_dir.exists())  # spared once usage fell below 75% target
+        self.assertTrue(running_dir.exists())  # active job untouched
 
     def test_a_chat_with_a_running_worker_or_verification_keeps_its_checkouts(self):
         made = self.checkouts()

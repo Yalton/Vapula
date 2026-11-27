@@ -46,12 +46,16 @@ ASSUMPTIONS = ".fleet-assumptions.md"
 ASSUMPTION_LIMIT = 4000
 MAX_STEP_FAILURES = 5  # consecutive raising steps before a thread is given up...
 GIVE_UP_AFTER_SECONDS = 1800  # ...and only once this long has passed since the first of them
-WORKSPACE_RETENTION = timedelta(days=7)  # grace period before pruning ended, stopped or stalled checkouts
-PRUNABLE = {"done", "merged", "failed", "stopped", "stalled"}
+WORKSPACE_RETENTION = timedelta(days=7)  # grace period before pruning stalled direct checkouts
+FINISHED_WORKSPACE_RETENTION = timedelta(days=1)  # grace period for finished/stopped threads and planning chats
+FINISHED_PRUNABLE = {"done", "merged", "failed", "stopped"}
+PRUNABLE = FINISHED_PRUNABLE | {"stalled"}
 # A project's planning chat: every turn clones afresh, so nothing in its checkouts is ever resumed.
 PROJECT_PRUNABLE = {"stopped", "stalled", "planned"}
 PRUNE_PER_PASS = 10  # threads whose checkouts one sweep removes; a backlog takes several sweeps
 WORKSPACE_DISK_ALERT_PERCENT = 85  # alert before the workspace filesystem passes 90%
+WORKSPACE_DISK_PRUNE_PERCENT = 85  # start emergency pruning when workspace usage reaches this percent
+WORKSPACE_DISK_TARGET_PERCENT = 75  # stop emergency pruning once usage falls below this percent
 MERGEABILITY_CONFIRM_SECONDS = 120
 MIRROR_LINKS_PER_PASS = 5  # beads whose missing bd dependency links one reconcile pass adds
 REPO_REQUEST = ".fleet-repo-request.json"  # pre-upgrade location, inside the checkout
@@ -3938,28 +3942,92 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 for key in [k for k in self._unmergeable if k.startswith(f"{thread_id}/")]:
                     del self._unmergeable[key]
 
-    def prune_workspaces(self):
-        """Remove checkouts of finished, stopped and stalled jobs after WORKSPACE_RETENTION.
+    @classmethod
+    def _retention_for(cls, thread):
+        """Return the normal grace period before *thread*'s checkouts are pruned."""
+        if thread.get("project_id") or thread["state"] in FINISHED_PRUNABLE:
+            return FINISHED_WORKSPACE_RETENTION
+        return WORKSPACE_RETENTION
 
-        Finished (done, merged, failed) and stopped jobs lose every checkout; stalled
-        direct jobs keep their newest workspace so they can still be resumed. Project
-        planning chats keep nothing (every turn clones afresh). The thread and its
-        history stay; only delete forgets it. Also reaps stale base-verification
+    def prune_workspaces(self):
+        """Remove checkouts of finished, stopped and stalled jobs after their retention window.
+
+        Finished (done, merged, failed), stopped, and project planning chats are pruned after
+        FINISHED_WORKSPACE_RETENTION (1 day) and lose every checkout; stalled direct jobs wait
+        WORKSPACE_RETENTION (7 days) and keep their newest workspace so they can still be resumed.
+        The thread and its history stay; only delete forgets it. Also reaps stale base-verification
         checkouts left by an interrupted controller.
         Each thread's removal holds the engine lock, so one pass removes at most
         PRUNE_PER_PASS threads' checkouts. Returns the ids whose checkouts were removed."""
         self._reap_base_checkouts()
-        before = (datetime.fromtimestamp(self.clock(), timezone.utc)
-                  - WORKSPACE_RETENTION).isoformat(timespec="seconds")
+        now_dt = datetime.fromtimestamp(self.clock(), timezone.utc)
+        short_before = (now_dt - min(FINISHED_WORKSPACE_RETENTION, WORKSPACE_RETENTION)).isoformat(timespec="seconds")
         pruned = []
-        for ended in self.store.ended_threads(PRUNABLE | PROJECT_PRUNABLE, before):
+        for ended in self.store.ended_threads(PRUNABLE | PROJECT_PRUNABLE, short_before):
             if len(pruned) >= PRUNE_PER_PASS:
                 break
             with self.lock:  # one thread at a time: the engine's tick waits for one removal at most
                 thread = self.store.thread(ended["id"])
-                if thread is None or thread["updated_at"] >= before or not self._prunable(thread):
+                if thread is None or not self._prunable(thread):
+                    continue
+                cutoff = (now_dt - self._retention_for(thread)).isoformat(timespec="seconds")
+                if thread["updated_at"] >= cutoff:
                     continue
                 # A planning chat waits on its project, not on a delete: only a running turn holds it.
+                if (self.store.live_attempts(thread["id"]) if thread.get("project_id")
+                        else self.store.delete_problem(thread["id"])):
+                    continue
+                try:
+                    keep = self._keep_for_stalled(thread, self.store.attempts(thread["id"]))
+                    if self._remove_workspaces(thread, keep=keep, prune_only=True):
+                        pruned.append(thread["id"])
+                except Exception as exc:  # noqa: BLE001 - try again at the next sweep
+                    print(f"vapula: could not remove the checkouts of {thread['id']}: {self._clean(exc)}",
+                          file=sys.stderr)
+        return pruned
+
+    def _workspace_disk_usage(self):
+        """Return (used_pct, free_bytes) for workspace_root, or None if unavailable.
+
+        Uses (total - free) / total rather than used / total so Linux ext4 root-reserved
+        blocks are accounted for: non-root services fail when *free* hits zero."""
+        target = self.workspace_root
+        while not target.exists() and target.parent != target:
+            target = target.parent
+        try:
+            usage_info = self.disk_usage(target)
+        except OSError:
+            return None
+        if usage_info.total <= 0:
+            return None
+        used_pct = ((usage_info.total - usage_info.free) / usage_info.total) * 100.0
+        return used_pct, usage_info.free
+
+    def prune_workspaces_under_pressure(self, *, trigger_percent=WORKSPACE_DISK_PRUNE_PERCENT,
+                                        target_percent=WORKSPACE_DISK_TARGET_PERCENT):
+        """Prune oldest prunable checkouts ignoring grace periods when disk usage is high.
+
+        Triggered when workspace disk usage reaches *trigger_percent*; removes oldest
+        finished, stopped, planning, and stalled checkouts until usage drops below
+        *target_percent* or no prunable checkouts remain. Stalled direct threads still
+        preserve their newest workspace so resume is never broken.
+        Returns the thread ids whose checkouts were removed."""
+        usage_now = self._workspace_disk_usage()
+        if usage_now is None or usage_now[0] < trigger_percent:
+            return []
+        self._reap_base_checkouts()
+        usage_now = self._workspace_disk_usage()
+        if usage_now is None or usage_now[0] < target_percent:
+            return []
+        pruned = []
+        for ended in self.store.ended_threads(PRUNABLE | PROJECT_PRUNABLE):
+            usage_now = self._workspace_disk_usage()
+            if usage_now is None or usage_now[0] < target_percent:
+                break
+            with self.lock:
+                thread = self.store.thread(ended["id"])
+                if thread is None or not self._prunable(thread):
+                    continue
                 if (self.store.live_attempts(thread["id"]) if thread.get("project_id")
                         else self.store.delete_problem(thread["id"])):
                     continue
@@ -3975,22 +4043,14 @@ class Engine(workflow_lifecycle.DirectLifecycle):
     def check_workspace_disk(self, threshold_percent=WORKSPACE_DISK_ALERT_PERCENT):
         """Record an alert when the workspace filesystem reaches *threshold_percent* full.
 
-        Uses (total - free) / total rather than used / total so Linux ext4 root-reserved
-        blocks are accounted for: non-root services fail when *free* hits zero.
         Returns the alert message when recorded, or None when below threshold or unavailable."""
-        target = self.workspace_root
-        while not target.exists() and target.parent != target:
-            target = target.parent
-        try:
-            usage_info = self.disk_usage(target)
-        except OSError:
+        usage_now = self._workspace_disk_usage()
+        if usage_now is None:
             return None
-        if usage_info.total <= 0:
-            return None
-        used_pct = ((usage_info.total - usage_info.free) / usage_info.total) * 100.0
+        used_pct, free_bytes = usage_now
         if used_pct < threshold_percent:
             return None
-        free_gib = usage_info.free / (1024 ** 3)
+        free_gib = free_bytes / (1024 ** 3)
         free_label = f"{free_gib:.0f}" if free_gib >= 10 else f"{free_gib:.1f}"
         message = (f"Workspace disk usage at {self.workspace_root} is {int(used_pct)}% "
                    f"({free_label} GiB free, alert threshold {threshold_percent}%)")
@@ -4074,6 +4134,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             paths.update((repo, Path(str(repo) + ".tmp"), Path(f"{repo}-repair-base"),
                           assumptions_path(repo), pr_body_path(repo), repo_request_path(repo)))
             paths.update(root.glob(f"{repo.name}.bead*.json"))
+            paths.update(root.glob(f"{repo.name}.review-*.json"))
+            paths.update(root.glob(f"{repo.name}.worker-evidence*"))
         if keep:
             kept = {Path(p).resolve(strict=False) for p in keep}
             paths = {p for p in paths if p.resolve(strict=False) not in kept}
