@@ -36,6 +36,7 @@ BRIDGE=vaprun0
 LABEL=vapula.runner=1
 CHAIN_FWD=VAPULA-RUN-FWD
 CHAIN_IN=VAPULA-RUN-IN
+NFT_TABLE=vapula_run_fence
 # What a run container may not reach: private, carrier-shared and link-local
 # addresses. Everything else (the internet) stays open.
 BLOCKED="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16"
@@ -919,6 +920,42 @@ fence_rules() {
     say "COMMIT"
 }
 
+# Equivalent fence as an atomic nftables ruleset, used when Docker runs with the nftables
+# backend (or iptables/DOCKER-USER is absent). IPv6 stays disabled on the run network and
+# is rejected here as well.
+nft_fence_rules() {
+    local item range
+    say "table inet $NFT_TABLE"
+    say "delete table inet $NFT_TABLE"
+    say "table inet $NFT_TABLE {"
+    say "    chain forward {"
+    say "        type filter hook forward priority -1; policy accept;"
+    for item in ${conf_allow[@]+"${conf_allow[@]}"}; do
+        say "        iifname \"$BRIDGE\" ip daddr ${item%:*} tcp dport ${item##*:} accept"
+    done
+    for item in ${conf_dns[@]+"${conf_dns[@]}"}; do
+        say "        iifname \"$BRIDGE\" ip daddr $item udp dport 53 accept"
+        say "        iifname \"$BRIDGE\" ip daddr $item tcp dport 53 accept"
+    done
+    for range in $BLOCKED; do
+        say "        iifname \"$BRIDGE\" ip daddr $range reject with icmpx type port-unreachable"
+    done
+    say "        iifname \"$BRIDGE\" meta nfproto ipv6 reject with icmpx type port-unreachable"
+    say "    }"
+    say "    chain input {"
+    say "        type filter hook input priority -1; policy accept;"
+    for item in ${conf_allow[@]+"${conf_allow[@]}"}; do
+        say "        iifname \"$BRIDGE\" ip daddr ${item%:*} tcp dport ${item##*:} accept"
+    done
+    for item in ${conf_dns[@]+"${conf_dns[@]}"}; do
+        say "        iifname \"$BRIDGE\" ip daddr $item udp dport 53 accept"
+        say "        iifname \"$BRIDGE\" ip daddr $item tcp dport 53 accept"
+    done
+    say "        iifname \"$BRIDGE\" reject with icmpx type port-unreachable"
+    say "    }"
+    say "}"
+}
+
 # Put a jump to CHAIN at the top of PARENT for packets that come from the run network.
 ensure_jump() {
     local parent=$1 chain=$2
@@ -930,7 +967,7 @@ ensure_jump() {
 }
 
 cmd_fence_apply() {
-    local conf=$FENCE_CONF
+    local conf=$FENCE_CONF backend=iptables
     while [ $# -gt 0 ]; do
         case $1 in
             --conf) need_value "$@"; conf=$2; shift 2 ;;
@@ -942,21 +979,36 @@ cmd_fence_apply() {
     load_fence_conf "$conf"
     [ "$conf_fence" = 1 ] || { say "no fence configured in $conf"; return 0; }
     if [ "$DRY" = 1 ]; then
-        say "+ iptables-restore -w --noflush, with:"
-        fence_rules | sed 's/^/    /'
+        if ! { have iptables && have iptables-restore; } && have nft; then
+            backend=nftables
+        fi
+        if [ "$backend" = nftables ]; then
+            say "+ nft -f -, with:"
+            nft_fence_rules | sed 's/^/    /'
+        else
+            say "+ iptables-restore -w --noflush, with:"
+            fence_rules | sed 's/^/    /'
+            ensure_jump DOCKER-USER "$CHAIN_FWD"
+            ensure_jump INPUT "$CHAIN_IN"
+        fi
     else
-        have iptables && have iptables-restore || { rm -f "$MARKER"; die "no iptables on this host: the fence cannot be put in place"; }
-        # Docker makes DOCKER-USER and sends every forwarded packet through it first. Without
-        # it Docker is not running, or not filtering with iptables, and the fence would hold nothing.
-        iptables -w -S DOCKER-USER >/dev/null 2>&1 || { rm -f "$MARKER"; die "there is no DOCKER-USER chain: Docker is not running, or does not use iptables on this host (daemon.json: iptables false, or the nftables firewall backend). The fence is not in place and the runner will not start."; }
-        fence_rules | iptables-restore -w --noflush || { rm -f "$MARKER"; die "failed to apply fence rules"; }
+        if have iptables && have iptables-restore && iptables -w -S DOCKER-USER >/dev/null 2>&1; then
+            backend=iptables
+            fence_rules | iptables-restore -w --noflush || { rm -f "$MARKER"; die "failed to apply fence rules"; }
+            ensure_jump DOCKER-USER "$CHAIN_FWD"
+            ensure_jump INPUT "$CHAIN_IN"
+        elif have nft; then
+            backend=nftables
+            nft_fence_rules | nft -f - || { rm -f "$MARKER"; die "failed to apply nftables fence rules"; }
+        else
+            rm -f "$MARKER"
+            die "neither iptables (with DOCKER-USER) nor nft is available on this host: the fence is not in place and the runner will not start."
+        fi
     fi
-    ensure_jump DOCKER-USER "$CHAIN_FWD"
-    ensure_jump INPUT "$CHAIN_IN"
     # What the runner's unit waits for. /run is emptied at boot, as the rules are.
     run mkdir -p "$MARKER_DIR"
     run touch "$MARKER"
-    say "the fence is in place for the run network ($BRIDGE)"
+    say "the fence is in place for the run network ($BRIDGE, $backend)"
 }
 
 cmd_fence_remove() {
@@ -972,16 +1024,22 @@ cmd_fence_remove() {
         say "+ iptables -w -D DOCKER-USER -i $BRIDGE -j $CHAIN_FWD   (until none is left)"
         say "+ iptables -w -D INPUT -i $BRIDGE -j $CHAIN_IN   (until none is left)"
         say "+ iptables -w -F $CHAIN_FWD; iptables -w -X $CHAIN_FWD; iptables -w -F $CHAIN_IN; iptables -w -X $CHAIN_IN"
-    elif have iptables; then
-        while iptables -w -D DOCKER-USER -i "$BRIDGE" -j "$CHAIN_FWD" 2>/dev/null; do :; done
-        while iptables -w -D INPUT -i "$BRIDGE" -j "$CHAIN_IN" 2>/dev/null; do :; done
-        local chain
-        for chain in "$CHAIN_FWD" "$CHAIN_IN"; do
-            if iptables -w -S "$chain" >/dev/null 2>&1; then
-                iptables -w -F "$chain"
-                iptables -w -X "$chain"
-            fi
-        done
+        say "+ nft delete table inet $NFT_TABLE   (if present)"
+    else
+        if have iptables; then
+            while iptables -w -D DOCKER-USER -i "$BRIDGE" -j "$CHAIN_FWD" 2>/dev/null; do :; done
+            while iptables -w -D INPUT -i "$BRIDGE" -j "$CHAIN_IN" 2>/dev/null; do :; done
+            local chain
+            for chain in "$CHAIN_FWD" "$CHAIN_IN"; do
+                if iptables -w -S "$chain" >/dev/null 2>&1; then
+                    iptables -w -F "$chain"
+                    iptables -w -X "$chain"
+                fi
+            done
+        fi
+        if have nft && nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+            nft delete table inet "$NFT_TABLE"
+        fi
     fi
     run rmdir "$MARKER_DIR" 2>/dev/null || true
 }
@@ -1218,10 +1276,13 @@ cmd_root_check() {
     local bad=0
     load_fence_conf "$FENCE_CONF"
     if [ "$conf_fence" = 1 ]; then
-        if iptables -w -C DOCKER-USER -i "$BRIDGE" -j "$CHAIN_FWD" 2>/dev/null && iptables -w -C INPUT -i "$BRIDGE" -j "$CHAIN_IN" 2>/dev/null; then
-            say "fence: in place for $BRIDGE"
+        if have iptables && iptables -w -C DOCKER-USER -i "$BRIDGE" -j "$CHAIN_FWD" 2>/dev/null && iptables -w -C INPUT -i "$BRIDGE" -j "$CHAIN_IN" 2>/dev/null; then
+            say "fence: in place for $BRIDGE (iptables)"
             iptables -w -S "$CHAIN_FWD"
             iptables -w -S "$CHAIN_IN"
+        elif have nft && nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+            say "fence: in place for $BRIDGE (nftables)"
+            nft list table inet "$NFT_TABLE"
         else
             say "fence: NOT in place (sudo systemctl restart $FENCE_UNIT; journalctl -u $FENCE_UNIT)"
             bad=1
