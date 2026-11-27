@@ -159,9 +159,22 @@ class PollTests(unittest.TestCase):
 
     def test_an_expired_sign_in_needs_the_owner(self):
         home = signed_in(self.root)
-        run = FakeRun(code=1, err="error: Authentication expired. Please log back in.")
-        with self.assertRaises(subscription.CredentialMissing):
-            antigravity.usage_window(home, run=run, now=NOW, binary="/bin/agy")
+        for err in (
+            "error: Authentication expired. Please log back in.",
+            "Error: authentication required. Run 'agy' to log in, then retry.",
+            "error: authentication failed or timed out",
+        ):
+            with self.subTest(err=err):
+                run = FakeRun(code=1, err=err)
+                with self.assertRaises(subscription.CredentialMissing):
+                    antigravity.usage_window(home, run=run, now=NOW, binary="/bin/agy")
+
+    def test_default_poll_timeout_stays_under_http_client_budget_timeout(self):
+        home = signed_in(self.root)
+        run = FakeRun(out=json.dumps({"buckets": [{"modelId": "m", "remainingFraction": 0.5}]}))
+        antigravity.usage_window(home, run=run, now=NOW, binary="/opt/agy")
+        self.assertEqual(antigravity.POLL_TIMEOUT, 12)
+        self.assertEqual(run.calls[0][3], 12)
 
     def test_a_failed_run_is_a_redacted_poll_error(self):
         home = signed_in(self.root)

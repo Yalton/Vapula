@@ -274,6 +274,44 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(results, [{"Authorization": "Bearer fresh-access"}])
         release.set()
 
+    def test_antigravity_needs_login_skips_repolling_until_gemini_dir_changes(self):
+        agy_home = self.root / "agy"
+        (agy_home / ".gemini").mkdir(parents=True)
+        cred_file = agy_home / ".gemini" / "oauth_creds.json"
+        cred_file.write_text('{"refresh_token": "expired"}')
+
+        now = [1000.0]
+        polls = []
+        expired = [True]
+
+        def fake_poll():
+            polls.append(now[0])
+            if expired[0]:
+                raise subscription.CredentialMissing("agy says the sign-in expired")
+            return {"quota": 10.0}
+
+        store = credentials.CredentialStore(
+            self.root, clock=lambda: now[0], antigravity_poll=fake_poll,
+            antigravity_ttl=120.0, antigravity_home=agy_home,
+        )
+        first = store.antigravity_status()
+        self.assertEqual(first["state"], "needs-login")
+        self.assertEqual(len(polls), 1)
+
+        # Past the 120s TTL: unchanged .gemini signature must NOT re-poll agy.
+        now[0] += 600.0
+        second = store.antigravity_status()
+        self.assertEqual(second["state"], "needs-login")
+        self.assertEqual(len(polls), 1)
+
+        # Once the owner logs in again (modifying .gemini), re-poll immediately even within TTL.
+        expired[0] = False
+        cred_file.write_text('{"refresh_token": "fresh-new-token-value"}')
+        now[0] += 5.0
+        recovered = store.antigravity_status()
+        self.assertEqual(recovered, {"state": "ok", "window": {"quota": 10.0}, "detail": ""})
+        self.assertEqual(len(polls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
