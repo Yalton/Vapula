@@ -141,6 +141,8 @@ class ApiClient:
     max_compute_runs_per_hour: int = MAX_COMPUTE_RUNS_PER_HOUR
     # May disable/enable pool hosts and trigger on-demand pool prunes (vap-oq6f.59, vap-oq6f.46).
     may_manage_compute: bool = False
+    # May request labels listed in compute.exclusive_labels (vap-oq6f.41): takes a whole pool host.
+    may_require_exclusive: bool = False
     # May submit new fleet jobs (submit_job / POST /api/v1/jobs) and steer/stop jobs (vap-q4d0).
     # Defaults to True for backwards compatibility; peer/read-only tokens set this to False so they
     # keep read visibility without being able to queue or modify jobs.
@@ -230,6 +232,9 @@ class ComputeConfig:
     # requires one is alone on its host for as long as it runs. A run that does not require one
     # may still use a host that carries it.
     exclusive_labels: tuple[str, ...] = ()
+    # Maximum seconds a waiting exclusive run may hold a busy host closed to new jobs while draining
+    # (vap-oq6f.41). 0 disables the drain hold.
+    exclusive_hold_seconds: int = 900
     # A host whose CPU pressure is above this is given no run (COMPUTE_HIGH_PRESSURE above says
     # what is measured); a run waits for one below it. 100 is never exceeded: the rule is off.
     high_pressure: float = COMPUTE_HIGH_PRESSURE
@@ -398,6 +403,9 @@ def _api_client(raw, contact_ids) -> ApiClient:
     may_manage_compute = raw.get("may_manage_compute", False)
     if not isinstance(may_manage_compute, bool):
         raise ConfigError(f"api client {name}: may_manage_compute must be true or false")
+    may_exclusive = raw.get("may_require_exclusive", False)
+    if not isinstance(may_exclusive, bool):
+        raise ConfigError(f"api client {name}: may_require_exclusive must be true or false")
     compute_caps = []
     for key, default in (("max_compute_runs", MAX_COMPUTE_RUNS), ("max_compute_cores", MAX_COMPUTE_CORES),
                          ("max_compute_runs_per_hour", MAX_COMPUTE_RUNS_PER_HOUR)):
@@ -410,18 +418,23 @@ def _api_client(raw, contact_ids) -> ApiClient:
         raise ConfigError(f"api client {name}: may_submit_jobs must be true or false")
     return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap, may_merge,
                      may_pass_gate, may_report, may_goal, may_hand_off, may_compute, *compute_caps,
-                     may_manage_compute=may_manage_compute, may_submit_jobs=may_submit)
+                     may_manage_compute=may_manage_compute, may_require_exclusive=may_exclusive,
+                     may_submit_jobs=may_submit)
 
 
 def _compute(raw) -> ComputeConfig:
     if not isinstance(raw, dict) or set(raw) - {"enabled", "runners", "images", "exclusive_labels",
-                                                "high_pressure", "reference_archive_budget_bytes"}:
-        raise ConfigError("compute must contain only enabled, runners, images, exclusive_labels "
-                          "high_pressure and reference_archive_budget_bytes")
+                                                "exclusive_hold_seconds", "high_pressure",
+                                                "reference_archive_budget_bytes"}:
+        raise ConfigError("compute must contain only enabled, runners, images, exclusive_labels, "
+                          "exclusive_hold_seconds, high_pressure and reference_archive_budget_bytes")
 
     archive_budget = raw.get("reference_archive_budget_bytes", COMPUTE_REFERENCE_ARCHIVE_BUDGET_BYTES)
     if type(archive_budget) is not int or archive_budget < 1:
         raise ConfigError("compute.reference_archive_budget_bytes must be a positive integer")
+    hold_seconds = raw.get("exclusive_hold_seconds", 900)
+    if type(hold_seconds) is not int or hold_seconds < 0:
+        raise ConfigError("compute.exclusive_hold_seconds must be a non-negative integer")
 
     def pressure(value, where):
         if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
@@ -475,7 +488,8 @@ def _compute(raw) -> ComputeConfig:
     # One secret per runner: a shared one would let a ticket for one host open another.
     if len({r.ticket_secret for r in runners}) != len(runners):
         raise ConfigError("two compute runners share a ticket_secret")
-    return ComputeConfig(enabled, tuple(runners), tuple(images), tuple(sorted(exclusive)), high_pressure,
+    return ComputeConfig(enabled, tuple(runners), tuple(images), tuple(sorted(exclusive)),
+                         exclusive_hold_seconds=hold_seconds, high_pressure=high_pressure,
                          reference_archive_budget_bytes=archive_budget)
 
 

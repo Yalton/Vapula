@@ -1369,8 +1369,13 @@ class ExclusiveTests(RouterCase):
 
     def setUp(self):
         super().setUp()
+        clients = tuple(
+            dataclasses.replace(c, may_require_exclusive=True) if c.name == "ancilla" else c
+            for c in self.cfg.api_clients
+        )
         self.app.cfg = self.cfg = dataclasses.replace(
-            self.cfg, compute=dataclasses.replace(self.cfg.compute, exclusive_labels=("gpu",)))
+            self.cfg, api_clients=clients,
+            compute=dataclasses.replace(self.cfg.compute, exclusive_labels=("gpu",)))
         self.register(labels=["python", "gpu"])
         self.actions = []
 
@@ -1521,6 +1526,33 @@ class ExclusiveTests(RouterCase):
             self.cfg, compute=dataclasses.replace(self.cfg.compute, exclusive_labels=()))
         self.assertEqual(self.start(request=self.request(cpus=1))["host"], "mlbox")
         self.assertEqual(self.run_row(holder)["state"], "running")
+
+    def test_exclusive_label_requires_may_require_exclusive_scope(self):
+        clients = tuple(
+            dataclasses.replace(c, may_require_exclusive=False) if c.name == "ancilla" else c
+            for c in self.cfg.api_clients
+        )
+        self.app.cfg = self.cfg = dataclasses.replace(self.cfg, api_clients=clients)
+        status, body = self.submit(requires=["gpu"])
+        self.assertEqual(status, 403, body)
+        self.assertIn("may_require_exclusive", body["error"])
+        # Ordinary runs still work without may_require_exclusive.
+        self.assertEqual(self.start(requires=["python"])["host"], "mlbox")
+
+    def test_exclusive_drain_hold_expires_after_exclusive_hold_seconds(self):
+        self.app.cfg = self.cfg = dataclasses.replace(
+            self.cfg, compute=dataclasses.replace(self.cfg.compute, exclusive_hold_seconds=60))
+        holder = self.start(request=self.request(cpus=1))["run"]["id"]
+        whole = self.queue("other", labels=["gpu"])
+        small = self.queue("ancilla")
+        self.beat(running=[holder])
+        # Within the 60s hold cap, the waiting exclusive run keeps mlbox closed to small.
+        self.assertEqual([self.place(whole), self.place(small)], [None, None])
+        # Once the hold cap expires (while holder stays live via heartbeats), mlbox is no longer held closed.
+        for _ in range(4):
+            self.clock.at += 20
+            self.beat(running=[holder])
+        self.assertEqual([self.place(whole), self.place(small)], [None, "mlbox"])
 
 
 class QueueTests(RouterCase):

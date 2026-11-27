@@ -172,6 +172,8 @@ def main(argv=None, path=None) -> None:
                         help="may run commands on pool hosts (experimental compute offload; default off)")
     parser.add_argument("--may-manage-compute", action=argparse.BooleanOptionalAction, default=None,
                         help="may disable/enable or prune compute pool hosts over the API (default off)")
+    parser.add_argument("--may-require-exclusive", action=argparse.BooleanOptionalAction, default=None,
+                        help="may require labels in compute.exclusive_labels to take a whole pool host (default off)")
     parser.add_argument("--max-compute-runs", type=int, default=None,
                         help=f"compute runs it may have queued or running at once (default {config.MAX_COMPUTE_RUNS})")
     parser.add_argument("--max-compute-cores", type=int, default=None,
@@ -228,6 +230,7 @@ def main(argv=None, path=None) -> None:
                        ("may_hand_off_projects", args.may_hand_off_projects),
                        ("may_run_compute", args.may_run_compute),
                        ("may_manage_compute", args.may_manage_compute),
+                       ("may_require_exclusive", args.may_require_exclusive),
                        ("max_compute_runs", args.max_compute_runs),
                        ("max_compute_cores", args.max_compute_cores),
                        ("max_compute_runs_per_hour", args.max_compute_runs_per_hour),
@@ -246,6 +249,7 @@ def main(argv=None, path=None) -> None:
     entry.setdefault("may_hand_off_projects", False)
     entry.setdefault("may_run_compute", False)
     entry.setdefault("may_manage_compute", False)
+    entry.setdefault("may_require_exclusive", False)
     token, entry["token_sha256"] = config.new_token()
     secret = None
     if args.rotate_secret or not entry.get("callback_secret"):
