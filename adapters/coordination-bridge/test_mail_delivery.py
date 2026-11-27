@@ -836,6 +836,32 @@ class MailTests(unittest.TestCase):
         self.assertEqual(calls[0]["token"], "secret-csrf-token")
         self.assertEqual(self.acks(), [("cm-agy1", "surfaced")])
 
+    def test_antigravity_captures_creds_from_hook_env_and_sibling_without_shell_tool(self):
+        conv1 = "conv-turn1-env"
+        conv2 = "conv-turn1-sibling"
+        pid = os.getpid()
+        path1 = hook.state_path("antigravity", conv1, pid)
+        agy1 = path1.with_suffix(".agy")
+        rec = hook.process_record(pid)
+        bridge.save_state(path1, {"ownerPid": pid, "ownerBirth": rec[1], "runtime": "antigravity"})
+        # 1. Direct env capture on turn 1 (e.g. SessionStart / PreInvocation hook env).
+        with patch.dict(os.environ, {
+            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:44444",
+            "ANTIGRAVITY_CSRF_TOKEN": "turn1-csrf",
+            "ANTIGRAVITY_CONVERSATION_ID": conv1,
+        }):
+            self.assertTrue(hook.capture_antigravity_env(agy1, conv_id=conv1))
+        self.assertEqual(hook.read_json(agy1), {"address": "127.0.0.1:44444", "token": "turn1-csrf"})
+
+        # 2. Sibling conversation in the same live agy process reuses .agy without a shell command.
+        path2 = hook.state_path("antigravity", conv2, pid)
+        agy2 = path2.with_suffix(".agy")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+            os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+            self.assertTrue(hook.capture_antigravity_api(pid, conv2, agy2))
+        self.assertEqual(hook.read_json(agy2), {"address": "127.0.0.1:44444", "token": "turn1-csrf"})
+
     def test_managed_codex_daemon_presence_survives_restart(self):
         codex_home = Path(self.temp.name) / "codex-home"
         daemon_dir = codex_home / "app-server-daemon"
