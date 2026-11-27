@@ -93,7 +93,7 @@ class WorkerListenerTests(unittest.TestCase):
                                  or listener), \
                     patch.object(entry, "stop_worker_listener",
                                  side_effect=lambda httpd: order.append(("stop", httpd))), \
-                    patch.object(entry, "run", side_effect=lambda *a: order.append("run") or (
+                    patch.object(entry, "run", side_effect=lambda *a, **kw: order.append("run") or (
                         run_effect and run_effect())):
                 try:
                     entry.main()
