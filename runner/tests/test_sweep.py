@@ -373,7 +373,7 @@ def test_a_run_admitted_whose_container_does_not_exist_yet_is_not_swept(port, do
     found = sweeper(port)
     assert found.sweep().directories == []                          # admitted: no directory, no container
     port.service.prepare(record, ticket.expires)
-    assert left(port) == ["outputs", "started.log", "vrun-r1"] and docker.containers() == []
+    assert left(port) == ["image-usage.json", "outputs", "started.log", "vrun-r1"] and docker.containers() == []
     done = found.sweep()
     assert (done.containers, done.directories) == ([], []) and "vrun-r1" in left(port)
     port.service.abandon(record)
@@ -874,7 +874,8 @@ def test_a_runner_killed_during_a_run_removes_what_it_left_when_it_starts_again_
                     process.kill()
                     process.wait(timeout=20)
                 process.stderr.close()
-    assert sorted(path.name for path in work.iterdir()) == ["outputs", "started.log"]
+    assert sorted(path.name for path in work.iterdir()) in (
+        ["outputs", "started.log"], ["image-usage.json", "outputs", "started.log"])
     # The killed runner's `docker start --attach` ends with its container.
     assert wait_until(lambda: (state / "killed-vrun-r1").exists())
 

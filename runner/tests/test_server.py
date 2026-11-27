@@ -521,7 +521,7 @@ class Port:
         """Run directories and kept outputs; the journal, the outputs directory and the records of
         the warm slots are the daemon's own."""
         return sorted(str(path.relative_to(self.work_root)) for path in self.work_root.rglob("*")
-                      if path.name not in ("outputs", "started.log")
+                      if path.name not in ("outputs", "started.log", "image-usage.json")
                       and path.relative_to(self.work_root).parts[0] != "warm")
 
 
@@ -1343,7 +1343,8 @@ def test_the_daemon_starts_from_its_configuration_file_and_stops_on_sigterm(tmp_
         if daemon.poll() is None:
             daemon.kill()
         daemon.stderr.close()
-    assert sorted(path.name for path in (tmp_path / "work").iterdir()) == ["outputs", "started.log"]
+    assert sorted(path.name for path in (tmp_path / "work").iterdir()) in (
+        ["outputs", "started.log"], ["image-usage.json", "outputs", "started.log"])
 
 
 def test_the_daemon_refuses_a_bad_configuration(tmp_path):

@@ -310,7 +310,8 @@ are open to change once step 1 has been measured.
 | `warm_max_total_slots` | 64 (mine, not measured) | Most warm slots this runner keeps over all repositories together, at least 1. A new tree evicts the least recently used free one; if runs hold them all, the run is cold. |
 | `busy_locks` | none | Lock files of other work on this host: a list of at most 16 absolute paths (no `~`). While another process holds one of them with an exclusive `flock`, the runner takes no new run and tells the controller the host is busy. See "Other work on the host". |
 | `prune_interval` | 3600 (spec: hourly) | Seconds between two passes of the pruner, at least 1. The first pass runs when the daemon starts. |
-| `prune_unused_seconds` | 1209600 (spec: 14 days) | A warm slot not used for longer than this is deleted by the pruner. At least 60. |
+| `prune_unused_seconds` | 1209600 (spec: 14 days) | A warm slot or cache volume not used for longer than this is deleted by the pruner. At least 60. |
+| `prune_image_unused_seconds` | 2592000 (spec: 30 days) | An allowlisted run image not used for longer than this is deleted by the pruner (`docker image rm` without `-f`, skipped if another tag or any container uses it). `0` disables image pruning. |
 | `prune_min_free_bytes` | 10737418240 (mine, not measured) | When a run starts and the file system of `work_root`, or the one Docker keeps its data on, has less free than this, a pruning pass is asked for now. The run does not wait for it. While Docker's is that short, a run that asks for a warm slot runs cold. 0: never asked, never cold for this. |
 | `header_timeout` | 10 | Seconds for a request's first line and headers, in all. |
 | `body_idle_timeout` | 30 | Seconds an upload may send nothing. |

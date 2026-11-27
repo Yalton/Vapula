@@ -2251,7 +2251,7 @@ class RealRunnerTests(ClientCase):
     def left_behind(self):
         work = self.tmp / "work"
         return sorted(str(path.relative_to(work)) for path in work.rglob("*")
-                      if path.name not in ("outputs", "started.log"))
+                      if path.name not in ("outputs", "started.log", "image-usage.json"))
 
     def test_the_runner_with_a_stand_in_docker_takes_the_snapshot_and_passes_the_status_through(self):
         state = self.tmp / "docker-state"

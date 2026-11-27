@@ -820,7 +820,8 @@ def test_the_daemon_registers_reports_a_run_cancelled_by_sigterm_and_never_shows
     logged = first + rest
     assert "registered with the controller as testbox" in logged and "stopped" in logged
     assert TOKEN not in logged and SECRET not in logged
-    assert sorted(path.name for path in (tmp_path / "work").iterdir()) == ["outputs", "started.log"]
+    assert sorted(path.name for path in (tmp_path / "work").iterdir()) in (
+        ["outputs", "started.log"], ["image-usage.json", "outputs", "started.log"])
     assert list((tmp_path / "docker-state").glob("container-*")) == []
 
 

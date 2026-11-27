@@ -153,6 +153,7 @@ class Config:
     # and the free space under the work root below which the start of a run asks for a pass now.
     prune_interval: float = 3600            # spec: hourly
     prune_unused_seconds: float = 14 * 86400
+    prune_image_unused_seconds: float = 30 * 86400  # spec: 30 days; 0 disables image pruning
     prune_min_free_bytes: int = 10 * GIB    # mine, not measured; 0: a run never asks for a pass
     # The controller (control.py). Both empty: the runner stands alone and talks to nobody.
     controller_url: str = ""                # Vapula's address, such as http://192.168.1.10:8800
@@ -216,6 +217,7 @@ class Config:
         number("sweep_min_age", 0)
         number("prune_interval", 1)
         number("prune_unused_seconds", 60)
+        number("prune_image_unused_seconds", 0)
         number("prune_min_free_bytes", 0, whole=True)
         for name in ("default_memory", "max_memory"):
             need(isinstance(getattr(self, name), str) and bool(_SIZE.fullmatch(getattr(self, name))),
@@ -968,6 +970,9 @@ class Service:
                                   max_slot_bytes=config.warm_max_slot_bytes, budget_bytes=config.warm_budget_bytes,
                                   max_total_slots=config.warm_max_total_slots,
                                   other_bytes=self.caches.total_bytes)
+        from .prune import ImageUsage
+        self.images = ImageUsage(self.work_root, docker=self.docker, allowed_images=config.images,
+                                 active_images=self.active_images)
         # The directory Docker keeps its volumes under, once `find_docker_root` has found it.
         self.docker_root: Optional[Path] = None
         # Run ids a ticket has started, until that ticket expires. Kept on disk
@@ -1062,9 +1067,15 @@ class Service:
             self._active += 1
             return record
 
+    def active_images(self) -> set[str]:
+        """Images currently used by active (unfinished) runs on this Service."""
+        with self._lock:
+            return {rec.request.image for rec in self._records.values() if not rec.done.is_set()}
+
     def prepare(self, record: Record, expires: int) -> ex.RunSpec:
         """Make the run's directory and record that its ticket has started a run."""
         request = record.request
+        self.images.record(request.image)
         try:
             workspace = ex.create_run_dir(self.work_root, record.run_id, request.image)
         except FileExistsError:
