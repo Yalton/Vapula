@@ -561,11 +561,13 @@ class Router:
                 if other["warm_key"]:
                     busy.setdefault(taken["name"], set()).add(other["warm_key"])
             elif self._exclusive(other["labels"]):
-                could = [host for host in hosts if host["name"] not in held and live(host, now)
-                         and takes(host, cores=other["cores"], labels=other["labels"],
-                                   pinned=other["pinned_host"], cpus=other["cpus"], memory=other["memory_bytes"])]
-                if could and not any(host["name"] in empty for host in could):
-                    held.add(min(could, key=lambda host: (running[host["name"]], host["name"]))["name"])
+                hold_cap = self.config().compute.exclusive_hold_seconds
+                if hold_cap > 0 and (now - other["queued_at"]) <= hold_cap:
+                    could = [host for host in hosts if host["name"] not in held and live(host, now)
+                             and takes(host, cores=other["cores"], labels=other["labels"],
+                                       pinned=other["pinned_host"], cpus=other["cpus"], memory=other["memory_bytes"])]
+                    if could and not any(host["name"] in empty for host in could):
+                        held.add(min(could, key=lambda host: (running[host["name"]], host["name"]))["name"])
         return choose(run)
 
     def _unplaceable(self, *, cores, labels, pinned, cpus, memory):
@@ -793,6 +795,8 @@ class Router:
         if cores > client.max_compute_cores:
             raise Refused(403, f"request.cpus is above this client's max_compute_cores "
                                f"({client.max_compute_cores})")
+        if self._exclusive(labels) and not client.may_require_exclusive:
+            raise Refused(403, "exclusive labels require may_require_exclusive")
         return request, labels, wait, pinned, repo, cores, cpus, memory, self.slot_key(client, request.get("warm"))
 
     @staticmethod
