@@ -148,6 +148,8 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
         if time.monotonic() - last_reap[0] > 60:
             eng.reap_orphans()
             tickets.prune()
+            for thread_id in eng.prune_intermediate_workspaces():
+                print(f"vapula: pruned intermediate checkouts of {thread_id}", file=sys.stderr)
             last_reap[0] = time.monotonic()
         if last_prune[0] is None or time.monotonic() - last_prune[0] > 3600:
             pruned = eng.prune_workspaces()

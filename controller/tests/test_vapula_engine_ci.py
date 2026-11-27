@@ -606,6 +606,44 @@ class CiTests(unittest.TestCase):
         self.assertTrue(newest_dir.exists())  # spared once usage fell below 75% target
         self.assertTrue(running_dir.exists())  # active job untouched
 
+    def test_intermediate_checkouts_are_pruned_immediately_on_end_or_stall(self):
+        self.eng.beads = True
+        for state in ("done", "merged", "failed", "stopped", "stalled"):
+            with self.subTest(state=state):
+                tid = self.store.create_direct("local", "o/r", f"multi-attempt {state}")
+                thread_repo = self.root / f"{tid}-1-thread"
+                plan_dir = self.root / f"{tid}-1-plan"
+                bead_dir = self.root / f"{tid}-1-bead1-1"
+                bead_ctrl = self.root / f"{bead_dir.name}-controller"
+                repair_base = self.root / f"{thread_repo.name}-repair-base"
+                review_dir = self.root / f"{thread_repo.name}-publication-review-1"
+                repair_dir = self.root / f"{thread_repo.name}-publication-repair-1"
+
+                plan_id = self.store.new_attempt(tid, f"direct/{tid}", str(plan_dir), "local", role="plan")
+                self.store.update_attempt(plan_id, finished_at="t")
+                bead_id = self.store.new_attempt(tid, f"direct/{tid}", str(bead_dir), "local", bead_seq=1)
+                self.store.update_attempt(bead_id, finished_at="t", commit_sha="abc1234")
+                rev_id = self.store.new_attempt(tid, f"direct/{tid}", str(review_dir), "local",
+                                                bead_seq=1, role="publication-review", continuation_of=bead_id)
+                self.store.update_attempt(rev_id, finished_at="t")
+                rep_id = self.store.new_attempt(tid, f"direct/{tid}", str(repair_dir), "local",
+                                                bead_seq=1, role="publication-repair", continuation_of=bead_id)
+                self.store.update_attempt(rep_id, finished_at="t")
+                intermediates = [plan_dir, bead_dir, bead_ctrl, repair_base, review_dir, repair_dir]
+                for path in [thread_repo, *intermediates]:
+                    path.mkdir()
+                    (path / "work.txt").write_text("work")
+                self.store.set_state(tid, state)
+
+                # Immediately (0 days old), all intermediate copies go while the latest -thread stays.
+                self.assertEqual(self.eng.prune_intermediate_workspaces(), [tid])
+                self.assertTrue(thread_repo.exists())
+                for path in intermediates:
+                    self.assertFalse(path.exists(), path)
+                # Second pass is a no-op.
+                self.assertEqual(self.eng.prune_intermediate_workspaces(), [])
+                self.assertTrue(thread_repo.exists())
+
     def test_a_chat_with_a_running_worker_or_verification_keeps_its_checkouts(self):
         made = self.checkouts()
         self.ended("merged", days=8)

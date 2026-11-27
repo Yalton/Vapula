@@ -4003,6 +4003,51 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         used_pct = ((usage_info.total - usage_info.free) / usage_info.total) * 100.0
         return used_pct, usage_info.free
 
+    def _keep_for_grace(self, thread, attempts):
+        """Return at most the single latest workspace (or -thread repo) to keep during the grace window.
+
+        Stalled direct jobs use _keep_for_stalled() so resume is always preserved. Finished/stopped
+        direct jobs keep at most their latest -thread repo or newest worker checkout; all
+        intermediate -plan, -bead*, -controller, -repair*, and review copies are pruned at once."""
+        if thread["state"] == "stalled":
+            return self._keep_for_stalled(thread, attempts)
+        current_repo = self.thread_repo(thread)
+        if current_repo.is_dir():
+            return {current_repo}
+        chosen = next((Path(a["workspace"]) for a in reversed(attempts)
+                       if not a["role"] and Path(a["workspace"]).is_dir()), None)
+        if chosen is None:
+            chosen = next((Path(a["workspace"]) for a in reversed(attempts)
+                           if Path(a["workspace"]).is_dir()), None)
+        return {chosen} if chosen is not None else set()
+
+    def prune_intermediate_workspaces(self):
+        """Immediately prune intermediate (-plan, -bead*, -controller, -repair*, review) checkouts
+        once a direct job enters done/merged/stopped/stalled/failed, keeping at most the single
+        latest workspace or -thread repo during the grace window.
+
+        Returns the thread ids whose intermediate checkouts were removed."""
+        pruned = []
+        for ended in self.store.ended_threads(PRUNABLE):
+            if len(pruned) >= PRUNE_PER_PASS:
+                break
+            if ended["kind"] != "direct" or ended.get("project_id"):
+                continue
+            with self.lock:
+                thread = self.store.thread(ended["id"])
+                if thread is None or thread["kind"] != "direct" or thread.get("project_id"):
+                    continue
+                if thread["state"] not in PRUNABLE or self.store.delete_problem(thread["id"]):
+                    continue
+                try:
+                    keep = self._keep_for_grace(thread, self.store.attempts(thread["id"]))
+                    if self._remove_workspaces(thread, keep=keep, prune_only=True):
+                        pruned.append(thread["id"])
+                except Exception as exc:  # noqa: BLE001 - try again on the next sweep
+                    print(f"vapula: could not prune intermediate checkouts of {thread['id']}: {self._clean(exc)}",
+                          file=sys.stderr)
+        return pruned
+
     def prune_workspaces_under_pressure(self, *, trigger_percent=WORKSPACE_DISK_PRUNE_PERCENT,
                                         target_percent=WORKSPACE_DISK_TARGET_PERCENT):
         """Prune oldest prunable checkouts ignoring grace periods when disk usage is high.
