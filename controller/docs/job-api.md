@@ -566,6 +566,8 @@ A ticket is signed while the run is `running` and for one hour after it ended, h
 
 ### GET /api/v1/compute/pool
 
+Requires `may_run_compute` or `may_manage_compute`.
+
 ```json
 {"queue": 0, "exclusive_labels": ["gpu"],
  "hosts": [{"name": "mlbox", "labels": ["python"], "cores": 16, "free_cores": 12,
@@ -590,3 +592,7 @@ Runner only. `{"pressure": 2.5, "running_runs": ["r-..."], "disk": {"warm_bytes"
 ### POST /api/v1/compute/runs/{id}/result
 
 Runner only, for a run given to its own host; any other id is 404. `{"state": "finished", "exit_status": 0, "timings": {"run": 41.2}}`, `{"state": "failed", "reason": "image pull failed"}` or `{"state": "cancelled"}`. Answers `{"recorded": true, "state": "finished"}`; a report for a run that already has a result answers 200 with `"recorded": false`, so a runner that retries can stop.
+
+### POST /api/v1/compute/hosts/{name}/disable and POST /api/v1/compute/hosts/{name}/enable
+
+Requires `may_manage_compute`. Takes a pool host out of (or puts it back into) scheduling without restarting the controller. `disable` accepts an optional `{"reason": "..."}` (up to 200 printable characters, shown in `GET /api/v1/compute/pool` and cleared on `enable`). Answers `{"host": "mlbox", "enabled": false, "disabled_reason": "..."}` or `404` for an unknown host. Also exposed via `vapula pool list`, `vapula pool disable <host> [--reason ...]`, and `vapula pool enable <host>`.

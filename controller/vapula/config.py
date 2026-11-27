@@ -139,6 +139,8 @@ class ApiClient:
     max_compute_runs: int = MAX_COMPUTE_RUNS
     max_compute_cores: int = MAX_COMPUTE_CORES
     max_compute_runs_per_hour: int = MAX_COMPUTE_RUNS_PER_HOUR
+    # May disable/enable pool hosts and trigger on-demand pool prunes (vap-oq6f.59, vap-oq6f.46).
+    may_manage_compute: bool = False
     # May submit new fleet jobs (submit_job / POST /api/v1/jobs) and steer/stop jobs (vap-q4d0).
     # Defaults to True for backwards compatibility; peer/read-only tokens set this to False so they
     # keep read visibility without being able to queue or modify jobs.
@@ -287,6 +289,10 @@ class Config:
         """Whether *client* may use the compute routes: the feature is on and it holds the scope."""
         return self.compute.enabled and client is not None and client.may_run_compute
 
+    def may_manage_compute(self, client):
+        """Whether *client* may manage pool hosts (disable/enable/prune): compute on and scope granted."""
+        return self.compute.enabled and client is not None and client.may_manage_compute
+
     def limit(self, name):
         return dict(self.team_limits).get(name, TEAM_LIMITS[name])
 
@@ -389,6 +395,9 @@ def _api_client(raw, contact_ids) -> ApiClient:
     may_compute = raw.get("may_run_compute", False)
     if not isinstance(may_compute, bool):
         raise ConfigError(f"api client {name}: may_run_compute must be true or false")
+    may_manage_compute = raw.get("may_manage_compute", False)
+    if not isinstance(may_manage_compute, bool):
+        raise ConfigError(f"api client {name}: may_manage_compute must be true or false")
     compute_caps = []
     for key, default in (("max_compute_runs", MAX_COMPUTE_RUNS), ("max_compute_cores", MAX_COMPUTE_CORES),
                          ("max_compute_runs_per_hour", MAX_COMPUTE_RUNS_PER_HOUR)):
@@ -401,7 +410,7 @@ def _api_client(raw, contact_ids) -> ApiClient:
         raise ConfigError(f"api client {name}: may_submit_jobs must be true or false")
     return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap, may_merge,
                      may_pass_gate, may_report, may_goal, may_hand_off, may_compute, *compute_caps,
-                     may_submit_jobs=may_submit)
+                     may_manage_compute=may_manage_compute, may_submit_jobs=may_submit)
 
 
 def _compute(raw) -> ComputeConfig:
