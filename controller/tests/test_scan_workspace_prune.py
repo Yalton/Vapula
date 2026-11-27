@@ -22,8 +22,8 @@ SPEC.loader.exec_module(scan)
 import fleet_test_guard  # noqa: E402
 
 NOW = datetime(2026, 10, 23, 12, 0, tzinfo=timezone.utc)
-OLD = (NOW - timedelta(days=9)).isoformat().replace("+00:00", "Z")
-RECENT = (NOW - timedelta(days=2)).isoformat().replace("+00:00", "Z")
+OLD = (NOW - timedelta(days=2)).isoformat().replace("+00:00", "Z")
+RECENT = (NOW - timedelta(hours=12)).isoformat().replace("+00:00", "Z")
 
 
 def bead(bead_id, *, status="closed", closed_at=OLD, labels=(), **metadata):

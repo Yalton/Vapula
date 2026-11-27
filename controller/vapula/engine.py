@@ -53,7 +53,7 @@ PRUNABLE = FINISHED_PRUNABLE | {"stalled"}
 # A project's planning chat: every turn clones afresh, so nothing in its checkouts is ever resumed.
 PROJECT_PRUNABLE = {"stopped", "stalled", "planned"}
 PRUNE_PER_PASS = 10  # threads whose checkouts one sweep removes; a backlog takes several sweeps
-WORKSPACE_DISK_ALERT_PERCENT = 85  # alert before the workspace filesystem passes 90%
+WORKSPACE_DISK_ALERT_PERCENT = 80  # alert before emergency pruning (85%) and well before disk full
 WORKSPACE_DISK_PRUNE_PERCENT = 85  # start emergency pruning when workspace usage reaches this percent
 WORKSPACE_DISK_TARGET_PERCENT = 75  # stop emergency pruning once usage falls below this percent
 MERGEABILITY_CONFIRM_SECONDS = 120

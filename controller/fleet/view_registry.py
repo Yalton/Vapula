@@ -11,9 +11,11 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 import re
+import threading
 from pathlib import Path
 
 
@@ -201,18 +203,62 @@ def prune(before: datetime) -> list[str]:
 # so a reader never sees more than this short projection.
 ALERT_LIMIT = 20
 ALERT_TEXT_LIMIT = 240
+_MEMORY_ALERTS_LOCK = threading.Lock()
+_MEMORY_ALERTS: dict[str, list[dict]] = {}
 
 
 def alert_path() -> Path:
     return path().with_name("alerts.json")
 
 
-def _load_alerts() -> list[dict]:
+def fallback_alert_path() -> Path | None:
+    """Return a tmpfs fallback alert path on a different filesystem from alert_path(), if available.
+
+    Used when the primary alert filesystem is full (ENOSPC) so disk-full alerts still persist
+    across readers in RAM-backed storage (/run/user/<uid> or /dev/shm).
+    """
+    override = os.environ.get("VAPULA_FALLBACK_ALERTS")
+    if override:
+        return Path(override)
+    primary = alert_path()
+    primary_dev = None
+    probe = primary.parent
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
     try:
-        data = json.loads(alert_path().read_text())
+        primary_dev = os.stat(probe).st_dev
+    except OSError:
+        primary_dev = None
+    key = hashlib.sha256(str(primary.resolve(strict=False)).encode()).hexdigest()[:12]
+    candidates = []
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        candidates.append(Path(runtime_dir) / f"vapula-alerts-{key}.json")
+    candidates.append(Path("/dev/shm") / f"vapula-alerts-{os.getuid()}-{key}.json")
+    for candidate in candidates:
+        parent = candidate.parent
+        if not parent.is_dir():
+            continue
+        try:
+            if primary_dev is None or os.stat(parent).st_dev != primary_dev:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _load_alerts_from(target: Path | None) -> list[dict]:
+    if target is None:
+        return []
+    try:
+        data = json.loads(target.read_text())
     except (FileNotFoundError, OSError, ValueError):
         return []
     return data[:ALERT_LIMIT] if isinstance(data, list) else []
+
+
+def _load_alerts() -> list[dict]:
+    return _load_alerts_from(alert_path())
 
 
 def _count(item: dict) -> int:
@@ -220,8 +266,34 @@ def _count(item: dict) -> int:
     return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 1
 
 
+def _append_alert_entry(alerts: list[dict], text: str, at: str) -> None:
+    first, count = at, 1
+    for item in [item for item in alerts if isinstance(item, dict) and item.get("text") == text]:
+        alerts.remove(item)
+        prior = item.get("first") if isinstance(item.get("first"), str) else item.get("time")
+        if isinstance(prior, str):
+            first = min(first, prior)
+        count += _count(item)
+    alerts.append({"text": text, "time": at, "first": first, "count": count})
+    if len(alerts) > ALERT_LIMIT:
+        del alerts[:-ALERT_LIMIT]
+
+
+def _write_alerts_file(target: Path, alerts: list[dict]) -> None:
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(alerts[-ALERT_LIMIT:], handle, ensure_ascii=False)
+    os.replace(temporary, target)
+
+
 def record_alert(message: object, *, at: str | None = None) -> None:
-    """Record one short controller alert, retaining no structured context."""
+    """Record one short controller alert, retaining no structured context.
+
+    Falls back to a tmpfs file and in-memory buffer if the primary filesystem is full
+    (or otherwise unwritable) so disk-full alerts still surface in /api/alerts.
+    """
     text = " ".join(str(message).split())
     text = re.sub(r"https?://\S+", "[redacted endpoint]", text, flags=re.IGNORECASE)
     text = re.sub(r"\b(?:key|token|secret|authorization|password)\s*[:=]\s*\S+", "[redacted credential]", text, flags=re.IGNORECASE)
@@ -229,34 +301,45 @@ def record_alert(message: object, *, at: str | None = None) -> None:
     if not text:
         return
     at = at or now()
-    with _update_alerts() as alerts:
-        # A repeat of an alert already listed (a watchdog failing every five
-        # minutes through an outage) moves that one entry to the end with a
-        # count and its last-seen time instead of stacking copies of it.
-        first, count = at, 1
-        for item in [item for item in alerts if isinstance(item, dict) and item.get("text") == text]:
-            alerts.remove(item)
-            prior = item.get("first") if isinstance(item.get("first"), str) else item.get("time")
-            if isinstance(prior, str):
-                first = min(first, prior)
-            count += _count(item)
-        alerts.append({"text": text, "time": at, "first": first, "count": count})
+    try:
+        with _update_alerts() as alerts:
+            # A repeat of an alert already listed (a watchdog failing every five
+            # minutes through an outage) moves that one entry to the end with a
+            # count and its last-seen time instead of stacking copies of it.
+            _append_alert_entry(alerts, text, at)
+        return
+    except OSError:
+        pass
+    # Primary filesystem failed (e.g. ENOSPC): write to tmpfs fallback and memory.
+    key = str(alert_path())
+    with _MEMORY_ALERTS_LOCK:
+        mem = _MEMORY_ALERTS.setdefault(key, [])
+        _append_alert_entry(mem, text, at)
+    fb = fallback_alert_path()
+    if fb is not None:
+        try:
+            with _update_alerts_at(fb) as fb_alerts:
+                _append_alert_entry(fb_alerts, text, at)
+        except OSError:
+            pass
+
+
+@contextmanager
+def _update_alerts_at(target: Path):
+    """Read-modify-write of an alert list file under its own lock."""
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(target.with_name(f".{target.name}.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        alerts = _load_alerts_from(target)
+        yield alerts
+        _write_alerts_file(target, alerts)
 
 
 @contextmanager
 def _update_alerts():
-    """Read-modify-write of the alert list under its own lock."""
-    target = alert_path()
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(target.with_name(f".{target.name}.lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        alerts = _load_alerts()
+    """Read-modify-write of the primary alert list under its own lock."""
+    with _update_alerts_at(alert_path()) as alerts:
         yield alerts
-        temporary = target.with_name(f".{target.name}.tmp")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            json.dump(alerts[-ALERT_LIMIT:], handle, ensure_ascii=False)
-        os.replace(temporary, target)
 
 
 def dismiss_alert(text: str, time: str) -> bool:
@@ -265,38 +348,90 @@ def dismiss_alert(text: str, time: str) -> bool:
     *time* may be the first-seen time, which a repeat never moves, so a reader
     dismissing a repeated alert still finds it after a newer repeat.
     """
-    if not alert_path().exists():
-        return False
-    with _update_alerts() as alerts:
-        kept = [item for item in alerts
-                if not (isinstance(item, dict) and item.get("text") == text
-                        and time in (item.get("time"), item.get("first")))]
-        removed = len(kept) != len(alerts)
-        alerts[:] = kept
+    removed = False
+    if alert_path().exists():
+        try:
+            with _update_alerts() as alerts:
+                kept = [item for item in alerts
+                        if not (isinstance(item, dict) and item.get("text") == text
+                                and time in (item.get("time"), item.get("first")))]
+                removed = len(kept) != len(alerts)
+                alerts[:] = kept
+        except OSError:
+            pass
+    fb = fallback_alert_path()
+    if fb is not None and fb.exists():
+        try:
+            with _update_alerts_at(fb) as fb_alerts:
+                kept = [item for item in fb_alerts
+                        if not (isinstance(item, dict) and item.get("text") == text
+                                and time in (item.get("time"), item.get("first")))]
+                removed = removed or (len(kept) != len(fb_alerts))
+                fb_alerts[:] = kept
+        except OSError:
+            pass
+    key = str(alert_path())
+    with _MEMORY_ALERTS_LOCK:
+        mem = _MEMORY_ALERTS.get(key)
+        if mem:
+            kept = [item for item in mem
+                    if not (isinstance(item, dict) and item.get("text") == text
+                            and time in (item.get("time"), item.get("first")))]
+            removed = removed or (len(kept) != len(mem))
+            mem[:] = kept
     return removed
 
 
 def clear_alerts() -> None:
     if alert_path().exists():
-        with _update_alerts() as alerts:
-            alerts.clear()
+        try:
+            with _update_alerts() as alerts:
+                alerts.clear()
+        except OSError:
+            pass
+    fb = fallback_alert_path()
+    if fb is not None and fb.exists():
+        try:
+            with _update_alerts_at(fb) as fb_alerts:
+                fb_alerts.clear()
+        except OSError:
+            pass
+    with _MEMORY_ALERTS_LOCK:
+        _MEMORY_ALERTS.pop(str(alert_path()), None)
 
 
 def alerts() -> list[dict]:
     """Return only bounded text/time/first/count fields; malformed alerts are ignored.
 
-    *time* is when the alert was last seen, *first* when it was first seen and
-    *count* how many times it was recorded; alerts written before repeats
-    collapsed read as seen once.
+    Merges primary alerts with any tmpfs/in-memory fallback alerts recorded while
+    the primary filesystem was full. *time* is when the alert was last seen, *first*
+    when it was first seen and *count* how many times it was recorded.
     """
-    result = []
-    for item in _load_alerts():
+    sources = list(_load_alerts())
+    fb = fallback_alert_path()
+    if fb is not None and fb.exists():
+        sources.extend(_load_alerts_from(fb))
+    with _MEMORY_ALERTS_LOCK:
+        sources.extend(list(_MEMORY_ALERTS.get(str(alert_path()), ())))
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for item in sources:
         if not isinstance(item, dict):
             continue
         text, timestamp = item.get("text"), item.get("time")
-        if isinstance(text, str) and isinstance(timestamp, str):
-            first = item.get("first")
-            result.append({"text": text[:ALERT_TEXT_LIMIT], "time": timestamp,
-                           "first": first if isinstance(first, str) else timestamp,
-                           "count": _count(item)})
-    return result[-ALERT_LIMIT:]
+        if not isinstance(text, str) or not isinstance(timestamp, str):
+            continue
+        bounded = text[:ALERT_TEXT_LIMIT]
+        first = item.get("first") if isinstance(item.get("first"), str) else timestamp
+        cnt = _count(item)
+        existing = merged.get(bounded)
+        if existing is None:
+            merged[bounded] = {"text": bounded, "time": timestamp, "first": first, "count": cnt}
+            order.append(bounded)
+        else:
+            existing["first"] = min(existing["first"], first)
+            existing["time"] = max(existing["time"], timestamp)
+            existing["count"] = max(existing["count"], cnt)
+            order.remove(bounded)
+            order.append(bounded)
+    return [merged[k] for k in order][-ALERT_LIMIT:]

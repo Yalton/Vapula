@@ -531,15 +531,15 @@ class CiTests(unittest.TestCase):
         gib = 1024 ** 3
         alerts = []
         self.eng.alert = alerts.append
-        self.eng.disk_usage = lambda _p: Usage(100 * gib, 84 * gib, 16 * gib)
+        self.eng.disk_usage = lambda _p: Usage(100 * gib, 79 * gib, 21 * gib)
         self.assertIsNone(self.eng.check_workspace_disk())
         self.assertEqual(alerts, [])
-        # Linux ext4 reserves ~5% for root: used=82 GiB, free=13 GiB -> 87% full for non-root.
-        self.eng.disk_usage = lambda _p: Usage(100 * gib, 82 * gib, 13 * gib)
+        # Linux ext4 reserves ~5% for root: used=77 GiB, free=18 GiB -> 82% full for non-root.
+        self.eng.disk_usage = lambda _p: Usage(100 * gib, 77 * gib, 18 * gib)
         with patch("sys.stderr"):
             msg = self.eng.check_workspace_disk()
         self.assertIsNotNone(msg)
-        self.assertIn("87%", msg)
+        self.assertIn("82%", msg)
         self.assertEqual(alerts, [msg])
 
     def test_disk_pressure_prunes_oldest_checkouts_ignoring_grace_until_target(self):
