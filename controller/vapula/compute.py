@@ -1183,6 +1183,7 @@ class ComputeRoutes:
         def create(caller, payload=None, query=None):
             return self._compute_create(caller, payload=payload, query=query, connected=connected)
 
+        host = r"([a-z0-9-]{1,40})"
         return [
             ("POST", PREFIX + r"/runs", self._for_client(create)),
             ("POST", PREFIX + r"/runs/by-reference", self._for_client(self._compute_submit_reference)),
@@ -1190,7 +1191,8 @@ class ComputeRoutes:
             ("GET", PREFIX + rf"/runs/{run}", self._for_client(self._compute_get)),
             ("POST", PREFIX + rf"/runs/{run}/stop", self._for_client(self._compute_stop)),
             ("POST", PREFIX + rf"/runs/{run}/ticket", self._for_client(self._compute_ticket)),
-            ("GET", PREFIX + r"/pool", self._for_client(self._compute_pool)),
+            ("GET", PREFIX + r"/pool", self._for_pool_reader(self._compute_pool)),
+            ("POST", PREFIX + rf"/hosts/{host}/(disable|enable)", self._for_manager(self._compute_set_host_enabled)),
             ("POST", PREFIX + r"/hosts/register", self._for_runner(self._compute_register)),
             ("POST", PREFIX + r"/hosts/heartbeat", self._for_runner(self._compute_heartbeat)),
             ("POST", PREFIX + rf"/runs/{run}/result", self._for_runner(self._compute_result)),
@@ -1212,6 +1214,16 @@ class ComputeRoutes:
     def _for_client(self, handler):
         return self._compute_guard(handler, lambda caller: isinstance(caller, ApiClient)
                                    and self.cfg.may_run_compute(caller), "compute runs need may_run_compute")
+
+    def _for_pool_reader(self, handler):
+        return self._compute_guard(handler, lambda caller: isinstance(caller, ApiClient)
+                                   and (self.cfg.may_run_compute(caller) or self.cfg.may_manage_compute(caller)),
+                                   "compute runs need may_run_compute")
+
+    def _for_manager(self, handler):
+        return self._compute_guard(handler, lambda caller: isinstance(caller, ApiClient)
+                                   and self.cfg.may_manage_compute(caller),
+                                   "pool management needs may_manage_compute")
 
     def _for_runner(self, handler):
         return self._compute_guard(handler, lambda caller: isinstance(caller, ComputeRunner),
@@ -1264,6 +1276,22 @@ class ComputeRoutes:
         if any(len(value) > 200 for value in asked.values()):
             return self._json(400, {"error": "repo and tree must be at most 200 characters"})
         return self._json(200, self.compute_router.pool(self.compute_router.slot_key(client, asked)))
+
+    def _compute_set_host_enabled(self, _client, name, action, payload=None, query=None):
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise BadInput("body must be a JSON object")
+        enabled = action == "enable"
+        reason = payload.get("reason", "")
+        if not isinstance(reason, str):
+            raise BadInput("reason must be a string", "reason")
+        reason = reason.strip()
+        if len(reason) > 200 or any(ord(ch) < 32 for ch in reason):
+            raise BadInput("reason must be at most 200 printable characters", "reason")
+        if not self.compute_router.store.compute_set_host_enabled(name, enabled, reason):
+            raise Refused(404, f"no such pool host: {name}")
+        return self._json(200, {"host": name, "enabled": enabled, "disabled_reason": "" if enabled else reason})
 
     # -- runner routes
     def _compute_register(self, runner, payload=None, query=None):

@@ -2484,6 +2484,91 @@ class IdleCoreTests(RouterCase):
         self.assertEqual(body["queue_position"], 3)
 
 
+class PoolManageTests(RouterCase):
+    def _grant_manage(self, enabled=True):
+        clients = tuple(
+            dataclasses.replace(c, may_manage_compute=enabled) if c.name == "ancilla" else c
+            for c in self.cfg.api_clients
+        )
+        self.cfg = dataclasses.replace(self.cfg, api_clients=clients)
+        self.app.cfg = self.cfg
+
+    def test_disable_and_enable_require_may_manage_compute(self):
+        self.register()
+        # Plain may_run_compute client is refused with 403.
+        status, body = self.call("POST", "/hosts/mlbox/disable", {"reason": "maintenance"})
+        self.assertEqual(status, 403, body)
+        self.assertIn("may_manage_compute", body["error"])
+        # Grant may_manage_compute: disable and enable succeed.
+        self._grant_manage(True)
+        status, body = self.call("POST", "/hosts/mlbox/disable", {"reason": "maintenance"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"host": "mlbox", "enabled": False, "disabled_reason": "maintenance"})
+        pool = self.call("GET", "/pool")[1]
+        self.assertEqual(pool["hosts"][0]["enabled"], False)
+        self.assertEqual(pool["hosts"][0]["disabled_reason"], "maintenance")
+
+        status, body = self.call("POST", "/hosts/mlbox/enable", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"host": "mlbox", "enabled": True, "disabled_reason": ""})
+        pool = self.call("GET", "/pool")[1]
+        self.assertEqual(pool["hosts"][0]["enabled"], True)
+        self.assertEqual(pool["hosts"][0]["disabled_reason"], "")
+
+        # Unknown host -> 404.
+        status, body = self.call("POST", "/hosts/no-such-host/disable", {})
+        self.assertEqual(status, 404, body)
+
+    def test_disable_route_is_hidden_when_compute_is_off(self):
+        self._grant_manage(True)
+        self.cfg = dataclasses.replace(self.cfg, compute=dataclasses.replace(self.cfg.compute, enabled=False))
+        self.app.cfg = self.cfg
+        status, _body = self.call("POST", "/hosts/mlbox/disable", {})
+        self.assertEqual(status, 404)
+
+    def test_pool_cli_list_disable_enable(self):
+        import io
+        from contextlib import redirect_stdout
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        from unittest.mock import patch
+
+        loader = SourceFileLoader("vapula_cli_pool_test", str(ROOT / "bin" / "vapula"))
+        spec = spec_from_loader("vapula_cli_pool_test", loader)
+        cli = module_from_spec(spec)
+        loader.exec_module(cli)
+
+        self.register()
+        self._grant_manage(True)
+
+        def fake_get(path, query=None):
+            status, body = self.call("GET", "/" + path.removeprefix("compute/"))
+            assert status == 200, body
+            return body
+
+        def fake_post(path, payload=None):
+            status, body = self.call("POST", "/" + path.removeprefix("compute/"), payload)
+            assert status == 200, body
+            return body
+
+        with patch.object(cli, "get", side_effect=fake_get), patch.object(cli, "post", side_effect=fake_post):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(["pool", "list"]), 0)
+            self.assertIn("mlbox", buf.getvalue())
+            self.assertIn("ready", buf.getvalue())
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(["pool", "disable", "mlbox", "--reason", "bios update"]), 0)
+            self.assertIn("mlbox: disabled (bios update)", buf.getvalue())
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(["pool", "enable", "mlbox"]), 0)
+            self.assertIn("mlbox: enabled", buf.getvalue())
+
+
 class DocsTests(unittest.TestCase):
     def test_every_route_is_documented_under_the_experimental_heading(self):
         text = (ROOT / "controller" / "docs" / "job-api.md").read_text()
