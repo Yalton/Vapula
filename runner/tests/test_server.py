@@ -1384,7 +1384,10 @@ def test_real_snapshot_runs_streams_and_returns_its_outputs(real):
     text = b"".join(payload for kind, payload in found if kind == b"O").decode()
     final = json.loads(found[-1][1])
     assert found[-1][0] == b"X" and b"X" not in [kind for kind, _ in found[:-1]]
-    assert text.index("from the snapshot") < text.index("to-stderr") < text.index("10001")
+    # Docker delivers container stdout and stderr over separate pipes, so cross-stream
+    # ordering of to-stderr relative to stdout lines is not guaranteed under load.
+    assert "to-stderr" in text
+    assert text.index("from the snapshot") < text.index("10001")
     assert (final["exit_status"], final["outcome"], final["clean"]) == (5, "exited", True)
     assert final["outputs"]["files"] == 2 and "sub/out/link: is a link" in final["outputs"]["skipped"]
     # The workspace and the container were gone before the exit status was sent.
