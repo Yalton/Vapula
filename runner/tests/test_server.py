@@ -604,7 +604,7 @@ def test_the_container_gets_only_what_the_runner_allows(port, docker):
         "--network", "bridge",
         "--user", f"10001:{os.getgid()}",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--pids-limit", "256", "--memory", "2g", "--cpus", "8",
+        "--pids-limit", "1024", "--memory", "2g", "--cpus", "8",
         "--ulimit", "core=0",
         "--log-driver", "none",
         "--tmpfs", f"/home/worker:{HOME_TMPFS}",

@@ -125,7 +125,7 @@ class Config:
     max_memory: str = "8g"
     default_timeout: float = 3600           # spec
     max_timeout: float = 14400
-    pids_limit: int = 256
+    pids_limit: int = 1024
     max_snapshot_bytes: int = GIB           # compressed; spec (the client's own limit)
     max_unpacked_bytes: int = 8 * GIB
     max_members: int = 200000

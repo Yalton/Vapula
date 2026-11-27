@@ -190,7 +190,7 @@ def test_create_argv_is_the_whole_boundary(fake):
         "--network", "none",
         "--user", "10001:1000",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--pids-limit", "256", "--memory", "12g", "--cpus", "8",
+        "--pids-limit", "1024", "--memory", "12g", "--cpus", "8",
         "--ulimit", "core=0",
         "--log-driver", "none",
         "--tmpfs", f"/home/worker:{HOME_TMPFS}",

@@ -298,7 +298,7 @@ are open to change once step 1 has been measured.
 | `default_memory`, `max_memory` | `8g`, `8g` | Memory limit for a run, and the most a request may ask for (a number with `b`, `k`, `m` or `g`). |
 | `default_timeout` | 3600 (spec) | Seconds of wall clock for a request that names none. |
 | `max_timeout` | 14400 | The longest a request may ask for. |
-| `pids_limit` | 256 | Process limit of a run's container. |
+| `pids_limit` | 1024 | Process/thread limit of a run's container. |
 | `max_snapshot_bytes` | 1073741824 (spec: the client's 1 GB) | Largest snapshot, compressed. |
 | `max_unpacked_bytes` | 8589934592 | Largest snapshot, unpacked. |
 | `max_members` | 200000 | Most files, directories and links in a snapshot. A directory that a member's path implies counts, whether or not the tar lists it. |
