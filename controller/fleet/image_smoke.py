@@ -93,6 +93,7 @@ SCRIPT = "; ".join([
     EYESOL8_XVFB,
     "echo godot $(godot --headless --version)",
     GODOT_XVFB,
+    "vapula --help >/dev/null",
     "cargo --version",
     "rustc --version",
     "go version",

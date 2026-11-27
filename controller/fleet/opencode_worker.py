@@ -150,16 +150,19 @@ def prompt_model(provider: str = "local", model: str | None = None) -> dict:
 def start(workspace: str | Path, prompt: str, *, name: str, provider: str = "local",
           token: str | None = None, read_only: bool = False, writable: tuple[str, ...] = (),
           model: str | None = None, base_url: str | None = None,
-          team_token: str | None = None, agent_id: str | None = None) -> isolation.Worker:
+          team_token: str | None = None, agent_id: str | None = None,
+          compute_env: dict[str, str] | None = None) -> isolation.Worker:
     """Start the worker and submit *prompt*; return once OpenCode has accepted it."""
     return asyncio.run(_start(workspace, prompt, name,
                               *config(provider, token, read_only=read_only, writable=writable,
                                       model=model, base_url=base_url, team_token=team_token,
-                                      agent_id=agent_id)))
+                                      agent_id=agent_id),
+                              compute_env=compute_env if not read_only else None))
 
 
-async def _start(workspace, prompt, name, content, model):
-    worker = await start_opencode_worker(workspace, content, name=name, health_timeout=45)
+async def _start(workspace, prompt, name, content, model, *, compute_env: dict[str, str] | None = None):
+    extra = {"compute_env": compute_env} if compute_env else {}
+    worker = await start_opencode_worker(workspace, content, name=name, health_timeout=45, **extra)
     client = worker.client()
     try:
         session = await client.create_session()

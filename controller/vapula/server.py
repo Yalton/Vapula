@@ -3345,7 +3345,13 @@ def worker_server(host, port, routes, connections=WORKER_CONNECTIONS):
             except RequestError as exc:
                 self.close_connection = True  # the unread body must not be parsed as a request
                 return self._error(exc.status, exc.message)
-            route = routes.get(urlsplit(self.path).path)
+            req_path = urlsplit(self.path).path
+            route = routes.get(req_path)
+            if route is None:
+                for prefix, handler in list(routes.items()):
+                    if prefix.endswith("/") and req_path.startswith(prefix):
+                        route = handler
+                        break
             if route is None:
                 return self._error(404, "not found")
             try:

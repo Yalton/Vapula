@@ -135,7 +135,8 @@ def mcp_servers(team_token: str | None, agent_id: str | None, *, remote: bool = 
 def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path, *,
                 read_only: bool = False, model: str | None = None, team_token: str | None = None,
                 agent_id: str | None = None, state: Path | None = None,
-                resume: str | None = None) -> tuple[list[str], dict[str, str]]:
+                resume: str | None = None,
+                compute_env: dict[str, str] | None = None) -> tuple[list[str], dict[str, str]]:
     """The docker argv and the environment values it forwards (`isolation.env_args`).
 
     A writing worker gets the image's stdio MCP servers (local_servers), the team endpoint
@@ -145,6 +146,7 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
     team tools (antigravity.worker_settings).
     *state* keeps the conversation for a later turn (STATE_LINKS); *resume* is the
     conversation that turn continues, which needs the same *state*.
+    *compute_env* carries VAPULA_URL and VAPULA_TOKEN for `vapula run` (writing workers only).
     """
     if resume and state is None:
         raise ValueError("resuming an agy conversation needs its state directory")
@@ -156,6 +158,8 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
         "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
         **isolation.catalog_env(),
     }
+    if compute_env and not read_only:
+        env.update(compute_env)
     command = READ_ONLY_COMMAND if read_only else COMMAND
     servers = mcp_servers(team_token, agent_id, remote=not read_only)
     if servers:
@@ -178,7 +182,7 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
 def start(workspace: str | Path, prompt: str, *, name: str, read_only: bool = False,
           writable: tuple[str, ...] = (), model: str | None = None, team_token: str | None = None,
           agent_id: str | None = None, state: Path | None = None, resume: str | None = None,
-          **_unused) -> isolation.Worker:
+          compute_env: dict[str, str] | None = None, **_unused) -> isolation.Worker:
     """Start agy on *prompt*; return once its container is running.
 
     Refused (antigravity.NotConfigured) before anything starts when the owner
@@ -194,7 +198,8 @@ def start(workspace: str | Path, prompt: str, *, name: str, read_only: bool = Fa
     values = None
     try:
         args, values = launch_args(name, checkout, prompt, session, home, read_only=read_only, model=model,
-                                   team_token=team_token, agent_id=agent_id, state=state, resume=resume)
+                                   team_token=team_token, agent_id=agent_id, state=state, resume=resume,
+                                   compute_env=compute_env)
         isolation._run(args, env=values, timeout=60)
     except subprocess.CalledProcessError as exc:
         isolation.stop_worker(name)

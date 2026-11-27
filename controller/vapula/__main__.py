@@ -134,14 +134,15 @@ def main():
         # Bound before recovery, so a busy port costs only this listener. A token is accepted only
         # while its attempt is unfinished, its worker's session has not ended and its job is open,
         # so serving /team-mcp before recovery settles attempts is safe.
-        workers = start_worker_listener({mcp.TEAM_PATH: mcp.TeamServer(store, cfg).route})
-        run(cfg, token, store, gitea_url, client, wake, opencode_runtime)
+        worker_routes = {mcp.TEAM_PATH: mcp.TeamServer(store, cfg).route}
+        workers = start_worker_listener(worker_routes)
+        run(cfg, token, store, gitea_url, client, wake, opencode_runtime, worker_routes=worker_routes)
     finally:
         stop_worker_listener(workers)
         opencode_runtime.close()
 
 
-def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
+def run(cfg, token, store, gitea_url, client, wake, opencode_runtime, *, worker_routes=None):
     """Recover, start the loops, and serve the owner's port until it stops."""
     mirror = BeadsMirror(Path(os.environ.get("VAPULA_BEADS_DIR")
                               or Path.home() / "agent-fleet/beads/messenger"),
@@ -247,6 +248,9 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
                                                           Path.home() / ".config/vapula/gitea-token")},
                      browser_bind_host=os.environ.get("VAPULA_HOST", "127.0.0.1"))
     fleet_isolation.set_pool_verifier(app.compute_router.verify_snapshot)
+    if worker_routes is not None and cfg.compute.enabled:
+        from vapula import compute
+        worker_routes[compute.PREFIX + "/"] = compute.WorkerComputeRoute(app, eng.worker_compute_tokens)
     if handoff is not None:
         threading.Thread(target=_loop, args=("handoff", 2, wake, handoff.tick), daemon=True).start()
     server.serve(app, os.environ.get("VAPULA_HOST", "127.0.0.1"),
