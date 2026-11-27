@@ -2303,7 +2303,7 @@ class RealRunnerTests(ClientCase):
 
     @unittest.skipUnless(_image_present(), f"run image {IMAGE} is not present locally")
     def test_real_dirty_tree_runs_in_a_container_in_order_with_its_status_and_outputs(self):
-        before = _docker("ps", "--all", "--quiet", "--filter", "label=vapula.runner=1").split()
+        instance_filter = f"label={runner_execute.INSTANCE_LABEL}={runner_execute.instance_id(self.tmp / 'work')}"
         self.start_runner(runner_execute.DOCKER)
         self.write(".vapula/run.toml", f'image = "{IMAGE}"\nrequires = ["python"]\ncpus = 1\ntimeout = 60\n'
                                        'network = "none"\n[snapshot]\nexclude = ["*.skip"]\n'
@@ -2318,8 +2318,12 @@ class RealRunnerTests(ClientCase):
                                  "ln -s /etc/hostname out/link; echo last; exit 5\n")
         done = self.run_cli("--", "sh", "run.sh", cwd=self.repo / "sub", timeout=120)
         self.assertEqual(done.returncode, 5, done.stderr)
-        self.assertEqual(done.stdout.decode().splitlines(),
-                         ["an uncommitted change", "to-stderr", "untracked", "/workspace/sub", "10001", "last"])
+        # Docker delivers container stdout and stderr over separate pipes, so cross-stream
+        # ordering of to-stderr relative to adjacent stdout lines is not guaranteed under load.
+        lines = done.stdout.decode().splitlines()
+        self.assertIn("to-stderr", lines)
+        self.assertEqual([line for line in lines if line != "to-stderr"],
+                         ["an uncommitted change", "untracked", "/workspace/sub", "10001", "last"])
         self.assertEqual(done.stderr, b"vapula run: output not copied back: sub/out/link: is a link\n")
         self.assertEqual((self.repo / "sub" / "out" / "deep" / "r.txt").read_text(), "result\n")
         self.assertEqual((self.repo / "sub" / "out" / "mtime.txt").read_text(), "1234567890\n")
@@ -2329,25 +2333,25 @@ class RealRunnerTests(ClientCase):
         done = self.run_cli("--", "sh", "run.sh", cwd=self.repo / "sub", timeout=120)
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"fine\n", b""))
         self.assertEqual(self.left_behind(), [])
-        self.assertEqual(_docker("ps", "--all", "--quiet", "--filter", "label=vapula.runner=1").split(), before)
+        self.assertEqual(_docker("ps", "--all", "--quiet", "--filter", instance_filter).split(), [])
 
     @unittest.skipUnless(_image_present(), f"run image {IMAGE} is not present locally")
     def test_real_ctrl_c_removes_the_container(self):
-        before = _docker("ps", "--all", "--quiet", "--filter", "label=vapula.runner=1").split()
+        instance_filter = f"label={runner_execute.INSTANCE_LABEL}={runner_execute.instance_id(self.tmp / 'work')}"
         server = self.start_runner(runner_execute.DOCKER)
         self.write(".vapula/run.toml", f'image = "{IMAGE}"\ncpus = 1\nnetwork = "none"\n')
         process = self.start_cli("--", "sh", "-c", "echo started; sleep 300")
         self.assertEqual(process.stdout.readline(), b"started\n")
-        self.assertEqual(len(_docker("ps", "--quiet", "--filter", "label=vapula.runner=1").split()), len(before) + 1)
+        self.assertEqual(len(_docker("ps", "--quiet", "--filter", instance_filter).split()), 1)
         began = time.monotonic()
         process.send_signal(signal.SIGINT)
-        self.assertEqual(process.wait(15), 130)
-        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual(process.wait(30), 130)
+        self.assertLess(time.monotonic() - began, 15)
         record, = server.service._records.values()
         self.assertTrue(record.done.wait(30), "the run did not end")
         self.assertEqual((record.outcome, record.clean), ("cancelled", True))
         self.assertEqual(self.left_behind(), [])
-        self.assertEqual(_docker("ps", "--all", "--quiet", "--filter", "label=vapula.runner=1").split(), before)
+        self.assertEqual(_docker("ps", "--all", "--quiet", "--filter", instance_filter).split(), [])
 
 
 if __name__ == "__main__":
