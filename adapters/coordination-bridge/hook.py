@@ -1811,6 +1811,8 @@ def watch(path):
         reload = False
         reported = None
         reported_bead = ""
+        reg_failures = 0
+        last_reg_error_log = 0.0
         try:
             bridge.save_state(path.with_suffix(".watcher"), {"pid": os.getpid()})  # Code that can reload.
             restarting_since = None
@@ -1862,14 +1864,14 @@ def watch(path):
                         if conv and not capture_antigravity_api(state["ownerPid"], conv, agy_path):
                             agy_needs_creds = True
                 mail.poll(url, state, status)  # Off this thread: never delays a heartbeat.
-                if time.monotonic() < next_heartbeat and status == reported and bead == reported_bead \
-                        and model == state["model"]:
+                if time.monotonic() < next_heartbeat and (
+                        not state.get("sessionToken")
+                        or (status == reported and bead == reported_bead and model == state["model"])):
                     time.sleep(0.25 if agy_needs_creds else 1)
                     continue
                 try:
                     if not state.get("sessionToken"):
-                        issued = bridge.request(url, "/sessions", bridge.read_secret(token_file(state["runtime"])),
-                                                "POST", {
+                        reg_payload = {
                             "schemaVersion": 1, "instanceId": state["instanceId"],
                             "runtime": state["runtime"], "repository": state["repository"],
                             "model": {"provider": PROVIDERS[state["runtime"]], "id": model},
@@ -1877,7 +1879,25 @@ def watch(path):
                                              "supportsPromptInjection": False,
                                              "supportsWorkspaceSwitch": False},
                             **({"beadsDatabase": state["beadsDatabase"]} if state.get("beadsDatabase") else {}),
-                        })
+                        }
+                        try:
+                            issued = bridge.request(url, "/sessions", bridge.read_secret(token_file(state["runtime"])),
+                                                    "POST", reg_payload)
+                        except bridge.BridgeError as exc:
+                            if exc.status in REPO_REFUSED and state.get("repository"):
+                                repos.refuse(state["repository"], "", exc.status)
+                                state["repository"] = ""
+                                bridge.save_state(path, state)
+                                reg_payload["repository"] = ""
+                                issued = bridge.request(url, "/sessions",
+                                                        bridge.read_secret(token_file(state["runtime"])),
+                                                        "POST", reg_payload)
+                            else:
+                                raise
+                        if reg_failures > 0:
+                            log("registered with coordinator after outage")
+                        reg_failures = 0
+                        last_reg_error_log = 0.0
                         state.update(issued, model=model)
                         bridge.save_state(path, state)
                         reported_bead = ""  # A new session starts with no Bead.
@@ -1895,12 +1915,18 @@ def watch(path):
                         reported, reported_bead = status, bead
                     interval = state.get("heartbeatIntervalSeconds", 10)
                     next_heartbeat = time.monotonic() + max(1, min(float(interval) / 2, 30))
-                except (bridge.BridgeError, OSError, ValueError, KeyError):
+                except (bridge.BridgeError, OSError, ValueError, KeyError) as exc:
                     # Auth failure or a coordinator restart can invalidate a lease.
                     # A fresh registration replaces this instance's old generation.
                     state.pop("sessionId", None)
                     state.pop("sessionToken", None)
-                    next_heartbeat = time.monotonic() + 3
+                    reg_failures += 1
+                    delay = min(30, 3 * (2 ** min(reg_failures - 1, 4)))
+                    now_mono = time.monotonic()
+                    if last_reg_error_log == 0.0 or now_mono - last_reg_error_log >= 60:
+                        log(f"coordinator registration/heartbeat failed ({exc}); retrying in {delay}s")
+                        last_reg_error_log = now_mono
+                    next_heartbeat = now_mono + delay
             if state.get("sessionToken"):
                 try:
                     bridge.request(url, f"/sessions/{state['sessionId']}", state["sessionToken"], "DELETE")
