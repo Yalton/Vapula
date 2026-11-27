@@ -34,12 +34,13 @@ class _RefreshNeeded(Exception):
 
 class CredentialStore:
     def __init__(self, root: Path, http=subscription.urllib_http, clock=time.time,
-                 antigravity_poll=None, antigravity_ttl=120.0):
+                 antigravity_poll=None, antigravity_ttl=120.0, antigravity_home: Path | None = None):
         self.root, self.http, self.clock = Path(root), http, clock
         # None: Antigravity is off (no poll configured); its status reads "off".
         self._agy_poll, self._agy_ttl = antigravity_poll, float(antigravity_ttl)
+        self._agy_home = Path(antigravity_home) if antigravity_home is not None else None
         self._agy_lock = threading.Lock()
-        self._agy_report, self._agy_at = None, None
+        self._agy_report, self._agy_at, self._agy_seen = None, None, None
         self._locks = {name: threading.Lock() for name in PROVIDERS}
         self._state = {name: "ok" for name in PROVIDERS}
         # The credential file's identity when the state was recorded: a
@@ -226,18 +227,27 @@ class CredentialStore:
             raise ValueError(f"no cached usage for {provider!r}")
         with self._agy_lock:
             self._agy_at = None
+            self._agy_report = None
+            self._agy_seen = None
 
     def antigravity_status(self) -> dict:
         """Antigravity's usage as agy reports it, polled at most once per TTL.
 
         "off" without a sign-in (or without a poll), "needs-login" once agy says
         the sign-in expired, "error" for any other failure: all gate its work.
+        While state is "needs-login" and the .gemini credential signature is
+        unchanged, skip re-polling agy across TTL expiry so expired auth does
+        not repeatedly stall callers.
         """
         if self._agy_poll is None:
             return {"state": "off", "window": None, "detail": "Antigravity is not signed in"}
         from fleet import antigravity
         with self._agy_lock:
-            if self._agy_at is not None and self.clock() - self._agy_at < self._agy_ttl:
+            sig = antigravity.credential_signature(self._agy_home)
+            if self._agy_report is not None and self._agy_report.get("state") == "needs-login":
+                if sig == self._agy_seen:
+                    return dict(self._agy_report)
+            elif self._agy_at is not None and self.clock() - self._agy_at < self._agy_ttl:
                 return dict(self._agy_report)
             try:
                 report = {"state": "ok", "window": self._agy_poll(), "detail": ""}
@@ -249,4 +259,5 @@ class CredentialStore:
                 report = {"state": "error", "window": None,
                           "detail": f"{exc.__class__.__name__}: {subscription.redact(exc)}"[:500]}
             self._agy_report, self._agy_at = report, self.clock()
+            self._agy_seen = antigravity.credential_signature(self._agy_home)
             return dict(report)

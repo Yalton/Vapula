@@ -50,7 +50,7 @@ COPIES = Path(os.environ.get("FLEET_ANTIGRAVITY_COPIES", str(Path.home() / "agen
 # The host's agy, for the usage poll: deploy.sh copies it out of the worker image, so the poll and
 # the workers run the same pinned build.
 BINARY = os.environ.get("FLEET_AGY_BIN", str(Path.home() / "agent-fleet" / "bin" / "agy"))
-POLL_TIMEOUT = int(os.environ.get("FLEET_AGY_USAGE_TIMEOUT", "45"))
+POLL_TIMEOUT = int(os.environ.get("FLEET_AGY_USAGE_TIMEOUT", "12"))
 # Comma-separated model-name fragments whose quota buckets gate Antigravity work; empty: every
 # bucket, so one exhausted bucket gates all of it (conservative). A fragment matches a bucket's
 # name or its quota group's name and model list: "flash" watches the "Gemini Models" group
@@ -81,7 +81,8 @@ LOCK_FILE = ".fleet-lock"
 # and Vapula) cannot both see a free slot.
 CAP_LOCK = ".fleet-cap-lock"
 WORKER_NAME = re.compile(r"fleet-(?:worker|direct)-[0-9a-f]{16}")
-_AUTH = ("authentication expired", "please log back in", "not signed in", "sign in to continue", "please sign in")
+_AUTH = ("authentication expired", "authentication required", "authentication failed",
+         "please log back in", "to log in", "not signed in", "sign in to continue", "please sign in")
 
 
 class Busy(RuntimeError):
@@ -94,6 +95,32 @@ class NotConfigured(subscription.CredentialMissing):
 
 def signed_in(home: Path | None = None) -> bool:
     return (Path(home or HOME) / ".gemini").is_dir()
+
+
+def credential_signature(home: Path | None = None):
+    """Lightweight stat signature of *home*'s .gemini directory, skipping logs/transcripts.
+
+    Used by the credential broker to avoid re-polling an expired Antigravity login on every
+    TTL until the owner signs in again and modifies .gemini."""
+    gemini = Path(home or HOME) / ".gemini"
+    try:
+        root_stat = gemini.stat()
+    except OSError:
+        return None
+    entries = [(".", root_stat.st_ino, root_stat.st_mtime_ns, root_stat.st_size)]
+    for dirpath, dirnames, filenames in os.walk(gemini):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIPPED)
+        rel_dir = Path(dirpath).relative_to(gemini)
+        for name in sorted(filenames):
+            if name == LOCK_FILE:
+                continue
+            path = Path(dirpath) / name
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            entries.append((str(rel_dir / name), st.st_ino, st.st_mtime_ns, st.st_size))
+    return tuple(entries)
 
 
 @contextlib.contextmanager
