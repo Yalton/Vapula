@@ -123,14 +123,30 @@ def harness_process(runtime):
     return None
 
 
+_REMOTE_URL = re.compile(
+    r"^(?:[A-Za-z0-9_.-]+@(?P<scp_host>[A-Za-z0-9.-]+):|"
+    r"(?:ssh|https?)://(?:[A-Za-z0-9_.-]+@)?(?P<url_host>[A-Za-z0-9.-]+)(?::\d+)?/)"
+    r"(?P<path>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+
+
+def _parse_remote_url(url):
+    """Return (host_lower, 'owner/name') for a Git SSH/HTTPS remote URL, or None."""
+    match = _REMOTE_URL.fullmatch(url)
+    if not match:
+        return None
+    host = (match.group("scp_host") or match.group("url_host") or "").lower()
+    if not host or "." not in host:
+        return None
+    return host, match.group("path")
+
+
 def repository(directory):
     if override := os.environ.get("VAPULA_COORD_REPO"):
         return override
     if not isinstance(directory, str) or not directory:
         return None
-    host = bridge.client_setting("VAPULA_GITEA_HOST")
-    if not host:  # No Gitea configured: the repository is unknown.
-        return None
+    gitea_host = (bridge.client_setting("VAPULA_GITEA_HOST") or "").strip().lower()
     try:
         lines = subprocess.run(["git", "remote", "-v"], cwd=directory,
                                text=True, capture_output=True, check=True, timeout=2).stdout.splitlines()
@@ -143,17 +159,24 @@ def repository(directory):
             remotes[parts[0]] = parts[1]
     if not remotes:
         return None
-    host_re = re.escape(host)
-    pattern = re.compile(
-        r"(?:git@" + host_re + r":|ssh://git@" + host_re +
-        r"/|https?://" + host_re + r"/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?")
+
+    def format_parsed(parsed):
+        host, owner_repo = parsed
+        return owner_repo if (gitea_host and host == gitea_host) else f"{host}/{owner_repo}"
+
     if "origin" in remotes:
-        match = pattern.fullmatch(remotes["origin"])
-        if match:
-            return match.group(1)
-    matches = {m.group(1) for name, url in remotes.items()
-               if name != "origin" and (m := pattern.fullmatch(url))}
-    return next(iter(matches)) if len(matches) == 1 else None
+        parsed = _parse_remote_url(remotes["origin"])
+        if parsed is not None:
+            return format_parsed(parsed)
+    parsed_others = [p for name, url in remotes.items() if name != "origin" and (p := _parse_remote_url(url))]
+    if gitea_host:
+        gitea_matches = {owner_repo for host, owner_repo in parsed_others if host == gitea_host}
+        if len(gitea_matches) == 1:
+            return next(iter(gitea_matches))
+        if len(gitea_matches) > 1:
+            return None
+    external_matches = {format_parsed(p) for p in parsed_others}
+    return next(iter(external_matches)) if len(external_matches) == 1 else None
 
 
 def beads_metadata(directory):

@@ -976,7 +976,8 @@ class ClientSettingTests(unittest.TestCase):
                         "git@gitea.example.net:example-owner/Lads.git"], check=True)
         (repo / ".beads").mkdir()
         (repo / ".beads" / "metadata.json").write_text(json.dumps({"dolt_mode": "embedded"}))
-        self.assertIsNone(hook.repository(str(repo)))
+        # Without VAPULA_GITEA_HOST, remote still resolves as provider-qualified host/owner/name (vap-x0f5).
+        self.assertEqual(hook.repository(str(repo)), "gitea.example.net/example-owner/Lads")
         self.assertIsNone(hook.embedded_beads_warning(str(repo)))
         self.config.write_text("VAPULA_GITEA_HOST=gitea.example.net\n")
         self.assertEqual(hook.repository(str(repo)), "example-owner/Lads")
@@ -986,21 +987,19 @@ class ClientSettingTests(unittest.TestCase):
         with patch.dict(os.environ, {"BEADS_OWNER": "someone-else"}):
             self.assertIsNone(hook.embedded_beads_warning(str(repo)))
 
-    def test_repository_falls_back_to_non_origin_gitea_remote(self):
-        """vap-y1xv: repos whose origin is another host still resolve their Gitea remote."""
+    def test_repository_resolves_external_git_providers_directly(self):
+        """vap-x0f5: repos on GitHub, Bitbucket, or custom Git servers resolve as host/owner/name."""
         self.config.write_text("VAPULA_GITEA_HOST=gitea.example.net\n")
-        repo = self.root / "sundering"
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
-        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
-                        "ssh://git@git-ssh.other.example/tony/sundering.git"], check=True)
-        self.assertIsNone(hook.repository(str(repo)))
-        subprocess.run(["git", "-C", str(repo), "remote", "add", "gitea",
-                        "git@gitea.example.net:Mirrors/Sundering.git"], check=True)
-        self.assertEqual(hook.repository(str(repo)), "Mirrors/Sundering")
-        # Multiple distinct Gitea remotes with a non-Gitea origin are ambiguous -> None.
-        subprocess.run(["git", "-C", str(repo), "remote", "add", "other-gitea",
-                        "git@gitea.example.net:Other/Sundering.git"], check=True)
-        self.assertIsNone(hook.repository(str(repo)))
+        for label, remote_url, expected in (
+            ("custom-ssh", "ssh://git@git-ssh.other.example/tony/sundering.git", "git-ssh.other.example/tony/sundering"),
+            ("github-https", "https://github.com/octocat/hello-world.git", "github.com/octocat/hello-world"),
+            ("bitbucket-scp", "git@bitbucket.org:team/service.git", "bitbucket.org/team/service"),
+        ):
+            with self.subTest(label):
+                repo = self.root / f"ext-{label}"
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", remote_url], check=True)
+                self.assertEqual(hook.repository(str(repo)), expected)
 
 
 class AntigravityIdleLeaseTests(unittest.TestCase):

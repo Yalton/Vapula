@@ -523,7 +523,15 @@ class App(job_api.JobApiRoutes):
     def _coord_repo(self, repo, principal):
         if repo is None or repo == "":
             return "", None
-        if not isinstance(repo, str) or not config.REPO.fullmatch(repo):
+        if not isinstance(repo, str):
+            return None, self._json(400, {"error": "repository must be owner/name or host/owner/name"})
+        if config.EXTERNAL_REPO.fullmatch(repo):
+            host, rest = repo.split("/", 1)
+            normalized = f"{host.lower()}/{rest}"
+            if not (principal.may_use_repo(normalized) or principal.allows("message:any-repo")):
+                return None, self._json(403, {"error": "repository not authorized"})
+            return normalized, None
+        if not config.REPO.fullmatch(repo):
             return None, self._json(400, {"error": "repository must be owner/name"})
         if not principal.may_use_repo(repo):
             return None, self._json(403, {"error": "repository not authorized"})
