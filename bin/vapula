@@ -207,6 +207,23 @@ def pool_set_enabled(args, enabled):
         print(f"{body['host']}: disabled{reason}")
 
 
+def pool_prune(args):
+    payload = {"all": bool(args.all)}
+    if args.host:
+        payload["host"] = args.host
+    body = post("compute/pool/prune", payload)
+    if args.json:
+        print(json.dumps(body, indent=2))
+        return
+    queued = body.get("queued") or []
+    if not queued:
+        print("no pool hosts registered")
+        return
+    for item in queued:
+        mode = "all slots and caches" if item.get("all") else "expired slots and caches"
+        print(f"{item['host']}: queued prune ({mode}, id {item['id']})")
+
+
 def agents(args):
     body = get("agents", {"archived": "true"} if args.all else None)
     if args.json:
@@ -2209,6 +2226,11 @@ def main(argv=None):
     p_enable.add_argument("host", help="pool host name")
     p_enable.add_argument("--json", action="store_true", help="print the API's JSON")
     p_enable.set_defaults(run=lambda a: pool_set_enabled(a, True))
+    p_prune = pool_cmds.add_parser("prune", help="prune warm slots and caches on pool hosts on demand (needs may_manage_compute)")
+    p_prune.add_argument("--host", default="", help="only prune this pool host (default: all registered hosts)")
+    p_prune.add_argument("--all", action="store_true", help="remove every unheld slot and cache regardless of age")
+    p_prune.add_argument("--json", action="store_true", help="print the API's JSON")
+    p_prune.set_defaults(run=pool_prune)
     running = commands.add_parser(
         "run", usage="vapula run [options] -- COMMAND [ARGS...]",
         help="run a command on a pool host with a copy of this working tree (experimental)",
