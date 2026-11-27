@@ -36,6 +36,7 @@ class HookTests(unittest.TestCase):
         self.events = []
         events = self.events
         refused = self.refused_repos = set()
+        fail_reg = self.fail_registrations = [0]
 
         class Coordinator(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -54,6 +55,11 @@ class HookTests(unittest.TestCase):
                 if self.path == "/api/v1/coordination/sessions":
                     self.assert_auth("principal-secret")
                     events.append(("register", body))
+                    if fail_reg[0] > 0:
+                        fail_reg[0] -= 1
+                        return self.answer(503, {"code": "STORAGE_FULL", "error": "controller storage is full"})
+                    if body.get("repository") in refused:
+                        return self.answer(403, {"error": "repository not authorized"})
                     self.answer(201, {"sessionId": "cs-123", "sessionToken": "session-secret",
                                       "heartbeatIntervalSeconds": 2})
                 elif self.path == "/api/v1/coordination/sessions/cs-123/heartbeat":
@@ -440,6 +446,64 @@ class HookTests(unittest.TestCase):
                 self.until(lambda: len(registrations()) == 2)
                 self.assertEqual((registrations()[1]["repository"], registrations()[1]["beadsDatabase"]),
                                  ("example-owner/arc2", "arc"))
+            finally:
+                path.with_suffix(".stop").touch()
+                watcher.join(timeout=4)
+
+    def test_watcher_registers_without_repository_when_initial_repo_is_refused(self):
+        """vap-yuip: a 403/404 repository on initial registration falls back to repository=''."""
+        self.refused_repos.add("Mirrors/Sundering")
+        with patch.dict(os.environ, self.env):
+            path = hook.state_path("claude-code", "sundering-refused", os.getpid())
+        bridge.save_state(path, {
+            "ownerPid": os.getpid(), "ownerBirth": hook.process_record(os.getpid())[1],
+            "runtime": "claude-code", "instanceId": "claude-code:sundering-refused",
+            "repository": "Mirrors/Sundering", "model": "claude-opus-5-5",
+            "beadsDatabase": "sundering",
+        })
+        log = path.with_suffix(".log")
+        with patch.dict(os.environ, self.env):
+            watcher = threading.Thread(target=hook.watch, args=(path,), daemon=True)
+            watcher.start()
+            try:
+                self.until(lambda: any(kind == "heartbeat" for kind, _ in self.events))
+                state = json.loads(path.read_text())
+                self.assertEqual(state["sessionId"], "cs-123")
+                self.assertEqual(state["repository"], "")
+                regs = [body for kind, body in self.events if kind == "register"]
+                self.assertEqual([r["repository"] for r in regs], ["Mirrors/Sundering", ""])
+                self.assertIn("refused repository Mirrors/Sundering (HTTP 403)", log.read_text())
+            finally:
+                path.with_suffix(".stop").touch()
+                watcher.join(timeout=4)
+
+    def test_watcher_retries_with_backoff_and_reconnects_after_coordinator_outage(self):
+        """vap-yuip: failed registration sleeps for backoff instead of spinning and reconnects on recovery."""
+        self.fail_registrations[0] = 2
+        with patch.dict(os.environ, self.env):
+            path = hook.state_path("claude-code", "outage-reconnect", os.getpid())
+        bridge.save_state(path, {
+            "ownerPid": os.getpid(), "ownerBirth": hook.process_record(os.getpid())[1],
+            "runtime": "claude-code", "instanceId": "claude-code:outage-reconnect",
+            "repository": "games/Sundering", "model": "claude-opus-5-5",
+        })
+        log = path.with_suffix(".log")
+        start = time.monotonic()
+        with patch.dict(os.environ, self.env):
+            watcher = threading.Thread(target=hook.watch, args=(path,), daemon=True)
+            watcher.start()
+            try:
+                self.until(lambda: any(kind == "heartbeat" for kind, _ in self.events), deadline=15)
+                elapsed = time.monotonic() - start
+                # Two failures back off 3s + 6s (at least ~7s total, proving no tight spin loop).
+                self.assertGreaterEqual(elapsed, 6.0)
+                regs = [body for kind, body in self.events if kind == "register"]
+                self.assertEqual(len(regs), 3)
+                state = json.loads(path.read_text())
+                self.assertEqual(state["sessionId"], "cs-123")
+                text = log.read_text()
+                self.assertIn("coordinator registration/heartbeat failed", text)
+                self.assertIn("registered with coordinator after outage", text)
             finally:
                 path.with_suffix(".stop").touch()
                 watcher.join(timeout=4)
