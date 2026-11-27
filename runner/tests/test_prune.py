@@ -927,3 +927,104 @@ def test_real_pass_deletes_this_runners_old_slot_and_no_other_volume_of_the_mach
     containers = subprocess.run(["docker", "ps", "--all", "--quiet", "--filter", mine], capture_output=True,
                                 text=True, timeout=120).stdout.strip()
     assert containers == ""
+
+
+# --- unused run images (vap-oq6f.44) -------------------------------------------
+
+THIRTY_DAYS = 30 * DAY
+
+
+def test_unused_allowlisted_images_prune_after_30_days_with_safety_guards(tmp_path, monkeypatch):
+    now = [1_700_000_000.0]
+    active: set[str] = set()
+    # Map image ref -> list of RepoTags (None means not present locally).
+    local_images = {
+        "img-old:1": ["img-old:1"],
+        "img-recent:1": ["img-recent:1"],
+        "img-active:1": ["img-active:1"],
+        "img-aliased:1": ["img-aliased:1", "other/alias:latest"],
+        "img-in-use:1": ["img-in-use:1"],
+        "img-unlisted:1": ["img-unlisted:1"],
+    }
+    rm_calls: list[list[str]] = []
+
+    def fake_docker_call(_docker, args, _timeout):
+        if args[:2] == ["image", "inspect"]:
+            ref = args[-1]
+            if ref not in local_images:
+                return SimpleNamespace(returncode=1, stdout="", stderr="No such image")
+            return SimpleNamespace(returncode=0, stdout=json.dumps(local_images[ref]) + "\n", stderr="")
+        if args[:2] == ["image", "rm"]:
+            rm_calls.append(list(args))
+            assert "-f" not in args and "--force" not in args
+            ref = args[-1]
+            if ref == "img-in-use:1":
+                return SimpleNamespace(returncode=1, stdout="", stderr="image is being used by stopped container")
+            local_images.pop(ref, None)
+            return SimpleNamespace(returncode=0, stdout=f"Untagged: {ref}\n", stderr="")
+        raise AssertionError(f"unexpected docker call: {args}")
+
+    monkeypatch.setattr(ex, "_docker_call", fake_docker_call)
+    tracker = prune.ImageUsage(
+        tmp_path,
+        allowed_images=("img-old:1", "img-recent:1", "img-active:1", "img-aliased:1", "img-in-use:1"),
+        active_images=lambda: set(active),
+        wall_clock=lambda: now[0],
+    )
+    # First pass seeds last_used for existing allowlisted images and removes nothing.
+    first = tracker.prune(THIRTY_DAYS)
+    assert first.removed == [] and first.failures == 0
+    assert rm_calls == []
+
+    # Advance 15 days and record a run using img-recent:1.
+    now[0] += 15 * DAY
+    tracker.record("img-recent:1")
+    active.add("img-active:1")
+
+    # Advance 16 more days (31 days since seed; 16 days since img-recent:1 was used).
+    now[0] += 16 * DAY
+    done = tracker.prune(THIRTY_DAYS)
+    assert done.removed == ["img-old:1"]
+    assert done.failures == 1  # img-in-use:1 refused by docker image rm without -f
+    assert rm_calls == [["image", "rm", "img-old:1"], ["image", "rm", "img-in-use:1"]]
+    assert "img-old:1" not in local_images
+    assert "img-recent:1" in local_images
+    assert "img-active:1" in local_images
+    assert "img-aliased:1" in local_images
+    assert "img-in-use:1" in local_images
+    assert "img-unlisted:1" in local_images
+
+    # Disabled when max_age == 0.
+    now[0] += 60 * DAY
+    assert tracker.prune(0).removed == []
+
+
+@needs_run_image
+def test_real_unused_image_is_pruned_without_touching_shared_images(tmp_path):
+    tag = f"vapula-prune-test-{uuid.uuid4().hex[:12]}:1"
+    alias = f"vapula-prune-test-{uuid.uuid4().hex[:12]}:alias"
+    ctx = tmp_path / "imgctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text("FROM scratch\nLABEL vapula.prune.test=1\n")
+    built = subprocess.run(["docker", "build", "-q", "-t", tag, str(ctx)],
+                           capture_output=True, text=True, timeout=60)
+    assert built.returncode == 0, built.stderr
+    now = [1_700_000_000.0]
+    try:
+        tracker = prune.ImageUsage(tmp_path, allowed_images=(tag,), wall_clock=lambda: now[0])
+        assert tracker.prune(THIRTY_DAYS).removed == []  # first observation seeds last_used
+
+        # Another tag pointing at the same image ID blocks removal.
+        subprocess.run(["docker", "tag", tag, alias], check=True, capture_output=True, timeout=30)
+        now[0] += 31 * DAY
+        assert tracker.prune(THIRTY_DAYS).removed == []
+
+        # Removing the extra tag allows safe deletion of the unused allowlisted test image.
+        subprocess.run(["docker", "image", "rm", alias], check=True, capture_output=True, timeout=30)
+        done = tracker.prune(THIRTY_DAYS)
+        assert done.removed == [tag] and done.failures == 0
+        inspect = subprocess.run(["docker", "image", "inspect", tag], capture_output=True, timeout=30)
+        assert inspect.returncode != 0
+    finally:
+        for ref in (alias, tag):
+            subprocess.run(["docker", "image", "rm", ref], capture_output=True, timeout=30)

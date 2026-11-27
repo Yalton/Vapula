@@ -521,7 +521,7 @@ class Port:
         """Run directories and kept outputs; the journal, the outputs directory and the records of
         the warm slots are the daemon's own."""
         return sorted(str(path.relative_to(self.work_root)) for path in self.work_root.rglob("*")
-                      if path.name not in ("outputs", "started.log")
+                      if path.name not in ("outputs", "started.log", "image-usage.json")
                       and path.relative_to(self.work_root).parts[0] != "warm")
 
 
