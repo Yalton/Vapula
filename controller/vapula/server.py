@@ -32,7 +32,7 @@ from fleet import settings as fleet_settings
 from fleet import maintenance_view, project, server_beads, sibling_order, usage, view_registry
 from vapula import agents, approvals, avatars, capacity, compute, config, goals, job_api, jobs, maintenance_repos, mcp, models, operator_config, operator_install, operator_tokens, orchestrator_reports, projects, screenshots, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
-from vapula.http_errors import BadInput
+from vapula.http_errors import BadInput, STORAGE_FULL_MESSAGE, STORAGE_FULL_RETRY_AFTER, is_storage_full
 from vapula.store import TEAM_FINISHED, JobLimit, ProjectEpicTaken, Store
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
@@ -1354,7 +1354,12 @@ class App(job_api.JobApiRoutes):
             match = TICKET_REF.search(alert["text"])
             if match:
                 item["repo"], item["issue"] = match.group(1), int(match.group(2))
-                row = self.store.ticket_for(item["repo"], item["issue"])
+                try:
+                    row = self.store.ticket_for(item["repo"], item["issue"])
+                except Exception as exc:  # noqa: BLE001 - still surface alerts when SQLite is degraded
+                    if not is_storage_full(exc):
+                        raise
+                    row = None
                 if row is not None:
                     item["thread"] = row["id"]
                     item["contact"] = tickets.ticket_contact(row, self.cfg.all_contacts)
@@ -3136,6 +3141,39 @@ def _user_text(event):
                    if isinstance(part, dict) else "" for part in content).strip()
 
 
+_STORAGE_FULL_LOG_LOCK = threading.Lock()
+_STORAGE_FULL_LAST_LOG = 0.0
+_STORAGE_FULL_SUPPRESSED = 0
+STORAGE_FULL_LOG_INTERVAL = 60.0
+
+
+def _storage_full_response(exc, *, label="request"):
+    """Log a storage-full error (rate-limited), record an alert, and return a 503 response tuple."""
+    global _STORAGE_FULL_LAST_LOG, _STORAGE_FULL_SUPPRESSED
+    now_mono = time.monotonic()
+    should_log = False
+    suppressed = 0
+    with _STORAGE_FULL_LOG_LOCK:
+        if _STORAGE_FULL_LAST_LOG == 0.0 or now_mono - _STORAGE_FULL_LAST_LOG >= STORAGE_FULL_LOG_INTERVAL:
+            should_log = True
+            suppressed = _STORAGE_FULL_SUPPRESSED
+            _STORAGE_FULL_SUPPRESSED = 0
+            _STORAGE_FULL_LAST_LOG = now_mono
+        else:
+            _STORAGE_FULL_SUPPRESSED += 1
+    if should_log:
+        extra = f" (+{suppressed} suppressed)" if suppressed else ""
+        print(f"vapula: {label} degraded (503 STORAGE_FULL): {type(exc).__name__}: {exc}{extra}",
+              file=sys.stderr)
+        try:
+            view_registry.record_alert("Controller storage is full (SQLite/disk); requests degraded to 503")
+        except Exception:  # noqa: BLE001 - alert failure must never break 503 degradation
+            pass
+    return (503,
+            {"Content-Type": "application/json", "Retry-After": str(STORAGE_FULL_RETRY_AFTER)},
+            json.dumps({"code": "STORAGE_FULL", "error": STORAGE_FULL_MESSAGE}).encode())
+
+
 def serve(app, host, port, on_ready=None):
     if app.exposure != "legacy-lan" and host not in ("127.0.0.1", "::1", "localhost"):
         raise ValueError("local and proxy browser profiles must bind loopback")
@@ -3152,8 +3190,11 @@ def serve(app, host, port, on_ready=None):
             try:
                 refused = app.precheck(method, self.path, dict(self.headers))
             except Exception as exc:  # noqa: BLE001
-                print(f"vapula: request failed ({type(exc).__name__})", file=sys.stderr)
-                refused = 500, {"Content-Type": "application/json"}, json.dumps({"error": "internal error"}).encode()
+                if is_storage_full(exc):
+                    refused = _storage_full_response(exc, label="request")
+                else:
+                    print(f"vapula: request failed ({type(exc).__name__})", file=sys.stderr)
+                    refused = 500, {"Content-Type": "application/json"}, json.dumps({"error": "internal error"}).encode()
             if refused:
                 self.close_connection = True  # the unread body must not be parsed as a request
                 self._send(*refused)
@@ -3168,9 +3209,12 @@ def serve(app, host, port, on_ready=None):
                 status, headers, payload = app.handle(method, self.path, dict(self.headers), body,
                                                       connected=self._connected)
             except Exception as exc:  # noqa: BLE001
-                print(f"vapula: request failed ({type(exc).__name__})", file=sys.stderr)
-                status, headers = 500, {"Content-Type": "application/json"}
-                payload = json.dumps({"error": "internal error"}).encode()
+                if is_storage_full(exc):
+                    status, headers, payload = _storage_full_response(exc, label="request")
+                else:
+                    print(f"vapula: request failed ({type(exc).__name__})", file=sys.stderr)
+                    status, headers = 500, {"Content-Type": "application/json"}
+                    payload = json.dumps({"error": "internal error"}).encode()
             self._send(status, headers, payload)
 
         def _connected(self):
@@ -3307,6 +3351,9 @@ def worker_server(host, port, routes, connections=WORKER_CONNECTIONS):
             try:
                 status, headers, payload = route(method, self.path, self._headers(), body, self._connected)
             except Exception as exc:  # noqa: BLE001
+                if is_storage_full(exc):
+                    status, headers, payload = _storage_full_response(exc, label="worker request")
+                    return self._send(status, headers, payload)
                 print(f"vapula: worker request failed ({type(exc).__name__})", file=sys.stderr)
                 return self._error(500, "internal error")
             self._send(status, headers, payload)

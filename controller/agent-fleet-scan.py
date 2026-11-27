@@ -71,7 +71,7 @@ WORKSPACE_ROOT = Path(os.environ.get("FLEET_WORKSPACE_ROOT", "/projects"))
 LABEL = "agent"
 # How long a finished issue's, bead's or pull request's checkouts outlive it,
 # matching Vapula's WORKSPACE_RETENTION for its own jobs (vap-nf4a).
-SCANNER_WORKSPACE_RETENTION = timedelta(days=7)
+SCANNER_WORKSPACE_RETENTION = timedelta(days=1)
 WORKSPACE_PRUNE_PER_PASS = 10  # a backlog takes several scans; each removal walks a whole tree
 WORKSPACE_PRUNE_MARGIN_SECONDS = 120  # stop pruning this close to the scan deadline
 # Review-theme mining may wait up to a minute on the local model plus Gitea reads.

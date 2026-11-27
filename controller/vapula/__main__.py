@@ -16,20 +16,47 @@ from vapula.bd_mirror import BeadsMirror
 from vapula.opencode_runtime import OpenCodeRuntime
 from vapula.handoff_runner import HandoffRunner
 from vapula.handoff_service import LocalHandoff
+from vapula.http_errors import is_storage_full
 from vapula.store import Store
+
+STORAGE_FULL_BACKOFF_SECONDS = 30.0
+STORAGE_FULL_LOG_INTERVAL = 60.0
 
 
 def _loop(name, interval, wake, body, clean=str):
+    storage_full_since = None
+    last_storage_log = 0.0
+    suppressed = 0
     while True:
+        wait_for = interval
         try:
             body()
+            if storage_full_since is not None:
+                extra = f" (suppressed {suppressed} errors)" if suppressed else ""
+                print(f"vapula: {name} loop recovered after storage-full outage{extra}", file=sys.stderr)
+                storage_full_since = None
+                last_storage_log = 0.0
+                suppressed = 0
         except Exception as exc:  # noqa: BLE001 - a loop must outlive one bad pass
-            print(f"vapula: {name} pass failed ({clean(exc)})", file=sys.stderr)
+            if is_storage_full(exc):
+                now_mono = time.monotonic()
+                if storage_full_since is None:
+                    storage_full_since = now_mono
+                if last_storage_log == 0.0 or now_mono - last_storage_log >= STORAGE_FULL_LOG_INTERVAL:
+                    extra = f" (+{suppressed} suppressed)" if suppressed else ""
+                    print(f"vapula: {name} pass paused (storage full: {clean(exc)}){extra}", file=sys.stderr)
+                    last_storage_log = now_mono
+                    suppressed = 0
+                else:
+                    suppressed += 1
+                wait_for = max(interval, STORAGE_FULL_BACKOFF_SECONDS)
+            else:
+                print(f"vapula: {name} pass failed ({clean(exc)})", file=sys.stderr)
         if wake is not None:
-            wake.wait(interval)
+            wake.wait(wait_for)
             wake.clear()
         else:
-            time.sleep(interval)
+            time.sleep(wait_for)
 
 
 def can_write_override(client):
@@ -143,14 +170,7 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
     last_prune = [None]  # the first sweep runs at the first pass after a start
     last_disk_check = [None]
 
-    def run_engine():
-        eng.tick()
-        if time.monotonic() - last_reap[0] > 60:
-            eng.reap_orphans()
-            tickets.prune()
-            for thread_id in eng.prune_intermediate_workspaces():
-                print(f"vapula: pruned intermediate checkouts of {thread_id}", file=sys.stderr)
-            last_reap[0] = time.monotonic()
+    def _check_and_prune_disk(force_pressure=False):
         if last_prune[0] is None or time.monotonic() - last_prune[0] > 3600:
             pruned = eng.prune_workspaces()
             for thread_id in pruned:
@@ -161,11 +181,27 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
             last_disk_check[0] = time.monotonic()
             # A full pass may have left a backlog: sweep again in a minute rather than an hour.
             last_prune[0] = time.monotonic() - (3600 - 60 if len(pruned) >= engine.PRUNE_PER_PASS else 0)
-        elif last_disk_check[0] is None or time.monotonic() - last_disk_check[0] > 600:
+        elif force_pressure or last_disk_check[0] is None or time.monotonic() - last_disk_check[0] > 600:
             for thread_id in eng.prune_workspaces_under_pressure():
                 print(f"vapula: removed old checkouts of {thread_id} (disk pressure)", file=sys.stderr)
             eng.check_workspace_disk()
             last_disk_check[0] = time.monotonic()
+
+    def run_engine():
+        # Run disk checks/pruning BEFORE eng.tick() so a full disk cannot block emergency pruning.
+        _check_and_prune_disk()
+        try:
+            eng.tick()
+        except Exception as exc:
+            if is_storage_full(exc):
+                _check_and_prune_disk(force_pressure=True)
+            raise
+        if time.monotonic() - last_reap[0] > 60:
+            eng.reap_orphans()
+            tickets.prune()
+            for thread_id in eng.prune_intermediate_workspaces():
+                print(f"vapula: pruned intermediate checkouts of {thread_id}", file=sys.stderr)
+            last_reap[0] = time.monotonic()
 
     threading.Thread(target=_loop, args=("engine", 5, wake, run_engine, eng._clean), daemon=True).start()
     threading.Thread(target=_loop, args=("poller", 2, None, poll, eng._clean), daemon=True).start()
