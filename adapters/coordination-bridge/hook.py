@@ -340,6 +340,9 @@ def begin(runtime, event):
         bridge.save_state(path.with_suffix(".push"), target)
     else:
         path.with_suffix(".push").unlink(missing_ok=True)
+    if runtime == "antigravity":
+        agy_path = path.with_suffix(".agy")
+        capture_antigravity_env(agy_path, conv_id=session) or capture_antigravity_sibling(pid, agy_path)
     try:
         replace_old_watcher(path)  # Otherwise it keeps the lock and the new watcher exits at once.
     except Exception:  # noqa: BLE001 - SessionStart must start a watcher whatever happens here.
@@ -448,6 +451,13 @@ def mark(runtime, event, status):
     if path:
         note_model(path, runtime, event)
         bridge.save_state(path.with_suffix(".status"), {"status": status})
+        if runtime == "antigravity":
+            agy_path = path.with_suffix(".agy")
+            if not agy_path.exists():
+                conv = session_id(runtime, event)
+                owner = harness_process(runtime)
+                if not capture_antigravity_env(agy_path, conv_id=conv) and owner:
+                    capture_antigravity_sibling(owner[0], agy_path)
         if not revived:
             ensure_watcher(path)
 
@@ -1455,20 +1465,71 @@ def push_codex(target, text, attached=None):
     return done.returncode == 0
 
 
-def capture_antigravity_api(owner_pid, conv_id, agy_path):
-    """Capture ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN from a child of *owner_pid*.
+def capture_antigravity_env(agy_path, conv_id=None):
+    """Capture ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN directly from os.environ.
 
-    Antigravity exports these only to shell commands run by the agent. Caching
-    them in a mode-0600 file beside the presence state lets the watcher wake
-    an idle conversation later; the token is never logged or sent to Vapula.
+    When Antigravity exports these to hook subprocesses (SessionStart/PreInvocation/etc.),
+    saving them immediately populates .agy on turn 1 without needing a shell tool call."""
+    if agy_path.exists():
+        return False
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    env_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    if not (addr and token):
+        return False
+    if conv_id and env_conv and env_conv != conv_id:
+        return False
+    try:
+        bridge.save_state(agy_path, {"address": addr, "token": token})
+        return True
+    except OSError:
+        return False
+
+
+def capture_antigravity_sibling(owner_pid, agy_path):
+    """Reuse cached .agy credentials from another conversation in the same live *owner_pid*."""
+    if not isinstance(owner_pid, int) or agy_path.exists():
+        return False
+    pattern = f"antigravity-*-{owner_pid}.agy"
+    try:
+        candidates = sorted(agy_path.parent.glob(pattern))
+    except OSError:
+        return False
+    for sibling in candidates:
+        if sibling == agy_path:
+            continue
+        sib_state = read_json(sibling.with_suffix(".json"))
+        if sib_state and (sib_state.get("ownerPid") != owner_pid or not live(sib_state)):
+            continue
+        creds = read_json(sibling)
+        addr, token = creds.get("address"), creds.get("token")
+        if isinstance(addr, str) and addr and isinstance(token, str) and token:
+            try:
+                bridge.save_state(agy_path, {"address": addr, "token": token})
+                return True
+            except OSError:
+                return False
+    return False
+
+
+def capture_antigravity_api(owner_pid, conv_id, agy_path):
+    """Capture ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN for *owner_pid*.
+
+    Tries direct env vars, then sibling .agy files from the same live agy process,
+    and finally scans /proc/<child>/environ of *owner_pid*. Caching them in a
+    mode-0600 file beside the presence state lets the watcher wake an idle
+    conversation later; the token is never logged or sent to Vapula.
     """
     if not isinstance(owner_pid, int) or agy_path.exists():
         return False
+    if capture_antigravity_env(agy_path, conv_id=conv_id) or capture_antigravity_sibling(owner_pid, agy_path):
+        return True
     uid = os.getuid()
     try:
         entries = list(Path("/proc").iterdir())
     except OSError:
         return False
+    fallback = None
     for entry in entries:
         if not entry.name.isdigit():
             continue
@@ -1489,12 +1550,21 @@ def capture_antigravity_api(owner_pid, conv_id, agy_path):
         addr = env.get("ANTIGRAVITY_LS_ADDRESS")
         token = env.get("ANTIGRAVITY_CSRF_TOKEN")
         child_conv = env.get("ANTIGRAVITY_CONVERSATION_ID")
-        if addr and token and (not child_conv or child_conv == conv_id):
-            try:
-                bridge.save_state(agy_path, {"address": addr, "token": token})
-                return True
-            except OSError:
-                return False
+        if addr and token:
+            if not child_conv or child_conv == conv_id:
+                try:
+                    bridge.save_state(agy_path, {"address": addr, "token": token})
+                    return True
+                except OSError:
+                    return False
+            if fallback is None:
+                fallback = (addr, token)
+    if fallback is not None:
+        try:
+            bridge.save_state(agy_path, {"address": fallback[0], "token": fallback[1]})
+            return True
+        except OSError:
+            return False
     return False
 
 
@@ -1855,12 +1925,15 @@ def watch(path):
                 bead = current_bead(bead_path)
                 model = current_model(model_path) or state["model"]
                 agy_needs_creds = False
-                if state["runtime"] == "antigravity" and status == "working":
+                if state["runtime"] == "antigravity":
                     agy_path = path.with_suffix(".agy")
                     if not agy_path.exists():
-                        conv = read_json(path.with_suffix(".push")).get("antigravityConversation")
-                        if conv and not capture_antigravity_api(state["ownerPid"], conv, agy_path):
-                            agy_needs_creds = True
+                        if status == "working":
+                            conv = read_json(path.with_suffix(".push")).get("antigravityConversation")
+                            if conv and not capture_antigravity_api(state["ownerPid"], conv, agy_path):
+                                agy_needs_creds = True
+                        else:
+                            capture_antigravity_sibling(state["ownerPid"], agy_path)
                 mail.poll(url, state, status)  # Off this thread: never delays a heartbeat.
                 if time.monotonic() < next_heartbeat and status == reported and bead == reported_bead \
                         and model == state["model"]:
