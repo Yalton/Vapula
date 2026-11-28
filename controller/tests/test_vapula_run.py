@@ -1453,16 +1453,17 @@ class RunTests(ClientCase):
         runner.script[("POST", "")] = stream(frame(b"O", b"ok\n"), exited(0))
         asks = []
 
-        def drop_once(handler, request):
+        def drop_while_waiting(handler, request):
             asks.append(1)
             if len(asks) == 1:
+                time.sleep(0.55)
                 handler.close_connection = True
                 return
             return runner.router.answer_create(handler, request)
 
-        runner.router.script["create"] = drop_once
+        runner.router.script["create"] = drop_while_waiting
         done = self.run_cli("--requires", "python", "--wait", "30", "--", "true",
-                            env=self.environment(VAPULA_RUN_WAIT_SPAN="0.1"))
+                            env=self.environment(VAPULA_RUN_WAIT_SPAN="2"))
         self.assertEqual((done.returncode, done.stdout), (0, b"ok\n"), done.stderr)
         self.assertIn(b"lost connection to Vapula while waiting; retrying", done.stderr)
         self.assertEqual(len(asks), 2)
