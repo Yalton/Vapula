@@ -9,7 +9,7 @@ FROM mcr.microsoft.com/dotnet/sdk:8.0.428-bookworm-slim@sha256:1b955f179b02df4f0
 # only loaded with a display or sound driver, and --headless selects none.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates git-lfs jq libfontconfig1 procps python3 python3-yaml unzip xz-utils \
+        bash ca-certificates git-lfs jq libfontconfig1 nodejs procps python3 python3-yaml rsync unzip xz-utils zip \
     && rm -rf /var/lib/apt/lists/*
 # Godot, the official .NET build. 4.7-stable exactly, not a later 4.7 patch:
 # a project's .csproj names Godot.NET.Sdk/4.7.0, and the engine and its
