@@ -90,7 +90,8 @@ OLD_WATCHER_EXIT_WAIT = 3  # Seconds to wait for a stopped old watcher to exit.
 OLD_WATCHER_RETRY_SECONDS = 600  # An old watcher that outlived SIGTERM is not signalled again this long.
 DAEMON_CHECK_SECONDS = 15  # How often a Codex daemon thread's watcher looks for connected front ends.
 ANTIGRAVITY_IDLE_SECONDS = 3600  # Fallback idle timeout when Antigravity LS is unreachable.
-ANTIGRAVITY_LIVENESS_INTERVAL = 60  # Throttle GetConversation liveness probes while idle past 1h.
+ANTIGRAVITY_SUBAGENT_IDLE_SECONDS = 60  # Grace period before checking/expiring idle subagent or archived conversations.
+ANTIGRAVITY_LIVENESS_INTERVAL = 60  # Throttle GetConversation liveness probes while idle.
 _AGY_LIVENESS_CACHE = {}  # state path -> (checked_monotonic, open_bool_or_none)
 DAEMON_ORPHAN_SECONDS = 60  # No client on the daemon this long, while idle: presence ends.
 DAEMON_RESTART_GRACE_SECONDS = 15  # Seconds to wait for a managed Codex daemon to restart.
@@ -615,19 +616,25 @@ def antigravity_conversation_open(path):
     meta = cm.get("metadata") if isinstance(cm.get("metadata"), dict) else {}
     if cm.get("archived") is True or cm.get("isArchived") is True or meta.get("archived") is True or meta.get("isArchived") is True:
         return False
+    # Subagent conversations stay unarchived in the parent's language server after exiting (vap-aag9).
+    parent = cm.get("parentConversationId") or meta.get("parentConversationId")
+    if isinstance(parent, str) and parent.strip():
+        return False
     return True
 
 
 def antigravity_idle_expired(state, path, status_path, status):
     """Keep Antigravity presence alive while ownerPid and its conversation remain open;
-    fall back to ANTIGRAVITY_IDLE_SECONDS only when the language server is unreachable (vap-hoos)."""
+    expire idle subagent/archived conversations after ANTIGRAVITY_SUBAGENT_IDLE_SECONDS and
+    fall back to ANTIGRAVITY_IDLE_SECONDS when the language server is unreachable (vap-hoos, vap-aag9)."""
     if state["runtime"] != "antigravity" or status != "idle":
         return False
     try:
         last_turn = status_path.stat().st_mtime if status_path.exists() else path.stat().st_mtime
     except OSError:
         return False
-    if time.time() - last_turn < ANTIGRAVITY_IDLE_SECONDS:
+    idle_age = time.time() - last_turn
+    if idle_age < ANTIGRAVITY_SUBAGENT_IDLE_SECONDS:
         _AGY_LIVENESS_CACHE.pop(str(path), None)
         return False
     if not live(state):
@@ -640,9 +647,11 @@ def antigravity_idle_expired(state, path, status_path, status):
     else:
         is_open = antigravity_conversation_open(path)
         _AGY_LIVENESS_CACHE[key] = (now, is_open)
+    if is_open is False:
+        return True
     if is_open is True:
         return False
-    return True
+    return idle_age >= ANTIGRAVITY_IDLE_SECONDS
 
 
 def code_files():
