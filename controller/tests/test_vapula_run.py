@@ -1447,6 +1447,32 @@ class RunTests(ClientCase):
         self.assertIn(b"HTTP 429", done.stderr)
         self.assertGreaterEqual(len(runner.router.of("create")), 2)
 
+    def test_wait_retries_transient_disconnect_from_vapula_restart(self):
+        """vap-q4zo: a brief Vapula restart (RemoteDisconnected) during --wait retries instead of failing 69."""
+        runner = self.fake()
+        runner.script[("POST", "")] = stream(frame(b"O", b"ok\n"), exited(0))
+        asks = []
+
+        def drop_once(handler, request):
+            asks.append(1)
+            if len(asks) == 1:
+                handler.close_connection = True
+                return
+            return runner.router.answer_create(handler, request)
+
+        runner.router.script["create"] = drop_once
+        done = self.run_cli("--requires", "python", "--wait", "30", "--", "true",
+                            env=self.environment(VAPULA_RUN_WAIT_SPAN="0.1"))
+        self.assertEqual((done.returncode, done.stdout), (0, b"ok\n"), done.stderr)
+        self.assertIn(b"lost connection to Vapula while waiting; retrying", done.stderr)
+        self.assertEqual(len(asks), 2)
+
+        # With --wait 0, a disconnect still fails immediately with 69.
+        asks.clear()
+        done = self.run_cli("--requires", "python", "--wait", "0", "--", "true")
+        self.assertEqual(done.returncode, 69, done.stderr)
+        self.assertEqual(len(asks), 1)
+
     def test_memory_from_run_toml_and_cli_and_dry_run_filtering(self):
         runner = self.fake()
         runner.script[("POST", "")] = stream(frame(b"O", b"ok\n"), exited(0))
