@@ -64,6 +64,7 @@ RUN_LABEL = "vapula.runner.run"
 KIND_LABEL = "vapula.runner.kind"
 INSTANCE_LABEL = "vapula.runner.instance"
 NAME_PREFIX = "vrun-"
+SERVICE_NETWORK_PREFIX = "vrun-svc-"
 CACHE_PREFIX = "vrun-cache-"
 WARM_PREFIX = "vrun-warm-"
 RUN_DIR_MARKER = ".vapula-runner"
@@ -93,6 +94,9 @@ _WARM_SUBDIR = re.compile(r"[a-z0-9]{1,64}")
 # A warm path goes into a --mount value, whose fields are separated by commas: nothing but
 # these characters is ever let into one.
 _WARM_TARGET = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
+_SERVICE_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+_SERVICE_READY_POLL = 0.25
 
 # Everything a helper container may be given; it does one small fixed job.
 _HELPER_LIMITS = ("--pids-limit", "64", "--memory", "256m", "--cpus", "1")
@@ -141,6 +145,18 @@ class WarmMount:
 
 
 @dataclass(frozen=True)
+class ServiceSpec:
+    """One declarative side-service container started for the lifetime of a run (vap-apiq)."""
+    name: str
+    image: str
+    env: Sequence[tuple[str, str]] = ()
+    ready: Sequence[str] = ()
+    ready_timeout: float = 30.0
+    memory: str = "512m"
+    cpus: float = 1.0
+
+
+@dataclass(frozen=True)
 class RunSpec:
     run_id: str
     workspace: Path                 # from create_run_dir(), snapshot already unpacked
@@ -153,6 +169,8 @@ class RunSpec:
     network: str = "bridge"         # a Docker network name, or "none"
     caches: Sequence[CacheVolume] = ()
     warm: Sequence[WarmMount] = ()  # from warm.Slots.acquire(), never from a request as it is
+    env: Sequence[tuple[str, str]] = ()
+    services: Sequence[ServiceSpec] = ()
     pids_limit: int = 1024          # measured dotnet8 8-core peak ~522 threads (vap-oq6f.21)
     # The container's group. It must own the workspace files, so by default it
     # is the group the runner itself runs as (1000 on the fleet's hosts).
@@ -165,6 +183,14 @@ _CONTAINER_ID = re.compile(r"[0-9a-f]{64}")     # a container's full id, as `doc
 
 def container_name(run_id: str) -> str:
     return NAME_PREFIX + run_id
+
+
+def service_network_name(run_id: str) -> str:
+    return SERVICE_NETWORK_PREFIX + run_id
+
+
+def service_container_name(run_id: str, service_name: str) -> str:
+    return f"{container_name(run_id)}_svc_{service_name}"
 
 
 def instance_id(work_root: str | Path) -> str:
@@ -315,6 +341,48 @@ def validate(spec: RunSpec) -> None:
         volumes.add(cache.volume)
         targets.add(target)
     _validate_warm(spec, workspace)
+    _validate_env(spec.env, "env")
+    _validate_services(spec.services)
+
+
+def _validate_env(env: Sequence[tuple[str, str]], label: str) -> None:
+    seen: set[str] = set()
+    for pair in env:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise SpecError(f"{label} entries must be (key, value) pairs")
+        key, value = pair
+        if not isinstance(key, str) or not _ENV_KEY.fullmatch(key):
+            raise SpecError(f"{label} key {key!r} is not a valid environment variable name")
+        if not isinstance(value, str) or "\0" in value:
+            raise SpecError(f"{label} value for {key!r} must be a string without NUL bytes")
+        if key in seen:
+            raise SpecError(f"{label} key {key!r} is declared twice")
+        seen.add(key)
+
+
+def _validate_services(services: Sequence[ServiceSpec]) -> None:
+    seen: set[str] = set()
+    for svc in services:
+        if not isinstance(svc, ServiceSpec):
+            raise SpecError("services entries must be ServiceSpec instances")
+        if not isinstance(svc.name, str) or not _SERVICE_NAME.fullmatch(svc.name):
+            raise SpecError(f"service name {svc.name!r} is not a valid hostname")
+        if svc.name in seen:
+            raise SpecError(f"service {svc.name!r} is declared twice")
+        seen.add(svc.name)
+        if not isinstance(svc.image, str) or not _IMAGE.fullmatch(svc.image):
+            raise SpecError(f"service {svc.name!r}: image {svc.image!r} is not an image reference")
+        if isinstance(svc.cpus, bool) or not isinstance(svc.cpus, (int, float)) or not 0 < svc.cpus <= 1024:
+            raise SpecError(f"service {svc.name!r}: cpus {svc.cpus!r} is not a positive number")
+        if not isinstance(svc.memory, str) or not _MEMORY.fullmatch(svc.memory):
+            raise SpecError(f"service {svc.name!r}: memory {svc.memory!r} is not a size such as 512m")
+        if isinstance(svc.ready_timeout, bool) or not isinstance(svc.ready_timeout, (int, float)) or svc.ready_timeout <= 0:
+            raise SpecError(f"service {svc.name!r}: ready_timeout {svc.ready_timeout!r} is not a positive number")
+        if isinstance(svc.ready, (str, bytes)) or any(not isinstance(w, str) or "\0" in w for w in svc.ready):
+            raise SpecError(f"service {svc.name!r}: ready must be a list of strings")
+        if svc.ready and not svc.ready[0]:
+            raise SpecError(f"service {svc.name!r}: ready names no program")
+        _validate_env(svc.env, f"service {svc.name!r} env")
 
 
 def _validate_warm(spec: RunSpec, workspace: Path) -> None:
@@ -392,6 +460,28 @@ def _warm_mounts(warm: Sequence[WarmMount], *, readonly: bool = False) -> list[s
     return flags
 
 
+def service_run_argv(spec: RunSpec, svc: ServiceSpec, network: str) -> list[str]:
+    """`docker run -d` arguments for a declarative side-service container."""
+    env_flags: list[str] = []
+    for key, value in svc.env:
+        env_flags += ["--env", f"{key}={value}"]
+    return [
+        "run", "-d", "--rm",
+        "--name", service_container_name(spec.run_id, svc.name),
+        *labels(spec.run_id, "service", _instance(spec)),
+        "--network", network,
+        "--network-alias", svc.name,
+        "--security-opt", "no-new-privileges",
+        "--pids-limit", "256",
+        "--memory", svc.memory,
+        "--cpus", f"{svc.cpus:g}",
+        "--ulimit", "core=0",
+        "--log-driver", "none",
+        *env_flags,
+        svc.image,
+    ]
+
+
 def create_argv(spec: RunSpec) -> list[str]:
     """`docker create` arguments for the run's container: the whole boundary, kept explicit.
 
@@ -406,14 +496,20 @@ def create_argv(spec: RunSpec) -> list[str]:
         # runner. Scope it to this container's disposable mount.
         git_env = ["--env", "GIT_CONFIG_COUNT=1", "--env", "GIT_CONFIG_KEY_0=safe.directory",
                    "--env", f"GIT_CONFIG_VALUE_0={WORKSPACE_MOUNT}"]
+    run_env = [flag for key, value in spec.env for flag in ("--env", f"{key}={value}")]
+    # When the run has side services and asks for network="none", attach it directly to
+    # the private --internal service network (no internet, services reachable by name).
+    # Otherwise create it on spec.network and `docker network connect` the service network.
+    primary_network = service_network_name(spec.run_id) if (spec.services and spec.network == "none") else spec.network
     return [
         "create", "--rm", "--name", container_name(spec.run_id),
         *labels(spec.run_id, "run", _instance(spec)),
-        "--network", spec.network,
+        "--network", primary_network,
         # UID is the unprivileged image user; GID is the group that owns the
         # unpacked workspace, made group-writable just before this.
         "--user", f"{RUN_UID}:{_gid(spec)}",
         *git_env,
+        *run_env,
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", str(spec.pids_limit), "--memory", spec.memory, "--cpus", f"{spec.cpus:g}",
         # No core dumps: a crashing process would otherwise write a large core
@@ -634,6 +730,7 @@ class Run:
         self.container_id: str | None = None
         self._docker = list(docker)
         self._containers: list[str] = []    # every name handed to docker, for removal
+        self._service_network: str | None = None
         self._process: subprocess.Popen | None = None
         self._started = False
         self._closed = False
@@ -719,6 +816,60 @@ class Run:
                 self._remove_owned_cache(cache.volume)
                 raise RunnerError(f"cannot prepare volume {cache.volume}: {failure}")
 
+    def _start_services(self) -> None:
+        if not self.spec.services:
+            return
+        net = service_network_name(self.spec.run_id)
+        self._service_network = net
+        created = self._call(
+            ["network", "create", "--driver", "bridge", "--internal",
+             *labels(self.spec.run_id, "service-net", _instance(self.spec)), net],
+            _CONTROL_TIMEOUT,
+        )
+        if created.returncode != 0:
+            raise RunnerError(f"cannot create service network {net}: {created.stderr.strip()}")
+        for svc in self.spec.services:
+            if self._cancel.is_set():
+                return
+            cname = service_container_name(self.spec.run_id, svc.name)
+            self._containers.append(cname)
+            try:
+                started = self._call_for_run(service_run_argv(self.spec, svc, net), self.spec.create_timeout)
+            except subprocess.TimeoutExpired:
+                raise RunnerError(f"starting service {svc.name!r} ({svc.image}) timed out") from None
+            except Interrupted:
+                return
+            if started.returncode != 0:
+                raise RunnerError(f"cannot start service {svc.name!r}: {started.stderr.strip()}")
+            if svc.ready:
+                deadline = time.monotonic() + svc.ready_timeout
+                while True:
+                    if self._cancel.is_set():
+                        return
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise RunnerError(
+                            f"service {svc.name!r} did not become ready within {svc.ready_timeout:g}s"
+                        )
+                    try:
+                        probe = self._call_for_run(
+                            ["exec", cname, *svc.ready],
+                            min(_CONTROL_TIMEOUT, max(1.0, left)),
+                        )
+                    except subprocess.TimeoutExpired:
+                        raise RunnerError(
+                            f"service {svc.name!r} readiness probe timed out after {svc.ready_timeout:g}s"
+                        ) from None
+                    except Interrupted:
+                        return
+                    if probe.returncode == 0:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RunnerError(
+                            f"service {svc.name!r} did not become ready within {svc.ready_timeout:g}s"
+                        )
+                    self._cancel.wait(min(_SERVICE_READY_POLL, max(0.0, deadline - time.monotonic())))
+
     def _kill(self) -> None:
         """Kill the container itself; ending the docker client would leave it running."""
         try:
@@ -745,6 +896,8 @@ class Run:
             make_run_writable(Path(self.spec.workspace))
             if not self._cancel.is_set():
                 self._ensure_caches()
+            if not self._cancel.is_set() and self.spec.services:
+                self._start_services()
             if not self._cancel.is_set():
                 self._containers.append(name)
                 try:
@@ -756,6 +909,12 @@ class Run:
                 printed = (created.stdout or "").strip().splitlines()[-1:]
                 if printed and _CONTAINER_ID.fullmatch(printed[0].strip()):
                     self.container_id = printed[0].strip()
+                if self._service_network and self.spec.network != "none":
+                    connected = self._call(["network", "connect", self._service_network, name], _CONTROL_TIMEOUT)
+                    if connected.returncode != 0:
+                        raise RunnerError(
+                            f"cannot attach container to service network: {connected.stderr.strip()}"
+                        )
             if not self._cancel.is_set():
                 yield from self._stream(name)
             else:
@@ -826,6 +985,10 @@ class Run:
             error = self._remove_container(name)
             if error:
                 errors.append(error)
+        if self._service_network:
+            error = self._remove_network(self._service_network)
+            if error:
+                errors.append(error)
         process = self._process
         if process is not None:
             if process.poll() is None:
@@ -848,6 +1011,19 @@ class Run:
     def _remove_container(self, name: str) -> str:
         """Force-remove one container and wait until Docker no longer lists it."""
         return remove_container(self._docker, name)
+
+    def _remove_network(self, name: str) -> str:
+        """Remove the run's private service network."""
+        try:
+            removed = self._call(["network", "rm", name], _CONTROL_TIMEOUT)
+            if removed.returncode == 0:
+                return ""
+            low = (removed.stderr or "").lower()
+            if "no such network" in low or "not found" in low:
+                return ""
+            return f"network {name} could not be removed: {removed.stderr.strip()}"
+        except (OSError, subprocess.SubprocessError) as error:
+            return f"network {name} could not be removed: {error}"
 
     def _remove_run_dir(self, run_dir: Path, quiet: bool = True) -> str:
         """Delete the run directory. *quiet* says every container of the run is gone."""

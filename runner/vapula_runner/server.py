@@ -113,6 +113,7 @@ class Config:
     work_root: str
     ticket_secret: str = field(repr=False)
     images: Sequence[str] = ()              # the allowlist; a request for any other image is refused
+    service_images: Sequence[str] = ()      # optional allowlist of side-service images (vap-apiq)
     default_image: str = ""                 # used when a request names none; must be on the allowlist
     docker_network: str = "bridge"          # what a run with network access is attached to
     max_runs: int = 2                       # runs at once, from upload to clean-up
@@ -191,6 +192,9 @@ class Config:
         need(isinstance(self.images, (list, tuple)) and all(
             isinstance(image, str) and ex._IMAGE.fullmatch(image) for image in self.images),
             "images must be a list of image references")
+        need(isinstance(self.service_images, (list, tuple)) and all(
+            isinstance(image, str) and ex._IMAGE.fullmatch(image) for image in self.service_images),
+            "service_images must be a list of image references")
         need(isinstance(self.default_image, str) and (not self.default_image or self.default_image in self.images),
              "default_image must be one of images")
         need(isinstance(self.docker_network, str) and bool(ex._NETWORK.fullmatch(self.docker_network))
@@ -790,10 +794,15 @@ class Request:
     outputs: Sequence[str]
     detach: bool
     warm: Optional[warmth.WarmRequest] = None       # the build directories to keep, when the repository asks
+    env: Sequence[tuple[str, str]] = ()
+    services: Sequence[ex.ServiceSpec] = ()
 
 
 _REQUEST_KEYS = {"command", "image", "workdir", "cpus", "memory", "timeout", "network", "caches", "outputs", "detach",
-                 "warm"}
+                 "warm", "env", "services"}
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_SVC_NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+_SVC_KEYS = {"image", "env", "ready", "ready_timeout", "memory", "cpus"}
 
 
 def check_request(config: Config, raw: object, *, repo: str = "") -> Request:
@@ -865,12 +874,67 @@ def check_request(config: Config, raw: object, *, repo: str = "") -> Request:
             kept = warmth.check(raw["warm"])
         except ValueError as error:
             raise bad(str(error)) from None
+
+    def check_env(obj, label):
+        if not isinstance(obj, dict) or len(obj) > 32:
+            raise bad(f"{label} must be an object of at most 32 environment variables")
+        items = []
+        for k, v in sorted(obj.items()):
+            if not isinstance(k, str) or not _ENV_NAME.fullmatch(k):
+                raise bad(f"{label}: invalid environment variable name {k!r}")
+            if not isinstance(v, str) or "\0" in v or len(v) > 1024:
+                raise bad(f"{label}.{k} must be a string of at most 1024 characters")
+            items.append((k, v))
+        return tuple(items)
+
+    run_env = check_env(raw.get("env", {}), "env")
+    raw_services = raw.get("services", {})
+    if not isinstance(raw_services, dict) or len(raw_services) > 4:
+        raise bad("services must be an object of at most 4 side services")
+    allowed_svc_images = set(config.service_images) | set(config.images)
+    services = []
+    for svc_name, svc_raw in sorted(raw_services.items()):
+        if not isinstance(svc_name, str) or not _SVC_NAME.fullmatch(svc_name):
+            raise bad(f"invalid service name {svc_name!r}")
+        if not isinstance(svc_raw, dict):
+            raise bad(f"services.{svc_name} must be an object")
+        extra_svc = sorted(str(k) for k in set(svc_raw) - _SVC_KEYS)
+        if extra_svc:
+            raise bad(f"services.{svc_name} has unknown fields: {', '.join(extra_svc)[:100]}")
+        svc_image = svc_raw.get("image")
+        if not isinstance(svc_image, str) or not svc_image:
+            raise bad(f"services.{svc_name}.image must be a non-empty string")
+        if svc_image not in allowed_svc_images:
+            raise bad(f"service image {svc_image!r} is not on this runner's allowlist", 403)
+        svc_env = check_env(svc_raw.get("env", {}), f"services.{svc_name}.env")
+        svc_ready = svc_raw.get("ready", ())
+        if svc_ready:
+            if (not isinstance(svc_ready, list) or len(svc_ready) > 32
+                    or any(not isinstance(w, str) or "\0" in w or not w for w in svc_ready)):
+                raise bad(f"services.{svc_name}.ready must be a non-empty list of strings")
+            svc_ready = tuple(svc_ready)
+        else:
+            svc_ready = ()
+        rt = svc_raw.get("ready_timeout", 60.0)
+        if isinstance(rt, bool) or not isinstance(rt, (int, float)) or not 0 < rt <= 180:
+            raise bad(f"services.{svc_name}.ready_timeout must be between 1 and 180")
+        svc_mem = svc_raw.get("memory", "1g")
+        if not isinstance(svc_mem, str) or not _SIZE.fullmatch(svc_mem) or _size(svc_mem) > _size(config.max_memory):
+            raise bad(f"services.{svc_name}.memory must be a size at most {config.max_memory}")
+        svc_cpus = svc_raw.get("cpus", 1.0)
+        if isinstance(svc_cpus, bool) or not isinstance(svc_cpus, (int, float)) or not 0 < svc_cpus <= config.cpu_limit:
+            raise bad(f"services.{svc_name}.cpus must be above 0 and at most {config.cpu_limit:g}")
+        services.append(ex.ServiceSpec(
+            name=svc_name, image=svc_image, env=svc_env, ready=svc_ready,
+            ready_timeout=float(rt), memory=svc_mem, cpus=float(svc_cpus),
+        ))
     return Request(
         command=command, image=image, workdir=workdir,
         cpus=amount("cpus", min(config.default_cpus, config.cpu_limit), config.cpu_limit),
         memory=memory, timeout=amount("timeout", min(config.default_timeout, config.max_timeout), config.max_timeout),
         network=config.docker_network if network == "default" else "none",
-        caches=caches, outputs=outputs, detach=detach, warm=kept)
+        caches=caches, outputs=outputs, detach=detach, warm=kept,
+        env=run_env, services=tuple(services))
 
 
 def _public_error(error: Exception) -> str:
@@ -1070,12 +1134,20 @@ class Service:
     def active_images(self) -> set[str]:
         """Images currently used by active (unfinished) runs on this Service."""
         with self._lock:
-            return {rec.request.image for rec in self._records.values() if not rec.done.is_set()}
+            images = set()
+            for rec in self._records.values():
+                if not rec.done.is_set():
+                    images.add(rec.request.image)
+                    for svc in rec.request.services:
+                        images.add(svc.image)
+            return images
 
     def prepare(self, record: Record, expires: int) -> ex.RunSpec:
         """Make the run's directory and record that its ticket has started a run."""
         request = record.request
         self.images.record(request.image)
+        for svc in request.services:
+            self.images.record(svc.image)
         try:
             workspace = ex.create_run_dir(self.work_root, record.run_id, request.image)
         except FileExistsError:
@@ -1083,7 +1155,8 @@ class Service:
         spec = ex.RunSpec(run_id=record.run_id, workspace=workspace, image=request.image,
                           command=list(request.command), workdir=request.workdir, cpus=request.cpus,
                           memory=request.memory, timeout=request.timeout, network=request.network,
-                          caches=list(request.caches), pids_limit=self.config.pids_limit)
+                          caches=list(request.caches), pids_limit=self.config.pids_limit,
+                          env=tuple(request.env), services=tuple(request.services))
         record.run = ex.Run(spec, docker=self.docker)
         if record.cancelled.is_set():
             record.run.cancel()
