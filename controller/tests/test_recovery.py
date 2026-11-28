@@ -781,14 +781,15 @@ class RecoveryTests(unittest.TestCase):
         workspace, bare = self._wip_workspace()
         one, two = recovery.wip_ref("t1", 1), recovery.wip_ref("t1", 2)
         keep = recovery.wip_ref("t2", 1)
+        secret = "secret-wip-delete-token"
         for ref in (one, two, keep):
-            recovery.save_wip(workspace, ref, "wip", token="tok", remote_url=str(bare))
+            recovery.save_wip(workspace, ref, "wip", token=secret, remote_url=str(bare))
         heads_before = self._remote_refs(bare, "refs/heads")
         with patch("fleet.recovery.subprocess.run", wraps=subprocess.run) as run:
-            recovery.delete_wip_refs(str(bare), [one, two], token="tok")
+            recovery.delete_wip_refs(str(bare), [one, two], token=secret)
         pushes = [c for c in run.call_args_list if "push" in c.args[0]]
         self.assertEqual(len(pushes), 1)
-        self.assertNotIn("tok", " ".join(pushes[0].args[0]))
+        self.assertNotIn(secret, " ".join(pushes[0].args[0]))
         self.assertEqual([line.split()[1] for line in self._remote_refs(bare, "refs/vapula/wip")], [keep])
         self.assertEqual(self._remote_refs(bare, "refs/heads"), heads_before)
 
