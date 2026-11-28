@@ -1170,8 +1170,11 @@ class _Router:
             data = response.read(MAX_ROUTER_ANSWER + 1)
         except (OSError, http.client.HTTPException) as error:
             # The system's words for it; never the request, which holds the token.
-            raise RunError(EX_UNREACHABLE, f"cannot reach Vapula at {self.host} port {self.port}: "
-                                           f"{getattr(error, 'strerror', None) or type(error).__name__}") from None
+            err = RunError(EX_UNREACHABLE, f"cannot reach Vapula at {self.host} port {self.port}: "
+                                           f"{getattr(error, 'strerror', None) or type(error).__name__}")
+            err.dropped = isinstance(error, (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError))
+            err.refused = isinstance(error, ConnectionRefusedError)
+            raise err from None
         finally:
             connection.close()
         try:
@@ -2118,6 +2121,8 @@ def run(args):
                 said.note(f"still no free host after {time.monotonic() - began:.0f} of {wait:g} seconds{why}")
 
             continued_run = ""
+            reached = False
+            reconnect_since = None
             while True:
                 tries = 0
                 while True:
@@ -2128,8 +2133,34 @@ def run(args):
                         run_id, name, host, port, ticket, expires = router.create(sent, requires, left, args.host,
                                                                                   repo_hint(top), whole=wait,
                                                                                   cont=continued_run)
+                        reached = True
+                        reconnect_since = None
                         break
                     except RunError as error:
+                        # Survive brief controller restarts (e.g. vapula.service reload) while
+                        # waiting for a host, up to 30s of consecutive unreachable tries (vap-q4zo).
+                        # Only retry once Vapula has already been reached (a prior span or a
+                        # request held open while waiting), so a dead/misconfigured endpoint on
+                        # the initial connect still fails at once.
+                        now = time.monotonic()
+                        was_waiting = reached or reconnect_since is not None or (now - asked_at) >= 0.5
+                        transient = (getattr(error, "dropped", False) and was_waiting) or (
+                            getattr(error, "refused", False) and (reached or reconnect_since is not None)
+                        )
+                        if transient and wait > 0:
+                            if reconnect_since is None:
+                                reconnect_since = now
+                            remaining = min(deadline - now, 30.0 - (now - reconnect_since))
+                            if remaining < 0.05:
+                                raise
+                            pause = min(LIMIT_PAUSE, span, remaining)
+                            said.note(f"lost connection to Vapula while waiting; retrying ({now - began:.0f} "
+                                      f"of {wait:g} seconds)")
+                            time.sleep(pause)
+                            continue
+                        if error.status or error.none_free:
+                            reached = True
+                        reconnect_since = None
                         if error.none_free:
                             continued_run = error.run_id or continued_run
                             # Vapula ended that queued run itself. An answer that came before the
