@@ -23,6 +23,9 @@ WORKER_NAME = re.compile(
 )
 PROVIDERS = ("claude", "codex")
 MAX_CONCURRENT = 4
+# Fraction of a grant's token budget at which the broker injects a one-time
+# wrap-up notice so the worker can save work and summarize before 429 (vap-w0w9).
+SOFT_LIMIT_FRACTION = 0.85
 # How long revoke() waits for the grant's in-flight requests to settle, so a
 # drained response's charge is in the record it returns. It stays well under
 # the admin client's 10 s socket timeout.
@@ -51,6 +54,7 @@ class Grant:
     # Tokens held by admitted, still-open requests: each one's worst case
     # (input floor plus its output limit) until it settles.
     reserved: int = 0
+    soft_warned: bool = False
     revoked: bool = False
 
 
@@ -181,11 +185,25 @@ class GrantTable:
             record["pending_requests"] = grant.active
         return record
 
+    def consume_soft_warning(self, grant: Grant) -> tuple[int, int] | None:
+        """Return (spent, budget) once when *grant* crosses the soft budget threshold."""
+        if grant.budget is None:
+            return None
+        threshold = int(grant.budget * SOFT_LIMIT_FRACTION)
+        with self._lock:
+            if grant.soft_warned:
+                return None
+            spent = grant.input_tokens + grant.output_tokens
+            if spent < threshold:
+                return None
+            grant.soft_warned = True
+            return spent, grant.budget
+
     def live(self) -> dict[str, dict]:
         """Every live grant's usage so far, by worker (read-only)."""
         with self._lock:
             return {grant.worker: {**self.usage(grant), "budget": grant.budget,
-                                   "active": grant.active}
+                                   "active": grant.active, "soft_warned": grant.soft_warned}
                     for grant in self._by_digest.values()}
 
     def revoke(self, worker, wait: float | None = None) -> dict:

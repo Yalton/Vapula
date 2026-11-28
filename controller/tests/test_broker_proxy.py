@@ -172,6 +172,39 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(headers["anthropic-beta"], "claude-code-20250219,oauth-2025-04-20")
         self.assertEqual(self.table.revoke(WORKER)["input_tokens"], 10)
 
+    def test_soft_budget_warning_injects_once_and_hard_limit_still_returns_429(self):
+        grant = self.table.check(self.token)
+        # Charge to 85% of the 1000-token budget.
+        self.table.charge(grant, 850, 0)
+        # First request after crossing 85% gets the one-time wrap-up notice in system prompt.
+        status, _ = self.request(body={"model": "claude-opus-5-5", "max_tokens": 64, "stream": True,
+                                       "system": [{"type": "text", "text": "base"}]})
+        self.assertEqual(status, 200)
+        forwarded = json.loads(self.seen[-1][2])
+        self.assertEqual(len(forwarded["system"]), 2)
+        self.assertIn("Vapula broker budget notice", forwarded["system"][1]["text"])
+        # Second request still under hard limit does NOT repeat the notice.
+        status, _ = self.request(body={"model": "claude-opus-5-5", "max_tokens": 64, "stream": True,
+                                       "system": [{"type": "text", "text": "base"}]})
+        self.assertEqual(status, 200)
+        forwarded2 = json.loads(self.seen[-1][2])
+        self.assertEqual(forwarded2["system"], [{"type": "text", "text": "base"}])
+        # Crossing the hard limit still refuses with 429.
+        self.table.charge(grant, 200, 0)
+        status, payload = self.request()
+        self.assertEqual(status, 429)
+        self.assertIn(b"budget exhausted", payload)
+
+    def test_soft_budget_warning_injects_into_codex_instructions(self):
+        token = self.table.register("fleet-worker-fedcba9876543210", "codex", 1_000_000, 60)
+        grant = self.table.check(token)
+        self.table.charge(grant, 850_000, 0)
+        status, _ = self.request(path="/v1/responses", token=token,
+                                 body={"model": "gpt-5.4", "instructions": "do work", "stream": True})
+        self.assertEqual(status, 200)
+        forwarded = json.loads(self.seen[-1][2])
+        self.assertTrue(forwarded["instructions"].startswith("do work\n\n[Vapula broker budget notice:"))
+
     def test_every_claude_family_is_allowed(self):
         for model in ("claude-fable-5-1", "claude-sonnet-5-5", "claude-haiku-4-5-20251001"):
             with self.subTest(model=model):
