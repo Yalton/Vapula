@@ -1,6 +1,6 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
-import { AgentSettings, ApiError, api, Contact, CredentialStatus, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply, OperatorConfigReply, OperatorInstallReply, OwnerConfig, Team } from "./api";
+import { AgentSettings, ApiError, api, CliProvider, Contact, CredentialStatus, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, FrontierProviderOption, isAuthLost, LocalProvider, ModelsReply, OperatorConfigReply, OperatorInstallReply, OwnerConfig, Team } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
 import { ScannerTrustSettings } from "./ScannerTrustSettings";
@@ -28,8 +28,21 @@ const button = "inline-flex items-center gap-1.5 rounded-xl border border-white/
 
 const engineKey = (engine: EngineSettings) => `${engine.runtime}/${engine.provider}`;
 
+const DEFAULT_FRONTIER_PROVIDERS: FrontierProviderOption[] = [
+  { id: "claude", label: "Claude", builtin: true, required: true },
+  { id: "codex", label: "Codex", builtin: true, required: true },
+  { id: "antigravity", label: "Antigravity (Gemini)", builtin: true, required: false },
+];
+
 function engineSummary(engine: EngineSettings, options: EngineOptions | null) {
-  const model = engine.models ? `${engine.models.claude} / ${engine.models.codex}${engine.models.antigravity ? ` / ${engine.models.antigravity}` : ""}${engine.fallback_model ? ` / local ${engine.fallback_model}` : ""}` : engine.model ?? "";
+  const frontierIds = (options?.frontier_providers ?? DEFAULT_FRONTIER_PROVIDERS).map((p) => p.id);
+  const model = engine.models
+    ? [
+        ...frontierIds.filter((id) => engine.models?.[id]).map((id) => engine.models![id]),
+        ...Object.entries(engine.models).filter(([id, val]) => val && !frontierIds.includes(id)).map(([, val]) => val),
+        ...(engine.fallback_model ? [`local ${engine.fallback_model}`] : []),
+      ].join(" / ")
+    : engine.model ?? "";
   const label = options?.engines.find((choice) => choice.value === engineKey(engine))?.label
     ?? `${engine.runtime} · ${engine.provider}`;
   return `${label} · ${model}`;
@@ -84,7 +97,7 @@ function cropToAvatar(file: File): Promise<string> {
   });
 }
 
-type ModelProvider = "local" | "claude" | "codex" | "antigravity";
+type ModelProvider = string;
 const OTHER = "__other__";
 
 /** A model select over one provider's list, ending in "Other…" for a typed id. */
@@ -177,9 +190,12 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const limits = useTeamLimits();  // after the settings read above, so it reuses that reply
 
   const draftLocal: LocalProvider | null = draft && isLocal(draft.engine.provider) ? draft.engine.provider : null;
+  const frontierProviders = engineOptions?.frontier_providers ?? DEFAULT_FRONTIER_PROVIDERS;
   const draftChoice = engineOptions?.engines.find((choice) => choice.value === (draft ? engineKey(draft.engine) : ""));
-  const wanted: ModelProvider[] = !draft ? [] : draftChoice?.model_field === "models" ? ["claude", "codex", "antigravity", ...(draft.engine.fallback_model ? ["local" as const] : [])]
-    : ["local", "claude", "codex", "antigravity"].includes(draft.engine.provider) ? [draft.engine.provider as ModelProvider] : [];
+  const wanted: ModelProvider[] = !draft ? []
+    : draftChoice?.model_field === "models"
+      ? [...frontierProviders.map((p) => p.id), ...(draft.engine.fallback_model ? ["local"] : [])]
+      : [draft.engine.provider];
   const wantedKey = wanted.join();
   useEffect(() => {
     wanted.filter((provider) => !models[provider]).forEach((provider) => {
@@ -419,16 +435,16 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           <FieldMessage error={error} field={at("engine")} name="engine" />
         </div>
         {draftChoice?.model_field === "models" ? <>
-          {(["claude", "codex", "antigravity"] as const).map((provider) =>
-          <ModelField key={`${draft.id}:${provider}`} id={`agent-model-${provider}`}
-            title={provider === "claude" ? "Claude model" : provider === "codex" ? "Codex model" : "Antigravity (Gemini) model"}
-            textLabel={`Custom model ID (${provider})`} value={draft.engine.models?.[provider] ?? ""} listing={models[provider]}
-            error={<FieldMessage error={error} field={at(`engine.models.${provider}`)} name={`model-${provider}`} />}
+          {frontierProviders.map((provider) =>
+          <ModelField key={`${draft.id}:${provider.id}`} id={`agent-model-${provider.id}`}
+            title={provider.required ? `${provider.label} model` : `${provider.label} model (optional)`}
+            textLabel={`Custom model ID (${provider.id})`} value={draft.engine.models?.[provider.id] ?? ""} listing={models[provider.id]}
+            error={<FieldMessage error={error} field={at(`engine.models.${provider.id}`)} name={`model-${provider.id}`} />}
             onChange={(value) => {
-              const next: { claude: string; codex: string; antigravity?: string } = {
-                claude: "", codex: "", ...draft.engine.models, [provider]: value,
+              const next: Record<string, string> = {
+                claude: "", codex: "", ...draft.engine.models, [provider.id]: value,
               };
-              if (!next.antigravity) delete next.antigravity;
+              if (!provider.required && !next[provider.id]) delete next[provider.id];
               update({ engine: { ...draft.engine, models: next } });
             }} />)}
           <label className="flex items-center gap-2 text-sm text-slate-200">
@@ -528,6 +544,70 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
         <input id="fleet-endpoint" className={input} value={fleet.local_endpoint}
           onChange={(e) => setFleet({ ...fleet, local_endpoint: e.target.value })} />
         <FieldMessage error={error} field="fleet.local_endpoint" name="local_endpoint" />
+      </div>
+      <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.02] p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-white">Frontier CLI providers</h3>
+            <p className="text-xs text-slate-400">Add CLI-spawnable frontier providers (e.g. Qwen, Grok). Once saved, they appear in Auto · frontier and single-provider agent engines with auto-detected models.</p>
+          </div>
+          <button type="button" onClick={() => setFleet({
+            ...fleet, cli_providers: [...(fleet.cli_providers ?? []), { id: "", label: "", command: "", models_command: "", default_model: "", auth_dir: "" }],
+          })} className={button}><Plus size={14} />Add CLI provider</button>
+        </div>
+        {(fleet.cli_providers ?? []).map((provider: CliProvider, index: number) => {
+          const patch = (next: Partial<CliProvider>) => {
+            const list = [...(fleet.cli_providers ?? [])];
+            list[index] = { ...list[index], ...next };
+            setFleet({ ...fleet, cli_providers: list });
+          };
+          const remove = () => setFleet({
+            ...fleet, cli_providers: (fleet.cli_providers ?? []).filter((_, i) => i !== index),
+          });
+          return <div key={index} className="space-y-2 rounded-xl border border-white/10 p-3">
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className={label}>Provider ID</label>
+                <input className={input} placeholder="qwen" value={provider.id}
+                  onChange={(e) => patch({ id: e.target.value.toLowerCase() })} />
+                <FieldMessage error={error} field={`fleet.cli_providers.${index}.id`} name={`cli-id-${index}`} />
+              </div>
+              <div>
+                <label className={label}>Display label</label>
+                <input className={input} placeholder="Qwen CLI" value={provider.label}
+                  onChange={(e) => patch({ label: e.target.value })} />
+                <FieldMessage error={error} field={`fleet.cli_providers.${index}.label`} name={`cli-label-${index}`} />
+              </div>
+            </div>
+            <div>
+              <label className={label}>CLI command</label>
+              <input className={input} placeholder="qwen -p {prompt} --model {model}" value={provider.command}
+                onChange={(e) => patch({ command: e.target.value })} />
+              <FieldMessage error={error} field={`fleet.cli_providers.${index}.command`} name={`cli-command-${index}`} />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className={label}>Models command (optional)</label>
+                <input className={input} placeholder="qwen models" value={provider.models_command ?? ""}
+                  onChange={(e) => patch({ models_command: e.target.value })} />
+              </div>
+              <div>
+                <label className={label}>Default model (optional)</label>
+                <input className={input} placeholder="qwen3-coder-plus" value={provider.default_model ?? ""}
+                  onChange={(e) => patch({ default_model: e.target.value })} />
+              </div>
+            </div>
+            <div className="flex items-end gap-2">
+              <div className="flex-1">
+                <label className={label}>Auth directory (optional)</label>
+                <input className={input} placeholder="~/.qwen" value={provider.auth_dir ?? ""}
+                  onChange={(e) => patch({ auth_dir: e.target.value })} />
+              </div>
+              <button type="button" onClick={remove} className={`${button} text-rose-200`}><Trash2 size={14} />Remove</button>
+            </div>
+          </div>;
+        })}
+        <FieldMessage error={error} field="fleet.cli_providers" name="cli_providers" />
       </div>
       <button onClick={() => saveFleet()} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save fleet settings</button>

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import functools
 import json
+import shlex
+import subprocess
 import threading
 import time
 import urllib.request
@@ -50,6 +52,63 @@ class ModelList:
         return {"models": [{"id": n, "name": n} for n in names], "error": ""}
 
 
+def parse_cli_models_output(text: str) -> list[dict[str, str]]:
+    """Parse stdout of a custom CLI provider's models command (JSON or `<id>\\t<name>` / `<id>` lines)."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        items = parsed if isinstance(parsed, list) else (
+            parsed.get("data") or parsed.get("models") if isinstance(parsed, dict) else None
+        )
+        if isinstance(items, list):
+            seen: set[str] = set()
+            out: list[dict[str, str]] = []
+            for item in items:
+                if isinstance(item, str) and item.strip() and item.strip() not in seen:
+                    seen.add(item.strip())
+                    out.append({"id": item.strip(), "name": item.strip()})
+                elif isinstance(item, dict):
+                    mid = item.get("id") or item.get("slug") or item.get("model")
+                    if isinstance(mid, str) and mid.strip() and mid.strip() not in seen:
+                        seen.add(mid.strip())
+                        name = item.get("name") or item.get("display_name") or mid
+                        out.append({"id": mid.strip(), "name": str(name).strip() or mid.strip()})
+            return out
+    seen = set()
+    out = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.endswith("...") or line.lower().startswith("fetching "):
+            continue
+        if "\t" in line:
+            mid, name = (part.strip() for part in line.split("\t", 1))
+        else:
+            mid, name = line.split()[0], line
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        out.append({"id": mid, "name": name or mid})
+    return out
+
+
+def fetch_cli_models(command: str, timeout: float = 15.0) -> list[dict[str, str]]:
+    """Run a custom CLI provider's *models_command* without a shell and parse its model list."""
+    argv = shlex.split(command)
+    if not argv:
+        return []
+    done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=timeout, check=False)
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip()[:200]
+        raise RuntimeError(f"{argv[0]} exited {done.returncode}: {detail}")
+    return parse_cli_models_output(done.stdout)
+
+
 def short_name(name):
     """"Claude Opus 5.5" -> "Opus 5.5", for the contact labels."""
     return name.removeprefix("Claude ") or name
@@ -67,7 +126,7 @@ class FrontierModels:
     def __init__(self, fetch=None, clock=time.monotonic):
         self._default_fetch = fetch is None
         self._fetch, self._clock = fetch or self._broker_models, clock
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         # Per provider: one broker fetch in flight; waiters re-check freshness.
         self._fetching = {provider: threading.Lock() for provider in FRONTIER_PROVIDERS}
         self._good = dict.fromkeys(FRONTIER_PROVIDERS)  # last good list
@@ -83,11 +142,20 @@ class FrontierModels:
         from fleet import broker_client
         return broker_client.call({"op": "models", "provider": provider}, socket_path, timeout=15)["models"]
 
+    def _ensure_provider(self, provider: str):
+        with self._lock:
+            self._fetching.setdefault(provider, threading.Lock())
+            self._good.setdefault(provider, None)
+            self._until.setdefault(provider, 0.0)
+            self._error.setdefault(provider, "")
+
     def _stale(self, provider):
+        self._ensure_provider(provider)
         return self._clock() >= self._until[provider]
 
     def _refresh(self, provider, fetch=None):
         """Fetch if still due once the fetch lock is ours; whoever waited reuses the result."""
+        self._ensure_provider(provider)
         with self._fetching[provider]:
             if self._stale(provider):
                 self._fetch_now(provider, fetch or self._fetch)
@@ -123,6 +191,17 @@ class FrontierModels:
     def antigravity(self):
         """{"models": [...], "error": ""}: the models the Antigravity login offers, from `agy models`."""
         return self._listing("antigravity")
+
+    def custom(self, provider: str, models_command: str):
+        """{"models": [...], "error": ""}: auto-detected models for an owner-configured CLI provider (vap-3nb1)."""
+        if not models_command:
+            return {"models": [], "error": ""}
+        cache_key = f"cli:{provider}:{models_command}"
+        if self._stale(cache_key):
+            self._refresh(cache_key, lambda _p: fetch_cli_models(models_command))
+        with self._lock:
+            good, error = self._good[cache_key], self._error[cache_key]
+        return {"models": list(good) if good else [], "error": error}
 
     @staticmethod
     def _family(good, alias):
