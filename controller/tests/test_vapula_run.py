@@ -1433,6 +1433,36 @@ class RunTests(ClientCase):
         self.assertIn(b"HTTP 429", done.stderr)
         self.assertGreaterEqual(len(runner.router.of("create")), 2)
 
+    def test_memory_from_run_toml_and_cli_and_dry_run_filtering(self):
+        runner = self.fake()
+        runner.script[("POST", "")] = stream(frame(b"O", b"ok\n"), exited(0))
+        self.write(".vapula/run.toml", 'requires = ["python"]\nmemory = "8G"\n')
+        done = self.run_cli("--", "true")
+        self.assertEqual((done.returncode, done.stdout), (0, b"ok\n"), done.stderr)
+        self.assertEqual(runner.router.of("create")[-1]["body"]["request"]["memory"], "8g")
+
+        # --memory overrides .vapula/run.toml.
+        done = self.run_cli("--memory", "6g", "--", "true")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(runner.router.of("create")[-1]["body"]["request"]["memory"], "6g")
+
+        # Invalid --memory -> 64; invalid run.toml memory -> 78.
+        done = self.run_cli("--memory", "huge", "--", "true")
+        self.assertEqual(done.returncode, 64, done.stderr)
+        self.write(".vapula/run.toml", 'requires = ["python"]\nmemory = "huge"\n')
+        done = self.run_cli("--", "true")
+        self.assertEqual(done.returncode, 78, done.stderr)
+
+        # --dry-run skips hosts whose max_run_memory_bytes is below requested memory.
+        self.write(".vapula/run.toml", 'requires = ["python"]\nmemory = "8g"\n')
+        small = {**runner.router.hosts[0], "name": "smallbox", "max_run_memory_bytes": 4 << 30}
+        big = {**runner.router.hosts[0], "name": "bigbox", "max_run_memory_bytes": 8 << 30}
+        runner.router.hosts[:] = [small, big]
+        done = self.run_cli("--dry-run", "--", "true")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(b"host: bigbox ", done.stdout)
+        self.assertNotIn(b"smallbox", done.stdout)
+
     def test_dry_run_passes_over_a_host_that_is_busy_elsewhere_or_above_its_pressure_threshold(self):
         runner = self.fake()
         box = runner.router.hosts[0]
