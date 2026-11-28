@@ -456,6 +456,8 @@ export const api = {
   models: (provider: LocalProvider | "claude" | "codex" | "antigravity" = "local") => call<ModelsReply>(`/api/models?provider=${provider}`),
   uploadAvatar: (id: string, image: string) =>
     call<AvatarReply>(`/api/agents/${id}/avatar`, { method: "POST", body: JSON.stringify({ image }) }),
+  dismissThread: (id: string) =>
+    call<{ ok: boolean; id: string }>(`/api/threads/${encodeURIComponent(id)}/dismiss`, { method: "POST" }),
 };
 
 // The limits are fixed by the server's code, so the first reply's serve the page for its lifetime.

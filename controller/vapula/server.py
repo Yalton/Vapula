@@ -353,6 +353,7 @@ class App(job_api.JobApiRoutes):
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/stop", self._stop),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/release", self._release),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/handoff", self._handoff),
+            ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/dismiss", self._dismiss_thread),
             ("DELETE", r"/api/threads/([A-Za-z0-9_.-]+)", self._delete_thread),
         ]
         for verb, pattern, handler in routes:
@@ -2284,6 +2285,12 @@ class App(job_api.JobApiRoutes):
                               "updated_at": row.get("updated_at") or ""})
         items.sort(key=lambda item: item["updated_at"], reverse=True)
         return self._json(200, {"items": items, "approvals": self._approvals()})
+
+    def _dismiss_thread(self, thread_id, payload=None, query=None):
+        """Dismiss a stalled or needs-you thread from the Inbox (vap-btmj)."""
+        if not self.store.dismiss_inbox(thread_id):
+            return self._json(404, {"error": "thread not found"})
+        return self._json(200, {"ok": True, "id": thread_id})
 
     @staticmethod
     def _approval_item(item):
