@@ -1411,10 +1411,27 @@ class RunTests(ClientCase):
         self.assertEqual((done.returncode, done.stdout), (0, b"ran\n"), done.stderr)
         self.assertEqual([request["name"] for request in runner.router.requests],
                          ["create", "stop", "create", "create"])
-        # A first request that is refused so is not repeated: that is the client's own limit.
+        # A first request refused with concurrent 429 waits when --wait > 0 (vap-onpi),
+        # succeeds once a slot frees, and fails immediately when --wait is 0.
         asks[:] = [1]
-        done = self.run_cli("--requires", "python", "--wait", "30", "--", "true")
+        done = self.run_cli("--requires", "python", "--wait", "30", "--", "true",
+                            env=self.environment(VAPULA_RUN_WAIT_SPAN="0.1"))
+        self.assertEqual((done.returncode, done.stdout), (0, b"ran\n"), done.stderr)
+        asks[:] = [1]
+        done = self.run_cli("--requires", "python", "--wait", "0", "--", "true")
         self.assertEqual(done.returncode, 75, done.stderr)
+
+    def test_wait_gives_up_when_concurrent_429_lasts_past_deadline(self):
+        runner = self.fake()
+        runner.router.script["create"] = answer_json(
+            429, {"error": "this client is at its concurrent run limit", "limit": "concurrent"},
+            [("Retry-After", "60")],
+        )
+        done = self.run_cli("--requires", "python", "--wait", "0.25", "--", "true",
+                            env=self.environment(VAPULA_RUN_WAIT_SPAN="0.1"))
+        self.assertEqual(done.returncode, 75, done.stderr)
+        self.assertIn(b"HTTP 429", done.stderr)
+        self.assertGreaterEqual(len(runner.router.of("create")), 2)
 
     def test_dry_run_passes_over_a_host_that_is_busy_elsewhere_or_above_its_pressure_threshold(self):
         runner = self.fake()
