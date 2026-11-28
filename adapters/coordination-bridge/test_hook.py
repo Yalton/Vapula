@@ -1048,6 +1048,24 @@ class AntigravityIdleLeaseTests(unittest.TestCase):
             self.assertTrue(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
             run.assert_not_called()
 
+    def test_idle_subagent_conversation_expires_promptly_while_owner_lives(self):
+        """vap-aag9: subagent conversations (parentConversationId set) expire after ANTIGRAVITY_SUBAGENT_IDLE_SECONDS."""
+        recent = time.time() - hook.ANTIGRAVITY_SUBAGENT_IDLE_SECONDS - 10
+        os.utime(self.status_path, (recent, recent))
+        subagent = subprocess.CompletedProcess([], 0, stdout=json.dumps({
+            "response": {"conversationMetadata": {"metadata": {"parentConversationId": "1d182bf4-7328-4467-aabf-ad48bf248014"}}}
+        }), stderr="")
+        with patch.object(hook, "live", return_value=True), \
+                patch("subprocess.run", return_value=subagent):
+            self.assertTrue(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
+
+        # Unreachable LS within ANTIGRAVITY_IDLE_SECONDS still keeps presence alive.
+        hook._AGY_LIVENESS_CACHE.clear()
+        unreachable = subprocess.CompletedProcess([], 1, stdout="", stderr="connection refused")
+        with patch.object(hook, "live", return_value=True), \
+                patch("subprocess.run", return_value=unreachable):
+            self.assertFalse(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
+
     def test_watch_cleanup_preserves_agy_while_owner_pid_lives_and_removes_when_dead(self):
         """vap-hoos: .agy LS credentials survive watcher exit while ownerPid is still alive."""
         agy = self.path.with_suffix(".agy")
