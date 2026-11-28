@@ -432,6 +432,8 @@ export const api = {
       { method: "POST", body: JSON.stringify({ repo, settings }) }),
   unenrollMaintenance: (repo: string) => call<{ repo: string; pr_number: number; pr_url: string }>(
     `/api/maintenance/repos/${repo.split("/").map(encodeURIComponent).join("/")}`, { method: "DELETE" }),
+  removeMaintenanceRepo: (repo: string) => call<{ ok: boolean; repo: string }>(
+    `/api/maintenance/repos/${repo.split("/").map(encodeURIComponent).join("/")}/remove`, { method: "POST", body: "{}" }),
   // The first-seen time, unlike the last-seen one, does not move when the alert repeats.
   dismissAlert: (alert: Pick<Alert, "text" | "first">) =>
     call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ text: alert.text, time: alert.first }) }),

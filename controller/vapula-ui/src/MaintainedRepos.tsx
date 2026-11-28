@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { ExternalLink, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
+import { ExternalLink, Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
 import { api, isAuthLost, MaintainedRepo, MaintenanceEcosystem, MaintenanceIssue, MaintenancePreview } from "./api";
 
 type Settings = { upstream?: string; security_scan: "daily" | "weekly";
@@ -112,6 +112,21 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
       if (isAuthLost(err)) onAuthLost(); else setError(err instanceof Error ? err.message : "Could not open unenrollment PR.");
     } finally { setStopping(false); }
   };
+  const removeRepo = async (repo: string) => {
+    if (!window.confirm(`Remove ${repo} from the Maintained repos list?`)) return;
+    setError("");
+    try {
+      await api.removeMaintenanceRepo(repo);
+      setRepos((prev) => {
+        const next = { ...prev };
+        delete next[repo];
+        return next;
+      });
+      if (selected === repo) setSelected("");
+    } catch (err) {
+      if (isAuthLost(err)) onAuthLost(); else setError(err instanceof Error ? err.message : "Could not remove repository.");
+    }
+  };
   const names = Object.keys(repos).sort((a, b) => a.localeCompare(b));
   const current = repos[selected];
   const repoUrl = giteaUrl && selected ? `${giteaUrl}/${selected}` : "";
@@ -168,6 +183,9 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
         {["maintained", "scan-failed"].includes(current.status) && <button type="button" onClick={stop} disabled={stopping}
           className="mt-6 block rounded-xl border border-rose-300/20 px-4 py-2 text-sm text-rose-200 hover:bg-rose-300/10 disabled:opacity-50">
           {stopping ? "Opening PR…" : "Stop maintaining this repo"}</button>}
+        {!["maintained", "scan-failed"].includes(current.status) && <button type="button" onClick={() => removeRepo(selected)}
+          className="mt-6 inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-4 py-2 text-sm text-rose-200 hover:bg-rose-300/10">
+          <Trash2 size={14} aria-hidden="true" />Remove from list</button>}
         {["maintained", "scan-failed"].includes(current.status) && <div className="mt-6 flex gap-4 text-sm text-slate-300">
           <span>{current.modules ?? 0} {dependencyLabel(current.ecosystem)}</span><span>{current.deferred ?? 0} findings held for later scans</span>
         </div>}

@@ -310,6 +310,7 @@ class App(job_api.JobApiRoutes):
             ("GET", r"/api/maintenance/repos/preview", self._maintenance_preview),
             ("POST", r"/api/maintenance/repos", self._maintenance_enroll),
             ("DELETE", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", self._maintenance_unenroll),
+            ("POST", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/remove", self._maintenance_remove),
             ("GET", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues", self._maintenance_issues),
             ("GET", r"/api/projects/repo", self._project_repo),
             ("GET", r"/api/projects", self._projects),
@@ -1448,6 +1449,13 @@ class App(job_api.JobApiRoutes):
             return self._json(502, {"error": "Could not open the unenrollment PR in Gitea. Try again."})
         return self._json(200, {"repo": repo, "pr_number": pull["number"],
                                 "pr_url": pull.get("html_url", "")})
+
+    def _maintenance_remove(self, owner, name, payload=None, query=None):
+        """Remove a repository entry from the Maintained repos list (vap-tg5h)."""
+        repo = f"{owner}/{name}"
+        if not maintenance_view.remove(repo):
+            return self._json(404, {"error": "repository is not in the maintained list"})
+        return self._json(200, {"ok": True, "repo": repo})
 
     def _threads(self, contact_id, payload=None, query=None):
         contact = self.cfg.contact(contact_id)
