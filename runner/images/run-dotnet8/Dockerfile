@@ -18,7 +18,8 @@ RUN groupadd --gid 10001 worker \
     && useradd --uid 10001 --gid 10001 --home-dir /home/worker --create-home \
         --shell /bin/bash worker \
     && install -d -o worker -g worker /workspace /home/worker/.nuget \
-        /home/worker/.nuget/packages
+        /home/worker/.nuget/packages \
+    && git config --system --add safe.directory '*'
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK=1 \
     LANG=C.UTF-8 \

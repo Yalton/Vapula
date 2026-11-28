@@ -22,7 +22,8 @@ RUN groupadd --gid 10001 worker \
     && useradd --uid 10001 --gid 10001 --home-dir /home/worker --create-home \
         --shell /bin/bash worker \
     && install -d -o worker -g worker /workspace /home/worker/.cache \
-        /home/worker/.cache/pip /home/worker/.cache/uv
+        /home/worker/.cache/pip /home/worker/.cache/uv \
+    && git config --system --add safe.directory '*'
 # UID 10001 cannot write to the system site-packages, so a bare `pip install`
 # goes to ~/.local; put its scripts on PATH.
 ENV PATH=/home/worker/.local/bin:$PATH \
