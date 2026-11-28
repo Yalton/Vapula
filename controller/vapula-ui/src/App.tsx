@@ -9,7 +9,6 @@ import { Alerts } from "./Alerts";
 import { Threads } from "./Threads";
 import { ThreadView } from "./ThreadView";
 import { Settings } from "./Settings";
-import { TeamJobs } from "./TeamJobs";
 import { MaintainedRepos } from "./MaintainedRepos";
 import { ConnectedAgents } from "./ConnectedAgents";
 import { Projects } from "./Projects";
@@ -25,8 +24,9 @@ export function App() {
   const [listVersion, setListVersion] = useState(0);
   const [connectedAgents, setConnectedAgents] = useState<ConnectedAgent[] | null>(null);
   const [connectedError, setConnectedError] = useState("");
-  // The middle column: one agent's chats, or the team jobs.
-  const [pane, setPane] = useState<"agents" | "team" | "maintained" | "connected" | "projects" | "inbox">("agents");
+  // The middle column: one agent's chats, or the unified Projects view (epics + team jobs).
+  const [pane, setPane] = useState<"agents" | "maintained" | "connected" | "projects" | "inbox">("agents");
+  const [projectMode, setProjectMode] = useState<"epics" | "team">("epics");
   const [inboxCount, setInboxCount] = useState(0);
   // Questions agent sessions queued for the owner (vap-zm2c), loaded by the Inbox list and shown beside it.
   const [approvals, setApprovals] = useState<ApprovalsData | null>(null);
@@ -79,7 +79,7 @@ export function App() {
     if (query.get("pane") === "team" && threadId) {
       api.thread(threadId).then((t) => {
         if (t.kind !== "team") return;
-        setThread(t); setPane("team");
+        setThread(t); setProjectMode("team"); setPane("projects");
         window.history.replaceState(null, "", window.location.pathname);
       }).catch(() => {});
       return;
@@ -119,7 +119,6 @@ export function App() {
     ? "grid-cols-[minmax(0,1fr)]" : "grid-cols-[14rem_22rem_minmax(0,1fr)] max-lg:grid-cols-[5.5rem_20rem_minmax(0,1fr)] max-sm:grid-cols-[4.5rem_minmax(0,1fr)]"}`}>
     {!focusedTeam && <Contacts contacts={contacts} selected={page === "settings" || pane !== "agents" ? null : contact}
       onSelect={(c) => { setContact(c); setThread(null); setPane("agents"); go("main"); }} onSettings={() => go("settings")}
-      onTeamJobs={() => { setThread(null); setPane("team"); go("main"); }} teamActive={page === "main" && pane === "team"}
       onMaintained={() => { setThread(null); setPane("maintained"); go("main"); }} maintainedActive={page === "main" && pane === "maintained"}
       onProjects={() => { setThread(null); setPane("projects"); go("main"); }} projectsActive={page === "main" && pane === "projects"}
       onInbox={() => { setThread(null); setApprovalRepo(null); setPane("inbox"); go("main"); }} inboxActive={page === "main" && pane === "inbox"} inboxCount={inboxCount}
@@ -128,8 +127,9 @@ export function App() {
       alerts={<Alerts onOpenThread={(contactId, threadId) => { go("main"); openThread(contactId, threadId); }} onAuthLost={() => setAuthed(false)} />} />}
     {page === "settings" ? <div className="col-span-2 min-h-0 min-w-0 max-sm:col-span-1">
       <Settings contacts={contacts} onBack={() => go("main")} onSaved={refreshContacts} onAuthLost={() => setAuthed(false)} />
-    </div> : pane === "projects" ? <Projects contacts={contacts} onAuthLost={() => setAuthed(false)}
-      onOpenThread={openThread} /> : pane === "maintained" ? <MaintainedRepos onAuthLost={() => setAuthed(false)} /> : pane === "connected" ?
+    </div> : pane === "projects" && !focusedTeam ? <Projects contacts={contacts} onAuthLost={() => setAuthed(false)}
+      onOpenThread={openThread} mode={projectMode} onModeChange={setProjectMode}
+      selectedTeam={thread} onSelectTeam={setThread} /> : pane === "maintained" ? <MaintainedRepos onAuthLost={() => setAuthed(false)} /> : pane === "connected" ?
       <ConnectedAgents agents={connectedAgents ?? []} error={connectedError} /> : <>
     {!focusedTeam && (pane === "inbox" ? <div className={`min-h-0 ${thread || approvalRepo !== null ? "max-sm:hidden" : ""}`}>
       <Inbox selected={thread} onSelect={(next) => { setThread(next); setApprovalRepo(null); }}
@@ -140,17 +140,15 @@ export function App() {
           setApprovalRepo((repo) => data.open.some((batch) => batch.repo === repo
             && batch.items.some((item) => !isAnswered(item))) ? repo : null);
         }} />
-    </div> : pane === "team" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
-      <TeamJobs contacts={contacts} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
     </div> : contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
       <Threads key={contact.id} contact={contact} selected={thread} onSelect={setThread}
         refreshKey={listVersion} onAuthLost={() => setAuthed(false)} />
     </div>)}
     {thread ? <div className={focusedTeam ? "min-w-0" : "min-w-0 max-sm:col-start-2"}>
       <ThreadView key={thread.id} threadId={thread.id} contacts={contacts}
-        contact={pane === "team" ? null : pane === "inbox" ? contacts.find((c) => c.id === thread.contact) ?? null : contact}
-        onBack={() => { setThread(null); if (thread.kind === "team") setPane("team"); }}
-        onDeleted={() => { setThread(null); if (thread.kind === "team") setPane("team"); setListVersion((version) => version + 1); }}
+        contact={thread.kind === "team" ? null : pane === "inbox" ? contacts.find((c) => c.id === thread.contact) ?? null : contact}
+        onBack={() => { setThread(null); if (thread.kind === "team") { setProjectMode("team"); setPane("projects"); } }}
+        onDeleted={() => { setThread(null); if (thread.kind === "team") { setProjectMode("team"); setPane("projects"); } setListVersion((version) => version + 1); }}
         onAuthLost={() => setAuthed(false)} />
     </div> : pane === "inbox" && approvals && approvalRepo !== null ? <div className="min-h-0 min-w-0 max-sm:col-start-2">
       <Approvals key={approvalRepo} repo={approvalRepo} data={approvals} onBack={() => setApprovalRepo(null)}

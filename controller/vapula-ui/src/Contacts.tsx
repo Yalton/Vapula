@@ -1,13 +1,13 @@
 import { ReactNode, useEffect, useState } from "react";
-import { Archive, ChevronRight, FolderKanban, Inbox as InboxIcon, Network, Settings as SettingsIcon, ShieldCheck, Users } from "lucide-react";
+import { Archive, ChevronRight, FolderKanban, Inbox as InboxIcon, Network, Settings as SettingsIcon, ShieldCheck } from "lucide-react";
 import { Contact } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 
-export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onTeamJobs, teamActive = false, onMaintained, maintainedActive = false,
+export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onMaintained, maintainedActive = false,
   onProjects, projectsActive = false, onInbox, inboxActive = false, inboxCount = 0,
   onConnected, connectedActive = false, connectedCount = 0 }:
   { contacts: Contact[]; selected: Contact | null; onSelect: (c: Contact) => void; alerts?: ReactNode;
-    onSettings?: () => void; onTeamJobs?: () => void; teamActive?: boolean;
+    onSettings?: () => void;
     onMaintained?: () => void; maintainedActive?: boolean;
     onProjects?: () => void; projectsActive?: boolean;
     onInbox?: () => void; inboxActive?: boolean; inboxCount?: number;
@@ -41,19 +41,11 @@ export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onT
       <span className="min-w-0 max-lg:hidden"><span className="block truncate text-sm font-semibold text-slate-100">Inbox{inboxCount > 0 ? ` (${inboxCount})` : ""}</span>
         <span className="block truncate text-xs text-slate-400">Agents waiting on you</span></span>
     </button>}
-    {onTeamJobs && <button onClick={onTeamJobs} aria-current={teamActive ? "page" : undefined} aria-label="Team jobs" title="Team jobs"
-      className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${teamActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
-      <span className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-violet-200 ring-1 ring-violet-300/20"><Users size={20} aria-hidden="true" /></span>
-      <span className="min-w-0 max-lg:hidden">
-        <span className="block truncate text-sm font-semibold text-slate-100">Team jobs</span>
-        <span className="block truncate text-xs text-slate-400">A lead and builders together</span>
-      </span>
-    </button>}
     {onProjects && <button onClick={onProjects} aria-current={projectsActive ? "page" : undefined} aria-label="Projects" title="Projects"
       className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${projectsActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
       <span className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-violet-200 ring-1 ring-violet-300/20"><FolderKanban size={20} aria-hidden="true" /></span>
       <span className="min-w-0 max-lg:hidden"><span className="block truncate text-sm font-semibold text-slate-100">Projects</span>
-        <span className="block truncate text-xs text-slate-400">Epics run by one agent</span></span>
+        <span className="block truncate text-xs text-slate-400">Epics and team jobs</span></span>
     </button>}
     {onMaintained && <button onClick={onMaintained} aria-current={maintainedActive ? "page" : undefined} aria-label="Maintained repos" title="Maintained repos"
       className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${maintainedActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>

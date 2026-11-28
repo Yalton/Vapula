@@ -9,19 +9,20 @@ const TEAM = { lead: "frontier", builders: ["local"], piece_reviewer: "local", f
 
 /** Signs in on the first call of a test; later calls stay on the page and only switch jobs. */
 async function openJob(page: Page, name: RegExp) {
-  const teamJobs = page.getByRole("button", { name: "Team jobs" });
+  const projectsBtn = page.getByRole("button", { name: "Projects" });
   if (!page.url().startsWith("http")) {
     await page.goto("/");
     await page.getByLabel("Password").fill("pw");
     await page.getByRole("button", { name: "Sign in" }).click();
-    await expect(teamJobs).toBeVisible();
+    await expect(projectsBtn).toBeVisible();
     expect(await page.evaluate(async (team) => {
       const { settings } = await (await fetch("/api/settings")).json();
       return (await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ settings: { ...settings, team }, version: settings.version }) })).status;
     }, TEAM)).toBe(200);
   }
-  await teamJobs.click();
+  await projectsBtn.click();
+  await page.getByRole("tab", { name: "Team jobs" }).click();
   await page.getByRole("button", { name }).click();
   await expect(page.getByRole("heading", { name })).toBeVisible();
   return page.getByRole("group", { name: "Pieces" });

@@ -9,8 +9,8 @@ async function openTeamJobs(page: Page) {
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");
   await page.getByRole("button", { name: "Sign in" }).click();
-  const teamJobs = page.getByRole("button", { name: "Team jobs" });
-  await expect(teamJobs).toBeVisible();  // signed in: the settings calls below carry the session
+  const projectsBtn = page.getByRole("button", { name: "Projects" });
+  await expect(projectsBtn).toBeVisible();  // signed in: the settings calls below carry the session
   const { status, before } = await page.evaluate(async (team) => {
     const { settings } = await (await fetch("/api/settings")).json();
     const res = await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" },
@@ -19,7 +19,8 @@ async function openTeamJobs(page: Page) {
   }, TEAM);
   expect(status).toBe(200);
   original ??= { team: before };
-  await teamJobs.click();
+  await projectsBtn.click();
+  await page.getByRole("tab", { name: "Team jobs" }).click();
 }
 
 test.afterAll(async ({ browser }) => {
@@ -29,7 +30,7 @@ test.afterAll(async ({ browser }) => {
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");
   await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page.getByRole("button", { name: "Team jobs" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Projects" })).toBeVisible();
   expect(await page.evaluate(async (team) => {
     const { settings } = await (await fetch("/api/settings")).json();
     return (await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" },
@@ -118,7 +119,8 @@ test("team job list shows and clears a builder usage wait", async ({ page }) => 
   await expect(job).toContainText("waiting for builders: claude weekly usage 85% (gate 70%)");
   waiting = false;
   await page.reload();
-  await page.getByRole("button", { name: "Team jobs" }).click();
+  await page.getByRole("button", { name: "Projects" }).click();
+  await page.getByRole("tab", { name: "Team jobs" }).click();
   await expect(page.getByRole("button", { name: /Build the gated job/ })).not.toContainText("waiting for builders");
 });
 
@@ -129,7 +131,8 @@ test("the owner can stop a team job", async ({ page }) => {
     body: JSON.stringify({ kind: "team", instruction: "Stop this team job", repos: ["o/r"] }),
   })).status)).toBe(201);
   await page.reload();
-  await page.getByRole("button", { name: "Team jobs" }).click();
+  await page.getByRole("button", { name: "Projects" }).click();
+  await page.getByRole("tab", { name: "Team jobs" }).click();
   await page.getByRole("button", { name: /Stop this team job/ }).click();
   await page.getByRole("button", { name: "Stop job" }).click();
   await expect(page.getByTestId("state")).toHaveText("stopped");
@@ -144,7 +147,8 @@ test("a finished team job can be deleted, an open one cannot", async ({ page }) 
     body: JSON.stringify({ kind: "team", instruction: "Delete this team job", repos: ["o/r"] }),
   })).status)).toBe(201);
   await page.reload();
-  await page.getByRole("button", { name: "Team jobs" }).click();
+  await page.getByRole("button", { name: "Projects" }).click();
+  await page.getByRole("tab", { name: "Team jobs" }).click();
   await page.getByRole("button", { name: /Delete this team job/ }).click();
   await expect(page.getByRole("button", { name: "Stop job" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Delete job" })).toHaveCount(0);
@@ -168,7 +172,8 @@ test("a slow team delete shows progress, and one already done elsewhere counts a
     return (await fetch(`/api/threads/${created.thread.id}/stop`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status;
   })).toBe(200);
   await page.reload();
-  await page.getByRole("button", { name: "Team jobs" }).click();
+  await page.getByRole("button", { name: "Projects" }).click();
+  await page.getByRole("tab", { name: "Team jobs" }).click();
   await page.getByRole("button", { name: /Slow delete job/ }).click();
   let release = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });
@@ -317,7 +322,8 @@ test("Change team waits for a repository lookup before Save", async ({ page }) =
     body: JSON.stringify({ kind: "team", instruction: "Repository lookup change test", repos: ["o/r"] }),
   })).status)).toBe(201);
   await page.reload();
-  await page.getByRole("button", { name: "Team jobs" }).click();
+  await page.getByRole("button", { name: "Projects" }).click();
+  await page.getByRole("tab", { name: "Team jobs" }).click();
   await page.getByRole("button", { name: /Repository lookup change test/ }).click();
   await page.getByRole("button", { name: "Change team" }).click();
   const dialog = page.getByRole("dialog", { name: "Change team" });
