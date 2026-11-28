@@ -665,7 +665,7 @@ class RunFileTests(ClientCase):
         self.write(".vapula/run.toml", SPEC_FILE + '\n')
         found = cli.load_run_file(str(self.repo))
         self.assertEqual(found, {"image": "gitea.example/fleet/run-dotnet8:latest", "requires": ["dotnet8"],
-                                 "cpus": 8, "timeout": 3600, "network": "",
+                                 "cpus": 8, "memory": "", "timeout": 3600, "network": "",
                                  "cache": {"nuget": "/home/worker/.nuget/packages"},
                                  "warm": ["bin", "obj", "tests/Core.Tests/bin", "tests/Core.Tests/obj"],
                                  "exclude": ["Assets/**/*.png", "*.import"], "git_history": 0,
