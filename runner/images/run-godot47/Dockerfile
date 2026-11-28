@@ -9,7 +9,7 @@ FROM mcr.microsoft.com/dotnet/sdk:8.0.428-bookworm-slim@sha256:1b955f179b02df4f0
 # only loaded with a display or sound driver, and --headless selects none.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates jq libfontconfig1 procps unzip xz-utils \
+        bash ca-certificates jq libfontconfig1 procps python3 python3-yaml unzip xz-utils \
     && rm -rf /var/lib/apt/lists/*
 # Godot, the official .NET build. 4.7-stable exactly, not a later 4.7 patch:
 # a project's .csproj names Godot.NET.Sdk/4.7.0, and the engine and its
@@ -45,7 +45,8 @@ RUN groupadd --gid 10001 worker \
     && useradd --uid 10001 --gid 10001 --home-dir /home/worker --create-home \
         --shell /bin/bash worker \
     && install -d -o worker -g worker /workspace /home/worker/.nuget \
-        /home/worker/.nuget/packages
+        /home/worker/.nuget/packages \
+    && git config --system --add safe.directory '*'
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK=1 \
     LANG=C.UTF-8 \
