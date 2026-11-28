@@ -22,7 +22,8 @@ async function look(page: Page) {
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");
   await page.getByRole("button", { name: "Sign in" }).click();
-  await page.getByRole("button", { name: "Team jobs" }).click();
+  await page.getByRole("button", { name: "Projects" }).click();
+  await page.getByRole("tab", { name: "Team jobs" }).click();
   await page.getByRole("button", { name: /Add co-op mode/ }).click();
   await expect(page.getByTestId("task-map")).toBeVisible();
   return page.evaluate(() => {

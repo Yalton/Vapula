@@ -23,11 +23,16 @@ async function signIn(page: Page) {
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");
   await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page.getByRole("button", { name: "Team jobs" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Projects" })).toBeVisible();
+}
+
+async function openTeamJobs(page: Page) {
+  await page.getByRole("button", { name: "Projects" }).click();
+  await page.getByRole("tab", { name: "Team jobs" }).click();
 }
 
 async function newTeamJob(page: Page) {
-  await page.getByRole("button", { name: "Team jobs" }).click();
+  await openTeamJobs(page);
   await page.getByRole("button", { name: "New team job" }).click();
   const dialog = page.getByRole("dialog", { name: "New team job" });
   await expect(dialog.getByLabel("Max parallel pieces")).toHaveCount(1);  // the team has loaded
@@ -61,7 +66,7 @@ test("the default team and Change team follow the server's limits", async ({ pag
     body: JSON.stringify({ kind: "team", instruction: "Team limits change test", repos: ["o/r"] }),
   })).status)).toBe(201);
   await page.reload();
-  await page.getByRole("button", { name: "Team jobs" }).click();
+  await openTeamJobs(page);
   await page.getByRole("button", { name: /Team limits change test/ }).first().click();
   await page.getByRole("button", { name: "Change team" }).click();
   const dialog = page.getByRole("dialog", { name: "Change team" });

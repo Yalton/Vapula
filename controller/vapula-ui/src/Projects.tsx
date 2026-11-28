@@ -1,9 +1,10 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { FolderKanban, Plus, RefreshCw } from "lucide-react";
+import { FolderKanban, Plus, RefreshCw, Users } from "lucide-react";
 import { api, ApiError, Breakdown, Contact, isAuthLost, PendingBead, Project, ProjectBead, ProjectEpic, ProjectEpicPin, ProjectPin, ProjectRepo,
-  ProjectRunState, ProjectStartReply, ProjectUsageGate } from "./api";
+  ProjectRunState, ProjectStartReply, ProjectUsageGate, Thread } from "./api";
 import { agentIdentity } from "./AgentIdentity";
 import { BeadGraph, beadStatus } from "./BeadGraph";
+import { TeamJobs } from "./TeamJobs";
 import { clockTime, fullTime, when } from "./time";
 
 const RECENT_KEY = "vapula.projects.recent";
@@ -36,9 +37,11 @@ function runState(state: ProjectRunState, wait: string | null, scan?: string) {
   return state === "usage-wait" && wait ? `${RUN_STATE_LABEL[state]} until ${clockTime(when(wait))}` : RUN_STATE_LABEL[state];
 }
 
-/** The Projects pane: open a repository and see its epics as project runs on the shared beads server. */
-export function Projects({ contacts, onOpenThread, onAuthLost }:
-  { contacts: Contact[]; onOpenThread: (contactId: string, threadId: string) => void; onAuthLost: () => void }) {
+/** The unified Projects pane (vap-2vv3): single-agent epic runs and multi-agent team jobs in one place. */
+export function Projects({ contacts, onOpenThread, onAuthLost, mode = "epics", onModeChange, selectedTeam = null, onSelectTeam }:
+  { contacts: Contact[]; onOpenThread: (contactId: string, threadId: string) => void; onAuthLost: () => void;
+    mode?: "epics" | "team"; onModeChange?: (next: "epics" | "team") => void;
+    selectedTeam?: Thread | null; onSelectTeam?: (t: Thread | null) => void }) {
   const [recent, setRecent] = useState<string[]>(loadRecent);
   const [selected, setSelected] = useState(recent[0] ?? "");
   const selectedRef = useRef(selected);
@@ -122,11 +125,45 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
     .filter((epic) => epic.closed).map((epic) => epic.id));
   const assign = (ids: string[]) => { setShown(null); setStarting({ ids, nonce: ++startSeq.current }); };
 
+  const modeToggle = onModeChange && <div className="mt-3 flex gap-1.5 rounded-xl bg-black/25 p-1" role="tablist" aria-label="Project type">
+    <button type="button" role="tab" aria-selected={mode === "epics"} onClick={() => onModeChange("epics")}
+      className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${mode === "epics" ? "bg-violet-400/20 text-white" : "text-slate-400 hover:text-slate-200"}`}>
+      <FolderKanban size={13} aria-hidden="true" />Single-agent
+    </button>
+    <button type="button" role="tab" aria-selected={mode === "team"} onClick={() => onModeChange("team")}
+      className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${mode === "team" ? "bg-violet-400/20 text-white" : "text-slate-400 hover:text-slate-200"}`}>
+      <Users size={13} aria-hidden="true" />Team jobs
+    </button>
+  </div>;
+
+  if (mode === "team" && onSelectTeam) {
+    return <div className="col-span-2 flex min-h-0 min-w-0 bg-(--surface-main) max-sm:col-span-1 max-sm:flex-col">
+      <div className="flex w-[22rem] shrink-0 flex-col border-r border-white/8 bg-(--surface-band) max-sm:w-full">
+        <div className="border-b border-white/8 px-5 pb-4 pt-5">
+          <div className="text-[11px] font-semibold uppercase tracking-[.16em] text-violet-300">Project runs</div>
+          <h1 className="mt-1 text-xl font-semibold text-white">Projects</h1>
+          {modeToggle}
+        </div>
+        <div className="min-h-0 flex-1">
+          <TeamJobs contacts={contacts} selected={selectedTeam} onSelect={onSelectTeam} onAuthLost={onAuthLost} />
+        </div>
+      </div>
+      <main className="flex min-w-0 flex-1 items-center justify-center bg-(--surface-main) max-sm:hidden">
+        <div className="max-w-md px-8 text-center">
+          <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-3xl bg-violet-400/10 text-violet-200 ring-1 ring-violet-300/15"><Users size={28} /></div>
+          <h2 className="text-xl font-semibold tracking-tight text-white">Team projects</h2>
+          <p className="mt-2 text-sm leading-6 text-slate-400">Choose a team job on the left or start a new one with a lead, builders, and reviewers.</p>
+        </div>
+      </main>
+    </div>;
+  }
+
   return <div className="col-span-2 flex min-h-0 min-w-0 bg-(--surface-main) max-sm:col-span-1 max-sm:flex-col">
     <section className="flex w-[22rem] shrink-0 flex-col border-r border-white/8 bg-(--surface-band) max-sm:h-60 max-sm:w-full max-sm:border-b" aria-label="Project repositories">
       <header className="border-b border-white/8 px-5 py-5">
         <div className="text-[11px] font-semibold uppercase tracking-[.16em] text-violet-300">Project runs</div>
         <h1 className="mt-1 text-xl font-semibold text-white">Projects</h1>
+        {modeToggle}
         <form onSubmit={open} className="mt-4 flex gap-2">
           <input aria-label="Repository" placeholder="owner/name" value={name} onChange={(e) => setName(e.target.value)}
             className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500" />
