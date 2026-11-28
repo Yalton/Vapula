@@ -714,11 +714,18 @@ def load_run_file(top, profile=None):
         except ValueError as error:
             raise bad(f"[warm] paths: {error}") from None
 
-    take(raw, "", ("image", "requires", "cpus", "timeout", "network", "cache", "warm", "snapshot", "outputs",
+    take(raw, "", ("image", "requires", "cpus", "memory", "timeout", "network", "cache", "warm", "snapshot", "outputs",
                    "env", "services"))
     image = raw.get("image", "")
     if not isinstance(image, str):
         raise bad("image must be a string")
+    memory = raw.get("memory", "")
+    if memory:
+        if not isinstance(memory, str) or not _SIZE.fullmatch(memory.lower()):
+            raise bad("memory must be a size such as 4g or 512m")
+        memory = memory.lower()
+    elif memory != "":
+        raise bad("memory must be a size such as 4g or 512m")
     network = raw.get("network", "")
     if network not in ("", "default", "none"):
         raise bad('network must be "default" or "none"')
@@ -784,6 +791,7 @@ def load_run_file(top, profile=None):
         "image": image,
         "requires": labels(strings(raw.get("requires", []), "requires"), bad),
         "cpus": amount("cpus"),
+        "memory": memory,
         "timeout": amount("timeout"),
         "network": network,
         "cache": dict(cache),
@@ -1339,6 +1347,16 @@ def would_choose(pool, cpus, requires, pin, warm=False):
     return _choice(pool, cpus, requires, pin, warm)[0]
 
 
+def _parse_memory(value):
+    """Parse a memory size string such as '8g' or '512m' to (normalized, bytes), or ValueError."""
+    if not isinstance(value, str):
+        raise ValueError("memory must be a size such as 4g or 512m")
+    match = _SIZE.fullmatch(value.lower())
+    if not match:
+        raise ValueError("memory must be a size such as 4g or 512m")
+    return value.lower(), int(match.group(1)) * _UNITS[match.group(2)]
+
+
 def _number(found, key):
     value = found.get(key)
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
@@ -1350,7 +1368,7 @@ def _idle(pool, host, cores):
     return idle is None or idle + (_number(pool, "idle_slack") or 0) >= cores
 
 
-def _choice(pool, cpus, requires, pin, warm=False):
+def _choice(pool, cpus, requires, pin, warm=False, memory=None):
     """(the host `would_choose` gives, [(name, why) of each host that could take such a run and
     is given none now]). A host that is only ranked below the chosen one is not in the list."""
     number = _number
@@ -1358,7 +1376,10 @@ def _choice(pool, cpus, requires, pin, warm=False):
     def room(host):
         # A limit the host's runner did not say is no limit.
         most, runs = number(host, "max_run_cpus"), number(host, "max_runs")
-        return (most is None or cpus <= most) and (runs is None or (number(host, "running") or 0) < runs)
+        max_mem = number(host, "max_run_memory_bytes")
+        return ((most is None or cpus <= most)
+                and (max_mem is None or memory is None or memory <= max_mem)
+                and (runs is None or (number(host, "running") or 0) < runs))
 
     marked = pool.get("exclusive_labels")
     whole = bool(set(requires) & {label for label in marked if isinstance(label, str)}) \
@@ -1370,11 +1391,13 @@ def _choice(pool, cpus, requires, pin, warm=False):
     def takes(host):
         # Whether it could take such a run at all, whatever it is doing now.
         most = number(host, "max_run_cpus")
+        max_mem = number(host, "max_run_memory_bytes")
         return (host.get("enabled") and host.get("live") and host.get("busy") is not True
                 and isinstance(host.get("labels"), list)
                 and set(requires) <= {label for label in host["labels"] if isinstance(label, str)}
                 and (not pin or host["name"] == pin) and (number(host, "cores") or 0) >= math.ceil(cpus)
-                and (most is None or cpus <= most))
+                and (most is None or cpus <= most)
+                and (max_mem is None or memory is None or memory <= max_mem))
 
     able = [host for host in pool.get("hosts", ()) if isinstance(host, dict) and isinstance(host.get("name"), str)
             and takes(host)]
@@ -1416,10 +1439,12 @@ def _choice(pool, cpus, requires, pin, warm=False):
     def could(host):
         # Whether it could ever take such a run: its labels, the pin and its sizes.
         most = number(host, "max_run_cpus")
+        max_mem = number(host, "max_run_memory_bytes")
         return (isinstance(host, dict) and isinstance(host.get("name"), str) and isinstance(host.get("labels"), list)
                 and set(requires) <= {label for label in host["labels"] if isinstance(label, str)}
                 and (not pin or host["name"] == pin) and (number(host, "cores") or 0) >= math.ceil(cpus)
-                and (most is None or cpus <= most))
+                and (most is None or cpus <= most)
+                and (max_mem is None or memory is None or memory <= max_mem))
 
     passed = [(host["name"], why_not(host)) for host in pool.get("hosts", ()) if could(host) and host not in fit]
     if not fit:
@@ -1911,7 +1936,7 @@ def run(args):
         raise RunError(EX_USAGE, f"--profile {_show(args.profile)!r} is not a profile name "
                                  "(lower-case letters, digits, - and _, at most 32)")
     repository = load_run_file(top, args.profile)
-    described = repository or {"image": "", "requires": [], "cpus": None, "timeout": None, "network": "",
+    described = repository or {"image": "", "requires": [], "cpus": None, "memory": "", "timeout": None, "network": "",
                                "cache": {}, "env": {}, "services": {}, "warm": [], "exclude": [], "git_history": 0,
                                "outputs": []}
 
@@ -1923,6 +1948,13 @@ def run(args):
         requires = labels([name.strip() for name in args.requires.split(",") if name.strip()], bad_option)
     if repository is None and not requires:
         raise RunError(EX_USAGE, f"this tree has no {run_file_name(args.profile)}, so --requires is needed")
+    memory_text = args.memory if args.memory is not None else described["memory"]
+    memory_bytes = None
+    if memory_text:
+        try:
+            memory_text, memory_bytes = _parse_memory(memory_text)
+        except ValueError as error:
+            raise RunError(EX_USAGE if args.memory is not None else EX_CONFIG, str(error)) from None
     limit = DEFAULT_MAX_SNAPSHOT
     wanted = client_setting("VAPULA_RUN_MAX_SNAPSHOT")
     if wanted:
@@ -1933,6 +1965,8 @@ def run(args):
 
     # cpus is always said: Vapula counts the cores of every run and holds a client to its cap.
     request = {"command": command, "cpus": args.cpus or described["cpus"] or DEFAULT_CPUS}
+    if memory_text:
+        request["memory"] = memory_text
     if described["image"]:
         request["image"] = described["image"]
     if directory:
@@ -2038,7 +2072,7 @@ def run(args):
                 _note(f"not in the snapshot: {len(left_out) - 10} more like these")
             if args.dry_run:
                 pool = router.pool(request.get("warm"))
-                host, passed = _choice(pool, request["cpus"], requires, args.host, "warm" in request)
+                host, passed = _choice(pool, request["cpus"], requires, args.host, "warm" in request, memory_bytes)
                 queued = pool.get("queue") if isinstance(pool.get("queue"), int) else 0
                 if host is None:
                     print(f"host: none free now ({queued} queued)")
@@ -2073,7 +2107,7 @@ def run(args):
                     details.append(f"queue position {queue_pos}")
                 try:        # one cheap look at the pool: why the hosts that could take the run do not
                     passed = _choice(router.pool(request.get("warm"), timeout=5), request["cpus"], requires,
-                                     args.host, "warm" in request)[1]
+                                     args.host, "warm" in request, memory_bytes)[1]
                     for name, reason in passed[:3]:
                         details.append(f"{_show(name)}: {reason[:160]}")
                     if len(passed) > 3:
@@ -2313,6 +2347,8 @@ def main(argv=None):
                          help="host labels needed (overrides .vapula/run.toml)")
     running.add_argument("--cpus", type=_positive, metavar="N",
                          help="cores to request (default: .vapula/run.toml, else 4)")
+    running.add_argument("--memory", metavar="SIZE",
+                         help="memory limit to request, e.g. 8g or 4096m (default: .vapula/run.toml, else the runner's)")
     running.add_argument("--timeout", type=_positive, metavar="SECONDS",
                          help="wall-clock cap (default: .vapula/run.toml, else the runner's, 3600)")
     running.add_argument("--wait", type=_not_negative, default=120, metavar="SECONDS",
