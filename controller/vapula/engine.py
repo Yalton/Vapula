@@ -868,7 +868,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             count = self.store.attempt_count(thread["id"], n) + 1
             workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-iter{n}-{count}"
             thread_repo = self.thread_repo(thread)
-            clone, source = str(thread_repo), self._head(thread_repo)
+            clone, source = str(thread_repo), self._ensure_thread_repo(thread, base, branch)
             previous_failure = ""  # the goal prompt's iteration log says why earlier iterations failed
         elif bead is None:
             n = 0
@@ -884,7 +884,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             count = self.store.attempt_count(thread["id"], n) + 1
             workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-bead{n}-{count}"
             thread_repo = self.thread_repo(thread)
-            clone, source = str(thread_repo), self._head(thread_repo)
+            clone, source = str(thread_repo), self._ensure_thread_repo(thread, base, branch)
             if previous and previous["bead_seq"] != n:
                 previous_failure = ""  # another bead's (or the planner's) outcome
         # The service-owned OpenCode runtime has no read-only launch contract;

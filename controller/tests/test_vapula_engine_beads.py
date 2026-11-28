@@ -383,6 +383,23 @@ class PlanningTests(unittest.TestCase):
         self.assertTrue((repo / ".git").is_dir())
         self.assertFalse(tmp.exists())
 
+    def test_followup_recreates_missing_thread_repo_after_bead1_stall(self):
+        """vap-3wr2: if <job>-1-thread was pruned or never created before a bead-1 stall,
+        launching a follow-up recreates it cleanly instead of failing git rev-parse HEAD (exit 128)."""
+        self.store.set_plan(self.tid, 0, [{"title": "Only bead", "description": "Do it", "acceptance": "Tests pass"}], "claude")
+        self.store.set_state(self.tid, "queued", "", bead_seq=1)
+        thread = self.store.thread(self.tid)
+        repo = self.eng.thread_repo(thread)
+        self.assertFalse(repo.exists())
+
+        def make_repo(workdir, *args, **kwargs):
+            return _prepared(workdir)
+
+        self.prepare.side_effect = make_repo
+        self.eng.step(self.store.thread(self.tid))
+        self.assertTrue((repo / ".git").is_dir())
+        self.assertEqual(self.store.thread(self.tid)["state"], "running")
+
     def test_frontier_contact_plans_first_like_a_local_one(self):
         tid = self.store.create_direct("claude", "o/r", "Make a calculator")
         self.cap.decide.return_value = ("claude", "")
