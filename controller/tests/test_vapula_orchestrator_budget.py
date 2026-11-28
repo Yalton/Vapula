@@ -345,6 +345,11 @@ class OrchestratorBudgetTests(unittest.TestCase):
         self.assertTrue(st4["paused"])
         self.assertIn("weekly usage budget", st4["reason"])
 
+        # vap-tg5h: deleting a project removes the project and its burn rows.
+        self.assertTrue(self.store.delete_project(pid))
+        self.assertIsNone(self.store.project(pid))
+        self.assertFalse(self.store.delete_project(pid))
+
 
 if __name__ == "__main__":
     unittest.main()

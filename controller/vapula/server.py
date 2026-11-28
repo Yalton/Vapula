@@ -319,6 +319,7 @@ class App(job_api.JobApiRoutes):
             ("POST", r"/api/projects/pending/(approve|dismiss)", self._pending_bead),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/messages", self._project_message),
             ("GET", r"/api/projects/(p-[0-9a-f]{12})", self._project),
+            ("DELETE", r"/api/projects/(p-[0-9a-f]{12})", self._delete_project),
             ("PUT", r"/api/projects/(p-[0-9a-f]{12})/meta", self._update_project_meta),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/meta", self._update_project_meta),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/accept", self._accept_project),
@@ -2165,6 +2166,19 @@ class App(job_api.JobApiRoutes):
             except (KeyError, ValueError) as exc:
                 print(f"vapula: project {project_id}: planning chat not stopped ({exc})", file=sys.stderr)
         return self._json(200, {"project": self._project_reply(row)})
+
+    def _delete_project(self, project_id, payload=None, query=None):
+        """Delete a single-agent project record (vap-tg5h)."""
+        before = self.store.project(project_id)
+        if before is None:
+            return self._json(404, {"error": "no such project"})
+        if before["state"] == "planning" and before["planning_thread"]:
+            try:
+                self.engine.stop(before["planning_thread"])
+            except (KeyError, ValueError):
+                pass
+        self.store.delete_project(project_id)
+        return 204, {}, b""
 
     def _hand_off_project(self, project_id, payload=None, query=None):
         """Hand an active project to another agent: its epics are pinned to that agent.

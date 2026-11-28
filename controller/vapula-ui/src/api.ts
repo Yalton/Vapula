@@ -413,6 +413,7 @@ export const api = {
       { method: "PUT", body: JSON.stringify(body) }),
   releaseProject: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/release`,
     { method: "POST", body: "{}" }),
+  deleteProject: (id: string) => call<Record<string, never>>(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
   handOffProject: (id: string, agent: string) => call<{ project: Project }>(
     `/api/projects/${encodeURIComponent(id)}/handoff`, { method: "POST", body: JSON.stringify({ agent }) }),
   /** Give one open, unclaimed bead under the project's epics to *agent*; null puts it back on its epic's agent. */

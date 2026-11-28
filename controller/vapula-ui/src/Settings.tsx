@@ -101,19 +101,21 @@ type ModelProvider = string;
 const OTHER = "__other__";
 
 /** A model select over one provider's list, ending in "Other…" for a typed id. */
-function ModelField({ id, title, textLabel, value, listing, error, onChange }: {
+function ModelField({ id, title, textLabel, value, listing, error, onChange, optional = false }: {
   id: string; title: string; textLabel: string; value: string; listing: ModelsReply | undefined;
-  error: React.ReactNode; onChange: (value: string) => void }) {
+  error: React.ReactNode; onChange: (value: string) => void; optional?: boolean }) {
   const known = listing?.models ?? [];
   // With no list (loading, failed, empty) the select holds just the current value.
   const usable = known.length > 0;
-  const wants = usable ? !known.some((m) => m.id === value) : value === "";
+  const wants = usable
+    ? (value === "" ? !optional : !known.some((m) => m.id === value))
+    : (!optional && value === "");
   // Once the typed input is shown it stays until the user picks from the select. It is set
   // while rendering, not in an effect: an effect left a gap after the list arrived in which
   // a pick from the select was then overwritten, leaving the typed input up.
   const [typed, setTyped] = useState(wants);
   const [wanted, setWanted] = useState(wants);
-  if (wants !== wanted) { setWanted(wants); if (wants) setTyped(true); }
+  if (wants !== wanted) { setWanted(wants); setTyped(wants); }
   const typing = typed || wants;
   const options = usable ? known : value ? [{ id: value, name: value }] : [];
   const text = (m: { id: string; name: string }) =>
@@ -124,6 +126,7 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange }: {
       onChange={(e) => {
         if (e.target.value === OTHER) setTyped(true); else { setTyped(false); onChange(e.target.value); }
       }}>
+      {optional && <option value="">Not set (off)</option>}
       {options.map((m) => <option key={m.id} value={m.id}>{text(m)}</option>)}
       <option value={OTHER}>Other…</option>
     </select>
@@ -439,6 +442,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           <ModelField key={`${draft.id}:${provider.id}`} id={`agent-model-${provider.id}`}
             title={provider.required ? `${provider.label} model` : `${provider.label} model (optional)`}
             textLabel={`Custom model ID (${provider.id})`} value={draft.engine.models?.[provider.id] ?? ""} listing={models[provider.id]}
+            optional={!provider.required}
             error={<FieldMessage error={error} field={at(`engine.models.${provider.id}`)} name={`model-${provider.id}`} />}
             onChange={(value) => {
               const next: Record<string, string> = {
