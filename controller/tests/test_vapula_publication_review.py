@@ -816,3 +816,135 @@ def test_finish_worker_records_container_error_detail_when_no_error_event(tmp_pa
     att = store.attempt(aid)
     assert att["status"] == "ERROR"
     assert "container OOMKilled (exit 137)" in att["detail"]
+
+
+def test_read_verdict_extracts_fenced_json_from_final_message(tmp_path):
+    from vapula import review
+
+    msg = (
+        "I checked the diff and everything looks good.\n\n"
+        "```json\n"
+        '{"verdict": "approve", "notes": [], "risk": "low", "risk_reasons": ["docs only"]}\n'
+        "```\n"
+    )
+    verdict, problem = review.read_verdict(tmp_path, "piece", final_message=msg)
+    assert problem == ""
+    assert verdict == {"verdict": "approve", "notes": [], "risk": "low", "risk_reasons": ["docs only"]}
+
+
+def test_publication_review_accepts_opencode_final_message_without_file(tmp_path):
+    """vap-7j14: when OpenCode reviewer puts fenced JSON in its final assistant message
+    without writing .fleet-review.json, _publication_review uses it and publishes."""
+    store = Store(tmp_path / "store.db")
+    git = MagicMock()
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    git.clone_url.return_value = str(remote)
+    git.settings.return_value = {"integration_branch": "integration", "verify_command": "true",
+                                 "publication_review": True}
+    git.open_pull.return_value = {"number": 9, "html_url": "https://g/pulls/9"}
+    cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y")
+    eng = engine.Engine(store, cfg, git, MagicMock(), workspace_root=tmp_path, token="T")
+    tid = store.create_direct("local", "o/r", "add shot-spec section")
+    trusted = tmp_path / "builder-controller"
+    subprocess.run(["git", "init", "-q", str(trusted)], check=True)
+    subprocess.run(["git", "-C", str(trusted), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+    base = subprocess.run(["git", "-C", str(trusted), "rev-parse", "HEAD"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    (trusted / "SPEC.md").write_text("# Shot spec\n")
+    subprocess.run(["git", "-C", str(trusted), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(trusted), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "-m", "add spec"], check=True)
+    head = subprocess.run(["git", "-C", str(trusted), "rev-parse", "HEAD"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    aid = store.new_attempt(tid, f"direct/{tid}", str(tmp_path / "builder"), "local", model="ornith-1.5-q4")
+    store.update_attempt(aid, stage="committed", starting_sha=base, commit_sha=head, finished_at="now")
+    store.set_state(tid, "publishing")
+    engine._write_private(engine.pr_body_path(trusted), "Approved task: add shot-spec section")
+    engine._write_private(engine.review_input_path(trusted), json.dumps({
+        "intent": "Approved task", "summary": "Added shot-spec", "assumptions": "none", "verification": "true"}))
+
+    resolved = fleet_settings.ResolvedEngine("opencode", "local", "ornith-1.5-q4", "http://local")
+    worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
+    final_msg = (
+        "Looks clean.\n```json\n"
+        '{"verdict": "approve", "notes": [], "risk": "low", "risk_reasons": ["docs only"]}\n'
+        "```\n"
+    )
+    with patch.object(eng, "_publication_engine", return_value=resolved), \
+            patch.object(eng, "spawn", return_value=worker), \
+            patch.object(eng, "worker_status", return_value="FINISHED"), \
+            patch.object(eng, "finish_worker", side_effect=lambda t, a, s: store.update_attempt(a["id"], status=s, finished_at="now")), \
+            patch("fleet.recovery.push"):
+        eng.step(store.thread(tid))
+        rev = next(a for a in store.attempts(tid) if a["role"] == "publication-review")
+        assert not (Path(rev["workspace"]) / ".fleet-review.json").exists()
+        store.add_events(tid, [{"id": "ev-1", "type": "token", "content": final_msg}], role="publication-review", piece_id=rev["piece_id"])
+        eng.step(store.thread(tid))
+        eng.step(store.thread(tid))
+
+    assert store.thread(tid)["state"] == "awaiting-ci"
+    reviews = store.reviews(tid)
+    assert len(reviews) == 1 and reviews[0]["verdict"] == "approve"
+
+
+def test_publication_review_retries_once_when_verdict_missing_then_stalls(tmp_path):
+    """vap-7j14: missing verdict retries once with an explicit reminder before stalling."""
+    store = Store(tmp_path / "store.db")
+    git = MagicMock()
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    git.clone_url.return_value = str(remote)
+    git.settings.return_value = {"integration_branch": "integration", "verify_command": "true",
+                                 "publication_review": True}
+    cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y")
+    eng = engine.Engine(store, cfg, git, MagicMock(), workspace_root=tmp_path, token="T")
+    tid = store.create_direct("local", "o/r", "add shot-spec section")
+    trusted = tmp_path / "builder-controller"
+    subprocess.run(["git", "init", "-q", str(trusted)], check=True)
+    subprocess.run(["git", "-C", str(trusted), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+    base = subprocess.run(["git", "-C", str(trusted), "rev-parse", "HEAD"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    (trusted / "SPEC.md").write_text("# Shot spec\n")
+    subprocess.run(["git", "-C", str(trusted), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(trusted), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "-m", "add spec"], check=True)
+    head = subprocess.run(["git", "-C", str(trusted), "rev-parse", "HEAD"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    aid = store.new_attempt(tid, f"direct/{tid}", str(tmp_path / "builder"), "local", model="ornith-1.5-q4")
+    store.update_attempt(aid, stage="committed", starting_sha=base, commit_sha=head, finished_at="now")
+    store.set_state(tid, "publishing")
+    engine._write_private(engine.pr_body_path(trusted), "Approved task")
+    engine._write_private(engine.review_input_path(trusted), json.dumps({
+        "intent": "Approved task", "summary": "Added shot-spec", "assumptions": "none", "verification": "true"}))
+
+    resolved = fleet_settings.ResolvedEngine("opencode", "local", "ornith-1.5-q4", "http://local")
+    worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
+    prompts_seen = []
+
+    def fake_spawn(worker_id, workspace, name, prompt, *args, **kwargs):
+        prompts_seen.append(prompt)
+        return worker
+
+    with patch.object(eng, "_publication_engine", return_value=resolved), \
+            patch.object(eng, "spawn", side_effect=fake_spawn), \
+            patch.object(eng, "worker_status", return_value="FINISHED"), \
+            patch.object(eng, "finish_worker", side_effect=lambda t, a, s: store.update_attempt(a["id"], status=s, finished_at="now")):
+        # 1st attempt starts -> finishes with prose only (no JSON, no file) -> marked verdict-retry, NOT stalled
+        eng.step(store.thread(tid))
+        rev1 = next(a for a in store.attempts(tid) if a["role"] == "publication-review")
+        store.add_events(tid, [{"id": "ev-1", "type": "token", "content": "Everything looks fine to me."}],
+                         role="publication-review", piece_id=rev1["piece_id"])
+        eng.step(store.thread(tid))
+        assert store.thread(tid)["state"] == "publishing"
+        assert store.attempt(rev1["id"])["status"] == "verdict-retry"
+        # Next step launches 1-shot retry with explicit JSON reminder
+        eng.step(store.thread(tid))
+        assert len(prompts_seen) == 2
+        assert "previous review attempt finished without a valid JSON verdict" in prompts_seen[1]
+        # 2nd attempt also finishes with no verdict -> now stalls
+        eng.step(store.thread(tid))
+        assert store.thread(tid)["state"] == "stalled"
+        assert "reviewer verdict invalid" in store.thread(tid)["reason"]

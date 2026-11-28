@@ -1382,6 +1382,25 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if len(batch) < 500:
                 return last[-publication_review.SUMMARY_LIMIT:]
 
+    def _final_assistant_text(self, attempt):
+        """Last top-level assistant text from this attempt's cached events, or None."""
+        after, last = attempt["event_seq"], None
+        while True:
+            batch = self.store.events(attempt["thread_id"], after=after)
+            if not batch:
+                return last
+            for row in batch:
+                after = row["seq"]
+                event = row["event"]
+                if (row["role"] == attempt["role"] and row["piece_id"] == attempt["piece_id"]
+                        and (attempt["bead_seq"] < 1 or (row["bead_seq"], row["series"])
+                             == (attempt["bead_seq"], attempt["series"]))
+                        and event.get("type") == "token" and not event.get("childSessionId")
+                        and isinstance(event.get("content"), str)):
+                    last = event["content"]
+            if len(batch) < 500:
+                return last
+
     def worker(self, attempt):
         return isolation.Worker(attempt["container"], attempt["endpoint"], attempt["key"],
                                 attempt["conversation"],
@@ -2608,7 +2627,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         for row in reversed(self.store.attempts(thread["id"])):
             if row["role"] != role or row["continuation_of"] != builder["id"]:
                 continue
-            if row["status"] in {"launch-failed", "usage-wait"}:
+            if row["status"] in {"launch-failed", "usage-wait", "verdict-retry"}:
                 continue
             if not row["finished_at"] and row["stage"] != "launched":
                 # A restart between recording the container name and its worker
@@ -2769,6 +2788,15 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             _write_private(body_path, body + "\n\n" + section)
         return True
 
+    def _publication_verdict_retries(self, thread, builder):
+        return sum(
+            1 for row in self.store.attempts(thread["id"])
+            if row["role"] == "publication-review"
+            and row["continuation_of"] == builder["id"]
+            and row["starting_sha"] == builder["commit_sha"]
+            and row["status"] == "verdict-retry"
+        )
+
     def _publication_review(self, thread, builder, trusted, settings, round_):
         attempt = self._publication_attempt(thread, builder, "publication-review")
         if attempt is not None and attempt["starting_sha"] != builder["commit_sha"]:
@@ -2795,6 +2823,12 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 verification=inputs.get("verification", settings["verify_command"]),
                 changed=changed, patch=patch, sha=builder["commit_sha"],
                 contracts=contracts["prompt"], tried_it=inputs.get("tried_it", ""))
+            if self._publication_verdict_retries(thread, builder) > 0:
+                text += (
+                    "\nIMPORTANT: The previous review attempt finished without a valid JSON verdict. "
+                    f"Write the verdict JSON object to {review.PIECE_FILE} (or output the JSON object "
+                    "in your final message) before finishing.\n"
+                )
             return self._publication_start(thread, builder, trusted, "publication-review",
                                            round_, text, settings)
         status = attempt["status"] if attempt["finished_at"] else self.worker_status(attempt)
@@ -2823,11 +2857,21 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             raw = _read_regular(Path(attempt["workspace"]) / review.PIECE_FILE)
             if raw is not None:
                 _write_private(saved, raw)
+        fallback = _read_regular(saved)
+        if fallback is None:
+            fallback = self._final_assistant_text(attempt)
         verdict, problem = review.read_verdict(attempt["workspace"], "piece",
-                                               final_message=_read_regular(saved))
+                                               final_message=fallback)
         if verdict is None:
+            if (self._publication_verdict_retries(thread, builder) < 1
+                    and not self._goal_review_spent(thread, builder)):
+                self.store.update_attempt(attempt["id"], status="verdict-retry",
+                                          detail=f"reviewer verdict invalid: {problem}")
+                return False
             self.store.set_state(thread["id"], "stalled", f"reviewer verdict invalid: {problem}")
             return False
+        if not saved.exists():
+            _write_private(saved, json.dumps(verdict))
         if not any(row["round"] == round_ for row in self.store.reviews(thread["id"])
                    if row["kind"] == "publication" and row["piece_id"] == str(builder["id"])):
             self.store.add_review(thread["id"], str(builder["id"]), "publication", round_,
