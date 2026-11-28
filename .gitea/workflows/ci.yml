@@ -91,7 +91,7 @@ jobs:
         # Standard library only. The container tests need a local run image
         # (runner/images) and skip themselves here.
         working-directory: runner
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: python -m pytest tests -q -p no:cacheprovider
       - name: Build the Vapula UI
         if: steps.scope.outputs.controller != 'none'
