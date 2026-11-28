@@ -60,13 +60,29 @@ class HolderTests(unittest.TestCase):
         self.assertIsNone(self.holder([row("t-1", "Files: tally/cli.py")]))
 
     def test_a_sibling_that_waits_for_this_bead_never_holds_it(self):
-        # vap-tkzf: a sibling deferred behind this bead has a queue mirror and names the same
-        # file; holding this bead for it would leave the two waiting on each other.
+        # vap-tkzf / vap-itxe: a sibling deferred behind open bd dependencies (queue mirror
+        # exists, claim handed back) is waiting and must not hold its blocker or other siblings.
         waiting = {**row("t-1", "Files: tally/cli.py"),
                    "dependencies": [{"issue_id": "t-1", "depends_on_id": "t-2", "type": "blocks"}]}
-        self.assertEqual(self.holder([waiting], started={"t-1"}), ("t-1", "tally/cli.py"))
+        self.assertIsNone(self.holder([waiting], started={"t-1"}))
         self.assertIsNone(sibling_order.holder(self.PATHS, [waiting], {"t-1"}, "t-2"))
-        self.assertEqual(sibling_order.holder(self.PATHS, [waiting], {"t-1"}, "t-3"), ("t-1", "tally/cli.py"))
+        self.assertIsNone(sibling_order.holder(self.PATHS, [waiting], {"t-1"}, "t-3"))
+        # Once the blocker is closed, the started sibling is no longer waiting on it.
+        closed_blocker = row("t-2", status="closed")
+        self.assertEqual(sibling_order.holder(self.PATHS, [waiting, closed_blocker], {"t-1"}, "t-3"),
+                         ("t-1", "tally/cli.py"))
+
+    def test_indirect_wait_cycle_through_same_file_sibling_never_holds(self):
+        # vap-itxe: A waits on B, B waits on C, and A & C share tally/cli.py.
+        # Even if A is still claimed in_progress by fleet, A transitively waits on C
+        # and must not hold C.
+        a = {**row("t-a", "Files: tally/cli.py", status="in_progress", assignee="fleet"),
+             "dependencies": [{"issue_id": "t-a", "depends_on_id": "t-b", "type": "blocks"}]}
+        b = {**row("t-b", "Files: other.py"),
+             "dependencies": [{"issue_id": "t-b", "depends_on_id": "t-c", "type": "blocks"}]}
+        self.assertIsNone(sibling_order.holder(self.PATHS, [a, b], {"t-a"}, "t-c"))
+        # An unrelated bead t-d is still held by the actively claimed in_progress bead t-a.
+        self.assertEqual(sibling_order.holder(self.PATHS, [a, b], {"t-a"}, "t-d"), ("t-a", "tally/cli.py"))
 
     def test_someone_elses_claim_is_not_the_fleets_work(self):
         self.assertIsNone(self.holder([row("t-1", "tally/cli.py", status="in_progress", assignee="dalton")]))

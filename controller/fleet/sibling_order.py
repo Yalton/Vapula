@@ -81,7 +81,7 @@ def bead_paths(bead):
     return paths_named(f"{bead.get('title') or ''}\n{bead.get('description') or ''}")
 
 
-def in_flight(row, started=()):
+def in_flight(row, started=(), closed=None):
     """Whether the fleet has begun *row* and not yet merged and closed it.
 
     Begun is: the fleet's live claim, or the fleet gave up on it
@@ -89,30 +89,40 @@ def in_flight(row, started=()):
     with one), which covers a bead handed back to its owner with a question.
     Running, in review, awaiting CI, in conflict repair and stuck with a human
     all count; only closing it releases what it holds. A bead that is itself
-    waiting (fleet:waiting) is never in flight, so two beads cannot hold each
+    waiting (fleet:waiting) or handed back behind open bd dependencies
+    (vap-tkzf, vap-itxe) is never in flight, so two beads cannot hold each
     other.
     """
     labels = row.get("labels") or []
     if row.get("status") == "closed" or server_beads.WAITING_LABEL in labels:
         return False
     claimed = row.get("status") == "in_progress" and row.get("assignee") == server_beads.ACTOR
-    return claimed or server_beads.FAILED_LABEL in labels or row.get("id") in started
+    if claimed or server_beads.FAILED_LABEL in labels:
+        return True
+    if row.get("id") in started:
+        closed_ids = set(closed or ())
+        if any(dep not in closed_ids for dep in server_beads.blockers_of(row)):
+            return False
+        return True
+    return False
 
 
 def holder(paths, siblings, started=(), bead_id=None):
     """(sibling id, shared path) for the first sibling in flight that names one
     of *paths*, in id order, or None. *siblings* are the other beads of the epic.
 
-    A sibling that bd already makes wait for *bead_id* (the bead being held) never
-    holds it: the two would wait on each other (vap-tkzf, a bead deferred behind
-    the beads its worker named)."""
+    A sibling that bd already makes wait for *bead_id* (directly or through a
+    chain of blocking dependencies) never holds it: the two would wait on each
+    other (vap-tkzf, vap-itxe)."""
     if not paths:
         return None
+    follows = _follows(siblings) if bead_id else {}
+    closed = {row["id"] for row in siblings if row.get("status") == "closed"}
     for row in sorted(siblings, key=lambda row: str(row.get("id"))):
         shared = paths & bead_paths(row)
-        if bead_id and bead_id in server_beads.blockers_of(row):
+        if bead_id and bead_id in follows.get(row["id"], ()):
             continue
-        if shared and in_flight(row, started):
+        if shared and in_flight(row, started, closed):
             return row["id"], sorted(shared)[0]
     return None
 
