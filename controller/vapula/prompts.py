@@ -91,6 +91,12 @@ def screenshot_instruction(attempt_id):
             "capture failure in your final message. This cache file is not part of the commit.\n")
 
 
+def _fleet_instructions_block():
+    from fleet import isolation
+    extra = isolation.fleet_instructions()
+    return f"\n{extra}\n" if extra else ""
+
+
 def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=False,
                   existing_work=False, previous_failure="", workspace=None, compute_enabled=False):
     """*existing_work*: a created repository that an earlier attempt already pushed to.
@@ -104,6 +110,7 @@ def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=Fal
     text += "\n" + WORK_ORDER_MECHANISM + "\n"
     if compute_enabled:
         text += "\n" + COMPUTE_OFFLOAD_NOTE + "\n"
+    text += _fleet_instructions_block()
     text += feature_map_instruction(workspace)
     if new_repo:
         text = text.replace("checked out at /workspace on its own branch.",
@@ -200,6 +207,7 @@ def bead_prompt(*, repo, task_line, bead, n, total, done_titles, verify_command,
     text += "\n" + WORK_ORDER_MECHANISM + "\n"
     if compute_enabled:
         text += "\n" + COMPUTE_OFFLOAD_NOTE + "\n"
+    text += _fleet_instructions_block()
     text += feature_map_instruction(workspace)
     if new_repo and n == 1 and not done_titles:
         text += ("\nThe repository is new. If you want a better name than " + repo + ", write `"
