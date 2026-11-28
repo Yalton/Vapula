@@ -17,6 +17,7 @@ _UNVERIFIED_MECHANISM_RE = re.compile(
     r"^\s*(?:[-*+]\s+)?(?:\*{1,2}|_{1,2})?\s*unverified\s+mechanism\s*(?:\*{1,2}|_{1,2})?\s*[:\-–—]",
     re.IGNORECASE,
 )
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
 def is_unverified_mechanism(note) -> bool:
@@ -112,6 +113,16 @@ def read_verdict(workspace, kind, final_message=None):
         except UnicodeEncodeError:
             return None, "final assistant message is not valid UTF-8 text"
         data, problem = plan._json(raw, LIMIT)
+        if problem:
+            for block in reversed(_FENCED_JSON_RE.findall(final_message)):
+                try:
+                    block_raw = block.encode("utf-8")
+                except UnicodeEncodeError:
+                    continue
+                block_data, block_problem = plan._json(block_raw, LIMIT)
+                if not block_problem and isinstance(block_data, dict):
+                    data, problem = block_data, ""
+                    break
         if problem:
             return None, f"final assistant message {problem}"
         return _validate(data, kind, "final assistant message")
