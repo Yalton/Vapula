@@ -618,6 +618,29 @@ class ModelsAndContactsTests(SettingsApiCase):
         self.assertEqual(self.call("GET", "/api/models?provider=antigravity"), expected)
         self.assertEqual(calls, ["antigravity"])
 
+    def test_custom_cli_provider_models_and_engine_options(self):
+        """vap-3nb1: owner-configured CLI providers expose dynamic engine_options and auto-detected models."""
+        _, current = self.call("GET", "/api/settings")
+        doc = current["settings"]
+        doc["fleet"]["cli_providers"] = [{
+            "id": "qwen", "label": "Qwen CLI", "command": "qwen -p {prompt} --model {model}",
+            "models_command": "qwen models", "default_model": "qwen3-coder-plus",
+        }]
+        doc["agents"][3]["engine"]["models"]["qwen"] = "qwen3-coder-plus"
+        status, saved = self.call("PUT", "/api/settings", {"settings": doc, "version": current["version"]})
+        self.assertEqual(status, 200, saved)
+
+        _, refreshed = self.call("GET", "/api/settings")
+        options = refreshed["engine_options"]
+        self.assertIn("cli/qwen", [e["value"] for e in options["engines"]])
+        self.assertIn("qwen", [p["id"] for p in options["frontier_providers"]])
+        self.assertEqual(options["default_models"]["qwen"], "qwen3-coder-plus")
+
+        with patch.object(models, "fetch_cli_models",
+                          return_value=[{"id": "qwen3-coder-plus", "name": "Qwen 3 Coder Plus"}]):
+            status, body = self.call("GET", "/api/models?provider=qwen")
+        self.assertEqual((status, body), (200, {"models": [{"id": "qwen3-coder-plus", "name": "Qwen 3 Coder Plus"}], "error": ""}))
+
     def test_contact_labels_use_cached_display_names_and_never_wait_for_the_network(self):
         calls = []
 

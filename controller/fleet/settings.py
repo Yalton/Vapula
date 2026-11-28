@@ -34,7 +34,10 @@ ENGINES = {("opencode", "local"): "model", ("opencode", "codex"): "model", ("cla
            ("antigravity", "antigravity"): "model", ("auto", "frontier"): "models"}
 AUTO_PROVIDERS = ("claude", "codex", "antigravity")
 AUTO_RUNTIMES = {"claude": "claude-code", "codex": "opencode", "antigravity": "antigravity"}
-RUNTIME_LABELS = {"opencode": "OpenCode", "claude-code": "Claude Code", "antigravity": "Antigravity", "auto": "Auto"}
+RUNTIME_LABELS = {"opencode": "OpenCode", "claude-code": "Claude Code", "antigravity": "Antigravity", "auto": "Auto", "cli": "CLI"}
+MAX_CLI_PROVIDERS = 16
+CLI_COMMAND_LIMIT = 400
+BUILTIN_PROVIDERS = frozenset(PROVIDERS)
 MODEL_LIMIT = 200
 NAME_LIMIT = 40
 ENDPOINT_LIMIT = 500
@@ -75,7 +78,7 @@ FLEET_KEYS = {"usage_threshold", "local_endpoint"}
 LEGACY_WORKER_LIMIT = "max_direct_workers"
 # Optional fleet keys: a settings file written before them stays valid.
 FLEET_OPTIONAL_KEYS = {LEGACY_WORKER_LIMIT, "trusted_labelers", "repo_trusted_labelers", "bot_grant_skip", "org_owners",
-                       "max_running_agents"}
+                       "max_running_agents", "cli_providers"}
 # fleet.max_running_agents: how many agent containers (scan workers, reviews, repairs, direct
 # tasks, evals) may run on the host at once. Each scan launches until that many run (vap-emhw.1).
 DEFAULT_MAX_RUNNING_AGENTS = 4
@@ -137,12 +140,13 @@ class Engine:
             return (label(provider, model) if label else None) or model
         if self.runtime == "auto":
             models = dict(self.models)
-            model = " / ".join(shown(name, models[name]) for name in AUTO_PROVIDERS if name in models)
+            order = [*AUTO_PROVIDERS, *(name for name in models if name not in AUTO_PROVIDERS)]
+            model = " / ".join(shown(name, models[name]) for name in order if name in models)
             if self.fallback_model:
                 model += f" / local {shown('local', self.fallback_model)}"
         else:
             model = shown(self.provider, self.model)
-        return f"{RUNTIME_LABELS[self.runtime]} · {self.provider} · {model}"
+        return f"{RUNTIME_LABELS.get(self.runtime, self.runtime)} · {self.provider} · {model}"
 
     def to_json(self):
         data = {"runtime": self.runtime, "provider": self.provider}
@@ -179,6 +183,27 @@ class Agent:
 
 
 @dataclass(frozen=True)
+class CliProvider:
+    """An owner-configured CLI-spawnable frontier provider (e.g. Qwen, Grok) (vap-3nb1)."""
+    id: str
+    label: str
+    command: str
+    models_command: str = ""
+    default_model: str = ""
+    auth_dir: str = ""
+
+    def to_json(self):
+        data = {"id": self.id, "label": self.label, "command": self.command}
+        if self.models_command:
+            data["models_command"] = self.models_command
+        if self.default_model:
+            data["default_model"] = self.default_model
+        if self.auth_dir:
+            data["auth_dir"] = self.auth_dir
+        return data
+
+
+@dataclass(frozen=True)
 class Fleet:
     usage_threshold: int
     local_endpoint: str
@@ -191,6 +216,11 @@ class Fleet:
     org_owners: tuple[tuple[str, str], ...] = ()
     # None when the file does not set it: DEFAULT_MAX_RUNNING_AGENTS applies and is not written back.
     max_running_agents: int | None = None
+    # Owner-configured CLI-spawnable frontier providers (vap-3nb1).
+    cli_providers: tuple[CliProvider, ...] = ()
+
+    def cli_provider(self, provider_id: str) -> CliProvider | None:
+        return next((p for p in self.cli_providers if p.id == provider_id), None)
 
     def running_agent_limit(self):
         """How many agent containers may run on the host at once."""
@@ -228,6 +258,8 @@ class Fleet:
             data["org_owners"] = dict(self.org_owners)
         if self.max_running_agents is not None:
             data["max_running_agents"] = self.max_running_agents
+        if self.cli_providers:
+            data["cli_providers"] = [p.to_json() for p in self.cli_providers]
         return data
 
 
@@ -325,24 +357,66 @@ def _int(value, low, high, field):
     return value
 
 
-def _engine(raw, field):
+def _cli_providers(value, field):
+    if not isinstance(value, list) or len(value) > MAX_CLI_PROVIDERS:
+        raise SettingsError(f"must be a list of at most {MAX_CLI_PROVIDERS} CLI providers", field)
+    seen, out = set(), []
+    for index, item in enumerate(value):
+        where = f"{field}.{index}"
+        _object(item, {"id", "label", "command"}, where, {"models_command", "default_model", "auth_dir"})
+        pid = item["id"]
+        if not isinstance(pid, str) or not ID.fullmatch(pid):
+            raise SettingsError("id must be a-z, 0-9 and -, starting with a letter, at most 32", f"{where}.id")
+        if pid in BUILTIN_PROVIDERS:
+            raise SettingsError(f"{pid!r} is a built-in provider", f"{where}.id")
+        if pid in seen:
+            raise SettingsError(f"duplicate CLI provider {pid!r}", f"{where}.id")
+        seen.add(pid)
+        label = _text(item["label"], f"{where}.label", NAME_LIMIT, "label")
+        command = _text(item["command"], f"{where}.command", CLI_COMMAND_LIMIT, "command")
+        models_cmd = item.get("models_command", "")
+        if models_cmd:
+            models_cmd = _text(models_cmd, f"{where}.models_command", CLI_COMMAND_LIMIT, "models command")
+        elif models_cmd != "":
+            raise SettingsError("models command must be a string", f"{where}.models_command")
+        default_model = item.get("default_model", "")
+        if default_model:
+            default_model = _text(default_model, f"{where}.default_model", MODEL_LIMIT, "default model")
+        elif default_model != "":
+            raise SettingsError("default model must be a string", f"{where}.default_model")
+        auth_dir = item.get("auth_dir", "")
+        if auth_dir:
+            auth_dir = _text(auth_dir, f"{where}.auth_dir", ENDPOINT_LIMIT, "auth directory")
+        elif auth_dir != "":
+            raise SettingsError("auth directory must be a string", f"{where}.auth_dir")
+        out.append(CliProvider(pid, label, command, models_cmd, default_model, auth_dir))
+    return tuple(out)
+
+
+def _engine(raw, field, custom_providers=()):
     if not isinstance(raw, dict):
         raise SettingsError("engine must be an object", field)
     runtime, provider = raw.get("runtime"), raw.get("provider")
-    kind = ENGINES.get((runtime, provider)) if isinstance(runtime, str) and isinstance(provider, str) else None
+    custom_ids = {p.id for p in custom_providers}
+    if isinstance(runtime, str) and isinstance(provider, str) and runtime == "cli" and provider in custom_ids:
+        kind = "model"
+    else:
+        kind = ENGINES.get((runtime, provider)) if isinstance(runtime, str) and isinstance(provider, str) else None
     if kind is None:
         raise SettingsError(f"unsupported engine {runtime!r} + {provider!r}", field)
     _object(raw, {"runtime", "provider", kind} | ({"fallback_model"} if kind == "models" and "fallback_model" in raw else set()), field)
     if kind == "model":
         return Engine(runtime, provider, _text(raw["model"], f"{field}.model", MODEL_LIMIT, "model"))
-    models = _object(raw["models"], {"claude", "codex"}, f"{field}.models", optional={"antigravity"})
+    optional_models = {"antigravity"} | custom_ids
+    models = _object(raw["models"], {"claude", "codex"}, f"{field}.models", optional=optional_models)
     fallback = raw.get("fallback_model", "")
     if fallback:
         fallback = _text(fallback, f"{field}.fallback_model", MODEL_LIMIT, "fallback model")
     elif fallback != "":
         raise SettingsError("fallback model must be a string", f"{field}.fallback_model")
+    order = [*AUTO_PROVIDERS, *(p.id for p in custom_providers)]
     resolved_models = []
-    for name in AUTO_PROVIDERS:
+    for name in order:
         if name in models:
             resolved_models.append((name, _text(models[name], f"{field}.models.{name}", MODEL_LIMIT, "model")))
     return Engine(runtime, provider, "", tuple(resolved_models), fallback)
@@ -426,7 +500,7 @@ def _legacy_worker_limit(fleet):
     return None
 
 
-def _agent(item, field, legacy_limit):
+def _agent(item, field, legacy_limit, custom_providers=()):
     _object(item, AGENT_KEYS, field, AGENT_OPTIONAL_KEYS)
     agent_id = item["id"]
     if not isinstance(agent_id, str) or not ID.fullmatch(agent_id):
@@ -438,7 +512,7 @@ def _agent(item, field, legacy_limit):
     avatar = item["avatar"]
     if not isinstance(avatar, str) or avatar and not AVATAR.fullmatch(avatar):
         raise SettingsError("avatar must be an uploaded picture's file name or empty", f"{field}.avatar")
-    engine = _engine(item["engine"], f"{field}.engine")
+    engine = _engine(item["engine"], f"{field}.engine", custom_providers)
     modes = item["modes"]
     if (not isinstance(modes, list) or not modes or any(mode not in MODES for mode in modes)
             or len(set(modes)) != len(modes)):
@@ -485,9 +559,10 @@ def validate(raw) -> Settings:
         raise SettingsError("at least one agent is required", "agents")
     fleet_raw = _object(raw["fleet"], FLEET_KEYS, "fleet", FLEET_OPTIONAL_KEYS)
     legacy_limit = _legacy_worker_limit(fleet_raw)
+    cli_providers = _cli_providers(fleet_raw.get("cli_providers", []), "fleet.cli_providers")
     agents, ids = [], set()
     for index, item in enumerate(items):
-        agent = _agent(item, f"agents.{index}", legacy_limit)
+        agent = _agent(item, f"agents.{index}", legacy_limit, cli_providers)
         if agent.id in ids:
             raise SettingsError(f"duplicate id {agent.id}", f"agents.{index}.id")
         ids.add(agent.id)
@@ -517,7 +592,8 @@ def validate(raw) -> Settings:
                    if "bot_grant_skip" in fleet_raw else None),
                   _org_owners(fleet_raw.get("org_owners", {}), "fleet.org_owners"),
                   (_int(fleet_raw["max_running_agents"], 1, MAX_RUNNING_AGENTS, "fleet.max_running_agents")
-                   if "max_running_agents" in fleet_raw else None))
+                   if "max_running_agents" in fleet_raw else None),
+                  cli_providers)
     # Archived agents stay valid team names so archiving never makes a save fail; use-time checks are elsewhere.
     team = _team(raw["team"], {agent.id: agent for agent in agents})
     return Settings(version, tuple(agents), fleet, team)
@@ -571,13 +647,29 @@ def default_models():
             "antigravity": os.environ.get("FLEET_AGY_MODEL") or DEFAULT_ANTIGRAVITY_MODEL}
 
 
-def ui_engine_options():
-    """The engine choices and model defaults enforced by this backend."""
-    return {"engines": [{"value": f"{runtime}/{provider}", "runtime": runtime,
-                         "provider": provider, "model_field": kind,
-                         "label": f"{RUNTIME_LABELS.get(runtime, runtime)} · {provider}"}
-                        for (runtime, provider), kind in ENGINES.items()],
-            "default_models": default_models()}
+def ui_engine_options(settings: Settings | None = None):
+    """The engine choices, frontier providers, and model defaults enforced by this backend."""
+    custom = settings.fleet.cli_providers if settings is not None else ()
+    engines = [{"value": f"{runtime}/{provider}", "runtime": runtime,
+                "provider": provider, "model_field": kind,
+                "label": f"{RUNTIME_LABELS.get(runtime, runtime)} · {provider}"}
+               for (runtime, provider), kind in ENGINES.items()]
+    models = default_models()
+    frontier_providers = [
+        {"id": "claude", "label": "Claude", "builtin": True, "required": True},
+        {"id": "codex", "label": "Codex", "builtin": True, "required": True},
+        {"id": "antigravity", "label": "Antigravity (Gemini)", "builtin": True, "required": False},
+    ]
+    for provider in custom:
+        engines.append({"value": f"cli/{provider.id}", "runtime": "cli",
+                        "provider": provider.id, "model_field": "model",
+                        "label": f"{provider.label} · {provider.id}"})
+        if provider.default_model:
+            models[provider.id] = provider.default_model
+        frontier_providers.append({"id": provider.id, "label": provider.label,
+                                   "builtin": False, "required": False,
+                                   "models_command": bool(provider.models_command)})
+    return {"engines": engines, "default_models": models, "frontier_providers": frontier_providers}
 
 
 def default_endpoint():

@@ -288,14 +288,24 @@ export type AgentMessageResult = { ok: true; messages: { id: number; to: string;
 
 /** The local engine: the llama.cpp server at fleet.local_endpoint. */
 export type LocalProvider = "local";
+export type CliProvider = {
+  id: string; label: string; command: string;
+  models_command?: string; default_model?: string; auth_dir?: string;
+};
+export type FrontierProviderOption = {
+  id: string; label: string; builtin: boolean; required: boolean; models_command?: boolean;
+};
 export type EngineSettings = {
   runtime: string; provider: string;
-  model?: string; models?: { claude: string; codex: string; antigravity?: string };
+  model?: string; models?: Record<string, string>;
   fallback_model?: string;
 };
 /** Choices and defaults come from fleet/settings.py in the owner-only settings reply. */
 export type EngineOption = { value: string; runtime: string; provider: string; model_field: "model" | "models"; label: string };
-export type EngineOptions = { engines: EngineOption[]; default_models: Record<string, string> };
+export type EngineOptions = {
+  engines: EngineOption[]; default_models: Record<string, string>;
+  frontier_providers?: FrontierProviderOption[];
+};
 export type AgentSettings = {
   id: string; name: string; handle: string; avatar: string; engine: EngineSettings; modes: string[]; archived: boolean;
   max_concurrent?: number;
@@ -314,6 +324,8 @@ export type FleetLimits = {
   bot_grant_skip?: string[];
   /** Organisation name to the login that counts as the owner of its repositories. */
   org_owners?: Record<string, string>;
+  /** Owner-configured CLI-spawnable frontier providers (vap-3nb1). */
+  cli_providers?: CliProvider[];
 };
 /** The settings document; its version rides inside and is also sent at the top level of a save. */
 export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits; team: Team | null };
@@ -465,7 +477,7 @@ export const api = {
       settings: reply.settings, warnings: (reply.warnings ?? []).map((w) => w.message) })),
   // The server answers 204 with no body; call() reads that as {}.
   deleteAgent: (id: string) => call<Record<string, never>>(`/api/agents/${id}`, { method: "DELETE" }),
-  models: (provider: LocalProvider | "claude" | "codex" | "antigravity" = "local") => call<ModelsReply>(`/api/models?provider=${provider}`),
+  models: (provider: string = "local") => call<ModelsReply>(`/api/models?provider=${encodeURIComponent(provider)}`),
   uploadAvatar: (id: string, image: string) =>
     call<AvatarReply>(`/api/agents/${id}/avatar`, { method: "POST", body: JSON.stringify({ image }) }),
   dismissThread: (id: string) =>

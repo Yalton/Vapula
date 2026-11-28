@@ -2586,7 +2586,7 @@ class App(job_api.JobApiRoutes):
     def _settings(self, payload=None, query=None):
         current = fleet_settings.current(self.settings_path)
         return self._json(200, {"settings": current.to_json(), "version": current.version, "limits": LIMITS,
-                                "engine_options": fleet_settings.ui_engine_options()})
+                                "engine_options": fleet_settings.ui_engine_options(current)})
 
     def _conflict(self, version):
         return self._json(409, {"error": CONFLICT, "version": version})
@@ -2734,22 +2734,29 @@ class App(job_api.JobApiRoutes):
                      "X-Content-Type-Options": "nosniff"}, png
 
     def _models(self, payload=None, query=None):
-        """The models for ?provider=local (the default), claude, codex or antigravity.
+        """The models for ?provider=local (the default), claude, codex, antigravity, or a configured CLI provider.
 
         Always {"models": [{"id", "name"}], "error": str}.
         """
         values = (query or {}).get("provider") or ["local"]
-        if len(values) != 1 or values[0] not in (*fleet_settings.LOCAL_PROVIDERS, "claude", "codex", "antigravity"):
+        if len(values) != 1:
             return self._json(400, {"error": "provider must be local, claude, codex or antigravity",
                                     "field": "provider"})
-        if values[0] == "claude":
+        provider = values[0]
+        if provider == "claude":
             return self._json(200, self.frontier_models.claude())
-        if values[0] == "codex":
+        if provider == "codex":
             return self._json(200, self.frontier_models.codex())
-        if values[0] == "antigravity":
+        if provider == "antigravity":
             return self._json(200, self.frontier_models.antigravity())
         fleet = fleet_settings.current(self.settings_path).fleet
-        return self._json(200, self.model_list.get(fleet.endpoint(values[0])))
+        if provider in fleet_settings.LOCAL_PROVIDERS:
+            return self._json(200, self.model_list.get(fleet.endpoint(provider)))
+        custom = fleet.cli_provider(provider)
+        if custom is not None:
+            return self._json(200, self.frontier_models.custom(custom.id, custom.models_command))
+        return self._json(400, {"error": "provider must be local, claude, codex or antigravity",
+                                "field": "provider"})
 
     def _direct_task(self, contact_id, payload, *, scope=None):
         """(repo, instruction) for a valid new direct task, else an error response.
