@@ -2698,18 +2698,20 @@ class App(job_api.JobApiRoutes):
                      "X-Content-Type-Options": "nosniff"}, png
 
     def _models(self, payload=None, query=None):
-        """The models for ?provider=local (the default), claude or codex.
+        """The models for ?provider=local (the default), claude, codex or antigravity.
 
         Always {"models": [{"id", "name"}], "error": str}.
         """
         values = (query or {}).get("provider") or ["local"]
-        if len(values) != 1 or values[0] not in (*fleet_settings.LOCAL_PROVIDERS, "claude", "codex"):
-            return self._json(400, {"error": "provider must be local, claude or codex",
+        if len(values) != 1 or values[0] not in (*fleet_settings.LOCAL_PROVIDERS, "claude", "codex", "antigravity"):
+            return self._json(400, {"error": "provider must be local, claude, codex or antigravity",
                                     "field": "provider"})
         if values[0] == "claude":
             return self._json(200, self.frontier_models.claude())
         if values[0] == "codex":
             return self._json(200, self.frontier_models.codex())
+        if values[0] == "antigravity":
+            return self._json(200, self.frontier_models.antigravity())
         fleet = fleet_settings.current(self.settings_path).fleet
         return self._json(200, self.model_list.get(fleet.endpoint(values[0])))
 

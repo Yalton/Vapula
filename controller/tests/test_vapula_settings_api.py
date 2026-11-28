@@ -552,7 +552,7 @@ class ModelsAndContactsTests(SettingsApiCase):
                       "provider=local&provider=codex"):
             with self.subTest(query=query):
                 self.assertEqual(self.call("GET", f"/api/models?{query}"),
-                                 (400, {"error": "provider must be local, claude or codex", "field": "provider"}))
+                                 (400, {"error": "provider must be local, claude, codex or antigravity", "field": "provider"}))
         self.assertEqual(self.fetches, [])
 
     def test_claude_models_come_from_the_broker_with_aliases_first_and_are_cached(self):
@@ -603,6 +603,20 @@ class ModelsAndContactsTests(SettingsApiCase):
         self.assertEqual(self.call("GET", "/api/models?provider=codex"), expected)
         self.assertEqual(self.call("GET", "/api/models?provider=codex"), expected)
         self.assertEqual(calls, ["codex"])
+
+    def test_antigravity_models_are_listed_and_cached(self):
+        calls = []
+
+        def fetch(provider):
+            calls.append(provider)
+            return [{"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+                    {"id": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"}]
+        self.app.frontier_models = models.FrontierModels(fetch=fetch)
+        expected = (200, {"models": [{"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+                                     {"id": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"}], "error": ""})
+        self.assertEqual(self.call("GET", "/api/models?provider=antigravity"), expected)
+        self.assertEqual(self.call("GET", "/api/models?provider=antigravity"), expected)
+        self.assertEqual(calls, ["antigravity"])
 
     def test_contact_labels_use_cached_display_names_and_never_wait_for_the_network(self):
         calls = []

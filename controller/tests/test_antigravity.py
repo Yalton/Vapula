@@ -344,6 +344,39 @@ class WorkerHomeTests(unittest.TestCase):
         self.assertFalse((self.copies / "fleet-direct-000000000000000b").exists())
         self.assertEqual(antigravity.sweep_homes(self.root / "none", lambda names: {}), {})
 
+    def test_parse_models_reads_tab_separated_lines_and_deduplicates(self):
+        out = (
+            "Fetching available models...\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-neon-high\tDuplicate Ignored\n"
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+            "\n"
+        )
+        self.assertEqual(antigravity.parse_models(out), [
+            {"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+            {"id": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"},
+        ])
+        with self.assertRaises(subscription.PollError):
+            antigravity.parse_models("Fetching available models...\n")
+
+    def test_list_models_runs_agy_models_and_handles_auth_and_errors(self):
+        seen = []
+
+        def fake_run(argv, env, cwd, timeout):
+            seen.append(argv)
+            return 0, "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n", ""
+
+        found = antigravity.list_models(self.home, run=fake_run, binary="agy")
+        self.assertEqual(seen, [["agy", "models"]])
+        self.assertEqual(found, [{"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}])
+
+        with self.assertRaises(antigravity.NotConfigured):
+            antigravity.list_models(self.root / "unsigned", run=fake_run)
+        with self.assertRaises(subscription.CredentialMissing):
+            antigravity.list_models(self.home, run=lambda *a: (1, "", "Please sign in again"))
+        with self.assertRaises(subscription.PollError):
+            antigravity.list_models(self.home, run=lambda *a: (1, "", "boom"))
+
 
 if __name__ == "__main__":
     unittest.main()
