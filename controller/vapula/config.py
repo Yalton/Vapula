@@ -18,6 +18,15 @@ TIERS = {"local", "frontier"}
 PROVIDERS = {"claude", "codex"}
 MODES = {"tickets", "direct"}
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# External Git provider repository id: host/owner/name (vap-x0f5; host has at least one dot).
+EXTERNAL_REPO = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
+    r"/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+)
+COORD_REPO_GLOB = re.compile(
+    r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_*?.-]+|"
+    r"[A-Za-z0-9_*?.-]+(?:\.[A-Za-z0-9_*?.-]+)+/[A-Za-z0-9_*?.-]+/[A-Za-z0-9_*?.-]+)$"
+)
 ORG = re.compile(r"^[A-Za-z0-9_.-]+$")
 SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32}
 CLIENT_NAME = re.compile(r"^[a-z0-9-]{1,40}$")
@@ -518,9 +527,9 @@ def _coordination(raw) -> CoordinationConfig:
         if not isinstance(digest, str) or not SHA256_HEX.fullmatch(digest):
             raise ConfigError(f"coordination principal {pid}: token_sha256 required")
         if not isinstance(repos, list) or not repos or any(
-                not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_*?.-]+", repo)
+                not isinstance(repo, str) or not COORD_REPO_GLOB.fullmatch(repo)
                 for repo in repos):
-            raise ConfigError(f"coordination principal {pid}: repos must be owner/name globs")
+            raise ConfigError(f"coordination principal {pid}: repos must be owner/name or host/owner/name globs")
         if not isinstance(scopes, list) or not scopes or any(not isinstance(s, str) or s not in COORD_SCOPES for s in scopes):
             raise ConfigError(f"coordination principal {pid}: invalid scopes")
         if len(set(scopes)) != len(scopes):
