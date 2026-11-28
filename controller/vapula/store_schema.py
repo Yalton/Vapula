@@ -299,6 +299,16 @@ CREATE TABLE IF NOT EXISTS orchestrator_budget_events (
   created_at REAL NOT NULL,
   UNIQUE (day, kind, work_id, attempt));
 CREATE INDEX IF NOT EXISTS orchestrator_budget_events_day ON orchestrator_budget_events (day);
+-- Per-project rolling 7-day and daily frontier usage burn attribution (vap-fqnz).
+CREATE TABLE IF NOT EXISTS project_usage_burns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  burned_pct REAL NOT NULL,
+  day TEXT NOT NULL,
+  recorded_at REAL NOT NULL,
+  source TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS project_usage_burns_proj ON project_usage_burns (project_id, recorded_at);
 CREATE TABLE IF NOT EXISTS orchestrator_session_usage (
   session_id TEXT PRIMARY KEY,
   reason TEXT NOT NULL DEFAULT '',
@@ -367,6 +377,7 @@ MIGRATIONS = {
                  "effort_json": "TEXT NOT NULL DEFAULT '{}'", "repo_target_json": "TEXT NOT NULL DEFAULT '{}'",
                  "evidence_json": "TEXT NOT NULL DEFAULT '{}'", "next_action": "TEXT NOT NULL DEFAULT ''",
                  "accepted_at": "TEXT NOT NULL DEFAULT ''", "acceptance_note": "TEXT NOT NULL DEFAULT ''",
+                 "weekly_budget_pct": "REAL", "daily_pace_pct": "REAL",
                  "client_ref": "TEXT NOT NULL DEFAULT ''"},
     "project_epics": {"wrote_pin": "TEXT"},
     # Expiry and dismissal of owner questions (vap-lb7i).

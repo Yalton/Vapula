@@ -183,6 +183,9 @@ export function Projects({ contacts, onOpenThread, onAuthLost }:
               + "It still stops at the vendor's limit.")) return;
             api.setProjectUsageGate(row.id, value).then((reply) => replace(reply.project)).catch(fail);
           }}
+          onBudget={(row, body) => {
+            api.setProjectUsageBudget(row.id, body).then((reply) => replace(reply.project)).catch(fail);
+          }}
           agents={contacts.filter((c) => !c.archived)}
           onRelease={(row) => {
             const written = Object.keys(row.plan_beads ?? {}).length;
@@ -262,10 +265,11 @@ const GATE_LABEL: Record<ProjectUsageGate, string> = {
   inherit: "Agent's own setting", on: "Allow past the usage gate", off: "Hold at the usage gate",
 };
 
-function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGate, onRelease, onHandOff, closedEpics }: {
+function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGate, onBudget, onRelease, onHandOff, closedEpics }: {
   projects: Project[]; shown: string | null; onShow: (id: string | null) => void; agentName: (id: string | null) => string;
   closedEpics: Set<string>;
   agents: Contact[]; onRetry: (p: Project) => void; onGate: (p: Project, value: ProjectUsageGate) => void;
+  onBudget: (p: Project, body: { weekly_budget_pct?: number | null; daily_pace_pct?: number | null }) => void;
   onRelease: (p: Project) => void; onHandOff: (p: Project, agent: string) => void;
 }) {
   if (projects.length === 0) return null;
@@ -294,6 +298,33 @@ function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGa
             className="rounded-lg border border-white/10 bg-black/20 px-2 py-1 text-xs text-slate-100">
             {(Object.keys(GATE_LABEL) as ProjectUsageGate[]).map((v) => <option key={v} value={v}>{GATE_LABEL[v]}</option>)}
           </select></label>
+        <label className="flex items-center gap-1.5 text-xs text-slate-400">Weekly cap (%)
+          <input type="number" min={1} max={100} step={1} placeholder="∞" aria-label={`Weekly usage cap for ${p.id}`}
+            defaultValue={p.weekly_budget_pct ?? ""} key={`${p.id}-wk-${p.weekly_budget_pct ?? ""}`}
+            onBlur={(e) => {
+              const raw = e.target.value.trim();
+              const next = raw === "" ? null : Number(raw);
+              if (next !== (p.weekly_budget_pct ?? null)) onBudget(p, { weekly_budget_pct: next });
+            }}
+            className="w-16 rounded-lg border border-white/10 bg-black/20 px-2 py-1 text-xs text-slate-100" /></label>
+        <label className="flex items-center gap-1.5 text-xs text-slate-400">Daily pace (%)
+          <input type="number" min={0.5} max={100} step={0.5} placeholder="∞" aria-label={`Daily usage pace for ${p.id}`}
+            defaultValue={p.daily_pace_pct ?? ""} key={`${p.id}-day-${p.daily_pace_pct ?? ""}`}
+            onBlur={(e) => {
+              const raw = e.target.value.trim();
+              const next = raw === "" ? null : Number(raw);
+              if (next !== (p.daily_pace_pct ?? null)) onBudget(p, { daily_pace_pct: next });
+            }}
+            className="w-16 rounded-lg border border-white/10 bg-black/20 px-2 py-1 text-xs text-slate-100" /></label>
+        {p.usage_budget && (p.usage_budget.weekly_budget_pct !== null || p.usage_budget.daily_pace_pct !== null) &&
+          <span data-testid="project-budget-status"
+            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${p.usage_budget.paused ? "bg-amber-400/20 text-amber-200" : "bg-white/8 text-slate-300"}`}
+            title={p.usage_budget.reason || undefined}>
+            {p.usage_budget.paused ? "Budget paused: " : ""}
+            {p.usage_budget.weekly_budget_pct !== null ? `${p.usage_budget.weekly_used_pct.toFixed(1)}% / ${p.usage_budget.weekly_budget_pct}% wk` : ""}
+            {p.usage_budget.weekly_budget_pct !== null && p.usage_budget.daily_pace_pct !== null ? " · " : ""}
+            {p.usage_budget.daily_pace_pct !== null ? `${p.usage_budget.daily_used_pct.toFixed(1)}% / ${p.usage_budget.daily_pace_pct}% day` : ""}
+          </span>}
         <span className="flex-1" />
         {!planning && <label className="flex items-center gap-2 text-xs text-slate-400">Hand off to
           <select aria-label={`Hand off ${p.id}`} value="" onChange={(e) => e.target.value && onHandOff(p, e.target.value)}
