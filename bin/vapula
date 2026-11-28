@@ -2249,6 +2249,8 @@ def _attend(args, router, runner, request, snapshot, size, top, outputs, limit, 
         return 0
     if response.status != 200 or args.detach:
         raise RunError(EX_RUNNER, f"runner {_show(runner.name)} refused the run: {_refusal(response)}")
+    if getattr(args, "verbose", False) or (client_setting("VAPULA_RUN_VERBOSE") or "").lower() in ("1", "true", "yes"):
+        _note(f"run {runner.run_id} on {_show(runner.name)}")
     try:
         final = follow(runner, response)
     except RunError as error:
@@ -2362,6 +2364,8 @@ def main(argv=None):
     running.add_argument("--cancel", metavar="ID", help="cancel a detached run on its runner")
     running.add_argument("--dry-run", action="store_true",
                          help="print the host Vapula would choose now, the image and the snapshot size; run nothing")
+    running.add_argument("-v", "--verbose", action="store_true",
+                         help="print the run ID and chosen host on stderr when the run starts (or set VAPULA_RUN_VERBOSE=1)")
     running.error = _run_usage
     if argv[:1] == ["run"]:
         parser.error = _run_usage       # an option run does not have is reported by the outer parser

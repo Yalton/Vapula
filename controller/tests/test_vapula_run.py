@@ -949,6 +949,20 @@ class RunTests(ClientCase):
         self.assertEqual(runner.requests[0]["run"], {"command": ["prog", "--flag", "-x", "a b"], "cpus": 4})
         self.assertEqual(runner.router.of("stop"), [])      # a run that ended is not stopped
 
+    def test_verbose_prints_run_id_and_host_on_stderr_without_touching_stdout(self):
+        runner = self.fake()
+        runner.script[("POST", "")] = stream(frame(b"O", b"ok\n"), exited(0))
+        done = self.run_cli("--requires", "python", "-v", "--", "true")
+        self.assertEqual((done.returncode, done.stdout), (0, b"ok\n"), done.stderr)
+        run_id = runner.requests[-1]["run_id"]
+        self.assertEqual(done.stderr, f"vapula run: run {run_id} on testbox\n".encode())
+
+        done = self.run_cli("--requires", "python", "--", "true",
+                            env=self.environment(VAPULA_RUN_VERBOSE="1"))
+        self.assertEqual((done.returncode, done.stdout), (0, b"ok\n"), done.stderr)
+        run_id = runner.requests[-1]["run_id"]
+        self.assertEqual(done.stderr, f"vapula run: run {run_id} on testbox\n".encode())
+
     def test_output_reaches_the_caller_while_the_run_goes_on(self):
         runner = self.fake()
         seen, waited = threading.Event(), []
