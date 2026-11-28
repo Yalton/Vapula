@@ -394,6 +394,38 @@ class ServerTests(unittest.TestCase):
         self.assertIn("Postgres or SQLite?", listed["t-old"]["why"])
         self.assertEqual(self.call("GET", "/api/inbox", auth=False)[0], 401)
 
+    def test_inbox_stalled_threads_can_be_dismissed_and_auto_expire(self):
+        """vap-btmj: owner can dismiss stalled inbox items, re-stalling resurfaces them, and old stalled items expire."""
+        stalled = self.store.create_direct("local", "o/r", "broken job")
+        self.store.set_state(stalled, "stalled", "CI failed on pull request #3")
+        old_stalled = self.store.create_direct("local", "o/r", "ancient failure")
+        self.store.set_state(old_stalled, "stalled", "no CI checks reported")
+        old_needs = self.store.create_direct("local", "o/r", "old question")
+        self.store.set_state(old_needs, "needs-you", "Which option?")
+        # Backdate old_stalled and old_needs by 10 days (past the 7-day stalled TTL).
+        ancient = "2020-01-01T00:00:00+00:00"
+        with self.store._connect() as db:
+            db.execute("UPDATE threads SET updated_at = ? WHERE id IN (?, ?)", (ancient, old_stalled, old_needs))
+
+        status, body = self.json("GET", "/api/inbox")
+        self.assertEqual(status, 200)
+        ids = {item["thread"]["id"] for item in body["items"]}
+        self.assertIn(stalled, ids)
+        self.assertIn(old_needs, ids)
+        self.assertNotIn(old_stalled, ids)  # expired past 7-day stalled TTL
+
+        # Dismissing removes the stalled thread from Inbox; unknown id returns 404.
+        self.assertEqual(self.json("POST", "/api/threads/no-such-thread/dismiss")[0], 404)
+        self.assertEqual(self.json("POST", f"/api/threads/{stalled}/dismiss"), (200, {"ok": True, "id": stalled}))
+        ids = {item["thread"]["id"] for item in self.json("GET", "/api/inbox")[1]["items"]}
+        self.assertNotIn(stalled, ids)
+
+        # If the thread runs again and stalls anew, it reappears in Inbox.
+        self.store.set_state(stalled, "running")
+        self.store.set_state(stalled, "stalled", "failed again")
+        ids = {item["thread"]["id"] for item in self.json("GET", "/api/inbox")[1]["items"]}
+        self.assertIn(stalled, ids)
+
     def test_ticket_threads_are_readonly(self):
         self.store.upsert_ticket("t-w", contact_tier="local", repo="o/r", title="T", issue=1,
                                  container="fleet-worker-w", started_at="s", stopped_at=None)

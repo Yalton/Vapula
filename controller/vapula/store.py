@@ -44,7 +44,8 @@ ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", 
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
                  "stop_message_id", "completion_summary", "review_pull", "reviewed_shas_json", "merged_at",
-                 "resume_at", "usage_pauses", "released_branch", "contact", "goal_outcome"}
+                 "resume_at", "usage_pauses", "released_branch", "contact", "goal_outcome", "inbox_dismissed_at"}
+STALLED_INBOX_TTL_SECONDS = 7 * 86400  # Stalled failure notices auto-expire from Inbox after 7 days (vap-btmj).
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
                 "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed", "last_failure"}
@@ -1547,10 +1548,29 @@ class Store(ApprovalsMixin):
         return self._rows("SELECT id, title, issue, contact, tier, state FROM threads WHERE kind = 'ticket' AND repo = ?"
                           " ORDER BY created_at DESC, version DESC", (repo,))
 
-    def waiting_on_owner(self):
-        """Chats that need the owner or stalled, and team jobs that need the owner, newest change first (vap-7al4)."""
-        return self._rows("SELECT * FROM threads WHERE (kind = 'direct' AND state IN ('needs-you', 'stalled'))"
-                          " OR (kind = 'team' AND state = 'needs-you') ORDER BY updated_at DESC, version DESC")
+    def waiting_on_owner(self, *, now_ts=None, stalled_ttl=STALLED_INBOX_TTL_SECONDS):
+        """Chats that need the owner or recently stalled, and team jobs that need the owner,
+        newest change first (vap-7al4, vap-btmj). Dismissed threads and stalled threads older
+        than *stalled_ttl* seconds are excluded."""
+        cutoff = datetime.fromtimestamp(
+            (time.time() if now_ts is None else now_ts) - stalled_ttl, tz=timezone.utc
+        ).isoformat(timespec="seconds")
+        return self._rows(
+            "SELECT * FROM threads WHERE inbox_dismissed_at = '' AND ("
+            "(kind = 'direct' AND state = 'needs-you')"
+            " OR (kind = 'direct' AND state = 'stalled' AND updated_at >= ?)"
+            " OR (kind = 'team' AND state = 'needs-you')"
+            ") ORDER BY updated_at DESC, version DESC",
+            (cutoff,),
+        )
+
+    def dismiss_inbox(self, thread_id: str) -> bool:
+        """Mark *thread_id* dismissed from the Inbox (vap-btmj). Returns False if not found."""
+        with closing(self._connect()) as db, db:
+            v = self._bump(db)
+            cur = db.execute("UPDATE threads SET inbox_dismissed_at = ?, version = ? WHERE id = ?",
+                             (now(), v, thread_id))
+            return cur.rowcount > 0
 
     def bead_ticket_threads(self, limit=500):
         """The newest scanner runs of repo beads (ticket threads with no issue), newest change first."""
@@ -1631,6 +1651,8 @@ class Store(ApprovalsMixin):
                 raise KeyError(thread_id)
             if before["state"] == "usage-wait" and state != "usage-wait":
                 fields.setdefault("resume_at", "")  # leaving usage-wait drops its reset time
+            if state in ("needs-you", "stalled") and before["state"] != state:
+                fields.setdefault("inbox_dismissed_at", "")  # a new stall or question reappears in Inbox
             sets = ", ".join(f"{k} = ?" for k in fields)
             v = self._bump(db)
             db.execute(f"UPDATE threads SET state = ?, reason = ?, held = ?, updated_at = ?, version = ?"

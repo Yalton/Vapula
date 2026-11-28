@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { X } from "lucide-react";
 import { api, Approvals as ApprovalsData, inboxCount, InboxItem, isAnswered, isAuthLost, Thread } from "./api";
 import { relativeTime, when } from "./time";
 
@@ -58,15 +59,37 @@ export function Inbox({ selected, onSelect, selectedRepo, onSelectRepo, onCount,
       {items?.map((item) => {
         const t = item.thread;
         const active = selected?.id === t.id;
-        return <button key={t.id} data-testid="inbox-item" onClick={() => onSelect(t)} aria-current={active ? "page" : undefined}
-          className={`mb-1 block w-full rounded-2xl px-3 py-3 text-left transition ${active ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
-          <span className="flex items-baseline justify-between gap-2">
-            <span className="truncate text-sm font-semibold text-slate-100">{t.title || t.instruction || t.id}</span>
-            <span className="shrink-0 text-[11px] text-slate-500">{relativeTime(when(item.updated_at))}</span>
-          </span>
-          <span className="block truncate text-xs text-slate-400">{KIND[t.kind]}{t.repo ? ` · ${t.repo}` : ""}{t.kind !== "ticket" ? ` · ${t.state}` : ""}</span>
-          {item.why && <span className="mt-1 line-clamp-2 block text-xs text-amber-200/90">{item.why}</span>}
-        </button>;
+        const canDismiss = t.kind !== "ticket";
+        const dismiss = (e: React.MouseEvent) => {
+          e.stopPropagation();
+          api.dismissThread(t.id).then(() => {
+            setItems((prev) => {
+              const next = (prev ?? []).filter((entry) => entry.thread.id !== t.id);
+              onCount?.(inboxCount({ items: next, approvals }));
+              return next;
+            });
+            if (selected?.id === t.id) onSelect(null);
+          }).catch((err) => {
+            if (isAuthLost(err)) onAuthLost(); else setError(`Could not dismiss: ${err.message}`);
+          });
+        };
+        return <div key={t.id} data-testid="inbox-item"
+          className={`group relative mb-1 rounded-2xl transition ${active ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
+          <button onClick={() => onSelect(t)} aria-current={active ? "page" : undefined}
+            className={`block w-full rounded-2xl px-3 py-3 text-left ${canDismiss ? "pr-9" : ""}`}>
+            <span className="flex items-baseline justify-between gap-2">
+              <span className="truncate text-sm font-semibold text-slate-100">{t.title || t.instruction || t.id}</span>
+              <span className="shrink-0 text-[11px] text-slate-500">{relativeTime(when(item.updated_at))}</span>
+            </span>
+            <span className="block truncate text-xs text-slate-400">{KIND[t.kind]}{t.repo ? ` · ${t.repo}` : ""}{t.kind !== "ticket" ? ` · ${t.state}` : ""}</span>
+            {item.why && <span className="mt-1 line-clamp-2 block text-xs text-amber-200/90">{item.why}</span>}
+          </button>
+          {canDismiss && <button type="button" onClick={dismiss} aria-label={`Dismiss ${t.title || t.instruction || t.id}`}
+            title="Dismiss from inbox" data-testid="inbox-dismiss"
+            className="absolute right-2 top-2.5 rounded-lg p-1 text-slate-500 opacity-70 transition hover:bg-white/10 hover:text-slate-100 group-hover:opacity-100">
+            <X className="h-3.5 w-3.5" />
+          </button>}
+        </div>;
       })}
     </div>
   </section>;

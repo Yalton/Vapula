@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS threads (
   goal_json TEXT NOT NULL DEFAULT '', goal_outcome TEXT NOT NULL DEFAULT '',
   ticket_bead TEXT NOT NULL DEFAULT '', ticket_attempt TEXT NOT NULL DEFAULT '',
   ticket_outcome TEXT NOT NULL DEFAULT '', ticket_tokens INTEGER,
+  inbox_dismissed_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS team_specs (
   thread_id TEXT PRIMARY KEY, docs_json TEXT NOT NULL,
@@ -408,6 +409,8 @@ MIGRATIONS = {
                 "reviewed_shas_json": "TEXT NOT NULL DEFAULT '{}'", "merged_at": "TEXT NOT NULL DEFAULT ''",
                 # usage-wait: when (UTC ISO) to re-check usage and resume; '' = unknown, check now.
                 "resume_at": "TEXT NOT NULL DEFAULT ''",
+                # Owner dismissed this stalled/needs-you thread from the Inbox (vap-btmj).
+                "inbox_dismissed_at": "TEXT NOT NULL DEFAULT ''",
                 # Consecutive usage-limit pauses while usage read as available; the third stalls the thread.
                 "usage_pauses": "INTEGER NOT NULL DEFAULT 0",
                 # A direct job's "allowed past the usage gate": 'inherit' its agent's setting, 'on' or 'off'.
