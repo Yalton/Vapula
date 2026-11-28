@@ -2118,6 +2118,17 @@ def run(args):
                             said.note("hourly run limit reached after busy refusals; waiting to ask again")
                             time.sleep(pause)
                             continue
+                        if error.status == 429 and error.limit == "concurrent" and wait > 0:
+                            # Wait through the client's concurrent-run cap up to --wait (vap-onpi).
+                            step = LIMIT_PAUSE if given_up else min(EARLY_PAUSE, span)
+                            pause = min(step, max(0.0, deadline - time.monotonic()))
+                            if pause < 0.05:
+                                raise
+                            if not given_up:
+                                said.note(f"at concurrent run limit after {time.monotonic() - began:.0f} "
+                                          f"of {wait:g} seconds; waiting to ask again")
+                            time.sleep(pause)
+                            continue
                         tries += 1
                         if not given_up or error.status != 429 or tries > MAX_LIMIT_TRIES \
                                 or deadline - time.monotonic() <= LIMIT_PAUSE:
