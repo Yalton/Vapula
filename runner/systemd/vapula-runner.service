@@ -17,6 +17,10 @@ ExecStart=@PYTHON@ -u -m vapula_runner --config %h/.config/vapula-runner/config.
 Restart=on-failure
 RestartSec=5
 # A stop cancels every run and waits for its container and directory to go.
+# KillMode=process sends SIGTERM only to the Python runner, never directly to
+# child `docker start --attach` processes (which otherwise detach and exit 0
+# before the runner cancels the run, masking a killed run as exit=0: vap-k4ax).
+KillMode=process
 TimeoutStopSec=120
 
 [Install]

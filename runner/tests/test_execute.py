@@ -80,6 +80,9 @@ elif args[0] == "start":
     sys.stdout.write("out\n"); sys.stdout.flush()
     sys.stderr.write("err\n"); sys.stderr.flush()
     status = 137
+    if mode == "detach:0":
+        # Simulates `docker start --attach` exiting 0 while the container stays alive (vap-k4ax).
+        sys.exit(0)
     if mode.startswith("exit:"):
         time.sleep(float(os.environ.get("FAKE_DOCKER_SECONDS", "0")))     # how long the command takes
         status = int(mode[5:])
@@ -806,3 +809,32 @@ def test_outputs_pack_argv_mounts_warm_directories_readonly(tmp_path):
     assert "-i" in argv
     assert f"type=bind,src={ws},dst=/workspace,readonly" in argv
     assert "type=volume,src=vrun-warm-0123456789abcdef0123456789abcdef,dst=/workspace/obj,volume-subpath=p0,volume-nocopy,readonly" in argv
+
+
+def test_attach_detaching_with_exit_zero_while_container_runs_raises_runner_error(fake, monkeypatch):
+    """vap-k4ax: if `docker start --attach` exits 0 while the container is still running, never report exit=0."""
+    monkeypatch.setenv("FAKE_DOCKER_MODE", "detach:0")
+    spec = fake.spec()
+    with pytest.raises(ex.RunnerError, match="still running"):
+        list(ex.execute(spec, docker=fake.docker))
+    assert not (fake.state / f"container-{ex.container_name(spec.run_id)}").exists()
+
+
+def test_cancel_racing_with_attach_eof_never_reports_exit_zero(fake, monkeypatch):
+    """vap-k4ax: cancel() set as attach closes with status 0 must still report CANCELLED, not EXITED 0."""
+    monkeypatch.setenv("FAKE_DOCKER_MODE", "exit:0")
+    monkeypatch.setenv("FAKE_DOCKER_SECONDS", "0.05")
+    spec = fake.spec()
+    with ex.Run(spec, docker=fake.docker) as run:
+        for chunk in run.output():
+            if b"out" in chunk:
+                # Simulate cancel firing right as the stream hits EOF.
+                run._cancel.set()
+        assert run.outcome == ex.CANCELLED
+        assert run.exit_status == ex.CANCELLED_STATUS
+
+
+def test_systemd_unit_uses_kill_mode_process():
+    """vap-k4ax: systemd must signal only the Python runner, not child `docker start --attach` processes."""
+    unit = (Path(__file__).resolve().parents[1] / "systemd" / "vapula-runner.service").read_text()
+    assert "KillMode=process" in unit

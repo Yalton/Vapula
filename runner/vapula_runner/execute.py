@@ -932,9 +932,12 @@ class Run:
 
     def _stream(self, name: str) -> Iterator[bytes]:
         # `start --attach` attaches before it starts, so no output is missed,
-        # and exits with the container's status.
+        # and exits with the container's status. Run it in its own session so a
+        # SIGTERM/SIGINT sent to the runner's process group does not hit the
+        # attach client directly and make it detach with exit 0 (vap-k4ax).
         process = subprocess.Popen([*self._docker, "start", "--attach", name], stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
         self._process = process
         stream = process.stdout.fileno()
         deadline = time.monotonic() + self.spec.timeout
@@ -966,6 +969,18 @@ class Run:
         if process.poll() is None and stopped is not None:
             process.kill()
         status = process.wait()
+        if stopped is None and self._cancel.is_set():
+            # cancel() raced with the attach stream closing (e.g. during runner
+            # shutdown): never report a cancelled run as exited 0.
+            stopped = CANCELLED
+            self._kill()
+        elif stopped is None and status == 0:
+            # Guard against `docker start --attach` detaching with exit 0 while
+            # the container is still running (--rm deletes it once exited).
+            listed = self._call(["ps", "-q", "--filter", f"name=^{name}$"], _CONTROL_TIMEOUT)
+            if listed.returncode == 0 and listed.stdout.strip():
+                self._kill()
+                raise RunnerError(f"docker attach exited 0 while container {name} was still running")
         self.outcome = stopped or EXITED
         self.exit_status = {TIMED_OUT: TIMEOUT_STATUS, CANCELLED: CANCELLED_STATUS}.get(stopped, status)
 
