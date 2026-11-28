@@ -310,6 +310,7 @@ class App(job_api.JobApiRoutes):
             ("GET", r"/api/maintenance/repos/preview", self._maintenance_preview),
             ("POST", r"/api/maintenance/repos", self._maintenance_enroll),
             ("DELETE", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", self._maintenance_unenroll),
+            ("POST", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/remove", self._maintenance_remove),
             ("GET", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues", self._maintenance_issues),
             ("GET", r"/api/projects/repo", self._project_repo),
             ("GET", r"/api/projects", self._projects),
@@ -319,6 +320,7 @@ class App(job_api.JobApiRoutes):
             ("POST", r"/api/projects/pending/(approve|dismiss)", self._pending_bead),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/messages", self._project_message),
             ("GET", r"/api/projects/(p-[0-9a-f]{12})", self._project),
+            ("DELETE", r"/api/projects/(p-[0-9a-f]{12})", self._delete_project),
             ("PUT", r"/api/projects/(p-[0-9a-f]{12})/meta", self._update_project_meta),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/meta", self._update_project_meta),
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/accept", self._accept_project),
@@ -1448,6 +1450,13 @@ class App(job_api.JobApiRoutes):
         return self._json(200, {"repo": repo, "pr_number": pull["number"],
                                 "pr_url": pull.get("html_url", "")})
 
+    def _maintenance_remove(self, owner, name, payload=None, query=None):
+        """Remove a repository entry from the Maintained repos list (vap-tg5h)."""
+        repo = f"{owner}/{name}"
+        if not maintenance_view.remove(repo):
+            return self._json(404, {"error": "repository is not in the maintained list"})
+        return self._json(200, {"ok": True, "repo": repo})
+
     def _threads(self, contact_id, payload=None, query=None):
         contact = self.cfg.contact(contact_id)
         if contact is None:
@@ -2165,6 +2174,19 @@ class App(job_api.JobApiRoutes):
             except (KeyError, ValueError) as exc:
                 print(f"vapula: project {project_id}: planning chat not stopped ({exc})", file=sys.stderr)
         return self._json(200, {"project": self._project_reply(row)})
+
+    def _delete_project(self, project_id, payload=None, query=None):
+        """Delete a single-agent project record (vap-tg5h)."""
+        before = self.store.project(project_id)
+        if before is None:
+            return self._json(404, {"error": "no such project"})
+        if before["state"] == "planning" and before["planning_thread"]:
+            try:
+                self.engine.stop(before["planning_thread"])
+            except (KeyError, ValueError):
+                pass
+        self.store.delete_project(project_id)
+        return 204, {}, b""
 
     def _hand_off_project(self, project_id, payload=None, query=None):
         """Hand an active project to another agent: its epics are pinned to that agent.

@@ -195,3 +195,9 @@ def activated(repo):
         row["suppressed"] = False
         row.pop("unenroll_pr_number", None)
         row.pop("unenroll_pr_url", None)
+
+
+def remove(repo):
+    """Remove *repo* from the maintained-repos list (vap-tg5h). Returns True if it existed."""
+    with _edit() as rows:
+        return rows.pop(repo, None) is not None

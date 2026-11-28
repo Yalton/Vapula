@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { FolderKanban, Plus, RefreshCw, Users } from "lucide-react";
+import { FolderKanban, Plus, RefreshCw, Trash2, Users, X } from "lucide-react";
 import { api, ApiError, Breakdown, Contact, isAuthLost, PendingBead, Project, ProjectBead, ProjectEpic, ProjectEpicPin, ProjectPin, ProjectRepo,
   ProjectRunState, ProjectStartReply, ProjectUsageGate, Thread } from "./api";
 import { agentIdentity } from "./AgentIdentity";
@@ -175,9 +175,21 @@ export function Projects({ contacts, onOpenThread, onAuthLost, mode = "epics", o
           <FolderKanban className="mb-4 text-violet-300" size={28} aria-hidden="true" />
           Open a repository to see its epics, the agent working them, and the beads waiting on you.
         </div>}
-        {recent.map((repo) => <button key={repo} type="button" onClick={() => setSelected(repo)}
-          aria-current={selected === repo ? "page" : undefined}
-          className={`mb-1 w-full truncate rounded-xl px-3 py-3 text-left text-sm font-semibold text-slate-100 ${selected === repo ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>{repo}</button>)}
+        {recent.map((repo) => <div key={repo}
+          className={`group relative mb-1 rounded-xl ${selected === repo ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
+          <button type="button" onClick={() => setSelected(repo)} aria-current={selected === repo ? "page" : undefined}
+            className="w-full truncate rounded-xl px-3 py-3 pr-9 text-left text-sm font-semibold text-slate-100">{repo}</button>
+          <button type="button" aria-label={`Remove ${repo}`} title="Remove from list"
+            onClick={(e) => {
+              e.stopPropagation();
+              const next = recent.filter((r) => r !== repo);
+              setRecent(next); saveRecent(next);
+              if (selected === repo) setSelected(next[0] ?? "");
+            }}
+            className="absolute right-2 top-2.5 rounded-lg p-1 text-slate-500 opacity-70 transition hover:bg-white/10 hover:text-slate-100 group-hover:opacity-100">
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>)}
       </div>
     </section>
     <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-6 py-6" aria-label="Project">
@@ -251,6 +263,13 @@ export function Projects({ contacts, onOpenThread, onAuthLost, mode = "epics", o
               + `beads move to ${agentName(agent)}; a bead already running finishes on ${agentName(row.agent)}.`
               + (pinned ? ` The ${pinned} bead${pinned === 1 ? "" : "s"} you gave to an agent of your own choosing stay${pinned === 1 ? "s" : ""} there.` : ""))) return;
             api.handOffProject(row.id, agent).then((reply) => replace(reply.project)).catch(fail);
+          }}
+          onDelete={(row) => {
+            if (!window.confirm(`Delete project ${row.epics.join(", ") || row.id}? This removes the project record from Vapula (beads and git branches stay intact).`)) return;
+            api.deleteProject(row.id).then(() => {
+              setList((rows) => rows.filter((r) => r.id !== row.id));
+              if (shown === row.id) setShown(null);
+            }).catch(fail);
           }} />
         {data.view.beads.some((b) => b.state === "held") && <BeadList title="Handed back to you" testId="held"
           beads={data.view.beads.filter((b) => b.state === "held"
@@ -302,12 +321,12 @@ const GATE_LABEL: Record<ProjectUsageGate, string> = {
   inherit: "Agent's own setting", on: "Allow past the usage gate", off: "Hold at the usage gate",
 };
 
-function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGate, onBudget, onRelease, onHandOff, closedEpics }: {
+function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGate, onBudget, onRelease, onHandOff, onDelete, closedEpics }: {
   projects: Project[]; shown: string | null; onShow: (id: string | null) => void; agentName: (id: string | null) => string;
   closedEpics: Set<string>;
   agents: Contact[]; onRetry: (p: Project) => void; onGate: (p: Project, value: ProjectUsageGate) => void;
   onBudget: (p: Project, body: { weekly_budget_pct?: number | null; daily_pace_pct?: number | null }) => void;
-  onRelease: (p: Project) => void; onHandOff: (p: Project, agent: string) => void;
+  onRelease: (p: Project) => void; onHandOff: (p: Project, agent: string) => void; onDelete: (p: Project) => void;
 }) {
   if (projects.length === 0) return null;
   return <section className="mb-6 space-y-2" aria-label="Projects in this repository">
@@ -328,6 +347,9 @@ function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGa
         <span className="flex-1" />
         <button type="button" onClick={() => onShow(shown === p.id ? null : p.id)} className="text-xs text-violet-200 hover:underline">
           {shown === p.id ? (planning ? "Hide the plan" : "Show all epics") : (planning ? "Open the plan" : "Show only this project")}</button>
+        <button type="button" onClick={() => onDelete(p)} aria-label={`Delete project ${p.id}`} title="Delete project"
+          className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-rose-200 hover:underline">
+          <Trash2 size={12} aria-hidden="true" />Delete</button>
       </div>
       {!cancelled && <div className="mt-2 flex flex-wrap items-center gap-3">
         <label className="flex items-center gap-2 text-xs text-slate-400">Usage gate

@@ -1355,6 +1355,14 @@ class Store(ApprovalsMixin):
             )
             return cur.rowcount > 0
 
+    def delete_project(self, project_id: str) -> bool:
+        """Delete a single-agent project record and its epic/usage rows (vap-tg5h)."""
+        with closing(self._connect()) as db, db:
+            db.execute("DELETE FROM project_epics WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM project_usage_burns WHERE project_id = ?", (project_id,))
+            cur = db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            return cur.rowcount > 0
+
     def record_project_usage_burn(self, project_id: str, provider: str, burned_pct: float, *,
                                   day: str, at: float | None = None, source: str = "") -> None:
         """Record a positive frontier weekly-window burn delta attributed to *project_id* (vap-fqnz)."""

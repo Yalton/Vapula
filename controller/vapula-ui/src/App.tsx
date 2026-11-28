@@ -115,7 +115,7 @@ export function App() {
   if (authed === false) return <Login onDone={() => setAuthed(null)} />;
   if (authed === null) return <div className="flex min-h-screen items-center justify-center bg-(--app-bg) text-slate-400" role="status">Opening Vapula…</div>;
   const focusedTeam = page === "main" && thread?.kind === "team";
-  return <div className={`messenger-shell grid h-dvh min-h-[36rem] text-slate-100 ${focusedTeam
+  return <div className={`messenger-shell grid h-dvh min-h-[36rem] overflow-hidden text-slate-100 ${focusedTeam
     ? "grid-cols-[minmax(0,1fr)]" : "grid-cols-[14rem_22rem_minmax(0,1fr)] max-lg:grid-cols-[5.5rem_20rem_minmax(0,1fr)] max-sm:grid-cols-[4.5rem_minmax(0,1fr)]"}`}>
     {!focusedTeam && <Contacts contacts={contacts} selected={page === "settings" || pane !== "agents" ? null : contact}
       onSelect={(c) => { setContact(c); setThread(null); setPane("agents"); go("main"); }} onSettings={() => go("settings")}
@@ -144,7 +144,7 @@ export function App() {
       <Threads key={contact.id} contact={contact} selected={thread} onSelect={setThread}
         refreshKey={listVersion} onAuthLost={() => setAuthed(false)} />
     </div>)}
-    {thread ? <div className={focusedTeam ? "min-w-0" : "min-w-0 max-sm:col-start-2"}>
+    {thread ? <div className={focusedTeam ? "min-h-0 min-w-0 overflow-hidden" : "min-h-0 min-w-0 overflow-hidden max-sm:col-start-2"}>
       <ThreadView key={thread.id} threadId={thread.id} contacts={contacts}
         contact={thread.kind === "team" ? null : pane === "inbox" ? contacts.find((c) => c.id === thread.contact) ?? null : contact}
         onBack={() => { setThread(null); if (thread.kind === "team") { setProjectMode("team"); setPane("projects"); } }}

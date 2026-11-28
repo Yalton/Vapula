@@ -413,6 +413,7 @@ export const api = {
       { method: "PUT", body: JSON.stringify(body) }),
   releaseProject: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/release`,
     { method: "POST", body: "{}" }),
+  deleteProject: (id: string) => call<Record<string, never>>(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
   handOffProject: (id: string, agent: string) => call<{ project: Project }>(
     `/api/projects/${encodeURIComponent(id)}/handoff`, { method: "POST", body: JSON.stringify({ agent }) }),
   /** Give one open, unclaimed bead under the project's epics to *agent*; null puts it back on its epic's agent. */
@@ -431,6 +432,8 @@ export const api = {
       { method: "POST", body: JSON.stringify({ repo, settings }) }),
   unenrollMaintenance: (repo: string) => call<{ repo: string; pr_number: number; pr_url: string }>(
     `/api/maintenance/repos/${repo.split("/").map(encodeURIComponent).join("/")}`, { method: "DELETE" }),
+  removeMaintenanceRepo: (repo: string) => call<{ ok: boolean; repo: string }>(
+    `/api/maintenance/repos/${repo.split("/").map(encodeURIComponent).join("/")}/remove`, { method: "POST", body: "{}" }),
   // The first-seen time, unlike the last-seen one, does not move when the alert repeats.
   dismissAlert: (alert: Pick<Alert, "text" | "first">) =>
     call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ text: alert.text, time: alert.first }) }),
