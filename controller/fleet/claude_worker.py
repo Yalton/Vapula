@@ -164,13 +164,15 @@ def ensure_state_dir(path: Path) -> Path:
 def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str, *,
                 state: Path | None = None, resume: bool = False, read_only: bool = False,
                 writable: tuple[str, ...] = (), model: str | None = None,
-                team_token: str | None = None, agent_id: str | None = None) -> tuple[list[str], dict[str, str]]:
+                team_token: str | None = None, agent_id: str | None = None,
+                compute_env: dict[str, str] | None = None) -> tuple[list[str], dict[str, str]]:
     """The docker argv and the environment values it forwards (`isolation.env_args`).
 
     *model* is the agent's model from the settings; MODEL (the env default) otherwise.
     *team_token* is a team worker's /team-mcp token: it adds the team entry,
     which travels in FLEET_MCP_CONFIG like every MCP entry and reaches claude
     as a file (MCP_WRITE), never on the docker or claude argv.
+    *compute_env* carries VAPULA_URL and VAPULA_TOKEN for `vapula run` (writing workers only).
     """
     team = team_server(team_token)
     command = RESUME_COMMAND if resume else COMMAND
@@ -184,6 +186,8 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
         **isolation.catalog_env(),
     }
+    if compute_env and not read_only:
+        env.update(compute_env)
     servers = () if read_only else MCP
     remote = remote_mcp.servers(agent_id, harness="claude") if not read_only else {}
     if servers or team or remote:
@@ -204,7 +208,8 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
 def start(workspace: str | Path, prompt: str, *, name: str, token: str,
           state: Path | None = None, resume: str | None = None, read_only: bool = False,
           writable: tuple[str, ...] = (), model: str | None = None,
-          team_token: str | None = None, agent_id: str | None = None) -> isolation.Worker:
+          team_token: str | None = None, agent_id: str | None = None,
+          compute_env: dict[str, str] | None = None) -> isolation.Worker:
     """Start Claude Code on *prompt*; return once its container is running.
 
     *state* keeps Claude Code's session files in a controller-owned directory,
@@ -220,7 +225,7 @@ def start(workspace: str | Path, prompt: str, *, name: str, token: str,
     try:
         args, values = launch_args(name, checkout, prompt, token, session, state=state, resume=bool(resume),
                                    read_only=read_only, writable=writable, model=model,
-                                   team_token=team_token, agent_id=agent_id)
+                                   team_token=team_token, agent_id=agent_id, compute_env=compute_env)
         isolation._run(args, env=values, timeout=60)
     except subprocess.CalledProcessError as exc:
         # Keep docker's reason (exit 125 is otherwise undiagnosable) without the

@@ -268,6 +268,7 @@ async def start_opencode_worker(
     handoff_socket_dir: str | Path | None = None,
     handoff_token: str | None = None,
     handoff_plugin: str | Path | None = None,
+    compute_env: dict[str, str] | None = None,
 ) -> OpenCodeDockerWorker:
     """Start a loopback-published, authenticated OpenCode server in one worker."""
     checkout = Path(workspace).resolve()
@@ -299,6 +300,8 @@ async def start_opencode_worker(
     values = {**isolation.WORKER_PYTHON_ENV,
               "OPENCODE_SERVER_PASSWORD": password, "OPENCODE_CONFIG_CONTENT": config_content,
               **isolation.catalog_env()}
+    if compute_env and not strict:
+        values.update(compute_env)
     if strict:
         values.update({"VAPULA_HANDOFF_SOCKET": "/run/vapula/handoff.sock",
                        "VAPULA_HANDOFF_TOKEN": handoff_token,

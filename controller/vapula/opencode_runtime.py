@@ -99,21 +99,23 @@ class OpenCodeRuntime:
         )
 
     def launch(self, workspace: str, name: str, *, model=None, base_url=None, team_token=None,
-               agent_id=None) -> RuntimeWorker:
+               agent_id=None, compute_env=None) -> RuntimeWorker:
         """Return only after health and session creation; prompt submission is separate.
 
         *model* and *base_url* are the agent's settings; this runtime's defaults otherwise.
         *team_token* is a team worker's /team-mcp token for its configuration.
+        *compute_env* carries VAPULA_URL and VAPULA_TOKEN for `vapula run`.
         """
         # The 45 s health budget, then a failed launch's bounded container removal.
-        return self._call(self._launch(workspace, name, model, base_url, team_token, agent_id),
+        return self._call(self._launch(workspace, name, model, base_url, team_token, agent_id, compute_env),
                           timeout=45 + REMOVE_LIMIT + 15)
 
     async def _launch(self, workspace: str, name: str, model=None, base_url=None, team_token=None,
-                      agent_id=None) -> RuntimeWorker:
+                      agent_id=None, compute_env=None) -> RuntimeWorker:
+        extra = {"compute_env": compute_env} if compute_env else {}
         worker = await start_opencode_worker(
             workspace, self._config(model, base_url, team_token, agent_id), image=self.image, network=self.network, name=name,
-            health_timeout=45,
+            health_timeout=45, **extra,
         )
         client = worker.client()
         try:

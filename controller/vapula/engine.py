@@ -28,7 +28,7 @@ from pathlib import Path
 from fleet import (bead_work, broker_client, evidence, isolation, try_it, launch, merge, project, recovery,
                    server_beads, usage, view_registry)
 from fleet import settings as fleet_settings
-from vapula import (agents, approvals, capacity, goals, naming, plan, publication_review, review, tidy, track_record,
+from vapula import (agents, approvals, capacity, compute, goals, naming, plan, publication_review, review, tidy, track_record,
                     worker_events, workflow_lifecycle)
 from vapula.config import Contact
 from vapula.gitea import GiteaError, WORKER_EVIDENCE_PENDING, RISK_PENDING
@@ -527,6 +527,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         # container -> broker token of a live Claude Code attempt, for its resumed
         # turns. Memory only: after a restart queued messages become a follow-up task.
         self._grants = {}
+        # Per-worker compute tokens for `vapula run` over the port-8801 worker listener.
+        self.worker_compute_tokens = compute.WorkerComputeTokens()
         # background_verify: run project verification off the engine thread (the service does).
         self.verifications = Verifications(background_verify, wake=self._wake)
         from vapula.team_engine import TeamRunner  # imports this module
@@ -965,7 +967,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 prompt = direct_prompt(repo=repo, instruction=thread["instruction"], follow_ups=follow_ups,
                                        verify_command=settings["verify_command"], new_repo=created,
                                        existing_work=self._existing_work(thread),
-                                       previous_failure=previous_failure, workspace=workdir)
+                                       previous_failure=previous_failure, workspace=workdir,
+                                       compute_enabled=self.cfg.compute.enabled)
                 if self.store.coordination_help_reservation(thread["id"]):
                     prompt = (f"You are assisting another agent in {repo}. Read the repository and answer "
                               "the request with concrete evidence. Do not edit files, commit, push, or open "
@@ -978,7 +981,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                                               for b in beads if b["state"] == NEEDS_OWNER],
                                      verify_command=settings["verify_command"], new_repo=created,
                                      follow_ups=follow_ups, previous_failure=previous_failure,
-                                     workspace=workdir)
+                                     workspace=workdir, compute_enabled=self.cfg.compute.enabled)
             if not is_help:
                 prompt += screenshot_instruction(attempt_id)
                 prompt += try_it.instruction(try_it.start_command(settings))
@@ -1412,6 +1415,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             print(f"vapula: could not save transcript for {container}: {self._clean(exc)}", file=sys.stderr)
 
     def _stop_attempt(self, attempt):
+        self.worker_compute_tokens.revoke(attempt["container"])
         if attempt["runtime"] == "opencode" and self.opencode_runtime is not None:
             self.opencode_runtime.stop(attempt)
         else:
@@ -1429,6 +1433,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return
         name = attempt["container"]
         if name:
+            self.worker_compute_tokens.revoke(name)
             # A failed launch can be marked finished while its container survives.
             # Inspect each such name directly; running_containers hides Docker errors.
             if not attempt["finished_at"]:
@@ -1951,17 +1956,28 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         if resolved is None:
             raise launch.MissingAgentEngine(f"no agent engine for {provider}; no worker runs on a model "
                                             "without an agent")
+        compute_token = None
+        compute_env = None
+        if self.cfg.compute.enabled and not read_only:
+            compute_token = self.worker_compute_tokens.issue(name)
+            compute_env = {"VAPULA_URL": compute.worker_compute_url(), "VAPULA_TOKEN": compute_token}
         if use_opencode:
             models = {"model": resolved.model, "base_url": resolved.endpoint}
             if agent_id:
                 models["agent_id"] = agent_id
             if team_token:  # passed only when set, so other launches call the runtime as before
                 models["team_token"] = team_token
-            worker = self.opencode_runtime.launch(str(workdir), name, **models)
-            self.store.update_attempt(attempt_id, endpoint=worker.endpoint,
-                                      key=worker.key, conversation=worker.conversation, stage="launched")
-            self.opencode_runtime.start_turn(self.store.attempt(attempt_id), prompt)
-            self._record_prompt(attempt_id, prompt, prompt_at, worker.key, team_token)
+            if compute_env:
+                models["compute_env"] = compute_env
+            try:
+                worker = self.opencode_runtime.launch(str(workdir), name, **models)
+                self.store.update_attempt(attempt_id, endpoint=worker.endpoint,
+                                          key=worker.key, conversation=worker.conversation, stage="launched")
+                self.opencode_runtime.start_turn(self.store.attempt(attempt_id), prompt)
+            except BaseException:
+                self.worker_compute_tokens.revoke(name)
+                raise
+            self._record_prompt(attempt_id, prompt, prompt_at, worker.key, team_token, compute_token)
             return worker
         options = {"read_only": True, "writable": tuple(writable)} if read_only else {}
         if resumable:
@@ -1979,13 +1995,19 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             options["agent_id"] = agent_id
         if team_token:
             options["team_token"] = team_token
-        worker, token = launch.start(str(workdir), prompt, provider, settings=settings, name=name,
-                                     on_worker=lambda n: self.store.update_attempt(attempt_id, container=n),
-                                     **options)
+        if compute_env:
+            options["compute_env"] = compute_env
+        try:
+            worker, token = launch.start(str(workdir), prompt, provider, settings=settings, name=name,
+                                         on_worker=lambda n: self.store.update_attempt(attempt_id, container=n),
+                                         **options)
+        except BaseException:
+            self.worker_compute_tokens.revoke(name)
+            raise
         # The grant is kept only to resume a session; a one-turn worker's is revoked on its stop.
         if resumable and worker.runtime == isolation.CLAUDE_CODE and token:
             self._grants[worker.container] = token
-        self._record_prompt(attempt_id, prompt, prompt_at, worker.key, token, team_token)
+        self._record_prompt(attempt_id, prompt, prompt_at, worker.key, token, team_token, compute_token)
         return worker
 
     def _record_prompt(self, attempt_id, prompt, at, *secrets):
@@ -2009,6 +2031,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         """Stop a worker whose launch raised and finish its attempt; returns why, for the thread."""
         cleanup = ""
         self.store.set_team_token(attempt_id, "")  # before the stop, which may fail
+        self.worker_compute_tokens.revoke(name)
         try:
             if use_opencode:
                 self._stop_attempt(self.store.attempt(attempt_id))
@@ -2399,6 +2422,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             self._save_worker_transcript(attempt["container"], work=f"{thread['repo']} {thread['id']}", attempt=attempt)
             isolation.stop_worker(attempt["container"])  # the grant stays: same worker, next turn
             extra = {"model": attempt["model"]} if attempt["model"] else {}
+            if self.cfg.compute.enabled:
+                compute_token = self.worker_compute_tokens.issue(attempt["container"])
+                extra["compute_env"] = {"VAPULA_URL": compute.worker_compute_url(), "VAPULA_TOKEN": compute_token}
             claude_worker.start(attempt["workspace"], text, name=attempt["container"], token=token,
                                 state=state, resume=attempt["conversation"], **extra)
         except Exception as exc:  # noqa: BLE001 - publish the finished turn instead
@@ -2442,6 +2468,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             extra = {"model": attempt["model"]} if attempt["model"] else {}
             if attempt["agent"]:  # the agent's remote MCP servers, as its first turn had
                 extra["agent_id"] = attempt["agent"]
+            if self.cfg.compute.enabled:
+                compute_token = self.worker_compute_tokens.issue(attempt["container"])
+                extra["compute_env"] = {"VAPULA_URL": compute.worker_compute_url(), "VAPULA_TOKEN": compute_token}
             antigravity_worker.start(attempt["workspace"], text, name=attempt["container"], state=state,
                                      resume=conversation, **extra)
         except Exception as exc:  # noqa: BLE001 - publish the finished turn instead

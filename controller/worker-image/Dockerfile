@@ -147,6 +147,8 @@ RUN groupadd --gid 10001 worker \
 # start passes OPENCODE_CONFIG_CONTENT (fleet/opencode_config.py) with the
 # install's FLEET_OPENCODE_BASE_URL or the agent's endpoint, which overrides it.
 COPY opencode.json /etc/fleet/opencode.json
+COPY vapula /usr/local/bin/vapula
+RUN chmod 0755 /usr/local/bin/vapula
 ENV OPENCODE_CONFIG=/etc/fleet/opencode.json \
     AGY_CLI_DISABLE_AUTO_UPDATE=1 \
     CARGO_HOME=/workspace/.fleet-cache/cargo \

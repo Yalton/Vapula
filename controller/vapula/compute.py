@@ -26,11 +26,14 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
+import hmac
 import http.client
 import io
 import ipaddress
 import json
 import math
+import os
 import re
 import secrets
 import socket
@@ -1511,3 +1514,124 @@ class ComputeRoutes:
 
     def _compute_result(self, runner, run_id, payload=None, query=None):
         return self._json(200, self.compute_router.result(runner, run_id, payload))
+
+
+class WorkerComputeTokens:
+    """In-memory per-worker bearer tokens granting only may_run_compute (vap-oq6f.14).
+
+    Workers are firewalled off port 8800 and reach only the worker listener (8801).
+    Each writing worker gets a fresh random token revoked when its container stops;
+    the synthetic ApiClient cannot submit fleet jobs, manage hosts, or request
+    exclusive labels."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._by_worker: dict[str, str] = {}            # worker_name -> token_sha256
+        self._by_digest: dict[str, ApiClient] = {}      # token_sha256 -> ApiClient
+
+    def issue(self, worker_name: str) -> str:
+        raw = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(raw.encode()).hexdigest()
+        client = ApiClient(
+            name=f"worker-{worker_name}"[:40],
+            token_sha256=digest,
+            contacts=(),
+            repos=(),
+            may_run_compute=True,
+            may_submit_jobs=False,
+            may_manage_compute=False,
+            may_require_exclusive=False,
+        )
+        with self._lock:
+            old = self._by_worker.pop(worker_name, None)
+            if old:
+                self._by_digest.pop(old, None)
+            self._by_worker[worker_name] = digest
+            self._by_digest[digest] = client
+        return raw
+
+    def revoke(self, worker_name: str) -> None:
+        if not worker_name:
+            return
+        with self._lock:
+            digest = self._by_worker.pop(worker_name, None)
+            if digest:
+                self._by_digest.pop(digest, None)
+
+    def authenticate(self, headers: dict) -> ApiClient | None:
+        auth = ""
+        for k, v in (headers or {}).items():
+            if k.lower() == "authorization":
+                auth = v
+                break
+        scheme, _, token = auth.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            return None
+        digest = hashlib.sha256(token.strip().encode()).hexdigest()
+        with self._lock:
+            found = None
+            for stored, client in self._by_digest.items():
+                if hmac.compare_digest(digest, stored):
+                    found = client
+            return found
+
+
+def worker_compute_url() -> str:
+    """Base URL of the worker-facing compute listener (port 8801), without trailing slash."""
+    team_url = os.environ.get("FLEET_TEAM_MCP_URL", "")
+    if team_url.startswith(("http://", "https://")):
+        parts = urlsplit(team_url)
+        if parts.netloc:
+            return f"{parts.scheme}://{parts.netloc}"
+    host = os.environ.get("FLEET_TEAM_MCP_HOST", "172.17.0.1")
+    port = os.environ.get("FLEET_TEAM_MCP_PORT", "8801")
+    return f"http://{host}:{port}"
+
+
+class WorkerComputeRoute:
+    """Worker-listener route for /api/v1/compute/* (vap-oq6f.14).
+
+    Exposes only compute client endpoints (runs, pool) on port 8801, authenticated
+    strictly via WorkerComputeTokens. Runner and host-management routes are never
+    exposed to workers."""
+
+    def __init__(self, app, tokens: WorkerComputeTokens):
+        self.app = app
+        self.tokens = tokens
+        run = rf"({RUN_ID})"
+        self._table = [
+            ("POST", re.compile(PREFIX + r"/runs$"), lambda c, payload, query, conn: app._compute_create(c, payload=payload, query=query, connected=conn)),
+            ("GET", re.compile(PREFIX + r"/runs$"), lambda c, payload, query, conn: app._compute_list(c, payload=payload, query=query)),
+            ("GET", re.compile(PREFIX + rf"/runs/{run}$"), lambda c, rid, payload, query, conn: app._compute_get(c, rid, payload=payload, query=query)),
+            ("POST", re.compile(PREFIX + rf"/runs/{run}/stop$"), lambda c, rid, payload, query, conn: app._compute_stop(c, rid, payload=payload, query=query)),
+            ("POST", re.compile(PREFIX + rf"/runs/{run}/ticket$"), lambda c, rid, payload, query, conn: app._compute_ticket(c, rid, payload=payload, query=query)),
+            ("GET", re.compile(PREFIX + r"/pool$"), lambda c, payload, query, conn: app._compute_pool(c, payload=payload, query=query)),
+        ]
+
+    def __call__(self, method, path, headers, body, connected):
+        if not self.app.cfg.compute.enabled:
+            return self.app._json(404, {"error": "not found"})
+        caller = self.tokens.authenticate(headers)
+        if caller is None:
+            return self.app._json(401, {"error": "invalid or missing worker compute token"})
+        from urllib.parse import parse_qs, urlsplit
+        parts = urlsplit(path)
+        query = parse_qs(parts.query)
+        payload = None
+        if body:
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return self.app._json(400, {"error": "body must be valid JSON"})
+        for verb, pattern, handler in self._table:
+            if verb == method:
+                match = pattern.fullmatch(parts.path)
+                if match:
+                    self.app.compute_router.sweep()
+                    try:
+                        return handler(caller, *match.groups(), payload, query, connected)
+                    except BadInput as exc:
+                        return self.app._json(400, {"error": exc.message, "field": exc.field})
+                    except Refused as exc:
+                        return self.app._json(exc.status, {"error": exc.message, **exc.more}, exc.headers)
+        return self.app._json(404, {"error": "not found"})

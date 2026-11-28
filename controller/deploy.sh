@@ -551,6 +551,7 @@ EYESOL8_REPO="$FLEET_EYESOL8_REPO"
 EYESOL8_REV="${FLEET_EYESOL8_REV:-9db5748cb9d56835d672479ccec81d8f3a227f64}"
 stage="$(mktemp -d)"
 cp -R "$SRC/worker-image" "$stage/"
+cp "$SRC/../bin/vapula" "$stage/worker-image/vapula"
 if ! git clone --quiet --bare "$EYESOL8_REPO" "$stage/eyesol8.git" \
   || ! git -C "$stage/eyesol8.git" archive --prefix=worker-image/eyesol8/ "$EYESOL8_REV" | tar -C "$stage" -xf -; then
   echo "could not fetch Eyesol8 ${EYESOL8_REV} from ${EYESOL8_REPO}; the worker image needs it" >&2

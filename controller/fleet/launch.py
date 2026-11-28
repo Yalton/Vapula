@@ -61,10 +61,20 @@ def launched_model(tier, engine):
 ProviderBusy = antigravity.Busy
 
 
+def _redact_error(exc: BaseException, *secrets: str | None) -> None:
+    text = str(exc)
+    leaked = [secret for secret in secrets if secret and secret in text]
+    if leaked:
+        for secret in leaked:
+            text = text.replace(secret, "[redacted]")
+        raise RuntimeError(text) from None
+
+
 def _start_antigravity(workdir, prompt, *, name, models, limits, on_worker, on_launch):
     """An agy worker: no broker grant, since the worker holds its own Antigravity sign-in.
 
-    *models* carries the model and, when set, agent_id and team_token (its MCP servers)."""
+    *models* carries the model and, when set, agent_id, team_token (its MCP servers)
+    and compute_env (VAPULA_URL/VAPULA_TOKEN for `vapula run`)."""
     from fleet import antigravity_worker
     # A quick look first, so a full cap records no container; antigravity_worker.start
     # claims the slot for certain, under the cap lock.
@@ -74,19 +84,20 @@ def _start_antigravity(workdir, prompt, *, name, models, limits, on_worker, on_l
         on_worker(name)
     if on_launch:
         on_launch()
-    extra = {key: models[key] for key in ("agent_id", "team_token", "state")
+    extra = {key: models[key] for key in ("agent_id", "team_token", "state", "compute_env")
              if models.get(key) is not None}
     team_token = extra.get("team_token")
+    compute_token = (extra.get("compute_env") or {}).get("VAPULA_TOKEN")
     try:
         return antigravity_worker.start(workdir, prompt, name=name, model=models["model"], **extra, **limits), ""
     except BaseException as exc:
-        if team_token and team_token in str(exc):
-            raise RuntimeError(str(exc).replace(team_token, "[redacted]")) from None
+        _redact_error(exc, team_token, compute_token)
         raise
 
 
 def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=None,
-          claude_state=None, read_only=False, writable=(), engine=None, team_token=None, agent_id=None):
+          claude_state=None, read_only=False, writable=(), engine=None, team_token=None, agent_id=None,
+          compute_env=None):
     """Launch one isolated worker; return it with its broker token ("" for local).
 
     Local (any non-subscription tier) and codex workers serve OpenCode
@@ -113,6 +124,9 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
 
     *team_token*: a team worker's bearer token for /team-mcp, passed to its
     configuration builder; never logged, and redacted from a failed launch's error.
+
+    *compute_env*: optional dict with VAPULA_URL and VAPULA_TOKEN for `vapula run`
+    (writing workers only); VAPULA_TOKEN is redacted from a failed launch's error.
     """
     if tier == "frontier":
         raise RuntimeError("tier:frontier must be resolved to a provider before launch")
@@ -125,6 +139,9 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
         models["agent_id"] = agent_id
     if team_token:
         models["team_token"] = team_token
+    if compute_env and not read_only:
+        models["compute_env"] = compute_env
+    compute_token = (compute_env or {}).get("VAPULA_TOKEN") if not read_only else None
     if tier == "antigravity":
         return _start_antigravity(workdir, prompt, name=name, models={**models, "state": claude_state},
                                   limits=limits,
@@ -139,8 +156,7 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
         try:
             return opencode_worker.start(workdir, prompt, name=name, **models, **limits), ""
         except BaseException as exc:
-            if team_token and team_token in str(exc):
-                raise RuntimeError(str(exc).replace(team_token, "[redacted]")) from None
+            _redact_error(exc, team_token, compute_token)
             raise
     token = broker_client.register(name, tier, settings["broker_budget"],
                                    settings["broker_deadline_seconds"])
@@ -161,12 +177,7 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
         except (broker_client.BrokerUnavailable, RuntimeError):
             pass
         # A failed `docker run` renders its argv, which carries the token.
-        text = str(exc)
-        leaked = [secret for secret in (token, team_token) if secret and secret in text]
-        if leaked:
-            for secret in leaked:
-                text = text.replace(secret, "[redacted]")
-            raise RuntimeError(text) from None
+        _redact_error(exc, token, team_token, compute_token)
         raise
     return worker, token
 

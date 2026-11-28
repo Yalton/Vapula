@@ -16,6 +16,17 @@ WORK_ORDER_MECHANISM = (
     "repositories. Route deployments through Jenkins."
 )
 
+COMPUTE_OFFLOAD_NOTE = (
+    "Heavy commands (a full test suite, full build, or anything holding several cores for "
+    "more than about a minute) can be offloaded to the compute pool with:\n"
+    "  vapula run --wait 1800 -- COMMAND [ARGS...]\n"
+    "Use it when the repository has `.vapula/run.toml` or needs only Python or .NET 8 "
+    "(add `--requires python` or `--requires dotnet8`). Keep single-file checks local. "
+    "Exit codes 69, 70, or 75 with a line starting `vapula run:` mean the pool failed or "
+    "had no free host (not your command): retry once after 69 or 70, then run locally "
+    "with few workers if the pool is unavailable."
+)
+
 
 def feature_map_instruction(workspace):
     if workspace is not None and (Path(workspace) / FEATURE_MAP).is_file():
@@ -81,7 +92,7 @@ def screenshot_instruction(attempt_id):
 
 
 def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=False,
-                  existing_work=False, previous_failure="", workspace=None):
+                  existing_work=False, previous_failure="", workspace=None, compute_enabled=False):
     """*existing_work*: a created repository that an earlier attempt already pushed to.
     *previous_failure*: why the attempt before this one was refused, for a retry."""
     extra = ""
@@ -91,6 +102,8 @@ def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=Fal
     text = DIRECT_PROMPT.format(repo=repo, instruction=instruction, follow_ups=extra,
                                 verify_command=verify_command)
     text += "\n" + WORK_ORDER_MECHANISM + "\n"
+    if compute_enabled:
+        text += "\n" + COMPUTE_OFFLOAD_NOTE + "\n"
     text += feature_map_instruction(workspace)
     if new_repo:
         text = text.replace("checked out at /workspace on its own branch.",
@@ -172,7 +185,7 @@ SKIPPED_BEADS = ("Skipped, waiting for the owner:\n{beads}"
 
 
 def bead_prompt(*, repo, task_line, bead, n, total, done_titles, verify_command, new_repo,
-                follow_ups, previous_failure, workspace=None, skipped=()):
+                follow_ups, previous_failure, workspace=None, skipped=(), compute_enabled=False):
     """*skipped*: (title, question) of each earlier bead handed to the owner instead of built."""
     from vapula import plan
     done = ("Already done: " + "; ".join(done_titles) + "\n") if done_titles else ""
@@ -185,6 +198,8 @@ def bead_prompt(*, repo, task_line, bead, n, total, done_titles, verify_command,
                               description=bead["description"], acceptance=bead["acceptance"], done=done,
                               follow_ups=extra, verify_command=verify_command, bead_file=plan.BEAD_FILE)
     text += "\n" + WORK_ORDER_MECHANISM + "\n"
+    if compute_enabled:
+        text += "\n" + COMPUTE_OFFLOAD_NOTE + "\n"
     text += feature_map_instruction(workspace)
     if new_repo and n == 1 and not done_titles:
         text += ("\nThe repository is new. If you want a better name than " + repo + ", write `"

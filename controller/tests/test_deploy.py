@@ -342,6 +342,9 @@ def snapshot_source() -> Path:
         # deploy.sh ships the OpenCode plugin from beside the controller to the handoff pilot.
         shutil.copytree(SRC.parent / "adapters/opencode-vapula", Path(_SNAPSHOT.name) / "adapters/opencode-vapula",
                         ignore=shutil.ignore_patterns("node_modules"))
+        # deploy.sh ships bin/vapula into the worker image build context (vap-oq6f.14).
+        (Path(_SNAPSHOT.name) / "bin").mkdir(exist_ok=True)
+        shutil.copy2(SRC.parent / "bin/vapula", Path(_SNAPSHOT.name) / "bin/vapula")
         subprocess.run(["git", "init", "-q", str(root)], check=True)
         subprocess.run([*git, "add", "."], check=True)
         subprocess.run([*git, "commit", "-qm", "snapshot"], check=True)
