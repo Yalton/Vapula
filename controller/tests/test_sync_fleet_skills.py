@@ -156,6 +156,36 @@ class SyncTests(unittest.TestCase):
         self.assertNotIn("interactive", out)
         self.assertNotIn("stray", out)
 
+    def test_fleet_global_instructions_are_synced_when_present(self):
+        write(self.source, {"global-instructions/extra/fleet.md": "# Fleet Rules\nProper fix over hack.\n"})
+        git(self.source, "add", "global-instructions/extra/fleet.md")
+        git(self.source, "commit", "-q", "-m", "add fleet instructions")
+        rc, out, _ = self.sync()
+        self.assertEqual(rc, 0)
+        head = git(self.source, "rev-parse", "HEAD").strip()
+        branch = f"sync/agentskills-{head[:12]}"
+        self.assertEqual(
+            git(self.remote, "show", f"{branch}:FLEET_INSTRUCTIONS.md"),
+            "# Fleet Rules\nProper fix over hack.\n",
+        )
+
+    def test_fleet_instructions_loader_reads_synced_file_into_prompts(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from fleet import isolation
+        from vapula import prompts
+        skills_dir = self.tmp / "skills"
+        skills_dir.mkdir()
+        (skills_dir / "FLEET_INSTRUCTIONS.md").write_text("# Fleet Rules\nUse US Central time.\n")
+        with mock.patch.dict(os.environ, {"FLEET_SKILLS_REPO": "git@example:agents/fleet-skills.git",
+                                          "FLEET_SKILLS_DIR": str(skills_dir)}):
+            self.assertIn("Use US Central time.", isolation.fleet_instructions())
+            dp = prompts.direct_prompt(repo="o/r", instruction="do x", follow_ups=(), verify_command="pytest")
+            self.assertIn("Use US Central time.", dp)
+            bp = prompts.bead_prompt(repo="o/r", task_line="t", bead={"title": "b", "description": "d", "acceptance": "a"},
+                                     n=1, total=1, done_titles=(), verify_command="pytest", new_repo=False,
+                                     follow_ups=(), previous_failure="")
+            self.assertIn("Use US Central time.", bp)
+
     def test_a_listed_skill_missing_from_agentskills_is_refused(self):
         self.skills = ("alpha", "beta", "absent")
         rc, _, err = self.sync(dry_run=True)

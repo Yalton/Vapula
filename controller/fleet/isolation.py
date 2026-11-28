@@ -78,6 +78,7 @@ WORKER_HOME = "/home/worker"
 SKILLS_ADD_DIR = "/fleet-skills"
 CLAUDE_SKILLS_MOUNT = SKILLS_ADD_DIR + "/.claude/skills"
 OPENCODE_SKILLS_MOUNT = WORKER_HOME + "/.agents/skills"
+FLEET_INSTRUCTIONS_FILE = "FLEET_INSTRUCTIONS.md"
 
 # A worker's runtime decides how its status is read. All run in the same
 # hardened container under the same name prefix, so stop and reap are shared.
@@ -280,6 +281,18 @@ def skills_mount(destination: str) -> list[str]:
               file=sys.stderr)
         return []
     return ["--mount", f"type=bind,src={source.resolve()},dst={destination},readonly"]
+
+
+def fleet_instructions() -> str:
+    """Headless global instructions synced into the shared skills checkout, or ''."""
+    if os.environ.get("FLEET_SKILLS_REPO") == "":
+        return ""
+    from fleet import settings
+    path = settings.skills_dir() / FLEET_INSTRUCTIONS_FILE
+    try:
+        return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+    except OSError:
+        return ""
 
 # LEGACY openhands-agent-server workers persisted conversation state below
 # their working directory at exactly this candidate-relative path. Kept so a
