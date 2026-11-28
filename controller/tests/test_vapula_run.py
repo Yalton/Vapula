@@ -669,7 +669,7 @@ class RunFileTests(ClientCase):
                                  "cache": {"nuget": "/home/worker/.nuget/packages"},
                                  "warm": ["bin", "obj", "tests/Core.Tests/bin", "tests/Core.Tests/obj"],
                                  "exclude": ["Assets/**/*.png", "*.import"], "git_history": 0,
-                                 "outputs": ["TestResults/**"]})
+                                 "outputs": ["TestResults/**"], "env": {}, "services": {}})
         os.remove(self.repo / ".vapula" / "run.toml")
         self.assertIsNone(cli.load_run_file(str(self.repo)))
 

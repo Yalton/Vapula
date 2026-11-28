@@ -714,7 +714,8 @@ def load_run_file(top, profile=None):
         except ValueError as error:
             raise bad(f"[warm] paths: {error}") from None
 
-    take(raw, "", ("image", "requires", "cpus", "timeout", "network", "cache", "warm", "snapshot", "outputs"))
+    take(raw, "", ("image", "requires", "cpus", "timeout", "network", "cache", "warm", "snapshot", "outputs",
+                   "env", "services"))
     image = raw.get("image", "")
     if not isinstance(image, str):
         raise bad("image must be a string")
@@ -724,6 +725,56 @@ def load_run_file(top, profile=None):
     cache = raw.get("cache", {})
     if not isinstance(cache, dict) or any(not isinstance(target, str) or not target for target in cache.values()):
         raise bad("[cache] must map names to paths")
+
+    def env_map(value, where):
+        if not isinstance(value, dict) or len(value) > 32:
+            raise bad(f"{where} must be a table of at most 32 environment variables")
+        out = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", k):
+                raise bad(f"{where}: {_show(str(k))!r} is not an environment variable name")
+            if not isinstance(v, str) or "\0" in v or len(v) > 1024:
+                raise bad(f"{where}.{k} must be a string of at most 1024 characters")
+            out[k] = v
+        return out
+
+    run_env = env_map(raw.get("env", {}), "[env]")
+    raw_services = raw.get("services", {})
+    if not isinstance(raw_services, dict) or len(raw_services) > 4:
+        raise bad("[services] must map at most 4 service names to tables")
+    services = {}
+    for svc_name, svc_cfg in raw_services.items():
+        if not isinstance(svc_name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", svc_name):
+            raise bad(f"[services.{_show(str(svc_name))}] name must be 1-32 lowercase letters, digits or hyphens")
+        if not isinstance(svc_cfg, dict):
+            raise bad(f"[services.{svc_name}] must be a table")
+        take(svc_cfg, f" in [services.{svc_name}]", ("image", "env", "ready", "ready_timeout", "memory", "cpus"))
+        svc_image = svc_cfg.get("image")
+        if not isinstance(svc_image, str) or not svc_image:
+            raise bad(f"[services.{svc_name}] image must be a non-empty string")
+        entry = {"image": svc_image}
+        if "env" in svc_cfg:
+            entry["env"] = env_map(svc_cfg["env"], f"[services.{svc_name}].env")
+        if "ready" in svc_cfg:
+            entry["ready"] = strings(svc_cfg["ready"], f"[services.{svc_name}] ready")
+            if not entry["ready"]:
+                raise bad(f"[services.{svc_name}] ready must not be empty")
+        if "ready_timeout" in svc_cfg:
+            rt = svc_cfg["ready_timeout"]
+            if isinstance(rt, bool) or not isinstance(rt, (int, float)) or not 0 < rt <= 180:
+                raise bad(f"[services.{svc_name}] ready_timeout must be between 1 and 180 seconds")
+            entry["ready_timeout"] = rt
+        if "memory" in svc_cfg:
+            if not isinstance(svc_cfg["memory"], str) or not svc_cfg["memory"]:
+                raise bad(f"[services.{svc_name}] memory must be a string")
+            entry["memory"] = svc_cfg["memory"]
+        if "cpus" in svc_cfg:
+            sc = svc_cfg["cpus"]
+            if isinstance(sc, bool) or not isinstance(sc, (int, float)) or not sc > 0:
+                raise bad(f"[services.{svc_name}] cpus must be a number above 0")
+            entry["cpus"] = sc
+        services[svc_name] = entry
+
     snapshot = table("snapshot", ("exclude", "git_history"))
     git_history = snapshot.get("git_history", 0)
     # Git reserves 2147483647 as its sentinel for unlimited depth.
@@ -736,6 +787,8 @@ def load_run_file(top, profile=None):
         "timeout": amount("timeout"),
         "network": network,
         "cache": dict(cache),
+        "env": run_env,
+        "services": services,
         "warm": warm(strings(table("warm", ("paths",)).get("paths", []), "[warm] paths")),
         "exclude": patterns(strings(snapshot.get("exclude", []), "[snapshot] exclude"), "[snapshot] exclude", True),
         "git_history": git_history,
@@ -1859,7 +1912,8 @@ def run(args):
                                  "(lower-case letters, digits, - and _, at most 32)")
     repository = load_run_file(top, args.profile)
     described = repository or {"image": "", "requires": [], "cpus": None, "timeout": None, "network": "",
-                               "cache": {}, "warm": [], "exclude": [], "git_history": 0, "outputs": []}
+                               "cache": {}, "env": {}, "services": {}, "warm": [], "exclude": [], "git_history": 0,
+                               "outputs": []}
 
     def bad_option(message):
         return RunError(EX_USAGE, message)
@@ -1889,6 +1943,10 @@ def run(args):
         request["network"] = described["network"]
     if described["cache"]:
         request["caches"] = described["cache"]
+    if described.get("env"):
+        request["env"] = described["env"]
+    if described.get("services"):
+        request["services"] = described["services"]
     if described["outputs"]:
         request["outputs"] = described["outputs"]
     if args.detach:

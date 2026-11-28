@@ -179,6 +179,21 @@ git_history = 50                            # optional shallow Git history
 
 [outputs]                     # copied back into the caller's tree after the run
 paths = ["TestResults/**"]
+
+[env]                         # optional environment variables for the run container
+DATABASE_URL = "postgresql://test:test@postgres:5432/test"
+
+[services.postgres]           # optional declarative side-service containers
+image = "postgres:16-alpine"  # must be on the runner's images or service_images allowlist
+ready = ["pg_isready", "-U", "test"]
+ready_timeout = 30
+memory = "512m"
+cpus = 1
+
+[services.postgres.env]
+POSTGRES_USER = "test"
+POSTGRES_PASSWORD = "test"
+POSTGRES_DB = "test"
 ```
 
 Without the file, `vapula run` needs `--requires` and uses the default
@@ -187,6 +202,14 @@ image. Nothing is copied back unless `outputs` names it. Top-level
 reads like `.gitignore` lines without negation or character classes.
 `[snapshot] git_history` is a non-negative integer. Omit it or set it to
 `0` for a files-only snapshot.
+
+Side services declared under `[services.<name>]` run on a private
+`--internal` Docker bridge network for the duration of the run, reachable
+from the run container by their `<name>` hostname. The runner waits for
+each service's `ready` command (if set) via `docker exec` before starting
+the run container, and tears down all service containers and the private
+network when the run finishes. No Docker socket or DinD is exposed to the
+run container.
 
 ### Profiles
 

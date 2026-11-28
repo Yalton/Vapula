@@ -760,7 +760,9 @@ def test_another_clients_ticket_for_the_same_run_id_sees_nothing(port):
 APPROVED = {"command": ["pytest", "-q"], "image": "run-python:local", "workdir": "src", "cpus": 1, "memory": "1g",
             "timeout": 60, "network": "none", "caches": {"pip": "/home/worker/.cache/pip"},
             "outputs": ["results/**"], "detach": False,
-            "warm": {"paths": ["obj"], "repo": "fleet/demo", "tree": "t1"}}
+            "warm": {"paths": ["obj"], "repo": "fleet/demo", "tree": "t1"},
+            "env": {"FOO": "bar"},
+            "services": {"db": {"image": "postgres:16-alpine"}}}
 
 
 @pytest.mark.parametrize("change", [
@@ -772,12 +774,16 @@ APPROVED = {"command": ["pytest", "-q"], "image": "run-python:local", "workdir":
     {"warm": {"paths": ["obj"], "repo": "fleet/other", "tree": "t1"}},
     {"warm": {"paths": ["obj"], "repo": "fleet/demo", "tree": "t2"}},
     {"warm": {"paths": ["obj"], "repo": "fleet/demo", "tree": "t1", "clean": True}}, {"warm": None},
+    {"env": {"FOO": "baz"}}, {"env": None},
+    {"services": {"db": {"image": "redis:7-alpine"}}}, {"services": None},
     {"image": None}, {"workdir": None}, {"cpus": None}, {"memory": None}, {"timeout": None}, {"network": None},
     {"caches": None}, {"outputs": None}, {"detach": None},             # the key left out
     {"extra": 1},
 ])
 def test_a_ticket_signed_for_one_request_does_not_start_another(make_port, docker, change):
-    port = make_port(images=["run-python:local", "run-dotnet8:local"], default_image="run-python:local")
+    port = make_port(images=["run-python:local", "run-dotnet8:local"],
+                     service_images=["postgres:16-alpine", "redis:7-alpine"],
+                     default_image="run-python:local")
     assert set(APPROVED) == srv._REQUEST_KEYS, "a request field the ticket test does not vary"
     other = {key: value for key, value in {**APPROVED, **change}.items() if value is not None}
     text = port.ticket("r1", request=APPROVED)
