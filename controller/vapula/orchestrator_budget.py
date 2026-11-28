@@ -128,6 +128,18 @@ class OrchestratorBudget:
         ts = self.clock() if at is None else at
         return datetime.fromtimestamp(ts, tz=self.tz).strftime("%Y-%m-%d")
 
+    def project_budget_status(self, project_id: str, *, at: float | None = None) -> dict:
+        """Per-project rolling 7-day weekly cap & daily pace status (vap-fqnz)."""
+        ts = self.clock() if at is None else at
+        return self.store.project_usage_summary(project_id, day=self.day_key(ts), now_ts=ts)
+
+    def record_project_burn(self, project_id: str, provider: str, burned_pct: float, *,
+                            at: float | None = None, source: str = "") -> None:
+        """Attribute *burned_pct* of a frontier provider's 7-day window to *project_id* (vap-fqnz)."""
+        ts = self.clock() if at is None else at
+        self.store.record_project_usage_burn(project_id, provider, burned_pct, day=self.day_key(ts),
+                                             at=ts, source=source)
+
     def _read_provider_window(self, provider: str) -> tuple[float | None, float | None, str]:
         """Return (primary_pct, reset_at_epoch, error) for *provider* (seven_day or quota)."""
         window = None

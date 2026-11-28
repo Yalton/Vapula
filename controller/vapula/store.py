@@ -1340,7 +1340,73 @@ class Store(ApprovalsMixin):
                  "accepted_at": row["accepted_at"] or None,
                  "acceptance_note": row["acceptance_note"],
                  "client_ref": row["client_ref"] or None,
+                 "weekly_budget_pct": row["weekly_budget_pct"],
+                 "daily_pace_pct": row["daily_pace_pct"],
                  "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
+
+    def set_project_usage_budget(self, project_id: str, *, weekly_budget_pct: float | None,
+                                 daily_pace_pct: float | None) -> bool:
+        """Set or clear a project's weekly usage cap (%) and daily pace (%) (vap-fqnz)."""
+        with closing(self._connect()) as db, db:
+            cur = db.execute(
+                "UPDATE projects SET weekly_budget_pct = ?, daily_pace_pct = ?, updated_at = ? "
+                "WHERE id = ? AND state != 'released'",
+                (weekly_budget_pct, daily_pace_pct, now(), project_id),
+            )
+            return cur.rowcount > 0
+
+    def record_project_usage_burn(self, project_id: str, provider: str, burned_pct: float, *,
+                                  day: str, at: float | None = None, source: str = "") -> None:
+        """Record a positive frontier weekly-window burn delta attributed to *project_id* (vap-fqnz)."""
+        if burned_pct <= 0:
+            return
+        ts = time.time() if at is None else float(at)
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "INSERT INTO project_usage_burns (project_id, provider, burned_pct, day, recorded_at, source) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (project_id, provider, float(burned_pct), day, ts, source),
+            )
+
+    def project_usage_summary(self, project_id: str, *, day: str | None = None,
+                              now_ts: float | None = None) -> dict:
+        """Rolling 7-day and daily frontier usage burn vs configured budget for *project_id* (vap-fqnz)."""
+        ts = time.time() if now_ts is None else float(now_ts)
+        day_str = day or datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+        week_cutoff = ts - 7 * 86400
+        with closing(self._connect()) as db:
+            proj = db.execute(
+                "SELECT weekly_budget_pct, daily_pace_pct FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            weekly_cap = proj["weekly_budget_pct"] if proj else None
+            daily_cap = proj["daily_pace_pct"] if proj else None
+            weekly_used = float(db.execute(
+                "SELECT COALESCE(SUM(burned_pct), 0.0) FROM project_usage_burns "
+                "WHERE project_id = ? AND recorded_at >= ?",
+                (project_id, week_cutoff),
+            ).fetchone()[0])
+            daily_used = float(db.execute(
+                "SELECT COALESCE(SUM(burned_pct), 0.0) FROM project_usage_burns "
+                "WHERE project_id = ? AND day = ?",
+                (project_id, day_str),
+            ).fetchone()[0])
+        weekly_used = round(weekly_used, 2)
+        daily_used = round(daily_used, 2)
+        paused, reason = False, ""
+        if weekly_cap is not None and weekly_used >= weekly_cap:
+            paused = True
+            reason = f"project reached {weekly_used:.1f}% / {weekly_cap:g}% weekly usage budget"
+        elif daily_cap is not None and daily_used >= daily_cap:
+            paused = True
+            reason = f"project reached {daily_used:.1f}% / {daily_cap:g}% daily usage pace"
+        return {
+            "weekly_budget_pct": weekly_cap,
+            "daily_pace_pct": daily_cap,
+            "weekly_used_pct": weekly_used,
+            "daily_used_pct": daily_used,
+            "paused": paused,
+            "reason": reason,
+        }
 
     def create_idea_project(self, *, title="", brief="", why="", priority=2, agent="", past_gate="inherit",
                             repo="", database="", increment="", acceptance=(), decisions=(), effort=None,

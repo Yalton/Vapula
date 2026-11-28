@@ -304,6 +304,47 @@ class OrchestratorBudgetTests(unittest.TestCase):
         self.assertEqual(body2["providers"]["antigravity"]["burned_pct"], 3.5)
         self.assertEqual(body2["providers"]["antigravity"]["remaining_pct"], 4.0)
 
+    def test_project_weekly_usage_budget_and_daily_pacing(self):
+        """vap-fqnz: projects enforce rolling 7-day weekly caps and daily pace limits via API and budget."""
+        proj = self.store.create_idea_project(title="Paced project", repo="yalt/demo", agent="frontier")
+        pid = proj["id"]
+        now_ts = 1_795_000_000.0
+        budget = orchestrator_budget.OrchestratorBudget(self.store, self._cfg(), clock=lambda: now_ts)
+
+        # Uncapped initially.
+        st0 = budget.project_budget_status(pid)
+        self.assertFalse(st0["paused"])
+        self.assertIsNone(st0["weekly_budget_pct"])
+
+        # Set 15% weekly budget and 5% daily pace.
+        self.assertTrue(self.store.set_project_usage_budget(pid, weekly_budget_pct=15.0, daily_pace_pct=5.0))
+        budget.record_project_burn(pid, "claude", 3.0, at=now_ts - 2 * 86400)
+        budget.record_project_burn(pid, "codex", 4.0, at=now_ts - 1 * 86400)
+        # Old burn from 9 days ago is outside the rolling 7-day window.
+        budget.record_project_burn(pid, "claude", 20.0, at=now_ts - 9 * 86400)
+        budget.record_project_burn(pid, "claude", 2.5, at=now_ts)
+
+        st1 = budget.project_budget_status(pid)
+        self.assertFalse(st1["paused"])
+        self.assertEqual(st1["weekly_used_pct"], 9.5)
+        self.assertEqual(st1["daily_used_pct"], 2.5)
+
+        # Hitting daily pace (5.0%) pauses the project for today.
+        budget.record_project_burn(pid, "claude", 2.5, at=now_ts + 60)
+        st2 = budget.project_budget_status(pid)
+        self.assertTrue(st2["paused"])
+        self.assertIn("daily usage pace", st2["reason"])
+
+        # Next day, daily usage resets to 0; burning up to 15% total pauses on weekly cap.
+        next_day = now_ts + 86400
+        st3 = budget.project_budget_status(pid, at=next_day)
+        self.assertFalse(st3["paused"])
+        self.assertEqual(st3["daily_used_pct"], 0.0)
+        budget.record_project_burn(pid, "claude", 3.5, at=next_day)
+        st4 = budget.project_budget_status(pid, at=next_day + 60)
+        self.assertTrue(st4["paused"])
+        self.assertIn("weekly usage budget", st4["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

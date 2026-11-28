@@ -332,6 +332,7 @@ class App(job_api.JobApiRoutes):
             ("POST", r"/api/projects/(p-[0-9a-f]{12})/beads/([A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9.]+)/agent",
              self._pin_project_bead),
             ("PUT", r"/api/projects/(p-[0-9a-f]{12})/usage-gate", self._project_usage_gate),
+            ("PUT", r"/api/projects/(p-[0-9a-f]{12})/usage-budget", self._project_usage_budget),
             ("GET", r"/api/repositories/resolve", self._resolve_repository),
             ("POST", r"/api/repositories", self._create_repository),
             ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
@@ -1601,6 +1602,7 @@ class App(job_api.JobApiRoutes):
             reply["lifecycle_stage"] = "checking_results"
         reply["scan"] = self.scan_trigger.status() if self.scan_trigger is not None else ""
         reply["planning"] = self._planning_chat(row) if row["planning_thread"] else None
+        reply["usage_budget"] = self.store.project_usage_summary(row["id"])
         return reply
 
     def _planning_chat(self, row):
@@ -2113,6 +2115,33 @@ class App(job_api.JobApiRoutes):
             self.wake.set()  # its chat is the only thing the override reaches yet
         else:
             self._queue_project_labels(project_id)
+        return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
+
+    @staticmethod
+    def _budget_pct_input(payload, field, low):
+        value = payload.get(field)
+        if value is None or value == "":
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise BadInput(field, f"{field} must be a number between {low:g} and 100, or null.")
+        value = float(value)
+        if not low <= value <= 100.0:
+            raise BadInput(field, f"{field} must be between {low:g} and 100.")
+        return round(value, 2)
+
+    def _project_usage_budget(self, project_id, payload=None, query=None):
+        """Set or clear a project's weekly usage cap (%) and daily pace (%) (vap-fqnz)."""
+        row = self.store.project(project_id)
+        if row is None:
+            return self._json(404, {"error": "no such project"})
+        if not isinstance(payload, dict):
+            raise BadInput("weekly_budget_pct", "payload must be an object.")
+        weekly = self._budget_pct_input(payload, "weekly_budget_pct", 1.0) if "weekly_budget_pct" in payload else row["weekly_budget_pct"]
+        daily = self._budget_pct_input(payload, "daily_pace_pct", 0.1) if "daily_pace_pct" in payload else row["daily_pace_pct"]
+        if weekly is not None and daily is not None and daily > weekly:
+            raise BadInput("daily_pace_pct", "Daily pace cannot exceed the weekly budget.")
+        if not self.store.set_project_usage_budget(project_id, weekly_budget_pct=weekly, daily_pace_pct=daily):
+            return self._json(409, {"error": "This project is cancelled."})
         return self._json(200, {"project": self._project_reply(self.store.project(project_id))})
 
     def _release_project(self, project_id, payload=None, query=None):

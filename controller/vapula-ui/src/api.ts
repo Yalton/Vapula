@@ -84,9 +84,18 @@ export type ProjectView = {
 export type PendingBead = { id: string; title: string; priority: number | null; status: string; issue_type: string; labels: string[] };
 /** inherit: the agent's own past_usage_gate setting; on/off: this project's override (usage labels on its epics). */
 export type ProjectUsageGate = "inherit" | "on" | "off";
+export type ProjectUsageBudget = {
+  weekly_budget_pct: number | null;
+  daily_pace_pct: number | null;
+  weekly_used_pct: number;
+  daily_used_pct: number;
+  paused: boolean;
+  reason: string;
+};
 /** A project: the owner's choices, stored by Vapula. labels says whether its labels reached the epics. */
 export type Project = {
   id: string; repo: string; database: string; epics: string[]; agent: string; past_gate: ProjectUsageGate;
+  weekly_budget_pct?: number | null; daily_pace_pct?: number | null; usage_budget?: ProjectUsageBudget;
   needs_approval: boolean; source: string; state: string;
   labels: "pending" | "applied" | "partial"; labels_failed: { epic: string; error: string }[];
   /** state: "active", "releasing" (cancelled; its labels are coming off and it still holds its epics) or "released".
@@ -387,6 +396,9 @@ export const api = {
     { method: "POST", body: "{}" }),
   setProjectUsageGate: (id: string, value: ProjectUsageGate) => call<{ project: Project }>(
     `/api/projects/${encodeURIComponent(id)}/usage-gate`, { method: "PUT", body: JSON.stringify({ past_usage_gate: value }) }),
+  setProjectUsageBudget: (id: string, body: { weekly_budget_pct?: number | null; daily_pace_pct?: number | null }) =>
+    call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/usage-budget`,
+      { method: "PUT", body: JSON.stringify(body) }),
   releaseProject: (id: string) => call<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/release`,
     { method: "POST", body: "{}" }),
   handOffProject: (id: string, agent: string) => call<{ project: Project }>(
