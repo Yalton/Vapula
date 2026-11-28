@@ -8,7 +8,7 @@ import threading
 import time
 import urllib.request
 
-FRONTIER_PROVIDERS = ("claude", "codex")  # both lists come from the broker, which holds the logins
+FRONTIER_PROVIDERS = ("claude", "codex", "antigravity")  # claude/codex via broker; antigravity via agy CLI
 CLAUDE_ALIASES = ("opus", "sonnet", "haiku")  # the claude CLI turns these into a full id
 FRONTIER_TTL, FRONTIER_FAILURE_TTL = 300.0, 30.0
 
@@ -77,6 +77,9 @@ class FrontierModels:
 
     @staticmethod
     def _broker_models(provider, socket_path=None):
+        if provider == "antigravity":
+            from fleet import antigravity
+            return antigravity.list_models()
         from fleet import broker_client
         return broker_client.call({"op": "models", "provider": provider}, socket_path, timeout=15)["models"]
 
@@ -116,6 +119,10 @@ class FrontierModels:
     def codex(self):
         """{"models": [...], "error": ""}: the models the ChatGPT login offers, from the broker."""
         return self._listing("codex")
+
+    def antigravity(self):
+        """{"models": [...], "error": ""}: the models the Antigravity login offers, from `agy models`."""
+        return self._listing("antigravity")
 
     @staticmethod
     def _family(good, alias):

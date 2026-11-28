@@ -14,7 +14,7 @@ const LOCAL_PROVIDERS: string[] = ["local"];
 const isLocal = (provider: string): provider is LocalProvider => LOCAL_PROVIDERS.includes(provider);
 const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
-  "engine.fallback_model", "modes", "archived", "past_usage_gate", "max_concurrent"];
+  "engine.models.antigravity", "engine.fallback_model", "modes", "archived", "past_usage_gate", "max_concurrent"];
 const FLEET_FIELDS = ["fleet.max_running_agents", "fleet.usage_threshold", "fleet.local_endpoint"];
 /** fleet/settings.py DEFAULT_MAX_RUNNING_AGENTS: shown while the file does not set the limit. */
 const DEFAULT_RUNNING_AGENTS = 4;
@@ -29,7 +29,7 @@ const button = "inline-flex items-center gap-1.5 rounded-xl border border-white/
 const engineKey = (engine: EngineSettings) => `${engine.runtime}/${engine.provider}`;
 
 function engineSummary(engine: EngineSettings, options: EngineOptions | null) {
-  const model = engine.models ? `${engine.models.claude} / ${engine.models.codex}${engine.fallback_model ? ` / local ${engine.fallback_model}` : ""}` : engine.model ?? "";
+  const model = engine.models ? `${engine.models.claude} / ${engine.models.codex}${engine.models.antigravity ? ` / ${engine.models.antigravity}` : ""}${engine.fallback_model ? ` / local ${engine.fallback_model}` : ""}` : engine.model ?? "";
   const label = options?.engines.find((choice) => choice.value === engineKey(engine))?.label
     ?? `${engine.runtime} · ${engine.provider}`;
   return `${label} · ${model}`;
@@ -178,8 +178,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
 
   const draftLocal: LocalProvider | null = draft && isLocal(draft.engine.provider) ? draft.engine.provider : null;
   const draftChoice = engineOptions?.engines.find((choice) => choice.value === (draft ? engineKey(draft.engine) : ""));
-  const wanted: ModelProvider[] = !draft ? [] : draftChoice?.model_field === "models" ? ["claude", "codex", ...(draft.engine.fallback_model ? ["local" as const] : [])]
-    : ["local", "claude", "codex"].includes(draft.engine.provider) ? [draft.engine.provider as ModelProvider] : [];
+  const wanted: ModelProvider[] = !draft ? [] : draftChoice?.model_field === "models" ? ["claude", "codex", "antigravity", ...(draft.engine.fallback_model ? ["local" as const] : [])]
+    : ["local", "claude", "codex", "antigravity"].includes(draft.engine.provider) ? [draft.engine.provider as ModelProvider] : [];
   const wantedKey = wanted.join();
   useEffect(() => {
     wanted.filter((provider) => !models[provider]).forEach((provider) => {

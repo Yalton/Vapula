@@ -189,6 +189,41 @@ def usage_window(home: Path | None = None, *, run=None, now=None, binary=None, t
     return window
 
 
+def parse_models(text: str) -> list[dict[str, str]]:
+    """Model entries from `agy models` stdout (`<id>\\t<display name>` per line), or raise PollError."""
+    seen: set[str] = set()
+    models: list[dict[str, str]] = []
+    for raw in (text or "").splitlines():
+        if "\t" not in raw:
+            continue
+        model_id, name = (part.strip() for part in raw.split("\t", 1))
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        models.append({"id": model_id, "name": name or model_id})
+    if not models:
+        raise subscription.PollError("invalid models response: no models in agy models output")
+    return models
+
+
+def list_models(home: Path | None = None, *, run=None, binary=None, timeout=None) -> list[dict[str, str]]:
+    """Available Antigravity models from `agy models`, or raise."""
+    home = Path(home or HOME)
+    if not signed_in(home):
+        raise NotConfigured(f"no Antigravity sign-in in {home}")
+    run = run or _run
+    argv = [binary or BINARY, "models"]
+    with _locked(home, exclusive=True):
+        code, out, err = run(argv, poll_env(home), str(home), timeout or POLL_TIMEOUT)
+    said = f"{out or ''}\n{err or ''}".lower()
+    if any(sign in said for sign in _AUTH):
+        raise subscription.CredentialMissing("agy says the sign-in expired; the owner must sign in again")
+    if code != 0:
+        tail = subscription.redact((err or out or "").strip())[-300:]
+        raise subscription.PollError(f"agy models exited {code}: {tail}")
+    return parse_models(out)
+
+
 def parse_credits(text) -> float:
     """The AI credit balance from `agy -p /credits --output-format json`, or raise PollError."""
     for document in _json_documents(text):
