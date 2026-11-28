@@ -530,10 +530,17 @@ def unpack_snapshot(source, workspace: Path, *, max_unpacked_bytes: int, max_mem
                         raise SnapshotTooLarge("the snapshot unpacks to more than this runner accepts")
                     if files is not None:
                         files.append((relative, member.mtime, member.size))
-                archive.extract(tarfile.data_filter(member, root), root, filter="data")
                 if kind == "symlink":
+                    # Symlink containment is already enforced above (before creation)
+                    # and below (via os.path.realpath after the whole tree unpacks).
+                    # Create the symlink directly rather than through tarfile.data_filter,
+                    # whose Python 3.10.12 backport falsely rejects valid in-tree '../'
+                    # relative symlinks (vap-wqyw).
+                    os.symlink(member.linkname, target)
                     links.append(target)
                     os.utime(target, (member.mtime, member.mtime), follow_symlinks=False)
+                else:
+                    archive.extract(tarfile.data_filter(member, root), root, filter="data")
         reader.finish()
         # A link judged while the tree was incomplete can come to point outside
         # it through a link unpacked later; judge them all again now.

@@ -118,6 +118,25 @@ def test_unpack_keeps_links_that_stay_inside_the_tree(tmp_path):
     assert (workspace / "b/same.txt").stat().st_ino == (workspace / "a/file.txt").stat().st_ino
 
 
+def test_unpack_allows_deep_in_tree_relative_symlink_without_python310_data_filter(tmp_path, monkeypatch):
+    """vap-wqyw: Python 3.10.12's backported tarfile.data_filter falsely rejects valid '../..'
+    symlinks; unpack_snapshot enforces containment itself and creates symlinks directly."""
+    real_filter = tarfile.data_filter
+
+    def buggy_310_filter(member, dest):
+        if member.issym() and ".." in member.linkname:
+            raise tarfile.LinkOutsideDestinationError(member, dest)
+        return real_filter(member, dest)
+
+    monkeypatch.setattr(tarfile, "data_filter", buggy_310_filter)
+    workspace = unpack(tmp_path, snapshot(
+        member(".agents/skills/foo/SKILL.md", b"ok"),
+        symlink(".claude/skills/foo", "../../.agents/skills/foo"),
+    ))
+    assert os.readlink(workspace / ".claude/skills/foo") == "../../.agents/skills/foo"
+    assert (workspace / ".claude/skills/foo/SKILL.md").read_text() == "ok"
+
+
 @pytest.mark.parametrize("bad, reason", [
     (member("/etc/evil", b"x"), "absolute"),
     (member("../evil", b"x"), "leaves the tree"),
