@@ -54,7 +54,7 @@ class AdminTests(unittest.TestCase):
         reply = admin.handle({"op": "usage"}, self.table, creds)
         self.assertEqual(reply, {"ok": True, "grants": {WORKER: {
             "worker": WORKER, "provider": "claude", "input_tokens": 7, "output_tokens": 3,
-            "requests": 0, "denied": 0, "budget": 100, "active": 0}}})
+            "requests": 0, "denied": 0, "budget": 100, "active": 0, "soft_warned": False}}})
         self.assertNotIn(token, json.dumps(reply))
         admin.handle({"op": "revoke", "worker": WORKER}, self.table, creds)
         self.assertEqual(admin.handle({"op": "usage"}, self.table, creds)["grants"], {})

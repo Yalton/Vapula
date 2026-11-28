@@ -227,6 +227,27 @@ class GrantTableTests(unittest.TestCase):
         self.refused(401, "unknown token", self.table.check, token)
         self.assertEqual(self.table.revoke("fleet-direct-xyz"), {})
 
+    def test_soft_limit_warning_fires_once_and_hard_limit_still_429s(self):
+        token = self.table.register(WORKER, "claude", 1000, 60)
+        grant = self.table.check(token)
+        self.table.charge(grant, 800, 0)
+        self.assertIsNone(self.table.consume_soft_warning(grant))
+        self.assertFalse(self.table.live()[WORKER]["soft_warned"])
+        # Crossing 85% triggers the soft warning exactly once.
+        self.table.charge(grant, 50, 0)
+        self.assertEqual(self.table.consume_soft_warning(grant), (850, 1000))
+        self.assertTrue(self.table.live()[WORKER]["soft_warned"])
+        self.assertIsNone(self.table.consume_soft_warning(grant))
+        # Hard limit still refuses with 429.
+        self.table.charge(grant, 150, 0)
+        self.refused(429, "budget exhausted", self.table.check, token)
+
+    def test_unbounded_grant_never_triggers_soft_warning(self):
+        token = self.table.register(WORKER, "claude", None, 60)
+        grant = self.table.check(token)
+        self.table.charge(grant, 10_000_000, 0)
+        self.assertIsNone(self.table.consume_soft_warning(grant))
+
 
 if __name__ == "__main__":
     unittest.main()

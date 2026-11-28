@@ -129,6 +129,33 @@ def upstream_connection(target, timeout: float, ssl_context: ssl.SSLContext | No
     raise ValueError(f"upstream must be an http:// or https:// URL, not {target.scheme or 'no'} scheme")
 
 
+def _inject_budget_warning(provider: str, parsed: dict, spent: int, budget: int) -> bytes:
+    """Append a one-time wrap-up notice to the outgoing provider request body (vap-w0w9)."""
+    pct = min(99, int((spent * 100) // budget)) if budget else 100
+    notice = (
+        f"[Vapula broker budget notice: you have used {spent:,} of {budget:,} tokens (~{pct}%). "
+        "Stop starting new work, commit/save your progress, write a concise partial summary and "
+        "evidence of what is done and what remains, and finish now before the hard 429 budget "
+        "limit stops this run.]"
+    )
+    updated = dict(parsed)
+    if provider == "claude":
+        system = updated.get("system")
+        if isinstance(system, list):
+            updated["system"] = [*system, {"type": "text", "text": notice}]
+        elif isinstance(system, str) and system:
+            updated["system"] = f"{system}\n\n{notice}"
+        else:
+            updated["system"] = notice
+    elif provider == "codex":
+        instructions = updated.get("instructions")
+        if isinstance(instructions, str) and instructions:
+            updated["instructions"] = f"{instructions}\n\n{notice}"
+        else:
+            updated["instructions"] = notice
+    return json.dumps(updated).encode()
+
+
 def make_handler(grants, credentials, upstream: str, log=print, ssl_context: ssl.SSLContext | None = None):
     target = urlsplit(upstream)
     # Checked once at start-up: a bad FLEET_BROKER_UPSTREAM stops the broker
@@ -253,6 +280,11 @@ def make_handler(grants, credentials, upstream: str, log=print, ssl_context: ssl
                 except Refused as refusal:
                     return self._refuse(refusal.status, refusal.reason, grant)
                 reservation, forwarded = need, True
+                warning = None if free else grants.consume_soft_warning(grant)
+                if warning is not None and isinstance(parsed, dict):
+                    body = _inject_budget_warning(provider, parsed, *warning)
+                    log(json.dumps({"worker": grant.worker, "event": "soft_budget_warning",
+                                    "spent": warning[0], "budget": warning[1]}))
                 try:
                     connection, response = self._send_upstream(provider, body, target_path)
                     if response.status == 401:
