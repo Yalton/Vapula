@@ -6,7 +6,7 @@
 FROM mcr.microsoft.com/dotnet/sdk:8.0.428-bookworm-slim@sha256:1b955f179b02df4f0eb5fadedaa898cbe44d620a64aab52eec72c8e91d1355b5
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates jq procps unzip xz-utils \
+        bash ca-certificates git-lfs jq procps unzip xz-utils \
     && rm -rf /var/lib/apt/lists/*
 # The worker user. The runner starts every container with the fleet's
 # hardening (controller/fleet/isolation.py, _hardening_args): --user 10001:1000,
@@ -19,7 +19,8 @@ RUN groupadd --gid 10001 worker \
         --shell /bin/bash worker \
     && install -d -o worker -g worker /workspace /home/worker/.nuget \
         /home/worker/.nuget/packages \
-    && git config --system --add safe.directory '*'
+    && git config --system --add safe.directory '*' \
+    && git lfs install --system
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK=1 \
     LANG=C.UTF-8 \
