@@ -219,7 +219,9 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
             head = ((self.e.git.pull(repo, number) or {}).get("head") or {}).get("sha")
         if not head:
             return False
-        url = pull.get("html_url") or f"{self.e.git.base}/{repo}/pulls/{number}"
+        fallback = (self.e.git.pull_url(repo, number) if hasattr(self.e.git, "pull_url")
+                    else f"{self.e.git.base}/{repo}/pulls/{number}")
+        url = pull.get("html_url") or fallback
         reviewed = json.loads(job.get("reviewed_shas_json") or "{}").get(repo)
         if head != reviewed:
             state, why = "red", "the integration branch moved after the final review"
@@ -2079,7 +2081,9 @@ class TeamRunner(workflow_lifecycle.TeamLifecycle):
 
     def _finish_for_owner(self, job, piece, reason, head=""):
         repo, number = piece["repo"], piece["pr_number"]
-        url = piece["pr_url"] or f"{self.e.git.base}/{repo}/pulls/{number}"
+        fallback = (self.e.git.pull_url(repo, number) if hasattr(self.e.git, "pull_url")
+                    else f"{self.e.git.base}/{repo}/pulls/{number}")
+        url = piece["pr_url"] or fallback
         try:
             self.store.queue_owner_merge_pr(repo, number, url, str(reason), head=head, at=self.e.clock())
         except approvals.ApprovalError as exc:

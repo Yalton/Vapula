@@ -300,7 +300,8 @@ class LocalHandoff:
             if not self._ready(bead, row["receiver_actor"]):
                 raise HandoffFailure("origin Bead owner or blockers changed before publication")
             remote = git.request(f"/repos/{repo}/branches/" + quote(publication["source_branch"], safe=""))
-            if (remote.get("commit") or {}).get("id") != publication["base_sha"]:
+            remote_sha = (remote.get("commit") or {}).get("id") or (remote.get("commit") or {}).get("sha")
+            if remote_sha != publication["base_sha"]:
                 raise HandoffFailure("origin branch changed after sender checkout")
             candidate = recovery.import_candidate(
                 row["workspace"], trusted, git.clone_url(repo), branch, token=token,
@@ -392,7 +393,8 @@ class LocalHandoff:
             raise HandoffFailure("origin repository is no longer writable")
         remote = self.app.engine.git.request(
             f"/repos/{row['repo']}/branches/" + quote(publication["source_branch"], safe=""))
-        if (remote.get("commit") or {}).get("id") != publication["base_sha"]:
+        remote_sha = (remote.get("commit") or {}).get("id") or (remote.get("commit") or {}).get("sha")
+        if remote_sha != publication["base_sha"]:
             raise HandoffFailure("origin branch changed after sender checkout")
 
     def _launch_recipient(self, row, database):
