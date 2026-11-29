@@ -293,7 +293,8 @@ class IsolationTests(unittest.TestCase):
             source.mkdir()
             isolation.verify(source, "true")
         self.assertFalse(state["exists"])
-        self.assertEqual(run.call_args_list[-1].args[0][:2], ["sudo", "chown"])
+        expected = ["chown", "-h"] if os.geteuid() == 0 else ["sudo", "chown"]
+        self.assertEqual(run.call_args_list[-1].args[0][:2], expected)
 
     def test_a_create_that_times_out_waits_for_the_late_container_then_removes_it(self):
         state = {"exists": False, "inspects": 0}
