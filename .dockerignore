@@ -1,0 +1,12 @@
+.git
+.beads
+.beads.*
+.worktrees
+.agents
+docs/screenshots
+controller/vapula-ui/node_modules
+controller/vapula-ui/dist
+controller/tests
+**/__pycache__
+**/*.pyc
+.env

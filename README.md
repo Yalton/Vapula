@@ -22,20 +22,32 @@ a credential broker or CLI provider registry.
 | --- | --- |
 | ![Inbox](docs/screenshots/inbox.png) | ![Fleet settings](docs/screenshots/settings.png) |
 
-## Install from a clone
+## Quick start (Docker Compose — 3 steps, no `sudo`)
 
-The [controller installation guide](controller/README.md#install-from-a-public-clone)
-starts with a clean Debian 12 amd64 host, your own Gitea (1.20 or newer), and
-an OpenAI-compatible model server that worker containers can reach. You also
-need Docker, `uv`, Beads `bd` 1.3 or newer on the host, Node.js 22.12 or newer
-on the machine you deploy from, and passwordless `sudo` for the host account;
-the guide lists each one and the exact sudo commands. It then covers the
-network, `install.env`, first deploy, setting up the Gitea bot with
-`python3 -m vapula.bootstrap`, a local job and scanner smoke test, upgrades,
-backups, and troubleshooting. Choose a loopback-only UI or an HTTPS reverse
-proxy; the older LAN profile is for existing installs only. Frontier
-subscriptions and the shared Beads server are optional and described
-separately.
+All you need is Docker with Compose v2. No passwordless `sudo`, no Debian-only
+prerequisites, and no host Node/Python/Beads setup required.
+
+1. **Clone and create `.env`**:
+   ```bash
+   git clone <this-repo-url> Vapula && cd Vapula
+   cp .env.example .env
+   ```
+2. **Edit `.env`** with your UI password (`VAPULA_PASSWORD`), model server URL
+   (`FLEET_OPENCODE_BASE_URL`), and Gitea URL + token (`GITEA_URL`, `GITEA_TOKEN`).
+   - Don't have a Gitea instance yet? Start the optional bundled Gitea and run the setup script:
+     ```bash
+     docker compose --profile gitea up -d gitea
+     ./scripts/setup-gitea.sh
+     ```
+3. **Start Vapula**:
+   ```bash
+   docker compose up -d
+   ```
+   Open **http://localhost:8800** and sign in with `VAPULA_PASSWORD`.
+
+> **Advanced (bare-metal Debian 12 + systemd):** For dedicated multi-host or
+> systemd-managed deployments with `deploy.sh`, see the
+> [controller installation guide](controller/README.md#install-from-a-public-clone).
 
 ## A typical task
 

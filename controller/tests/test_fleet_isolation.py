@@ -293,7 +293,8 @@ class IsolationTests(unittest.TestCase):
             source.mkdir()
             isolation.verify(source, "true")
         self.assertFalse(state["exists"])
-        self.assertEqual(run.call_args_list[-1].args[0][:2], ["sudo", "chown"])
+        expected = ["chown", "-h"] if os.geteuid() == 0 else ["sudo", "chown"]
+        self.assertEqual(run.call_args_list[-1].args[0][:2], expected)
 
     def test_a_create_that_times_out_waits_for_the_late_container_then_removes_it(self):
         state = {"exists": False, "inspects": 0}
@@ -816,6 +817,23 @@ class PythonVerificationTests(unittest.TestCase):
         self.assertIn("URLError", detail)
         self.assertNotIn("candidate pip ran", detail)
         self.assertTrue(passed, detail)
+
+    def test_chown_cmd_omits_sudo_when_root(self):
+        with patch.object(os, "geteuid", return_value=0), \
+                patch.object(os, "getuid", return_value=0), \
+                patch.object(os, "getgid", return_value=0):
+            self.assertEqual(
+                isolation.chown_cmd("/tmp/work"),
+                ["chown", "-h", "-R", "-P", "0:0", "/tmp/work"],
+            )
+        with patch.object(os, "geteuid", return_value=1000), \
+                patch.object(os, "getuid", return_value=1000), \
+                patch.object(os, "getgid", return_value=1000):
+            self.assertEqual(
+                isolation.chown_cmd("/tmp/work"),
+                ["sudo", "chown", "-h", "-R", "-P", "1000:1000", "/tmp/work"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

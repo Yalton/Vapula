@@ -319,6 +319,12 @@ def make_worker_writable(workspace: Path) -> None:
     workspace.chmod(workspace.stat().st_mode | 0o070)
 
 
+def chown_cmd(path: str | Path) -> list[str]:
+    """Return the chown command for *path*, omitting sudo when already root (Docker install, vap-pb23)."""
+    prefix = [] if os.geteuid() == 0 else ["sudo"]
+    return [*prefix, "chown", "-h", "-R", "-P", f"{os.getuid()}:{os.getgid()}", str(path)]
+
+
 def reclaim_candidate(workspace: str | Path) -> None:
     """Return a terminal worker checkout to the controller's ownership."""
     root = Path(workspace).resolve()
@@ -326,9 +332,7 @@ def reclaim_candidate(workspace: str | Path) -> None:
                   for directory, directories, files in os.walk(root)
                   for path in [Path(directory) / name for name in [*directories, *files]])
     if foreign:
-        subprocess.run(["sudo", "chown", "-h", "-R", "-P",
-                        f"{os.getuid()}:{os.getgid()}", str(root)],
-                       text=True, capture_output=True, check=True)
+        subprocess.run(chown_cmd(root), text=True, capture_output=True, check=True)
 
 
 def container_state(container: str) -> str:
@@ -669,8 +673,9 @@ def python_image(snapshot: Path, today=None) -> str:
 
 def _reclaim(path: Path) -> None:
     """Take back files a container wrote as UID 10001; -h/-P never follows a candidate link."""
-    subprocess.run(["sudo", "chown", "-h", "-R", "-P", f"{os.getuid()}:{os.getgid()}", str(path)],
-                   text=True, capture_output=True, check=False)
+    if os.geteuid() == 10001:
+        return
+    subprocess.run(chown_cmd(path), text=True, capture_output=True, check=False)
 
 
 def _python_manifests(snapshot: Path) -> dict[str, bytes | None]:
@@ -1011,9 +1016,8 @@ def verify_with_status(workspace: str | Path, command: str, *, timeout_seconds: 
                 # UID 10001. Reclaim only this controller-created temporary tree
                 # before TemporaryDirectory removes it; -h/-P never follows a
                 # candidate-controlled symlink.
-                subprocess.run(["sudo", "chown", "-h", "-R", "-P",
-                                f"{os.getuid()}:{os.getgid()}", str(snapshot)],
-                               text=True, capture_output=True, check=False)
+                if os.geteuid() != 10001:
+                    subprocess.run(chown_cmd(snapshot), text=True, capture_output=True, check=False)
         if result is None:
             detail = output_tail(process)
             if output_path.stat().st_size >= VERIFY_OUTPUT_LIMIT:
