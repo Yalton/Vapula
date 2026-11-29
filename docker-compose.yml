@@ -1,0 +1,48 @@
+services:
+  vapula:
+    build: .
+    container_name: vapula
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${VAPULA_PORT:-8800}:8800"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - VAPULA_HOST=0.0.0.0
+      - VAPULA_PORT=8800
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - vapula-data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - vapula-ui
+      - vapula-workers
+
+  # Optional local Gitea instance for trying Vapula without an existing forge.
+  # Start with: docker compose --profile gitea up -d && ./scripts/setup-gitea.sh
+  gitea:
+    image: gitea/gitea:1.22
+    container_name: vapula-gitea
+    profiles: ["gitea"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${GITEA_PORT:-3000}:3000"
+    environment:
+      - GITEA__security__INSTALL_LOCK=true
+      - GITEA__server__ROOT_URL=http://localhost:${GITEA_PORT:-3000}/
+      - GITEA__service__DISABLE_REGISTRATION=true
+    volumes:
+      - gitea-data:/data
+    networks:
+      - vapula-ui
+      - vapula-workers
+
+volumes:
+  vapula-data:
+  gitea-data:
+
+networks:
+  vapula-ui:
+  vapula-workers:

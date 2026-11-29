@@ -817,5 +817,22 @@ class PythonVerificationTests(unittest.TestCase):
         self.assertNotIn("candidate pip ran", detail)
         self.assertTrue(passed, detail)
 
+    def test_chown_cmd_omits_sudo_when_root(self):
+        with patch.object(os, "geteuid", return_value=0), \
+                patch.object(os, "getuid", return_value=0), \
+                patch.object(os, "getgid", return_value=0):
+            self.assertEqual(
+                isolation.chown_cmd("/tmp/work"),
+                ["chown", "-h", "-R", "-P", "0:0", "/tmp/work"],
+            )
+        with patch.object(os, "geteuid", return_value=1000), \
+                patch.object(os, "getuid", return_value=1000), \
+                patch.object(os, "getgid", return_value=1000):
+            self.assertEqual(
+                isolation.chown_cmd("/tmp/work"),
+                ["sudo", "chown", "-h", "-R", "-P", "1000:1000", "/tmp/work"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

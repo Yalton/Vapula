@@ -534,7 +534,8 @@ def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
         except PermissionError:
             # Workers run as UID 10001 and may leave mode-0600 runtime state.
             # Reclaim only this controller-prepared checkout, then retry.
-            subprocess.run(["sudo", "chown", "-h", "-R", "-P",
+            prefix = [] if os.geteuid() == 0 else ["sudo"]
+            subprocess.run([*prefix, "chown", "-h", "-R", "-P",
                             f"{os.getuid()}:{os.getgid()}", str(workspace)],
                            check=True, capture_output=True, text=True)
             make_writable(workspace)
