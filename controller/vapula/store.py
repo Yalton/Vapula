@@ -1765,13 +1765,57 @@ class Store(ApprovalsMixin):
                    " ON CONFLICT (thread_id, repo, pr_number) DO UPDATE SET pr_url = excluded.pr_url",
                    (thread_id, after["repo"], after["followups"], number, after["pr_url"] or ""))
         if state == "merged" or closed:
-            db.execute("UPDATE pulls SET state = ? WHERE thread_id = ? AND repo = ? AND pr_number = ?",
-                       ("merged" if state == "merged" else "closed", thread_id, after["repo"], number))
+            if state == "merged":
+                db.execute(
+                    "UPDATE pulls SET state = 'merged', merged_at = CASE WHEN merged_at = '' THEN ? ELSE merged_at END "
+                    "WHERE thread_id = ? AND repo = ? AND pr_number = ?",
+                    (now(), thread_id, after["repo"], number),
+                )
+            else:
+                db.execute("UPDATE pulls SET state = 'closed' WHERE thread_id = ? AND repo = ? AND pr_number = ?",
+                           (thread_id, after["repo"], number))
 
     @staticmethod
     def _pulls(db, thread_id):
-        return [dict(r) for r in db.execute("SELECT series, pr_number, pr_url, state FROM pulls"
-                                            " WHERE thread_id = ? ORDER BY series, pr_number, repo", (thread_id,))]
+        rows = db.execute("SELECT series, pr_number, pr_url, state, merged_at FROM pulls"
+                          " WHERE thread_id = ? ORDER BY series, pr_number, repo", (thread_id,))
+        return [{
+            "series": r["series"],
+            "pr_number": r["pr_number"],
+            "pr_url": r["pr_url"],
+            "state": r["state"],
+            **({"merged_at": r["merged_at"]} if r["merged_at"] else {}),
+        } for r in rows]
+
+    def open_pulls_for_finished_threads(self):
+        """Open PRs on finished threads so post-completion merges/closes on Gitea can be recorded (map-kmtf.10)."""
+        return self._rows(
+            "SELECT p.thread_id, p.repo, p.series, p.pr_number, p.pr_url, t.state AS thread_state "
+            "FROM pulls p JOIN threads t ON t.id = p.thread_id "
+            "WHERE p.state = 'open' AND p.repo != '' AND t.state IN ('done', 'stalled', 'stopped') "
+            "ORDER BY t.updated_at DESC"
+        )
+
+    def record_pull_state(self, thread_id, repo, pr_number, state, *, merged_at=""):
+        """Update an open pull row after a forge refresh; record merged_at on both pulls and threads."""
+        if state not in {"merged", "closed"}:
+            return False
+        ts = merged_at or (now() if state == "merged" else "")
+        with closing(self._connect()) as db, db:
+            cur = db.execute(
+                "UPDATE pulls SET state = ?, merged_at = CASE WHEN ? != '' THEN ? ELSE merged_at END "
+                "WHERE thread_id = ? AND repo = ? AND pr_number = ? AND state = 'open'",
+                (state, ts, ts, thread_id, repo, int(pr_number)),
+            )
+            if cur.rowcount == 0:
+                return False
+            if state == "merged":
+                db.execute(
+                    "UPDATE threads SET merged_at = CASE WHEN merged_at = '' THEN ? ELSE merged_at END, "
+                    "updated_at = ?, version = version + 1 WHERE id = ?",
+                    (ts, now(), thread_id),
+                )
+            return True
 
     @staticmethod
     def _job_branch(db, thread_id):

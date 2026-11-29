@@ -524,6 +524,7 @@ class Engine(workflow_lifecycle.DirectLifecycle):
         self._unmergeable = {}  # thread id -> (head sha, first seen unmergeable)
         self._mirror_linked = set()  # (bead, bead it depends on) seen in bd or linked by this controller
         self._mirror_links_at = 0  # when the next bd dependency link reconcile may run
+        self._pulls_sync_at = 0  # when the next post-completion open-pull refresh may run (map-kmtf.10)
         # container -> broker token of a live Claude Code attempt, for its resumed
         # turns. Memory only: after a restart queued messages become a follow-up task.
         self._grants = {}
@@ -3707,6 +3708,27 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return self.clock() - seen[1] >= MERGEABILITY_CONFIRM_SECONDS
         self._unmergeable[thread["id"]] = (sha, self.clock())
         return False
+
+    def _reconcile_open_pulls(self, *, force=False):
+        """Refresh open pull requests on finished threads so post-completion merges/closes on Gitea are recorded."""
+        if not force and self.clock() < self._pulls_sync_at:
+            return
+        self._pulls_sync_at = self.clock() + 60
+        for row in self.store.open_pulls_for_finished_threads():
+            try:
+                pull = self.git.pull(row["repo"], row["pr_number"])
+            except Exception as exc:  # noqa: BLE001 - transient forge errors retry on the next interval
+                print(f"vapula: pull refresh {row['repo']}#{row['pr_number']} failed: {self._clean(exc)}",
+                      file=sys.stderr)
+                continue
+            if not isinstance(pull, dict):
+                continue
+            if pull.get("merged") or pull.get("merged_at"):
+                merged_at = str(pull.get("merged_at") or now())
+                self.store.record_pull_state(row["thread_id"], row["repo"], row["pr_number"],
+                                             "merged", merged_at=merged_at)
+            elif pull.get("state") == "closed":
+                self.store.record_pull_state(row["thread_id"], row["repo"], row["pr_number"], "closed")
 
     def _wake(self):
         if self.wake is not None:

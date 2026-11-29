@@ -87,7 +87,7 @@ CREATE INDEX IF NOT EXISTS callbacks_due ON callbacks (status, next_at);
 -- merged, or closed (unmerged, or superseded by a new series).
 CREATE TABLE IF NOT EXISTS pulls (
   thread_id TEXT NOT NULL, repo TEXT NOT NULL DEFAULT '', series INTEGER NOT NULL, pr_number INTEGER NOT NULL,
-  pr_url TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open',
+  pr_url TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open', merged_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (thread_id, repo, pr_number));
 CREATE TABLE IF NOT EXISTS pieces (
   thread_id TEXT NOT NULL, piece_id TEXT NOT NULL, repo TEXT NOT NULL, title TEXT NOT NULL,
@@ -467,6 +467,7 @@ MIGRATIONS = {
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
     "messages": {"delivery_kind": "TEXT NOT NULL DEFAULT ''"},
+    "pulls": {"merged_at": "TEXT NOT NULL DEFAULT ''"},
     # The planner's tier for the bead. Unused since the local-small tier was retired: older
     # rows may say 'local-small', and every bead runs on the thread's own agent.
     "beads": {"tier": "TEXT NOT NULL DEFAULT ''"},

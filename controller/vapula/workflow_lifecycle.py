@@ -13,6 +13,7 @@ class DirectLifecycle:
             self._start_follow_ups()
             for thread in self.store.open_direct():
                 self.step(thread)
+            self._reconcile_open_pulls()
             self._reconcile_mirror_links()  # first, so the team mirror's creates reuse its bd listing
             self.team.tick()
 
