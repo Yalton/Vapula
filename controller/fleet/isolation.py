@@ -220,6 +220,22 @@ def env_args(values: dict[str, str]) -> list[str]:
 VERIFIER_CPU_SHARES = 2048
 
 
+def host_mount_path(path: str | Path) -> Path:
+    """Translate a container-local path under FLEET_CONTAINER_DATA_DIR to its host path
+    (FLEET_HOST_DATA_DIR) when the controller runs inside Docker and spawns sibling
+    containers through /var/run/docker.sock (vap-f19t). Returns *path* unchanged when unset."""
+    container_root = os.environ.get("FLEET_CONTAINER_DATA_DIR", "").strip()
+    host_root = os.environ.get("FLEET_HOST_DATA_DIR", "").strip()
+    if not container_root or not host_root:
+        return Path(path)
+    resolved = Path(path).resolve()
+    try:
+        rel = resolved.relative_to(Path(container_root).resolve())
+    except ValueError:
+        return Path(path)
+    return Path(host_root) / rel
+
+
 def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool,
                     create: bool = False, workspace_read_only: bool = False) -> list[str]:
     """The complete container boundary. Keep this list intentionally explicit.
@@ -248,7 +264,7 @@ def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool,
         # host path besides /workspace is mounted, and /home is an empty tmpfs
         # rather than controller state.
         "--tmpfs", f"{WORKER_HOME}:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700",
-        "--mount", f"type=bind,src={workspace},dst=/workspace" +
+        "--mount", f"type=bind,src={host_mount_path(workspace)},dst=/workspace" +
                    (",readonly,bind-recursive=disabled" if workspace_read_only else ""),
         "--workdir", "/workspace",
     ]
@@ -280,7 +296,7 @@ def skills_mount(destination: str) -> list[str]:
         print(f"  skills: no shared skills checkout at {source}; worker starts without fleet skills",
               file=sys.stderr)
         return []
-    return ["--mount", f"type=bind,src={source.resolve()},dst={destination},readonly"]
+    return ["--mount", f"type=bind,src={host_mount_path(source.resolve())},dst={destination},readonly"]
 
 
 def fleet_instructions() -> str:
@@ -717,12 +733,13 @@ def _python_prefetch(snapshot: Path, wheelhouse: Path, requirements: Path, image
     make_worker_writable(wheelhouse)
     hashed = any("--hash=" in line for line in lines)
     name = _name("py-prefetch")
+    host_wheelhouse = host_mount_path(wheelhouse)
     args = _hardening_args(name, wheelhouse, network="bridge", detached=False, create=True)
-    args[args.index(f"type=bind,src={wheelhouse},dst=/workspace")] = \
-        f"type=bind,src={wheelhouse},dst={WHEELHOUSE}"
+    args[args.index(f"type=bind,src={host_wheelhouse},dst=/workspace")] = \
+        f"type=bind,src={host_wheelhouse},dst={WHEELHOUSE}"
     args[args.index("--workdir") + 1] = "/tmp"
     args += [
-        *PYTHON_ENV, "--mount", f"type=bind,src={requirements},dst={PYTHON_REQUIREMENTS},readonly",
+        *PYTHON_ENV, "--mount", f"type=bind,src={host_mount_path(requirements)},dst={PYTHON_REQUIREMENTS},readonly",
         "--entrypoint", "/bin/sh", image, "-c",
         f"umask 0007; python -I -m pip download --only-binary :all: "
         f"{'--no-deps ' if complete else ''}{'--require-hashes ' if hashed else ''}"
@@ -888,10 +905,10 @@ def verify_with_status(workspace: str | Path, command: str, *, timeout_seconds: 
                                                             image, timeout)
             if failure:
                 return False, failure, None, None
-            python_mounts = ["--mount", f"type=bind,src={requirements},dst={PYTHON_REQUIREMENTS},readonly"]
+            python_mounts = ["--mount", f"type=bind,src={host_mount_path(requirements)},dst={PYTHON_REQUIREMENTS},readonly"]
             install = ""
             if any_lines:
-                python_mounts += ["--mount", f"type=bind,src={wheelhouse},dst={WHEELHOUSE},readonly"]
+                python_mounts += ["--mount", f"type=bind,src={host_mount_path(wheelhouse)},dst={WHEELHOUSE},readonly"]
                 install = (f"/tmp/venv/bin/python -I -m pip install --quiet --no-index "
                            f"--find-links {WHEELHOUSE} {'--no-deps ' if complete else ''}"
                            f"-r {PYTHON_REQUIREMENTS} && ")

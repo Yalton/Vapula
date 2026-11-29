@@ -11,10 +11,12 @@ services:
     environment:
       - VAPULA_HOST=0.0.0.0
       - VAPULA_PORT=8800
+      - FLEET_WORKER_NETWORK=fleet-workers
+      - FLEET_CONTAINER_DATA_DIR=/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - vapula-data:/data
+      - ${VAPULA_DATA_DIR:-./data}:/data
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - vapula-ui
@@ -40,9 +42,9 @@ services:
       - vapula-workers
 
 volumes:
-  vapula-data:
   gitea-data:
 
 networks:
   vapula-ui:
   vapula-workers:
+    name: fleet-workers

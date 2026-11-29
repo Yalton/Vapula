@@ -835,5 +835,24 @@ class PythonVerificationTests(unittest.TestCase):
             )
 
 
+    def test_host_mount_path_translates_container_data_dir(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLEET_CONTAINER_DATA_DIR", None)
+            os.environ.pop("FLEET_HOST_DATA_DIR", None)
+            self.assertEqual(isolation.host_mount_path("/data/workspaces/job1"), Path("/data/workspaces/job1"))
+        with tempfile.TemporaryDirectory() as tmp:
+            container_root = Path(tmp) / "data"
+            ws = container_root / "workspaces" / "job1"
+            ws.mkdir(parents=True)
+            with patch.dict(os.environ, {
+                "FLEET_CONTAINER_DATA_DIR": str(container_root),
+                "FLEET_HOST_DATA_DIR": "/host/vapula/data",
+            }):
+                self.assertEqual(isolation.host_mount_path(ws), Path("/host/vapula/data/workspaces/job1"))
+                self.assertEqual(isolation.host_mount_path("/unrelated/path"), Path("/unrelated/path"))
+                args = isolation._hardening_args("w1", ws, network="fleet-workers", detached=True)
+                self.assertIn("type=bind,src=/host/vapula/data/workspaces/job1,dst=/workspace", args)
+
+
 if __name__ == "__main__":
     unittest.main()

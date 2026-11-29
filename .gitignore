@@ -7,3 +7,5 @@ __pycache__/
 .serena/
 .superpowers/
 .worktrees/
+.env
+/data/

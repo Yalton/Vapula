@@ -8,6 +8,9 @@ export HOME="${HOME:-/data/home}"
 export PYTHONPATH="/app/controller"
 export VAPULA_UI="/app/controller/vapula-ui/dist"
 export FLEET_WORKSPACE_ROOT="${FLEET_WORKSPACE_ROOT:-/data/workspaces}"
+export FLEET_CONTAINER_DATA_DIR="${FLEET_CONTAINER_DATA_DIR:-/data}"
+export FLEET_WORKER_NETWORK="${FLEET_WORKER_NETWORK:-fleet-workers}"
+export TMPDIR="${TMPDIR:-/data/tmp}"
 
 mkdir -p \
   "$HOME/.config/vapula" \
@@ -15,7 +18,29 @@ mkdir -p \
   "$HOME/.local/share/vapula" \
   "$HOME/.local/state/vapula" \
   "$HOME/vapula/projects" \
-  "$FLEET_WORKSPACE_ROOT"
+  "$FLEET_WORKSPACE_ROOT" \
+  "$TMPDIR"
+
+# Auto-detect the host path mounted at /data so sibling worker/verifier containers
+# spawned via /var/run/docker.sock bind-mount the exact host directory (vap-f19t).
+if [ -z "${FLEET_HOST_DATA_DIR:-}" ] && [ -S /var/run/docker.sock ]; then
+  HOST_DATA=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$(hostname)" 2>/dev/null || true)
+  if [ -n "$HOST_DATA" ]; then
+    export FLEET_HOST_DATA_DIR="$HOST_DATA"
+    echo "vapula: sibling worker mounts will map $FLEET_CONTAINER_DATA_DIR -> $FLEET_HOST_DATA_DIR" >&2
+  fi
+fi
+
+# Ensure the worker image exists so the first coding job works without a manual build.
+WORKER_IMG="${FLEET_AGENT_IMAGE:-fleet-worker:latest}"
+if [ "${FLEET_AUTO_BUILD_WORKER_IMAGE:-1}" != "0" ] && [ -S /var/run/docker.sock ] && [ -f /app/controller/worker-image/Dockerfile ]; then
+  if ! docker image inspect "$WORKER_IMG" >/dev/null 2>&1; then
+    echo "vapula: building worker image $WORKER_IMG in background..." >&2
+    (docker build -t "$WORKER_IMG" /app/controller/worker-image >/tmp/worker-image-build.log 2>&1 \
+      && echo "vapula: worker image $WORKER_IMG ready" >&2 \
+      || { echo "vapula: worker image build failed (see /tmp/worker-image-build.log)" >&2; tail -n 20 /tmp/worker-image-build.log >&2; }) &
+  fi
+fi
 
 # Persist GitHub or Gitea token from env if provided.
 if [ -n "${GITHUB_TOKEN:-}" ]; then
