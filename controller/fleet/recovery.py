@@ -16,10 +16,11 @@ import base64
 import os
 import re
 import tempfile
+import tomllib
 from urllib.parse import urlsplit
 from pathlib import Path
 
-from fleet import core_dumps, evidence, flaky, isolation
+from fleet import core_dumps, evidence, flaky, isolation, project
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,8 @@ class Verification:
     exit_code: int | None = None
     # SHA-256 of the primary command's whole output, elapsed times masked (isolation.output_digest).
     output_digest: str | None = None
+    # Non-empty when verification could not run because the environment is broken, naming the missing piece.
+    environment_fault: str = ""
 
 
 # The most a rerun of a failed verification's failing tests may take (vap-p82y): a few
@@ -68,6 +71,48 @@ def _timed_out(passed, detail):
 TOOL_CACHE = ".fleet-cache"
 VERIFY_TIMEOUT_SECONDS = int(os.environ.get("FLEET_VERIFY_TIMEOUT", "300"))
 _ZERO_UNITTESTS = re.compile(r"\bRan\s+0\s+tests?\b")
+_ENV_MISSING_MODULE = re.compile(r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]")
+_ENV_IMPORT_MODULE = re.compile(r"ImportError:\s*No module named ([^\s'\"]+)")
+_ENV_MISSING_CMD = re.compile(r"(?:^|\n)(?:/bin/sh:\s*\d+:\s*)?([^\s:]+):\s*(?:command )?not found\b")
+
+
+def detect_environment_fault(detail: str) -> str | None:
+    """Return a short description naming the missing piece when verification could not run."""
+    if not detail:
+        return None
+    match = _ENV_MISSING_MODULE.search(detail) or _ENV_IMPORT_MODULE.search(detail)
+    if match:
+        return f"missing Python package '{match.group(1)}'"
+    match = _ENV_MISSING_CMD.search(detail)
+    if match:
+        return f"missing command '{match.group(1)}'"
+    for prefix in ("could not create verifier:", "verifier could not be created",
+                   "no Python image for this candidate:",
+                   "offline install from the prefetched wheelhouse failed"):
+        if prefix in detail:
+            for line in detail.splitlines():
+                if prefix in line:
+                    return line.strip()[:200]
+            return prefix.rstrip(":")
+    return None
+
+
+def run_toml_timeout(workspace: Path) -> int | None:
+    """Return the per-repo verification timeout from .vapula/run.toml when valid, else None."""
+    run_toml = Path(workspace) / ".vapula" / "run.toml"
+    if not run_toml.is_file():
+        return None
+    try:
+        parsed = tomllib.loads(run_toml.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw = parsed.get("timeout")
+    low, high = project.VERIFY_TIMEOUT_RANGE
+    if isinstance(raw, int) and not isinstance(raw, bool) and low <= raw <= high:
+        return raw
+    return None
 
 
 def _worker_runtime_path(path: Path) -> bool:
@@ -329,7 +374,7 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
     *capture_exit_code* records the primary command's status for base comparison.
     *skip_tests* runs only the configured E2E check after a publication waiver.
     """
-    timeout = VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    timeout = (run_toml_timeout(candidate.workspace) or VERIFY_TIMEOUT_SECONDS) if timeout_seconds is None else timeout_seconds
     options = {"timeout_seconds": timeout, **({"ecosystem": ecosystem} if ecosystem else {})}
     exit_code = digest = None
     if skip_tests:
@@ -338,8 +383,10 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
         passed, detail, exit_code, digest = isolation.verify_with_status(candidate.workspace, command, **options)
     else:
         passed, detail = isolation.verify(candidate.workspace, command, **options)
+    timed_out = _timed_out(passed, detail)
+    env_fault = "" if (passed or timed_out) else (detect_environment_fault(detail) or "")
     flaky_tests = ()
-    rerun = None if passed or _timed_out(passed, detail) else flaky.rerun_command(command, detail)
+    rerun = None if (passed or timed_out or env_fault) else flaky.rerun_command(command, detail)
     rerun_timeout = rerun and flaky_rerun_timeout(timeout, rerun_seconds() if rerun_seconds else None)
     if rerun and rerun_timeout:
         # One second opinion for the tests that failed (vap-p82y): a pass means the host,
@@ -359,7 +406,8 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
     if not passed or not e2e_command:
         return Verification(passed, detail, _timed_out(passed, detail), flaky_tests,
                             exit_code=None if passed else exit_code,
-                            output_digest=None if passed else digest)
+                            output_digest=None if passed else digest,
+                            environment_fault="" if passed else env_fault)
     try:
         destination = evidence.new_run(candidate.workspace)
     except ValueError as exc:
