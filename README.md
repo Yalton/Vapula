@@ -9,7 +9,18 @@ do the coding.
 
 The controller and web app run on one Linux host next to your own Gitea.
 Local agents use an OpenAI-compatible model server you provide; frontier
-agents use Claude or ChatGPT subscriptions through a credential broker.
+agents use Claude, ChatGPT, Antigravity, or custom CLI subscriptions through
+a credential broker or CLI provider registry.
+
+## Screenshots
+
+| Agent workspace & conversations | Team job task map |
+| --- | --- |
+| ![Agent conversations](docs/screenshots/agent-chat.png) | ![Team job task map](docs/screenshots/team-job.png) |
+
+| Inbox (waiting & stalled items) | Fleet & agent settings |
+| --- | --- |
+| ![Inbox](docs/screenshots/inbox.png) | ![Fleet settings](docs/screenshots/settings.png) |
 
 ## Install from a clone
 
