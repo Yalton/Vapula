@@ -201,6 +201,8 @@ add_file() {
     "{\"branch\":\"main\",\"message\":\"Add $1\",\"content\":\"${content}\"}" >/dev/null
 }
 add_file .gitignore $'__pycache__/\n*.pyc\n'
+add_file .fleet.json $'{"git_authority": {"merge": "agent"}}\n'
+add_file .gitea/workflows/ci.yml $'name: ci\non: [pull_request]\njobs:\n  smoke:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n'
 add_file tests/test_smoke.py $'import unittest\n\n\nclass Smoke(unittest.TestCase):\n    def test_truth(self):\n        self.assertTrue(True)\n\n\nif __name__ == "__main__":\n    unittest.main()\n'
 
 step "throwaway Debian 12 host"
@@ -327,7 +329,7 @@ while :; do
   [ "$seen" = "$last" ] || { echo "$(date -u +%H:%M:%S) ${seen}"; last="$seen"; }
   case "$state" in
     merged) break ;;
-    stalled|failed|stopped) fail "job ${job_id} ended ${state}: $(in_deployer jq -r .reason <<<"$job")" ;;
+    done|stalled|failed|stopped) fail "job ${job_id} ended ${state}: $(in_deployer jq -r .reason <<<"$job")" ;;
     awaiting-ci)
       # The scratch repository's CI: a success status on the PR head, which
       # is what Vapula waits for before it merges into integration.
