@@ -11,7 +11,7 @@ from pathlib import Path
 
 from fleet import isolation as fleet_isolation
 from fleet import settings as fleet_settings
-from vapula import (agents, callbacks, capacity, config, container_exits, engine, gitea, mcp, models,
+from vapula import (agents, callbacks, capacity, config, container_exits, engine, forge, gitea, mcp, models,
                     orchestrator_reports, scan_trigger, server, tickets, worker_events)
 from vapula.bd_mirror import BeadsMirror
 from vapula.opencode_runtime import OpenCodeRuntime
@@ -116,17 +116,10 @@ def stop_worker_listener(httpd):
 
 def main():
     cfg = load_config()
-    token_file = Path(os.environ.get("FLEET_GITEA_TOKEN_FILE")
-                      or Path.home() / ".config/agent-fleet/gitea-token")
-    token = token_file.read_text().strip()
+    client, gitea_url, token = forge.from_env()
     store = Store(Path(os.environ.get("VAPULA_DB")
                        or Path.home() / ".local/state/vapula/vapula.db"),
                   compute=cfg.compute.enabled)  # the compute tables exist only when it is on
-    gitea_url = os.environ.get("GITEA_URL", "")
-    if not gitea_url:
-        raise SystemExit("GITEA_URL is not set; the install configuration "
-                         "(~/.config/agent-fleet/install.env, written by deploy.sh) sets it")
-    client = gitea.Client(gitea_url, token)
     wake = threading.Event()
     opencode_runtime = OpenCodeRuntime(store, wake=wake)
     workers = None

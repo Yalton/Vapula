@@ -3700,7 +3700,9 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
     def _leave_pull_to_owner(self, thread, pull, reason):
         repo, number = thread["repo"], thread["pr_number"]
-        url = pull.get("html_url") or thread["pr_url"] or f"{self.git.base}/{repo}/pulls/{number}"
+        fallback = (self.git.pull_url(repo, number) if hasattr(self.git, "pull_url")
+                    else f"{self.git.base}/{repo}/pulls/{number}")
+        url = pull.get("html_url") or thread["pr_url"] or fallback
         head = (pull.get("head") or {}).get("sha") or ""
         try:
             self.store.queue_owner_merge_pr(repo, number, url, str(reason), head=head, at=self.clock())

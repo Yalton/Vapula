@@ -33,8 +33,10 @@ prerequisites, and no host Node/Python/Beads setup required.
    cp .env.example .env
    ```
 2. **Edit `.env`** with your UI password (`VAPULA_PASSWORD`), model server URL
-   (`FLEET_OPENCODE_BASE_URL`), and Gitea URL + token (`GITEA_URL`, `GITEA_TOKEN`).
-   - Don't have a Gitea instance yet? Start the optional bundled Gitea and run the setup script:
+   (`FLEET_OPENCODE_BASE_URL`), and **either** a GitHub token or Gitea credentials:
+   - **GitHub:** set `GITHUB_TOKEN=<your-personal-or-fine-grained-token>` (no Gitea needed).
+   - **Existing Gitea:** set `GITEA_URL` and `GITEA_TOKEN`.
+   - **Optional bundled Gitea:** start the optional Gitea service and run the setup script:
      ```bash
      docker compose --profile gitea up -d gitea
      ./scripts/setup-gitea.sh

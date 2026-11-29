@@ -28,8 +28,8 @@ RISK_PENDING = "<!-- fleet-risk:pending -->"
 
 
 class GiteaError(RuntimeError):
-    def __init__(self, status, detail):
-        super().__init__(f"Gitea {status}: {detail}")
+    def __init__(self, status, detail, *, forge="Gitea"):
+        super().__init__(f"{forge} {status}: {detail}")
         self.status = status
 
 
@@ -40,9 +40,27 @@ class _NoArchiveRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Client:
+    kind = "gitea"
+
     def __init__(self, base, token):
         self.base = base.rstrip("/")
         self.token = token
+
+    def repo_url(self, repo):
+        return f"{self.base}/{repo}"
+
+    def pull_url(self, repo, number):
+        return f"{self.base}/{repo}/pulls/{number}"
+
+    def repo_info(self, repo):
+        return self.request(f"/repos/{repo}") or {}
+
+    def branch_sha(self, repo, branch):
+        remote = self.request(f"/repos/{repo}/branches/{quote(branch, safe='')}") or {}
+        return ((remote.get("commit") or {}).get("id") or "").strip()
+
+    def update_pull_body(self, repo, number, body):
+        return self.request(f"/repos/{repo}/pulls/{number}", "PATCH", {"body": body})
 
     def request(self, path, method="GET", payload=None):
         return self._request(path, method, payload)[0]

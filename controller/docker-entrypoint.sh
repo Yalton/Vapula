@@ -17,7 +17,16 @@ mkdir -p \
   "$HOME/vapula/projects" \
   "$FLEET_WORKSPACE_ROOT"
 
-# Persist Gitea token from env if provided (or create an empty placeholder so the UI can boot before setup-gitea.sh).
+# Persist GitHub or Gitea token from env if provided.
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  umask 077
+  printf '%s\n' "$GITHUB_TOKEN" > "$HOME/.config/vapula/github-token"
+  export VAPULA_FORGE="${VAPULA_FORGE:-github}"
+elif [ "${VAPULA_FORGE:-}" = "github" ]; then
+  umask 077
+  [ -f "$HOME/.config/vapula/github-token" ] || : > "$HOME/.config/vapula/github-token"
+fi
+
 if [ -n "${GITEA_TOKEN:-}" ]; then
   umask 077
   printf '%s\n' "$GITEA_TOKEN" > "$HOME/.config/vapula/gitea-token"
@@ -59,7 +68,9 @@ print(f"vapula: initialized {cfg_path}")
 PY
 fi
 
-export GITEA_URL="${GITEA_URL:-http://gitea:3000}"
+if [ "${VAPULA_FORGE:-}" != "github" ]; then
+  export GITEA_URL="${GITEA_URL:-http://gitea:3000}"
+fi
 export FLEET_OPENCODE_BASE_URL="${FLEET_OPENCODE_BASE_URL:-http://host.docker.internal:11434/v1}"
 export FLEET_OPENCODE_MODEL="${FLEET_OPENCODE_MODEL:-qwen3-coder:30b}"
 export FLEET_TEAM_MCP_HOST="${FLEET_TEAM_MCP_HOST:-0.0.0.0}"
