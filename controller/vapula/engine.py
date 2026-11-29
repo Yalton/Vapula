@@ -91,7 +91,7 @@ NO_CHANGE = "the agent finished with no change"
 # What a finished worker's checkout gave: the verified candidate, what consume() read, and why it was refused.
 # pending: the project's verification is still running off the engine thread; step again later.
 # note: caveat to surface in the PR body when verification passed despite a pre-existing base failure or no tests/.
-Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pending note", defaults=(False, ""))
+Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pending note environment_fault", defaults=(False, "", ""))
 VERIFYING = "verifying the candidate"
 # Disposable checkouts of a job's starting commit (vap-v352), under the workspace root.
 BASE_VERIFY_PREFIX = "vapula-base-verify-"
@@ -2180,6 +2180,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
 
     def _verified(self, candidate, consumed, verification, settings, attempt=None):
         if not verification.passed:
+            env_fault = getattr(verification, "environment_fault", "")
+            if env_fault:
+                reason = f"environment fault: {env_fault} (verify_command: {settings['verify_command']})"
+                return Gate(candidate, consumed, self._asked_reason(attempt, reason), False, False, "", env_fault)
             return Gate(candidate, consumed, self._asked_reason(
                 attempt, self._verification_reason(verification.detail, settings)), False)
         return Gate(candidate, consumed, "", False, False, verification.note)
@@ -2532,6 +2536,8 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             if gated.pending:
                 return self._verifying(thread)
             if gated.reason:
+                if gated.environment_fault:
+                    return self._fail_environment(thread, attempt, gated.reason)
                 return self._fail_attempt(thread, attempt, gated.reason)
             candidate, (assumptions, request) = gated.candidate, gated.consumed
             evidence.capture_worker(Path(attempt["workspace"]), worker_evidence_path(trusted))
@@ -2976,6 +2982,10 @@ class Engine(workflow_lifecycle.DirectLifecycle):
                 note = self._close_mirrored(bead, why or "done already")
             else:
                 if not verification.passed:
+                    env_fault = getattr(verification, "environment_fault", "")
+                    if env_fault:
+                        reason = f"environment fault: {env_fault} (verify_command: {settings['verify_command']})"
+                        return self._fail_environment(thread, attempt, reason)
                     return self._fail_attempt(thread, attempt,
                                               self._verification_reason(verification.detail, settings))
                 evidence.capture_worker(Path(attempt["workspace"]),
@@ -3550,6 +3560,13 @@ class Engine(workflow_lifecycle.DirectLifecycle):
             return (f"no tests found by `{settings['verify_command']}`: put test files in "
                     "tests/test_*.py at the repository root")
         return "verification failed: " + self._clean(detail, 300)
+
+    def _fail_environment(self, thread, attempt, reason):
+        """End a job as an environment fault rather than retrying or stalling as a code failure."""
+        if self.beaded(thread) and attempt["bead_seq"] >= 1:
+            reason = f"bead {attempt['bead_seq']}/{len(self.store.plan(thread['id'], thread['followups']))}: {reason}"
+        self.store.update_attempt(attempt["id"], detail=reason, finished_at=attempt["finished_at"] or now())
+        self.store.set_state(thread["id"], "failed", reason)
 
     def _fail_attempt(self, thread, attempt, reason):
         if self.goal(thread) is not None and attempt["bead_seq"] >= 1:

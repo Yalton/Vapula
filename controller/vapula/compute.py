@@ -1214,13 +1214,15 @@ class Router:
     VERIFY_CLIENT = _VerifyClient()
     VERIFY_MAX_FRAME = 1 << 20
 
-    def _verify_image_and_cpus(self, snapshot: Path, cfg) -> tuple[str, int] | None:
-        """Pick an allowlisted image and CPU count for verifying *snapshot*, or None."""
+    def _verify_spec(self, snapshot: Path, cfg) -> tuple[str, int, list[str], int | None] | None:
+        """Pick allowlisted image, CPU count, required labels, and optional timeout for *snapshot*."""
         allowed = list(cfg.images)
         if not allowed:
             return None
         image = None
         cpus = 4
+        requires: list[str] = []
+        toml_timeout: int | None = None
         run_toml = snapshot / ".vapula" / "run.toml"
         if run_toml.is_file():
             try:
@@ -1231,15 +1233,34 @@ class Router:
                 cand = parsed.get("image")
                 if isinstance(cand, str) and cand in allowed:
                     image = cand
+                raw_requires = parsed.get("requires")
+                if isinstance(raw_requires, list):
+                    requires = [r.strip() for r in raw_requires if isinstance(r, str) and r.strip()]
                 raw_cpus = parsed.get("cpus")
                 if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool) and 1 <= raw_cpus <= 64:
                     cpus = raw_cpus
+                raw_timeout = parsed.get("timeout")
+                if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) and 60 <= raw_timeout <= 3600:
+                    toml_timeout = raw_timeout
+        if image is None and requires:
+            for label in requires:
+                candidate_image = f"run-{label}:local"
+                if candidate_image in allowed:
+                    image = candidate_image
+                    break
         if image is None:
             if "run-python:local" in allowed:
                 image = "run-python:local"
             else:
                 image = allowed[0]
-        return image, cpus
+        return image, cpus, requires, toml_timeout
+
+    def _verify_image_and_cpus(self, snapshot: Path, cfg) -> tuple[str, int] | None:
+        """Pick an allowlisted image and CPU count for verifying *snapshot*, or None."""
+        spec = self._verify_spec(snapshot, cfg)
+        if spec is None:
+            return None
+        return spec[0], spec[1]
 
     @staticmethod
     def _tar_snapshot(snapshot: Path, destination, *, limit: int = MAX_ARCHIVE_BYTES) -> int:
@@ -1311,10 +1332,10 @@ class Router:
         cfg = self.config().compute
         if not cfg.enabled:
             return None
-        choice = self._verify_image_and_cpus(snapshot, cfg)
-        if choice is None:
+        spec = self._verify_spec(snapshot, cfg)
+        if spec is None:
             return None
-        image, cpus = choice
+        image, cpus, requires, _toml_timeout = spec
         run_timeout = max(1, int(math.ceil(timeout_seconds)))
         # Clean, offline verify: network="none", no caches, never a warm slot, wait=0 (never queue).
         request = {
@@ -1325,8 +1346,11 @@ class Router:
             "network": "none",
             "caches": {},
         }
+        create_payload = {"request": request, "wait": 0}
+        if requires:
+            create_payload["requires"] = requires
         try:
-            status, created, _headers = self.create(self.VERIFY_CLIENT, {"request": request, "wait": 0})
+            status, created, _headers = self.create(self.VERIFY_CLIENT, create_payload)
         except (Refused, BadInput):
             return None
         if status != 201:
@@ -1347,10 +1371,15 @@ class Router:
             return None
         raw_output, truncated, final = streamed
         whole = raw_output.decode("utf-8", errors="replace")
-        if final.get("timed_out") or final.get("exit_code") is None:
+        timed_out = bool(final.get("timed_out")) or final.get("outcome") == "timeout"
+        raw_code = final["exit_status"] if "exit_status" in final else final.get("exit_code")
+        if timed_out:
             detail = f"{whole[-12000:]}\nverification timed out after {timeout_seconds}s".strip()
             return False, detail, None, None
-        code = int(final["exit_code"])
+        if raw_code is None:
+            self._reference_failed(run_id, "controller verify final frame had no exit status")
+            return None
+        code = int(raw_code)
         detail = whole[-12000:]
         if truncated:
             detail += f"\nverifier output exceeded {output_limit} bytes"
