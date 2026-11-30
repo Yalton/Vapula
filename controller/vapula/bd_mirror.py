@@ -11,7 +11,7 @@ from pathlib import Path
 
 class BeadsMirror:
     # Every bd call opens the embedded Dolt store and replays its journal, so it is bound by disk latency, not
-    # CPU. devhost's disk is a virtual HDD that is often busy with worker builds: there a list takes 2-5 s and a
+    # CPU. a controller host's disk is a virtual HDD that is often busy with worker builds: there a list takes 2-5 s and a
     # create 3-17 s (vap-eext), against about 0.7 s and 1.3 s on tmpfs. The timeouts only catch a bd that is
     # truly stuck. Writes get the most room, because a killed create has often already landed, and a retry
     # then creates a duplicate bead (create_child has no external ref to find the first one by).

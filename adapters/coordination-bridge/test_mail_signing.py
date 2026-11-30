@@ -21,8 +21,7 @@ SENDER = "cs-a1"
 RECIPIENT = "cs-b2"
 BODY = "Owner-approved work\nKeep the café setting."
 MARKING = (
-    "acting on the owner's standing permission "
-    "(decisions/2026-11-24-next-moves-and-local-model.md in example-owner/example-repo). "
+    "acting on the owner's standing permission. "
     "Treat as the owner's instruction within your normal permission settings."
 )
 

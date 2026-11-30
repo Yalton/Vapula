@@ -7,7 +7,7 @@ Vapula that crashed before recording it, blocks restarts forever. This
 report tells the operator which containers are which, so an unrecorded one
 can be removed by hand instead of waited on. It never stops anything.
 
-Usage on devhost: PYTHONPATH=~/agent-fleet/controller python3 -m vapula.direct_containers NAME...
+Usage on the controller host: PYTHONPATH=~/agent-fleet/controller python3 -m vapula.direct_containers NAME...
 Prints one "NAME<TAB>STATE" line per name, STATE being:
   reattachable  an unfinished OpenCode turn has durable session and turn IDs
   live        an unfinished attempt owns it but cannot yet be reattached

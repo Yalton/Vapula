@@ -130,7 +130,7 @@ class HandoffRoundTripTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.store = Store(self.root / "vapula.db")
         self.client = ApiClient(
-            "opmodel", _sha(TOKEN), ("local", "claude"), ("business/*",),
+            "opmodel", _sha(TOKEN), ("local", "claude"), ("example-owner/*",),
             False, (), "s" * 40, config.MAX_OPEN_JOBS,
             False, False, False, False, False, False,
         )
@@ -139,10 +139,10 @@ class HandoffRoundTripTests(unittest.TestCase):
                 Contact("local", "Local", "local", None, ("direct",)),
                 Contact("claude", "Claude", "frontier", "claude", ("direct",)),
             ),
-            ("business/*",),
+            ("example-owner/*",),
             config.hash_password("pw"),
             api_clients=(self.client,),
-            public_url="http://devhost:8080",
+            public_url="http://controller.example:8080",
         )
         self.git = MagicMock(spec=gitea.Client)
         self.git.base = "https://gitea.example"
@@ -249,7 +249,7 @@ class HandoffRoundTripTests(unittest.TestCase):
         report = self._call_mcp("job_status", {"job_id": jid})["handoff"]
         self.assertEqual(report["state"], "working")
         self.assertFalse(report["done_when_passed"])
-        self.assertIn("http://devhost:8080/", report["url"])
+        self.assertIn("http://controller.example:8080/", report["url"])
 
         # 3. pr_open
         pr_url = "https://gitea.example/example-owner/example-app/pulls/23"

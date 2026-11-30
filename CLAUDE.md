@@ -10,5 +10,5 @@ cd controller && python3 -m pytest tests -q
 
 ## Notes
 
-- Fleet orchestrator, compute offload (`bin/vapula`), controller (`controller/`), and runner (`runner/`) on `devhost`.
+- Fleet orchestrator, compute offload (`bin/vapula`), controller (`controller/`), and runner (`runner/`).
 - See [README.md](README.md) and `docs/` for controller, runner, and compute-offload specifications.

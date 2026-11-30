@@ -1,6 +1,6 @@
 [Unit]
 Description=Scan tracked Gitea repos and start one agent per unclaimed issue
-Documentation=file:///opt/vapula/docs/design.md
+# See docs/design.md in the Vapula repository.
 # After Vapula, whose ExecStartPre applies vapula-firewall: at boot no
 # scan launches a worker before workers are kept off Vapula's port 8800.
 After=vapula.service

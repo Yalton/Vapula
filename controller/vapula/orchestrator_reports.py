@@ -51,12 +51,12 @@ ENV_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("env_blocked", re.compile(r"^\s*env_blocked\b", re.IGNORECASE)),
     ("uninitialized git submodule", re.compile(
         r"(?:git\s+submodule\s+update|submodule[^.\n]{0,80}(?:not\s+checked\s+out|not\s+initialized|uninitialized|empty)|"
-        r"initialized\s+[`'\"]?[a-z0-9_./-]+\s+submodule|git@repo\.example\.co)",
+        r"initialized\s+[`'\"]?[a-z0-9_./-]+\s+submodule|git@[a-z0-9.-]+:)",
         re.IGNORECASE,
     )),
     ("unmounted host path", re.compile(
         r"(?:/data\s+is\s+not\s+mounted|not\s+mounted\s+in\s+this\s+environment|"
-        r"(?:/data/projects/|/home/user/)[^\n]{0,160}(?:does\s+not\s+exist|do\s+not\s+exist|not\s+found|unavailable|not\s+mounted))",
+        r"(?:/data/[a-z0-9._-]+/|/home/[a-z0-9._-]+/)[^\n]{0,160}(?:does\s+not\s+exist|do\s+not\s+exist|not\s+found|unavailable|not\s+mounted))",
         re.IGNORECASE,
     )),
     ("ssh auth/host-key failure", re.compile(

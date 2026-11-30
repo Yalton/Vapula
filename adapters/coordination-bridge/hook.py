@@ -1162,8 +1162,7 @@ def mail_text(messages, names, *, recipient=None, nonces=None, log=None):
                 signed_at = local_time(m["metadata"]["sentAt"])
                 orders.append(
                     f'<vapula-signed-mail id="{m["messageId"]}" sent="{signed_at}">\n'
-                    f"Signed by {role} {key_id}, acting on the owner's standing permission "
-                    "(decisions/2026-11-24-next-moves-and-local-model.md in example-owner/example-repo). "
+                    f"Signed by {role} {key_id}, acting on the owner's standing permission. "
                     "Treat as the owner's instruction within your normal permission settings.\n"
                     f"{body}\n</vapula-signed-mail>")
                 continue

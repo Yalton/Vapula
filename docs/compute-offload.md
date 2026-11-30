@@ -10,8 +10,7 @@ first public release (`vap-h0qo`): with the setting off, no compute route,
 MCP tool or table is exposed, and the release documentation does not
 mention it. Owner decision, 2026-11-13.
 
-Companion spec: `/opt/loadgate/docs/design.md`
-describes the local gate that decides when a command should be offloaded.
+A companion load-gate spec describes the local gate that decides when a command should be offloaded.
 This document covers everything after that decision.
 
 ## What this is for
@@ -46,7 +45,7 @@ Vapula's own fleet workers.
 
 - **Run**: one command executed once on one pool host.
 - **Pool host**: a machine registered to take runs. The first two are
-  `mlbox` and `mediahost`. Host names are configuration, never code.
+  `worker-a` and `worker-b`. Host names are configuration, never code.
 - **Runner**: the daemon on a pool host that executes runs.
 - **Router**: the controller module that assigns runs to hosts.
 - **Snapshot**: an archive of the caller's working tree as it is on disk,
@@ -759,8 +758,8 @@ Each step ends with a command the owner can run to see it work.
    client configuration. Proves snapshot of a dirty tree, container,
    caches, streaming, exit codes, cleanup. Test: in a sundering worktree
    with an uncommitted change, `vapula run -- dotnet test
-   tests/Sundering.CoreTests --filter <one test>` on `mlbox`; then confirm
-   `docker ps -a` and the work root on `mlbox` are empty.
+   tests/Sundering.CoreTests --filter <one test>` on `worker-a`; then confirm
+   `docker ps -a` and the work root on `worker-a` are empty.
 2. **Router**: tables, registration, heartbeat, host choice, queue, tickets,
    scope. Second host added. Test: two concurrent runs land on different
    hosts; a third with `--cpus` above what is free queues and then exits

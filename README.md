@@ -1,16 +1,16 @@
 # Vapula
 
-Vapula is a self-hosted system for assigning software work to coding agents
-and watching it through review. It combines a messaging-style web app, a
-scheduled repository fleet, and a job API. A task can go to one named agent
-or to a team with a lead, builders, and reviewers. The controller handles
-scheduling, isolated execution, verification, and pull requests; the agents
-do the coding.
+Vapula is a self-hosted system for assigning software work to coding agents,
+coordinating live sessions, maintaining repositories, and offloading heavy
+builds and tests. It combines a messaging-style web app, a scheduled repository
+fleet, a multi-agent team orchestrator, a compute-pool runner, an agent
+coordination hub, and an HTTP/MCP job API.
 
-The controller and web app run on one Linux host next to your own Gitea.
-Local agents use an OpenAI-compatible model server you provide; frontier
-agents use Claude, ChatGPT, Antigravity, or custom CLI subscriptions through
-a credential broker or CLI provider registry.
+The controller and web app run on one Linux host (via Docker Compose or
+bare-metal systemd) alongside **GitHub** or your own **Gitea / Forgejo**
+instance. Local agents use an OpenAI-compatible model server you provide;
+frontier agents use Claude, OpenAI Codex, Antigravity, or custom CLI-spawnable
+providers through a credential broker or provider registry.
 
 ## Screenshots
 
@@ -51,76 +51,123 @@ prerequisites, and no host Node/Python/Beads setup required.
 > systemd-managed deployments with `deploy.sh`, see the
 > [controller installation guide](controller/README.md#install-from-a-public-clone).
 
-## A typical task
+## Features
 
-In the Vapula UI, choose an agent, a writable Gitea repository, and an
-instruction. The task becomes a thread where you can follow the agent's work,
-send a follow-up, or stop it. The worker runs in a disposable container with
-a checkout of that repository. When it produces a change, the controller
-checks it and records its branch and pull request in the thread. The same
-flow is available through the HTTP job API and MCP server.
+### Direct tasks & goal jobs
+- **Direct tasks:** Pick an agent, a writable GitHub or Gitea repository, and an
+  instruction. Each task becomes a thread where you can follow live progress,
+  send follow-ups, or stop it. Workers run in disposable Docker containers; when
+  a change passes verification, the controller records the branch and pull
+  request in the thread.
+- **Goal jobs:** Run an iterative loop on one branch until a `stop_command`
+  passes or a `metric_command` hits a target (`min`/`max`). Supports `keep: all`
+  or `keep: best`, iteration/time/token caps, and automatic stuck detection.
 
-For larger work, create a **team job**. A lead breaks the instruction into
-pieces, builders work on them, piece reviewers check the changes, and a final
-reviewer checks the combined result. Team members can message each other
-within their job; the owner can address a specific member from the thread.
-Teams can work across several repositories and can use ordered epics. A named
-standing team reuses its roster and receives a bounded summary of earlier
-successful jobs.
+### Projects & multi-agent teams
+- **Team jobs:** For larger work, a lead breaks the instruction into pieces,
+  builders implement them, piece reviewers check each piece, and a final
+  reviewer checks the combined integration branch. Team members message each
+  other via `/team-mcp` (`send_to_agent`, `read_inbox`, `list_team`), and the
+  owner can steer individual members. Teams support multiple repositories,
+  ordered epics, and named standing teams that retain a bounded summary of
+  earlier successful runs. The final pull request to the default branch is left
+  for a human to review and merge.
+- **Unified Projects view:** Track both team jobs and shared-Beads project runs
+  in one place — including live epic dependency graphs, PR/CI status, owner-wait
+  indicators, and per-project weekly usage budgets with daily pacing.
+
+### Maintained repositories (opt-in security & upkeep)
+- **Dedicated UI & PR-gated enrollment:** The **Maintained repos** view lets you
+  enroll, inspect, or remove repositories. Maintenance policy lives in a
+  protected default-branch `.fleet.json`; the UI proposes enrollment or removal
+  as a pull request so the owner reviews and merges the change before anything
+  activates.
+- **Security advisory scanning:** For enrolled **Go** and **Python**
+  repositories (with a protected default branch and Actions workflows), the
+  scanner periodically checks OSV, GitHub advisories, and `govulncheck`
+  reachability on a configurable `daily` or `weekly` schedule.
+- **Periodic upkeep scanning:** On a configurable `weekly` or `monthly`
+  schedule, deterministic producers check for end-of-support / EOL dependencies,
+  abandoned packages, missing lockfiles, and host-breakage / live-check
+  scenarios.
+- **Bounded, reviewable intake:** New issues are deduplicated and capped by
+  `max_new_issues`. Upkeep workers open PRs with explanations and regression
+  checks; findings that require human judgment are filed with the
+  `maintenance-decision` label and never auto-dispatched.
+
+### Inbox & owner approvals
+- **One triage queue:** The **Inbox** surfaces threads waiting on your reply,
+  stalled runs (dismissible, with automatic 7-day expiry), and batched
+  questions/approvals queued by running or connected agent sessions via
+  `ask_owner`.
+
+### Connected agents & coordination
+- **Live session roster:** The **Connected agents** view displays active
+  workstation and remote coding sessions (OpenCode, Claude Code, Antigravity,
+  etc.) reporting heartbeats through the
+  [Coordination API](controller/docs/coordination-api.md), along with each
+  repository's ready and in-progress Beads.
+- **Agent mailbox & handoffs:** The `adapters/coordination-bridge` MCP server
+  and `adapters/opencode-vapula` plugin provide Ed25519-signed agent-to-agent
+  mail, owner approval prompts, presence hooks, and gated Bead delegation
+  handoffs between sessions.
+
+### Compute offload & pool runner
+- **Offload heavy commands:** Run full test suites, builds, or multi-core jobs
+  on idle Docker-capable pool hosts from your workstation or fleet workers with
+  `bin/vapula run --wait 1800 -- <command>`.
+- **Per-repo configuration & warm pools:** Repositories declare images,
+  requirements, memory limits, environment variables, and timeouts in
+  `.vapula/run.toml`. The [compute-pool runner](runner/README.md) manages warm
+  container slots, shared caches, core allocation, and cleanup.
+
+### Agents, credential broker & safety
+- **Flexible agent roster:** Configure named agents in Settings with their own
+  engine, model, and allowed modes (`direct`, `tickets`, or both). Supports
+  OpenCode (local OpenAI-compatible servers or Codex), Claude Code, Antigravity
+  (auto-detected via `agy models`), a pluggable CLI-spawnable frontier provider
+  registry, and automatic frontier routing with optional local fallback.
+- **Credential broker & usage gating:** Frontier subscription logins stay on the
+  host inside the credential broker — never inside worker containers. The broker
+  meters usage, enforces weekly/daily usage gates and orchestrator daily caps,
+  and injects a one-time 85% token-budget wrap-up warning before hard limits.
+- **Verification & quality controls:** Disposable container isolation,
+  fresh-context **publication review** (with risk ratings on PRs), optional
+  Sysbox **live-check** sandboxing, a read-only **module catalog** so
+  credential-less workers can search reusable repos, remote MCP forwarding, and
+  automated review-theme mining and track-record tracking.
 
 ## How work enters Vapula
 
 | Entry point | What it does |
 | --- | --- |
-| Web app | Start direct or team jobs, view agent conversations and team progress, steer jobs, and manage agents and fleet settings. |
-| [Job API and MCP](controller/docs/job-api.md) | Let another service or coding assistant submit, follow, message, and stop jobs with a scoped client token. The Streamable HTTP MCP endpoint is `POST /mcp` on Vapula's port; it exposes tools such as `submit_job`, `job_status`, `wait_for_job`, and `list_agents`. |
-| Repository scanner | Finds trusted Gitea issues marked `agent`, projects them into the fleet's Beads queue, claims ready work, and launches ticket workers. |
-| Shared Beads (optional) | For repositories explicitly enrolled with the Beads server, the scanner can also claim ready beads directly. Labels can hand work to a named agent or standing team. Enrollment is per repository; Vapula does not enroll every repository automatically. |
+| Web app | Start direct, goal, or team jobs; monitor Projects, Maintained repos, Inbox, and Connected agents; steer runs and manage fleet settings. |
+| [Job API & MCP](controller/docs/job-api.md) | Submit, follow, message, and stop jobs with a scoped client token. The Streamable HTTP MCP endpoint is `POST /mcp` (`submit_job`, `job_status`, `wait_for_job`, `list_agents`, project handoff tools, etc.). |
+| Repository scanner | Polls trusted issues marked `agent` and enrolled maintenance repos, projects work into the Beads queue, claims ready work, and launches isolated workers. |
+| [Shared Beads](docs/beads.md) (optional) | For explicitly enrolled repositories, the scanner claims ready Beads directly; labels can route work to a named agent or standing team. Without the shared server, the scanner keeps its own local queue. |
+| [Coordination API](controller/docs/coordination-api.md) | Registers external/workstation agent sessions, relays agent-to-agent mail and owner questions, and coordinates gated Bead delegation. |
+| [Compute offload](docs/compute-offload.md) | `bin/vapula run` ships a repository snapshot to an idle pool runner and streams container output back. |
 
-The shared Beads server is optional; without it the scanner keeps its own
-local queue. When installed, it lets an enrolled repository's work be seen
-from a workstation and by the fleet. A team can receive loose beads as well as an
-epic whose children have dependencies; it does not require every task to fit
-one rigid team plan.
-
-There is also a separate, worker-only `POST /team-mcp` endpoint. It gives a
-running team member `send_to_agent`, `read_inbox`, and `list_team` tools for
-messages inside that job. It is distinct from the client-facing `/mcp` job API.
-
-## Agents, teams, and the fleet
-
-Agents are named contacts with their own engine, model, and allowed modes
-(`direct` tasks, `tickets`, or both). The Settings page controls agents, the
-default team roster, worker limits, and the local model endpoint. Supported
-engines include OpenCode with a local or Codex model, Claude Code with a Claude
-model, and an automatic frontier choice with an optional local fallback.
-
-The scanner is the deterministic scheduler: it discovers, claims, launches,
-reconciles, and retries work. Beads supplies a durable, dependency-aware queue
-and shared task state for enrolled repositories. Gitea remains the place for
-human-facing issues, code, CI, and pull requests. Team pieces merge into an
-integration branch after their checks and reviews; the resulting pull request
-to the repository's default branch is left for a human to review and merge.
-
-Repository maintenance is opt-in. For enrolled forks, the fleet can discover
-dependency and security advisories and schedule bounded upkeep work. Its
-policy lives in the repository's `.fleet.json`; the UI proposes enrollment or
-disabling through a pull request so the owner can review the change.
-
-Workers use disposable containers and share a launch contract. The credential
-broker keeps subscription logins off workers. Vapula stores conversations and
-team progress for inspection and recovery after a controller restart.
+There is also a separate, worker-only `POST /team-mcp` endpoint that gives
+running team members `send_to_agent`, `read_inbox`, and `list_team` tools inside
+their job. It is distinct from the client-facing `/mcp` job API.
 
 ## Repository guide
 
 | Path | Purpose |
 | --- | --- |
-| [controller/](controller/) | Scanner, Vapula server and UI, team engine, workers, broker, deployment units, and tests. |
-| [controller/docs/job-api.md](controller/docs/job-api.md) | HTTP and MCP job API, tokens, team jobs, and client setup. |
-| [docs/runbook.md](docs/runbook.md) | Operating an install: running services, routine commands, tokens, holds, and team jobs. |
-| [docs/design.md](docs/design.md) | Fleet scheduling and trust boundaries. |
-| [docs/beads.md](docs/beads.md) | Beads queue and memory, the shared server, enrollment, and agent and team handoff. |
-| [bin/](bin/) | Workstation commands, including Beads enrollment and fleet handoff. |
+| [controller/](controller/) | Fleet scanner, Vapula server and web UI, team engine, repository maintenance, worker harnesses, credential broker, module catalog, evals, systemd units, and tests. |
+| [runner/](runner/) | Compute-pool runner daemon (`vapula_runner`), warm container pools, runner images, and host installer ([runner/README.md](runner/README.md)). |
+| [adapters/](adapters/) | Workstation and harness integrations: `coordination-bridge` (mailbox MCP & hooks) and `opencode-vapula` (OpenCode plugin). |
+| [bin/](bin/) | Workstation CLIs: `vapula` (compute offload), `beads-enroll` / `beads-init` / `beads-doctor` / `beads-migrate`, `fleet-handoff`, `install-presence-hook`, and `sync-fleet-skills`. |
+| [architecture/](architecture/) | LikeC4 architecture maps for the controller, fleet scanner, runner, adapters, and web UI. |
+| [controller/docs/job-api.md](controller/docs/job-api.md) | HTTP and MCP job API, client tokens, team/goal jobs, and callbacks. |
+| [controller/docs/coordination-api.md](controller/docs/coordination-api.md) | Live session registration, heartbeats, mailbox, owner approvals, and delegation handoffs. |
+| [controller/docs/remote-mcps.md](controller/docs/remote-mcps.md) | Configuring remote MCP servers for fleet workers. |
+| [docs/runbook.md](docs/runbook.md) | Operating an install: running services, routine commands, tokens, holds, team jobs, compute pool, and Sysbox live checks. |
+| [docs/design.md](docs/design.md) | Fleet scheduling, publication review, track record, goal jobs, and trust boundaries. |
+| [docs/beads.md](docs/beads.md) | Beads queue and repository memory, shared server, enrollment, and agent/team handoff. |
+| [docs/compute-offload.md](docs/compute-offload.md) | Compute-pool architecture, `vapula run`, `.vapula/run.toml`, and trust model. |
 
 ## License and community
 

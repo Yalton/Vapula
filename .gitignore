@@ -3,6 +3,8 @@ __pycache__/
 *.zip
 
 # Personal agent settings and runtime state stay on each machine.
+.agents/
+.beads.embedded-*/
 .claude/
 .serena/
 .superpowers/

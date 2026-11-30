@@ -1,6 +1,6 @@
 """Operation-map orchestrator handoff contract v1.0 (vap-b526.1).
 
-Implements Vapula's side of ``specs/orchestrator-handoff.md`` (owned by ``example-owner/example-repo``):
+Implements Vapula's side of the orchestrator handoff spec:
 - Work Order & Cancel Request schema validation and SemVer major-version negotiation.
 - Extraction of fenced ```` ```json opmodel-handoff ```` blocks from job instructions.
 - Canonical 6-state StatusReport projection (claimed, working, pr_open, done, blocked, cancelled).

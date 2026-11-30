@@ -601,7 +601,7 @@ class PresenceTests(unittest.TestCase):
                                   ("register", "discover", "message", "message:any-repo")),
         )))
         self.app.cfg = self.cfg
-        _, sender = self.register("desk", repo="example-owner/example-repo")
+        _, sender = self.register("desk", repo="yalt/example-repo")
         _, gone = self.register("repoless-1", token=PEER_TOKEN, repo=None)
         self.assertEqual(self.call("DELETE", f'/api/v1/coordination/sessions/{gone["sessionId"]}',
                                    gone["sessionToken"])[0], 200)

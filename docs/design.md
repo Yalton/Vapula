@@ -565,7 +565,7 @@ owner login" and mines nothing. At most 80 Gitea requests per repository.
 **Grouping: the local model first, a phrase heuristic as the fallback.** The
 comments (the newest 60 by pull request, each trimmed to 300 characters) go
 to the local model at `FLEET_OPENCODE_BASE_URL` (the llama.cpp server on
-llmhost; model `FLEET_OPENCODE_MODEL`), which answers JSON themes naming the
+llm-host; model `FLEET_OPENCODE_MODEL`), which answers JSON themes naming the
 comment ids it groups; ids it invents are dropped. The endpoint is an
 allow-list, so this never spends money: every address it resolves to must be
 loopback or private, and it must not be the subscription broker

@@ -268,7 +268,7 @@ FAKE_IPTABLES = textwrap.dedent("""\
 """)
 # The owner's devhost values, as an operator keeps them in ~/.config/agent-fleet/deploy.env
 # (the code has no built-in ones). Most tests deploy with this file and no other.
-DEVBOX_INSTALL = """FLEET_HOST=yalt@192.168.1.154
+DEVBOX_INSTALL = """FLEET_HOST=ops@192.168.1.154
 GITEA_URL=https://gitea.example
 VAPULA_EXPOSURE=legacy-lan
 VAPULA_PUBLIC_ORIGIN=

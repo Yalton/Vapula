@@ -75,7 +75,7 @@ class ResolveTests(unittest.TestCase):
     def test_no_default_names_an_owner_address(self):
         for key, (default, _) in ic.KEYS.items():
             with self.subTest(key):
-                self.assertNotRegex(default or "", r"192\.168\.|example|\byalt\b|vapula-bot")
+                self.assertNotRegex(default or "", r"192\.168\.|\byalt\b|vapula-bot")
 
     def test_a_required_file_that_is_missing_names_the_example(self):
         with self.assertRaisesRegex(ic.InstallConfigError, "install.env.example"):

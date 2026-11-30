@@ -179,7 +179,7 @@ class _Pool:
     Before this, each call opened a connection and closed it; the last close of
     a WAL database checkpoints and deletes the -wal and -shm files, so every
     call recreated, wrote, fsynced and deleted them again (~20 MB/min of
-    mostly-cancelled writes on devhost). Now a connection goes back to the pool
+    mostly-cancelled writes on a busy host). Now a connection goes back to the pool
     and the WAL persists for the Store's life.
 
     A connection is checked out by one thread at a time and handed back only
