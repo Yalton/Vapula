@@ -46,9 +46,9 @@ class McpTests(unittest.TestCase):
                            Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
                           (), config.hash_password("pw"),
                           api_clients=(client(contacts=("local", "claude", "frontier"),
-                                              callback_hosts=("ancilla.lan",)),
+                                              callback_hosts=("cibot.lan",)),
                                        client("other", OTHER_TOKEN, contacts=("local",))),
-                          public_url="http://devhost:8800", mcp_origins=("http://localhost:6274",))
+                          public_url="http://ctrlhost:8800", mcp_origins=("http://localhost:6274",))
         self.engine = MagicMock()
         self.engine.post_message.return_value = "delivered"
         self.wake = threading.Event()
@@ -81,7 +81,7 @@ class McpTests(unittest.TestCase):
         return result
 
     def submit(self, token=TOKEN, **arguments):
-        result = self.tool("submit_job", token=token, **{"contact": "local", "repo": "yalt/lab",
+        result = self.tool("submit_job", token=token, **{"contact": "local", "repo": "acme/lab",
                                                           "task": "add a test", **arguments})
         self.assertFalse(result["isError"], result)
         return result["structuredContent"]
@@ -127,7 +127,7 @@ class McpTests(unittest.TestCase):
         self.store = Store(Path(self.dir.name) / "compute.db", compute=True)
         self.app.store = self.app.compute_router.store = self.store
 
-    def grant_compute(self, repos=("yalt/lab-*",)):
+    def grant_compute(self, repos=("acme/lab-*",)):
         caller, other = self.app.cfg.api_clients
         self.app.cfg = dataclasses.replace(
             self.app.cfg, api_clients=(dataclasses.replace(caller, may_run_compute=True, repos=repos), other))
@@ -156,17 +156,17 @@ class McpTests(unittest.TestCase):
         self.grant_compute()
         self.enable_compute()
         inputs = {"commit": "a" * 40, "command": ["pytest", "-q"]}
-        for repository in ("yalt/private", "someone/lab-allowed"):
+        for repository in ("acme/private", "someone/lab-allowed"):
             reason = self.refused("submit_run", repository=repository, **inputs)
             self.assertIn("HTTP 403", reason)
-        self.assertIn("HTTP 400", self.refused("submit_run", repository="yalt/..", **inputs))
-        self.assertIn("HTTP 400", self.refused("submit_run", repository="yalt/lab-allowed",
+        self.assertIn("HTTP 400", self.refused("submit_run", repository="acme/..", **inputs))
+        self.assertIn("HTTP 400", self.refused("submit_run", repository="acme/lab-allowed",
                                               commit="main", command=["true"]))
         self.engine.git.open_commit_archive.assert_not_called()
         self.assertEqual(self.tool("list_runs")["structuredContent"], {"runs": []})
-        run_id = self.tool("submit_run", repository="yalt/lab-allowed", **inputs)["structuredContent"]["run_id"]
+        run_id = self.tool("submit_run", repository="acme/lab-allowed", **inputs)["structuredContent"]["run_id"]
         status = self.tool("run_status", run_id=run_id)["structuredContent"]
-        self.assertEqual(status["repo"], "yalt/lab-allowed")
+        self.assertEqual(status["repo"], "acme/lab-allowed")
         self.assertIsNone(status["output_tail"])
 
     def test_submit_returns_while_the_run_is_waiting_and_stop_releases_it(self):
@@ -186,7 +186,7 @@ class McpTests(unittest.TestCase):
 
         with patch.object(router, "_assign", side_effect=wait_before_assign):
             started = time.monotonic()
-            result = self.tool("submit_run", repository="yalt/lab-allowed", commit="c" * 40, command=["true"])
+            result = self.tool("submit_run", repository="acme/lab-allowed", commit="c" * 40, command=["true"])
             try:
                 self.assertLess(time.monotonic() - started, 4)
                 self.assertTrue(waiting.wait(2))
@@ -253,14 +253,14 @@ class McpTests(unittest.TestCase):
         self.assertEqual(status, 401)  # the owner's session is not a client
 
     def test_origin_must_be_absent_or_allowed(self):
-        for origin in ("http://evil.example", "http://devhost:8800.evil.example", "null", "http://localhost:6275"):
+        for origin in ("http://evil.example", "http://ctrlhost:8800.evil.example", "null", "http://localhost:6275"):
             with self.subTest(origin=origin):
                 status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"Origin": origin})
                 self.assertEqual(status, 403)
         status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=None,
                                  headers={"Origin": "http://evil.example"})
         self.assertEqual(status, 403)  # refused before the token is even looked at
-        for origin in ("http://devhost:8800", "http://devhost:8800", "http://localhost:6274"):
+        for origin in ("http://ctrlhost:8800", "http://ctrlhost:8800", "http://localhost:6274"):
             with self.subTest(origin=origin):
                 self.rpc("ping", headers={"Origin": origin})
 
@@ -289,8 +289,8 @@ class McpTests(unittest.TestCase):
 
     # -- tools
     def test_submit_job_creates_the_same_thread_as_the_rest_api(self):
-        result = self.tool("submit_job", contact="local", repo="yalt/lab", task="  add a test ",
-                           client_ref="t-1", callback_url="https://ancilla.lan/hook")
+        result = self.tool("submit_job", contact="local", repo="acme/lab", task="  add a test ",
+                           client_ref="t-1", callback_url="https://cibot.lan/hook")
         self.assertFalse(result["isError"])
         data = result["structuredContent"]
         self.assertTrue(data["created"])
@@ -298,7 +298,7 @@ class McpTests(unittest.TestCase):
         row = self.store.thread(data["job"]["id"])
         self.assertEqual((row["kind"], row["contact"], row["repo"], row["instruction"], row["api_client"],
                           row["client_ref"], row["callback_url"]),
-                         ("direct", "local", "yalt/lab", "add a test", "ancilla", "t-1", "https://ancilla.lan/hook"))
+                         ("direct", "local", "acme/lab", "add a test", "cibot", "t-1", "https://cibot.lan/hook"))
         rest = json.loads(self.app.handle("GET", f"/api/v1/jobs/{row['id']}", {"Authorization": f"Bearer {TOKEN}"},
                                           b"")[2])
         self.assertEqual(data["job"], rest)
@@ -311,14 +311,14 @@ class McpTests(unittest.TestCase):
         job = self.submit(base_branch="opmodel")["job"]
         self.assertEqual(job["base_branch"], "opmodel")
         self.assertEqual(self.store.thread(job["id"])["base_branch"], "opmodel")
-        error = self.refused("submit_job", contact="local", repo="yalt/lab", task="x", base_branch="missing")
-        self.assertIn("Unknown base branch 'missing' in yalt/lab", error)
+        error = self.refused("submit_job", contact="local", repo="acme/lab", task="x", base_branch="missing")
+        self.assertIn("Unknown base branch 'missing' in acme/lab", error)
         self.assertEqual(len(self.store.open_direct()), 1)
 
     def test_submit_job_can_create_a_team_job_through_the_job_api(self):
         self.app.settings_path = Path(self.dir.name) / "fleet.json"
         write_settings(self.app.settings_path)
-        result = self.tool("submit_job", kind="team", repos=["yalt/lab", "yalt/kit"], task="add co-op",
+        result = self.tool("submit_job", kind="team", repos=["acme/lab", "acme/kit"], task="add co-op",
                            client_ref="team-1", epic_mode=True)
         self.assertFalse(result["isError"], result)
         submitted = result["structuredContent"]
@@ -326,13 +326,13 @@ class McpTests(unittest.TestCase):
         row = self.store.thread(job["id"])
         self.assertTrue(submitted["created"])
         self.assertEqual((row["kind"], row["instruction"], row["api_client"], row["client_ref"]),
-                         ("team", "add co-op", "ancilla", "team-1"))
-        self.assertEqual((job["repos"], job["team"]), (["yalt/lab", "yalt/kit"], SAMPLE["team"]))
+                         ("team", "add co-op", "cibot", "team-1"))
+        self.assertEqual((job["repos"], job["team"]), (["acme/lab", "acme/kit"], SAMPLE["team"]))
         self.assertEqual(job["branches"], [])
-        again = self.tool("submit_job", kind="team", repos=["yalt/lab"], task="ignored",
+        again = self.tool("submit_job", kind="team", repos=["acme/lab"], task="ignored",
                           client_ref="team-1")["structuredContent"]
         self.assertEqual((again["created"], again["job"]["id"]), (False, job["id"]))
-        self.store.add_pieces(job["id"], [{"id": "p1", "repo": "yalt/lab", "title": "API", "description": "",
+        self.store.add_pieces(job["id"], [{"id": "p1", "repo": "acme/lab", "title": "API", "description": "",
                                            "acceptance": "", "builder": "local", "depends_on": []}])
         self.store.update_piece(job["id"], "p1", state="building", branch="team/p1")
         status = self.tool("job_status", job_id=job["id"])["structuredContent"]
@@ -345,7 +345,7 @@ class McpTests(unittest.TestCase):
         team = {"lead": "frontier", "builders": ["local"], "piece_reviewer": "claude",
                 "final_reviewer": "frontier", "max_parallel": 1}
         # Another client's saved team, under the name this one asks for.
-        self.store.create_team_job("yalt/lab", "theirs", dict(team, builders=["local", "claude"]), ["yalt/lab"],
+        self.store.create_team_job("acme/lab", "theirs", dict(team, builders=["local", "claude"]), ["acme/lab"],
                                    api_client="other", standing_team_id="shared")
         cases = [
             ("outside repos", {"repos": ["elsewhere/x"]}, "may not work in elsewhere/x"),
@@ -361,11 +361,11 @@ class McpTests(unittest.TestCase):
         for label, arguments, expected in cases:
             with self.subTest(label):
                 text = self.refused("submit_job", kind="team", task="add co-op",
-                                    **{"repos": ["yalt/lab"], **arguments})
+                                    **{"repos": ["acme/lab"], **arguments})
                 self.assertIn(expected, text)
         self.assertEqual(len(self.store.team_threads()), 1)  # only the other client's
         # A name this client has not used starts a saved team when the team is given.
-        started = self.tool("submit_job", kind="team", task="add co-op", repos=["yalt/lab"], team=team,
+        started = self.tool("submit_job", kind="team", task="add co-op", repos=["acme/lab"], team=team,
                             standing_team_id="shared")
         self.assertFalse(started["isError"], started)
         self.assertEqual(started["structuredContent"]["job"]["team"], team)
@@ -373,15 +373,15 @@ class McpTests(unittest.TestCase):
     def test_submit_passes_the_usage_gate_override(self):
         self.app.settings_path = Path(self.dir.name) / "fleet.json"
         write_settings(self.app.settings_path)
-        self.assertIn("may_pass_usage_gate", self.refused("submit_job", contact="local", repo="yalt/lab",
+        self.assertIn("may_pass_usage_gate", self.refused("submit_job", contact="local", repo="acme/lab",
                                                           task="x", past_usage_gate="on"))
         self.app.cfg = dataclasses.replace(self.cfg, api_clients=(
             client(contacts=("local", "claude", "frontier"), may_pass_usage_gate=True),))
-        job = self.tool("submit_job", contact="local", repo="yalt/lab", task="x",
+        job = self.tool("submit_job", contact="local", repo="acme/lab", task="x",
                         past_usage_gate="on")["structuredContent"]["job"]
         self.assertEqual(job["past_usage_gate"], "on")
         self.assertEqual(self.store.thread(job["id"])["past_gate"], "on")
-        self.assertIn("past_usage_gate", self.refused("submit_job", contact="local", repo="yalt/lab", task="x",
+        self.assertIn("past_usage_gate", self.refused("submit_job", contact="local", repo="acme/lab", task="x",
                                                       past_usage_gate="maybe"))
 
     def test_submit_goal_job(self):
@@ -389,18 +389,18 @@ class McpTests(unittest.TestCase):
         write_settings(self.app.settings_path)
         goal = {"stop_command": "make check", "max_iterations": 2}
         self.assertIn("may_submit_goal_jobs", self.refused("submit_job", kind="goal", contact="local",
-                                                           repo="yalt/lab", task="x", goal=goal))
+                                                           repo="acme/lab", task="x", goal=goal))
         self.app.cfg = dataclasses.replace(self.cfg, api_clients=(
             client(contacts=("local", "claude", "frontier"), may_submit_goal_jobs=True),))
-        job = self.tool("submit_job", kind="goal", contact="local", repo="yalt/lab", task="x",
+        job = self.tool("submit_job", kind="goal", contact="local", repo="acme/lab", task="x",
                         goal=goal)["structuredContent"]["job"]
         self.assertEqual((job["kind"], job["goal"]["command"], job["goal"]["max_iterations"]),
                          ("goal", "make check", 2))
-        self.assertIn("stop_command", self.refused("submit_job", kind="goal", contact="local", repo="yalt/lab",
+        self.assertIn("stop_command", self.refused("submit_job", kind="goal", contact="local", repo="acme/lab",
                                                    task="y", goal={"stop_command": ""}))
-        self.assertIn("keep", self.refused("submit_job", kind="goal", contact="local", repo="yalt/lab",
+        self.assertIn("keep", self.refused("submit_job", kind="goal", contact="local", repo="acme/lab",
                                            task="z", goal={**goal, "keep": "worst"}))
-        job = self.tool("submit_job", kind="goal", contact="local", repo="yalt/lab", task="w",
+        job = self.tool("submit_job", kind="goal", contact="local", repo="acme/lab", task="w",
                         goal={"metric_command": "./bench", "target": 1, "direction": "min",
                               "keep": "best"})["structuredContent"]["job"]
         self.assertEqual(job["goal"]["keep"], "best")
@@ -422,18 +422,18 @@ class McpTests(unittest.TestCase):
         self.assertFalse(jobs_res["isError"])
         # Peer token is rejected on submit_job (direct, tier-based, team) and on HTTP POST /api/v1/jobs.
         for args in (
-            dict(contact="claude", repo="yalt/lab", task="forbidden"),
-            dict(tier="local", repo="yalt/lab", task="forbidden"),
-            dict(kind="team", repos=["yalt/lab"], task="forbidden"),
+            dict(contact="claude", repo="acme/lab", task="forbidden"),
+            dict(tier="local", repo="acme/lab", task="forbidden"),
+            dict(kind="team", repos=["acme/lab"], task="forbidden"),
         ):
             self.assertIn("may_submit_jobs", self.refused("submit_job", token=peer_tok, **args))
         status, _, raw = self.app.handle("POST", "/api/v1/jobs",
                                          {"Authorization": f"Bearer {peer_tok}", "Content-Type": "application/json"},
-                                         json.dumps({"contact": "local", "repo": "yalt/lab", "instruction": "x"}).encode())
+                                         json.dumps({"contact": "local", "repo": "acme/lab", "instruction": "x"}).encode())
         self.assertEqual(status, 403)
         self.assertIn("may_submit_jobs", json.loads(raw)["error"])
         # Desk/orchestrator token still succeeds.
-        ok = self.tool("submit_job", contact="local", repo="yalt/lab", task="allowed", token=TOKEN)
+        ok = self.tool("submit_job", contact="local", repo="acme/lab", task="allowed", token=TOKEN)
         self.assertFalse(ok["isError"])
         self.assertTrue(ok["structuredContent"]["created"])
 
@@ -441,21 +441,21 @@ class McpTests(unittest.TestCase):
         self.app.settings_path = Path(self.dir.name) / "fleet.json"
         write_settings(self.app.settings_path)
         refusal = "merge_review needs a team job and may_merge_review"
-        self.assertIn(refusal, self.refused("submit_job", contact="local", repo="yalt/lab", task="x",
+        self.assertIn(refusal, self.refused("submit_job", contact="local", repo="acme/lab", task="x",
                                             merge_review=True))
-        self.assertIn(refusal, self.refused("submit_job", kind="team", repos=["yalt/lab"], task="x",
+        self.assertIn(refusal, self.refused("submit_job", kind="team", repos=["acme/lab"], task="x",
                                             merge_review=True))  # this token lacks may_merge_review
         self.assertIn("merge_review must be true or false", self.refused(
-            "submit_job", kind="team", repos=["yalt/lab"], task="x", merge_review="yes"))
+            "submit_job", kind="team", repos=["acme/lab"], task="x", merge_review="yes"))
         self.assertEqual(self.store.team_threads(), [])
         self.app.cfg = dataclasses.replace(self.cfg, api_clients=(
             client(contacts=("local", "claude", "frontier"), may_merge_review=True),))
-        self.assertIn(refusal, self.refused("submit_job", contact="local", repo="yalt/lab", task="x",
+        self.assertIn(refusal, self.refused("submit_job", contact="local", repo="acme/lab", task="x",
                                             merge_review=True))
-        ok = self.tool("submit_job", kind="team", repos=["yalt/lab"], task="x", merge_review=True)
+        ok = self.tool("submit_job", kind="team", repos=["acme/lab"], task="x", merge_review=True)
         self.assertFalse(ok["isError"], ok)
         self.assertEqual(self.store.thread(ok["structuredContent"]["job"]["id"])["merge_review"], 1)
-        plain = self.tool("submit_job", kind="team", repos=["yalt/lab"], task="y")
+        plain = self.tool("submit_job", kind="team", repos=["acme/lab"], task="y")
         self.assertEqual(self.store.thread(plain["structuredContent"]["job"]["id"])["merge_review"], 0)
         schema = next(t for t in mcp.TOOLS if t["name"] == "submit_job")["inputSchema"]
         self.assertEqual(schema["properties"]["merge_review"]["type"], "boolean")
@@ -475,37 +475,37 @@ class McpTests(unittest.TestCase):
         for slot, agent, expected in (("piece_reviewer", "claude", "archived"),
                                       ("lead", "frontier", "no agent frontier")):
             with self.subTest(agent=agent):
-                text = self.refused("submit_job", kind="team", task="x", repos=["yalt/lab"],
+                text = self.refused("submit_job", kind="team", task="x", repos=["acme/lab"],
                                     team=dict(team, **{slot: agent}))
                 self.assertIn(expected, text)
         # A saved roster is checked again when it is reused: its agent was archived since.
-        self.store.create_team_job("yalt/lab", "earlier", dict(team, piece_reviewer="claude"), ["yalt/lab"],
-                                   api_client="ancilla", standing_team_id="main")
-        self.assertIn("archived", self.refused("submit_job", kind="team", task="x", repos=["yalt/lab"],
+        self.store.create_team_job("acme/lab", "earlier", dict(team, piece_reviewer="claude"), ["acme/lab"],
+                                   api_client="cibot", standing_team_id="main")
+        self.assertIn("archived", self.refused("submit_job", kind="team", task="x", repos=["acme/lab"],
                                                standing_team_id="main"))
         for model_field in ("model", "models", "engine"):
             with self.subTest(model_field=model_field):
                 self.assertIn("team needs exactly", self.refused(
-                    "submit_job", kind="team", task="x", repos=["yalt/lab"],
+                    "submit_job", kind="team", task="x", repos=["acme/lab"],
                     team=dict(team, **{model_field: "gpt-9"})))
-        ok = self.tool("submit_job", kind="team", task="x", repos=["yalt/lab"], team=team)
+        ok = self.tool("submit_job", kind="team", task="x", repos=["acme/lab"], team=team)
         self.assertFalse(ok["isError"], ok)
 
     def test_a_title_becomes_the_first_line(self):
         job = self.submit(title="Add a version flag", task="Print the version and exit.")["job"]
         self.assertEqual(self.store.thread(job["id"])["instruction"], "Add a version flag\n\nPrint the version and exit.")
         for bad in ("", "two\nlines", "x" * 81):
-            self.assertIn("title", self.refused("submit_job", contact="local", repo="yalt/lab", task="x", title=bad))
+            self.assertIn("title", self.refused("submit_job", contact="local", repo="acme/lab", task="x", title=bad))
 
     def test_a_tier_picks_the_first_direct_contact_in_it(self):
         job = self.submit(contact=None, tier="frontier")["job"]
         self.assertEqual(job["contact"], "claude")  # "frontier" itself only works tickets
         self.assertEqual(self.submit(contact=None, tier="local")["job"]["contact"], "local")
-        self.assertIn("no agent of tier", self.refused("submit_job", tier="frontier", repo="yalt/lab", task="x",
+        self.assertIn("no agent of tier", self.refused("submit_job", tier="frontier", repo="acme/lab", task="x",
                                                         token=OTHER_TOKEN))
-        self.assertIn("exactly one", self.refused("submit_job", contact="local", tier="local", repo="yalt/lab",
+        self.assertIn("exactly one", self.refused("submit_job", contact="local", tier="local", repo="acme/lab",
                                                   task="x"))
-        self.assertIn("exactly one", self.refused("submit_job", repo="yalt/lab", task="x"))
+        self.assertIn("exactly one", self.refused("submit_job", repo="acme/lab", task="x"))
 
     def test_client_ref_makes_submit_idempotent(self):
         first = self.submit(client_ref="ref-1")
@@ -527,30 +527,30 @@ class McpTests(unittest.TestCase):
                  ({"task": ""}, "task must be")]
         for overrides, expected in cases:
             with self.subTest(overrides=overrides):
-                arguments = {"contact": "local", "repo": "yalt/lab", "task": "x", **overrides}
+                arguments = {"contact": "local", "repo": "acme/lab", "task": "x", **overrides}
                 token = arguments.pop("token", TOKEN)
                 arguments = {k: v for k, v in arguments.items() if v is not None}
                 self.assertIn(expected, self.refused("submit_job", token=token, **arguments))
-        self.assertEqual(self.store.client_jobs("ancilla") + self.store.client_jobs("other"), [])
+        self.assertEqual(self.store.client_jobs("cibot") + self.store.client_jobs("other"), [])
 
     def test_the_open_job_cap_reads_as_a_retryable_error(self):
         self.app.cfg = Config(self.cfg.contacts, (), "x:y", api_clients=(client(max_open_jobs=1),))
         self.submit()
-        self.assertIn("retry after 60 s", self.refused("submit_job", contact="local", repo="yalt/lab", task="x"))
+        self.assertIn("retry after 60 s", self.refused("submit_job", contact="local", repo="acme/lab", task="x"))
 
     def test_job_status_says_where_the_code_went(self):
         job = self.submit()["job"]
         tid = job["id"]
         self.store.new_attempt(tid, f"direct/{tid}", "/w", "local")
-        self.store.set_state(tid, "awaiting-ci", pr_number=12, pr_url="https://repo.example/yalt/lab/pulls/12")
+        self.store.set_state(tid, "awaiting-ci", pr_number=12, pr_url="https://repo.example/acme/lab/pulls/12")
         result = self.tool("job_status", job_id=tid)
         status = result["structuredContent"]
         self.assertEqual((status["state"], status["branch"], status["pr_url"], status["pr_state"], status["done"]),
-                         ("awaiting-ci", f"direct/{tid}", "https://repo.example/yalt/lab/pulls/12", "open", False))
-        self.assertEqual(status["url"], f"http://devhost:8800/?contact=local&thread={tid}")
-        self.assertIn("PR #12 https://repo.example/yalt/lab/pulls/12 is open. Branch direct/", result["content"][0]["text"])
+                         ("awaiting-ci", f"direct/{tid}", "https://repo.example/acme/lab/pulls/12", "open", False))
+        self.assertEqual(status["url"], f"http://ctrlhost:8800/?contact=local&thread={tid}")
+        self.assertIn("PR #12 https://repo.example/acme/lab/pulls/12 is open. Branch direct/", result["content"][0]["text"])
         self.assertIn("no such job (HTTP 404)", self.refused("job_status", job_id=tid, token=OTHER_TOKEN))
-        owners = self.store.create_direct("local", "yalt/lab", "the owner's own")
+        owners = self.store.create_direct("local", "acme/lab", "the owner's own")
         self.assertIn("no such job", self.refused("job_status", job_id=owners))
         self.assertIn("job_id must be a string", self.refused("job_status"))
 
@@ -560,7 +560,7 @@ class McpTests(unittest.TestCase):
 
         def finish():
             time.sleep(0.3)
-            self.store.set_state(tid, "awaiting-ci", pr_number=3, pr_url="https://repo.example/yalt/lab/pulls/3")
+            self.store.set_state(tid, "awaiting-ci", pr_number=3, pr_url="https://repo.example/acme/lab/pulls/3")
             time.sleep(0.2)
             self.store.set_state(tid, "merged")
         worker = threading.Thread(target=finish)
@@ -620,7 +620,7 @@ class McpTests(unittest.TestCase):
             self.tool("wait_for_job", job_id=tid, timeout_seconds=10_000)
             self.tool("wait_for_job", job_id=tid)
         self.assertEqual(seen, [mcp.WAIT_LIMIT, mcp.WAIT_DEFAULT])
-        self.app.mcp.waits["ancilla"] = mcp.WAITS_PER_CLIENT
+        self.app.mcp.waits["cibot"] = mcp.WAITS_PER_CLIENT
         self.assertIn("waits running", self.refused("wait_for_job", job_id=tid))
         self.tool("wait_for_job", job_id=self.submit(token=OTHER_TOKEN)["job"]["id"], token=OTHER_TOKEN,
                   timeout_seconds=0)  # per client
@@ -654,7 +654,7 @@ class McpTests(unittest.TestCase):
     def test_list_my_jobs_shows_only_this_tokens_jobs(self):
         first, second = self.submit()["job"]["id"], self.submit()["job"]["id"]
         self.submit(token=OTHER_TOKEN)
-        self.store.create_direct("local", "yalt/lab", "the owner's own")
+        self.store.create_direct("local", "acme/lab", "the owner's own")
         self.store.set_state(first, "merged")
         listed = self.tool("list_my_jobs")["structuredContent"]["jobs"]
         self.assertEqual([j["id"] for j in listed], [second, first])
@@ -676,9 +676,9 @@ class McpTests(unittest.TestCase):
 
     def test_list_agents_shows_only_the_tokens_contacts_without_archived_ones(self):
         self.agents_config()
-        working = self.store.create_direct("local", "yalt/lab", "busy")
+        working = self.store.create_direct("local", "acme/lab", "busy")
         self.store.set_state(working, "running")
-        self.store.create_direct("local", "yalt/lab", "queued, not running")
+        self.store.create_direct("local", "acme/lab", "queued, not running")
         listed = self.tool("list_agents")["structuredContent"]
         self.assertEqual(listed["free_workers"], 4)
         self.assertEqual([a["id"] for a in listed["agents"]], ["frontier", "claude", "local"])
@@ -704,9 +704,9 @@ class McpTests(unittest.TestCase):
     def test_job_api_availability_counts_team_and_publication_workers_by_agent(self):
         self.agents_config()
         self.engine.capacity.decide.side_effect = lambda c: (c.provider or c.tier, "")
-        team = self.store.create_team("yalt/lab", "team task", SAMPLE["team"], ["yalt/lab"])
+        team = self.store.create_team("acme/lab", "team task", SAMPLE["team"], ["acme/lab"])
         lead = self.store.new_attempt(team, "lead", "/lead", "local", agent="local", role="lead")
-        direct = self.store.create_direct("claude", "yalt/lab", "publishing")
+        direct = self.store.create_direct("claude", "acme/lab", "publishing")
         self.store.set_state(direct, "publishing")
         publication = self.store.new_attempt(direct, "review", "/review", "local", agent="local",
                                              role="publication-review")
@@ -1059,7 +1059,7 @@ class ProjectMcpTests(unittest.TestCase):
 
         created = self.tool(
             "save_project_idea",
-            client_ref="hermes-idea-1",
+            client_ref="agentbot-idea-1",
             title="Expense CLI",
             brief="Track CSV expenses with exact Decimals",
             why="Avoid manual spreadsheet tallying",
@@ -1075,7 +1075,7 @@ class ProjectMcpTests(unittest.TestCase):
                          ("", 1, {"unit": "attempts", "limit": 6}))
 
         # Idempotent on client_ref
-        again = self.tool("save_project_idea", client_ref="hermes-idea-1", title="Duplicate")["structuredContent"]["project"]
+        again = self.tool("save_project_idea", client_ref="agentbot-idea-1", title="Duplicate")["structuredContent"]["project"]
         self.assertEqual(again["id"], created["id"])
 
         # Update metadata and attach permitted repo
@@ -1139,7 +1139,7 @@ class McpOverHttpTests(unittest.TestCase):
                              (200, "application/json", "2025-11-25"))
             self.assertEqual(post({"jsonrpc": "2.0", "method": "notifications/initialized"})[::2], (202, b""))
             _, _, body = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                               "params": {"name": "submit_job", "arguments": {"contact": "local", "repo": "yalt/lab",
+                               "params": {"name": "submit_job", "arguments": {"contact": "local", "repo": "acme/lab",
                                                                               "task": "x"}}})
             self.assertTrue(json.loads(body)["result"]["structuredContent"]["created"])
             with self.assertRaises(urllib.error.HTTPError) as caught:
@@ -1222,7 +1222,7 @@ class VapulaCliTests(unittest.TestCase):
 
 TEAM = {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",
         "final_reviewer": "frontier", "max_parallel": 3}
-PIECE = {"repo": "yalt/lab", "description": "d", "acceptance": "a", "builder": "local", "depends_on": []}
+PIECE = {"repo": "acme/lab", "description": "d", "acceptance": "a", "builder": "local", "depends_on": []}
 
 
 class TeamMcpTests(unittest.TestCase):
@@ -1245,7 +1245,7 @@ class TeamMcpTests(unittest.TestCase):
         self.b_lead, self.b_p1 = self.member(self.b, "lead"), self.member(self.b, "builder", "p1")
 
     def job(self, title, pieces):
-        tid = self.store.create_team("yalt/lab", title, TEAM, ["yalt/lab"])
+        tid = self.store.create_team("acme/lab", title, TEAM, ["acme/lab"])
         self.store.add_pieces(tid, [dict(PIECE, id=p, title=f"{title} {p}") for p in pieces])
         return tid
 
@@ -1331,7 +1331,7 @@ class TeamMcpTests(unittest.TestCase):
 
     def test_a_browser_origin_and_other_methods_are_refused(self):
         status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, self.a_p1,
-                                 headers={"Origin": "http://devhost:8800"})
+                                 headers={"Origin": "http://ctrlhost:8800"})
         self.assertEqual(status, 403)
         self.assertEqual(self.post({}, self.a_p1, method="GET")[0], 405)
 
@@ -1510,8 +1510,8 @@ class TeamMcpTests(unittest.TestCase):
         self.assertEqual(team["lead"], {"address": "lead", "agent": "frontier", "state": "running"})
         self.assertEqual([(p["id"], p["title"], p["repo"], p["builder"], p["live"], p["addressable"])
                           for p in team["pieces"]],
-                         [("p1", "Job A p1", "yalt/lab", "local", True, True),
-                          ("p2", "Job A p2", "yalt/lab", "local", True, True)])
+                         [("p1", "Job A p1", "acme/lab", "local", True, True),
+                          ("p2", "Job A p2", "acme/lab", "local", True, True)])
         self.assertEqual(team["piece_reviewer"], {"address": "reviewer:<piece>", "agent": "local", "live": ["p1"]})
         self.assertEqual(team["final_reviewer"], {"address": "final-reviewer", "agent": "frontier", "live": False})
         self.assertNotIn("Job B", json.dumps(team))
@@ -1539,7 +1539,7 @@ class TeamMcpListenerTests(unittest.TestCase):
         self.store = Store(Path(self.dir.name) / "m.db")
         self.team = team = mcp.TeamServer(self.store, Config((), (), "x:y",
                                                              team_limits=(("message_interval_seconds", 0),)))
-        self.tid = self.store.create_team("yalt/lab", "Job", TEAM, ["yalt/lab"])
+        self.tid = self.store.create_team("acme/lab", "Job", TEAM, ["acme/lab"])
         self.store.add_pieces(self.tid, [dict(PIECE, id="p1", title="t")])
         self.lead = self.store.new_attempt(self.tid, "b", "/w", "local", role="lead")
         self.p1 = self.store.new_attempt(self.tid, "b", "/w", "local", piece_id="p1", role="builder")

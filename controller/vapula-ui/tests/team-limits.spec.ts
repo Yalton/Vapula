@@ -15,7 +15,7 @@ async function serveLimits(page: Page, limits: typeof SMALL | null) {
   });
   await page.route("**/api/repositories/resolve?*", async (route) => {
     const name = new URL(route.request().url()).searchParams.get("q");
-    await route.fulfill({ json: { matches: [`yalt/${name}`], create_target: null } });
+    await route.fulfill({ json: { matches: [`acme/${name}`], create_target: null } });
   });
 }
 
@@ -49,7 +49,7 @@ test("the new team job form follows the server's limits", async ({ page }) => {
   for (const name of ["limit-one", "limit-two"]) {
     await dialog.getByRole("textbox", { name: /Find (main|another) repository/ }).fill(name);
     await dialog.getByRole("button", { name: "Find", exact: true }).click();
-    await expect(dialog.getByRole("button", { name: `Remove yalt/${name}` })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: `Remove acme/${name}` })).toBeVisible();
   }
   await expect(dialog.getByLabel("Find another repository")).toBeDisabled();
 });
@@ -73,7 +73,7 @@ test("the default team and Change team follow the server's limits", async ({ pag
   await expect(dialog.getByLabel("Max parallel pieces")).toHaveAttribute("max", "3");
   await dialog.getByLabel("Find another repository").fill("limit-two");
   await dialog.getByRole("button", { name: "Find", exact: true }).click();
-  await expect(dialog.getByRole("button", { name: "Remove yalt/limit-two" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Remove acme/limit-two" })).toBeVisible();
   await expect(dialog.getByLabel("Find another repository")).toBeDisabled();
 });
 

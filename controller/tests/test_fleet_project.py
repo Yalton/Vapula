@@ -432,15 +432,15 @@ class BeadsEnrollmentTests(unittest.TestCase):
         self.assertEqual(project.beads_database(result), "my_repo-2")
 
     def test_server_databases_beads_enroll_makes_are_allowed(self):
-        # beads-enroll's names (vap-fz9t): Ancilla-Suite -> Ancilla_Suite, AlephNought as is.
-        for name in ("Ancilla_Suite", "AlephNought", "VikMan", "InferenceBox", "VAP", "a" * 64):
+        # beads-enroll's names (vap-fz9t): Example-Suite -> Example_Suite, AlephNought as is.
+        for name in ("Example_Suite", "AlephNought", "VikMan", "InferenceBox", "VAP", "a" * 64):
             with self.subTest(name=name):
                 result, printed = self.config({"beads": {"database": name}})
                 self.assertEqual(project.beads_database(result), name)
                 printed.assert_not_called()
 
     def test_invalid_databases_are_ignored_with_a_warning(self):
-        for declared in ({"beads": {"database": "Ancilla-Suite"}}, {"beads": {"database": "9x"}},
+        for declared in ({"beads": {"database": "Example-Suite"}}, {"beads": {"database": "9x"}},
                          {"beads": {"database": "a" * 65}}, {"beads": {"database": "vap\n"}},
                          {"beads": {"database": "../vap"}}, {"beads": {"database": "_vap"}},
                          {"beads": {"database": "a b"}}, {"beads": {"database": ""}},

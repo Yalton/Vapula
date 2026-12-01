@@ -9,7 +9,7 @@ async function signIn(page: import("@playwright/test").Page) {
 test("submit a goal job from the new task form", async ({ page }) => {
   await signIn(page);
   await page.getByRole("button", { name: "New task" }).click();
-  await page.getByLabel("Repository").fill("yalt/agent-integration-lab");
+  await page.getByLabel("Repository").fill("acme/agent-integration-lab");
   await page.getByLabel("Instruction").fill("Goal UI check: make the benchmark faster");
   await page.getByLabel("Goal job").check();
   await page.getByLabel("Stop when").selectOption("metric");
@@ -47,7 +47,7 @@ test("a goal job shows each iteration", async ({ page }) => {
 test("a blank metric target is sent unset, not as 0", async ({ page }) => {
   await signIn(page);
   await page.getByRole("button", { name: "New task" }).click();
-  await page.getByLabel("Repository").fill("yalt/agent-integration-lab");
+  await page.getByLabel("Repository").fill("acme/agent-integration-lab");
   await page.getByLabel("Instruction").fill("Goal UI check: blank target");
   await page.getByLabel("Goal job").check();
   await page.getByLabel("Stop when").selectOption("metric");

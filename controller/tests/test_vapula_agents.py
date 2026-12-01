@@ -62,7 +62,7 @@ class ContactTests(unittest.TestCase):
         local = got["local"]
         self.assertEqual((local.name, local.handle, local.avatar, local.modes, local.archived),
                          ("Forge", "forge", "local-3f9a1c0b2d4e.webp", ("direct", "tickets"), False))
-        self.assertEqual(local.engine, "OpenCode · local · ornith-1.5-q4")
+        self.assertEqual(local.engine, "OpenCode · local · test-local-model")
 
     def test_the_usage_gate_setting_reaches_the_contact_and_a_job_can_override_it(self):
         raw = sample()
@@ -88,7 +88,7 @@ class ContactTests(unittest.TestCase):
         got = {a.id: agents.contact(a, label) for a in settings.agents}
         self.assertEqual(got["claude"].engine, "Claude Code · claude · Opus 5.5 (latest)")
         self.assertEqual(got["frontier"].engine, "Auto · frontier · Opus 5.5 (latest) / GPT-5.6 Terra")
-        self.assertEqual(got["local"].engine, "OpenCode · local · ornith-1.5-q4")
+        self.assertEqual(got["local"].engine, "OpenCode · local · test-local-model")
         self.assertEqual(agents.contact(settings.agent("claude"), lambda p, m: None).engine,
                          "Claude Code · claude · opus")
 
@@ -139,20 +139,20 @@ class LiveConfigTests(LiveSettingsCase):
 
     def test_engines_per_agent_and_provider(self):
         self.assertEqual(self.cfg.engine_for("local", "local"), ResolvedEngine(
-            "opencode", "local", "ornith-1.5-q4", "http://172.17.0.1:8787/v1"))
+            "opencode", "local", "test-local-model", "http://172.17.0.1:8787/v1"))
         self.assertEqual(self.cfg.engine_for("frontier", "codex"),
                          ResolvedEngine("opencode", "codex", "gpt-5.6-terra"))
         self.assertIsNone(self.cfg.engine_for("nobody", "local"))
 
     def test_planner_engine_prefers_the_threads_agent_then_auto_then_the_provider(self):
-        self.assertEqual(self.cfg.planner_engine("local", "local").model, "ornith-1.5-q4")
+        self.assertEqual(self.cfg.planner_engine("local", "local").model, "test-local-model")
         self.assertEqual(self.cfg.planner_engine("claude", "frontier"),
                          ResolvedEngine("claude-code", "claude", "opus"))
         self.write(lambda raw: raw["agents"][3]["engine"]["models"].update(claude="sonnet"))
         self.assertEqual(self.cfg.planner_engine("claude", "local").model, "sonnet")  # auto agent
         self.write(lambda raw: raw["agents"][3].update(archived=True, modes=["direct"]))
         self.assertEqual(self.cfg.planner_engine("claude", "local").model, "opus")  # Clio
-        self.assertEqual(self.cfg.planner_engine("local", "claude").model, "ornith-1.5-q4")
+        self.assertEqual(self.cfg.planner_engine("local", "claude").model, "test-local-model")
 
     def test_a_broken_file_alerts_once_and_keeps_serving(self):
         self.path.write_text("{broken")
@@ -187,7 +187,7 @@ class ConfigLoadTests(LiveSettingsCase):
 
     def test_client_contacts_must_be_agents(self):
         raw = json.loads(self.messenger.read_text())
-        raw["api_clients"] = [{"name": "ancilla", "token_sha256": "a" * 64, "contacts": ["anvil"],
+        raw["api_clients"] = [{"name": "cibot", "token_sha256": "a" * 64, "contacts": ["anvil"],
                                "repos": ["o/*"]}]
         self.messenger.write_text(json.dumps(raw))
         with self.assertRaises(config.ConfigError):
@@ -227,7 +227,7 @@ class StartupTests(LiveSettingsCase):
     def test_apitoken_checks_contacts_against_the_settings_agents(self):
         out = io.StringIO()
         with redirect_stdout(out):
-            apitoken.main(["ancilla", "--contact", "codex", "--repo", "o/*"], path=self.messenger)
+            apitoken.main(["cibot", "--contact", "codex", "--repo", "o/*"], path=self.messenger)
         self.assertIn("token", out.getvalue())
         with self.assertRaises(SystemExit):
             apitoken.main(["beta", "--contact", "nobody", "--repo", "o/*"], path=self.messenger)

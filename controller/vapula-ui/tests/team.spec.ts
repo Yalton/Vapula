@@ -42,14 +42,14 @@ test.afterAll(async ({ browser }) => {
 test("a team job starts from the Team jobs list", async ({ page }) => {
   await page.route("**/api/repositories/resolve?*", async (route) => route.fulfill({
     status: 200, contentType: "application/json",
-    body: JSON.stringify({ matches: ["yalt/agent-integration-lab"], create_target: null }),
+    body: JSON.stringify({ matches: ["acme/agent-integration-lab"], create_target: null }),
   }));
   await openTeamJobs(page);
   await page.getByRole("button", { name: "New team job" }).click();
   await page.getByLabel("What should the team build?").fill("Add a lobby");
   await page.getByLabel("Find main repository").fill("agent-integration-lab");
   await page.getByRole("button", { name: "Find", exact: true }).click();
-  await expect(page.getByRole("dialog", { name: "New team job" }).getByText("yalt/agent-integration-lab", { exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "New team job" }).getByText("acme/agent-integration-lab", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Start" }).click();
   await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
   await expect(page.getByRole("dialog")).toBeHidden();
@@ -68,25 +68,25 @@ test("a prompt alone starts a job that will create its own repository", async ({
   });
   await openTeamJobs(page);
   await page.getByRole("button", { name: "New team job" }).click();
-  await page.getByLabel("What should the team build?").fill("Build homelab-status");
+  await page.getByLabel("What should the team build?").fill("Build acmeorg-status");
   await expect(page.getByText(/Leave this blank to create a private repository/)).toBeVisible();
   await page.getByRole("button", { name: "Start" }).click();
-  await expect(page.getByRole("heading", { name: /Build homelab-status/ })).toBeVisible();
-  expect(sent.instruction).toBe("Build homelab-status");
+  await expect(page.getByRole("heading", { name: /Build acmeorg-status/ })).toBeVisible();
+  expect(sent.instruction).toBe("Build acmeorg-status");
   expect(sent.repos).toEqual([]);
 });
 
 test("a team job sends specs and shows skipped files before opening", async ({ page }) => {
   await page.route("**/api/repositories/resolve?*", async (route) => route.fulfill({
     status: 200, contentType: "application/json",
-    body: JSON.stringify({ matches: ["yalt/agent-integration-lab"], create_target: null }),
+    body: JSON.stringify({ matches: ["acme/agent-integration-lab"], create_target: null }),
   }));
   let sent: { spec_uploads?: { name: string; content_b64: string }[] } = {};
   await page.route("**/api/threads", async (route) => {
     if (route.request().method() !== "POST") return route.continue();
     sent = route.request().postDataJSON();
     await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({
-      thread: { id: "j-upload", kind: "team", repo: "yalt/agent-integration-lab",
+      thread: { id: "j-upload", kind: "team", repo: "acme/agent-integration-lab",
         instruction: "Build from specs", state: "queued" },
       spec_upload_note: "Skipped 1 non-text file: image.png",
     }) });
@@ -204,7 +204,7 @@ test("repository lookup adds each named repo without a history list", async ({ p
   await page.route("**/api/repositories/resolve?*", async (route) => {
     const name = new URL(route.request().url()).searchParams.get("q");
     await route.fulfill({ status: 200, contentType: "application/json",
-      body: JSON.stringify({ matches: [`yalt/${name}`], create_target: null }) });
+      body: JSON.stringify({ matches: [`acme/${name}`], create_target: null }) });
   });
   await openTeamJobs(page);
   await page.getByRole("button", { name: "New team job" }).click();
@@ -212,11 +212,11 @@ test("repository lookup adds each named repo without a history list", async ({ p
   await expect(dialog.getByText("fleet/calc", { exact: true })).toBeHidden();
   await dialog.getByLabel("Find main repository").fill("team-lab-docs");
   await dialog.getByRole("button", { name: "Find", exact: true }).click();
-  await expect(dialog.getByRole("button", { name: "Remove yalt/team-lab-docs" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Remove acme/team-lab-docs" })).toBeVisible();
   await expect(dialog.getByText("Main", { exact: true })).toBeVisible();
   await dialog.getByLabel("Find another repository").fill("team-lab-cli");
   await dialog.getByRole("button", { name: "Find", exact: true }).click();
-  await expect(dialog.getByRole("button", { name: "Remove yalt/team-lab-cli" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Remove acme/team-lab-cli" })).toBeVisible();
   await expect(dialog.getByText("Additional", { exact: true })).toBeVisible();
 });
 
@@ -246,7 +246,7 @@ test("no match asks before creating a private repository", async ({ page }) => {
 test("matching names in two owners require a choice", async ({ page }) => {
   await page.route("**/api/repositories/resolve?*", async (route) => route.fulfill({
     status: 200, contentType: "application/json",
-    body: JSON.stringify({ matches: ["fleet/team-lab-docs", "yalt/team-lab-docs"], create_target: null }),
+    body: JSON.stringify({ matches: ["fleet/team-lab-docs", "acme/team-lab-docs"], create_target: null }),
   }));
   await openTeamJobs(page);
   await page.getByRole("button", { name: "New team job" }).click();
@@ -255,8 +255,8 @@ test("matching names in two owners require a choice", async ({ page }) => {
   await dialog.getByRole("button", { name: "Find", exact: true }).click();
   await expect(dialog.getByRole("group", { name: "Matching repositories" })).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Create repository" })).toHaveCount(0);
-  await dialog.getByRole("group", { name: "Matching repositories" }).getByRole("button", { name: "yalt/team-lab-docs" }).click();
-  await expect(dialog.getByRole("button", { name: "Remove yalt/team-lab-docs" })).toBeVisible();
+  await dialog.getByRole("group", { name: "Matching repositories" }).getByRole("button", { name: "acme/team-lab-docs" }).click();
+  await expect(dialog.getByRole("button", { name: "Remove acme/team-lab-docs" })).toBeVisible();
   await expect(dialog.getByText("fleet/team-lab-docs", { exact: true })).toHaveCount(0);
 });
 
@@ -267,21 +267,21 @@ test("removing a repo during lookup keeps it removed and blocks Start", async ({
     const name = new URL(route.request().url()).searchParams.get("q");
     if (name === "second") await pending;
     await route.fulfill({ status: 200, contentType: "application/json",
-      body: JSON.stringify({ matches: [`yalt/${name}`], create_target: null }) });
+      body: JSON.stringify({ matches: [`acme/${name}`], create_target: null }) });
   });
   await openTeamJobs(page);
   await page.getByRole("button", { name: "New team job" }).click();
   const dialog = page.getByRole("dialog", { name: "New team job" });
   await dialog.getByLabel("Find main repository").fill("first");
   await dialog.getByRole("button", { name: "Find", exact: true }).click();
-  await expect(dialog.getByRole("button", { name: "Remove yalt/first" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Remove acme/first" })).toBeVisible();
   await dialog.getByLabel("Find another repository").fill("second");
   await dialog.getByRole("button", { name: "Find", exact: true }).click();
   await expect(dialog.getByRole("button", { name: "Start" })).toBeDisabled();
-  await dialog.getByRole("button", { name: "Remove yalt/first" }).click();
+  await dialog.getByRole("button", { name: "Remove acme/first" }).click();
   release();
-  await expect(dialog.getByRole("button", { name: "Remove yalt/second" })).toBeVisible();
-  await expect(dialog.getByRole("button", { name: "Remove yalt/first" })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Remove acme/second" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Remove acme/first" })).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: "Start" })).toBeEnabled();
 });
 
@@ -654,7 +654,7 @@ test("the header shows the job's team", async ({ page }) => {
   await expect(team).toContainText("Builders 2");
   await expect(team).toContainText(`Reviewers ${name.claude}/${name.frontier}`);
   await expect(team).toContainText("3 at a time");
-  await expect(team).toContainText("yalt/agent-integration-lab");
+  await expect(team).toContainText("acme/agent-integration-lab");
   // A team job has no one agent, so the header shows no agent's picture.
   const header = page.locator("header").filter({ has: page.getByTestId("state") });
   await expect(header.getByRole("img", { name: / avatar$/ })).toHaveCount(0);
@@ -683,10 +683,10 @@ test("team header shows the actual fallback model and review overlap", async ({ 
     if (!/^\/api\/threads\/[^/]+$/.test(new URL(route.request().url()).pathname)) return route.fulfill({ response });
     const thread = await response.json();
     if (thread.kind === "team") thread.team_attempts = [
-      { role: "lead", piece_id: "", agent: "frontier", provider: "local", model: "ornith-1.5-q4", status: "FINISHED", created_at: thread.created_at },
-      { role: "builder", piece_id: "p1", agent: "local", provider: "local", model: "ornith-1.5-q4", status: "FINISHED", created_at: thread.created_at },
-      { role: "piece-review", piece_id: "p1", agent: "local", provider: "local", model: "ornith-1.5-q4", status: "FINISHED", created_at: thread.created_at },
-      { role: "final-review", piece_id: "", agent: "frontier", provider: "local", model: "ornith-1.5-q4", status: "FINISHED", created_at: thread.created_at },
+      { role: "lead", piece_id: "", agent: "frontier", provider: "local", model: "test-local-model", status: "FINISHED", created_at: thread.created_at },
+      { role: "builder", piece_id: "p1", agent: "local", provider: "local", model: "test-local-model", status: "FINISHED", created_at: thread.created_at },
+      { role: "piece-review", piece_id: "p1", agent: "local", provider: "local", model: "test-local-model", status: "FINISHED", created_at: thread.created_at },
+      { role: "final-review", piece_id: "", agent: "frontier", provider: "local", model: "test-local-model", status: "FINISHED", created_at: thread.created_at },
     ];
     await route.fulfill({ response, json: thread });
   });
@@ -694,9 +694,9 @@ test("team header shows the actual fallback model and review overlap", async ({ 
   await page.route("**/api/threads/*/stream?*", (route) => route.abort());
   await openJob(page);
   const chips = page.getByTestId("team-chips");
-  await expect(chips).toContainText("local/ornith-1.5-q4");
-  await expect(chips).toContainText("Piece review used builder model ornith-1.5-q4");
-  await expect(chips).toContainText("Final review used builder model ornith-1.5-q4");
+  await expect(chips).toContainText("local/test-local-model");
+  await expect(chips).toContainText("Piece review used builder model test-local-model");
+  await expect(chips).toContainText("Final review used builder model test-local-model");
 });
 
 test("a team job with no team offers no Change team", async ({ page }) => {

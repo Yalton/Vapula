@@ -29,9 +29,9 @@ MARKING = (
 @pytest.fixture
 def mailbox(tmp_path, monkeypatch):
     rows = []
-    sender = {"sessionId": SENDER, "sessionToken": "sender", "repository": "yalt/Vapula"}
+    sender = {"sessionId": SENDER, "sessionToken": "sender", "repository": "acme/Vapula"}
     recipient = {"sessionId": RECIPIENT, "sessionToken": "recipient", "runtime": "claude-code"}
-    agents = [sender, {**recipient, "repository": "yalt/Vapula"}]
+    agents = [sender, {**recipient, "repository": "acme/Vapula"}]
     for key in ("VAPULA_MAIL_SIGNING_KEY_FILE", "VAPULA_MAIL_SIGNING_KEY_ID", "VAPULA_MAIL_TRUSTED_SIGNERS"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("VAPULA_CLIENT_CONFIG", str(tmp_path / "client.env"))
@@ -401,7 +401,7 @@ def test_live_signed_mail_still_rejects_other_session_in_same_agent_and_repo(mai
     provision("desk")
     mail.send({"to": RECIPIENT, "body": BODY})
     bridge.save_state(path, {**hook.read_json(path), "sessionId": "cs-c3",
-                             "agentId": "claude-local", "repository": "yalt/Vapula"})
+                             "agentId": "claude-local", "repository": "acme/Vapula"})
     deliver()
     rendered = context(capsys)
     assert "Vapula mail signature rejected: signature verification failed." in rendered

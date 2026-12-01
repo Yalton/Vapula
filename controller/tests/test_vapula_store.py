@@ -172,7 +172,7 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         self.assertEqual(store.plan("d-old", 0)[0]["tier"], "")
 
     def test_direct_thread_lifecycle(self):
-        tid = self.store.create_direct("claude", "yalt/lab", "add a flag")
+        tid = self.store.create_direct("claude", "acme/lab", "add a flag")
         self.assertRegex(tid, r"^d-[0-9a-f]{12}$")
         self.assertEqual(self.store.thread(tid)["state"], "queued")
         self.assertEqual([t["id"] for t in self.store.open_direct()], [tid])
@@ -181,7 +181,7 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         self.assertEqual(self.store.open_direct(), [])
 
     def test_attempts_and_live_containers(self):
-        tid = self.store.create_direct("local", "yalt/lab", "x")
+        tid = self.store.create_direct("local", "acme/lab", "x")
         aid = self.store.new_attempt(tid, f"direct/{tid}", "/w", "local")
         self.store.update_attempt(aid, container="fleet-direct-a", key="k")
         self.assertEqual(self.store.live_containers(), {"fleet-direct-a"})
@@ -192,7 +192,7 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         self.assertEqual(self.store.finished_containers(), {"fleet-direct-a"})
 
     def test_publication_review_attempt_does_not_replace_direct_builder(self):
-        tid = self.store.create_direct("local", "yalt/lab", "x")
+        tid = self.store.create_direct("local", "acme/lab", "x")
         builder = self.store.new_attempt(tid, "direct/x", "/builder", "local")
         reviewer = self.store.new_attempt(tid, "direct/x", "/review", "local",
                                           role="publication-review", continuation_of=builder)
@@ -201,8 +201,8 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         self.assertEqual(self.store.attempt(reviewer)["continuation_of"], builder)
 
     def test_a_stage_change_bumps_the_thread_version_and_other_fields_do_not(self):
-        tid = self.store.create_direct("local", "yalt/lab", "x")
-        other = self.store.create_direct("local", "yalt/lab", "y")
+        tid = self.store.create_direct("local", "acme/lab", "x")
+        other = self.store.create_direct("local", "acme/lab", "y")
         aid = self.store.new_attempt(tid, "b", "/w", "local")
         version, other_version = self.store.thread(tid)["version"], self.store.thread(other)["version"]
         self.store.update_attempt(aid, container="c")
@@ -212,7 +212,7 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         self.assertEqual(self.store.thread(other)["version"], other_version)
 
     def test_messages_pending_until_delivered(self):
-        tid = self.store.create_direct("local", "yalt/lab", "x")
+        tid = self.store.create_direct("local", "acme/lab", "x")
         mid = self.store.add_message(tid, "use pytest")
         self.assertEqual([m["text"] for m in self.store.pending_messages(tid)], ["use pytest"])
         aid = self.store.new_attempt(tid, "b", "/w", "local")
@@ -223,7 +223,7 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         self.assertEqual(len(self.store.messages(tid)), 1)
 
     def test_events_are_deduplicated_and_ordered(self):
-        tid = self.store.create_direct("local", "yalt/lab", "x")
+        tid = self.store.create_direct("local", "acme/lab", "x")
         new = self.store.add_events(tid, [{"id": "a", "timestamp": "t1"}, {"id": "b", "timestamp": "t2"},
                                           {"no": "id"}])
         self.assertEqual(new, 2)
@@ -234,21 +234,21 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         self.assertEqual(self.store.last_event_timestamp(tid), "t2")
 
     def test_threads_for_contact_mixes_direct_and_tickets(self):
-        tid = self.store.create_direct("local", "yalt/lab", "x")
-        self.store.upsert_ticket("t-fleet-worker-1", contact_tier="local", repo="yalt/lab", title="Fix",
+        tid = self.store.create_direct("local", "acme/lab", "x")
+        self.store.upsert_ticket("t-fleet-worker-1", contact_tier="local", repo="acme/lab", title="Fix",
                                  issue=3, container="fleet-worker-1", started_at="s", stopped_at=None)
-        self.store.upsert_ticket("t-fleet-worker-2", contact_tier="frontier", repo="yalt/lab", title="F2",
+        self.store.upsert_ticket("t-fleet-worker-2", contact_tier="frontier", repo="acme/lab", title="F2",
                                  issue=4, container="fleet-worker-2", started_at="s", stopped_at=None)
         ids = {t["id"] for t in self.store.threads_for("local", {"local"})}
         self.assertEqual(ids, {tid, "t-fleet-worker-1"})
         ticket = self.store.thread("t-fleet-worker-1")
         self.assertEqual((ticket["kind"], ticket["state"]), ("ticket", "running"))
-        self.store.upsert_ticket("t-fleet-worker-1", contact_tier="local", repo="yalt/lab", title="Fix",
+        self.store.upsert_ticket("t-fleet-worker-1", contact_tier="local", repo="acme/lab", title="Fix",
                                  issue=3, container="fleet-worker-1", started_at="s", stopped_at="e")
         self.assertEqual(self.store.thread("t-fleet-worker-1")["state"], "finished")
 
     def test_ticket_identity_survives_missing_same_run_identity_but_not_container_reuse(self):
-        args = dict(contact_tier="frontier", repo="yalt/lab", title="Fix", issue=3,
+        args = dict(contact_tier="frontier", repo="acme/lab", title="Fix", issue=3,
                     container="fleet-worker-1", stopped_at=None)
         self.store.upsert_ticket("t-fleet-worker-1", started_at="first", contact_id="codex", **args)
         first = self.store.thread("t-fleet-worker-1")
@@ -276,13 +276,13 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
 
     def test_unknown_ticket_identity_does_not_fall_back_to_tier_contact(self):
         self.store.upsert_ticket("t-unknown", contact_tier="frontier", contact_id="removed-agent",
-                                 repo="yalt/lab", title="Fix", issue=3, container="worker-1",
+                                 repo="acme/lab", title="Fix", issue=3, container="worker-1",
                                  started_at="first", stopped_at=None)
         self.assertEqual(self.store.threads_for("frontier", {"frontier"}), [])
         self.assertEqual([r["id"] for r in self.store.threads_for("removed-agent", set())], ["t-unknown"])
 
     def test_changes_since_tracks_versions(self):
-        tid = self.store.create_direct("local", "yalt/lab", "x")
+        tid = self.store.create_direct("local", "acme/lab", "x")
         mark = self.store.thread(tid)["version"]
         self.assertEqual(self.store.changes_since(mark), [])
         self.store.set_state(tid, "starting")
@@ -290,7 +290,7 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
 
     def test_open_direct_orders_deterministically(self):
         # Create 5 threads in tight loop with same created_at second
-        tids = [self.store.create_direct("local", "yalt/lab", f"task {i}") for i in range(5)]
+        tids = [self.store.create_direct("local", "acme/lab", f"task {i}") for i in range(5)]
         # open_direct should return them in creation order (rowid order)
         result_ids = [t["id"] for t in self.store.open_direct()]
         self.assertEqual(result_ids, tids)
@@ -471,10 +471,10 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         self.assertEqual(store_module.Store(path).thread("d-old")["past_gate"], "inherit")
 
     def test_attempts_record_their_model_and_agent(self):
-        tid = self.store.create_direct("local", "yalt/lab", "x")
-        aid = self.store.new_attempt(tid, "b", "/w", "local", model="qwen3-coder:30b", agent="forge")
+        tid = self.store.create_direct("local", "acme/lab", "x")
+        aid = self.store.new_attempt(tid, "b", "/w", "local", model="test-coder-model:30b", agent="forge")
         self.assertEqual((self.store.attempt(aid)["model"], self.store.attempt(aid)["agent"]),
-                         ("qwen3-coder:30b", "forge"))
+                         ("test-coder-model:30b", "forge"))
         other = self.store.new_attempt(tid, "b", "/w", "local")
         self.assertEqual((self.store.attempt(other)["model"], self.store.attempt(other)["agent"]), ("", ""))
         self.store.update_attempt(other, model="m2")
@@ -1096,7 +1096,7 @@ class ConnectionPoolTests(unittest.TestCase):
         self.addCleanup(self.store.close)
 
     def test_wal_file_outlives_each_call(self):
-        # Closing the last connection deletes the -wal file; recreating it per call was the devhost write churn.
+        # Closing the last connection deletes the -wal file; recreating it per call was the ctrlhost write churn.
         tid = self.store.create_direct("local", "o/r", "x")
         self.assertTrue(Path(f"{self.path}-wal").exists())
         self.store.thread(tid)

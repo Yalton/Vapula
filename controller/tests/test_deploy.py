@@ -266,20 +266,20 @@ FAKE_IPTABLES = textwrap.dedent("""\
     with open(path, "w") as f:
         json.dump(chains, f)
 """)
-# The owner's devhost values, as an operator keeps them in ~/.config/agent-fleet/deploy.env
+# The owner's ctrlhost values, as an operator keeps them in ~/.config/agent-fleet/deploy.env
 # (the code has no built-in ones). Most tests deploy with this file and no other.
 DEVBOX_INSTALL = """FLEET_HOST=ops@192.168.1.154
 GITEA_URL=https://gitea.example
 VAPULA_EXPOSURE=legacy-lan
 VAPULA_PUBLIC_ORIGIN=
-FLEET_CATALOG_OWNERS=yalt
+FLEET_CATALOG_OWNERS=acme
 FLEET_OPS_REPO=vapula-bot/agent-fleet-ops
-FLEET_SKILLS_REPO=git@gitea.example:yalt/fleet-skills.git
-BEADS_BACKUP_GIT_URL=git@gitea.example:yalt/beads-backup.git
+FLEET_SKILLS_REPO=git@gitea.example:acme/fleet-skills.git
+BEADS_BACKUP_GIT_URL=git@gitea.example:acme/beads-backup.git
 FLEET_DOCKER_HOST_IP=172.17.0.1
 FLEET_BROKER_UPSTREAM=
 FLEET_OPENCODE_BASE_URL=http://192.168.1.174:8080/v1
-FLEET_OPENCODE_MODEL=ornith-1.5-q4
+FLEET_OPENCODE_MODEL=test-local-model
 FLEET_SEARXNG_URL=http://192.168.1.112:7070
 BEADS_SERVER_HOST=192.168.1.154
 FLEET_MCP_TUNNEL_HOST=192.168.1.212
@@ -589,7 +589,7 @@ class DeployTests(unittest.TestCase):
 
     def test_no_beads_server_host_stops_the_server_and_installs_nothing(self):
         config = (DEVBOX_INSTALL.replace("BEADS_SERVER_HOST=192.168.1.154", "BEADS_SERVER_HOST=")
-                  .replace("BEADS_BACKUP_GIT_URL=git@gitea.example:yalt/beads-backup.git", "BEADS_BACKUP_GIT_URL="))
+                  .replace("BEADS_BACKUP_GIT_URL=git@gitea.example:acme/beads-backup.git", "BEADS_BACKUP_GIT_URL="))
         result, log = self.deploy(beads=self.BEADS_ON, operator_config=config)
         calls = [line for line in log if line.startswith("EXEC systemctl") and "beads-" in line]
         self.assertIn("EXEC systemctl --user disable --now beads-backup.timer", calls)
@@ -602,14 +602,14 @@ class DeployTests(unittest.TestCase):
 
     def test_no_beads_server_host_leaves_units_never_enabled_alone(self):
         config = (DEVBOX_INSTALL.replace("BEADS_SERVER_HOST=192.168.1.154", "BEADS_SERVER_HOST=")
-                  .replace("BEADS_BACKUP_GIT_URL=git@gitea.example:yalt/beads-backup.git", "BEADS_BACKUP_GIT_URL="))
+                  .replace("BEADS_BACKUP_GIT_URL=git@gitea.example:acme/beads-backup.git", "BEADS_BACKUP_GIT_URL="))
         _, log = self.deploy(operator_config=config)
         line = log[self.index(log, "for u in beads-backup.timer beads-dolt.service")]
         self.assertLess(line.index("is-enabled --quiet $u || systemctl --user is-active --quiet $u"),
                         line.index("disable --now $u"))
 
     def test_no_backup_url_runs_the_server_with_the_backup_timer_off(self):
-        config = DEVBOX_INSTALL.replace("BEADS_BACKUP_GIT_URL=git@gitea.example:yalt/beads-backup.git",
+        config = DEVBOX_INSTALL.replace("BEADS_BACKUP_GIT_URL=git@gitea.example:acme/beads-backup.git",
                                         "BEADS_BACKUP_GIT_URL=")
         result, log = self.deploy(beads=self.BEADS_ON, operator_config=config)
         calls = [line for line in log if line.startswith("EXEC systemctl") and "beads-" in line]
@@ -1158,7 +1158,7 @@ class DeployTests(unittest.TestCase):
         skills = self.index(log, "agent-fleet/skills")
         self.assertIn("pull --ff-only", log[skills])
         self.assertIn("git clone", log[skills])
-        self.assertIn("git@gitea.example:yalt/fleet-skills.git", log[skills])
+        self.assertIn("git@gitea.example:acme/fleet-skills.git", log[skills])
         # A missing repository warns rather than failing the deploy.
         self.assertIn("workers start without fleet skills", log[skills])
         self.assertLess(skills, self.index(log, "enable --now agent-fleet-scan.timer"))
@@ -1371,7 +1371,7 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(set(settings["RestrictAddressFamilies"].split()),
                          {"AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"})
         self.assertEqual(settings["UMask"], "0077")
-        # User-namespace sandboxing, verified on devhost 2026-10-04.
+        # User-namespace sandboxing, verified on ctrlhost 2026-10-04.
         self.assertEqual(settings["ProtectSystem"], "strict")
         self.assertEqual(settings["PrivateTmp"], "yes")
         # The broker's own state, and the Antigravity home agy may rewrite during its usage poll.
@@ -1408,7 +1408,7 @@ class DeployTests(unittest.TestCase):
             self.assertNotIn("network-online.target", " ".join(service.get(key, [])))
 
     def test_no_user_unit_orders_on_network_online_target(self):
-        # vap-qkda: these are user units, and the devhost user manager has no
+        # vap-qkda: these are user units, and the ctrlhost user manager has no
         # network-online.target, so After=/Wants= on it would order nothing.
         for unit in sorted(SRC.glob("*.service")):
             settings = [line for line in unit.read_text().splitlines() if not line.startswith("#")]
@@ -1442,7 +1442,7 @@ class DeployTests(unittest.TestCase):
         self.assertLess(self.index(log, "fleet-beads-seed.sh'"), watchdog)
 
     def old_home(self, root):
-        """A devhost home as it was before vap-oek8.3: Vapula as fleet-messenger."""
+        """A ctrlhost home as it was before vap-oek8.3: Vapula as fleet-messenger."""
         home = Path(root) / "home"
         for relative, text in {".config/agent-fleet/messenger.json": "{}",
                                ".config/agent-fleet/messenger-gitea-token": "gitea",
@@ -1735,8 +1735,8 @@ class DeployTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
-# A host that is not devhost: another account, Gitea, model endpoint, beads
-# address and Docker bridge, with search and the Beelze tunnel off.
+# A host that is not ctrlhost: another account, Gitea, model endpoint, beads
+# address and Docker bridge, with search and the FetchMcp tunnel off.
 NEW_HOST_CONFIG = """\
 FLEET_HOST=ops@fleet.example.net
 GITEA_URL=https://gitea.example.net
@@ -1750,7 +1750,7 @@ BEADS_BACKUP_GIT_URL=git@gitea.example.net:acme/beads-backup.git
 FLEET_DOCKER_HOST_IP=172.31.0.1
 FLEET_BROKER_UPSTREAM=
 FLEET_OPENCODE_BASE_URL=http://10.0.0.20:11434/v1
-FLEET_OPENCODE_MODEL=qwen3-coder:30b
+FLEET_OPENCODE_MODEL=test-coder-model:30b
 FLEET_SEARXNG_URL=
 BEADS_SERVER_HOST=10.0.0.5
 FLEET_MCP_TUNNEL_HOST=
@@ -1859,7 +1859,7 @@ class DeployInstallConfigTests(unittest.TestCase):
 
 
 class DeployGuardTests(unittest.TestCase):
-    """deploy.sh must not replace a devhost controller it cannot prove it contains."""
+    """deploy.sh must not replace a ctrlhost controller it cannot prove it contains."""
 
     deploy = DeployTests.deploy
 
@@ -1973,7 +1973,7 @@ class DeployGuardTests(unittest.TestCase):
                            broker_invocation=broker_inv, vapula_invocation=vapula_inv)
 
     def test_a_partial_deploy_whose_vapula_restarted_passes_the_guard(self):
-        # vap-rq4m: devhost rebooted or vapula.service restarted; next deploy continues without --force.
+        # vap-rq4m: ctrlhost rebooted or vapula.service restarted; next deploy continues without --force.
         result, log = self.partial_vapula("2" * 32)
         self.assertNotIn("refusing", result.stderr)
         self.assertNotIn("WARNING: --force", result.stderr)
@@ -2075,7 +2075,7 @@ class DeployGuardTests(unittest.TestCase):
     def test_first_install_owns_files_as_the_deploying_account(self):
         _, log = self.deploy(args=("--first-install",), stamp="",
                                   install_config=NEW_HOST_CONFIG)
-        self.assertFalse(any("yalt:yalt" in line for line in log), log)
+        self.assertFalse(any("acme:acme" in line for line in log), log)
         # The account extracts the controller itself, so nothing needs a chown.
         self.assertFalse(any("chown" in line for line in log), log)
         made = self.index_of(log, "mkdir -p $HOME/agent-fleet/controller $HOME/.config/systemd/user")

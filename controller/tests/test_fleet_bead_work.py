@@ -141,10 +141,10 @@ class LearnedFileTests(unittest.TestCase):
         self.path = Path(self.temp.name) / bead_work.LEARNED_FILE
 
     def test_lines_are_cleaned_bounded_and_the_file_removed(self):
-        self.path.write_text("## Learned\n- Tests run from OpenHands/devhost\n\n* bd is at ~/.local/bin\x07\n"
+        self.path.write_text("## Learned\n- Tests run from OpenHands/ctrlhost\n\n* bd is at ~/.local/bin\x07\n"
                              "third\nfourth is dropped\n")
         self.assertEqual(bead_work.read_learned(self.temp.name),
-                         ["Tests run from OpenHands/devhost", "bd is at ~/.local/bin", "third"])
+                         ["Tests run from OpenHands/ctrlhost", "bd is at ~/.local/bin", "third"])
         self.assertFalse(self.path.exists())
 
     def test_overlong_lines_are_dropped_not_truncated(self):

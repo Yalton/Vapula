@@ -896,11 +896,11 @@ class TicketAndConfigTests(ClientCase):
         self.assertEqual({key: asked[key] for key in asked if key != "request"},
                          {"requires": ["linux", "python"], "wait": 120, "repo": "tree"})
         git(self.repo, "remote", "add", "origin", "https://user:secret-pw@gitea.example/example-owner/lab.git")
-        done = self.run_cli("--requires", "python", "--host", "mlbox", "--wait", "7.5", "--", "true")
+        done = self.run_cli("--requires", "python", "--host", "hosta", "--wait", "7.5", "--", "true")
         self.assertEqual(done.returncode, 0, done.stderr)
         asked = runner.router.requests[-1]["body"]
         self.assertEqual({key: asked[key] for key in asked if key != "request"},
-                         {"requires": ["python"], "wait": 7.5, "host": "mlbox", "repo": "example-owner/lab"})
+                         {"requires": ["python"], "wait": 7.5, "host": "hosta", "repo": "example-owner/lab"})
         self.assertNotIn(b"secret-pw", runner.router.requests[-1]["raw"])
         for url, hint in (("git@gitea.example:example-owner/lab.git", "example-owner/lab"), ("/srv/git/lab", "git/lab"),
                           ("ssh://git@gitea.example:2222/o/r", "o/r")):
@@ -1125,13 +1125,13 @@ class RunTests(ClientCase):
             SECRET, router.tickets[0], stopped["run_id"]).run_id)
 
     def test_a_runner_that_does_not_answer_is_said_to_be_behind_a_firewall_and_a_refusal_is_not(self):
-        runner = cli._Runner("mlbox", "192.0.2.1", 8787, "ticket", 0, "r-1")
+        runner = cli._Runner("hosta", "192.0.2.1", 8787, "ticket", 0, "r-1")
         for error, hinted in ((socket.timeout("timed out"), True), (ConnectionRefusedError(111, "Connection refused"), False)):
             with patch.object(cli.http.client.HTTPConnection, "connect", side_effect=error):
                 with self.assertRaises(cli.RunError) as raised:
                     runner.start(b"{}", None, 0)
             self.assertEqual(raised.exception.code, cli.EX_UNREACHABLE)
-            self.assertTrue(str(raised.exception).startswith("cannot reach runner mlbox at 192.0.2.1 port 8787: "))
+            self.assertTrue(str(raised.exception).startswith("cannot reach runner hosta at 192.0.2.1 port 8787: "))
             self.assertEqual("a firewall on that host may be dropping the data port" in str(raised.exception), hinted)
             self.assertNotIn("\n", str(raised.exception))
 
@@ -1322,7 +1322,7 @@ class RunTests(ClientCase):
         Vapula, which the runner tells at once, is asked for a host again."""
         runner = self.fake()
         busy = answer_json(503, {"error": "this host is busy with other work and takes no new run now: "
-                                          "another process holds the lock file /home/b/sundering-eval/lock",
+                                          "another process holds the lock file /home/b/example-eval/lock",
                                  "reason": "host busy"}, [("Retry-After", "0.2")])
         calls = []
 
@@ -1341,7 +1341,7 @@ class RunTests(ClientCase):
                          runner.router.of("create")[1]["body"]["request"])
         self.assertLessEqual(runner.router.of("create")[1]["body"]["wait"], 30)
         self.assertIn(b"vapula run: testbox is busy with other work and took no run", done.stderr)
-        self.assertIn(b"/home/b/sundering-eval/lock", done.stderr)
+        self.assertIn(b"/home/b/example-eval/lock", done.stderr)
         self.check_nothing_secret(done.stderr)
 
     def test_75_when_every_host_vapula_gives_says_it_is_busy_until_the_wait_is_over(self):
@@ -1536,7 +1536,7 @@ class RunTests(ClientCase):
         self.assertEqual(runner.connections, 0)
 
     def test_dry_run_passes_over_a_host_whose_cores_other_work_is_using_and_says_why(self):
-        """vap-oq6f.58: next to no CPU pressure on mlbox, and ten of its twelve cores in use."""
+        """vap-oq6f.58: next to no CPU pressure on hosta, and ten of its twelve cores in use."""
         runner = self.fake()
         box = {**runner.router.hosts[0], "busy": False, "busy_reason": "", "high_pressure": 20.0,
                "over_pressure": False, "running": 0}
@@ -1548,34 +1548,34 @@ class RunTests(ClientCase):
             said = done.stdout.decode().splitlines()
             return said[:[line.startswith("image: ") for line in said].index(True)]
 
-        mlbox = {**box, "name": "mlbox", "cores": 12, "free_cores": 12, "pressure": 0.45, "host_cores": 12,
+        hosta = {**box, "name": "hosta", "cores": 12, "free_cores": 12, "pressure": 0.45, "host_cores": 12,
                  "cores_in_use_elsewhere": 9.6, "idle_cores": 2.4}
-        mediahost = {**box, "name": "mediahost", "pressure": 3.0, "host_cores": 16, "cores_in_use_elsewhere": 0.2,
+        hostb = {**box, "name": "hostb", "pressure": 3.0, "host_cores": 16, "cores_in_use_elsewhere": 0.2,
                     "idle_cores": 11.8}
-        why = "passed over: mlbox (9.6 of 12 cores are in use by other work, 2.4 idle)"
-        runner.router.hosts = [mlbox, mediahost]
-        self.assertEqual(lines("--cpus", "4"), ["host: mediahost (12 of 16 cores free, 11.8 of 16 idle)", why])
-        self.assertEqual(lines("--cpus", "4", "--host", "mlbox"), ["host: none free now (0 queued)", why])    # a pin obeys it
-        self.assertEqual(lines("--cpus", "2", "--host", "mlbox"), ["host: mlbox (12 of 12 cores free, 2.4 of 12 idle)"])
+        why = "passed over: hosta (9.6 of 12 cores are in use by other work, 2.4 idle)"
+        runner.router.hosts = [hosta, hostb]
+        self.assertEqual(lines("--cpus", "4"), ["host: hostb (12 of 16 cores free, 11.8 of 16 idle)", why])
+        self.assertEqual(lines("--cpus", "4", "--host", "hosta"), ["host: none free now (0 queued)", why])    # a pin obeys it
+        self.assertEqual(lines("--cpus", "2", "--host", "hosta"), ["host: hosta (12 of 12 cores free, 2.4 of 12 idle)"])
         # A host that fits and is only ranked lower was not passed over, and is not listed.
-        self.assertEqual(lines("--cpus", "2"), ["host: mediahost (12 of 16 cores free, 11.8 of 16 idle)"])
+        self.assertEqual(lines("--cpus", "2"), ["host: hostb (12 of 16 cores free, 11.8 of 16 idle)"])
         # Vapula leaves half a core of slack, and says how much: the client compares with that.
-        runner.router.hosts = [{**mlbox, "cores_in_use_elsewhere": 8.5, "idle_cores": 3.5}]
-        self.assertEqual(lines("--cpus", "4")[0], "host: mlbox (12 of 12 cores free, 3.5 of 12 idle)")
-        runner.router.hosts = [{**mlbox, "cores_in_use_elsewhere": 8.6, "idle_cores": 3.4}]
+        runner.router.hosts = [{**hosta, "cores_in_use_elsewhere": 8.5, "idle_cores": 3.5}]
+        self.assertEqual(lines("--cpus", "4")[0], "host: hosta (12 of 12 cores free, 3.5 of 12 idle)")
+        runner.router.hosts = [{**hosta, "cores_in_use_elsewhere": 8.6, "idle_cores": 3.4}]
         self.assertEqual(lines("--cpus", "4"), ["host: none free now (0 queued)",
-                                                "passed over: mlbox (8.6 of 12 cores are in use by other work, 3.4 idle)"])
+                                                "passed over: hosta (8.6 of 12 cores are in use by other work, 3.4 idle)"])
         # With pool runs on the host, those are part of why nothing is idle.
-        runner.router.hosts = [{**mlbox, "free_cores": 8, "running": 1, "cores_in_use_elsewhere": 6.0, "idle_cores": 2.0}]
-        self.assertEqual(lines("--cpus", "4")[1], "passed over: mlbox (6 of 12 cores are in use by other work and "
+        runner.router.hosts = [{**hosta, "free_cores": 8, "running": 1, "cores_in_use_elsewhere": 6.0, "idle_cores": 2.0}]
+        self.assertEqual(lines("--cpus", "4")[1], "passed over: hosta (6 of 12 cores are in use by other work and "
                                                   "4 by pool runs, 2 idle)")
         # A runner that does not say (an older one) has every core idle, and an older Vapula says nothing at all.
-        runner.router.hosts = [{**mlbox, "host_cores": None, "cores_in_use_elsewhere": None, "idle_cores": None}]
-        self.assertEqual(lines("--cpus", "4"), ["host: mlbox (12 of 12 cores free)"])
+        runner.router.hosts = [{**hosta, "host_cores": None, "cores_in_use_elsewhere": None, "idle_cores": None}]
+        self.assertEqual(lines("--cpus", "4"), ["host: hosta (12 of 12 cores free)"])
         runner.router.pool_facts = {}
-        runner.router.hosts = [{key: value for key, value in mlbox.items()
+        runner.router.hosts = [{key: value for key, value in hosta.items()
                                 if key not in ("host_cores", "cores_in_use_elsewhere", "idle_cores")}]
-        self.assertEqual(lines("--cpus", "4"), ["host: mlbox (12 of 12 cores free)"])
+        self.assertEqual(lines("--cpus", "4"), ["host: hosta (12 of 12 cores free)"])
         # The other reasons a host is given nothing now are said the same way.
         runner.router.pool_facts = {"high_pressure": 20.0, "idle_slack": 0.5}
         runner.router.hosts = [

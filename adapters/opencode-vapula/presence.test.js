@@ -148,7 +148,7 @@ test("beadsDatabase reads server-mode metadata, also from a linked worktree", (t
   assert.equal(beadsDatabase(main), "vapula")
   assert.equal(beadsDatabase(linked), "vapula")
   assert.equal(beadsDatabase(join(main, ".beads")), "vapula")
-  for (const name of ["AlephNought", "Ancilla_Suite", "my_repo-2"]) {
+  for (const name of ["AlephNought", "Example_Suite", "my_repo-2"]) {
     assert.equal(beadsDatabase(checkout(t, { dolt_mode: "server", dolt_database: name }).main), name)
   }
 })
@@ -157,7 +157,7 @@ test("beadsDatabase is absent outside server mode, without metadata, or when inv
   assert.equal(beadsDatabase(checkout(t, { backend: "dolt", dolt_mode: "embedded", dolt_database: "vapula" }).main), undefined)
   assert.equal(beadsDatabase(checkout(t, undefined).linked), undefined)
   assert.equal(beadsDatabase(checkout(t, { dolt_mode: "server", dolt_database: "Bad Name" }).main), undefined)
-  assert.equal(beadsDatabase(checkout(t, { dolt_mode: "server", dolt_database: "Ancilla-Suite" }).main), undefined)
+  assert.equal(beadsDatabase(checkout(t, { dolt_mode: "server", dolt_database: "Example-Suite" }).main), undefined)
   assert.equal(beadsDatabase(checkout(t, { dolt_mode: "server", dolt_database: "x".repeat(65) }).main), undefined)
   assert.equal(beadsDatabase(checkout(t, ["server"]).main), undefined)
   const outside = mkdtempSync(join(tmpdir(), "vapula-no-git-"))

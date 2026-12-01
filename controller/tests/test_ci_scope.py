@@ -26,7 +26,7 @@ class ScopeTests(unittest.TestCase):
     def test_a_controller_change_runs_everything(self):
         for path in ("controller/vapula/server.py", "controller/docs/coordination-api.md",
                      "controller/tests/test_deploy.py", ".gitea/workflows/ci.yml", "bin/vapula",
-                     "docs/headroom-devhost/setup.sh"):
+                     "docs/headroom-ctrlhost/setup.sh"):
             self.assertEqual(ci_scope.scope([path], TESTS), FULL, path)
 
     def test_markdown_no_controller_test_reads_needs_no_tests(self):

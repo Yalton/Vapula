@@ -983,7 +983,7 @@ def before_busy(script):
 
 def test_the_registration_and_every_heartbeat_say_whether_the_host_is_busy_elsewhere(tmp_path, caplog):
     loop, script, runs, clock = make(tmp_path)
-    runs.busy = "another process holds the lock file /home/bench/sundering-eval/lock"
+    runs.busy = "another process holds the lock file /home/bench/example-eval/lock"
     with caplog.at_level(logging.INFO, logger="vapula_runner"):
         loop.step()
         assert script.of("/hosts/register")[-1]["busy"] is True
@@ -996,7 +996,7 @@ def test_the_registration_and_every_heartbeat_say_whether_the_host_is_busy_elsew
         clock.at += 5
         loop.step()
     assert [(beat["busy"], beat["busy_reason"]) for beat in script.of("/hosts/heartbeat")] == \
-        [(True, "another process holds the lock file /home/bench/sundering-eval/lock")] * 2 + [(False, "")]
+        [(True, "another process holds the lock file /home/bench/example-eval/lock")] * 2 + [(False, "")]
     # Said in the log when it changes, not with every heartbeat.
     assert len([line for line in caplog.messages if "is busy with other work" in line]) == 1
     assert len([line for line in caplog.messages if "no longer busy" in line]) == 1

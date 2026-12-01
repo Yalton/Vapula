@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fleet import repo_moved
 from vapula.store import Store
 
-OLD, NEW = "yalt/watchtower", "agents/WatchTower"
+OLD, NEW = "acme/watchtower", "agents/WatchTower"
 
 
 def sha(repo, n=None):
@@ -48,22 +48,22 @@ class RepoMovedTests(unittest.TestCase):
                       "queue_write": lambda *write: self.queue_writes.append(write),
                       "gitea_name": lambda repo: self.gitea}
         # What the fleet and Vapula keep under the old name.
-        (self.beads_root / "yalt-watchtower" / ".beads").mkdir(parents=True)
+        (self.beads_root / "acme-watchtower" / ".beads").mkdir(parents=True)
         (self.state / "maintenance").mkdir(parents=True)
         (self.state / "maintenance" / f"{sha(OLD)}.json").write_text("{}")
         (self.state / "e2e-evidence" / sha(OLD, 16) / "7").mkdir(parents=True)
-        (self.state / "review-mining.json").write_text(json.dumps({"repos": {OLD: {"next": 5}, "yalt/other": {}}}))
+        (self.state / "review-mining.json").write_text(json.dumps({"repos": {OLD: {"next": 5}, "acme/other": {}}}))
         (self.state / "maintenance" / "open-pull-heads.json").write_text(
-            json.dumps({f"{OLD}#3": "abc", "yalt/other#3": "def"}))
+            json.dumps({f"{OLD}#3": "abc", "acme/other#3": "def"}))
         self.view.write_text(json.dumps({OLD: {"suppressed": True, "events": []}}))
         self.settings.write_text(json.dumps({"version": 1, "fleet": {
-            "repo_trusted_labelers": {"Yalt/WatchTower": ["sam"]}, "bot_grant_skip": ["yalt/watchtower", "yalt/Vapula"]}}))
+            "repo_trusted_labelers": {"Acme/WatchTower": ["sam"]}, "bot_grant_skip": ["acme/watchtower", "acme/Vapula"]}}))
         Store(self.db)  # the real schema
         with sqlite3.connect(self.db) as db:
             insert(db, "fleet_pulls", repo=OLD, number=3)
-            insert(db, "threads", id="t-1", repo=OLD, repos_json=json.dumps([OLD, "yalt/other"]),
+            insert(db, "threads", id="t-1", repo=OLD, repos_json=json.dumps([OLD, "acme/other"]),
                    bases_json=json.dumps({OLD: "main"}))
-            insert(db, "threads", id="t-2", repo="yalt/other")
+            insert(db, "threads", id="t-2", repo="acme/other")
 
     def run_it(self, apply):
         lines = []
@@ -75,7 +75,7 @@ class RepoMovedTests(unittest.TestCase):
         count, lines = self.run_it(apply=False)
         self.assertEqual(count, 9, lines)
         self.assertTrue(all(line.startswith("would ") for line in lines[:-1]), lines)
-        self.assertTrue((self.beads_root / "yalt-watchtower").is_dir())
+        self.assertTrue((self.beads_root / "acme-watchtower").is_dir())
         self.assertEqual(self.queue_writes, [])
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT repo FROM threads WHERE id = 't-1'").fetchone(), (OLD,))
@@ -85,23 +85,23 @@ class RepoMovedTests(unittest.TestCase):
                       {"id": "fleet-8", "status": "closed", "external_ref": f"bead-{OLD}#w-1", "metadata": {}}]
         self.run_it(apply=True)
         self.assertTrue((self.beads_root / "agents-WatchTower" / ".beads").is_dir())
-        self.assertFalse((self.beads_root / "yalt-watchtower").exists())
+        self.assertFalse((self.beads_root / "acme-watchtower").exists())
         self.assertTrue((self.state / "maintenance" / f"{sha(NEW)}.json").is_file())
         self.assertTrue((self.state / "e2e-evidence" / sha(NEW, 16) / "7").is_dir())
         self.assertEqual(json.loads((self.state / "review-mining.json").read_text())["repos"],
-                         {NEW: {"next": 5}, "yalt/other": {}})
+                         {NEW: {"next": 5}, "acme/other": {}})
         self.assertEqual(json.loads((self.state / "maintenance" / "open-pull-heads.json").read_text()),
-                         {f"{NEW}#3": "abc", "yalt/other#3": "def"})
+                         {f"{NEW}#3": "abc", "acme/other#3": "def"})
         self.assertEqual(json.loads(self.view.read_text()), {NEW: {"suppressed": True, "events": []}})
         fleet = json.loads(self.settings.read_text())["fleet"]
         self.assertEqual((fleet["repo_trusted_labelers"], fleet["bot_grant_skip"]),
-                         ({NEW: ["sam"]}, [NEW, "yalt/Vapula"]))
+                         ({NEW: ["sam"]}, [NEW, "acme/Vapula"]))
         self.assertEqual(self.queue_writes, [("fleet-9", f"gitea-{NEW}#4", NEW), ("fleet-8", f"bead-{NEW}#w-1", None)])
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT repo FROM fleet_pulls").fetchall(), [(NEW.lower(),)])
             self.assertEqual(db.execute("SELECT id, repo, repos_json, bases_json FROM threads ORDER BY id").fetchall(),
-                             [("t-1", NEW, json.dumps([NEW, "yalt/other"]), json.dumps({NEW: "main"})),
-                              ("t-2", "yalt/other", "[]", "{}")])
+                             [("t-1", NEW, json.dumps([NEW, "acme/other"]), json.dumps({NEW: "main"})),
+                              ("t-2", "acme/other", "[]", "{}")])
         # Run again: nothing is left under the old name.
         self.queue = []
         self.assertEqual(self.run_it(apply=True), (0, [f"nothing stored under {OLD}"]))
@@ -112,7 +112,7 @@ class RepoMovedTests(unittest.TestCase):
         for apply in (False, True):
             with self.subTest(apply=apply), self.assertRaisesRegex(repo_moved.Refused, "clash"):
                 self.run_it(apply=apply)
-        self.assertTrue((self.beads_root / "yalt-watchtower").is_dir())
+        self.assertTrue((self.beads_root / "acme-watchtower").is_dir())
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT repo FROM threads WHERE id = 't-1'").fetchone(), (OLD,))
 
@@ -123,7 +123,7 @@ class RepoMovedTests(unittest.TestCase):
             repo_moved.run(OLD, NEW, apply=False, paths=self.paths, out=lines.append)
         self.assertTrue(any(line.startswith("conflict: Beads memory workspace") for line in lines), lines)
         self.assertTrue(any(line.startswith("would update Vapula's database") for line in lines), lines)
-        self.assertTrue((self.beads_root / "yalt-watchtower").is_dir())
+        self.assertTrue((self.beads_root / "acme-watchtower").is_dir())
         with self.assertRaisesRegex(repo_moved.Refused, "nothing was changed"):
             self.run_it(apply=True)
         self.assertTrue((self.state / "maintenance" / f"{sha(OLD)}.json").is_file())  # nothing else moved
@@ -153,7 +153,7 @@ class RepoMovedTests(unittest.TestCase):
             db.execute("UPDATE threads SET state = 'running' WHERE id = 't-1'")
         with self.assertRaisesRegex(repo_moved.Refused, "t-1"):
             self.run_it(apply=True)
-        self.assertTrue((self.beads_root / "yalt-watchtower").is_dir())
+        self.assertTrue((self.beads_root / "acme-watchtower").is_dir())
 
     def test_a_running_scan_is_refused(self):
         with (self.state / "scanner.lock").open("w") as lock:
@@ -166,8 +166,8 @@ class RepoMovedTests(unittest.TestCase):
         with self.assertRaisesRegex(repo_moved.Refused, "Gitea names it agents/watchtower"):
             self.run_it(apply=False)
         self.gitea = NEW
-        (self.beads_root / "Yalt-WatchTower").mkdir()  # the fleet stored the old name in another case
-        with self.assertRaisesRegex(repo_moved.Refused, "Yalt-WatchTower"):
+        (self.beads_root / "Acme-WatchTower").mkdir()  # the fleet stored the old name in another case
+        with self.assertRaisesRegex(repo_moved.Refused, "Acme-WatchTower"):
             self.run_it(apply=False)
 
     def test_names_are_checked(self):

@@ -51,18 +51,18 @@ async function openProject(page: import("@playwright/test").Page, repo: string) 
 
 test("the owner answers queued questions with buttons and notes in one sitting", async ({ page }) => {
   const posts = await approvals(page, [
-    { id: "ab-1", repo: "yalt/Sundering", session_label: "combat-pass", items: [
+    { id: "ab-1", repo: "acme/ExampleApp", session_label: "combat-pass", items: [
       item("ai-1", "ab-1", "Keep the red hit flash?", { body: ["It reads well.", "But it is loud."], hands: true,
         images: [{ id: "am-1", alt: "the hit flash" }] }),
       item("ai-2", "ab-1", "What should the boss be called?", { options: [] })] },
     { id: "ab-2", repo: "agents/Vapula", session_label: "codex-3fa2", items: [item("ai-3", "ab-2", "Ship the new badge?")] },
   ]);
-  const main = await openProject(page, "yalt/Sundering");
-  const sundering = page.getByTestId("inbox-approvals-yalt/Sundering");
-  await expect(sundering).toContainText("2 questions");
+  const main = await openProject(page, "acme/ExampleApp");
+  const exampleapp = page.getByTestId("inbox-approvals-acme/ExampleApp");
+  await expect(exampleapp).toContainText("2 questions");
   const badge = page.getByTestId("inbox-count");
   const initialCount = Number(await badge.textContent());
-  await expect(main.getByRole("heading", { level: 1 })).toHaveText("yalt/Sundering");
+  await expect(main.getByRole("heading", { level: 1 })).toHaveText("acme/ExampleApp");
   await expect(main.getByTestId("approvals-summary")).toContainText("2 questions need an answer");
   await expect(main.getByTestId("approval-batch")).toContainText("combat-pass · 2 of 2 left");
   await expect(main.getByRole("article", { name: "Ship the new badge?" })).toHaveCount(0);
@@ -94,7 +94,7 @@ test("the owner answers queued questions with buttons and notes in one sitting",
   await expect(boss.getByRole("button", { name: "Save note" })).toBeDisabled();
   await boss.getByLabel("Note: What should the boss be called?").fill("The Sundered King");
   await boss.getByRole("button", { name: "Save note" }).click();
-  await expect(sundering).toHaveCount(0);
+  await expect(exampleapp).toHaveCount(0);
   await expect(main).toHaveCount(0);
   expect(posts[3]).toEqual({ id: "ai-2", body: { note: "The Sundered King" } });
   await expect(badge).toHaveText(String(initialCount - 2));
@@ -105,14 +105,14 @@ test("the owner answers queued questions with buttons and notes in one sitting",
 
 test("answered questions fold away, reopen with Change, and lock once the agent acted", async ({ page }) => {
   const posts = await approvals(page, [
-    { id: "ab-1", repo: "yalt/Sundering", session_label: "combat-pass", items: [
+    { id: "ab-1", repo: "acme/ExampleApp", session_label: "combat-pass", items: [
       item("ai-1", "ab-1", "Keep the red hit flash?", { answer: "keep", note: "yes", answered_at: 1 }),
       item("ai-2", "ab-1", "Rename the boss?", { answer: "tone", answered_at: 1, acted: "renamed it" })] },
-    { id: "ab-2", repo: "yalt/Sundering", session_label: "second-pass", items: [item("ai-3", "ab-2", "Keep the new music?")] },
+    { id: "ab-2", repo: "acme/ExampleApp", session_label: "second-pass", items: [item("ai-3", "ab-2", "Keep the new music?")] },
     { id: "ab-3", repo: "agents/Vapula", session_label: "badge", items: [
       item("ai-4", "ab-3", "Ship the new badge?", { answer: "keep", answered_at: 1 })] },
   ]);
-  const main = await openProject(page, "yalt/Sundering");
+  const main = await openProject(page, "acme/ExampleApp");
   await expect(page.getByTestId("inbox-approvals-agents/Vapula")).toHaveCount(0);
   await expect(main.getByTestId("approval-card")).toHaveCount(1);
   const answered = main.getByTestId("approvals-answered");
@@ -148,10 +148,10 @@ test("a note being typed survives the inbox refreshing", async ({ page }) => {
 
 test("a dismissal can be undone, and dismissing the last question returns to the inbox", async ({ page }) => {
   const posts = await approvals(page, [
-    { id: "ab-1", repo: "yalt/Sundering", session_label: "combat-pass", items: [
+    { id: "ab-1", repo: "acme/ExampleApp", session_label: "combat-pass", items: [
       item("ai-1", "ab-1", "Keep the red hit flash?"), item("ai-2", "ab-1", "Rename the boss?")] },
   ]);
-  const main = await openProject(page, "yalt/Sundering");
+  const main = await openProject(page, "acme/ExampleApp");
   await expect(main.getByTestId("approvals-summary")).toContainText("Questions left unanswered for a day expire");
   const flash = main.getByRole("article", { name: "Keep the red hit flash?" });
   await flash.getByRole("button", { name: "Dismiss", exact: true }).click();
@@ -170,7 +170,7 @@ test("a dismissal can be undone, and dismissing the last question returns to the
   await flash.getByRole("button", { name: "Dismiss", exact: true }).click();
   await main.getByRole("article", { name: "Rename the boss?" }).getByRole("button", { name: "Dismiss", exact: true }).click();
   await expect(main).toHaveCount(0);
-  await expect(page.getByTestId("inbox-approvals-yalt/Sundering")).toHaveCount(0);
+  await expect(page.getByTestId("inbox-approvals-acme/ExampleApp")).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Inbox" })).toBeVisible();
 });
 

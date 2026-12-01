@@ -25,7 +25,7 @@ def _cfg(*, compute_enabled: bool = True):
         (config.Contact("local", "Local", "local", None, ("tickets", "direct")),),
         (),
         config.hash_password("pw"),
-        public_url="http://devhost:8800",
+        public_url="http://ctrlhost:8800",
         compute=config.ComputeConfig(enabled=compute_enabled),
     )
 
@@ -121,8 +121,8 @@ class WorkerComputeRouteTests(unittest.TestCase):
         for method, path in (
             ("POST", "/api/v1/compute/hosts/register"),
             ("POST", "/api/v1/compute/hosts/heartbeat"),
-            ("POST", "/api/v1/compute/hosts/mlbox/disable"),
-            ("POST", "/api/v1/compute/hosts/mlbox/enable"),
+            ("POST", "/api/v1/compute/hosts/hosta/disable"),
+            ("POST", "/api/v1/compute/hosts/hosta/enable"),
             ("GET", "/api/v1/jobs"),
         ):
             status, _ = self._req(port, method, path, token=tok, body={})

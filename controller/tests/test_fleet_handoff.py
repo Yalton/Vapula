@@ -232,11 +232,11 @@ class FleetHandoffTests(unittest.TestCase):
     def test_an_unenrolled_clone_with_a_hyphenated_prefix_would_enroll_in_its_underscored_database(self):
         shutil.rmtree(self.clone / ".beads")
         (self.clone / ".beads").mkdir()
-        (self.clone / ".beads" / "config.yaml").write_text('issue-prefix: "Ancilla-Suite"\n')
+        (self.clone / ".beads" / "config.yaml").write_text('issue-prefix: "Example-Suite"\n')
         code, out, err = self.handoff("--all", "--verify", "x", "--dry-run")
         self.assertEqual(code, 0, err)
-        self.assertIn("would enroll the clone as Ancilla-Suite in database Ancilla_Suite", out)
-        self.assertIn('"database": "Ancilla_Suite"', out)
+        self.assertIn("would enroll the clone as Example-Suite in database Example_Suite", out)
+        self.assertIn('"database": "Example_Suite"', out)
         code, out, err = self.handoff("--all", "--verify", "x", "--database", "Suite", "--dry-run")
         self.assertEqual(code, 0, err)
         self.assertIn("in database Suite", out)
@@ -244,14 +244,14 @@ class FleetHandoffTests(unittest.TestCase):
 
     def test_an_enrolled_clone_uses_its_metadata_database_not_its_prefix(self):
         (self.clone / ".beads" / "metadata.json").write_text(json.dumps(
-            {"dolt_mode": "server", "dolt_server_host": "h", "dolt_database": "Ancilla_Suite"}))
-        (self.clone / ".beads" / "config.yaml").write_text("issue-prefix: Ancilla-Suite\n")
-        code, out, err = self.handoff("--all", "--verify", "x", "--prefix", "Ancilla-Suite", "--yes")
+            {"dolt_mode": "server", "dolt_server_host": "h", "dolt_database": "Example_Suite"}))
+        (self.clone / ".beads" / "config.yaml").write_text("issue-prefix: Example-Suite\n")
+        code, out, err = self.handoff("--all", "--verify", "x", "--prefix", "Example-Suite", "--yes")
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.pushed_config()["beads"], {"database": "Ancilla_Suite", "intake": "all"})
-        self.assertIn("hand beads (Ancilla_Suite)", self.git("log", "-1", "--format=%s"))
-        for args, said in ((("--prefix", "other"), "issue prefix is Ancilla-Suite, not other"),
-                           (("--database", "Other"), "enrolled in database Ancilla_Suite, not Other")):
+        self.assertEqual(self.pushed_config()["beads"], {"database": "Example_Suite", "intake": "all"})
+        self.assertIn("hand beads (Example_Suite)", self.git("log", "-1", "--format=%s"))
+        for args, said in ((("--prefix", "other"), "issue prefix is Example-Suite, not other"),
+                           (("--database", "Other"), "enrolled in database Example_Suite, not Other")):
             with self.subTest(args=args):
                 code, _, err = self.handoff("--all", "--verify", "x", *args, "--dry-run")
                 self.assertEqual(code, 1)
@@ -286,8 +286,8 @@ class FleetHandoffTests(unittest.TestCase):
         """))
         for name in ("beads-enroll", "beads-migrate"):
             (bin_dir / name).chmod(0o755)
-        for extra, prefix, database in (((), "Ancilla-Suite", "Ancilla_Suite"),
-                                        (("--database", "Suite_DB"), "Ancilla-Suite", "Suite_DB"),
+        for extra, prefix, database in (((), "Example-Suite", "Example_Suite"),
+                                        (("--database", "Suite_DB"), "Example-Suite", "Suite_DB"),
                                         ((), "AlephNought", "AlephNought")):
             with self.subTest(prefix=prefix, database=database):
                 shutil.rmtree(self.clone / ".beads")
@@ -334,7 +334,7 @@ class FleetHandoffTests(unittest.TestCase):
                      ("--lead", "nova", "--all"), ("--team", "Bad", "--bead", "x"),
                      ("--team", "t", "--bead", "x", "--max-parallel", "9"),
                      ("--all", "--prefix", "vap-"), ("--all", "--prefix", "9x"),
-                     ("--all", "--database", "Ancilla-Suite"), ("--all", "--database", "a;b")):
+                     ("--all", "--database", "Example-Suite"), ("--all", "--database", "a;b")):
             with self.subTest(args=args):
                 self.assertEqual(self.handoff(*args)[0], 2)
 

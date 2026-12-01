@@ -24,7 +24,7 @@
   "title": "List Python files and functions (@general subagent)",
   "agent": "general",
   "model": {
-   "id": "nemotron-lightning:128k",
+   "id": "test-small-model",
    "providerID": "fleet",
    "variant": "default"
   },

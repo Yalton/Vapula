@@ -32,9 +32,9 @@ def sha(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def client(name="ancilla", token=TOKEN, **scope):
+def client(name="cibot", token=TOKEN, **scope):
     return ApiClient(name, sha(token), tuple(scope.get("contacts", ("local",))),
-                     tuple(scope.get("repos", ("yalt/*",))), scope.get("may_create_repo", False),
+                     tuple(scope.get("repos", ("acme/*",))), scope.get("may_create_repo", False),
                      tuple(scope.get("callback_hosts", ())), scope.get("callback_secret", "s" * 40),
                      scope.get("max_open_jobs", config.MAX_OPEN_JOBS), scope.get("may_merge_review", False),
                      scope.get("may_pass_usage_gate", False), scope.get("may_report_outcomes", False),
@@ -53,9 +53,9 @@ class ConfigTests(unittest.TestCase):
                          {"id": "claude", "name": "Claude", "tier": "frontier", "provider": "claude",
                           "modes": ["direct"]}],
             "password_scrypt": config.hash_password("pw"),
-            "api_clients": [{"name": "ancilla", "token_sha256": sha(TOKEN), "contacts": ["local"],
-                             "repos": ["yalt/*"], "callback_hosts": ["ancilla.lan"]}],
-            "public_url": "http://devhost:8800/",
+            "api_clients": [{"name": "cibot", "token_sha256": sha(TOKEN), "contacts": ["local"],
+                             "repos": ["acme/*"], "callback_hosts": ["cibot.lan"]}],
+            "public_url": "http://ctrlhost:8800/",
         }
 
     def load(self):
@@ -64,9 +64,9 @@ class ConfigTests(unittest.TestCase):
 
     def test_loads_clients_and_finds_them_by_token(self):
         cfg = self.load()
-        self.assertEqual(cfg.public_url, "http://devhost:8800")
+        self.assertEqual(cfg.public_url, "http://ctrlhost:8800")
         found = cfg.api_client(TOKEN)
-        self.assertEqual((found.name, found.contacts, found.may_create_repo), ("ancilla", ("local",), False))
+        self.assertEqual((found.name, found.contacts, found.may_create_repo), ("cibot", ("local",), False))
         self.assertEqual(found.max_open_jobs, config.MAX_OPEN_JOBS)
         self.assertFalse(found.may_merge_review)
         self.data["api_clients"][0]["may_merge_review"] = True
@@ -109,17 +109,17 @@ class ConfigTests(unittest.TestCase):
             self.load()
 
     def test_repo_globs_and_callback_hosts(self):
-        c = client(repos=("yalt/agent-*", "fleet/exact"), callback_hosts=("ancilla.lan", "hooks.lan:9000"))
-        self.assertTrue(c.may_use_repo("yalt/agent-lab"))
+        c = client(repos=("acme/agent-*", "fleet/exact"), callback_hosts=("cibot.lan", "hooks.lan:9000"))
+        self.assertTrue(c.may_use_repo("acme/agent-lab"))
         self.assertTrue(c.may_use_repo("fleet/exact"))
-        self.assertFalse(c.may_use_repo("yalt/other"))
+        self.assertFalse(c.may_use_repo("acme/other"))
         self.assertFalse(c.may_use_repo("Fleet/exact"))
-        self.assertTrue(c.may_call_back("https://ancilla.lan/hook"))
-        self.assertTrue(c.may_call_back("http://ANCILLA.lan:8443/hook"))
+        self.assertTrue(c.may_call_back("https://cibot.lan/hook"))
+        self.assertTrue(c.may_call_back("http://CIBOT.lan:8443/hook"))
         self.assertTrue(c.may_call_back("http://hooks.lan:9000/x"))
-        for bad in ("http://hooks.lan:9001/x", "http://evil.lan/x", "file:///etc/passwd", "gopher://ancilla.lan/",
-                    "http://user:pw@ancilla.lan/", "http:///nohost", "http://ancilla.lan:99999/", "ancilla.lan/x",
-                    "https://ancilla.lan/a b", "https://ancilla.lan/\r\nX-Injected: 1"):
+        for bad in ("http://hooks.lan:9001/x", "http://evil.lan/x", "file:///etc/passwd", "gopher://cibot.lan/",
+                    "http://user:pw@cibot.lan/", "http:///nohost", "http://cibot.lan:99999/", "cibot.lan/x",
+                    "https://cibot.lan/a b", "https://cibot.lan/\r\nX-Injected: 1"):
             self.assertFalse(c.may_call_back(bad), bad)
         nowhere = client()  # no callback_hosts: no callbacks at all
         self.assertFalse(nowhere.may_call_back("http://10.0.0.5:8080/hook"))
@@ -145,62 +145,62 @@ class ApiTokenCliTests(unittest.TestCase):
         return out.getvalue()
 
     def test_mints_a_token_stores_only_its_hash_and_rotates(self):
-        out = self.run_cli("ancilla", "--contact", "local", "--repo", "yalt/*", "--callback-host", "Ancilla.lan")
+        out = self.run_cli("cibot", "--contact", "local", "--repo", "acme/*", "--callback-host", "CiBot.lan")
         token = out.strip().splitlines()[-1]
         self.assertTrue(token.startswith("vap_"))
         raw = self.path.read_text()
         self.assertNotIn(token, raw)
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         cfg = config.load(self.path)
-        self.assertEqual(cfg.api_client(token).callback_hosts, ("ancilla.lan",))
-        rotated = self.run_cli("ancilla").strip().splitlines()[-1]
+        self.assertEqual(cfg.api_client(token).callback_hosts, ("cibot.lan",))
+        rotated = self.run_cli("cibot").strip().splitlines()[-1]
         cfg = config.load(self.path)
         self.assertIsNone(cfg.api_client(token))
-        self.assertEqual(cfg.api_client(rotated).repos, ("yalt/*",))  # scopes kept
+        self.assertEqual(cfg.api_client(rotated).repos, ("acme/*",))  # scopes kept
 
     def test_max_open_jobs_is_set_kept_and_validated(self):
-        token = self.run_cli("ancilla", "--contact", "local", "--repo", "yalt/*").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--contact", "local", "--repo", "acme/*").strip().splitlines()[-1]
         self.assertEqual(config.load(self.path).api_client(token).max_open_jobs, config.MAX_OPEN_JOBS)
-        token = self.run_cli("ancilla", "--max-open-jobs", "3").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--max-open-jobs", "3").strip().splitlines()[-1]
         self.assertEqual(config.load(self.path).api_client(token).max_open_jobs, 3)
-        token = self.run_cli("ancilla").strip().splitlines()[-1]
+        token = self.run_cli("cibot").strip().splitlines()[-1]
         self.assertEqual(config.load(self.path).api_client(token).max_open_jobs, 3)  # kept on rotation
         before = self.path.read_text()
         with self.assertRaises(SystemExit):
-            self.run_cli("ancilla", "--max-open-jobs", "0")
+            self.run_cli("cibot", "--max-open-jobs", "0")
         self.assertEqual(self.path.read_text(), before)
 
     def test_may_merge_review_defaults_false_is_set_and_kept(self):
-        token = self.run_cli("ancilla", "--contact", "local", "--repo", "yalt/*").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--contact", "local", "--repo", "acme/*").strip().splitlines()[-1]
         self.assertFalse(config.load(self.path).api_client(token).may_merge_review)
         self.assertFalse(json.loads(self.path.read_text())["api_clients"][0]["may_merge_review"])
-        token = self.run_cli("ancilla", "--may-merge-review").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--may-merge-review").strip().splitlines()[-1]
         self.assertTrue(config.load(self.path).api_client(token).may_merge_review)
-        token = self.run_cli("ancilla").strip().splitlines()[-1]
+        token = self.run_cli("cibot").strip().splitlines()[-1]
         self.assertTrue(config.load(self.path).api_client(token).may_merge_review)  # kept on rotation
-        token = self.run_cli("ancilla", "--no-may-merge-review").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--no-may-merge-review").strip().splitlines()[-1]
         self.assertFalse(config.load(self.path).api_client(token).may_merge_review)
 
     def test_may_pass_usage_gate_defaults_false_is_set_and_kept(self):
-        token = self.run_cli("ancilla", "--contact", "local", "--repo", "yalt/*").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--contact", "local", "--repo", "acme/*").strip().splitlines()[-1]
         self.assertFalse(config.load(self.path).api_client(token).may_pass_usage_gate)
         self.assertFalse(json.loads(self.path.read_text())["api_clients"][0]["may_pass_usage_gate"])
-        token = self.run_cli("ancilla", "--may-pass-usage-gate").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--may-pass-usage-gate").strip().splitlines()[-1]
         self.assertTrue(config.load(self.path).api_client(token).may_pass_usage_gate)
-        token = self.run_cli("ancilla").strip().splitlines()[-1]
+        token = self.run_cli("cibot").strip().splitlines()[-1]
         self.assertTrue(config.load(self.path).api_client(token).may_pass_usage_gate)  # kept on rotation
-        token = self.run_cli("ancilla", "--no-may-pass-usage-gate").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--no-may-pass-usage-gate").strip().splitlines()[-1]
         self.assertFalse(config.load(self.path).api_client(token).may_pass_usage_gate)
 
     def test_may_submit_goal_jobs_defaults_false_and_is_granted(self):
-        token = self.run_cli("ancilla", "--contact", "local", "--repo", "yalt/*").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--contact", "local", "--repo", "acme/*").strip().splitlines()[-1]
         self.assertFalse(config.load(self.path).api_client(token).may_submit_goal_jobs)
         self.assertFalse(json.loads(self.path.read_text())["api_clients"][0]["may_submit_goal_jobs"])
-        token = self.run_cli("ancilla", "--may-submit-goal-jobs").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--may-submit-goal-jobs").strip().splitlines()[-1]
         self.assertTrue(config.load(self.path).api_client(token).may_submit_goal_jobs)
 
     def test_may_submit_jobs_defaults_true_and_can_be_revoked_for_peer_tokens(self):
-        token = self.run_cli("desk", "--contact", "local", "--repo", "yalt/*").strip().splitlines()[-1]
+        token = self.run_cli("desk", "--contact", "local", "--repo", "acme/*").strip().splitlines()[-1]
         self.assertTrue(config.load(self.path).api_client(token).may_submit_jobs)
         peer = self.run_cli("peer-ro", "--no-may-submit-jobs").strip().splitlines()[-1]
         loaded = config.load(self.path).api_client(peer)
@@ -210,32 +210,32 @@ class ApiTokenCliTests(unittest.TestCase):
 
     def test_project_handoff_defaults_off_and_is_granted_without_rotating_the_token(self):
         # vap-uxa7: the owner grants an existing MCP client project handoff; its token keeps working.
-        token = self.run_cli("ancilla", "--contact", "local", "--repo", "yalt/*").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--contact", "local", "--repo", "acme/*").strip().splitlines()[-1]
         self.assertFalse(config.load(self.path).api_client(token).may_hand_off_projects)
-        self.assertIn("granted may_hand_off_projects", self.run_cli("--grant-project-handoff", "ancilla"))
+        self.assertIn("granted may_hand_off_projects", self.run_cli("--grant-project-handoff", "cibot"))
         self.assertTrue(config.load(self.path).api_client(token).may_hand_off_projects)
-        self.assertIn("already has", self.run_cli("--grant-project-handoff", "ancilla"))
+        self.assertIn("already has", self.run_cli("--grant-project-handoff", "cibot"))
         with self.assertRaises(SystemExit):
             self.run_cli("--grant-project-handoff", "nobody")
-        token = self.run_cli("ancilla", "--no-may-hand-off-projects").strip().splitlines()[-1]
+        token = self.run_cli("cibot", "--no-may-hand-off-projects").strip().splitlines()[-1]
         self.assertFalse(config.load(self.path).api_client(token).may_hand_off_projects)
 
     def test_new_client_needs_scopes_and_bad_scopes_change_nothing(self):
         before = self.path.read_text()
         with self.assertRaises(SystemExit):
-            self.run_cli("ancilla")
+            self.run_cli("cibot")
         with self.assertRaises(SystemExit):
-            self.run_cli("ancilla", "--contact", "nobody", "--repo", "yalt/*")
+            self.run_cli("cibot", "--contact", "nobody", "--repo", "acme/*")
         with self.assertRaises(SystemExit):
-            self.run_cli("Bad Name", "--contact", "local", "--repo", "yalt/*")
+            self.run_cli("Bad Name", "--contact", "local", "--repo", "acme/*")
         self.assertEqual(self.path.read_text(), before)
 
     def test_revoke(self):
-        self.run_cli("ancilla", "--contact", "local", "--may-create-repo")
-        self.run_cli("ancilla", "--revoke")
+        self.run_cli("cibot", "--contact", "local", "--may-create-repo")
+        self.run_cli("cibot", "--revoke")
         self.assertEqual(config.load(self.path).api_clients, ())
         with self.assertRaises(SystemExit):
-            self.run_cli("ancilla", "--revoke")
+            self.run_cli("cibot", "--revoke")
 
 
 class JobApiTests(unittest.TestCase):
@@ -251,9 +251,9 @@ class JobApiTests(unittest.TestCase):
                            Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
                           (), config.hash_password("pw"),
                           api_clients=(client(contacts=("local", "claude", "frontier"),
-                                              callback_hosts=("ancilla.lan",)),
+                                              callback_hosts=("cibot.lan",)),
                                        client("other", OTHER_TOKEN, may_create_repo=True)),
-                          public_url="http://devhost:8800")
+                          public_url="http://ctrlhost:8800")
         self.engine = MagicMock()
         self.engine.post_message.return_value = "delivered"
         self.wake = threading.Event()
@@ -271,7 +271,7 @@ class JobApiTests(unittest.TestCase):
         return status, json.loads(payload or b"null"), out_headers
 
     def submit(self, token=TOKEN, **body):
-        body = {"contact": "local", "repo": "yalt/lab", "instruction": "add a test", **body}
+        body = {"contact": "local", "repo": "acme/lab", "instruction": "add a test", **body}
         return self.call("POST", "/api/v1/jobs", body, token=token)
 
     def test_bearer_token_is_required_and_checked(self):
@@ -294,32 +294,32 @@ class JobApiTests(unittest.TestCase):
         for method, path in (("GET", "/api/contacts"), ("GET", "/api/alerts"),
                              ("POST", "/api/contacts/local/threads"), ("GET", "/api/threads/d-1")):
             with self.subTest(path=path):
-                status, _, _ = self.call(method, path, {"repo": "yalt/lab", "instruction": "x"})
+                status, _, _ = self.call(method, path, {"repo": "acme/lab", "instruction": "x"})
                 self.assertEqual(status, 401)
         self.assertEqual(self.store.open_direct(), [])
 
     def test_cross_site_rules_do_not_apply_to_bearer_requests(self):
-        status, _, _ = self.call("POST", "/api/v1/jobs", {"contact": "local", "repo": "yalt/lab", "instruction": "x"},
+        status, _, _ = self.call("POST", "/api/v1/jobs", {"contact": "local", "repo": "acme/lab", "instruction": "x"},
                                  headers={"Origin": "https://elsewhere.example"})
         self.assertEqual(status, 201)
         status, _, _ = self.call("POST", "/api/v1/jobs", b"{}", headers={"Content-Type": "text/plain"})
         self.assertEqual(status, 415)
 
     def test_submit_creates_a_direct_thread_and_wakes_the_engine(self):
-        status, job, _ = self.submit(client_ref="ticket-7", callback_url="https://ancilla.lan/hook")
+        status, job, _ = self.submit(client_ref="ticket-7", callback_url="https://cibot.lan/hook")
         self.assertEqual(status, 201)
         self.assertTrue(self.wake.is_set())
         row = self.store.thread(job["id"])
         self.assertEqual((row["kind"], row["contact"], row["repo"], row["instruction"]),
-                         ("direct", "local", "yalt/lab", "add a test"))
+                         ("direct", "local", "acme/lab", "add a test"))
         self.assertEqual((row["api_client"], row["client_ref"], row["callback_url"]),
-                         ("ancilla", "ticket-7", "https://ancilla.lan/hook"))
+                         ("cibot", "ticket-7", "https://cibot.lan/hook"))
         self.assertEqual(job, {
             "id": row["id"], "state": "queued", "reason": "", "held": False, "contact": "local",
-            "repo": "yalt/lab", "repo_url": "https://repo.example/yalt/lab", "pr_number": None, "pr_url": None,
+            "repo": "acme/lab", "repo_url": "https://repo.example/acme/lab", "pr_number": None, "pr_url": None,
             "pr_state": None, "prs": [], "branch": None, "released_branch": None, "summary": None, "client_ref": "ticket-7", "created_at": row["created_at"], "updated_at": row["updated_at"],
             "done": False, "outcome": None, "resume_at": None, "past_usage_gate": "inherit",
-            "url": f"http://devhost:8800/?contact=local&thread={row['id']}"})
+            "url": f"http://ctrlhost:8800/?contact=local&thread={row['id']}"})
         self.assertNotIn("callback_url", job)
         self.engine.git.branch_exists.assert_not_called()
 
@@ -330,8 +330,8 @@ class JobApiTests(unittest.TestCase):
             status, body, _ = self.submit(base_branch="release/missing")
         self.assertEqual(status, 400)
         self.assertEqual(body["field"], "base_branch")
-        self.assertIn("Unknown base branch 'release/missing' in yalt/lab", body["error"])
-        request.assert_called_once_with("/repos/yalt/lab/branches/release%2Fmissing")
+        self.assertIn("Unknown base branch 'release/missing' in acme/lab", body["error"])
+        request.assert_called_once_with("/repos/acme/lab/branches/release%2Fmissing")
         self.assertEqual(self.store.open_direct(), [])
         self.assertFalse(self.wake.is_set())
 
@@ -349,7 +349,7 @@ class JobApiTests(unittest.TestCase):
 
                 def check_branch(repo, base):
                     # Another submission finishes while this one checks the branch.
-                    self.store.create_job("ancilla", ref, "local", repo, "original task", base_branch=base)
+                    self.store.create_job("cibot", ref, "local", repo, "original task", base_branch=base)
                     if failure is not None:
                         raise failure
                     return False
@@ -357,11 +357,11 @@ class JobApiTests(unittest.TestCase):
                 branch_exists.side_effect = check_branch
                 status, job, _ = self.submit(client_ref=ref, base_branch="opmodel")
                 self.assertEqual(status, 200)
-                original = self.store.job_for("ancilla", ref)
+                original = self.store.job_for("cibot", ref)
                 self.assertEqual(job["id"], original["id"])
                 self.assertEqual(original["instruction"], "original task")
                 self.assertEqual(self.submit(client_ref=ref, base_branch="opmodel")[:2], (200, job))
-                branch_exists.assert_called_once_with("yalt/lab", "opmodel")
+                branch_exists.assert_called_once_with("acme/lab", "opmodel")
                 self.assertFalse(self.wake.is_set())
 
     def test_selected_base_flows_from_submission_through_verification_pr_and_merge(self):
@@ -402,7 +402,7 @@ class JobApiTests(unittest.TestCase):
         pull = {}
 
         def request(path, method="GET", payload=None):
-            prefix = "/repos/yalt/lab"
+            prefix = "/repos/acme/lab"
             if path == prefix + "/branches/release%2Fopmodel":
                 return {"name": "release/opmodel"}
             if path == prefix + "/contents/.fleet.json":
@@ -462,19 +462,19 @@ class JobApiTests(unittest.TestCase):
 
         worker.assert_called_once()
         verifier.assert_called_once()
-        self.assertFalse(any(call.args[0] == "/repos/yalt/lab/contents/.fleet.json"
+        self.assertFalse(any(call.args[0] == "/repos/acme/lab/contents/.fleet.json"
                              for call in api.call_args_list))
         self.assertEqual(pull["base"]["ref"], "release/opmodel")
         self.assertEqual(git("rev-parse", f"{pull['head']['sha']}^"), base_sha)
-        api.assert_any_call("/repos/yalt/lab/contents/.fleet.json?ref=refs%2Fheads%2Frelease%2Fopmodel")
-        api.assert_any_call("/repos/yalt/lab/pulls/4/merge", "POST",
+        api.assert_any_call("/repos/acme/lab/contents/.fleet.json?ref=refs%2Fheads%2Frelease%2Fopmodel")
+        api.assert_any_call("/repos/acme/lab/pulls/4/merge", "POST",
                             {"Do": "merge", "head_commit_id": pull["head"]["sha"]})
         self.assertEqual(sum(call.args[0].endswith("/merge") for call in api.call_args_list), 1)
 
     def test_base_settings_fall_back_to_default_only_for_a_missing_file(self):
         forge = gitea.Client("https://repo.example", "bot")
         eng = engine.Engine(self.store, self.cfg, forge, MagicMock(), workspace_root=Path(self.dir.name), token="")
-        thread = {"repo": "yalt/lab", "base_branch": "opmodel", "repo_created": False}
+        thread = {"repo": "acme/lab", "base_branch": "opmodel", "repo_created": False}
         default_raw = base64.b64encode(b'{"verify_command": "make default-check"}').decode()
         default = {"encoding": "base64", "content": default_raw}
         with patch.object(forge, "request", side_effect=[gitea.GiteaError(404, "missing"), default]) as request:
@@ -482,8 +482,8 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(settings["verify_command"], "make default-check")
         self.assertEqual(settings["integration_branch"], "opmodel")
         self.assertEqual([call.args[0] for call in request.call_args_list],
-                         ["/repos/yalt/lab/contents/.fleet.json?ref=refs%2Fheads%2Fopmodel",
-                          "/repos/yalt/lab/contents/.fleet.json"])
+                         ["/repos/acme/lab/contents/.fleet.json?ref=refs%2Fheads%2Fopmodel",
+                          "/repos/acme/lab/contents/.fleet.json"])
 
         with patch.object(forge, "request", return_value={"encoding": "base64", "content": ""}) as request:
             settings = eng._settings(thread)
@@ -516,7 +516,7 @@ class JobApiTests(unittest.TestCase):
                 status, body, _ = self.submit(past_usage_gate=bad)
                 self.assertEqual((status, body.get("field")), (400, "past_usage_gate"))
         status, body, _ = self.call("POST", "/api/v1/jobs", {"kind": "team", "instruction": "x",
-                                                             "repos": ["yalt/lab"], "past_usage_gate": "on"})
+                                                             "repos": ["acme/lab"], "past_usage_gate": "on"})
         self.assertEqual(status, 400)
         self.assertIn("past_usage_gate", body["error"])
 
@@ -557,8 +557,8 @@ class JobApiTests(unittest.TestCase):
 
     def test_the_ui_sees_which_client_made_a_thread(self):
         _, job, _ = self.submit()
-        self.assertEqual(server.public_thread(self.store.thread(job["id"]))["api_client"], "ancilla")
-        tid = self.store.create_direct("local", "yalt/lab", "by hand")
+        self.assertEqual(server.public_thread(self.store.thread(job["id"]))["api_client"], "cibot")
+        tid = self.store.create_direct("local", "acme/lab", "by hand")
         self.assertIsNone(server.public_thread(self.store.thread(tid))["api_client"])
 
     def test_same_client_ref_returns_the_existing_job(self):
@@ -581,7 +581,7 @@ class JobApiTests(unittest.TestCase):
         def submit():
             barrier.wait()
             try:
-                results.append(self.store.create_job("ancilla", kwargs.get("ref", ""), "local", "yalt/lab", "x",
+                results.append(self.store.create_job("cibot", kwargs.get("ref", ""), "local", "acme/lab", "x",
                                                      max_open=kwargs.get("max_open")))
             except JobLimit as exc:
                 results.append(exc)
@@ -607,7 +607,7 @@ class JobApiTests(unittest.TestCase):
         self.cfg = Config(self.cfg.contacts, (), "x:y",
                           api_clients=(client(max_open_jobs=2), client("other", OTHER_TOKEN)))
         self.app.cfg = self.cfg
-        self.store.create_direct("local", "yalt/lab", "the owner's own")  # not a client job: not counted
+        self.store.create_direct("local", "acme/lab", "the owner's own")  # not a client job: not counted
         _, first, _ = self.submit(client_ref="a")
         _, second, _ = self.submit(client_ref="b")
         self.wake.clear()
@@ -616,7 +616,7 @@ class JobApiTests(unittest.TestCase):
         self.assertIn("max_open_jobs 2", body["error"])
         self.assertEqual(headers["Retry-After"], "60")
         self.assertFalse(self.wake.is_set())
-        self.assertIsNone(self.store.job_for("ancilla", "c"))
+        self.assertIsNone(self.store.job_for("cibot", "c"))
         status, again, _ = self.submit(client_ref="a")  # a resend is not a new job
         self.assertEqual((status, again["id"]), (200, first["id"]))
         status, _, _ = self.submit(token=OTHER_TOKEN)  # caps are per client
@@ -636,20 +636,20 @@ class JobApiTests(unittest.TestCase):
         write_settings(self.app.settings_path)
 
     def submit_team(self, token=TOKEN, **body):
-        body = {"kind": "team", "instruction": "add co-op", "repos": ["yalt/lab", "yalt/kit"], **body}
+        body = {"kind": "team", "instruction": "add co-op", "repos": ["acme/lab", "acme/kit"], **body}
         return self.call("POST", "/api/v1/jobs", body, token=token)
 
     def test_a_client_submits_a_team_job(self):
         self.team_settings()
-        status, job, _ = self.submit_team(client_ref="t-1", callback_url="https://ancilla.lan/hook")
+        status, job, _ = self.submit_team(client_ref="t-1", callback_url="https://cibot.lan/hook")
         self.assertEqual(status, 201)
         self.assertTrue(self.wake.is_set())
         row = self.store.thread(job["id"])
         self.assertEqual((row["kind"], row["repo"], row["api_client"], row["client_ref"], row["callback_url"]),
-                         ("team", "yalt/lab", "ancilla", "t-1", "https://ancilla.lan/hook"))
-        self.assertEqual((job["repos"], job["team"]), (["yalt/lab", "yalt/kit"], SAMPLE["team"]))
+                         ("team", "acme/lab", "cibot", "t-1", "https://cibot.lan/hook"))
+        self.assertEqual((job["repos"], job["team"]), (["acme/lab", "acme/kit"], SAMPLE["team"]))
         self.assertEqual((job["state"], job["done"]), ("queued", False))
-        self.assertEqual(job["url"], f"http://devhost:8800/?pane=team&thread={job['id']}")
+        self.assertEqual(job["url"], f"http://ctrlhost:8800/?pane=team&thread={job['id']}")
         self.assertEqual(self.call("GET", f"/api/v1/jobs/{job['id']}")[:2], (200, job))
         self.assertEqual(self.submit_team(client_ref="t-1")[:2], (200, job))  # a resend is not a new job
         status, _, _ = self.call("POST", f"/api/v1/jobs/{job['id']}/messages", {"text": "also docs"})
@@ -662,13 +662,13 @@ class JobApiTests(unittest.TestCase):
         self.team_settings()
         _, job, _ = self.submit_team()
         tid = job["id"]
-        self.store.add_pieces(tid, [{"id": "p1", "repo": "yalt/lab", "title": "API", "description": "",
+        self.store.add_pieces(tid, [{"id": "p1", "repo": "acme/lab", "title": "API", "description": "",
                                     "acceptance": "", "builder": "local", "depends_on": []},
-                                   {"id": "p2", "repo": "yalt/kit", "title": "Docs", "description": "",
+                                   {"id": "p2", "repo": "acme/kit", "title": "Docs", "description": "",
                                     "acceptance": "", "builder": "local", "depends_on": []}])
         self.store.update_piece(tid, "p1", state="awaiting-ci", branch="team/p1",
-                                pr_url="https://repo.example/yalt/lab/pulls/4")
-        expected = [{"name": "p1", "branch": "team/p1", "pr_url": "https://repo.example/yalt/lab/pulls/4",
+                                pr_url="https://repo.example/acme/lab/pulls/4")
+        expected = [{"name": "p1", "branch": "team/p1", "pr_url": "https://repo.example/acme/lab/pulls/4",
                      "state": "awaiting-ci"},
                     {"name": "p2", "branch": None, "pr_url": None, "state": "pending"}]
         status, rest, _ = self.call("GET", f"/api/v1/jobs/{tid}")
@@ -686,10 +686,10 @@ class JobApiTests(unittest.TestCase):
                          {tid: expected, second["id"]: []})
 
     def test_a_racing_team_resend_returns_the_existing_job(self):
-        first, created = self.store.create_team_job("yalt/lab", "x", SAMPLE["team"], ["yalt/lab"],
-                                                    api_client="ancilla", client_ref="t-race")
-        again, created_again = self.store.create_team_job("yalt/lab", "y", SAMPLE["team"], ["yalt/lab"],
-                                                          api_client="ancilla", client_ref="t-race")
+        first, created = self.store.create_team_job("acme/lab", "x", SAMPLE["team"], ["acme/lab"],
+                                                    api_client="cibot", client_ref="t-race")
+        again, created_again = self.store.create_team_job("acme/lab", "y", SAMPLE["team"], ["acme/lab"],
+                                                          api_client="cibot", client_ref="t-race")
         self.assertEqual((created, again, created_again), (True, first, False))
         self.team_settings()
         self.wake.clear()
@@ -720,7 +720,7 @@ class JobApiTests(unittest.TestCase):
 
     def test_standing_team_names_do_not_cross_owner_or_client_boundaries(self):
         self.team_settings()
-        owner = self.store.create_team("yalt/lab", "private plan", SAMPLE["team"], ["yalt/lab"],
+        owner = self.store.create_team("acme/lab", "private plan", SAMPLE["team"], ["acme/lab"],
                                        standing_team_id="main")
         self.store.set_state(owner, "merged", "")
         self.store.record_team_outcome(owner, "private owner summary")
@@ -739,7 +739,7 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(json.loads(self.store.thread(first["id"])["context_json"]), [])
         status, again, _ = self.submit_team(standing_team_id="main")  # now saved: its roster is reused
         self.assertEqual((status, again["team"]), (201, SAMPLE["team"]))
-        self.assertEqual(len(self.store.standing_teams("ancilla")), 1)
+        self.assertEqual(len(self.store.standing_teams("cibot")), 1)
         self.assertEqual(len(self.store.standing_teams("other")), 1)
 
     def test_a_team_job_is_checked_and_scoped(self):
@@ -814,7 +814,7 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual((job["repo"], job["repo_url"]), (None, None))
         for body in ({"contact": "local", "instruction": "x"},
                      {"contact": "local", "repo": "", "instruction": "x"},
-                     {"contact": "local", "repo": "yalt/a", "new_repo": True, "instruction": "x"},
+                     {"contact": "local", "repo": "acme/a", "new_repo": True, "instruction": "x"},
                      {"contact": "local", "new_repo": "yes", "instruction": "x"}):
             with self.subTest(body=body):
                 status, _, _ = self.call("POST", "/api/v1/jobs", body, token=OTHER_TOKEN)
@@ -828,7 +828,7 @@ class JobApiTests(unittest.TestCase):
         self.app.can_write = lambda repo: True
         for body in ({"instruction": ""}, {"instruction": "x" * 8001}, {"instruction": 5},
                      {"repo": "not a repo"}, {"contact": 3}, {"client_ref": 7}, {"client_ref": "x" * 201},
-                     {"client_ref": "line\nbreak"}, {"callback_url": "ftp://ancilla.lan/"},
+                     {"client_ref": "line\nbreak"}, {"callback_url": "ftp://cibot.lan/"},
                      {"callback_url": "https://evil.lan/hook"}, {"callback_url": ["x"]}):
             with self.subTest(body=body):
                 status, _, _ = self.submit(**body)
@@ -844,7 +844,7 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual((status, got), (200, job))
         status, _, _ = self.call("GET", f"/api/v1/jobs/{job['id']}", token=OTHER_TOKEN)
         self.assertEqual(status, 404)
-        owner = self.store.create_direct("local", "yalt/lab", "by hand")
+        owner = self.store.create_direct("local", "acme/lab", "by hand")
         status, _, _ = self.call("GET", f"/api/v1/jobs/{owner}")
         self.assertEqual(status, 404)
         status, _, _ = self.call("GET", "/api/v1/jobs/d-missing")
@@ -863,7 +863,7 @@ class JobApiTests(unittest.TestCase):
         status, _, _ = self.call("POST", f"/api/v1/jobs/{job['id']}/messages", {"text": ""})
         self.assertEqual(status, 400)
         self.engine.post_message.reset_mock(side_effect=True)
-        owner = self.store.create_direct("local", "yalt/lab", "by hand")
+        owner = self.store.create_direct("local", "acme/lab", "by hand")
         for token, target in ((OTHER_TOKEN, job["id"]), (TOKEN, owner), (TOKEN, "d-missing"), (None, job["id"])):
             with self.subTest(target=target, token=token):
                 status, _, _ = self.call("POST", f"/api/v1/jobs/{target}/messages", {"text": "hi"}, token=token)
@@ -881,15 +881,15 @@ class JobApiTests(unittest.TestCase):
         _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
         self.assertEqual((got["held"], got["done"], got["outcome"]), (False, False, None))
         for state in ("merged", "failed", "stalled"):
-            self.store.set_state(tid, state, pr_number=4, pr_url="https://repo.example/yalt/lab/pulls/4")
+            self.store.set_state(tid, state, pr_number=4, pr_url="https://repo.example/acme/lab/pulls/4")
             _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
             self.assertEqual((got["done"], got["outcome"], got["pr_number"]), (True, state, 4))
 
     def test_a_follow_up_keeps_the_earlier_prs(self):
         """The live case: series 0 merged PR #51, the follow-up stalled without one."""
-        _, job, _ = self.submit(callback_url="https://ancilla.lan/hook")
+        _, job, _ = self.submit(callback_url="https://cibot.lan/hook")
         tid = job["id"]
-        url = "https://repo.example/yalt/lab/pulls/"
+        url = "https://repo.example/acme/lab/pulls/"
         self.store.set_state(tid, "awaiting-ci", pr_number=51, pr_url=url + "51")
         _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
         self.assertEqual(got["prs"], [{"series": 0, "pr_number": 51, "pr_url": url + "51", "state": "open"}])
@@ -914,10 +914,10 @@ class JobApiTests(unittest.TestCase):
                          [(0, 51, url + "51", "merged"), (2, 52, url + "52", "closed"), (3, 53, None, "open")])
 
     def test_the_job_says_which_branch_and_pr_state_its_code_is_in(self):
-        _, job, _ = self.submit(callback_url="https://ancilla.lan/hook")
+        _, job, _ = self.submit(callback_url="https://cibot.lan/hook")
         tid = job["id"]
         self.store.new_attempt(tid, f"direct/{tid}", "/w", "local")
-        self.store.set_state(tid, "awaiting-ci", pr_number=5, pr_url="https://repo.example/yalt/lab/pulls/5")
+        self.store.set_state(tid, "awaiting-ci", pr_number=5, pr_url="https://repo.example/acme/lab/pulls/5")
         _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
         self.assertEqual((got["branch"], got["pr_state"]), (f"direct/{tid}", "open"))
         self.store.set_state(tid, "merged")
@@ -942,7 +942,7 @@ class JobApiTests(unittest.TestCase):
         _, first, _ = self.submit()
         _, second, _ = self.submit()
         self.submit(token=OTHER_TOKEN)
-        self.store.create_direct("local", "yalt/lab", "the owner's own")
+        self.store.create_direct("local", "acme/lab", "the owner's own")
         self.store.set_state(first["id"], "merged")
         status, body, _ = self.call("GET", "/api/v1/jobs")
         self.assertEqual((status, [j["id"] for j in body["jobs"]]), (200, [second["id"], first["id"]]))
@@ -954,7 +954,7 @@ class JobApiTests(unittest.TestCase):
             self.assertEqual(self.call("GET", f"/api/v1/jobs{bad}")[0], 400, bad)
 
     def test_superseding_a_stalled_pr_marks_it_closed(self):
-        tid, _ = self.store.create_job("ancilla", "", "local", "yalt/lab", "x")
+        tid, _ = self.store.create_job("cibot", "", "local", "acme/lab", "x")
         self.store.set_state(tid, "awaiting-ci", pr_number=7, pr_url="u7")
         self.store.set_state(tid, "stalled", "CI failed on pull request #7")
         self.store.set_state(tid, "queued", "retry", followups=1, pr_number=None, pr_url=None)
@@ -1015,24 +1015,24 @@ class TrackRecordApiTests(unittest.TestCase):
         return status, json.loads(payload or b"null")
 
     def report(self, number, **fields):
-        return {"repo": "yalt/lab", "number": number, "merged": True, "opened_at": "2026-10-01T10:00:00Z",
+        return {"repo": "acme/lab", "number": number, "merged": True, "opened_at": "2026-10-01T10:00:00Z",
                 "closed_at": "2026-10-01T10:30:00Z", "risk": "low", **fields}
 
     def test_the_scanner_learns_what_to_report_and_reports_it(self):
-        self.store.note_fleet_pull("yalt/lab", 3, source="vapula-direct", fleet_sha="abc")
-        status, body = self.call("GET", "/api/v1/track-record/pulls?repo=yalt/lab")
+        self.store.note_fleet_pull("acme/lab", 3, source="vapula-direct", fleet_sha="abc")
+        status, body = self.call("GET", "/api/v1/track-record/pulls?repo=acme/lab")
         self.assertEqual((status, body), (200, {"settled": [], "open": {"3": {"fleet_sha": "abc",
                                                                             "fleet_shas": ["abc"], "source": "vapula-direct"}}}))
-        self.assertEqual(self.call("GET", "/api/v1/track-record/pulls"), (200, {"repos": ["yalt/lab"]}))
+        self.assertEqual(self.call("GET", "/api/v1/track-record/pulls"), (200, {"repos": ["acme/lab"]}))
         status, body = self.call("POST", "/api/v1/track-record/pulls", {"reports": [
             self.report(3), self.report(4), self.report(5, source="fleet-bead", fleet_sha="c5")]})
         self.assertEqual((status, body), (200, {"results": ["recorded", "unknown", "recorded"]}))
-        status, body = self.call("GET", "/api/v1/track-record/pulls?repo=yalt/lab")
+        status, body = self.call("GET", "/api/v1/track-record/pulls?repo=acme/lab")
         self.assertEqual(body["settled"], [3, 5])
         self.assertEqual(self.call("GET", "/api/v1/track-record/pulls"), (200, {"repos": []}))
 
     def test_only_a_client_allowed_to_report_may_read_or_write_reports(self):
-        for method, path, body in (("GET", "/api/v1/track-record/pulls?repo=yalt/lab", None),
+        for method, path, body in (("GET", "/api/v1/track-record/pulls?repo=acme/lab", None),
                                    ("POST", "/api/v1/track-record/pulls", {"reports": [self.report(3)]})):
             status, answer = self.call(method, path, body, token=OTHER_TOKEN)
             self.assertEqual(status, 403, path)
@@ -1055,7 +1055,7 @@ class TrackRecordApiTests(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/v1/track-record/pulls?repo=bad")[0], 400)
 
     def test_any_client_reads_the_summary(self):
-        self.store.note_fleet_pull("yalt/lab", 3, source="vapula-direct", risk="low", tier="local",
+        self.store.note_fleet_pull("acme/lab", 3, source="vapula-direct", risk="low", tier="local",
                                    model="qwen", fleet_sha="abc")
         self.store.settle_fleet_pull(self.report(3))
         status, body = self.call("GET", "/api/v1/track-record", token=OTHER_TOKEN)
@@ -1086,9 +1086,9 @@ class StoreMigrationTests(unittest.TestCase):
             row = store.thread("d-old")
             self.assertEqual((row["api_client"], row["client_ref"], row["callback_url"], row["held"]), ("", "", "", 0))
             self.assertEqual(row["base_branch"], "")
-            tid, _ = store.create_job("ancilla", "r", "local", "o/r", "x")
+            tid, _ = store.create_job("cibot", "r", "local", "o/r", "x")
             with self.assertRaises(sqlite3.IntegrityError):
-                store.create_direct("local", "o/r", "y", api_client="ancilla", client_ref="r")
+                store.create_direct("local", "o/r", "y", api_client="cibot", client_ref="r")
             self.assertEqual(store.pulls("d-pr"), [{"series": 2, "pr_number": 5, "pr_url": "u5", "state": "open"}])
             self.assertEqual(store.pulls("d-old"), [])
             store.set_state("d-pr", "merged")

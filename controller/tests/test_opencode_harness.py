@@ -855,7 +855,7 @@ class LiveHarnessTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_busy_session_queues_urgent_prompt_before_settlement(self):
         import json
         import tempfile
-        model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "qwen2.5-coder:7b")
+        model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "test-mini-model:7b")
         config = local_model_config(model, os.environ["FLEET_TEST_OLLAMA_URL"],
                                     context_tokens=32768, output_tokens=4096)
         parsed = json.loads(config)
@@ -910,7 +910,7 @@ class LiveHarnessTests(unittest.IsolatedAsyncioTestCase):
                 await worker.stop()
 
     async def test_real_prompt_stream_has_attributed_activity_and_terminal_outcome(self):
-        model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "qwen2.5-coder:7b")
+        model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "test-mini-model:7b")
         config = local_model_config(model, os.environ["FLEET_TEST_OLLAMA_URL"],
                                     context_tokens=32768, output_tokens=4096)
         import json

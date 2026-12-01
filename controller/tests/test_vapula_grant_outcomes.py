@@ -30,7 +30,7 @@ class GrantScannerOutcomes(unittest.TestCase):
         self.token_file = self.dir / "vapula-token"
         self.token_file.write_text(TOKEN + "\n")
         self.data = {"contacts": [], "api_clients": [
-            {"name": "ancilla", "token_sha256": sha("other"), "may_report_outcomes": False},
+            {"name": "cibot", "token_sha256": sha("other"), "may_report_outcomes": False},
             {"name": "renamed-scanner", "token_sha256": sha(TOKEN), "repos": ["a/b"],
              "may_report_outcomes": False, "extra": 1}]}
         self.write(self.data)

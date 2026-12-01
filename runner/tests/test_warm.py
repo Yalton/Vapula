@@ -32,8 +32,8 @@ assert FakeDocker       # the `docker` fixture below builds on it
 # --- the request -------------------------------------------------------------
 
 def test_a_warm_request_is_read():
-    found = warm.check({"paths": ["obj", "tests/Core.Tests/bin"], "repo": "fleet/sundering", "tree": "a1b2"})
-    assert found == warm.WarmRequest(("obj", "tests/Core.Tests/bin"), "fleet/sundering", "a1b2", False)
+    found = warm.check({"paths": ["obj", "tests/Core.Tests/bin"], "repo": "fleet/exampleapp", "tree": "a1b2"})
+    assert found == warm.WarmRequest(("obj", "tests/Core.Tests/bin"), "fleet/exampleapp", "a1b2", False)
     assert warm.check({"paths": ["obj"], "repo": "r", "tree": "t", "clean": True}).clean is True
 
 
@@ -65,8 +65,8 @@ def test_a_warm_request_that_is_not_plain_is_refused(change, reason):
 
 
 def test_a_slot_is_named_for_its_repository_and_keyed_by_client_repository_and_tree():
-    name = warm.volume_name("Fleet/Sundering", warm.slot_key("alice", "Fleet/Sundering", "t1"))
-    assert name.startswith("vrun-warm-fleet-sundering-") and ex._WARM_VOLUME.fullmatch(name)
+    name = warm.volume_name("Fleet/ExampleApp", warm.slot_key("alice", "Fleet/ExampleApp", "t1"))
+    assert name.startswith("vrun-warm-fleet-exampleapp-") and ex._WARM_VOLUME.fullmatch(name)
     keys = {warm.slot_key(*who) for who in [("alice", "r", "t1"), ("bob", "r", "t1"), ("alice", "r2", "t1"),
                                             ("alice", "r", "t2"), ("alice", 'r","t1', ""), ("alice\0r", "", "t1")]}
     assert len(keys) == 6 and all(len(key) == 32 for key in keys)

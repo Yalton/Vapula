@@ -127,7 +127,7 @@ class BenchRunTests(unittest.TestCase):
                 raise reply
             return reply
 
-        return bench.Bench(endpoint=("http://127.0.0.1:8080/v1", "ornith"), launch=launch,
+        return bench.Bench(endpoint=("http://127.0.0.1:8080/v1", "localmodel"), launch=launch,
                            status=lambda worker: states.pop(0) if states else None,
                            stop=self.stopped.append, verify=run_tests, post=post,
                            sleep=lambda seconds: None, clock=clock or (lambda: 0.0))
@@ -141,7 +141,7 @@ class BenchRunTests(unittest.TestCase):
         self.assertEqual(len(run.prompt_sha256), 64)
         url, payload = self.posted[0]
         self.assertEqual((url, payload["model"], payload["temperature"]),
-                         ("http://127.0.0.1:8080/v1/chat/completions", "ornith", 0))
+                         ("http://127.0.0.1:8080/v1/chat/completions", "localmodel", 0))
         self.assertIn('replace(",", "")', payload["messages"][1]["content"])
         self.assertNotIn(bench.HIDDEN_NAME, payload["messages"][1]["content"])
 
@@ -262,7 +262,7 @@ class WorkerNameTests(unittest.TestCase):
 
 class ControllerCommitTests(unittest.TestCase):
     def test_a_deployed_controller_names_its_commit(self):
-        # vap-c9sx: on devhost the bench runs from a copy, so git has no HEAD to give.
+        # vap-c9sx: on ctrlhost the bench runs from a copy, so git has no HEAD to give.
         import fleet
         with tempfile.TemporaryDirectory() as root:
             package = Path(root) / "fleet"

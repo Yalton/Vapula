@@ -16,7 +16,7 @@ test("the inbox lists the threads waiting on the owner and opens one", async ({ 
   const inbox = page.getByRole("region", { name: "Inbox" });
   const coop = inbox.getByTestId("inbox-item").filter({ hasText: "the lead used all 25 runs" });
   await expect(coop).toBeVisible();
-  await expect(coop.getByText(/Team job · yalt\/agent-integration-lab · needs-you/)).toBeVisible();
+  await expect(coop.getByText(/Team job · acme\/agent-integration-lab · needs-you/)).toBeVisible();
   await coop.click();
   await expect(page.getByText(/Add co-op mode/).first()).toBeVisible();
 });
@@ -25,7 +25,7 @@ test("a bead whose agent asked the owner shows its question in the inbox", async
   await page.route("**/api/inbox", async (route) => {
     const response = await route.fetch();
     const body = await response.json();
-    const thread = { id: "t-seeded", kind: "ticket", repo: "yalt/agent-integration-lab", title: "w-1.1 Store",
+    const thread = { id: "t-seeded", kind: "ticket", repo: "acme/agent-integration-lab", title: "w-1.1 Store",
       state: "finished", readonly: true, contact: null, instruction: null };
     await route.fulfill({ response, json: { items: [{ thread, why: "1. Postgres or SQLite?", bead: "w-1.1",
       updated_at: "2099-01-01T00:00:00Z" }, ...body.items] } });
@@ -34,7 +34,7 @@ test("a bead whose agent asked the owner shows its question in the inbox", async
   await page.getByRole("button", { name: "Inbox" }).click();
   const first = page.getByTestId("inbox-item").first();
   await expect(first).toContainText("w-1.1 Store");
-  await expect(first).toContainText("Bead · yalt/agent-integration-lab");
+  await expect(first).toContainText("Bead · acme/agent-integration-lab");
   await expect(first).toContainText("1. Postgres or SQLite?");
 });
 
@@ -48,10 +48,10 @@ test("the inbox counts unanswered questions per project and lists the newest pro
   });
   await page.route("**/api/inbox", async (route) => {
     await route.fulfill({ json: { items: [], approvals: { open: [
-      batch("first", "yalt/Sundering", 1, ["", "keep"]),
+      batch("first", "acme/ExampleApp", 1, ["", "keep"]),
       batch("unassigned", "", 3, [""]),
       batch("second", "agents/Vapula", 4, ["", ""]),
-      batch("third", "yalt/Sundering", 2, [""]),
+      batch("third", "acme/ExampleApp", 2, [""]),
     ], answered: [] } } });
   });
 
@@ -62,6 +62,6 @@ test("the inbox counts unanswered questions per project and lists the newest pro
   await expect(rows).toHaveCount(3);
   await expect(rows.nth(0)).toHaveAccessibleName("agents/Vapula 2 questions");
   await expect(rows.nth(1)).toHaveAccessibleName("No project 1 question");
-  await expect(rows.nth(2)).toHaveAccessibleName("yalt/Sundering 2 questions");
+  await expect(rows.nth(2)).toHaveAccessibleName("acme/ExampleApp 2 questions");
   await expect(page.getByRole("main", { name: "Approvals" })).toHaveCount(0);
 });

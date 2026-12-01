@@ -2,7 +2,7 @@
  "session": "ses_ef72d3653ffeIhl0vzFV3QNyG2",
  "prompt_user_id": "msg_108d2c9ff001R70Y6LuE3GdRPi",
  "prompt_started_epoch_ms": 1791149394432,
- "model": "nemotron-lightning:128k",
+ "model": "test-small-model",
  "context": 20000,
  "output": 2000,
  "description": "Turn auto-compacts mid-run (model context limit set to 20000 for this capture only); the chain continues after a synthetic user message.",

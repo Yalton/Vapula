@@ -31,8 +31,8 @@ class NoticeTests(unittest.TestCase):
         self.now = [1000.0]
         scopes = ("register", "discover", "message")
         cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 10 ** 6, (
-            CoordinationPrincipal("claude-code", digest(CLAUDE), ("yalt/*",), scopes),
-            CoordinationPrincipal("codex", digest(CODEX), ("yalt/*",), scopes))))
+            CoordinationPrincipal("claude-code", digest(CLAUDE), ("acme/*",), scopes),
+            CoordinationPrincipal("codex", digest(CODEX), ("acme/*",), scopes))))
         self.app = server.App(cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None,
                               resolve_coord_repo=lambda repo: repo, coord_clock=lambda: self.now[0])
 
@@ -41,7 +41,7 @@ class NoticeTests(unittest.TestCase):
         status, _, result = self.app.handle(method, path, headers, json.dumps(body).encode() if body is not None else b"")
         return status, json.loads(result)
 
-    def session(self, token=CLAUDE, instance="one", repo="yalt/sundering"):
+    def session(self, token=CLAUDE, instance="one", repo="acme/exampleapp"):
         status, body = self.call("POST", "/api/v1/coordination/sessions", token, {
             "schemaVersion": 1, "instanceId": instance, "runtime": "claude-code", "repository": repo,
             "model": {"provider": "anthropic", "id": "example"}, "capabilities": {}})
@@ -188,7 +188,7 @@ class NoticeTests(unittest.TestCase):
         answered, expired, withdrawn = (self.ask(me, count=1, ref=ref) for ref in "abc")
         png = self.store.approval_add_image("claude-code", b"png", "", at=1000.0)
         _, pictured = self.store.approval_create(
-            {"id": me["sessionId"], "instance_id": "one", "principal_id": "claude-code", "repo": "yalt/sundering"},
+            {"id": me["sessionId"], "instance_id": "one", "principal_id": "claude-code", "repo": "acme/exampleapp"},
             [{"title": "Look", "images": [png]}], client_ref="d", at=1000.0)
         self.store.approval_answer(answered["items"][0], answer="y", at=2000.0)
         self.store.approval_answer(pictured["items"][0]["id"], note="fine", at=3000.0)

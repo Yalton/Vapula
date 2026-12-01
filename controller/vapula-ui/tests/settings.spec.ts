@@ -83,16 +83,16 @@ test("add an agent with its own model and give it a task", async ({ page }) => {
   await page.getByLabel("Handle").fill("anvil");
   await page.getByLabel("Engine").selectOption("opencode/local");
   await page.getByLabel("Model", { exact: true }).selectOption({ label: "Other…" });
-  await page.getByLabel("Custom model ID").fill("qwen3-coder:30b");
+  await page.getByLabel("Custom model ID").fill("test-coder-model:30b");
   await page.getByRole("button", { name: "Save agent" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved Anvil");
   const anvil = nav(page).getByRole("button", { name: /Anvil/ });
-  await expect(anvil).toContainText("@anvil · OpenCode · local · qwen3-coder:30b");
+  await expect(anvil).toContainText("@anvil · OpenCode · local · test-coder-model:30b");
   await anvil.click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByRole("heading", { name: "Anvil" })).toBeVisible();
   await page.getByRole("button", { name: "New task" }).click();
-  await page.getByLabel("Repository").fill("yalt/agent-integration-lab");
+  await page.getByLabel("Repository").fill("acme/agent-integration-lab");
   await page.getByLabel("Instruction").fill("Anvil's first task");
   await page.getByRole("button", { name: "Start task" }).click();
   await expect(page.getByTestId("state")).toHaveText(/queued|starting|running/);
@@ -116,7 +116,7 @@ test("a model the broker would refuse saves with a warning that clears once fixe
   await expect(page.getByTestId("warning")).toContainText("claude-opus-*");
   await page.getByLabel("Engine").selectOption("opencode/local");
   await page.getByLabel("Model", { exact: true }).selectOption({ label: "Other…" });
-  await page.getByLabel("Custom model ID").fill("qwen3-coder:30b");
+  await page.getByLabel("Custom model ID").fill("test-coder-model:30b");
   await page.getByRole("button", { name: "Save agent" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
   await expect(page.getByTestId("warning")).toHaveCount(0);
@@ -135,15 +135,15 @@ test("the local engine fills in the local model and lists the local server's mod
   const asked: string[] = [];
   await page.route((url) => url.pathname === "/api/models", (route) => {
     asked.push(new URL(route.request().url()).searchParams.get("provider") ?? "");
-    return route.fulfill({ json: { models: [{ id: "ornith-1.5-q4", name: "ornith-1.5-q4" }], error: "" } });
+    return route.fulfill({ json: { models: [{ id: "test-local-model", name: "test-local-model" }], error: "" } });
   });
   await editAnvil(page);
   // The local-small tier is retired: there is one local engine.
   await expect(page.getByLabel("Engine").locator("option[value='opencode/local-small']")).toHaveCount(0);
   await page.getByLabel("Engine").selectOption("claude-code/claude");
   await page.getByLabel("Engine").selectOption("opencode/local");
-  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("ornith-1.5-q4");
-  await expect(page.locator("#agent-model option[value='ornith-1.5-q4']")).toHaveCount(1);
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("test-local-model");
+  await expect(page.locator("#agent-model option[value='test-local-model']")).toHaveCount(1);
   expect(asked).toContain("local");
   expect(asked).not.toContain("local-small");
 });
@@ -242,7 +242,7 @@ test("the auto engine saves each of its two models to its own provider", async (
   await page.getByLabel("Custom model ID (codex)").fill("gpt-5.6-custom");
   await page.getByLabel("Use local fallback when frontier usage is full").check();
   await page.getByLabel("Local fallback model").selectOption({ label: "Other…" });
-  await page.getByLabel("Custom model ID (local fallback)").fill("qwen3.6-35b-a3b");
+  await page.getByLabel("Custom model ID (local fallback)").fill("test-alt-model");
   await expect(page.getByLabel("Custom model ID (claude)")).toHaveCount(0);
   await page.getByRole("button", { name: "Save agent" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
@@ -251,14 +251,14 @@ test("the auto engine saves each of its two models to its own provider", async (
     return settings.agents.find((a: { name: string }) => a.name === "Anvil Prime").engine;
   });
   expect(stored.models).toEqual({ claude: "claude-haiku-4-5-20251001", codex: "gpt-5.6-custom" });
-  expect(stored.fallback_model).toBe("qwen3.6-35b-a3b");
+  expect(stored.fallback_model).toBe("test-alt-model");
   await page.reload();
   await page.getByRole("main").getByRole("button", { name: /Anvil[^@]* avatar/ }).click();
   await expect(page.getByLabel("Claude model")).toHaveValue("claude-haiku-4-5-20251001");
   await expect(page.getByLabel("Custom model ID (codex)")).toHaveValue("gpt-5.6-custom");
   await expect(page.getByLabel("Use local fallback when frontier usage is full")).toBeChecked();
   await expect(page.getByLabel("Local fallback model")).toHaveValue("__other__");
-  await expect(page.getByLabel("Custom model ID (local fallback)")).toHaveValue("qwen3.6-35b-a3b");
+  await expect(page.getByLabel("Custom model ID (local fallback)")).toHaveValue("test-alt-model");
 });
 
 test("the fleet tab edits the one local endpoint and shows its error", async ({ page }) => {
@@ -266,7 +266,7 @@ test("the fleet tab edits the one local endpoint and shows its error", async ({ 
   await page.getByRole("tab", { name: "Fleet" }).click();
   await expect(page.getByLabel("Local endpoint", { exact: true })).toHaveValue("http://model-host.test:8080/v1");
   await expect(page.getByLabel("Small local endpoint")).toHaveCount(0);
-  await page.getByLabel("Local endpoint", { exact: true }).fill("ftp://llmhost/v1");
+  await page.getByLabel("Local endpoint", { exact: true }).fill("ftp://modelhost/v1");
   await page.getByRole("button", { name: "Save fleet settings" }).click();
   await expect(page.getByTestId("error-local_endpoint")).toHaveText("must be an http(s) URL with a host");
 });
@@ -309,13 +309,13 @@ test("owner repository settings save with a clear pending restart state", async 
   await page.getByRole("tab", { name: "Other configuration" }).click();
   const original = await page.evaluate(async () => await (await fetch("/api/operator-config")).json());
   const repos = page.getByLabel("Repositories offered for jobs");
-  await repos.fill([...original.config.repos, "yalt/another-scratch"].join("\n"));
+  await repos.fill([...original.config.repos, "acme/another-scratch"].join("\n"));
   await page.getByRole("button", { name: "Save owner settings" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved owner settings; restart Vapula to apply");
   await expect(page.getByText("Saved on the host; restart Vapula", { exact: false })).toBeVisible();
   const saved = await page.evaluate(async () => await (await fetch("/api/operator-config")).json());
   expect(saved.pending_restart).toBe(true);
-  expect(saved.config.repos).toContain("yalt/another-scratch");
+  expect(saved.config.repos).toContain("acme/another-scratch");
   await page.evaluate(async (config) => {
     const current = await (await fetch("/api/operator-config")).json();
     const response = await fetch("/api/operator-config", { method: "PUT", headers: { "Content-Type": "application/json" },

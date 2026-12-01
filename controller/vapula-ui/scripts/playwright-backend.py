@@ -7,13 +7,13 @@ import json, os, shutil, socket, sys
 from pathlib import Path
 
 here = Path(__file__).resolve().parent.parent          # vapula-ui
-devhost = here.parent
+ctrlhost = here.parent
 sys.path.insert(0, str(here / "scripts"))
 from scratch_root import resolve  # noqa: E402
 
 root, port = resolve(os.environ, here)                 # default: /tmp/claude-<uid>/fm-<port>-<checkout hash>
 root.mkdir(parents=True, exist_ok=True)
-sys.path.insert(0, str(devhost))
+sys.path.insert(0, str(ctrlhost))
 from vapula import config  # noqa: E402
 from fleet import install_config  # noqa: E402
 
@@ -32,7 +32,7 @@ INSTALL = {"FLEET_HOST": "fleet@fleet-host.test", "GITEA_URL": "https://gitea.te
         {"id": "codex", "name": "Codex", "tier": "frontier", "provider": "codex", "modes": ["direct"]},
         {"id": "frontier", "name": "Frontier", "tier": "frontier", "provider": None, "modes": ["tickets", "direct"]},
     ],
-    "repos": ["yalt/agent-integration-lab"],
+    "repos": ["acme/agent-integration-lab"],
     "max_direct_workers": 1,
     "password_scrypt": config.hash_password("pw"),
 }))
@@ -58,13 +58,13 @@ store = Store(root / "vapula.db")
 # The track record (vap-ec0r.6): two settled fleet pull requests and one still open.
 for number, risk, tier, model, extra in ((101, "low", "local", "seed-local-model", {}),
                                          (102, "high", "frontier", "seed-frontier-model", {"owner_commits": True})):
-    store.note_fleet_pull("yalt/agent-integration-lab", number, source="vapula-direct", risk=risk, tier=tier,
+    store.note_fleet_pull("acme/agent-integration-lab", number, source="vapula-direct", risk=risk, tier=tier,
                           model=model, fleet_sha="seed")
-    store.settle_fleet_pull({"repo": "yalt/agent-integration-lab", "number": number, "merged": True,
+    store.settle_fleet_pull({"repo": "acme/agent-integration-lab", "number": number, "merged": True,
                              "opened_at": "2026-10-01T10:00:00Z", "closed_at": "2026-10-01T10:45:00Z",
                              "lines_changed": 24, "evidence": number == 101, **extra})
-store.note_fleet_pull("yalt/agent-integration-lab", 103, source="vapula-direct", fleet_sha="seed")
-seeded = store.create_direct("local", "yalt/agent-integration-lab", "Seeded direct task")
+store.note_fleet_pull("acme/agent-integration-lab", 103, source="vapula-direct", fleet_sha="seed")
+seeded = store.create_direct("local", "acme/agent-integration-lab", "Seeded direct task")
 store.set_state(seeded, "stalled", "seeded stall reason")
 store.mark_delivered(store.add_message(seeded, "seeded-delivered-message"),
                      store.new_attempt(seeded, f"direct/{seeded}", str(root / "ws" / "seeded"), "local"))
@@ -123,7 +123,7 @@ store.add_events(seeded, [
 from fleet.harness_contract import stable_event_id  # noqa: E402
 from fleet.opencode_harness import OpenCodeEventTranslator  # noqa: E402
 
-task_fixture = devhost / "tests" / "fixtures" / "opencode" / "task-tool"
+task_fixture = ctrlhost / "tests" / "fixtures" / "opencode" / "task-tool"
 task_meta = json.loads((task_fixture / "meta.json").read_text())
 translator = OpenCodeEventTranslator(task_meta["session"], task_meta["prompt_user_id"], "subagent-turn",
                                      prompt_started_epoch_ms=task_meta["prompt_started_epoch_ms"])
@@ -133,11 +133,11 @@ for line in (task_fixture / "sse.jsonl").read_text().splitlines():
         subagent_events.append({**activity, "id": stable_event_id("subagent-turn", source_id),
                                 "messageId": "subagent-turn", "source": "agent",
                                 "timestamp": f"2026-10-01T11:00:{len(subagent_events):02d}Z"})
-subagent = store.create_direct("local", "yalt/agent-integration-lab", "Seeded subagent task")
+subagent = store.create_direct("local", "acme/agent-integration-lab", "Seeded subagent task")
 store.add_events(subagent, subagent_events)
 store.set_state(subagent, "done")
 # A separate active bead run exercises plan rendering and per-bead timeline markers.
-beaded = store.create_direct("local", "yalt/agent-integration-lab", "Beaded progress task")
+beaded = store.create_direct("local", "acme/agent-integration-lab", "Beaded progress task")
 store.set_plan(beaded, 0, [
     {"title": "Core", "description": "Implement core", "acceptance": "Core passes"},
     {"title": "UI", "description": "Implement UI", "acceptance": "UI renders"},
@@ -168,7 +168,7 @@ beaded_attempt = store.new_attempt(beaded, f"direct/{beaded}", str(root / "ws" /
                                    bead_seq=2, runtime="claude-code", model="seeded-model:7b")
 store.update_attempt(beaded_attempt, container=BEADED_WORKER, endpoint="claude-code",
                      conversation="seeded-session", stage="launched")
-stalled_beads = store.create_direct("local", "yalt/agent-integration-lab", "Stalled bead task")
+stalled_beads = store.create_direct("local", "acme/agent-integration-lab", "Stalled bead task")
 store.set_plan(stalled_beads, 0, [
     {"title": "Recovery core", "description": "core", "acceptance": "passes"},
     {"title": "Recovery UI", "description": "ui", "acceptance": "renders"},
@@ -179,7 +179,7 @@ created = store.create_direct("local", "", "Seeded created repository")
 store.set_repo(created, "fleet/kindling-dating-app", created=True)
 store.set_state(created, "merged")
 # A goal job mid-loop: two settled iterations and a third paused; stalled so the engine leaves it alone.
-goal_job = store.create_direct("local", "yalt/agent-integration-lab", "Seeded goal job",
+goal_job = store.create_direct("local", "acme/agent-integration-lab", "Seeded goal job",
                                goal={"mode": "metric", "command": "python bench.py", "target": 120.0,
                                      "direction": "min", "max_iterations": 4, "max_minutes": 480,
                                      "token_budget": 3000000, "check_timeout_seconds": 600, "keep": "best"})
@@ -193,23 +193,23 @@ store.goal_iteration_finish(goal_job, 0, 2, "failed", detail="the agent finished
 store.goal_iteration_finish(goal_job, 0, 3, "discarded", check_result="failed", metric=160.0)
 store.set_state(goal_job, "stalled", "seeded goal stall", bead_seq=4)
 # A job an API client submitted; stalled so the engine leaves it alone.
-api_job, _ = store.create_job("ancilla", "seeded-ref", "local", "yalt/agent-integration-lab", "Seeded API job")
+api_job, _ = store.create_job("cibot", "seeded-ref", "local", "acme/agent-integration-lab", "Seeded API job")
 store.set_state(api_job, "stalled", "seeded api stall")
 # A finished team job, so the Team jobs list has piece counts to show; failed, so the engine leaves it alone.
-team_job = store.create_team("yalt/agent-integration-lab", "Seeded team job",
+team_job = store.create_team("acme/agent-integration-lab", "Seeded team job",
                              {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",
-                              "final_reviewer": "frontier", "max_parallel": 1}, ["yalt/agent-integration-lab"])
-store.add_pieces(team_job, [{"id": f"p{n}", "repo": "yalt/agent-integration-lab", "title": f"Seeded piece {n}",
+                              "final_reviewer": "frontier", "max_parallel": 1}, ["acme/agent-integration-lab"])
+store.add_pieces(team_job, [{"id": f"p{n}", "repo": "acme/agent-integration-lab", "title": f"Seeded piece {n}",
                              "description": "seeded", "acceptance": "seeded", "builder": "local", "depends_on": []}
                             for n in (1, 2)])
 store.update_piece(team_job, "p1", state="merged")
 store.update_piece(team_job, "p2", state="cancelled")
 store.set_state(team_job, "failed", "seeded team failure")
 # A completed epic whose approval became stale after owner steering, followed by whole-job gaps.
-epic_job = store.create_team("yalt/agent-integration-lab", "Seeded epic review",
+epic_job = store.create_team("acme/agent-integration-lab", "Seeded epic review",
                              {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",
                               "final_reviewer": "frontier", "max_parallel": 1},
-                             ["yalt/agent-integration-lab"], epic_mode=True)
+                             ["acme/agent-integration-lab"], epic_mode=True)
 store.add_epics(epic_job, [{"id": "e1", "title": "First epic", "description": "Build one feature",
                             "acceptance": "Feature works"}])
 saved_epic = store.active_epic(epic_job)
@@ -223,12 +223,12 @@ store.set_state(epic_job, "needs-you", "whole-job review found gaps")
 # needs-you with no checkpoint, so the engine leaves it alone until a retry, message or team change.
 TEAM = {"lead": "frontier", "builders": ["local", "codex"], "piece_reviewer": "claude",
         "final_reviewer": "frontier", "max_parallel": 3}  # TEAM in tests/team_fixture.py
-coop = store.create_team("yalt/agent-integration-lab", "Add co-op mode\nwith a lobby", dict(TEAM),
-                         ["yalt/agent-integration-lab"])
+coop = store.create_team("acme/agent-integration-lab", "Add co-op mode\nwith a lobby", dict(TEAM),
+                         ["acme/agent-integration-lab"])
 store.add_pieces(coop, [
-    {"id": "p1", "repo": "yalt/agent-integration-lab", "title": "Netcode", "description": "sync",
+    {"id": "p1", "repo": "acme/agent-integration-lab", "title": "Netcode", "description": "sync",
      "acceptance": "syncs", "builder": "local", "depends_on": []},
-    {"id": "p2", "repo": "yalt/agent-integration-lab", "title": "Lobby", "description": "lobby",
+    {"id": "p2", "repo": "acme/agent-integration-lab", "title": "Lobby", "description": "lobby",
      "acceptance": "joins", "builder": "codex", "depends_on": ["p1"]}])
 store.update_piece(coop, "p1", state="merged", pr_number=7, pr_url="https://g/o/r/pulls/7")
 store.update_piece(coop, "p2", state="building")
@@ -239,23 +239,23 @@ store.add_events(coop, [{"id": "b1", "timestamp": "2026-10-07T10:05:00", "source
                          "activated_skills": [], "extended_content": []}], piece_id="p2", role="builder")
 store.set_state(coop, "needs-you", "the lead used all 25 runs")
 # A second one for Change team: a team change wakes the job, which would move the co-op job's pieces.
-retune = store.create_team("yalt/agent-integration-lab", "Tune the matchmaking", dict(TEAM),
-                           ["yalt/agent-integration-lab"])
+retune = store.create_team("acme/agent-integration-lab", "Tune the matchmaking", dict(TEAM),
+                           ["acme/agent-integration-lab"])
 store.set_state(retune, "needs-you", "seeded: waiting for a new team")
 # One only refused team changes reach: no checkpoint ever wakes it, so its state never depends on engine timing.
-refused = store.create_team("yalt/agent-integration-lab", "Keep the old team", dict(TEAM),
-                            ["yalt/agent-integration-lab"])
+refused = store.create_team("acme/agent-integration-lab", "Keep the old team", dict(TEAM),
+                            ["acme/agent-integration-lab"])
 store.set_state(refused, "needs-you", "seeded: team changes are refused here")
 # A job mid-flow for the graph: two parallel pieces (one in review by a recorded reviewer, one merged)
 # feeding a third, and a final review that found gaps. needs-you, so the engine leaves it alone.
-arcade = store.create_team("yalt/agent-integration-lab", "Build the arcade", dict(TEAM),
-                           ["yalt/agent-integration-lab"])
+arcade = store.create_team("acme/agent-integration-lab", "Build the arcade", dict(TEAM),
+                           ["acme/agent-integration-lab"])
 store.add_pieces(arcade, [
-    {"id": "a1", "repo": "yalt/agent-integration-lab", "title": "Scoreboard", "description": "scores",
+    {"id": "a1", "repo": "acme/agent-integration-lab", "title": "Scoreboard", "description": "scores",
      "acceptance": "shows scores", "builder": "local", "depends_on": []},
-    {"id": "a2", "repo": "yalt/agent-integration-lab", "title": "Joystick", "description": "input",
+    {"id": "a2", "repo": "acme/agent-integration-lab", "title": "Joystick", "description": "input",
      "acceptance": "moves", "builder": "local", "depends_on": []},
-    {"id": "a3", "repo": "yalt/agent-integration-lab", "title": "Cabinet", "description": "shell",
+    {"id": "a3", "repo": "acme/agent-integration-lab", "title": "Cabinet", "description": "shell",
      "acceptance": "boots", "builder": "codex", "depends_on": ["a1", "a2"]}])
 store.update_piece(arcade, "a1", state="reviewing")
 store.update_piece(arcade, "a2", state="merged", pr_number=12, pr_url="https://g/o/r/pulls/12")
@@ -283,19 +283,19 @@ with store._connect() as db:
 store.set_state(arcade, "needs-you", "seeded: the final review found gaps")
 # For the graph's dependency view: five pieces in two chains (loader -> saves -> level select,
 # input -> controller), one long title, and a piece reviewed by a recorded reviewer. needs-you, left alone.
-launcher = store.create_team("yalt/agent-integration-lab", "Ship the launcher", dict(TEAM),
-                             ["yalt/agent-integration-lab"])
+launcher = store.create_team("acme/agent-integration-lab", "Ship the launcher", dict(TEAM),
+                             ["acme/agent-integration-lab"])
 LONG_TITLE = "Level select screen with keyboard and gamepad navigation for every world"
 store.add_pieces(launcher, [
-    {"id": "l1", "repo": "yalt/agent-integration-lab", "title": "Asset loader", "description": "load assets",
+    {"id": "l1", "repo": "acme/agent-integration-lab", "title": "Asset loader", "description": "load assets",
      "acceptance": "loads", "builder": "retired", "depends_on": []},
-    {"id": "l2", "repo": "yalt/agent-integration-lab", "title": "Save system", "description": "saves",
+    {"id": "l2", "repo": "acme/agent-integration-lab", "title": "Save system", "description": "saves",
      "acceptance": "saves", "builder": "codex", "depends_on": ["l1"]},
-    {"id": "l3", "repo": "yalt/agent-integration-lab", "title": LONG_TITLE, "description": "levels",
+    {"id": "l3", "repo": "acme/agent-integration-lab", "title": LONG_TITLE, "description": "levels",
      "acceptance": "selects", "builder": "local", "depends_on": ["l2"]},
-    {"id": "l4", "repo": "yalt/agent-integration-lab", "title": "Input mapping", "description": "input",
+    {"id": "l4", "repo": "acme/agent-integration-lab", "title": "Input mapping", "description": "input",
      "acceptance": "maps", "builder": "codex", "depends_on": []},
-    {"id": "l5", "repo": "yalt/agent-integration-lab", "title": "Controller support", "description": "pads",
+    {"id": "l5", "repo": "acme/agent-integration-lab", "title": "Controller support", "description": "pads",
      "acceptance": "rumbles", "builder": "local", "depends_on": ["l4"]}])
 store.update_piece(launcher, "l1", state="merged", pr_number=21, pr_url="https://g/o/r/pulls/21")
 # l1's builder id is no agent's (a deleted one); the graph names the agent its builder attempt recorded.
@@ -309,22 +309,22 @@ store.update_attempt(store.new_attempt(launcher, "team/l2", str(root / "ws" / "l
                                        role="piece-review", agent="local"), status="")
 store.set_state(launcher, "needs-you", "seeded: the launcher waits for you")
 # One piece, and the most a job may have (TEAM_LIMITS pieces: 12), for the graph's edge cases.
-solo = store.create_team("yalt/agent-integration-lab", "Fix the one bug", dict(TEAM), ["yalt/agent-integration-lab"])
+solo = store.create_team("acme/agent-integration-lab", "Fix the one bug", dict(TEAM), ["acme/agent-integration-lab"])
 # Its piece is named like the graph's final review node and has no builder: neither may confuse the graph.
 # Stuck, so the engine never looks for its (missing) builder.
-store.add_pieces(solo, [{"id": "final", "repo": "yalt/agent-integration-lab", "title": "The bug", "description": "fix",
+store.add_pieces(solo, [{"id": "final", "repo": "acme/agent-integration-lab", "title": "The bug", "description": "fix",
                          "acceptance": "fixed", "builder": "", "depends_on": []}])
 store.update_piece(solo, "final", state="stuck")
 store.set_state(solo, "needs-you", "seeded: one piece")
 # Two pieces waiting on each other (the lead's plan had a cycle): the graph parks them in one column.
-loop = store.create_team("yalt/agent-integration-lab", "Untangle the loop", dict(TEAM), ["yalt/agent-integration-lab"])
-store.add_pieces(loop, [{"id": pid, "repo": "yalt/agent-integration-lab", "title": f"Loop {pid}", "description": "x",
+loop = store.create_team("acme/agent-integration-lab", "Untangle the loop", dict(TEAM), ["acme/agent-integration-lab"])
+store.add_pieces(loop, [{"id": pid, "repo": "acme/agent-integration-lab", "title": f"Loop {pid}", "description": "x",
                          "acceptance": "x", "builder": "local", "depends_on": deps}
                         for pid, deps in (("c1", []), ("c2", ["c3"]), ("c3", ["c2"]))])
 store.set_state(loop, "needs-you", "seeded: a cycle")
-dozen = store.create_team("yalt/agent-integration-lab", "Build the whole game", dict(TEAM),
-                          ["yalt/agent-integration-lab"])
-store.add_pieces(dozen, [{"id": f"d{n}", "repo": "yalt/agent-integration-lab", "title": f"Game part {n}",
+dozen = store.create_team("acme/agent-integration-lab", "Build the whole game", dict(TEAM),
+                          ["acme/agent-integration-lab"])
+store.add_pieces(dozen, [{"id": f"d{n}", "repo": "acme/agent-integration-lab", "title": f"Game part {n}",
                           "description": "part", "acceptance": "works", "builder": ("local", "codex")[n % 2],
                           # Six independent parts, then six that each wait on one or two earlier parts.
                           "depends_on": [] if n <= 6 else [f"d{n - 6}"] + ([f"d{n - 5}"] if n % 3 == 0 else [])}
@@ -332,24 +332,24 @@ store.add_pieces(dozen, [{"id": f"d{n}", "repo": "yalt/agent-integration-lab", "
 store.set_state(dozen, "needs-you", "seeded: twelve pieces")
 # Every later piece waits on every earlier one: valid, but intentionally dense enough
 # to catch routes that place more arrows in a gap than the stroke spacing allows.
-dense = store.create_team("yalt/agent-integration-lab", "Wire every system", dict(TEAM),
-                          ["yalt/agent-integration-lab"])
-store.add_pieces(dense, [{"id": f"p{n}", "repo": "yalt/agent-integration-lab", "title": f"System {n}",
+dense = store.create_team("acme/agent-integration-lab", "Wire every system", dict(TEAM),
+                          ["acme/agent-integration-lab"])
+store.add_pieces(dense, [{"id": f"p{n}", "repo": "acme/agent-integration-lab", "title": f"System {n}",
                           "description": "part", "acceptance": "works", "builder": "local",
                           "depends_on": [f"p{k}" for k in range(n)]}
                          for n in range(12)])
 store.set_state(dense, "needs-you", "seeded: dense dependencies")
 # Multiple roots feeding a dense chain put exits and entries from different boxes in the same gap.
-mixed = store.create_team("yalt/agent-integration-lab", "Join the three roots", dict(TEAM),
-                          ["yalt/agent-integration-lab"])
-store.add_pieces(mixed, [{"id": f"p{n}", "repo": "yalt/agent-integration-lab", "title": f"Part {n}",
+mixed = store.create_team("acme/agent-integration-lab", "Join the three roots", dict(TEAM),
+                          ["acme/agent-integration-lab"])
+store.add_pieces(mixed, [{"id": f"p{n}", "repo": "acme/agent-integration-lab", "title": f"Part {n}",
                           "description": "part", "acceptance": "works", "builder": "local",
                           "depends_on": ([] if n < 3 else [f"p{k}" for k in range(3)] +
                                          ([] if n == 3 else [f"p{n - 1}"]) +
                                          (["p3"] if n == 11 else []))}
                          for n in range(12)])
 store.set_state(mixed, "needs-you", "seeded: mixed dense dependencies")
-store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
+store.upsert_ticket("t-seeded", contact_tier="local", repo="acme/agent-integration-lab",
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")
 # One fleet bead run four times across two agents (vap-z0az): the list shows one ticket with stages.
@@ -359,12 +359,12 @@ for n, (tid, contact, tier, attempt, outcome, spent) in enumerate((
         ("t-stage-review", "frontier", "frontier", "review", "finished", 156_000),
         ("t-stage-review-repair", "frontier", "frontier", "review-repair",
          "error; broker refused 11 requests", 2_778_000))):
-    store.upsert_ticket(tid, contact_tier=tier, contact_id=contact, repo="yalt/agent-integration-lab",
+    store.upsert_ticket(tid, contact_tier=tier, contact_id=contact, repo="acme/agent-integration-lab",
                         title="Staged ticket", issue=21, container=f"fleet-worker-{tid}",
                         started_at=f"2026-10-01T0{n}:00:00Z", stopped_at=f"2026-10-01T0{n}:30:00Z",
                         bead="fleet-stage", attempt=attempt, outcome=outcome, tokens=spent)
 # Deleted by its own spec, so it must not be one another spec opens.
-store.upsert_ticket("t-deletable", contact_tier="local", repo="yalt/agent-integration-lab",
+store.upsert_ticket("t-deletable", contact_tier="local", repo="acme/agent-integration-lab",
                     title="Deletable finished ticket", issue=11, container="fleet-worker-deletable",
                     started_at="2026-10-01T08:00:00Z", stopped_at="2026-10-01T08:30:00Z")
 
@@ -372,7 +372,7 @@ store.upsert_ticket("t-deletable", contact_tier="local", repo="yalt/agent-integr
 os.environ["FLEET_VIEW_REGISTRY"] = str(root / "view" / "registry.json")
 # A running ticket whose worker holds a broker grant; a stand-in broker reports its usage.
 LIVE_WORKER = "fleet-worker-live"
-store.upsert_ticket(f"t-{LIVE_WORKER}", contact_tier="local", repo="yalt/agent-integration-lab",
+store.upsert_ticket(f"t-{LIVE_WORKER}", contact_tier="local", repo="acme/agent-integration-lab",
                     title="Live usage ticket", issue=8, container=LIVE_WORKER,
                     started_at="2026-10-01T09:50:00Z", stopped_at=None)
 broker_socket = root / "broker.sock"
@@ -417,7 +417,7 @@ listener.close()
 from fleet import view_registry  # noqa: E402
 
 view_registry.alert_path().unlink(missing_ok=True)
-view_registry.record_alert("Could not publish yalt/agent-integration-lab#7: seeded-push-rejected",
+view_registry.record_alert("Could not publish acme/agent-integration-lab#7: seeded-push-rejected",
                            at="2026-10-01T09:40:00+00:00")
 view_registry.record_alert("Watchdog could not publish to Gitea (seeded-alert)", at="2026-10-01T09:45:00+00:00")
 
@@ -427,7 +427,7 @@ from fleet import isolation  # noqa: E402
 from vapula import tickets  # noqa: E402
 
 view_registry.path().unlink(missing_ok=True)
-LONG_PROMPT = ("You are working on issue #9 in yalt/agent-integration-lab: Add Public Holidays capability\n"
+LONG_PROMPT = ("You are working on issue #9 in acme/agent-integration-lab: Add Public Holidays capability\n"
                + "".join(f"{n}. seeded fleet instruction {n}\n" for n in range(1, 25))
                + "Report with seeded-worker-key when done.\nprompt-final-line")
 for container, issue, title, prompt in (
@@ -435,7 +435,7 @@ for container, issue, title, prompt in (
         ("fleet-worker-short", 10, "Short prompt ticket", "Fix the typo in README.md, then run the tests.")):
     view_registry.record(isolation.Worker(container, "http://127.0.0.1:1", "seeded-worker-key", "c",
                                           isolation.OPENCODE),
-                         tier="local", broker_token="", repo="yalt/agent-integration-lab", issue=issue,
+                         tier="local", broker_token="", repo="acme/agent-integration-lab", issue=issue,
                          title=title, bead=f"seeded-{issue}", attempt="normal", prompt=prompt,
                          prompt_at="2026-10-01T08:00:00+00:00")
     view_registry.stopped(container)
@@ -476,5 +476,5 @@ os.environ.update({
     "FLEET_SETTINGS": str(settings_file),
     "FLEET_AVATARS_DIR": str(root / "avatars"),
 })
-os.chdir(devhost)
+os.chdir(ctrlhost)
 os.execvp(sys.executable, [sys.executable, "-m", "vapula"])

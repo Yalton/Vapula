@@ -297,7 +297,7 @@ class OpenCodeRuntimeTests(unittest.TestCase):
             name = "fleet-opencode-test-" + secrets.token_hex(8)
             store.update_attempt(attempt_id, container=name)
             runtime = OpenCodeRuntime(
-                store, model=os.environ.get("FLEET_TEST_OLLAMA_MODEL", "qwen2.5-coder:7b"),
+                store, model=os.environ.get("FLEET_TEST_OLLAMA_MODEL", "test-mini-model:7b"),
                 base_url=os.environ["FLEET_TEST_OLLAMA_URL"],
                 image=os.environ["FLEET_TEST_OPENCODE_IMAGE"], network="bridge",
             )
@@ -336,7 +336,7 @@ class OpenCodeRuntimeTests(unittest.TestCase):
             store = Store(Path(temp) / "messenger.db")
             wake = threading.Event()
             runtime = OpenCodeRuntime(
-                store, wake=wake, model=os.environ.get("FLEET_TEST_OLLAMA_MODEL", "qwen2.5-coder:7b"),
+                store, wake=wake, model=os.environ.get("FLEET_TEST_OLLAMA_MODEL", "test-mini-model:7b"),
                 base_url=os.environ["FLEET_TEST_OLLAMA_URL"],
                 image=os.environ["FLEET_TEST_OPENCODE_IMAGE"], network="bridge",
             )
@@ -521,11 +521,11 @@ class RuntimeModelTests(unittest.TestCase):
         harness.create_session = AsyncMock()
         with patch("vapula.opencode_runtime.start_opencode_worker", AsyncMock(return_value=worker)) as start, \
              patch("vapula.opencode_runtime.OpenCodeHarness", return_value=harness) as make:
-            self.runtime.launch("/w", "c", model="qwen3-coder:30b", base_url="http://mlbox:11434/v1")
+            self.runtime.launch("/w", "c", model="test-coder-model:30b", base_url="http://hosta:11434/v1")
         fleet = json.loads(start.call_args.args[1])["provider"]["fleet"]
-        self.assertEqual(fleet["options"]["baseURL"], "http://mlbox:11434/v1")
-        self.assertIn("qwen3-coder:30b", fleet["models"])
-        self.assertEqual(make.call_args.kwargs["model"], "qwen3-coder:30b")
+        self.assertEqual(fleet["options"]["baseURL"], "http://hosta:11434/v1")
+        self.assertIn("test-coder-model:30b", fleet["models"])
+        self.assertEqual(make.call_args.kwargs["model"], "test-coder-model:30b")
 
     def test_launch_gives_a_team_worker_the_team_endpoint(self):
         worker = MagicMock(container="c", endpoint="http://e", password="pw")
@@ -855,13 +855,13 @@ class RuntimeModelTests(unittest.TestCase):
         harness.resume_session = AsyncMock(return_value=False)
         harness_client = MagicMock(aclose=AsyncMock())
         attempt = {"container": "c", "endpoint": "http://e", "key": "k", "conversation": "ses_1",
-                   "thread_id": "t", "id": 1, "bead_seq": 0, "series": 0, "model": "qwen3-coder:30b"}
+                   "thread_id": "t", "id": 1, "bead_seq": 0, "series": 0, "model": "test-coder-model:30b"}
         with patch("vapula.opencode_runtime.OpenCodeDockerWorker") as docker, \
              patch("vapula.opencode_runtime.OpenCodeHarness", return_value=harness) as make:
             docker.return_value.client.return_value = harness_client
             with self.assertRaises(RuntimeError):  # the session vanished; the model was still chosen
                 self.runtime.start_turn(attempt, "go")
-            self.assertEqual(make.call_args.kwargs["model"], "qwen3-coder:30b")
+            self.assertEqual(make.call_args.kwargs["model"], "test-coder-model:30b")
             with self.assertRaises(RuntimeError):
                 self.runtime.start_turn(dict(attempt, model=""), "go")
             self.assertEqual(make.call_args.kwargs["model"], "default-model")

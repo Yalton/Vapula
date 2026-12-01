@@ -49,7 +49,7 @@ REAL_BD = native_bd()
 
 def real_mirror(db_dir):
     """A BeadsMirror on the real bd. The other real-bd tests run bd with no timeout; these keep one so a
-    stuck bd still fails, but with far more room than devhost's, because a first bd init can take over a
+    stuck bd still fails, but with far more room than ctrlhost's, because a first bd init can take over a
     minute when several suites share the host."""
     return BeadsMirror(db_dir, REAL_BD, timeout=300, write_timeout=300, init_timeout=300)
 
@@ -108,7 +108,7 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(self.m.create_parent("Again", "d-abc"), exact)
 
     def test_timeouts_allow_for_a_slow_disk_and_give_writes_the_most_room(self):
-        # On devhost's busy virtual disk a bd create took 3-17 s and a list 2-5 s, so a 10 s cap killed creates
+        # On ctrlhost's busy virtual disk a bd create took 3-17 s and a list 2-5 s, so a 10 s cap killed creates
         # that had already landed (vap-eext). Reads get 30 s; writes and a first-time init get 60 s.
         real, timeouts = subprocess.run, []
         def run(cmd, *args, **kwargs):
@@ -224,7 +224,7 @@ class MirrorTests(unittest.TestCase):
         return sum(1 for c in self.calls() if "list" in c)
 
     def test_a_batch_of_creates_lists_the_workspace_once(self):
-        # On devhost one bd list takes 2-5 s, so a batch must not list once per create (vap-7wp9).
+        # On ctrlhost one bd list takes 2-5 s, so a batch must not list once per create (vap-7wp9).
         self.m.ensure()
         parent = self.m.create_parent("Team job", "d-1")
         epic = self.m.create_epic("Epic", "d", parent, "d-1", "e1")

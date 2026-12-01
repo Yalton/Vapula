@@ -46,9 +46,9 @@ class ApprovalApiTests(unittest.TestCase):
         self.now = [1000.0]
         scopes = ("register", "discover", "message")
         cfg = Config((), (), "x:y", coordination=CoordinationConfig(True, 10, 30, (
-            CoordinationPrincipal("claude-code", digest(CLAUDE), ("yalt/*",), scopes + ("message:any-repo",)),
-            CoordinationPrincipal("codex", digest(CODEX), ("yalt/*",), scopes),
-            CoordinationPrincipal("mute", digest(MUTE), ("yalt/*",), ("register",)),
+            CoordinationPrincipal("claude-code", digest(CLAUDE), ("acme/*",), scopes + ("message:any-repo",)),
+            CoordinationPrincipal("codex", digest(CODEX), ("acme/*",), scopes),
+            CoordinationPrincipal("mute", digest(MUTE), ("acme/*",), ("register",)),
         )))
         self.app = server.App(cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None,
                               resolve_coord_repo=lambda repo: repo, coord_clock=lambda: self.now[0])
@@ -64,7 +64,7 @@ class ApprovalApiTests(unittest.TestCase):
     def call(self, method, path, token=None, body=None):
         return self.raw(method, path, token, json.dumps(body).encode() if body is not None else b"")
 
-    def session(self, token=CLAUDE, instance="one", repo="yalt/sundering"):
+    def session(self, token=CLAUDE, instance="one", repo="acme/exampleapp"):
         payload = {"schemaVersion": 1, "instanceId": instance, "runtime": "claude-code",
                    "model": {"provider": "anthropic", "id": "example"}, "capabilities": {}}
         if repo:
@@ -91,7 +91,7 @@ class ApprovalApiTests(unittest.TestCase):
         status, batch = self.call("GET", f"{ROOT}/{made['id']}", token)
         self.assertEqual(status, 200)
         self.assertEqual((batch["id"], batch["repository"], batch["label"], batch["answered"]),
-                         (made["id"], "yalt/sundering", "combat-pass", False))
+                         (made["id"], "acme/exampleapp", "combat-pass", False))
         item = batch["items"][0]
         self.assertEqual((item["id"], item["title"], item["answer"], item["answerLabel"], item["note"],
                           item["hands"], item["acted"]),
@@ -119,7 +119,7 @@ class ApprovalApiTests(unittest.TestCase):
         _, made = self.call("POST", ROOT, first["sessionToken"], {"clientRef": "a", "items": [question()]})
         later = self.session(instance="two")
         self.assertEqual(self.call("GET", f"{ROOT}/{made['id']}", later["sessionToken"])[0], 200)
-        elsewhere = self.session(instance="three", repo="yalt/other")
+        elsewhere = self.session(instance="three", repo="acme/other")
         nowhere = self.session(instance="four", repo=None)
         codex = self.session(CODEX, "five")
         for other in (elsewhere, nowhere, codex):

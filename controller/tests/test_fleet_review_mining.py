@@ -187,7 +187,7 @@ class HeuristicGrouping(unittest.TestCase):
 
 
 class ModelGrouping(unittest.TestCase):
-    ENDPOINT = ("http://llmhost:8080/v1", "ornith-1.5-q4")
+    ENDPOINT = ("http://modelhost:8080/v1", "test-local-model")
 
     def items(self):
         return [comment(f"r{i}", i, text) for i, text in enumerate(PATHLIB, 1)]
@@ -203,10 +203,10 @@ class ModelGrouping(unittest.TestCase):
             return {"choices": [{"message": {"content": "```json\n" + json.dumps(reply) + "\n```"}}]}
 
         themes = review_mining.model_themes(self.items(), self.ENDPOINT, post=post)
-        self.assertEqual(sent["url"], "http://llmhost:8080/v1/chat/completions")
+        self.assertEqual(sent["url"], "http://modelhost:8080/v1/chat/completions")
         self.assertEqual([item["id"] for item in json.loads(sent["payload"]["messages"][1]["content"])],
                          ["r4", "r3", "r2", "r1"])  # newest pull request first
-        self.assertEqual(sent["payload"]["model"], "ornith-1.5-q4")
+        self.assertEqual(sent["payload"]["model"], "test-local-model")
         self.assertEqual(len(themes), 1)
         self.assertEqual(themes[0]["pattern"], "use pathlib instead of os.path IGNORE")
         self.assertEqual(themes[0]["key"], "model:use-pathlib-instead-of-os-path-ignore")
@@ -290,7 +290,7 @@ class ModelGrouping(unittest.TestCase):
         self.assertEqual(method, "heuristic")
 
 
-HOSTS = {"llmhost": ["192.168.1.40"], "api.openai.com": ["162.159.140.245"], "local": ["127.0.0.1"],
+HOSTS = {"modelhost": ["192.168.1.40"], "api.openai.com": ["162.159.140.245"], "local": ["127.0.0.1"],
          "mixed": ["10.0.0.5", "8.8.8.8"], "headroom": ["172.17.0.1"]}
 
 
@@ -306,21 +306,21 @@ class LocalEndpoint(unittest.TestCase):
                                             resolve=resolve)
 
     def test_a_private_or_loopback_endpoint_is_used(self):
-        for url in ("http://llmhost:8080/v1", "http://192.168.1.40:8080/v1", "http://local:11434/v1",
+        for url in ("http://modelhost:8080/v1", "http://192.168.1.40:8080/v1", "http://local:11434/v1",
                     "http://[::1]:8080/v1"):
             with self.subTest(url=url):
                 self.assertEqual(self.endpoint(url), (url, "m"))
 
     def test_a_public_or_unresolvable_endpoint_is_refused(self):
         for url in ("https://api.openai.com/v1", "http://8.8.8.8/v1", "http://mixed:8080/v1",
-                    "http://nowhere:8080/v1", "ftp://llmhost/v1"):
+                    "http://nowhere:8080/v1", "ftp://modelhost/v1"):
             with self.subTest(url=url):
                 self.assertIsNone(self.endpoint(url))
 
     def test_the_broker_and_its_upstream_are_refused(self):
         self.assertIsNone(self.endpoint("http://172.17.0.1:8790/v1", FLEET_BROKER_URL="http://172.17.0.1:8790"))
         self.assertIsNone(self.endpoint("http://headroom:8787/v1"))  # the default upstream: docker0, port 8787
-        self.assertIsNone(self.endpoint("http://llmhost:9000/v1", FLEET_BROKER_UPSTREAM="http://192.168.1.40:9000"))
+        self.assertIsNone(self.endpoint("http://modelhost:9000/v1", FLEET_BROKER_UPSTREAM="http://192.168.1.40:9000"))
         self.assertEqual(self.endpoint("http://headroom:8080/v1"), ("http://headroom:8080/v1", "m"))
 
     def test_no_endpoint_configured(self):
@@ -454,7 +454,7 @@ class Scan(unittest.TestCase):
 
     def test_a_busy_model_leaves_the_repository_due_for_retry(self):
         bd = FakeBd()
-        filed = self.scan(bd, endpoint=("http://llmhost:8080/v1", "m"),
+        filed = self.scan(bd, endpoint=("http://modelhost:8080/v1", "m"),
                           slots=lambda endpoint: [{"id": 0, "is_processing": True}])
         self.assertEqual(filed, [])
         self.assertEqual(bd.created, [])

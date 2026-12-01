@@ -654,7 +654,7 @@ class ReviewTests(Planned):
         self.store.update_attempt(first_builder["id"], model="opus")
         second_builder = self.store.new_attempt(self.job, first_builder["branch"], first_builder["workspace"],
                                                 "local", role="builder", piece_id="p1",
-                                                model="nemotron-lightning:128k",
+                                                model="test-small-model",
                                                 continuation_of=first_builder["id"])
         self.store.update_attempt(second_builder, status="FINISHED", finished_at=now())
         previous_review = self.live("piece-review", "p1")
@@ -1006,13 +1006,13 @@ class ReviewTests(Planned):
         reviewer = self.live("piece-review", "p1")
         # vap-28n9: the owner's chosen reviewer is never swapped for another agent, even
         # when one on a different model exists; the shared model is only noted.
-        self.assertEqual((reviewer["agent"], reviewer["model"]), ("local", "ornith-1.5-q4"))
+        self.assertEqual((reviewer["agent"], reviewer["model"]), ("local", "test-local-model"))
         note = self.store.piece(self.job, "p1")["note"]
         self.assertNotIn("instead of", note)
-        self.assertIn("reviewed by Forge (@forge) on ornith-1.5-q4, the builder's own model", note)
+        self.assertIn("reviewed by Forge (@forge) on test-local-model, the builder's own model", note)
         self.review("p1", "approve")
         self.assertEqual([(r["agent"], r["model"]) for r in self.store.reviews(self.job)],
-                         [("local", "ornith-1.5-q4")])
+                         [("local", "test-local-model")])
 
     def local_reviewer(self, agents=(), final_reviewer=None, change=None, reviewer="local"):
         raw = json.loads((self.root / "fleet.json").read_text())
@@ -1160,7 +1160,7 @@ class ReviewTests(Planned):
         self.assertIn("the builder's own model", self.store.attempt(reviewer["id"])["detail"])
 
     def test_a_retry_after_a_failed_reviewer_may_use_the_builders_model(self):
-        model = self.local_reviewer(final_reviewer="local")  # an all-local team, like devhost's
+        model = self.local_reviewer(final_reviewer="local")  # an all-local team, like ctrlhost's
         self.built()
         self.store.update_attempt(self.live("piece-review", "p1")["id"], model="opus")  # it failed on another model
         self.finish("piece-review", "p1", status="ERROR")

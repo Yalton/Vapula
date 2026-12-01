@@ -94,7 +94,7 @@ class PythonInventoryTests(unittest.TestCase):
         self.assertEqual(PYTHON.lockfile_gap(raw), [])
 
     def test_partly_pinned_requirements_are_a_gap_but_pins_still_match(self):
-        # The pilot, yalt/MassTranscribeGradio.
+        # The pilot, acme/ExampleTranscribe.
         raw = PYTHON.inventory(reader("partial")).raw
         self.assertFalse(raw["resolved"])
         self.assertEqual(modules(raw), {"gradio": ("3.50.0", False, False)})

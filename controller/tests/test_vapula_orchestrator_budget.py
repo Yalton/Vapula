@@ -28,7 +28,7 @@ class OrchestratorBudgetTests(unittest.TestCase):
         return Config(
             (Contact("local", "Local", "local", None, ("direct",)),
              Contact("claude", "Claude", "frontier", "claude", ("direct",))),
-            ("yalt/*",),
+            ("acme/*",),
             config.hash_password("pw"),
             orchestrator=OrchestratorConfig(daily_cap=cap, timezone=tz),
         )
@@ -140,7 +140,7 @@ class OrchestratorBudgetTests(unittest.TestCase):
         cfg_path = self.root / "config.json"
         base = {
             "contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["direct"]}],
-            "repos": ["yalt/demo"],
+            "repos": ["acme/demo"],
             "password_scrypt": config.hash_password("pw"),
         }
         cfg_path.write_text(json.dumps(base))
@@ -255,8 +255,8 @@ class OrchestratorBudgetTests(unittest.TestCase):
 
         token = "vap_orch-budget-test"
         client = config.ApiClient(
-            "hermes", hashlib.sha256(token.encode()).hexdigest(),
-            ("local",), ("yalt/*",), False, (), "s" * 40,
+            "agentbot", hashlib.sha256(token.encode()).hexdigest(),
+            ("local",), ("acme/*",), False, (), "s" * 40,
         )
         cfg = dataclasses.replace(
             self._cfg(20),
@@ -306,7 +306,7 @@ class OrchestratorBudgetTests(unittest.TestCase):
 
     def test_project_weekly_usage_budget_and_daily_pacing(self):
         """vap-fqnz: projects enforce rolling 7-day weekly caps and daily pace limits via API and budget."""
-        proj = self.store.create_idea_project(title="Paced project", repo="yalt/demo", agent="frontier")
+        proj = self.store.create_idea_project(title="Paced project", repo="acme/demo", agent="frontier")
         pid = proj["id"]
         now_ts = 1_795_000_000.0
         budget = orchestrator_budget.OrchestratorBudget(self.store, self._cfg(), clock=lambda: now_ts)

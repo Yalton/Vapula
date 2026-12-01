@@ -9,7 +9,7 @@ test("login, open a contact, start a task, see it queued", async ({ page }) => {
   await expect(page.getByRole("button", { name: /Forge/ })).toBeVisible();
   await expect(page.getByText("Forge", { exact: true }).first()).toBeVisible();
   await page.getByRole("button", { name: "New task" }).click();
-  await page.getByLabel("Repository").fill("yalt/agent-integration-lab");
+  await page.getByLabel("Repository").fill("acme/agent-integration-lab");
   await page.getByLabel("Instruction").fill("Add a --version flag");
   await page.getByRole("button", { name: "Start task" }).click();
   await expect(page.getByTestId("state")).toHaveText(/queued|starting|running/);
@@ -18,7 +18,7 @@ test("login, open a contact, start a task, see it queued", async ({ page }) => {
 test("stop and delete a chat from its page", async ({ page }) => {
   await signIn(page);
   await page.getByRole("button", { name: "New task" }).click();
-  await page.getByLabel("Repository").fill("yalt/agent-integration-lab");
+  await page.getByLabel("Repository").fill("acme/agent-integration-lab");
   await page.getByLabel("Instruction").fill("Stop and delete UI check");
   await page.getByRole("button", { name: "Start task" }).click();
   await expect(page.getByRole("button", { name: "Stop chat" })).toBeVisible();
@@ -47,16 +47,16 @@ test("each agent shows its settings name, handle, engine and avatar", async ({ p
     await expect(avatar).toHaveJSProperty("naturalWidth", 256);
   }
   const forge = page.getByRole("navigation", { name: "Agents" }).getByRole("button", { name: /Forge/ });
-  await expect(forge).toContainText("@forge · OpenCode · local · ornith-1.5-q4");
+  await expect(forge).toContainText("@forge · OpenCode · local · test-local-model");
   await expect(page.getByRole("heading", { name: "Forge" })).toBeVisible();
-  await expect(page.getByText("@forge · OpenCode · local · ornith-1.5-q4").last()).toBeVisible();
+  await expect(page.getByText("@forge · OpenCode · local · test-local-model").last()).toBeVisible();
 });
 
 test("an agent without a picture shows its initial", async ({ page }) => {
   await signIn(page);
   await page.route("**/api/contacts", (route) => route.fulfill({ json: [
     { id: "anvil", name: "Anvil", tier: "local", provider: null, modes: ["direct"], handle: "anvil", avatar: "",
-      engine: "OpenCode · local · qwen3-coder:30b" },
+      engine: "OpenCode · local · test-coder-model:30b" },
   ] }));
   await page.reload();
   const avatar = page.getByRole("navigation", { name: "Agents" }).getByRole("img", { name: "Anvil avatar" });
@@ -350,7 +350,7 @@ test("controller alerts show in the agent rail, link their ticket, and can be di
   await expect(panel.getByTestId("alert")).toHaveCount(2);
   await expect(panel.getByTestId("alert").first()).toContainText("seeded-alert");
   await page.screenshot({ path: "test-results/alerts-panel.png" });
-  await panel.getByRole("button", { name: "Open yalt/agent-integration-lab#7" }).click();
+  await panel.getByRole("button", { name: "Open acme/agent-integration-lab#7" }).click();
   await expect(panel).toHaveCount(0);
   await expect(page.getByText("Ticket thread · discuss on the Gitea issue")).toBeVisible();
   await page.getByRole("button", { name: /Controller alerts/ }).click();
@@ -417,7 +417,7 @@ test("the seeded running bead task survives engine ticks without an error banner
   // has stepped every open thread, the bead task included, since this test began.
   const created = await page.evaluate(async () => (await fetch("/api/contacts/local/threads", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ repo: "yalt/agent-integration-lab", instruction: "Tick probe task" }),
+    body: JSON.stringify({ repo: "acme/agent-integration-lab", instruction: "Tick probe task" }),
   })).json());
   await expect.poll(async () => (await page.evaluate(async (id) =>
     (await fetch(`/api/threads/${id}`)).json(), created.id)).reason, { timeout: 20_000 })
@@ -435,14 +435,14 @@ test("the seeded running bead task survives engine ticks without an error banner
 test("a job API thread shows its client and opens from its job link", async ({ page }) => {
   await signIn(page);
   const item = page.getByRole("button", { name: /Seeded API job/ });
-  await expect(item.getByText("via ancilla")).toBeVisible();
+  await expect(item.getByText("via cibot")).toBeVisible();
   await expect(page.getByRole("button", { name: /Seeded direct task/ }).getByText(/^via /)).toHaveCount(0);
   const job = await page.evaluate(async () => {
     const threads: { instruction: string; id: string; api_client: string | null }[] =
       await (await fetch("/api/contacts/local/threads")).json();
     return threads.find((t) => t.instruction === "Seeded API job")!;
   });
-  expect(job.api_client).toBe("ancilla");
+  expect(job.api_client).toBe("cibot");
   await page.goto(`/?contact=local&thread=${job.id}`);
   await expect(page.getByText("seeded api stall")).toBeVisible();
   await expect(page).toHaveURL(/\/$/);

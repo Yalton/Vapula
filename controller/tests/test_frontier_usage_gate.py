@@ -14,7 +14,7 @@ scan = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(scan)
 
 import settings_fixture  # noqa: E402
-# Every launch runs an agent's engine, as on devhost: the scan starts with the sample settings' agents.
+# Every launch runs an agent's engine, as on ctrlhost: the scan starts with the sample settings' agents.
 scan.FLEET_SETTINGS = scan.fleet_settings.validate(settings_fixture.sample())
 
 

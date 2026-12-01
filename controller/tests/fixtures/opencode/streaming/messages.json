@@ -13,7 +13,7 @@
    "agent": "build",
    "model": {
     "providerID": "fleet",
-    "modelID": "nemotron-lightning:128k"
+    "modelID": "test-small-model"
    }
   },
   "parts": [
@@ -36,7 +36,7 @@
     "completed": 1791150981715
    },
    "parentID": "msg_108eaa1760016urOox3IabKqZ2",
-   "modelID": "nemotron-lightning:128k",
+   "modelID": "test-small-model",
    "providerID": "fleet",
    "mode": "build",
    "agent": "build",

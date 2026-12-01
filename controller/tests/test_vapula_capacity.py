@@ -31,14 +31,14 @@ class CapacityTests(unittest.TestCase):
     def test_local_slots_wait_then_admit_and_reserve_only_free_places_per_tick(self):
         slots = [{"is_processing": True}, {"is_processing": True}]
         cap = capacity.Capacity(slots=lambda model, endpoint: slots)
-        self.assertEqual(cap.local_wait("ornith-1.5-q4", "http://llmhost:8080/v1"),
+        self.assertEqual(cap.local_wait("test-local-model", "http://modelhost:8080/v1"),
                          capacity.LOCAL_SLOT_WAIT)
         slots[0]["is_processing"] = False
-        self.assertIsNone(cap.local_wait("ornith-1.5-q4", "http://llmhost:8080/v1"))
-        self.assertEqual(cap.local_wait("ornith-1.5-q4", "http://llmhost:8080/v1"),
+        self.assertIsNone(cap.local_wait("test-local-model", "http://modelhost:8080/v1"))
+        self.assertEqual(cap.local_wait("test-local-model", "http://modelhost:8080/v1"),
                          capacity.LOCAL_SLOT_WAIT)
         cap.begin_tick()
-        self.assertIsNone(cap.local_wait("ornith-1.5-q4", "http://llmhost:8080/v1"))
+        self.assertIsNone(cap.local_wait("test-local-model", "http://modelhost:8080/v1"))
 
     def test_unreachable_slots_allow_launch_and_warn_once(self):
         for error in (OSError("offline"), http.client.IncompleteRead(b"partial"),
@@ -50,8 +50,8 @@ class CapacityTests(unittest.TestCase):
                 cap = capacity.Capacity(slots=unavailable)
                 stderr = io.StringIO()
                 with redirect_stderr(stderr):
-                    self.assertIsNone(cap.local_wait("m", "http://llmhost:8080/v1"))
-                    self.assertIsNone(cap.local_wait("m", "http://llmhost:8080/v1"))
+                    self.assertIsNone(cap.local_wait("m", "http://modelhost:8080/v1"))
+                    self.assertIsNone(cap.local_wait("m", "http://modelhost:8080/v1"))
                 self.assertEqual(stderr.getvalue().count("local model slots unavailable"), 1)
 
     def test_slot_query_uses_model_and_skips_openai_path(self):
@@ -66,9 +66,9 @@ class CapacityTests(unittest.TestCase):
                 return json.dumps([{"id": 0, "is_processing": False}]).encode()
 
         with patch.object(capacity.urllib.request, "urlopen", return_value=Response()) as request:
-            self.assertEqual(capacity.read_slots("ornith-1.5-q4", "http://llmhost:8080/v1"),
+            self.assertEqual(capacity.read_slots("test-local-model", "http://modelhost:8080/v1"),
                              [{"id": 0, "is_processing": False}])
-        request.assert_called_once_with("http://llmhost:8080/slots?model=ornith-1.5-q4", timeout=2)
+        request.assert_called_once_with("http://modelhost:8080/slots?model=test-local-model", timeout=2)
 
     def test_a_contact_past_the_gate_runs_until_the_vendor_limit(self):
         from dataclasses import replace

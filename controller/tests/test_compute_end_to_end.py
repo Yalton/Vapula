@@ -197,11 +197,11 @@ class EndToEnd(ClientCase):
             self.assertFalse(reply["result"]["isError"], reply)
             return reply["result"]["structuredContent"]
 
-        answer = tool("submit_run", repository="yalt/lab", commit=commit, command=["pytest", "-q"])
+        answer = tool("submit_run", repository="acme/lab", commit=commit, command=["pytest", "-q"])
         run_id = answer["run_id"]
         self.assertEqual(answer, {"run_id": run_id})
         self.assertTrue(requested.wait(5))
-        self.assertEqual(received, [(f"/api/v1/repos/yalt/lab/archive/{commit}.tar.gz", f"token {bot_token}")])
+        self.assertEqual(received, [(f"/api/v1/repos/acme/lab/archive/{commit}.tar.gz", f"token {bot_token}")])
         self.assertEqual(tool("run_status", run_id=run_id)["state"], "running")
         self.assertFalse(port.service._records)
         release.set()

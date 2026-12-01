@@ -714,8 +714,8 @@ class ServerTests(unittest.TestCase):
         tid = self.store.create_direct("local", "o/r", "x")
         status, data = self.json("GET", f"/api/threads/{tid}")
         self.assertEqual((status, data["model"]), (200, ""))
-        self.store.new_attempt(tid, "b", "/w", "local", model="qwen3-coder:30b")
-        self.assertEqual(self.json("GET", f"/api/threads/{tid}")[1]["model"], "qwen3-coder:30b")
+        self.store.new_attempt(tid, "b", "/w", "local", model="test-coder-model:30b")
+        self.assertEqual(self.json("GET", f"/api/threads/{tid}")[1]["model"], "test-coder-model:30b")
 
 
     def test_thread_json_names_the_publishing_stage_and_verify_command(self):
@@ -1524,7 +1524,7 @@ class ProjectsApiTests(unittest.TestCase):
             with self.subTest(settings=settings):
                 self.engine.git.settings.return_value = settings
                 with patch("vapula.server.server_beads.run_existing_json") as read:
-                    status, body = self.json("GET", "/api/projects/repo?repo=yalt/My-Tool")
+                    status, body = self.json("GET", "/api/projects/repo?repo=acme/My-Tool")
                 read.assert_not_called()
                 self.assertEqual((status, body["state"], body["database"], body["view"]),
                                  (200, "no-config", None, None))
