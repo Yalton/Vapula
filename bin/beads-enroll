@@ -5,9 +5,9 @@
 # (VAPULA_CLIENT_CONFIG overrides the path); there is no default.
 #
 # PREFIX is the issue prefix, kept as it is: a repo whose IDs read
-# Ancilla-Suite-abc enrolls as `beads-enroll Ancilla-Suite`. The server
+# Example-App-abc enrolls as `beads-enroll Example-App`. The server
 # database is NAME, by default the prefix with hyphens turned into
-# underscores (Ancilla_Suite; vap stays vap). A clone already enrolled on
+# underscores (Example_App; vap stays vap). A clone already enrolled on
 # this server keeps the database its .beads/metadata.json names.
 #
 # The password comes from ~/.config/beads/credentials, section [HOST:PORT]

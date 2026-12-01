@@ -2675,7 +2675,7 @@ class MergeReadyPullsTests(unittest.TestCase):
             # Reopened by another bot/service account -> close
             ({"id": "b2", "status": "in_progress", "metadata": {"repo": "o/r", "issue": 1,
                                                                  "completion_merged_at": "2026-11-24T03:44:00Z"}},
-             [{"id": 2, "type": "reopen", "user": {"login": "hermes"}, "created_at": "2026-11-24T03:51:00Z"}]),
+             [{"id": 2, "type": "reopen", "user": {"login": "jenkins"}, "created_at": "2026-11-24T03:51:00Z"}]),
             ({"id": "b3", "status": "in_progress", "metadata": {"repo": "o/r", "issue": 1,
                                                                  "completion_merged_at": "2026-11-24T03:44:00Z"}},
              [{"id": 2, "type": "reopen", "user": {"login": "ci-bot"}, "created_at": "2026-11-24T03:51:00Z"}]),

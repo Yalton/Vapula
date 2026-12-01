@@ -280,7 +280,7 @@ root_actions=()
 
 # Early deploys extracted and compiled the controller with sudo, so a host may
 # still hold root-owned files under DEST (DEPLOYED.json and __pycache__ on
-# devhost). Every later step writes there as the fleet account, so ownership is
+# the controller host). Every later step writes there as the fleet account, so ownership is
 # taken back once, here, with the deploy's only sudo outside the ROOT steps.
 owner_state="$(ssh "$HOST" "dest=${DEST}; if [ ! -e \$dest ]; then echo own; exit 0; fi; \
   first=\$(find \$dest ! -user \$(id -un) -print -quit 2>/dev/null); \
@@ -565,7 +565,7 @@ fi
 # exact image tagged before replacing latest; fail before build if it is gone.
 # The Dockerfile pins every input, so unchanged inputs are a BuildKit cache hit,
 # not a rebuild. Each changed build untags the previous image and leaves its
-# layers in the build cache, though (devhost's disk reached 93% on 2026-10-16),
+# layers in the build cache, though (the build cache can otherwise fill the controller's disk),
 # so a successful build trims what the fleet left behind, and only that: the
 # host's Docker may be shared, so nothing another workload built or pulled is
 # pruned. The worker image carries the label FLEET_IMAGE_LABEL, and the image

@@ -115,7 +115,7 @@ root-install options:
                          that called sudo)
   --port N               the data port (default 8787)
   --allow-from RANGE     with ufw active, let this source range reach the
-                         data port, such as 192.168.1.0/24; repeat
+                         data port, such as 192.0.2.0/24; repeat
   --no-data-port-rule    do not touch ufw
   --allow ADDRESS:PORT   let run containers reach this one private address
                          and TCP port (a package cache or registry); repeat
@@ -624,7 +624,7 @@ except ConfigError as error:
     say ""
     say "Installed for $(id -un). The steps that need root are the owner's to run:"
     if [ "$fence" = 1 ]; then
-        say "    sudo $SRC/install.sh root-install --user $(id -un) --port $port --allow-from <RANGE THAT MAY RUN CODE, such as 192.168.1.0/24>"
+        say "    sudo $SRC/install.sh root-install --user $(id -un) --port $port --allow-from <RANGE THAT MAY RUN CODE, such as 192.0.2.0/24>"
         say "  (add --allow ADDRESS:PORT for a package cache or registry on the home network)"
         say "The runner does not start until that has put the fence in place; it tries every 5 seconds."
     else
@@ -1115,8 +1115,8 @@ cmd_root_install() {
     id -u "$user" >/dev/null 2>&1 || die "there is no user $user on this host"
     is_port "$port" || die "--port must be a port number, not $port"
     local item
-    for item in ${from[@]+"${from[@]}"}; do is_range "$item" || die "--allow-from takes an IPv4 address or range such as 192.168.1.0/24, not $item"; done
-    for item in ${allow[@]+"${allow[@]}"}; do is_allow "$item" || die "--allow takes ADDRESS:PORT, such as 192.168.1.10:3142, not $item"; done
+    for item in ${from[@]+"${from[@]}"}; do is_range "$item" || die "--allow-from takes an IPv4 address or range such as 192.0.2.0/24, not $item"; done
+    for item in ${allow[@]+"${allow[@]}"}; do is_allow "$item" || die "--allow takes ADDRESS:PORT, such as 192.0.2.10:3142, not $item"; done
 
     # Name servers the run containers must still reach, or names stop resolving in a run.
     local -a servers=()
@@ -1141,7 +1141,7 @@ cmd_root_install() {
     local ufw
     ufw=$(ufw_state)
     if [ "$data_port" = 1 ] && [ "$ufw" = active ] && [ ${#from[@]} -eq 0 ]; then
-        die "ufw is active on this host and drops the data port: give --allow-from RANGE (the machines that may run code on the pool, such as 192.168.1.0/24), or --no-data-port-rule"
+        die "ufw is active on this host and drops the data port: give --allow-from RANGE (the machines that may run code on the pool, such as 192.0.2.0/24), or --no-data-port-rule"
     fi
     if [ "$fence" = 1 ] && [ "$DRY" = 0 ]; then
         have iptables && have iptables-restore || die "no iptables on this host: the fence cannot be put in place (or give --no-fence)"

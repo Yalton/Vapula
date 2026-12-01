@@ -38,7 +38,7 @@ Vapula's own fleet workers.
 - A general batch scheduler. There are no dependencies between runs, no
   priorities beyond first come first served, and no fair-share accounting.
 - GPU scheduling beyond an exclusive lock on a labelled host.
-- Replacing sundering's `tools/remote-bot-eval`. It may later be rebuilt on
+- Replacing bespoke per-repo remote evaluation scripts. It may later be rebuilt on
   this; that is not part of this work.
 
 ## Terms
@@ -331,7 +331,7 @@ A host label may be marked exclusive in configuration (for example `gpu`,
 in `compute.exclusive_labels` on the controller): a run that requires it
 takes the whole host. It is given only a host with no run on it, and while
 it runs that host is given nothing else, whatever cores it has free. This
-replaces the hand-rolled `flock` box lock in sundering's
+replaces the hand-rolled `flock` box lock in a benchmark harness's
 `tools/remote-bot-eval`.
 
 A run that does not require the label may still use a host that carries it,
@@ -373,8 +373,8 @@ none of them touches a run that is already there:
   wait, which may be hours long. A host that stays full until the run's
   ticket is over (five minutes) is given back and asked about again in
   the same way.
-  This is what keeps runs off a host while sundering's timing benchmarks
-  hold `~/sundering-eval/lock` there: on 2026-11-14 the first pool runs
+  This is what keeps runs off a host while an interactive benchmark
+  holds `~/bench/lock` there: without it, pool runs
   took four cores of two hosts in the middle of them.
 - **The owner disabled the host** (`vap-oq6f.31`): `python3 -m
   vapula.compute_admin disable HOST --reason "..."` on the controller's
@@ -436,7 +436,7 @@ the cores the host has (`cores` stays what it gives the pool).
   cores could never be filled.
 
 This is the check that matters for a host other people use. On 2026-11-15
-mlbox (12 cores) reported a pressure of 0.45 while a ten-thread test run
+a 12-core host reported a pressure of 0.45 while a ten-thread test run
 was going on there, and 3.56 a minute after it ended: ten threads on twelve
 cores wait for nothing, so the pressure stayed near zero while the host was
 almost fully used, and a pool run of four cores would have been started on
@@ -756,9 +756,9 @@ Each step ends with a command the owner can run to see it work.
 
 1. **Runner and `vapula run`, one host, no router.** Host and secret from
    client configuration. Proves snapshot of a dirty tree, container,
-   caches, streaming, exit codes, cleanup. Test: in a sundering worktree
+   caches, streaming, exit codes, cleanup. Test: in a .NET repository worktree
    with an uncommitted change, `vapula run -- dotnet test
-   tests/Sundering.CoreTests --filter <one test>` on `worker-a`; then confirm
+   tests/Core.Tests --filter <one test>` on `worker-a`; then confirm
    `docker ps -a` and the work root on `worker-a` are empty.
 2. **Router**: tables, registration, heartbeat, host choice, queue, tickets,
    scope. Second host added. Test: two concurrent runs land on different
@@ -785,7 +785,7 @@ Runner tests that need Docker follow the existing convention and skip when
 
 - **Warm slot defaults.** Three slots per repository, 5 GB per slot and
   40 GB per host are starting guesses. Set them from what step 1 measures
-  for sundering's build output.
+  for a .NET project's build output.
 - **Verify through the pool.** The verify step runs network-isolated today.
   Pool runs have outbound network by default. Verify runs sent to the pool
   must keep `network = "none"`; confirm the run images carry everything

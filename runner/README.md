@@ -124,7 +124,7 @@ environment, and never printed, also not by `--dry-run`.
 
 `--set KEY=VALUE` takes any other key of the configuration file, the value
 as JSON; a list is written so, quoted for the shell: `--set
-'busy_locks=["/home/bench/sundering-eval/lock"]'`. In order, the command: finds an interpreter that can run the
+'busy_locks=["/home/bench/eval/lock"]'`. In order, the command: finds an interpreter that can run the
 runner (`python3`, else `uv python find 3.12`, or `--python PATH`) and
 stops with the reason if there is none; copies the code; writes the
 configuration after checking it with the runner's own rules; makes the
@@ -141,8 +141,8 @@ how a host that was set up by hand is moved onto the run network.
 
 ```sh
 sudo ./install.sh root-install --user <ACCOUNT> --port 8787 \
-    --allow-from 192.168.1.0/24 \
-    --allow 192.168.1.30:3142          # only if runs need a package cache or registry on the home network
+    --allow-from 192.0.2.0/24 \
+    --allow 192.0.2.30:3142          # only if runs need a package cache or registry on the home network
 sudo /usr/local/lib/vapula-runner/install.sh root-check
 ```
 
@@ -262,7 +262,7 @@ the environment, and neither is ever logged.
 
 ```json
 {
-  "host": "192.168.1.20",
+  "host": "192.0.2.20",
   "port": 8787,
   "work_root": "/var/lib/vapula-runner",
   "ticket_secret": "64 hex characters from: python3 -c 'import secrets; print(secrets.token_hex(32))'",
@@ -416,7 +416,7 @@ A pool host is usually somebody's machine for something else. To keep new
 runs off it while that work goes on, name the lock file the work takes:
 
 ```json
-"busy_locks": ["/home/<ACCOUNT>/sundering-eval/lock"]
+"busy_locks": ["/home/<ACCOUNT>/eval/lock"]
 ```
 
 Before each heartbeat, and when a run request arrives, the runner looks
@@ -496,8 +496,8 @@ letters, digits and `-`).
      "enabled": true,
      "images": ["<REGISTRY>/run-python:latest"],
      "runners": [
-       {"name": "mlbox",    "token_sha256": "<SHA-256 OF MLBOX'S TOKEN>",    "ticket_secret": "<MLBOX'S TICKET SECRET>"},
-       {"name": "mediahost", "token_sha256": "<SHA-256 OF mediahost'S TOKEN>", "ticket_secret": "<mediahost'S TICKET SECRET>"}
+       {"name": "pool-host-1", "token_sha256": "<SHA-256 OF HOST 1 TOKEN>", "ticket_secret": "<HOST 1 TICKET SECRET>"},
+       {"name": "pool-host-2", "token_sha256": "<SHA-256 OF HOST 2 TOKEN>", "ticket_secret": "<HOST 2 TICKET SECRET>"}
      ]
    }
    ```
@@ -700,7 +700,7 @@ The run request. Only `command` is required; any other key is refused.
 | `network` | `"default"` or `"none"` | `"default"` is the runner's `docker_network`. A request cannot name a network. |
 | `caches` | object | Name to path, as `[cache]` in `.vapula/run.toml`: `{"nuget": "/home/worker/.nuget/packages"}`. The name (a lower-case letter or digit, then up to 40 of `a-z 0-9 _ . -`) becomes the volume `vrun-cache-<scope>-<name>` (scoped to the ticket's `repo` via `ticket.cache_scope`, or `vrun-cache-<name>` when unscoped); the path must be below `/home/worker`. |
 | `outputs` | list of strings | Paths to pack after the run (see "Outputs"). |
-| `warm` | object | Build directories to keep for the next run of the same tree (see "Warm slots"): `{"paths": ["obj", "tests/Core.Tests/obj"], "repo": "fleet/sundering", "tree": "9f2c...", "clean": false}`. `paths`, `repo` and `tree` are required. |
+| `warm` | object | Build directories to keep for the next run of the same tree (see "Warm slots"): `{"paths": ["obj", "tests/Core.Tests/obj"], "repo": "example-owner/example-app", "tree": "9f2c...", "clean": false}`. `paths`, `repo` and `tree` are required. |
 | `detach` | boolean | Keep running when this connection closes. |
 
 A request cannot supply docker flags, mounts, volumes, a user, or a
@@ -1009,7 +1009,7 @@ slot, a watchdog thread measures the slot every 15 seconds with the same
 read-only `du` helper (`Slots.watch`). If the slot passes
 `warm_max_slot_bytes`, the watchdog cancels the run, the run fails with
 the limit in `error`, and `release` deletes the oversized slot.
-(Both `mlbox` and `mediahost` use `ext4` for Docker's data root, so
+(Hosts using `ext4` for Docker's data root, so
 filesystem project quotas are not used.)
 
 When a run starts and Docker's data root (asked of Docker once at

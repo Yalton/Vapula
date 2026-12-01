@@ -291,7 +291,7 @@ def compare(old, new):
 
 def controller_commit():
     """The controller commit the bench ran: its own checkout's HEAD, else, when it runs from a
-    copy against a deployed controller (devhost, vap-c9sx), the commit in that controller's
+    copy against a deployed controller (controller host, vap-c9sx), the commit in that controller's
     DEPLOYED.json, beside the fleet package it imported. "" when neither says."""
     try:
         return subprocess.run(["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True,

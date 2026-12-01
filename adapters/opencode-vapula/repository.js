@@ -28,7 +28,7 @@ export function clientSetting(name, fallback = "", env = process.env) {
   return found || fallback
 }
 
-// fleet.project.BEADS_DATABASE: beads-enroll's names (AlephNought, Ancilla_Suite)
+// fleet.project.BEADS_DATABASE: beads-enroll's names (ExampleApp, Example_Suite)
 // or an older lowercase one with -, at most 64 characters.
 const BEADS_DATABASE = /^(?:[A-Za-z][A-Za-z0-9_]{0,63}|[a-z][a-z0-9_-]{0,63})$/
 

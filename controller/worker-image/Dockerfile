@@ -26,7 +26,7 @@ RUN apt-get update \
 # pytest-xdist, so a slow suite can verify in parallel (pytest -n).
 RUN pip install --no-cache-dir uv==0.12.23 pytest==9.1.1 pytest-xdist==3.8.0
 # Python packages project checks import in the offline verifier: Vapula's own
-# suite (vapula-requirements.txt) and ancilla-capabilities' manifest check.
+# suite (vapula-requirements.txt) and Go/YAML manifest checks.
 RUN pip install --no-cache-dir httpx==0.28.1 PyYAML==6.0.3 Pillow==12.3.0 jsonschema==4.26.0
 # Rust, so a Rust task neither downloads a toolchain per attempt nor fails in
 # the offline verifier. The toolchain is read-only under /usr/local; CARGO_HOME
@@ -44,7 +44,7 @@ RUN curl -fsSL -o /tmp/rustup-init \
         --default-toolchain 1.99.0 --component clippy,rustfmt \
     && rm /tmp/rustup-init \
     && chmod -R a+rX /usr/local/rustup /usr/local/cargo
-# Go, for ancilla-capabilities (scripts/check.sh: gofmt, go vet, go test).
+# Go toolchain for Go repositories (gofmt, go vet, go test).
 # GOTOOLCHAIN=local stops a go.mod `toolchain` line from downloading another
 # Go in the offline verifier; build and module caches live under $HOME.
 ENV PATH=/usr/local/go/bin:$PATH \

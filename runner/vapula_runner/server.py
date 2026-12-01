@@ -157,7 +157,7 @@ class Config:
     prune_image_unused_seconds: float = 30 * 86400  # spec: 30 days; 0 disables image pruning
     prune_min_free_bytes: int = 10 * GIB    # mine, not measured; 0: a run never asks for a pass
     # The controller (control.py). Both empty: the runner stands alone and talks to nobody.
-    controller_url: str = ""                # Vapula's address, such as http://192.168.1.10:8800
+    controller_url: str = ""                # Vapula's address, such as http://192.0.2.10:8800
     runner_token: str = field(default="", repr=False)
     labels: Sequence[str] = ()              # what this host offers: the labels a run may require
     controller_timeout: float = 5           # seconds one call to the controller may take, in all

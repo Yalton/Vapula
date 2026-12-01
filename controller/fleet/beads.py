@@ -56,7 +56,7 @@ class BdError(subprocess.CalledProcessError):
 class _Snapshot:
     """What one scan pass has read from the fleet database (vap-nbzp).
 
-    Every bd call opens the whole embedded Dolt store, which on devhost's disk
+    Every bd call opens the whole embedded Dolt store, which on the controller's disk
     is the slowest thing a scan does, and nearly every phase starts by listing
     every bead. The scanner is the database's only writer and holds the
     controller lock for the whole pass, and every write it makes goes through

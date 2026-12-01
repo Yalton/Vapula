@@ -87,7 +87,7 @@ MAX_ORG_OWNERS = 50
 LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
 MAX_TRUSTED_LABELERS = 50
 # fleet.repo_trusted_labelers is {"owner/repo": [login, ...]}: logins trusted on
-# that one repository. It lives here on devhost, never in the repository's own
+# that one repository. It lives here on the controller, never in the repository's own
 # .fleet.json, which anyone who can push the repository could edit (vap-7nvb).
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_TRUSTED_REPOS = 100
@@ -126,7 +126,7 @@ class Engine:
         return dict(self.models).get(provider, "") if self.runtime == "auto" else self.model
 
     def summary(self, label=None):
-        """A short label such as "OpenCode · local · qwen3-coder:30b".
+        """A short label such as "OpenCode · local · example-model".
 
         *label*(provider, model) may return a display name for a model, or
         None for the raw id. It must not touch the network.

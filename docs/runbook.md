@@ -289,7 +289,7 @@ Forward+ projects fall back to the Compatibility renderer this way.
 
 ### Remote MCP servers
 
-Optional MLBox and Beelze MCP servers for writing workers are configured in
+Optional remote MCP servers for writing workers are configured in
 `~/.config/agent-fleet/mcp.env`; see [remote-mcps.md](../controller/docs/remote-mcps.md).
 
 ## Usage gating
@@ -442,7 +442,7 @@ trust rules on the settings page's Other configuration tab, or in the file:
           "local_endpoint": "http://model-host.example.net:8080/v1",
           "trusted_labelers": ["review-bot"],
           "repo_trusted_labelers": {"acme/tools": ["dev-login"]},
-          "org_owners": {"agents": "yalt"}}
+          "org_owners": {"example-org": "example-owner"}}
 ```
 
 `fleet.org_owners` maps an organisation to the one login that counts as the
@@ -563,7 +563,7 @@ scan, full or light, leaves such a repository out of its tracked set: no issues
 are synced and no repo beads are claimed there. Its open queue beads are given
 the `fleet:repo-archived` label, which dispatch never claims. A bead can name
 the repository by the name it had before a transfer, for example
-`yalt/MassTranscribeGradio` after the move to `Archive/`. So the scan looks up
+`example-owner/example-app` after a move to `Archive/`. So the scan looks up
 each untracked repository that still has open beads, and Gitea follows the
 rename. Each skip is logged as `skipping archived repo <repo>: …`. Beads already
 claimed, and closed beads, are left as they are. If the repository is
@@ -607,14 +607,14 @@ alerts once and carries on.
 
 ### Moving a repository to another owner
 
-A Gitea transfer (for example `yalt/watchtower` to `homelab/watchtower`) keeps the bot as a collaborator, so the scanner keeps seeing the repository under its new name. Vapula follows the API's redirect from the old name to the new one, so a stored or typed old name still resolves. What still carries the old name is state the fleet and Vapula keep themselves: Vapula's database rows, the fleet queue's finished beads, the Beads memory workspace, scanner state files and `fleet-settings.json` entries. Move it after the transfer, on the controller host, with Vapula stopped:
+A Gitea transfer (for example `example-owner/watchtower` to `example-org/watchtower`) keeps the bot as a collaborator, so the scanner keeps seeing the repository under its new name. Vapula follows the API's redirect from the old name to the new one, so a stored or typed old name still resolves. What still carries the old name is state the fleet and Vapula keep themselves: Vapula's database rows, the fleet queue's finished beads, the Beads memory workspace, scanner state files and `fleet-settings.json` entries. Move it after the transfer, on the controller host, with Vapula stopped:
 
 ```
 cd ~/agent-fleet/controller
 set -a; . ~/.config/agent-fleet/install.env; set +a   # GITEA_URL, to check the new name's spelling
-python3 -m fleet.repo_moved yalt/watchtower homelab/watchtower            # lists what would change
+python3 -m fleet.repo_moved example-owner/watchtower example-org/watchtower            # lists what would change
 systemctl --user stop vapula
-python3 -m fleet.repo_moved yalt/watchtower homelab/watchtower --apply
+python3 -m fleet.repo_moved example-owner/watchtower example-org/watchtower --apply
 systemctl --user start vapula
 ```
 
@@ -1081,7 +1081,7 @@ the install finds it. Copy `runner/` to the host, then, in it:
     --secrets-file ~/runner-secrets && rm ~/runner-secrets
 
 # on the host, as root (the only steps that need it)
-sudo ./install.sh root-install --user <THE ACCOUNT> --port 8787 --allow-from <CLIENTS' RANGE, such as 192.168.1.0/24>
+sudo ./install.sh root-install --user <THE ACCOUNT> --port 8787 --allow-from <CLIENTS' RANGE, such as 192.0.2.0/24>
 sudo /usr/local/lib/vapula-runner/install.sh root-check
 ```
 
@@ -1128,14 +1128,14 @@ able to read the file:
 
 ```sh
 # on the host, as the runner's account: install again with the same arguments as before, and
-./install.sh install ... --set 'busy_locks=["/home/<ACCOUNT>/sundering-eval/lock"]'
+./install.sh install ... --set 'busy_locks=["/home/<ACCOUNT>/bench/lock"]'
 # or add the line to ~/.config/vapula-runner/config.json and: systemctl --user restart vapula-runner
 ```
 
 While another process holds the file with `flock`, the host takes no new
 run, and the pool shows it as busy with the path. A file that exists and is
-not held, or does not exist, changes nothing. sundering's timing benchmarks
-hold `~/sundering-eval/lock` on the hosts they run on; this is what keeps
+not held, or does not exist, changes nothing. timing benchmarks that
+hold `~/bench/lock` on the hosts they run on; this is what keeps
 pool runs out of them.
 
 **The owner's switch**, on the controller's machine, as the account that
@@ -1157,7 +1157,7 @@ idle cores under `IDLE`.
 **Cores in use by other work.** A run of N cores is given only to a host
 with N cores idle over the whole host: all its cores, less those that work
 Vapula did not start is using, less those of the pool runs it has. This is
-what keeps runs off mlbox and mediahost while somebody's benchmark or test
+what keeps runs off pool hosts while somebody's benchmark or test
 run is going on there without a lock file; nothing is configured for it.
 The runner measures the cores in use from `/proc/stat` over the last 30
 seconds and takes off what its own runs used, so a pool run does not make
@@ -1181,7 +1181,7 @@ A host given to the pool with all its cores is still filled: other work of
 up to half a core is let pass.
 
 **CPU pressure.** Pressure says a host has more to do than it has cores,
-not that its cores are in use: on 2026-11-15 mlbox read 0.45 with ten of
+not that its cores are in use: a 12-core host read 0.45 with ten of
 its twelve cores busy. The rule above is the one that keeps runs off a host
 in use; this one is kept for a host that is oversubscribed. A host whose CPU pressure (`some avg10` of
 `/proc/pressure/cpu`, a percent of time) is above `compute.high_pressure`

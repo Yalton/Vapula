@@ -99,7 +99,7 @@ class Contact:
     # From the fleet settings (vapula.agents.contact); empty for a config.json contact.
     handle: str = ""
     avatar: str = ""
-    engine: str = ""  # a short label, e.g. "OpenCode · local · qwen3-coder:30b"
+    engine: str = ""  # a short label, e.g. "OpenCode · local · example-model"
     archived: bool = False
     local_fallback: bool = False  # Auto agents only; used after both frontier usage windows exceed the gate
     fallback_model: str = ""  # Shown before a team starts so the owner can see model overlap.

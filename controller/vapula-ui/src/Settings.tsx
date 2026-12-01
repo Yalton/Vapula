@@ -597,7 +597,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
               </div>
               <div>
                 <label className={label}>Default model (optional)</label>
-                <input className={input} placeholder="qwen3-coder-plus" value={provider.default_model ?? ""}
+                <input className={input} placeholder="example-model" value={provider.default_model ?? ""}
                   onChange={(e) => patch({ default_model: e.target.value })} />
               </div>
             </div>

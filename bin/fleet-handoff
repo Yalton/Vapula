@@ -49,7 +49,7 @@ DEFAULT_URL = "http://127.0.0.1:8800"
 TOKEN_FILE = Path("~/.config/vapula/token")
 CONFIG = ".fleet.json"
 # The same rules as bin/beads-enroll: an issue prefix may hold capitals and -,
-# a new server database only letters, digits and _ (Ancilla-Suite -> Ancilla_Suite).
+# a new server database only letters, digits and _ (Example-App -> Example_App).
 PREFIX = re.compile(r"^[A-Za-z](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?$")
 DATABASE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 # What .fleet.json's beads.database accepts (controller/fleet/project.py

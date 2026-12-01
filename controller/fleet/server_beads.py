@@ -1,6 +1,6 @@
 """The fleet's only route to repo beads on the shared beads server (vap-y6j.6).
 
-One Dolt SQL server on devhost holds every enrolled repository's beads, one
+One Dolt SQL server on the controller holds every enrolled repository's beads, one
 database per repository prefix. Workstations and this scanner all talk to it
 in bd's external-server mode, so a claim is atomic everywhere and nothing is
 ever synced. The scanner reaches each database through a small server-mode
@@ -11,7 +11,7 @@ file (BEADS_CREDENTIALS_FILE overrides it).
 
 Every call checks the server is accepting connections first. bd itself would
 otherwise try to auto-start a private Dolt server next to the stub -- on
-devhost, where dolt is installed, that would silently fork the database.
+the controller host, where dolt is installed, that would silently fork the database.
 """
 
 from __future__ import annotations

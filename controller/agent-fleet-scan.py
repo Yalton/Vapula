@@ -878,7 +878,7 @@ def post_untrusted_notice(repo, number, login, event, events, bot, token, user_o
         f"trusted labeler for {repo}, so the fleet will not pick it up.\n\n"
         f"To have it worked, either {who} removes and re-applies the `{LABEL}` label, or "
         f"{adder} adds {login} to `fleet.trusted_labelers` (every repository) or to "
-        f"`fleet.repo_trusted_labelers` under `{repo}` (this repository) in devhost's "
+        f"`fleet.repo_trusted_labelers` under `{repo}` (this repository) in the controller's "
         f"fleet-settings.json.")})
     return True
 
@@ -3228,7 +3228,7 @@ def record_merge(bead, pull, **fields):
     return {**bead, "metadata": {**(bead.get("metadata") or {}), **fields}}
 
 
-KNOWN_BOT_LOGINS = frozenset({"bot", "hermes", "jenkins", "vapula", "openhands", "gitea-actions"})
+KNOWN_BOT_LOGINS = frozenset({"bot", "jenkins", "vapula", "openhands", "gitea-actions"})
 
 
 def _is_bot_login(login, bot=""):
@@ -10055,7 +10055,7 @@ def hold_archived_repo_beads(tracked, archived, token, dry_run=False):
     """Hold the open queue beads of archived repositories; return those repositories.
 
     *archived* comes from the tracked-repos listing. A bead can still name a
-    repository by the name it had before a transfer (yalt/X moved to Archive/X):
+    repository by the name it had before a transfer (example-owner/X moved to Archive/X):
     such a name is not in the listing, so each untracked repository with open
     beads is looked up once, and Gitea follows the rename. A lookup that fails
     holds nothing: the beads are left as they were and the next scan asks again.

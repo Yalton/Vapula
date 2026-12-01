@@ -2,7 +2,7 @@
 
 Store.set_state queues a callback when a job thread is merged, fails or
 stalls; this runs on its own loop, so a slow or dead receiver never holds up
-the engine. Each POST is signed like Ancilla-Suite's Paimon webhooks:
+the engine. Each POST is signed with HMAC-SHA256 webhooks:
 
     X-Vapula-Timestamp: <unix seconds>
     X-Vapula-Signature-256: sha256=<hex HMAC-SHA256(secret, "<timestamp>.<body>")>

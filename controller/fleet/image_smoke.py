@@ -97,7 +97,7 @@ SCRIPT = "; ".join([
     "cargo --version",
     "rustc --version",
     "go version",
-    # An offline module test, the shape of ancilla-capabilities' check.sh.
+    # An offline module test, the shape of a typical Go module's check.sh.
     'd=$(mktemp -d) && cd "$d" && printf "module smoke\\n\\ngo 1.26\\n" > go.mod'
     ' && printf "package smoke\\n\\nimport \\"testing\\"\\n\\nfunc TestOK(t *testing.T) {}\\n" > smoke_test.go'
     ' && test -z "$(gofmt -l .)" && go vet ./... && go test ./... && cd / && rm -rf "$d"',

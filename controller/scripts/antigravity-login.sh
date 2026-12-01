@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sign the fleet in to Google Antigravity, or check that sign-in (vap-ysdr).
 #
-# Run on devhost as the fleet user, after a deploy has built the worker image:
+# Run on the controller host as the fleet user, after a deploy has built the worker image:
 #
 #   controller/scripts/antigravity-login.sh login   # interactive: one owner sign-in
 #   controller/scripts/antigravity-login.sh check   # the broker's usage poll, run once by hand

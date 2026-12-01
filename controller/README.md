@@ -258,7 +258,7 @@ and its firewall off, and the scanner uses only its local queue. A blank
 `BEADS_BACKUP_GIT_URL` leaves the backup timer off; it needs the host set.
 The other keys have neutral defaults: the
 Docker bridge `172.17.0.1`, `local` exposure, the public Eyesol8 source, and
-empty (off) skills, search, broker upstream and Beelze tunnel. For
+empty (off) skills, search, broker upstream and remote MCP tunnel. For
 `--first-install`, keep every line of the example, empty or not.
 
 | Profile | Configuration | Browser URL |
@@ -463,7 +463,7 @@ or restart is still needed.
 | Agents, models, default team, per-agent concurrency limits, usage threshold, local endpoint | Settings page → `fleet-settings.json` | Save in UI; later worker launches and capacity decisions use the new values. |
 | Scanner `trusted_labelers`, `repo_trusted_labelers`, `bot_grant_skip` | Settings page → `fleet-settings.json` under `fleet` | Save in the Other configuration tab; the next scanner run reads the new rules. `bot_grant_skip` lists the `owner/name` repositories the scan never grants the bot write access on; it defaults to none. |
 | Deploy destination (`FLEET_HOST`) | `~/.config/agent-fleet/deploy.env` (or `controller/install.env`, or `FLEET_INSTALL_CONFIG`) on the deploying machine | Choose the target when running `controller/deploy.sh`; the running host cannot change its own deploy destination. |
-| Gitea URL, catalog/ops repositories, broker upstream, model service defaults, search, Beads host/backup, skills, Eyesol8, Beelze, Docker bridge and browser exposure/origin | Settings page → `~/.config/agent-fleet/install.env.pending` on the host after the first UI save | Save in Other configuration, then run the guarded `controller/deploy.sh` and verify affected services. A marker makes later deploys read the UI-managed host values, so an older deploy-machine file cannot silently replace them. |
+| Gitea URL, catalog/ops repositories, broker upstream, model service defaults, search, Beads host/backup, skills, Eyesol8, remote MCP tunnel, Docker bridge and browser exposure/origin | Settings page → `~/.config/agent-fleet/install.env.pending` on the host after the first UI save | Save in Other configuration, then run the guarded `controller/deploy.sh` and verify affected services. A marker makes later deploys read the UI-managed host values, so an older deploy-machine file cannot silently replace them. |
 | Repository list, new-repository owner, API client policy, coordination, team job limits, MCP origins and `public_url` | Settings page → `~/.config/vapula/config.json` on the host | Save in Other configuration, then restart `vapula.service`; the page shows pending restart until that happens. |
 | Owner password | Settings page → `password_scrypt` in `config.json` | Rotate under Credentials, then restart `vapula.service`. |
 | Job API and coordination tokens, callback signing secrets | Settings page → entries in `config.json`; new values are shown once | Create or rotate under Credentials, then restart `vapula.service`. |
@@ -500,7 +500,7 @@ for the keys and an example file. Without them they fall back to
 | Worker web search | Off when `FLEET_SEARXNG_URL=` | Point it at a reachable SearXNG service; deploy starts the search MCP and writes `search.env` only after it responds. Verify `search: up` in deploy output. |
 | GUI tools | Eyesol8 is included in the worker image | Use a job that needs display tools; the image smoke proves Eyesol8 imports, while an actual display task proves the external GUI path. |
 | Shared repository Beads | Scanner's local queue only (`BEADS_SERVER_HOST=` blank) | Follow [Shared Beads server](#shared-beads-server-optional). Check the server unit and an enrolled test bead. |
-| Shared fleet skills and Beelze tunnel | Off when their config values are empty | Configure a skills Git repository or follow [remote MCP setup](docs/remote-mcps.md); confirm the checkout or tunnel unit before relying on them. |
+| Shared fleet skills and remote MCP tunnel | Off when their config values are empty | Configure a skills Git repository or follow [remote MCP setup](docs/remote-mcps.md); confirm the checkout or tunnel unit before relying on them. |
 
 ### Frontier models (optional)
 
@@ -595,7 +595,7 @@ beads for repositories you enroll one by one. To set it up:
    `/usr/local/bin/dolt`, and create its data directory:
    `mkdir -p ~/beads-server`. Create a SQL user for clients, and write the
    password to `~/.config/beads/credentials` (mode 0600) on the host and each
-   workstation; [docs/beads.md](../docs/beads.md#step-2-owner-devhost-prerequisites)
+   workstation; [docs/beads.md](../docs/beads.md#step-2-owner-controller-prerequisites)
    has the commands, written for the reference host.
 2. Set `BEADS_SERVER_HOST` to the host's **LAN** address (never `docker0`; the
    configuration check refuses it), and optionally `BEADS_BACKUP_GIT_URL` for a

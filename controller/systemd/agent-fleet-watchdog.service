@@ -1,6 +1,6 @@
 [Unit]
 Description=Independently check fleet scanner and ticket progress
-# No After=network-online.target: a user manager has no such unit (devhost
+# No After=network-online.target: a user manager has no such unit (a user systemd manager
 # reports it not-found), so it never ordered anything. The timer's OnBootSec
 # and the script's retry of an unreachable Gitea cover a just-booted network
 # (vap-ww40).
@@ -17,7 +17,7 @@ Environment=BD_BIN=%h/.local/bin/bd
 # overrides the neutral defaults above.
 EnvironmentFile=-%h/.config/agent-fleet/install.env
 ExecStart=/usr/bin/python3 -u %h/agent-fleet/controller/agent-fleet-watchdog.py
-# Filesystem sandbox (user namespace; verified on devhost 2026-10-04). The
+# Filesystem sandbox (user namespace). The
 # watchdog writes its ops-issue state under FLEET_STATE_DIR (deploy.sh creates
 # it) and reads Beads through bd, which takes locks in the Beads directory
 # and may touch its own per-user state, listed with "-" (optional). It needs

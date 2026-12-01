@@ -877,8 +877,7 @@ The state directory is removed when the attempt stops.
 
 **MCP servers.** A writing `agy` worker gets the image's stdio servers (Serena,
 Playwright, Eyesol8, as `FLEET_CLAUDE_MCP` selects them for Claude Code), the
-team endpoint (for a team member) and its agent's remote servers (mlbox,
-Beelze). A read-only one gets the team endpoint only. Entries use the
+team endpoint (for a team member) and its agent's remote servers (configured in `mcp.env`). A read-only one gets the team endpoint only. Entries use the
 `mcp_config.json` shape `agy mcp add` writes: `command`, `args` and `disabled`
 for a stdio server, `serverUrl`, `headers` and `disabled` for a remote one.
 Serena starts in its `antigravity` context, which leaves out the file and shell

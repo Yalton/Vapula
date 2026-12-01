@@ -1,6 +1,6 @@
 """Per-project fleet configuration.
 
-Kept in the repository as .fleet.json rather than in a central file on devhost,
+Kept in the repository as .fleet.json rather than in a central file on the controller host,
 so it is versioned alongside the project it describes and a project cannot be
 configured for a state of the code it no longer has.
 """
@@ -368,9 +368,9 @@ BEADS_DATABASE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9_]{0,63}|[a-z][a-z0-9_-]{0,6
 BEADS_INTAKE = ("all", "marked")
 # Keys a .fleet.json may no longer set, each with where it lives now. Anyone who
 # can push a repository can edit its .fleet.json, so who may start work there
-# is decided on devhost, in fleet-settings.json (vap-7nvb).
+# is decided on the controller host, in fleet-settings.json (vap-7nvb).
 IGNORED_KEYS = {
-    "trusted_labelers": "fleet.repo_trusted_labelers in devhost's fleet-settings.json",
+    "trusted_labelers": "fleet.repo_trusted_labelers in the controller's fleet-settings.json",
 }
 # (repo, key) pairs already warned about in this process; a scan is one process.
 _warned = set()

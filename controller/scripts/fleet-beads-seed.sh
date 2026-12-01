@@ -6,7 +6,7 @@
 # ~/.openhands original stays unchanged for rollback. Any other host, a first
 # install included, gets an empty one: the queue is projected from Gitea, so
 # the scanner fills it on its first pass. The prefix and the git boundary
-# match what devhost's existing database was created with.
+# match what an existing database was created with.
 set -euo pipefail
 
 dir="$HOME/agent-fleet/beads/fleet"
