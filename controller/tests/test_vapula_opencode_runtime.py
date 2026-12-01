@@ -508,10 +508,11 @@ class RuntimeModelTests(unittest.TestCase):
             os.environ.pop("FLEET_OPENCODE_BASE_URL", None)
             runtime = OpenCodeRuntime(self.store)
             self.addCleanup(runtime.close)
-            self.assertEqual((runtime.model, runtime.base_url), ("ornith-1.5-q4", ""))
+            self.assertEqual((runtime.model, runtime.base_url), ("", ""))
             with self.assertRaisesRegex(Exception, "FLEET_OPENCODE_BASE_URL is not set"):
                 runtime._config()
-            self.assertIn("http://agent.example/v1", runtime._config(base_url="http://agent.example/v1"))
+            self.assertIn("http://agent.example/v1",
+                          runtime._config(model="test-local-model", base_url="http://agent.example/v1"))
 
     def test_launch_uses_the_given_model_and_endpoint(self):
         worker = MagicMock(container="c", endpoint="http://e", password="pw")

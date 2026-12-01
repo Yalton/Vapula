@@ -313,7 +313,7 @@ def path_matches(pattern, path):
 
 # Every ticket tier, cheapest first; unlabelled tickets start at "tier".
 TIERS = ("local", "frontier")
-# The retired Nemotron tier. A .fleet.json "tier" or "ladder" that still names
+# A retired legacy tier. A .fleet.json "tier" or "ladder" that still names
 # it is read as local, with a note, rather than discarded for the defaults.
 RETIRED_TIER = "local-small"
 DEFAULT_VERIFY_COMMAND = "python -m unittest discover -s tests -v"

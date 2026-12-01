@@ -264,7 +264,7 @@ class ConfigTests(unittest.TestCase):
                 "try:\n    w.config('local')\nexcept Exception as e:\n    print(e)")
         out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], env=env,
                              capture_output=True, text=True, check=True).stdout.splitlines()
-        self.assertEqual(out[0], "ornith-1.5-q4 ''")
+        self.assertEqual(out[0], " ''")
         self.assertIn("FLEET_OPENCODE_BASE_URL is not set", out[1])
 
     def test_only_the_headroom_endpoint_gets_the_headroom_key_and_both_keep_the_limits(self):

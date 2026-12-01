@@ -442,9 +442,10 @@ class FileCase(unittest.TestCase):
                                       "FLEET_AVATARS_DIR": str(self.avatars)})
         env.start()
         self.addCleanup(env.stop)
-        for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL"):
+        for name in ("FLEET_CLAUDE_MODEL",):
             os.environ.pop(name, None)  # patch.dict restores them
         os.environ["FLEET_OPENCODE_BASE_URL"] = ENDPOINT  # the install configuration's; there is no built-in one
+        os.environ["FLEET_OPENCODE_MODEL"] = "test-local-model"  # likewise: no built-in local model
         # usage.THRESHOLD is read from FLEET_USAGE_THRESHOLD at import: pin it too.
         threshold = patch.object(fleet_settings.usage, "THRESHOLD", 70.0)
         threshold.start()
@@ -462,7 +463,7 @@ class FileTests(FileCase):
         self.assertEqual([(a.id, a.name, a.handle) for a in settings.agents],
                          [("local", "Forge", "forge"), ("claude", "Clio", "clio"), ("frontier", "Nova", "nova")])
         self.assertEqual(settings.engine_for(settings.agent("local")), fleet_settings.ResolvedEngine(
-            "opencode", "local", "ornith-1.5-q4", ENDPOINT))
+            "opencode", "local", "test-local-model", ENDPOINT))
         self.assertNotIn("local_small_endpoint", settings.to_json()["fleet"])
         self.assertEqual(settings.agent("claude").engine.model, "opus")
         self.assertEqual(dict(settings.agent("frontier").engine.models), {"claude": "opus", "codex": "gpt-5.6-terra"})
@@ -477,6 +478,11 @@ class FileTests(FileCase):
     def test_migration_without_an_install_endpoint_names_the_key(self):
         os.environ.pop("FLEET_OPENCODE_BASE_URL")
         with self.assertRaisesRegex(fleet_settings.SettingsError, "FLEET_OPENCODE_BASE_URL is not set"):
+            fleet_settings.migrate(copy_avatars=False)
+
+    def test_migration_without_an_install_model_names_the_key(self):
+        os.environ.pop("FLEET_OPENCODE_MODEL")
+        with self.assertRaisesRegex(fleet_settings.SettingsError, "FLEET_OPENCODE_MODEL is not set"):
             fleet_settings.migrate(copy_avatars=False)
 
     def test_migration_reads_model_env_and_defaults_without_messenger_json(self):
@@ -827,37 +833,12 @@ class UpgradeTests(FileCase):
                          fleet_settings.default_team(raw["agents"]))
         self.assertEqual(settings.fleet.local_endpoint, raw["fleet"]["local_endpoint"])  # not a pre-engine file
 
-    def test_a_local_agent_on_nemotron_moves_to_the_default_model_in_any_file(self):
-        raw = sample()  # a current file: a team and no small endpoint
-        raw["agents"][0]["engine"]["model"] = "nemotron-lightning:128k"
-        raw["agents"].append({"id": "anvil", "name": "Anvil", "handle": "anvil", "avatar": "",
-                              "engine": {"runtime": "opencode", "provider": "local", "model": "qwen3-coder:30b"},
-                              "modes": ["direct"], "archived": False})
-        self.assertTrue(fleet_settings.needs_upgrade(raw))
-        self.write_old(raw)
-        settings = fleet_settings.load()
-        self.assertEqual(settings.version, raw["version"] + 1)
-        self.assertEqual(settings.agent("local").engine.model, "ornith-1.5-q4")
-        self.assertEqual(settings.agent("anvil").engine.model, "qwen3-coder:30b")  # the owner's choice stays
-        self.assertEqual(settings.fleet.local_endpoint, raw["fleet"]["local_endpoint"])
-        self.assertFalse(fleet_settings.needs_upgrade(json.loads(self.path.read_text())))
-
     def test_the_old_endpoint_is_replaced_by_the_new_server(self):
         self.write_old()
         settings = fleet_settings.load()
         self.assertEqual(settings.fleet.local_endpoint, ENDPOINT)
         self.assertEqual(set(settings.to_json()["fleet"]), {"usage_threshold", "local_endpoint"})
         self.assertIsNone(settings.agent("pip"))  # the upgrade no longer adds the retired small agent
-
-    def test_old_default_models_move_to_ornith_and_custom_models_stay(self):
-        raw = old_settings()
-        raw["agents"].append({"id": "anvil", "name": "Anvil", "handle": "anvil", "avatar": "",
-                              "engine": {"runtime": "opencode", "provider": "local", "model": "qwen3-coder:30b"},
-                              "modes": ["direct"], "archived": False})
-        self.write_old(raw)
-        settings = fleet_settings.load()
-        self.assertEqual(settings.agent("local").engine.model, "ornith-1.5-q4")
-        self.assertEqual(settings.agent("anvil").engine.model, "qwen3-coder:30b")
         self.assertEqual(settings.agent("claude").engine.model, "opus")
 
     def test_the_live_file_from_before_the_retirement_loads_without_pip_or_its_endpoint(self):

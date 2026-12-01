@@ -41,19 +41,14 @@ BUILTIN_PROVIDERS = frozenset(PROVIDERS)
 MODEL_LIMIT = 200
 NAME_LIMIT = 40
 ENDPOINT_LIMIT = 500
-# Migration defaults. ChatGPT-plan accounts reject the older *-codex models (probe, 2026-09-23).
+# Migration defaults. ChatGPT-plan accounts reject the older *-codex models.
 CODEX_MODEL = "gpt-5.6-terra"
-DEFAULT_LOCAL_MODEL = "ornith-1.5-q4"  # the llama.cpp server on llmhost
 DEFAULT_CLAUDE_MODEL = "opus"  # an alias for the current Opus model
 # agy's base Gemini slug: agy picks its default thinking level (gemini-4-argon-high etc. pin one).
 DEFAULT_ANTIGRAVITY_MODEL = "gemini-4-argon"
-# The retired local-small tier (Nemotron on mlbox, ticket agent Pip). A settings
-# file that still names it is upgraded without it (upgrade()).
+# Retired local-small tier. A settings file that still names it is upgraded without it (upgrade()).
 RETIRED_PROVIDER = "local-small"
 RETIRED_FLEET_KEY = "local_small_endpoint"
-# The local default before the second local engine. It is gone from mlbox, so the
-# upgrade moves every local agent still on it to the default.
-OLD_LOCAL_MODEL = "nemotron-lightning:128k"
 # Today's personas, by contact id: (name, handle, bundled portrait in the UI build).
 PERSONAS = {"local": ("Forge", "forge", "forge.webp"), "claude": ("Clio", "clio", "clio.webp"),
             "codex": ("Vector", "vector", "vector.webp"), "frontier": ("Nova", "nova", "nova.webp")}
@@ -641,10 +636,19 @@ def last_good_path(path) -> Path:
 
 def default_models():
     """Today's models: the env values the runtimes read, else their defaults."""
-    return {"local": os.environ.get("FLEET_OPENCODE_MODEL") or DEFAULT_LOCAL_MODEL,
+    return {"local": os.environ.get("FLEET_OPENCODE_MODEL") or "",
             "claude": os.environ.get("FLEET_CLAUDE_MODEL") or DEFAULT_CLAUDE_MODEL,
             "codex": CODEX_MODEL,
             "antigravity": os.environ.get("FLEET_AGY_MODEL") or DEFAULT_ANTIGRAVITY_MODEL}
+
+
+def default_local_model():
+    """The install configuration's local model (FLEET_OPENCODE_MODEL); there is no built-in one."""
+    value = (os.environ.get("FLEET_OPENCODE_MODEL") or "").strip()
+    if not value:
+        raise SettingsError("FLEET_OPENCODE_MODEL is not set; set it in your install configuration "
+                            "(.env or controller/install.env.example) and restart", "agents.local.engine.model")
+    return value
 
 
 def ui_engine_options(settings: Settings | None = None):
@@ -809,6 +813,7 @@ def migrate(vapula_config=None, *, ui=None, avatars=None, copy_avatars=True) -> 
     else:
         workers = None
     models = default_models()
+    models["local"] = default_local_model()
     agents = []
     for contact in contacts:
         agent_id = contact.get("id")
@@ -844,50 +849,34 @@ def _retired_agent(agent):
             and agent["engine"].get("provider") == RETIRED_PROVIDER)
 
 
-def _old_model_agent(agent):
-    return (isinstance(agent, dict) and isinstance(agent.get("engine"), dict)
-            and agent["engine"].get("provider") == "local" and agent["engine"].get("model") == OLD_LOCAL_MODEL)
-
-
 def needs_upgrade(raw):
     """True for a settings document upgrade() changes.
 
     That is one from before the team, one that still names the retired
     local-small tier (fleet.local_small_endpoint or an agent on it), or one
-    with a local agent still on the removed Nemotron model, or one with the
-    legacy fleet worker limit.
+    with the legacy fleet worker limit.
     """
     if not (isinstance(raw, dict) and isinstance(raw.get("fleet"), dict)):
         return False
     agents = raw.get("agents")
     return ("team" not in raw or RETIRED_FLEET_KEY in raw["fleet"] or LEGACY_WORKER_LIMIT in raw["fleet"]
-            or isinstance(agents, list) and any(_retired_agent(a) or _old_model_agent(a) for a in agents))
+            or isinstance(agents, list) and any(_retired_agent(a) for a in agents))
 
 
 def upgrade(raw) -> dict:
     """A needs_upgrade() document brought up to date; *raw* itself is left as it was.
 
-    A document from before the second local engine (no small endpoint and no
-    team) had one endpoint, Headroom to Nemotron, which is gone: the local
-    endpoint becomes the default. A local agent still on Nemotron, in any
-    document, moves to the default local model, since Nemotron is no longer
-    served. Any other model is the owner's choice and stays.
-
     The retired local-small tier is dropped with a warning: its endpoint and
-    every agent on it (Pip), who also leaves the team. A document without a
-    team gets the default one. The version is unchanged: load() writes the
-    result as the next version. The legacy fleet worker limit fills missing
-    per-agent limits and is removed.
+    every agent on it, who also leaves the team. A document without a team gets
+    the default one. The version is unchanged: load() writes the result as the
+    next version. The legacy fleet worker limit fills missing per-agent limits
+    and is removed.
     """
     data = copy.deepcopy(raw)
     fleet = data["fleet"]
     agents = data.get("agents")
     if RETIRED_FLEET_KEY not in fleet and "team" not in data:
         fleet["local_endpoint"] = default_endpoint()
-    if isinstance(agents, list):
-        for agent in agents:
-            if _old_model_agent(agent):
-                agent["engine"]["model"] = default_models()["local"]
     if RETIRED_FLEET_KEY in fleet:
         del fleet[RETIRED_FLEET_KEY]
         print(f"fleet settings: dropped fleet.{RETIRED_FLEET_KEY}; the local-small tier is retired",

@@ -393,7 +393,10 @@ def local_endpoint(env=None, resolve=_resolve):
         paid = _addresses(front, resolve)
         if paid is None or (paid[1] == reached[1] and set(paid[0]) & set(reached[0])):
             return None
-    return url, env.get("FLEET_OPENCODE_MODEL") or fleet_settings.DEFAULT_LOCAL_MODEL
+    model = (env.get("FLEET_OPENCODE_MODEL") or "").strip()
+    if not model:
+        return None
+    return url, model
 
 
 # --- Beads -------------------------------------------------------------------

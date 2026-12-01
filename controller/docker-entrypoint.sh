@@ -97,7 +97,7 @@ if [ "${VAPULA_FORGE:-}" != "github" ]; then
   export GITEA_URL="${GITEA_URL:-http://gitea:3000}"
 fi
 export FLEET_OPENCODE_BASE_URL="${FLEET_OPENCODE_BASE_URL:-http://host.docker.internal:11434/v1}"
-export FLEET_OPENCODE_MODEL="${FLEET_OPENCODE_MODEL:-qwen3-coder:30b}"
+export FLEET_OPENCODE_MODEL="${FLEET_OPENCODE_MODEL:-}"
 export FLEET_TEAM_MCP_HOST="${FLEET_TEAM_MCP_HOST:-0.0.0.0}"
 export VAPULA_HOST="${VAPULA_HOST:-0.0.0.0}"
 export VAPULA_PORT="${VAPULA_PORT:-8800}"
