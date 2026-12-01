@@ -43,7 +43,7 @@ def headless_permission() -> dict:
 
 
 # The fleet's self-hosted web search: SearXNG behind an HTTP MCP server on
-# devhost (search/compose.yml). deploy.sh writes the URL to search.env once the
+# the controller host (search/compose.yml). deploy.sh writes the URL to search.env once the
 # service answers; unset, workers get no search entry at all.
 SEARCH_MCP_ENV = "FLEET_SEARXNG_MCP_URL"
 SEARCH_MCP_NAME = "searxng"  # OpenCode names its tools searxng_<tool>

@@ -13,7 +13,7 @@
    "agent": "general",
    "model": {
     "providerID": "fleet",
-    "modelID": "nemotron-lightning:128k"
+    "modelID": "test-small-model"
    }
   },
   "parts": [
@@ -36,7 +36,7 @@
     "completed": 1791149344763
    },
    "parentID": "msg_108d1ffd5001Cuh11U6L2CLv1e",
-   "modelID": "nemotron-lightning:128k",
+   "modelID": "test-small-model",
    "providerID": "fleet",
    "mode": "general",
    "agent": "general",
@@ -130,7 +130,7 @@
     "completed": 1791149345989
    },
    "parentID": "msg_108d1ffd5001Cuh11U6L2CLv1e",
-   "modelID": "nemotron-lightning:128k",
+   "modelID": "test-small-model",
    "providerID": "fleet",
    "mode": "general",
    "agent": "general",
@@ -225,7 +225,7 @@
     "completed": 1791149347923
    },
    "parentID": "msg_108d1ffd5001Cuh11U6L2CLv1e",
-   "modelID": "nemotron-lightning:128k",
+   "modelID": "test-small-model",
    "providerID": "fleet",
    "mode": "general",
    "agent": "general",
@@ -321,7 +321,7 @@
     "completed": 1791149349356
    },
    "parentID": "msg_108d1ffd5001Cuh11U6L2CLv1e",
-   "modelID": "nemotron-lightning:128k",
+   "modelID": "test-small-model",
    "providerID": "fleet",
    "mode": "general",
    "agent": "general",

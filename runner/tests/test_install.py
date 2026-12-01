@@ -181,7 +181,7 @@ def test_no_secret_is_printed_or_passed_to_a_program(host):
 
 
 def test_secrets_come_from_standard_input_as_the_controller_prints_them(host):
-    printed = ("updated compute runner mediahost in /x/config.json; restart vapula.service to apply\n"
+    printed = ("updated compute runner hostb in /x/config.json; restart vapula.service to apply\n"
                "ticket secret (shown once; the runner on that host checks tickets with it):\n" + SECRET + "\n"
                "runner token (shown once; for the runner on that host only):\n" + TOKEN + "\n")
     done = host.install("--secrets-stdin", stdin=printed, secrets=False)
@@ -223,10 +223,10 @@ def test_secrets_are_required_and_complete(host):
 
 def test_set_takes_a_list_so_the_lock_files_of_other_work_can_be_named(host):
     """vap-oq6f.54: busy_locks needs no flag of its own."""
-    done = host.install("--set", 'busy_locks=["/home/bench/sundering-eval/lock", "/run/lock/other"]')
+    done = host.install("--set", 'busy_locks=["/home/bench/example-eval/lock", "/run/lock/other"]')
     assert done.returncode == 0, said(done)
-    assert json.loads(host.config.read_text())["busy_locks"] == ["/home/bench/sundering-eval/lock", "/run/lock/other"]
-    done = host.install("--set", "busy_locks=~/sundering-eval/lock")
+    assert json.loads(host.config.read_text())["busy_locks"] == ["/home/bench/example-eval/lock", "/run/lock/other"]
+    done = host.install("--set", "busy_locks=~/example-eval/lock")
     assert done.returncode == 2 and "busy_locks" in done.stderr
 
 
@@ -247,7 +247,7 @@ def test_missing_host_or_image_is_said(host):
     assert done.returncode == 2 and "--host" in done.stderr
     done = host.run("install", "--python", sys.executable, "--host", "127.0.0.1", "--secrets-file", str(host.secrets))
     assert done.returncode == 2 and "--image" in done.stderr
-    done = host.run("install", "--python", sys.executable, "--host", "mlbox", "--image", "x", "--secrets-file", str(host.secrets))
+    done = host.run("install", "--python", sys.executable, "--host", "hosta", "--image", "x", "--secrets-file", str(host.secrets))
     assert done.returncode == 2 and "IP address" in done.stderr
 
 
@@ -536,7 +536,7 @@ def test_root_install_refuses_what_it_cannot_read(host, arguments):
 
 
 def test_fence_apply_runs_with_no_home_as_a_system_unit_starts_it(host, tmp_path):
-    # Found on the first real install (mediahost, 2026-11-15): systemd starts a system unit with no
+    # Found on the first real install (hostb, 2026-11-15): systemd starts a system unit with no
     # HOME, the script named its paths from $HOME under `set -u`, and the fence never came up.
     conf = tmp_path / "fence.conf"
     conf.write_text("user=nobody\nport=8787\nfence=1\n")

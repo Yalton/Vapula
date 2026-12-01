@@ -1,8 +1,8 @@
 """The owner's switch for a pool host: python3 -m vapula.compute_admin list | disable HOST | enable HOST
 
     python3 -m vapula.compute_admin list
-    python3 -m vapula.compute_admin disable mlbox --reason "benchmarks until Friday"
-    python3 -m vapula.compute_admin enable mlbox
+    python3 -m vapula.compute_admin disable pool-host-1 --reason "benchmarks until Friday"
+    python3 -m vapula.compute_admin enable pool-host-1
 
 Compute offload (docs/compute-offload.md) is experimental. A disabled host is given no run, pinned
 or not, until it is enabled again; runs already on it finish, and its runner goes on heartbeating

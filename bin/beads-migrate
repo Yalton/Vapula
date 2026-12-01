@@ -9,7 +9,7 @@ that holds one. A --local that is itself on the server is refused.
     beads-migrate --compare vap --local .beads.embedded-20261006 --dry-run
     beads-migrate --compare vap --local . --select vap-1,some-key
     beads-migrate --compare vap --local . # interactive
-    beads-migrate --compare Ancilla-Suite --local . --dry-run # database Ancilla_Suite
+    beads-migrate --compare Example-App --local . --dry-run # database Example_App
 
 PREFIX is the issue prefix; the server database defaults to it with hyphens
 turned into underscores, as beads-enroll does. --database names it outright.
@@ -101,7 +101,7 @@ def _server_stub_module():
 
 
 def default_database(prefix):
-    """The server database beads-enroll picks for *prefix*: Ancilla-Suite -> Ancilla_Suite."""
+    """The server database beads-enroll picks for *prefix*: Example-App -> Example_App."""
     return prefix.replace("-", "_")
 
 

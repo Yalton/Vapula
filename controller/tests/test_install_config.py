@@ -68,7 +68,7 @@ class ResolveTests(unittest.TestCase):
         merged = resolve()
         self.assertEqual(merged["FLEET_DOCKER_HOST_IP"], "172.17.0.1")
         self.assertEqual(merged["VAPULA_EXPOSURE"], "local")
-        for key in ("FLEET_SKILLS_REPO", "FLEET_SEARXNG_URL", "FLEET_BEELZE_TUNNEL_HOST", "FLEET_BROKER_UPSTREAM",
+        for key in ("FLEET_SKILLS_REPO", "FLEET_SEARXNG_URL", "FLEET_MCP_TUNNEL_HOST", "FLEET_BROKER_UPSTREAM",
                     "VAPULA_PUBLIC_ORIGIN"):
             self.assertEqual(merged[key], "", key)
 
@@ -142,7 +142,7 @@ class ResolveTests(unittest.TestCase):
     def test_required_keys_cannot_be_emptied_but_optional_features_can(self):
         with self.assertRaisesRegex(ic.InstallConfigError, "GITEA_URL is empty; every install must set it"):
             resolve({"GITEA_URL": ""})
-        merged = resolve({"FLEET_SEARXNG_URL": "", "FLEET_SKILLS_REPO": "", "FLEET_BEELZE_TUNNEL_HOST": ""})
+        merged = resolve({"FLEET_SEARXNG_URL": "", "FLEET_SKILLS_REPO": "", "FLEET_MCP_TUNNEL_HOST": ""})
         self.assertEqual(merged["FLEET_SEARXNG_URL"], "")
 
     def test_no_shared_beads_server_leaves_both_beads_keys_empty(self):
@@ -230,7 +230,7 @@ class RenderTests(unittest.TestCase):
         units = SRC / "systemd"
         for unit in ("vapula.service", "fleet-broker.service", "fleet-catalog.service",
                      "agent-fleet-scan.service", "agent-fleet-watchdog.service", "beads-dolt.service",
-                     "agent-fleet-beelze-tunnel.service"):
+                     "agent-fleet-mcp-tunnel.service"):
             for line in (units / unit).read_text().splitlines():
                 if line.startswith("Environment="):
                     key, _, value = line[len("Environment="):].partition("=")

@@ -34,7 +34,7 @@ from fleet.opencode_attribution import created_epoch_ms
 from fleet.opencode_harness import child_part_activity, error_message, part_activity, task_child_session
 from fleet.opencode_identifier import OpenCodeIdentifier
 
-MODEL = os.environ.get("FLEET_OPENCODE_MODEL", fleet_settings.DEFAULT_LOCAL_MODEL)
+MODEL = os.environ.get("FLEET_OPENCODE_MODEL", "")
 # The install configuration sets it; with neither it nor an agent endpoint, a local job fails clearly.
 BASE_URL = os.environ.get("FLEET_OPENCODE_BASE_URL", "")
 # The 2026-10-03 spike finished a real multi-file issue in about five minutes.

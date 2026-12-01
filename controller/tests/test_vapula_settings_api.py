@@ -44,11 +44,11 @@ class SettingsApiCase(unittest.TestCase):
         self.addCleanup(no_broker.stop)
         write_settings(self.path)
         self.fetches = []
-        self.listing = ["qwen3-coder:30b", "nemotron-lightning:128k"]
+        self.listing = ["test-coder-model:30b", "test-small-model"]
         self.store = Store(root / "m.db")
         self.wake = threading.Event()
         self.token = "vap_" + "b" * 60  # a real job-API token
-        clients = (ApiClient("ancilla", hashlib.sha256(self.token.encode()).hexdigest(), ("codex",), ("o/*",)),)
+        clients = (ApiClient("cibot", hashlib.sha256(self.token.encode()).hexdigest(), ("codex",), ("o/*",)),)
         cfg = config.Config((), ("o/r",), config.hash_password("pw"), api_clients=clients)
         self.app = server.App(agents.LiveConfig(cfg, self.path), self.store, MagicMock(), wake=self.wake,
                               ui_dir=None, settings_path=self.path,
@@ -333,16 +333,16 @@ class ReadAndSaveTests(SettingsApiCase):
         """The page has no editor for them; it sends the fleet object back whole."""
         raw = sample()
         raw["fleet"]["trusted_labelers"] = ["purple-bot"]
-        raw["fleet"]["repo_trusted_labelers"] = {"yalt/Vapula": ["ancilla"]}
+        raw["fleet"]["repo_trusted_labelers"] = {"acme/Vapula": ["cibot"]}
         write_settings(self.path, raw)
         document, _ = self.read()
-        self.assertEqual(document["fleet"]["repo_trusted_labelers"], {"yalt/Vapula": ["ancilla"]})
+        self.assertEqual(document["fleet"]["repo_trusted_labelers"], {"acme/Vapula": ["cibot"]})
         document["fleet"]["usage_threshold"] = 80
         status, body = self.put(document)
         self.assertEqual(status, 200)
         saved = json.loads(self.path.read_text())["fleet"]
         self.assertEqual((saved["usage_threshold"], saved["trusted_labelers"], saved["repo_trusted_labelers"]),
-                         (80, ["purple-bot"], {"yalt/Vapula": ["ancilla"]}))
+                         (80, ["purple-bot"], {"acme/Vapula": ["cibot"]}))
 
     def test_a_model_the_broker_would_refuse_saves_with_a_warning(self):
         raw = self.settings()
@@ -401,7 +401,7 @@ class ReadAndSaveTests(SettingsApiCase):
     def test_a_new_agent_gets_an_id_from_its_handle_and_no_avatar(self):
         raw = self.settings()
         raw["agents"].append({"name": "Anvil", "handle": "anvil", "avatar": "local-3f9a1c0b2d4e.webp",
-                              "engine": {"runtime": "opencode", "provider": "local", "model": "qwen3-coder:30b"},
+                              "engine": {"runtime": "opencode", "provider": "local", "model": "test-coder-model:30b"},
                               "modes": ["direct"], "archived": False})
         status, body = self.put(raw)
         saved = body["settings"]
@@ -459,7 +459,7 @@ class ReadAndSaveTests(SettingsApiCase):
 class UpgradeThroughTheApiTests(SettingsApiCase):
     def test_a_tab_opened_before_the_upgrade_gets_a_conflict(self):
         old = sample()
-        old["fleet"]["local_small_endpoint"] = "http://mlbox:8787/v1"  # as before the retirement
+        old["fleet"]["local_small_endpoint"] = "http://hosta:8787/v1"  # as before the retirement
         self.path.write_text(json.dumps(old))
         fleet_settings._cache.pop(self.path, None)
         with patch("sys.stderr"):  # load() announces the upgrade
@@ -471,7 +471,7 @@ class UpgradeThroughTheApiTests(SettingsApiCase):
 
     def test_a_stale_page_saving_the_small_endpoint_is_told_which_field(self):
         current = json.loads(self.path.read_text())
-        stale = dict(current, fleet=dict(current["fleet"], local_small_endpoint="http://mlbox:8787/v1"))
+        stale = dict(current, fleet=dict(current["fleet"], local_small_endpoint="http://hosta:8787/v1"))
         status, body = self.put(stale, current["version"])
         self.assertEqual(status, 400)
         self.assertEqual(body["field"], "fleet")
@@ -512,7 +512,7 @@ class DeleteTests(SettingsApiCase):
     def test_an_agent_an_api_client_uses_is_kept(self):
         status, body = self.call("DELETE", "/api/agents/codex")
         self.assertEqual(status, 409)
-        self.assertIn("ancilla", body["error"])
+        self.assertIn("cibot", body["error"])
 
     def test_the_last_direct_agent_cannot_be_deleted(self):
         raw = self.settings()
@@ -624,9 +624,9 @@ class ModelsAndContactsTests(SettingsApiCase):
         doc = current["settings"]
         doc["fleet"]["cli_providers"] = [{
             "id": "qwen", "label": "Qwen CLI", "command": "qwen -p {prompt} --model {model}",
-            "models_command": "qwen models", "default_model": "qwen3-coder-plus",
+            "models_command": "qwen models", "default_model": "test-coder-plus",
         }]
-        doc["agents"][3]["engine"]["models"]["qwen"] = "qwen3-coder-plus"
+        doc["agents"][3]["engine"]["models"]["qwen"] = "test-coder-plus"
         status, saved = self.call("PUT", "/api/settings", {"settings": doc, "version": current["version"]})
         self.assertEqual(status, 200, saved)
 
@@ -634,12 +634,12 @@ class ModelsAndContactsTests(SettingsApiCase):
         options = refreshed["engine_options"]
         self.assertIn("cli/qwen", [e["value"] for e in options["engines"]])
         self.assertIn("qwen", [p["id"] for p in options["frontier_providers"]])
-        self.assertEqual(options["default_models"]["qwen"], "qwen3-coder-plus")
+        self.assertEqual(options["default_models"]["qwen"], "test-coder-plus")
 
         with patch.object(models, "fetch_cli_models",
-                          return_value=[{"id": "qwen3-coder-plus", "name": "Qwen 3 Coder Plus"}]):
+                          return_value=[{"id": "test-coder-plus", "name": "Qwen 3 Coder Plus"}]):
             status, body = self.call("GET", "/api/models?provider=qwen")
-        self.assertEqual((status, body), (200, {"models": [{"id": "qwen3-coder-plus", "name": "Qwen 3 Coder Plus"}], "error": ""}))
+        self.assertEqual((status, body), (200, {"models": [{"id": "test-coder-plus", "name": "Qwen 3 Coder Plus"}], "error": ""}))
 
     def test_contact_labels_use_cached_display_names_and_never_wait_for_the_network(self):
         calls = []
@@ -692,7 +692,7 @@ class ModelsAndContactsTests(SettingsApiCase):
     def test_contacts_carry_handle_avatar_url_and_engine(self):
         forge = self.call("GET", "/api/contacts")[1][0]
         self.assertEqual((forge["handle"], forge["avatar"], forge["engine"]),
-                         ("forge", "/avatars/local-3f9a1c0b2d4e.webp", "OpenCode · local · ornith-1.5-q4"))
+                         ("forge", "/avatars/local-3f9a1c0b2d4e.webp", "OpenCode · local · test-local-model"))
         clio = self.call("GET", "/api/contacts")[1][1]
         self.assertEqual(clio["avatar"], "")
 
@@ -797,7 +797,7 @@ class ModelListTests(unittest.TestCase):
         self.assertEqual(request.get_header("Authorization"), "Bearer headroom-local")
         self.assertEqual(urlopen.call_args.kwargs["timeout"], 5)
         with patch("urllib.request.urlopen", return_value=response) as urlopen:
-            models.fetch_models("http://mlbox:11434/v1")
+            models.fetch_models("http://hosta:11434/v1")
         self.assertIsNone(urlopen.call_args.args[0].get_header("Authorization"))
 
 

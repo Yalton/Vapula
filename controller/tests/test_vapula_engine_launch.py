@@ -26,7 +26,7 @@ CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",), max_co
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
             "broker_budget": 10, "broker_deadline_seconds": 60}
 
-LOCAL_ENGINE = ResolvedEngine("opencode", "local", "qwen3-coder:30b", "http://mlbox:11434/v1")
+LOCAL_ENGINE = ResolvedEngine("opencode", "local", "test-coder-model:30b", "http://hosta:11434/v1")
 CLAUDE_ENGINE = ResolvedEngine("claude-code", "claude", "sonnet")
 
 
@@ -74,7 +74,7 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(thread["state"], "running")
         self.assertEqual((attempt["container"], attempt["conversation"], attempt["starting_sha"]),
                          ("fleet-direct-0123456789abcdef", "conv", "sha0"))
-        self.assertEqual((attempt["agent"], attempt["model"]), ("local", "ornith-1.5-q4"))
+        self.assertEqual((attempt["agent"], attempt["model"]), ("local", "test-local-model"))
 
     def test_local_thread_waits_without_an_attempt_then_launches_when_a_slot_frees(self):
         slots = [{"is_processing": True}]
@@ -769,7 +769,7 @@ class SettingsEngineTests(unittest.TestCase):
     def test_a_local_launch_runs_and_records_the_agents_model(self):
         tid, start = self.step(self.engine(SETTINGS_CFG), "local", "local")
         self.assertEqual(start.call_args.kwargs["engine"], LOCAL_ENGINE)
-        self.assertEqual(self.store.current_attempt(tid)["model"], "qwen3-coder:30b")
+        self.assertEqual(self.store.current_attempt(tid)["model"], "test-coder-model:30b")
 
     def test_without_an_agent_engine_nothing_runs_on_a_default_model(self):
         tid, start = self.step(self.engine(Config(CFG.contacts, CFG.repos, CFG.password_scrypt)), "local", "local")
@@ -791,9 +791,9 @@ class SettingsEngineTests(unittest.TestCase):
         runtime.launch.return_value = RuntimeWorker(self.NAME, "http://e", "k", "ses_1")
         tid, _ = self.step(self.engine(SETTINGS_CFG, runtime), "local", "local")
         self.assertEqual(runtime.launch.call_args.kwargs,
-                         {"model": "qwen3-coder:30b", "base_url": "http://mlbox:11434/v1",
+                         {"model": "test-coder-model:30b", "base_url": "http://hosta:11434/v1",
                           "agent_id": "local"})
-        self.assertEqual(runtime.start_turn.call_args.args[0]["model"], "qwen3-coder:30b")
+        self.assertEqual(runtime.start_turn.call_args.args[0]["model"], "test-coder-model:30b")
 
     def test_every_direct_contact_plans_into_beads(self):
         eng = engine.Engine(self.store, SETTINGS_CFG, self.git, self.cap, workspace_root=self.root, token="T",

@@ -234,9 +234,9 @@ class EnrollTests(unittest.TestCase):
         self.assertEqual(self.kept(), [])
 
     def test_a_repaired_database_gets_the_repository_prefix_not_its_database_name(self):
-        result = self.enroll("Ancilla-Suite", FAKE_PROBE="exists", FAKE_PREFIX="")
+        result = self.enroll("Example-Suite", FAKE_PROBE="exists", FAKE_PREFIX="")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(Path(f"{self.log}.prefix").read_text(), "Ancilla-Suite\n")
+        self.assertEqual(Path(f"{self.log}.prefix").read_text(), "Example-Suite\n")
 
     def test_an_attached_clone_is_hidden_from_git_and_has_a_role(self):
         subprocess.run(["git", "init", "-q", str(self.clone)], check=True)
@@ -286,22 +286,22 @@ class EnrollTests(unittest.TestCase):
         return next(c for c in self.log.read_text().splitlines() if c.startswith("init "))
 
     def test_a_hyphenated_prefix_keeps_its_ids_in_an_underscored_database(self):
-        result = self.enroll("Ancilla-Suite")
+        result = self.enroll("Example-Suite")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("--prefix Ancilla-Suite --database Ancilla_Suite", self.init_call())
-        self.assertIn("enrolled: Ancilla-Suite (database Ancilla_Suite)", result.stdout)
+        self.assertIn("--prefix Example-Suite --database Example_Suite", self.init_call())
+        self.assertIn("enrolled: Example-Suite (database Example_Suite)", result.stdout)
         # The default database needs no --database for beads-migrate.
-        self.assertIn(f"beads-migrate --compare Ancilla-Suite --local {self.kept()[0]} --dry-run",
+        self.assertIn(f"beads-migrate --compare Example-Suite --local {self.kept()[0]} --dry-run",
                       result.stdout)
         self.assertNotIn("note:", result.stdout)
 
     def test_a_hyphenated_prefix_attaches_to_its_existing_database(self):
-        result = self.enroll("Ancilla-Suite", FAKE_PROBE="exists")
+        result = self.enroll("Example-Suite", FAKE_PROBE="exists")
         self.assertEqual(result.returncode, 0, result.stderr)
         beads_dir = self.clone / ".beads"
         self.assertEqual(json.loads((beads_dir / "metadata.json").read_text())["dolt_database"],
-                         "Ancilla_Suite")
-        self.assertIn("issue-prefix: Ancilla-Suite", (beads_dir / "config.yaml").read_text().splitlines())
+                         "Example_Suite")
+        self.assertIn("issue-prefix: Example-Suite", (beads_dir / "config.yaml").read_text().splitlines())
         self.assertFalse([c for c in self.log.read_text().splitlines() if c.startswith("init")])
 
     def test_a_capitalised_prefix_is_its_own_database(self):
@@ -316,10 +316,10 @@ class EnrollTests(unittest.TestCase):
                 shutil.rmtree(self.clone)
                 (self.clone / ".beads" / "embeddeddolt").mkdir(parents=True)
                 self.log.unlink(missing_ok=True)
-                result = self.enroll("Ancilla-Suite", *args)
+                result = self.enroll("Example-Suite", *args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("--prefix Ancilla-Suite --database Other_db", self.init_call())
-                self.assertIn("beads-migrate --compare Ancilla-Suite --database Other_db --local",
+                self.assertIn("--prefix Example-Suite --database Other_db", self.init_call())
+                self.assertIn("beads-migrate --compare Example-Suite --database Other_db --local",
                               result.stdout)
 
     def test_an_embedded_database_name_is_reported_not_reused_unasked(self):
@@ -332,27 +332,27 @@ class EnrollTests(unittest.TestCase):
 
     def test_an_embedded_database_name_can_be_reused(self):
         (self.clone / ".beads" / "metadata.json").write_text(json.dumps(
-            {"dolt_mode": "embedded", "dolt_database": "Ancilla_Suite"}))
-        result = self.enroll("Ancilla-Suite")
+            {"dolt_mode": "embedded", "dolt_database": "Example_Suite"}))
+        result = self.enroll("Example-Suite")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("--prefix Ancilla-Suite --database Ancilla_Suite", self.init_call())
+        self.assertIn("--prefix Example-Suite --database Example_Suite", self.init_call())
         self.assertNotIn("note:", result.stdout)
 
     def test_rerun_of_a_hyphenated_prefix_is_idempotent(self):
-        for database, args in (("Ancilla_Suite", ()), ("Other_db", ()), ("Other_db", ("--database", "Other_db"))):
+        for database, args in (("Example_Suite", ()), ("Other_db", ()), ("Other_db", ("--database", "Other_db"))):
             with self.subTest(database=database, args=args):
                 (self.clone / ".beads" / "metadata.json").write_text(json.dumps(
                     {"dolt_mode": "server", "dolt_server_host": "127.0.0.1", "dolt_database": database}))
                 (self.clone / ".beads" / "dolt-server.port").write_text(f"{self.port}\n")
-                result = self.enroll("Ancilla-Suite", *args)
+                result = self.enroll("Example-Suite", *args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(f"already enrolled: Ancilla-Suite (database {database})", result.stdout)
+                self.assertIn(f"already enrolled: Example-Suite (database {database})", result.stdout)
                 self.assertEqual(self.kept(), [])
                 self.assertFalse(self.log.exists())
 
     def test_enroll_refuses_bad_prefixes_and_database_names(self):
         for args in (["Bad Prefix"], ["-x"], ["9lives"], ["trailing-"], [], ["a", "b"],
-                     ["Ancilla-Suite", "--database", "Bad-Name"], ["vap", "--database"],
+                     ["Example-Suite", "--database", "Bad-Name"], ["vap", "--database"],
                      ["vap", "--database="]):
             with self.subTest(args=args):
                 result = subprocess.run([str(BIN / "beads-enroll"), *args], cwd=self.clone,
@@ -966,7 +966,7 @@ class MigrateDatabaseNameTests(unittest.TestCase):
         self.migrate.HOST, self.migrate.PORT = "h.example", "4321"
 
     def test_default_database_turns_hyphens_into_underscores(self):
-        self.assertEqual(self.migrate.default_database("Ancilla-Suite"), "Ancilla_Suite")
+        self.assertEqual(self.migrate.default_database("Example-Suite"), "Example_Suite")
         self.assertEqual(self.migrate.default_database("AlephNought"), "AlephNought")
         self.assertEqual(self.migrate.default_database("vap"), "vap")
 
@@ -978,18 +978,18 @@ class MigrateDatabaseNameTests(unittest.TestCase):
             raise SystemExit(0)
 
         self.migrate.server_stub = fake_stub
-        for argv, expected in ((["--compare", "Ancilla-Suite"], ("Ancilla_Suite", "Ancilla-Suite")),
-                               (["--compare", "Ancilla-Suite", "--database", "Other_db"],
-                                ("Other_db", "Ancilla-Suite"))):
+        for argv, expected in ((["--compare", "Example-Suite"], ("Example_Suite", "Example-Suite")),
+                               (["--compare", "Example-Suite", "--database", "Other_db"],
+                                ("Other_db", "Example-Suite"))):
             with self.assertRaises(SystemExit):
                 self.migrate.main([*argv, "--dry-run"])
             self.assertEqual(seen.pop(), expected)
 
     def test_server_stub_keeps_the_issue_prefix_apart_from_the_database(self):
-        stub = self.migrate.server_stub("Ancilla_Suite", Path(self.temp.name, "stub"), prefix="Ancilla-Suite")
+        stub = self.migrate.server_stub("Example_Suite", Path(self.temp.name, "stub"), prefix="Example-Suite")
         meta = json.loads((stub / ".beads" / "metadata.json").read_text())
-        self.assertEqual(meta["dolt_database"], "Ancilla_Suite")
-        self.assertIn("issue-prefix: Ancilla-Suite", (stub / ".beads" / "config.yaml").read_text().splitlines())
+        self.assertEqual(meta["dolt_database"], "Example_Suite")
+        self.assertIn("issue-prefix: Example-Suite", (stub / ".beads" / "config.yaml").read_text().splitlines())
 
 
 DOLT = shutil.which("dolt")
@@ -1147,7 +1147,7 @@ class RealSharedDatabaseTests(unittest.TestCase):
     def test_enroll_finishes_a_database_whose_init_never_stored_its_prefix(self):
         first = self.clone("first")
         self.enroll(first)
-        # What a cut-off `bd init` left behind on devhost (vap-prjq).
+        # What a cut-off `bd init` left behind on ctrlhost (vap-prjq).
         subprocess.run(
             [DOLT, "--host", "127.0.0.1", "--port", str(self.port), "--no-tls", "-u", "root", "-p", "",
              "--use-db", "vap", "sql", "-q", "DELETE FROM config WHERE `key` = 'issue_prefix'"],
@@ -1170,7 +1170,7 @@ class RealSharedDatabaseTests(unittest.TestCase):
         return json.loads((clone / ".beads" / "metadata.json").read_text()).get("project_id")
 
     def test_enroll_gives_a_database_cut_off_before_its_identity_a_project_id(self):
-        # What a cut-off init left on devhost (vap-prjq): neither issue_prefix
+        # What a cut-off init left on ctrlhost (vap-prjq): neither issue_prefix
         # nor _project_id, and no clone holding either.
         first = self.clone("first")
         self.enroll(first)
@@ -1233,7 +1233,7 @@ def lan_address():
 @unittest.skipUnless(DOLT and REAL_BD and shutil.which("git") and lan_address(),
                      "dolt, bd, git and a LAN address required")
 class RealEnrollTests(unittest.TestCase):
-    """Enroll as a password user at a LAN address, as on devhost. bd only
+    """Enroll as a password user at a LAN address, as on ctrlhost. bd only
     rewrites a loopback clone's port file itself, so the deprecation warning
     needs a real address to show."""
 

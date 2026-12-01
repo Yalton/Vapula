@@ -30,13 +30,13 @@ class ExternalCoordRepoTests(unittest.TestCase):
             config.CoordinationPrincipal(
                 id="claude-local",
                 token_sha256=hashlib.sha256(self.any_token.encode()).hexdigest(),
-                repos=("yalt/*",),
+                repos=("acme/*",),
                 scopes=("register", "discover", "message", "message:any-repo"),
             ),
             config.CoordinationPrincipal(
                 id="scoped-agent",
                 token_sha256=hashlib.sha256(self.scoped_token.encode()).hexdigest(),
-                repos=("yalt/*", "github.com/octocat/*"),
+                repos=("acme/*", "github.com/octocat/*"),
                 scopes=("register", "discover", "message"),
             ),
         )
@@ -46,8 +46,8 @@ class ExternalCoordRepoTests(unittest.TestCase):
 
         def fake_resolve(repo):
             self.resolver_calls.append(repo)
-            if repo == "yalt/allowed":
-                return "yalt/allowed"
+            if repo == "acme/allowed":
+                return "acme/allowed"
             raise GiteaError(404, "not found")
 
         self.app = server.App(cfg, self.store, engine=None, wake=threading.Event(), ui_dir=None,
@@ -67,11 +67,11 @@ class ExternalCoordRepoTests(unittest.TestCase):
         return status, json.loads(payload)
 
     def test_any_repo_principal_registers_external_git_providers_without_forgejo(self):
-        status, data = self._register(self.any_token, "Git-SSH.Misato.Dev/tony/sundering")
+        status, data = self._register(self.any_token, "Git-SSH.Misato.Dev/tony/exampleapp")
         self.assertEqual(status, 201, data)
         self.assertEqual(self.resolver_calls, [])
         row = self.store.coordination_session_by_id(data["sessionId"])
-        self.assertEqual(row["repo"], "git-ssh.misato.dev/tony/sundering")
+        self.assertEqual(row["repo"], "git-ssh.misato.dev/tony/exampleapp")
 
         status2, data2 = self._register(self.any_token, "github.com/octocat/hello-world")
         self.assertEqual(status2, 201, data2)
@@ -86,11 +86,11 @@ class ExternalCoordRepoTests(unittest.TestCase):
         self.assertEqual(status_deny, 403, data_deny)
 
     def test_forgejo_owner_name_still_uses_resolver_and_auth(self):
-        status_ok, _ = self._register(self.any_token, "yalt/allowed")
+        status_ok, _ = self._register(self.any_token, "acme/allowed")
         self.assertEqual(status_ok, 201)
-        self.assertEqual(self.resolver_calls, ["yalt/allowed"])
+        self.assertEqual(self.resolver_calls, ["acme/allowed"])
 
-        status_404, _ = self._register(self.any_token, "yalt/missing")
+        status_404, _ = self._register(self.any_token, "acme/missing")
         self.assertEqual(status_404, 404)
 
 

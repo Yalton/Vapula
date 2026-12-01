@@ -10,7 +10,7 @@ check for <pattern>", with the quoted comments and their pull requests. It
 never edits code.
 
 Grouping prefers the local model (FLEET_OPENCODE_BASE_URL, the llama.cpp
-server on llmhost; free). Every model slot busy, or too little scan time
+server; free). Every model slot busy, or too little scan time
 left, defers the repository to a later scan. A deterministic two-word phrase
 heuristic groups instead when no local endpoint is configured or the model
 fails or answers nonsense. Only a loopback or private endpoint that is not
@@ -393,7 +393,10 @@ def local_endpoint(env=None, resolve=_resolve):
         paid = _addresses(front, resolve)
         if paid is None or (paid[1] == reached[1] and set(paid[0]) & set(reached[0])):
             return None
-    return url, env.get("FLEET_OPENCODE_MODEL") or fleet_settings.DEFAULT_LOCAL_MODEL
+    model = (env.get("FLEET_OPENCODE_MODEL") or "").strip()
+    if not model:
+        return None
+    return url, model
 
 
 # --- Beads -------------------------------------------------------------------

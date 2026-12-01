@@ -174,21 +174,21 @@ class LaunchTests(unittest.TestCase):
 
     def test_an_engine_passes_its_model_and_local_endpoint(self):
         worker = isolation.Worker("fleet-direct-0123456789abcdef", "http://e", "k", "c", isolation.OPENCODE)
-        engine = ResolvedEngine("opencode", "local", "qwen3-coder:30b", "http://mlbox:11434/v1")
+        engine = ResolvedEngine("opencode", "local", "test-coder-model:30b", "http://hosta:11434/v1")
         with patch("fleet.opencode_worker.start", return_value=worker) as start:
             launch.start("/w", "p", "local", settings={}, name=worker.container, engine=engine)
-        start.assert_called_once_with("/w", "p", name=worker.container, model="qwen3-coder:30b",
-                                      base_url="http://mlbox:11434/v1")
+        start.assert_called_once_with("/w", "p", name=worker.container, model="test-coder-model:30b",
+                                      base_url="http://hosta:11434/v1")
 
     def test_the_retired_small_tier_launches_on_the_local_engine_without_a_grant(self):
         worker = isolation.Worker("fleet-worker-0123456789abcdef", "http://e", "k", "c", isolation.OPENCODE)
-        engine = ResolvedEngine("opencode", "local", "qwen3.6-35b-a3b", "http://192.168.1.174:8080/v1")
+        engine = ResolvedEngine("opencode", "local", "test-alt-model", "http://192.168.1.174:8080/v1")
         with patch("fleet.broker_client.register") as register, \
              patch("fleet.opencode_worker.start", return_value=worker) as start:
             self.assertEqual(launch.start("/w", "p", "local-small", settings={}, name=worker.container,
                                           engine=engine), (worker, ""))
         register.assert_not_called()
-        start.assert_called_once_with("/w", "p", name=worker.container, model="qwen3.6-35b-a3b",
+        start.assert_called_once_with("/w", "p", name=worker.container, model="test-alt-model",
                                       base_url="http://192.168.1.174:8080/v1")
 
     def test_a_local_launch_refuses_a_frontier_engine(self):

@@ -29,7 +29,7 @@ RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # Filesystem sandbox. In a user unit these run in a user namespace (verified
-# on devhost 2026-10-04). The broker writes only FLEET_BROKER_HOME: admin.sock,
+# in the user manager). The broker writes only FLEET_BROKER_HOME: admin.sock,
 # credentials/ (OAuth refresh) and usage/. deploy.sh creates it first, since a
 # missing ReadWritePaths entry stops the unit from starting. agy may rewrite its
 # own token in the Antigravity home while it answers /usage; "-" lets the unit

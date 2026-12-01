@@ -253,8 +253,8 @@ class SteeringTests(unittest.TestCase):
 
     def test_vapula_steers_with_the_attempt_model_when_given(self):
         with patch.object(opencode_worker, "send_prompt") as send:
-            worker_events.send_message(WORKER, "use pytest", provider="local", model="qwen3-coder:30b")
-        self.assertEqual(send.call_args.args[2], {"providerID": "fleet", "modelID": "qwen3-coder:30b"})
+            worker_events.send_message(WORKER, "use pytest", provider="local", model="test-coder-model:30b")
+        self.assertEqual(send.call_args.args[2], {"providerID": "fleet", "modelID": "test-coder-model:30b"})
 
 
 class ConfigTests(unittest.TestCase):
@@ -264,7 +264,7 @@ class ConfigTests(unittest.TestCase):
                 "try:\n    w.config('local')\nexcept Exception as e:\n    print(e)")
         out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], env=env,
                              capture_output=True, text=True, check=True).stdout.splitlines()
-        self.assertEqual(out[0], "ornith-1.5-q4 ''")
+        self.assertEqual(out[0], " ''")
         self.assertIn("FLEET_OPENCODE_BASE_URL is not set", out[1])
 
     def test_only_the_headroom_endpoint_gets_the_headroom_key_and_both_keep_the_limits(self):
@@ -372,11 +372,11 @@ class ConfigTests(unittest.TestCase):
             self.assertNotIn("mcp", json.loads(content))
 
     def test_local_config_takes_the_model_and_endpoint(self):
-        content, model = opencode_worker.config(model="qwen3-coder:30b", base_url="http://mlbox:11434/v1")
+        content, model = opencode_worker.config(model="test-coder-model:30b", base_url="http://hosta:11434/v1")
         fleet = json.loads(content)["provider"]["fleet"]
-        self.assertEqual(fleet["options"], {"baseURL": "http://mlbox:11434/v1"})
-        self.assertIn("qwen3-coder:30b", fleet["models"])
-        self.assertEqual(model, {"providerID": "fleet", "modelID": "qwen3-coder:30b"})
+        self.assertEqual(fleet["options"], {"baseURL": "http://hosta:11434/v1"})
+        self.assertIn("test-coder-model:30b", fleet["models"])
+        self.assertEqual(model, {"providerID": "fleet", "modelID": "test-coder-model:30b"})
 
     def test_codex_config_takes_the_model(self):
         content, model = opencode_worker.config("codex", "tok", model="gpt-6")
@@ -441,7 +441,7 @@ class MessengerTests(unittest.TestCase):
     def test_ticket_sync_keeps_the_worker_runtime(self):
         entry = {"container": WORKER.container, "endpoint": WORKER.endpoint, "key": "pw",
                  "conversation": "ses_1", "runtime": "opencode", "tier": "local",
-                 "repo": "yalt/x", "started_at": "2026-10-04T00:00:00+00:00"}
+                 "repo": "acme/x", "started_at": "2026-10-04T00:00:00+00:00"}
         store = MagicMock()
         with patch("fleet.view_registry.load", return_value={WORKER.container: entry}):
             live = tickets.sync(store)

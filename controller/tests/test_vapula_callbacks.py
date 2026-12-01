@@ -68,7 +68,7 @@ class OutboxTests(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.store = Store(Path(self.dir.name) / "m.db")
-        self.tid, _ = self.store.create_job("ancilla", "ref-1", "local", "yalt/lab", "x", "http://h/hook")
+        self.tid, _ = self.store.create_job("cibot", "ref-1", "local", "acme/lab", "x", "http://h/hook")
 
     def test_each_callback_state_change_queues_one_event(self):
         self.store.set_state(self.tid, "running")
@@ -82,11 +82,11 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(len({r["event_id"] for r in rows}), 2)
         self.assertTrue(all(r["event_id"].startswith(self.tid + ".") for r in rows))
         self.assertEqual(json.loads(rows[0]["snapshot"])["reason"], "CI failed")  # the state as it changed
-        self.assertEqual((rows[0]["status"], rows[0]["client"], rows[0]["url"]), ("pending", "ancilla", "http://h/hook"))
+        self.assertEqual((rows[0]["status"], rows[0]["client"], rows[0]["url"]), ("pending", "cibot", "http://h/hook"))
 
     def test_stopped_team_job_emits_one_terminal_callback(self):
-        tid = self.store.create_team("yalt/lab", "job", {"lead": "local"}, ["yalt/lab"],
-                                     api_client="ancilla", client_ref="team-ref", callback_url="http://h/hook")
+        tid = self.store.create_team("acme/lab", "job", {"lead": "local"}, ["acme/lab"],
+                                     api_client="cibot", client_ref="team-ref", callback_url="http://h/hook")
         self.store.set_state(tid, "stopping")
         self.store.set_state(tid, "stopped", "Stopped by owner")
         self.store.set_state(tid, "stopped", "Stopped by owner")
@@ -95,8 +95,8 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(json.loads(rows[0]["snapshot"])["state"], "stopped")
 
     def test_threads_without_a_callback_queue_nothing(self):
-        tid = self.store.create_direct("local", "yalt/lab", "by hand")
-        no_url, _ = self.store.create_job("ancilla", "", "local", "yalt/lab", "x")
+        tid = self.store.create_direct("local", "acme/lab", "by hand")
+        no_url, _ = self.store.create_job("cibot", "", "local", "acme/lab", "x")
         for thread in (tid, no_url):
             self.store.set_state(thread, "failed", "boom")
             self.assertEqual(self.store.callbacks(thread), [])
@@ -110,14 +110,14 @@ class DelivererTests(unittest.TestCase):
         self.addCleanup(self.receiver.close)
         self.store = Store(Path(self.dir.name) / "m.db")
         self.cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y",
-                          api_clients=(client(callback_hosts=("127.0.0.1",)),), public_url="http://devhost:8800")
+                          api_clients=(client(callback_hosts=("127.0.0.1",)),), public_url="http://ctrlhost:8800")
         self.clock, self.alerts = Clock(), []
         self.deliverer = callbacks.Deliverer(self.store, self.cfg, gitea_url="https://repo.example",
                                              clock=self.clock, alert=self.alerts.append)
-        self.tid, _ = self.store.create_job("ancilla", "ref-1", "local", "yalt/lab", "x", self.receiver.url)
+        self.tid, _ = self.store.create_job("cibot", "ref-1", "local", "acme/lab", "x", self.receiver.url)
 
     def finish(self, state="merged"):
-        self.store.set_state(self.tid, state, pr_number=3, pr_url="https://repo.example/yalt/lab/pulls/3")
+        self.store.set_state(self.tid, state, pr_number=3, pr_url="https://repo.example/acme/lab/pulls/3")
         return self.store.callbacks(self.tid)[-1]
 
     def test_delivers_a_signed_callback_once(self):
@@ -147,8 +147,8 @@ class DelivererTests(unittest.TestCase):
         job = payload["job"]
         self.assertEqual((job["id"], job["state"], job["done"], job["outcome"], job["client_ref"], job["pr_number"]),
                          (self.tid, "merged", True, "merged", "ref-1", 3))
-        self.assertEqual(job["repo_url"], "https://repo.example/yalt/lab")
-        self.assertEqual(job["prs"], [{"series": 0, "pr_number": 3, "pr_url": "https://repo.example/yalt/lab/pulls/3",
+        self.assertEqual(job["repo_url"], "https://repo.example/acme/lab")
+        self.assertEqual(job["prs"], [{"series": 0, "pr_number": 3, "pr_url": "https://repo.example/acme/lab/pulls/3",
                                        "state": "merged"}])
         self.assertNotIn("callback_url", job)
         done = self.store.callbacks(self.tid)[0]
@@ -158,20 +158,20 @@ class DelivererTests(unittest.TestCase):
     def test_a_team_job_callback_lists_its_piece_branches(self):
         team = {"lead": "local", "builders": ["local"], "piece_reviewer": "local", "final_reviewer": "local",
                 "max_parallel": 1}
-        tid = self.store.create_team("yalt/lab", "job", team, ["yalt/lab"], api_client="ancilla",
+        tid = self.store.create_team("acme/lab", "job", team, ["acme/lab"], api_client="cibot",
                                      client_ref="team-ref", callback_url=self.receiver.url)
-        piece = {"repo": "yalt/lab", "title": "t", "description": "", "acceptance": "", "builder": "local",
+        piece = {"repo": "acme/lab", "title": "t", "description": "", "acceptance": "", "builder": "local",
                  "depends_on": []}
         self.store.add_pieces(tid, [dict(piece, id="p1"), dict(piece, id="p2")])
         self.store.update_piece(tid, "p1", state="merged", branch="team/p1",
-                                pr_url="https://repo.example/yalt/lab/pulls/4")
+                                pr_url="https://repo.example/acme/lab/pulls/4")
         self.store.set_state(tid, "merged")
         # A later change to a piece is not what the job's merge reported.
         self.store.update_piece(tid, "p2", state="cancelled", branch="team/p2")
         self.assertEqual(self.deliverer.run_once(), 1)
         job = json.loads(self.receiver.requests[-1][2])["job"]
         self.assertEqual(job["branches"], [
-            {"name": "p1", "branch": "team/p1", "pr_url": "https://repo.example/yalt/lab/pulls/4", "state": "merged"},
+            {"name": "p1", "branch": "team/p1", "pr_url": "https://repo.example/acme/lab/pulls/4", "state": "merged"},
             {"name": "p2", "branch": None, "pr_url": None, "state": "pending"}])
         # The same body GET /api/v1/jobs/{id} gives for those pieces.
         row = self.store.callbacks(tid)[0]
@@ -181,9 +181,9 @@ class DelivererTests(unittest.TestCase):
     def test_a_legacy_team_callback_carries_the_pieces_as_they_are_at_delivery(self):
         team = {"lead": "local", "builders": ["local"], "piece_reviewer": "local", "final_reviewer": "local",
                 "max_parallel": 1}
-        tid = self.store.create_team("yalt/lab", "job", team, ["yalt/lab"], api_client="ancilla",
+        tid = self.store.create_team("acme/lab", "job", team, ["acme/lab"], api_client="cibot",
                                      callback_url=self.receiver.url)
-        self.store.add_pieces(tid, [{"id": "p1", "repo": "yalt/lab", "title": "t", "description": "",
+        self.store.add_pieces(tid, [{"id": "p1", "repo": "acme/lab", "title": "t", "description": "",
                                      "acceptance": "", "builder": "local", "depends_on": []}])
         self.store.update_piece(tid, "p1", branch="team/p1")
         self.store.set_state(tid, "failed", "boom")
@@ -300,7 +300,7 @@ class ApiSecretTests(unittest.TestCase):
             path = Path(d) / "m.json"
             base = {"contacts": [{"id": "local", "name": "L", "tier": "local", "provider": None, "modes": ["direct"]}],
                     "password_scrypt": "a:b"}
-            entry = {"name": "ancilla", "token_sha256": sha(TOKEN), "contacts": ["local"], "repos": ["y/*"]}
+            entry = {"name": "cibot", "token_sha256": sha(TOKEN), "contacts": ["local"], "repos": ["y/*"]}
             for bad in ("short", 5, "x" * 31, "has space" + "x" * 30):
                 path.write_text(json.dumps({**base, "api_clients": [{**entry, "callback_secret": bad}]}))
                 with self.assertRaises(config.ConfigError):
@@ -320,13 +320,13 @@ class ApiSecretTests(unittest.TestCase):
                     apitoken.main(list(argv), path=path)
                 return out.getvalue()
 
-            first = run("ancilla", "--contact", "local", "--repo", "y/*")
+            first = run("cibot", "--contact", "local", "--repo", "y/*")
             secret = config.load(path).api_clients[0].callback_secret
             self.assertIn(secret, first)
-            again = run("ancilla")
+            again = run("cibot")
             self.assertNotIn("callback secret", again)
             self.assertEqual(config.load(path).api_clients[0].callback_secret, secret)
-            rotated = run("ancilla", "--rotate-secret")
+            rotated = run("cibot", "--rotate-secret")
             new = config.load(path).api_clients[0].callback_secret
             self.assertNotEqual(new, secret)
             self.assertIn(new, rotated)
@@ -337,7 +337,7 @@ class ApiSecretTests(unittest.TestCase):
             cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y",
                          api_clients=(client(callback_secret="", callback_hosts=("h",)),))
             app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None)
-            body = {"contact": "local", "repo": "yalt/lab", "instruction": "x", "callback_url": "http://h/hook"}
+            body = {"contact": "local", "repo": "acme/lab", "instruction": "x", "callback_url": "http://h/hook"}
             status, _, payload = app.handle("POST", "/api/v1/jobs", {"Content-Type": "application/json",
                                                                      "Authorization": f"Bearer {TOKEN}"},
                                             json.dumps(body).encode())

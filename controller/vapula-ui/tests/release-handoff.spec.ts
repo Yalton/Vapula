@@ -5,7 +5,7 @@ async function stoppedChat(page: import("@playwright/test").Page, instruction: s
   await page.getByLabel("Password").fill("pw");
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.getByRole("button", { name: "New task" }).click();
-  await page.getByLabel("Repository").fill("yalt/agent-integration-lab");
+  await page.getByLabel("Repository").fill("acme/agent-integration-lab");
   await page.getByLabel("Instruction").fill(instruction);
   await page.getByRole("button", { name: "Start task" }).click();
   await expect(page.getByRole("button", { name: "Release chat" })).toHaveCount(0);  // only once it waits on the owner

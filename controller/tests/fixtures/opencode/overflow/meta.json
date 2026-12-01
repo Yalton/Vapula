@@ -2,7 +2,7 @@
  "session": "ses_ef71b3d98ffeg2Li7830bRqOLB",
  "prompt_user_id": "msg_108e4c2bc001w33HCk0pfN0E28",
  "prompt_started_epoch_ms": 1791150572220,
- "model": "nemotron-lightning:128k",
+ "model": "test-small-model",
  "context": 131072,
  "output": 16384,
  "description": "The provider rejects the turn's large request with a context-overflow 400; OpenCode publishes a ContextOverflowError session.error, auto-compacts (compaction part overflow:true), and the chain continues after a synthetic user message.",

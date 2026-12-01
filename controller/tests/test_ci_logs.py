@@ -7,7 +7,7 @@ import unittest
 from fleet import ci_logs
 
 # The shapes Forgejo 16 returned for Allstotle PR #50 (run number 45, run id 2809).
-STATUS = {"context": "ci / test (push)", "status": "failure", "target_url": "/yalt/Allstotle/actions/runs/45/jobs/0"}
+STATUS = {"context": "ci / test (push)", "status": "failure", "target_url": "/acme/Allstotle/actions/runs/45/jobs/0"}
 RUNS = {"workflow_runs": [{"id": 2810, "index_in_repo": 46}, {"id": 2809, "index_in_repo": 45}]}
 JOBS = [{"id": 3422, "run_id": 2809, "task_id": 3076, "status": "failure", "name": "test"}]
 LOG = "\n".join(
@@ -40,17 +40,17 @@ class Forgejo:
 class CiLogTests(unittest.TestCase):
     def test_the_run_number_in_the_status_link_is_mapped_to_the_run_and_job_ids(self):
         forgejo = Forgejo()
-        text, unavailable = ci_logs.failing_logs("yalt/Allstotle", [STATUS], forgejo.json, forgejo.text)
+        text, unavailable = ci_logs.failing_logs("acme/Allstotle", [STATUS], forgejo.json, forgejo.text)
         self.assertEqual(unavailable, "")
-        self.assertIn("/repos/yalt/Allstotle/actions/runs/2809/jobs", forgejo.paths)
-        self.assertIn("/repos/yalt/Allstotle/actions/jobs/3422/logs", forgejo.paths)
+        self.assertIn("/repos/acme/Allstotle/actions/runs/2809/jobs", forgejo.paths)
+        self.assertIn("/repos/acme/Allstotle/actions/jobs/3422/logs", forgejo.paths)
         # The run number is never used as an id: that is what returned "resource does not exist".
-        self.assertNotIn("/repos/yalt/Allstotle/actions/runs/45/jobs", forgejo.paths)
+        self.assertNotIn("/repos/acme/Allstotle/actions/runs/45/jobs", forgejo.paths)
         self.assertIn("== ci / test (push) ==", text)
 
     def test_the_failing_test_survives_a_long_log_and_timestamps_go(self):
         forgejo = Forgejo()
-        text, _ = ci_logs.failing_logs("yalt/Allstotle", [STATUS], forgejo.json, forgejo.text)
+        text, _ = ci_logs.failing_logs("acme/Allstotle", [STATUS], forgejo.json, forgejo.text)
         self.assertIn("--- FAIL: TestComputerEngineeringJourneyHTTP", text)
         self.assertIn("cards.apkg\": context deadline exceeded", text)
         self.assertIn("FAIL\tlearningos/internal/web", text)
@@ -60,7 +60,7 @@ class CiLogTests(unittest.TestCase):
 
     def test_an_api_failure_says_why_the_log_is_missing(self):
         forgejo = Forgejo(fail="/logs")
-        text, unavailable = ci_logs.failing_logs("yalt/Allstotle", [STATUS], forgejo.json, forgejo.text)
+        text, unavailable = ci_logs.failing_logs("acme/Allstotle", [STATUS], forgejo.json, forgejo.text)
         self.assertEqual(text, "")
         self.assertIn("ci / test (push)", unavailable)
         self.assertIn("resource does not exist", unavailable)
@@ -79,7 +79,7 @@ class CiLogTests(unittest.TestCase):
         forgejo.json = lambda path: (forgejo.paths.append(path) or
                                      ({"workflow_runs": pages[int(path.rsplit("page=", 1)[1])]}
                                       if "/actions/runs?" in path else JOBS))
-        text, unavailable = ci_logs.failing_logs("yalt/Allstotle", [STATUS], forgejo.json, forgejo.text)
+        text, unavailable = ci_logs.failing_logs("acme/Allstotle", [STATUS], forgejo.json, forgejo.text)
         self.assertEqual(unavailable, "")
         self.assertEqual(sum("/actions/runs?" in p for p in forgejo.paths), 2)
 

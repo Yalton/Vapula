@@ -55,8 +55,8 @@ class ComputeConfigTests(unittest.TestCase):
         self.data = {
             "contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["direct"]}],
             "password_scrypt": config.hash_password("pw"),
-            "api_clients": [{"name": "ancilla", "token_sha256": sha(TOKEN), "contacts": ["local"],
-                             "repos": ["yalt/*"]}],
+            "api_clients": [{"name": "cibot", "token_sha256": sha(TOKEN), "contacts": ["local"],
+                             "repos": ["acme/*"]}],
         }
 
     def load(self):
@@ -65,7 +65,7 @@ class ComputeConfigTests(unittest.TestCase):
 
     @staticmethod
     def runner(**changes):
-        return {"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN), "ticket_secret": TICKET_SECRET, **changes}
+        return {"name": "hosta", "token_sha256": sha(RUNNER_TOKEN), "ticket_secret": TICKET_SECRET, **changes}
 
     def test_compute_is_off_and_the_scope_ungranted_unless_set(self):
         cfg = self.load()
@@ -115,8 +115,8 @@ class ComputeConfigTests(unittest.TestCase):
                 with self.assertRaises(config.ConfigError):
                     self.load()
         self.data["api_clients"] = [good]
-        runner = {"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN), "ticket_secret": TICKET_SECRET}
-        other = {"name": "mediahost", "token_sha256": sha("x"), "ticket_secret": OTHER_TICKET_SECRET}
+        runner = {"name": "hosta", "token_sha256": sha(RUNNER_TOKEN), "ticket_secret": TICKET_SECRET}
+        other = {"name": "hostb", "token_sha256": sha("x"), "ticket_secret": OTHER_TICKET_SECRET}
         self.data["compute"] = {"runners": [runner, other]}
         self.load()  # the two entries the cases below break are sound
         self.data["compute"] = {"images": ["gitea.example/fleet/run-python:latest", "run-python:local"]}
@@ -130,11 +130,11 @@ class ComputeConfigTests(unittest.TestCase):
                     {"exclusive_labels": [f"l{n}" for n in range(33)]},
                     {"images": "run-python"}, {"images": ["a", "a"]}, {"images": [""]}, {"images": ["a b"]},
                     {"images": [7]}, {"images": [["a"]]},
-                    {"runners": ["mlbox"]}, {"runners": [{**runner, "name": "ML Box"}]},
+                    {"runners": ["hosta"]}, {"runners": [{**runner, "name": "ML Box"}]},
                     {"runners": [{**runner, "token_sha256": "abc"}]}, {"runners": [{**runner, "scopes": []}]},
                     {"runners": [runner, runner]},
                     {"runners": [runner, {**other, "token_sha256": sha(RUNNER_TOKEN)}]},
-                    {"runners": [runner, {**other, "name": "mlbox"}]},
+                    {"runners": [runner, {**other, "name": "hosta"}]},
                     {"runners": [runner, {**other, "ticket_secret": TICKET_SECRET}]}):
             with self.subTest(bad=bad):
                 self.data["compute"] = bad
@@ -144,7 +144,7 @@ class ComputeConfigTests(unittest.TestCase):
     def test_a_runner_token_is_found_only_as_a_runner_and_only_while_compute_is_on(self):
         self.data["compute"] = {"enabled": True, "runners": [self.runner()]}
         cfg = self.load()
-        self.assertEqual(cfg.compute.runner(RUNNER_TOKEN), ComputeRunner("mlbox", sha(RUNNER_TOKEN), TICKET_SECRET))
+        self.assertEqual(cfg.compute.runner(RUNNER_TOKEN), ComputeRunner("hosta", sha(RUNNER_TOKEN), TICKET_SECRET))
         self.assertIsNone(cfg.api_client(RUNNER_TOKEN))  # never a job API client
         for bad in ("", None, TOKEN, RUNNER_TOKEN + "x", sha(RUNNER_TOKEN)):
             self.assertIsNone(cfg.compute.runner(bad))
@@ -157,7 +157,7 @@ class ComputeConfigTests(unittest.TestCase):
             self.load()
         self.data["compute"] = {"runners": [self.runner()]}
         self.data["coordination"] = {"principals": [{"id": "codex", "token_sha256": sha(RUNNER_TOKEN),
-                                                     "repos": ["yalt/*"], "scopes": ["register"]}]}
+                                                     "repos": ["acme/*"], "scopes": ["register"]}]}
         with self.assertRaisesRegex(config.ConfigError, "shares a token"):
             self.load()
 
@@ -175,7 +175,7 @@ class ComputeConfigTests(unittest.TestCase):
                 self.data["compute"] = {"runners": [{k: v for k, v in entry.items() if v is not None}]}
                 with self.assertRaisesRegex(
                         config.ConfigError,
-                        "compute runner mlbox: ticket_secret missing; run: python3 -m vapula.apitoken --runner mlbox"):
+                        "compute runner hosta: ticket_secret missing; run: python3 -m vapula.apitoken --runner hosta"):
                     self.load()
 
     def test_a_malformed_ticket_secret_refuses_startup_without_being_quoted(self):
@@ -185,14 +185,14 @@ class ComputeConfigTests(unittest.TestCase):
                 self.data["compute"] = {"runners": [self.runner(ticket_secret=bad)]}
                 with self.assertRaises(config.ConfigError) as caught:
                     self.load()
-                self.assertIn("compute runner mlbox: ticket_secret must be 32-256 printable characters",
+                self.assertIn("compute runner hosta: ticket_secret must be 32-256 printable characters",
                               str(caught.exception))
                 self.assertNotIn(str(bad), str(caught.exception))
         self.data["compute"] = {"runners": [self.runner(ticket_secret="!" * 32)]}
         self.assertEqual(self.load().compute.runners[0].ticket_secret, "!" * 32)
 
     def test_a_ticket_secret_may_not_be_a_token_or_shared_and_the_refusal_does_not_quote_it(self):
-        other = {"name": "mediahost", "token_sha256": sha("x"), "ticket_secret": OTHER_TICKET_SECRET}
+        other = {"name": "hostb", "token_sha256": sha("x"), "ticket_secret": OTHER_TICKET_SECRET}
         secret_token = "vaprun_" + "t" * 40  # a bearer token pasted in as the secret would sit in the clear
         for runners in ([self.runner(), {**other, "ticket_secret": TICKET_SECRET}],
                         [self.runner(token_sha256=sha(secret_token), ticket_secret=secret_token)],
@@ -219,14 +219,14 @@ class ComputeSchemaTests(unittest.TestCase):
         store = Store(self.path)
         self.assertFalse(store.compute)
         self.assertEqual([name for name in schema(self.path) if "compute" in name], [])
-        for call in (store.compute_hosts, lambda: store.compute_host("mlbox"), store.compute_runs,
+        for call in (store.compute_hosts, lambda: store.compute_host("hosta"), store.compute_runs,
                      lambda: store.compute_run("r-1"),
-                     lambda: store.compute_register_host("mlbox", labels=[], cores=1, memory_mb=1,
-                                                         runner_version="1", data_url="http://mlbox:1"),
-                     lambda: store.compute_heartbeat("mlbox", pressure=0.0, running_runs=[]),
-                     lambda: store.compute_set_host_enabled("mlbox", False),
-                     lambda: store.compute_create_run("ancilla", ["true"], cores=1),
-                     lambda: store.compute_start_run("r-1", "mlbox"),
+                     lambda: store.compute_register_host("hosta", labels=[], cores=1, memory_mb=1,
+                                                         runner_version="1", data_url="http://hosta:1"),
+                     lambda: store.compute_heartbeat("hosta", pressure=0.0, running_runs=[]),
+                     lambda: store.compute_set_host_enabled("hosta", False),
+                     lambda: store.compute_create_run("cibot", ["true"], cores=1),
+                     lambda: store.compute_start_run("r-1", "hosta"),
                      lambda: store.compute_end_run("r-1", "cancelled")):
             with self.assertRaises(ComputeDisabled):
                 call()
@@ -234,7 +234,7 @@ class ComputeSchemaTests(unittest.TestCase):
 
     def test_turning_the_flag_on_adds_only_the_compute_tables_to_an_existing_database(self):
         store = Store(self.path)
-        tid, _ = store.create_job("ancilla", "ref", "local", "o/r", "do it")
+        tid, _ = store.create_job("cibot", "ref", "local", "o/r", "do it")
         before = schema(self.path)
         store.close()
         on = Store(self.path, compute=True)
@@ -243,7 +243,7 @@ class ComputeSchemaTests(unittest.TestCase):
         self.assertEqual(added, {"compute_hosts", "compute_runs", "compute_runs_client", "compute_runs_state"})
         self.assertEqual({name: sql for name, sql in after.items() if name not in added}, before)
         self.assertEqual(on.thread(tid)["instruction"], "do it")  # existing rows untouched
-        run = on.compute_create_run("ancilla", ["true"], cores=1)
+        run = on.compute_create_run("cibot", ["true"], cores=1)
         on.close()
         Store(self.path, compute=True).close()  # reopening is a no-op
         self.assertEqual(schema(self.path), after)
@@ -279,7 +279,7 @@ class ComputeSchemaTests(unittest.TestCase):
         with db:
             db.execute("INSERT INTO compute_hosts (name, cores, registered_at) VALUES ('oldbox', 8, 1.0)")
             db.execute("INSERT INTO compute_runs (id, client, command_json, cores, queued_at) "
-                       "VALUES ('r-old', 'ancilla', '[\"x\"]', 4, 1.0)")
+                       "VALUES ('r-old', 'cibot', '[\"x\"]', 4, 1.0)")
         for _ in range(2):      # and opening it again changes nothing
             store = Store(self.path, compute=True)
             self.addCleanup(store.close)
@@ -319,19 +319,19 @@ class ComputeStoreTests(unittest.TestCase):
         self.store = Store(Path(self.dir.name) / "m.db", compute=True)
         self.clock = Clock()
 
-    def register(self, name="mlbox", **facts):
+    def register(self, name="hosta", **facts):
         facts = {"labels": ["dotnet8", "gpu"], "cores": 16, "memory_mb": 64000, "runner_version": "0.1",
-                 "data_url": "http://mlbox:8810", **facts}
+                 "data_url": "http://hosta:8810", **facts}
         self.store.compute_register_host(name, clock=self.clock, **facts)
 
     def test_a_host_registers_heartbeats_and_keeps_the_owners_enabled_flag(self):
         self.assertEqual(self.store.compute_hosts(), [])
-        self.assertIsNone(self.store.compute_host("mlbox"))
-        self.assertFalse(self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], clock=self.clock))
+        self.assertIsNone(self.store.compute_host("hosta"))
+        self.assertFalse(self.store.compute_heartbeat("hosta", pressure=1.0, running_runs=[], clock=self.clock))
         self.register()
-        host = self.store.compute_host("mlbox")
-        self.assertEqual(host, {"name": "mlbox", "labels": ["dotnet8", "gpu"], "cores": 16, "memory_mb": 64000,
-                                "runner_version": "0.1", "data_url": "http://mlbox:8810",
+        host = self.store.compute_host("hosta")
+        self.assertEqual(host, {"name": "hosta", "labels": ["dotnet8", "gpu"], "cores": 16, "memory_mb": 64000,
+                                "runner_version": "0.1", "data_url": "http://hosta:8810",
                                 "last_heartbeat_at": 1000.0, "pressure": None, "running_runs": [],
                                 "enabled": True, "registered_at": 1000.0, "disk": {},
                                 "max_runs": None, "max_run_cpus": None, "max_run_memory_bytes": None,
@@ -339,121 +339,121 @@ class ComputeStoreTests(unittest.TestCase):
                                 "busy": False, "busy_reason": "", "disabled_reason": "",
                                 "host_cores": None, "cores_in_use_elsewhere": None})
         self.clock.at = 1010.0
-        self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=12.5, running_runs=["r-1"],
+        self.assertTrue(self.store.compute_heartbeat("hosta", pressure=12.5, running_runs=["r-1"],
                                                      disk={"warm_bytes": 7}, clock=self.clock))
-        host = self.store.compute_host("mlbox")
+        host = self.store.compute_host("hosta")
         self.assertEqual((host["last_heartbeat_at"], host["pressure"], host["running_runs"], host["disk"]),
                          (1010.0, 12.5, ["r-1"], {"warm_bytes": 7}))
         # A heartbeat that reports no disk use keeps the last figure.
-        self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=12.5, running_runs=["r-1"],
+        self.assertTrue(self.store.compute_heartbeat("hosta", pressure=12.5, running_runs=["r-1"],
                                                      clock=self.clock))
-        self.assertEqual(self.store.compute_host("mlbox")["disk"], {"warm_bytes": 7})
-        self.assertTrue(self.store.compute_set_host_enabled("mlbox", False))
+        self.assertEqual(self.store.compute_host("hosta")["disk"], {"warm_bytes": 7})
+        self.assertTrue(self.store.compute_set_host_enabled("hosta", False))
         self.assertFalse(self.store.compute_set_host_enabled("nobody", False))
         self.clock.at = 1020.0
         self.register(cores=12, labels=["dotnet8"], runner_version="0.2")  # the runner restarted
-        host = self.store.compute_host("mlbox")
+        host = self.store.compute_host("hosta")
         self.assertEqual((host["cores"], host["labels"], host["runner_version"], host["enabled"],
                           host["registered_at"], host["last_heartbeat_at"]),
                          (12, ["dotnet8"], "0.2", False, 1000.0, 1020.0))
-        self.register("mediahost")
-        self.assertEqual([h["name"] for h in self.store.compute_hosts()], ["mediahost", "mlbox"])
+        self.register("hostb")
+        self.assertEqual([h["name"] for h in self.store.compute_hosts()], ["hosta", "hostb"])
         # What the runner takes is kept as it says it, and forgotten when it registers without.
         self.register(max_runs=2, max_run_cpus=2.5, max_run_memory_bytes=8 << 30)
-        host = self.store.compute_host("mlbox")
+        host = self.store.compute_host("hosta")
         self.assertEqual((host["cores"], host["max_runs"], host["max_run_cpus"], host["max_run_memory_bytes"]),
                          (16, 2, 2.5, 8 << 30))
         self.register()
-        host = self.store.compute_host("mlbox")
+        host = self.store.compute_host("hosta")
         self.assertEqual((host["max_runs"], host["max_run_cpus"], host["max_run_memory_bytes"]), (None, None, None))
         # Whether it takes warm requests likewise. The slots are what its last heartbeat listed:
         # kept by a heartbeat that lists none, forgotten when the runner registers.
         self.register(warm_slots=True)
         slots = [{"key": "0123456789abcdef" * 2, "free": True}]
-        self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], slots=slots,
+        self.assertTrue(self.store.compute_heartbeat("hosta", pressure=1.0, running_runs=[], slots=slots,
                                                      clock=self.clock))
-        self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], clock=self.clock))
-        host = self.store.compute_host("mlbox")
+        self.assertTrue(self.store.compute_heartbeat("hosta", pressure=1.0, running_runs=[], clock=self.clock))
+        host = self.store.compute_host("hosta")
         self.assertEqual((host["warm_slots"], host["slots"]), (True, slots))
-        self.assertTrue(self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], slots=[],
+        self.assertTrue(self.store.compute_heartbeat("hosta", pressure=1.0, running_runs=[], slots=[],
                                                      clock=self.clock))
-        self.assertEqual(self.store.compute_host("mlbox")["slots"], [])
-        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], slots=slots, clock=self.clock)
+        self.assertEqual(self.store.compute_host("hosta")["slots"], [])
+        self.store.compute_heartbeat("hosta", pressure=1.0, running_runs=[], slots=slots, clock=self.clock)
         self.register(warm_slots=True)
-        self.assertEqual(self.store.compute_host("mlbox")["slots"], [])
+        self.assertEqual(self.store.compute_host("hosta")["slots"], [])
         self.register()
-        self.assertFalse(self.store.compute_host("mlbox")["warm_slots"])
+        self.assertFalse(self.store.compute_host("hosta")["warm_slots"])
 
     def test_a_host_is_busy_as_its_last_word_says_and_disabled_with_the_owners_reason(self):
         """vap-oq6f.54, vap-oq6f.31."""
         self.register(busy=True, busy_reason="another process holds the lock file /x")
-        host = self.store.compute_host("mlbox")
+        host = self.store.compute_host("hosta")
         self.assertEqual((host["busy"], host["busy_reason"]), (True, "another process holds the lock file /x"))
         # Not kept from an earlier heartbeat: each one says how things are now, and one that does
         # not say (an older runner) is not busy.
-        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], clock=self.clock)
-        host = self.store.compute_host("mlbox")
+        self.store.compute_heartbeat("hosta", pressure=1.0, running_runs=[], clock=self.clock)
+        host = self.store.compute_host("hosta")
         self.assertEqual((host["busy"], host["busy_reason"]), (False, ""))
-        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], busy=True, busy_reason="lock",
+        self.store.compute_heartbeat("hosta", pressure=1.0, running_runs=[], busy=True, busy_reason="lock",
                                      clock=self.clock)
-        self.assertEqual(self.store.compute_host("mlbox")["busy_reason"], "lock")
-        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], busy=False, busy_reason="lock",
+        self.assertEqual(self.store.compute_host("hosta")["busy_reason"], "lock")
+        self.store.compute_heartbeat("hosta", pressure=1.0, running_runs=[], busy=False, busy_reason="lock",
                                      clock=self.clock)
-        host = self.store.compute_host("mlbox")
+        host = self.store.compute_host("hosta")
         self.assertEqual((host["busy"], host["busy_reason"]), (False, ""))
-        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], busy=True, busy_reason="lock",
+        self.store.compute_heartbeat("hosta", pressure=1.0, running_runs=[], busy=True, busy_reason="lock",
                                      clock=self.clock)
         self.register()         # registering without saying is not busy either
-        self.assertFalse(self.store.compute_host("mlbox")["busy"])
+        self.assertFalse(self.store.compute_host("hosta")["busy"])
         # The owner's switch, with the owner's words, which a heartbeat and a registration keep.
-        self.assertTrue(self.store.compute_set_host_enabled("mlbox", False, "benchmarks until Friday"))
-        self.store.compute_heartbeat("mlbox", pressure=1.0, running_runs=[], clock=self.clock)
+        self.assertTrue(self.store.compute_set_host_enabled("hosta", False, "benchmarks until Friday"))
+        self.store.compute_heartbeat("hosta", pressure=1.0, running_runs=[], clock=self.clock)
         self.register()
-        host = self.store.compute_host("mlbox")
+        host = self.store.compute_host("hosta")
         self.assertEqual((host["enabled"], host["disabled_reason"]), (False, "benchmarks until Friday"))
-        self.assertTrue(self.store.compute_set_host_enabled("mlbox", True, "ignored"))
-        host = self.store.compute_host("mlbox")
+        self.assertTrue(self.store.compute_set_host_enabled("hosta", True, "ignored"))
+        host = self.store.compute_host("hosta")
         self.assertEqual((host["enabled"], host["disabled_reason"]), (True, ""))
         self.assertFalse(self.store.compute_set_host_enabled("nobody", False, "x"))
 
     def test_a_run_is_recorded_from_queue_to_exit_status(self):
-        run_id = self.store.compute_create_run("ancilla", ["dotnet", "test"], cores=8, labels=["dotnet8"],
-                                               repo_hint="yalt/sundering", clock=self.clock)
+        run_id = self.store.compute_create_run("cibot", ["dotnet", "test"], cores=8, labels=["dotnet8"],
+                                               repo_hint="acme/exampleapp", clock=self.clock)
         self.assertEqual(self.store.compute_run(run_id), {
-            "id": run_id, "client": "ancilla", "repo_hint": "yalt/sundering", "command": ["dotnet", "test"],
+            "id": run_id, "client": "cibot", "repo_hint": "acme/exampleapp", "command": ["dotnet", "test"],
             "labels": ["dotnet8"], "cores": 8, "host": "", "state": "queued", "queued_at": 1000.0,
             "started_at": None, "finished_at": None, "exit_status": None, "failure_reason": "",
             "queue_until": None, "pinned_host": "", "stop_requested_at": None, "timings": {},
             "cpus": None, "memory_bytes": None, "warm_key": ""})
         self.assertEqual(self.store.compute_run(self.store.compute_create_run(
-            "ancilla", ["x"], cores=1, warm_key="0123456789abcdef" * 2, clock=self.clock))["warm_key"], "0123456789abcdef" * 2)
+            "cibot", ["x"], cores=1, warm_key="0123456789abcdef" * 2, clock=self.clock))["warm_key"], "0123456789abcdef" * 2)
         sized = self.store.compute_run(self.store.compute_create_run(
-            "ancilla", ["x"], cores=3, cpus=2.5, memory_bytes=4 << 30, clock=self.clock))
+            "cibot", ["x"], cores=3, cpus=2.5, memory_bytes=4 << 30, clock=self.clock))
         self.assertEqual((sized["cores"], sized["cpus"], sized["memory_bytes"]), (3, 2.5, 4 << 30))
         self.assertRegex(run_id, r"\Ar-[0-9a-f]{32}\Z")  # 128 random bits, in the runner's run-id alphabet
         self.assertFalse(self.store.compute_request_stop(run_id, clock=self.clock))  # not running yet
         self.clock.at = 1005.0
-        self.assertTrue(self.store.compute_start_run(run_id, "mlbox", clock=self.clock))
+        self.assertTrue(self.store.compute_start_run(run_id, "hosta", clock=self.clock))
         self.assertTrue(self.store.compute_request_stop(run_id, clock=self.clock))
         self.clock.at = 1006.0
         self.assertTrue(self.store.compute_request_stop(run_id, clock=self.clock))
         self.assertEqual(self.store.compute_run(run_id)["stop_requested_at"], 1005.0)  # the first request's time
-        self.assertFalse(self.store.compute_start_run(run_id, "mediahost", clock=self.clock))  # already placed
+        self.assertFalse(self.store.compute_start_run(run_id, "hostb", clock=self.clock))  # already placed
         self.clock.at = 1060.0
         self.assertTrue(self.store.compute_end_run(run_id, "finished", exit_status=3, clock=self.clock))
         self.assertFalse(self.store.compute_end_run(run_id, "failed", failure_reason="runner lost",
                                                     clock=self.clock))  # the first result stands
         run = self.store.compute_run(run_id)
         self.assertEqual((run["host"], run["state"], run["started_at"], run["finished_at"], run["exit_status"],
-                          run["failure_reason"]), ("mlbox", "finished", 1005.0, 1060.0, 3, ""))
+                          run["failure_reason"]), ("hosta", "finished", 1005.0, 1060.0, 3, ""))
         self.assertIsNone(self.store.compute_run("r-nope"))
 
     def test_a_result_replaces_only_the_failures_it_is_told_it_may(self):
-        run_id = self.store.compute_create_run("ancilla", ["true"], cores=1, queue_until=1100.0,
-                                               pinned_host="mlbox", clock=self.clock)
+        run_id = self.store.compute_create_run("cibot", ["true"], cores=1, queue_until=1100.0,
+                                               pinned_host="hosta", clock=self.clock)
         run = self.store.compute_run(run_id)
-        self.assertEqual((run["queue_until"], run["pinned_host"]), (1100.0, "mlbox"))
-        self.store.compute_start_run(run_id, "mlbox", clock=self.clock)
+        self.assertEqual((run["queue_until"], run["pinned_host"]), (1100.0, "hosta"))
+        self.store.compute_start_run(run_id, "hosta", clock=self.clock)
         self.assertTrue(self.store.compute_end_run(run_id, "failed", failure_reason="runner lost",
                                                    clock=self.clock))
         self.assertFalse(self.store.compute_end_run(run_id, "finished", exit_status=0, clock=self.clock))
@@ -470,33 +470,33 @@ class ComputeStoreTests(unittest.TestCase):
                                                     replace_failures=("runner lost", ""), clock=self.clock))
 
     def test_a_run_fails_with_a_reason_or_is_cancelled_while_queued(self):
-        lost = self.store.compute_create_run("ancilla", ["make"], cores=1, clock=self.clock)
-        self.store.compute_start_run(lost, "mlbox", clock=self.clock)
+        lost = self.store.compute_create_run("cibot", ["make"], cores=1, clock=self.clock)
+        self.store.compute_start_run(lost, "hosta", clock=self.clock)
         self.assertTrue(self.store.compute_end_run(lost, "failed", failure_reason="runner lost", clock=self.clock))
-        queued = self.store.compute_create_run("ancilla", ["make"], cores=1, clock=self.clock)
+        queued = self.store.compute_create_run("cibot", ["make"], cores=1, clock=self.clock)
         self.assertTrue(self.store.compute_end_run(queued, "cancelled", clock=self.clock))
         self.assertEqual([(self.store.compute_run(r)["state"], self.store.compute_run(r)["failure_reason"])
                           for r in (lost, queued)], [("failed", "runner lost"), ("cancelled", "")])
         for bad in (lambda: self.store.compute_end_run(lost, "running"),
                     lambda: self.store.compute_end_run(lost, "finished"),
-                    lambda: self.store.compute_create_run("ancilla", [], cores=1),
-                    lambda: self.store.compute_create_run("ancilla", ["a", 1], cores=1)):
+                    lambda: self.store.compute_create_run("cibot", [], cores=1),
+                    lambda: self.store.compute_create_run("cibot", ["a", 1], cores=1)):
             with self.assertRaises(ValueError):
                 bad()
 
     def test_runs_list_newest_first_by_client_and_state(self):
         ids = []
-        for at, who in ((1000.0, "ancilla"), (1001.0, "other"), (1002.0, "ancilla")):
+        for at, who in ((1000.0, "cibot"), (1001.0, "other"), (1002.0, "cibot")):
             self.clock.at = at
             ids.append(self.store.compute_create_run(who, ["true"], cores=1, clock=self.clock))
-        self.store.compute_start_run(ids[0], "mlbox", clock=self.clock)
+        self.store.compute_start_run(ids[0], "hosta", clock=self.clock)
         self.assertEqual([r["id"] for r in self.store.compute_runs()], ids[::-1])
-        self.assertEqual([r["id"] for r in self.store.compute_runs(client="ancilla")], [ids[2], ids[0]])
+        self.assertEqual([r["id"] for r in self.store.compute_runs(client="cibot")], [ids[2], ids[0]])
         self.assertEqual([r["id"] for r in self.store.compute_runs(states=("running",))], [ids[0]])
-        self.assertEqual([r["id"] for r in self.store.compute_runs(client="ancilla", limit=1)], [ids[2]])
+        self.assertEqual([r["id"] for r in self.store.compute_runs(client="cibot", limit=1)], [ids[2]])
 
     def test_a_client_is_held_to_its_concurrent_and_hourly_caps(self):
-        def create(who="ancilla"):
+        def create(who="cibot"):
             return self.store.compute_create_run(who, ["true"], cores=1, max_concurrent=2, max_per_hour=3,
                                                  clock=self.clock)
         first, second = create(), create()
@@ -506,20 +506,20 @@ class ComputeStoreTests(unittest.TestCase):
                          ("concurrent", 2, 2))
         create("other")  # another client's runs do not count
         for run_id in (first, second):
-            self.store.compute_start_run(run_id, "mlbox", clock=self.clock)
+            self.store.compute_start_run(run_id, "hosta", clock=self.clock)
             self.store.compute_end_run(run_id, "finished", exit_status=0, clock=self.clock)
         third = create()  # the third this hour: one still queued counts
         with self.assertRaises(ComputeLimit) as raised:
             create()
         self.assertEqual((raised.exception.limit, raised.exception.count, raised.exception.cap), ("hourly", 3, 3))
-        self.assertEqual(len(self.store.compute_runs(client="ancilla")), 3)  # a refused run is not recorded
+        self.assertEqual(len(self.store.compute_runs(client="cibot")), 3)  # a refused run is not recorded
         self.store.compute_end_run(third, "cancelled", clock=self.clock)     # it never had a host
         create()
         self.clock.at += 3601
         create()
 
     def test_a_run_that_never_had_a_host_is_not_in_the_hour_but_such_runs_are_bounded(self):
-        def attempt(who="ancilla", reason="no host free", **caps):
+        def attempt(who="cibot", reason="no host free", **caps):
             caps = caps or {"max_concurrent": 2, "max_per_hour": 3}
             run_id = self.store.compute_create_run(who, ["true"], cores=1, clock=self.clock, **caps)
             if reason:
@@ -535,23 +535,23 @@ class ComputeStoreTests(unittest.TestCase):
             attempt()
         self.assertEqual((raised.exception.limit, raised.exception.count, raised.exception.cap), ("attempts", 10, 10))
         attempt("other")                    # each client has its own count
-        self.assertEqual(len(self.store.compute_runs(client="ancilla")), 10)
+        self.assertEqual(len(self.store.compute_runs(client="cibot")), 10)
         # A caller that names no cap (the store's own tests, a tool) is not held to this either.
-        self.store.compute_end_run(self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock),
+        self.store.compute_end_run(self.store.compute_create_run("cibot", ["true"], cores=1, clock=self.clock),
                                    "cancelled", clock=self.clock)
         self.clock.at += 50                 # the first of them is now 60 seconds old; the newest is not
         with self.assertRaises(ComputeLimit):
             attempt()
         self.clock.at += 11
-        started = self.store.compute_create_run("ancilla", ["true"], cores=1, max_concurrent=2, max_per_hour=3,
+        started = self.store.compute_create_run("cibot", ["true"], cores=1, max_concurrent=2, max_per_hour=3,
                                                 clock=self.clock)
-        self.assertTrue(self.store.compute_start_run(started, "mlbox", clock=self.clock))
+        self.assertTrue(self.store.compute_start_run(started, "hosta", clock=self.clock))
         # A run that was given a host is in the hour whatever became of it, and is no attempt.
         self.store.compute_end_run(started, "failed", failure_reason="runner lost", clock=self.clock)
         for _ in range(2):
-            run_id = self.store.compute_create_run("ancilla", ["true"], cores=1, max_concurrent=2, max_per_hour=3,
+            run_id = self.store.compute_create_run("cibot", ["true"], cores=1, max_concurrent=2, max_per_hour=3,
                                                    clock=self.clock)
-            self.store.compute_start_run(run_id, "mlbox", clock=self.clock)
+            self.store.compute_start_run(run_id, "hosta", clock=self.clock)
             self.store.compute_end_run(run_id, "cancelled", clock=self.clock)
         with self.assertRaises(ComputeLimit) as raised:
             attempt()
@@ -559,17 +559,17 @@ class ComputeStoreTests(unittest.TestCase):
 
     def test_a_request_that_waited_longer_than_the_window_counts_from_when_it_ended(self):
         caps = {"max_concurrent": 20, "max_per_hour": 30}
-        waiting = [self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock, **caps)
+        waiting = [self.store.compute_create_run("cibot", ["true"], cores=1, clock=self.clock, **caps)
                    for _ in range(10)]
         self.clock.at += 90                 # each waited a minute and a half for a host
         for run_id in waiting:
             self.store.compute_end_run(run_id, "failed", failure_reason="no host free", clock=self.clock)
         self.clock.at += 1
         with self.assertRaises(ComputeLimit) as raised:
-            self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock, **caps)
+            self.store.compute_create_run("cibot", ["true"], cores=1, clock=self.clock, **caps)
         self.assertEqual((raised.exception.limit, raised.exception.count), ("attempts", 10))
         self.clock.at += 60                 # a minute after they ended, not after they were asked
-        self.store.compute_create_run("ancilla", ["true"], cores=1, clock=self.clock, **caps)
+        self.store.compute_create_run("cibot", ["true"], cores=1, clock=self.clock, **caps)
 
 
 class ComputeApiTests(unittest.TestCase):
@@ -584,8 +584,8 @@ class ComputeApiTests(unittest.TestCase):
         cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),), (),
                      config.hash_password("pw"),
                      api_clients=(client(may_run_compute=True), client("other", OTHER_TOKEN)),
-                     public_url="http://devhost:8800",
-                     compute=ComputeConfig(compute, (ComputeRunner("mlbox", sha(RUNNER_TOKEN), TICKET_SECRET),)))
+                     public_url="http://ctrlhost:8800",
+                     compute=ComputeConfig(compute, (ComputeRunner("hosta", sha(RUNNER_TOKEN), TICKET_SECRET),)))
         engine = MagicMock()
         engine.running_count.return_value = 0
         engine.capacity.decide.return_value = ("local", "")
@@ -632,11 +632,11 @@ class ComputeApiTests(unittest.TestCase):
                                  ("GET", "/api/v1/track-record/pulls"), ("POST", "/api/v1/track-record/pulls"),
                                  ("POST", "/api/v1/compute/runs"), ("POST", "/mcp")):
                 with self.subTest(compute=compute, method=method, path=path):
-                    body = {"contact": "local", "repo": "yalt/lab", "instruction": "x"}
+                    body = {"contact": "local", "repo": "acme/lab", "instruction": "x"}
                     status, _ = self.call(app, method, path, body if method == "POST" else None,
                                           token=RUNNER_TOKEN)
                     self.assertEqual(status, 401)
-            self.assertEqual(app.store.client_jobs("mlbox"), [])
+            self.assertEqual(app.store.client_jobs("hosta"), [])
             self.assertEqual(self.call(app, "GET", "/api/v1/jobs")[0], 200)  # a client's token still works
 
     @staticmethod
@@ -660,9 +660,9 @@ class ComputeApiTests(unittest.TestCase):
         call = self.call
         status, body = call(app, "POST", "/api/v1/compute/hosts/register",
                             {"labels": [], "cores": 4, "memory_mb": 4096, "version": "0.1",
-                             "data_url": "http://mlbox.lan:8787"}, token=RUNNER_TOKEN)
+                             "data_url": "http://hosta.lan:8787"}, token=RUNNER_TOKEN)
         self.assertEqual(status, 200, body)
-        payload = {"repository": "yalt/lab", "commit": "a" * 40, "command": ["true"]}
+        payload = {"repository": "acme/lab", "commit": "a" * 40, "command": ["true"]}
         archive = self.archive(payload["commit"], 96 << 10)
         app.engine.git.open_commit_archive.side_effect = lambda *_: io.BytesIO(archive)
         uploads = queue.Queue()
@@ -756,37 +756,37 @@ class ComputeTokenCliTests(unittest.TestCase):
         return self.run_cli(*argv).strip().splitlines()[-1]
 
     def test_may_run_compute_defaults_false_is_granted_and_kept(self):
-        token = self.mint("ancilla", "--contact", "local", "--repo", "yalt/*")
+        token = self.mint("cibot", "--contact", "local", "--repo", "acme/*")
         self.assertFalse(config.load(self.path).api_client(token).may_run_compute)
         self.assertFalse(json.loads(self.path.read_text())["api_clients"][0]["may_run_compute"])
         self.assertNotIn("compute", json.loads(self.path.read_text()))  # minting a client turns nothing on
-        token = self.mint("ancilla", "--may-run-compute")
+        token = self.mint("cibot", "--may-run-compute")
         self.assertTrue(config.load(self.path).api_client(token).may_run_compute)
-        token = self.mint("ancilla")
+        token = self.mint("cibot")
         self.assertTrue(config.load(self.path).api_client(token).may_run_compute)  # kept on rotation
-        token = self.mint("ancilla", "--no-may-run-compute")
+        token = self.mint("cibot", "--no-may-run-compute")
         self.assertFalse(config.load(self.path).api_client(token).may_run_compute)
 
     def test_compute_limits_are_set_kept_and_validated(self):
-        token = self.mint("ancilla", "--contact", "local", "--repo", "yalt/*", "--may-run-compute",
+        token = self.mint("cibot", "--contact", "local", "--repo", "acme/*", "--may-run-compute",
                           "--max-compute-runs", "4", "--max-compute-cores", "16",
                           "--max-compute-runs-per-hour", "20")
         found = config.load(self.path).api_client(token)
         self.assertEqual((found.max_compute_runs, found.max_compute_cores, found.max_compute_runs_per_hour),
                          (4, 16, 20))
-        token = self.mint("ancilla", "--max-compute-cores", "2")  # the others are kept on rotation
+        token = self.mint("cibot", "--max-compute-cores", "2")  # the others are kept on rotation
         found = config.load(self.path).api_client(token)
         self.assertEqual((found.max_compute_runs, found.max_compute_cores, found.max_compute_runs_per_hour),
                          (4, 2, 20))
         before = self.path.read_text()
         for flag in ("--max-compute-runs", "--max-compute-cores", "--max-compute-runs-per-hour"):
             with self.assertRaises(SystemExit):
-                self.run_cli("ancilla", flag, "0")
+                self.run_cli("cibot", flag, "0")
             self.assertEqual(self.path.read_text(), before)
 
     def test_a_runner_token_is_minted_replaced_and_revoked(self):
-        client_token = self.mint("ancilla", "--contact", "local", "--repo", "yalt/*", "--may-run-compute")
-        out = self.run_cli("--runner", "mlbox")
+        client_token = self.mint("cibot", "--contact", "local", "--repo", "acme/*", "--may-run-compute")
+        out = self.run_cli("--runner", "hosta")
         token = out.strip().splitlines()[-1]
         self.assertTrue(token.startswith(config.RUNNER_TOKEN_PREFIX))
         self.assertFalse(client_token.startswith(config.RUNNER_TOKEN_PREFIX))
@@ -795,7 +795,7 @@ class ComputeTokenCliTests(unittest.TestCase):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         data = json.loads(raw)
         secret = data["compute"]["runners"][0]["ticket_secret"]
-        self.assertEqual(data["compute"], {"runners": [{"name": "mlbox", "token_sha256": sha(token),
+        self.assertEqual(data["compute"], {"runners": [{"name": "hosta", "token_sha256": sha(token),
                                                         "ticket_secret": secret}]})
         self.assertRegex(secret, r"\A[0-9a-f]{64}\Z")  # 256 random bits
         self.assertEqual(out.count(secret), 1)  # printed once, next to the token
@@ -808,25 +808,25 @@ class ComputeTokenCliTests(unittest.TestCase):
         data["compute"]["enabled"] = True
         self.path.write_text(json.dumps(data))
         cfg = config.load(self.path)
-        self.assertEqual(cfg.compute.runner(token).name, "mlbox")
+        self.assertEqual(cfg.compute.runner(token).name, "hosta")
         self.assertEqual(cfg.compute.runner(token).ticket_secret, secret)
         self.assertIsNone(cfg.api_client(token))  # a runner can never submit jobs
         self.assertIsNone(cfg.compute.runner(client_token))  # nor a client act as a runner
-        out = self.run_cli("--runner", "mlbox")
+        out = self.run_cli("--runner", "hosta")
         replaced = out.strip().splitlines()[-1]
         cfg = config.load(self.path)
         self.assertIsNone(cfg.compute.runner(token))
-        self.assertEqual(cfg.compute.runner(replaced).name, "mlbox")
+        self.assertEqual(cfg.compute.runner(replaced).name, "hosta")
         new_secret = cfg.compute.runner(replaced).ticket_secret
         self.assertNotEqual(new_secret, secret)  # a replaced token takes a new ticket secret with it
         self.assertIn(new_secret, out)
         self.assertNotIn(secret, out)
         self.assertTrue(cfg.compute.enabled)  # the owner's setting is kept
-        self.assertEqual(cfg.api_client(client_token).name, "ancilla")  # clients untouched
-        self.assertIn("revoked", self.run_cli("--runner", "mlbox", "--revoke"))
+        self.assertEqual(cfg.api_client(client_token).name, "cibot")  # clients untouched
+        self.assertIn("revoked", self.run_cli("--runner", "hosta", "--revoke"))
         self.assertEqual(config.load(self.path).compute.runners, ())
         with self.assertRaises(SystemExit):
-            self.run_cli("--runner", "mlbox", "--revoke")
+            self.run_cli("--runner", "hosta", "--revoke")
 
     def legacy(self, *names):
         """Runner entries as master wrote them before the ticket secret: name and token_sha256 only."""
@@ -835,29 +835,29 @@ class ComputeTokenCliTests(unittest.TestCase):
         self.path.write_text(json.dumps(data))
 
     def test_minting_again_repairs_a_runner_entry_written_before_the_ticket_secret(self):
-        self.legacy("mlbox")
-        with self.assertRaisesRegex(config.ConfigError, "apitoken --runner mlbox"):
+        self.legacy("hosta")
+        with self.assertRaisesRegex(config.ConfigError, "apitoken --runner hosta"):
             config.load(self.path)
-        with self.assertRaisesRegex(SystemExit, "apitoken --runner mlbox"):  # nothing else can be minted meanwhile
-            self.mint("ancilla", "--contact", "local", "--repo", "yalt/*")
-        token = self.mint("--runner", "mlbox")
+        with self.assertRaisesRegex(SystemExit, "apitoken --runner hosta"):  # nothing else can be minted meanwhile
+            self.mint("cibot", "--contact", "local", "--repo", "acme/*")
+        token = self.mint("--runner", "hosta")
         runner = config.load(self.path).compute.runners[0]
-        self.assertEqual((runner.name, runner.token_sha256), ("mlbox", sha(token)))
+        self.assertEqual((runner.name, runner.token_sha256), ("hosta", sha(token)))
         self.assertRegex(runner.ticket_secret, r"\A[0-9a-f]{64}\Z")
 
     def test_two_runner_entries_from_before_the_ticket_secret_are_repaired_one_at_a_time(self):
         """Each is refused by config.load until minted again, so the save is checked without the others."""
-        self.legacy("mlbox", "mediahost")
-        out = self.run_cli("--runner", "mlbox")
-        self.assertIn("mediahost", out)  # the owner is told which runner still needs minting
-        self.assertIn("python3 -m vapula.apitoken --runner mediahost", out)
+        self.legacy("hosta", "hostb")
+        out = self.run_cli("--runner", "hosta")
+        self.assertIn("hostb", out)  # the owner is told which runner still needs minting
+        self.assertIn("python3 -m vapula.apitoken --runner hostb", out)
         data = json.loads(self.path.read_text())
-        self.assertEqual(data["compute"]["runners"][1], {"name": "mediahost", "token_sha256": sha("vaprun_old-mediahost")})
-        with self.assertRaisesRegex(config.ConfigError, "apitoken --runner mediahost"):
+        self.assertEqual(data["compute"]["runners"][1], {"name": "hostb", "token_sha256": sha("vaprun_old-hostb")})
+        with self.assertRaisesRegex(config.ConfigError, "apitoken --runner hostb"):
             config.load(self.path)  # still refused: the second runner has no secret yet
-        out = self.run_cli("--runner", "mediahost")
+        out = self.run_cli("--runner", "hostb")
         self.assertNotIn("still", out)
-        self.assertEqual([r.name for r in config.load(self.path).compute.runners], ["mlbox", "mediahost"])
+        self.assertEqual([r.name for r in config.load(self.path).compute.runners], ["hosta", "hostb"])
 
     def test_a_runner_mint_is_still_refused_for_any_other_fault_in_the_config(self):
         data = json.loads(self.path.read_text())
@@ -865,7 +865,7 @@ class ComputeTokenCliTests(unittest.TestCase):
         self.path.write_text(json.dumps(data))
         before = self.path.read_text()
         with self.assertRaisesRegex(SystemExit, "refused, nothing changed"):
-            self.run_cli("--runner", "mlbox")
+            self.run_cli("--runner", "hosta")
         self.assertEqual(self.path.read_text(), before)
 
     def test_a_bad_runner_name_or_a_client_name_beside_it_changes_nothing(self):
@@ -873,7 +873,7 @@ class ComputeTokenCliTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_cli("--runner", "ML Box")
         with self.assertRaises(SystemExit), patch("sys.stderr", io.StringIO()):
-            self.run_cli("ancilla", "--runner", "mlbox")
+            self.run_cli("cibot", "--runner", "hosta")
         self.assertEqual(self.path.read_text(), before)
 
 
@@ -890,14 +890,14 @@ class ComputeAdminCliTests(unittest.TestCase):
         self.clock = Clock()
         self.store = Store(self.db_path, compute=True)      # the running service's
         self.addCleanup(self.store.close)
-        for name in ("mlbox", "mediahost"):
+        for name in ("hosta", "hostb"):
             self.store.compute_register_host(name, labels=["python"], cores=16, memory_mb=64000,
                                              runner_version="0.1", data_url=f"http://{name}:8787",
                                              clock=self.clock)
 
     def write_config(self, **settings):
-        runners = [{"name": "mlbox", "token_sha256": sha(RUNNER_TOKEN), "ticket_secret": TICKET_SECRET},
-                   {"name": "mediahost", "token_sha256": sha("vaprun_other"), "ticket_secret": OTHER_TICKET_SECRET,
+        runners = [{"name": "hosta", "token_sha256": sha(RUNNER_TOKEN), "ticket_secret": TICKET_SECRET},
+                   {"name": "hostb", "token_sha256": sha("vaprun_other"), "ticket_secret": OTHER_TICKET_SECRET,
                     "high_pressure": 50},
                    {"name": "newbox", "token_sha256": sha("vaprun_new"), "ticket_secret": "7" * 64}]
         self.config_path.write_text(json.dumps({"compute": {"runners": runners, **settings}}))
@@ -914,122 +914,122 @@ class ComputeAdminCliTests(unittest.TestCase):
             self.assertNotIn(refusal, ("0", "None"))
         return out.getvalue(), refusal
 
-    def host(self, name="mlbox"):
+    def host(self, name="hosta"):
         host = self.store.compute_host(name)
         return host["enabled"], host["disabled_reason"]
 
     def test_disable_and_enable_change_the_database_the_service_reads(self):
-        out, refusal = self.cli("disable", "mlbox", "--reason", "benchmarks until Friday")
+        out, refusal = self.cli("disable", "hosta", "--reason", "benchmarks until Friday")
         self.assertEqual(refusal, "")
-        self.assertIn("mlbox", out)
+        self.assertIn("hosta", out)
         self.assertIn("disabled", out)
         self.assertEqual(self.host(), (False, "benchmarks until Friday"))
-        self.assertEqual(self.host("mediahost"), (True, ""))
+        self.assertEqual(self.host("hostb"), (True, ""))
         # The runner goes on heartbeating and registering; neither undoes the owner's switch.
-        self.store.compute_heartbeat("mlbox", pressure=0.0, running_runs=[], clock=self.clock)
+        self.store.compute_heartbeat("hosta", pressure=0.0, running_runs=[], clock=self.clock)
         self.assertEqual(self.host(), (False, "benchmarks until Friday"))
-        out, refusal = self.cli("enable", "mlbox")
+        out, refusal = self.cli("enable", "hosta")
         self.assertEqual((refusal, self.host()), ("", (True, "")))
         self.assertIn("enabled", out)
 
     def test_doing_it_twice_is_said_and_harmless_and_a_new_reason_replaces_the_old(self):
-        self.assertIn("already enabled", self.cli("enable", "mlbox")[0])
-        self.cli("disable", "mlbox")
+        self.assertIn("already enabled", self.cli("enable", "hosta")[0])
+        self.cli("disable", "hosta")
         self.assertEqual(self.host(), (False, ""))
-        self.assertEqual(self.cli("disable", "mlbox", "--reason", "now with a reason")[1], "")
+        self.assertEqual(self.cli("disable", "hosta", "--reason", "now with a reason")[1], "")
         self.assertEqual(self.host(), (False, "now with a reason"))
 
     def test_runs_on_the_host_are_left_to_finish(self):
-        run_id = self.store.compute_create_run("ancilla", ["x"], cores=4, clock=self.clock)
-        self.store.compute_start_run(run_id, "mlbox", clock=self.clock)
-        out, _ = self.cli("disable", "mlbox")
+        run_id = self.store.compute_create_run("cibot", ["x"], cores=4, clock=self.clock)
+        self.store.compute_start_run(run_id, "hosta", clock=self.clock)
+        out, _ = self.cli("disable", "hosta")
         self.assertIn("1 run", out)
         self.assertEqual(self.store.compute_run(run_id)["state"], "running")
 
     def test_an_unknown_host_changes_nothing_and_the_refusal_names_the_hosts(self):
         out, refusal = self.cli("disable", "nobody")
-        self.assertIn("mediahost, mlbox", refusal)
+        self.assertIn("hosta, hostb", refusal)
         _, refusal = self.cli("disable", "newbox")      # has a runner token, and has never registered
         self.assertIn("has not registered", refusal)
         self.assertEqual(self.store.compute_host("newbox"), None)
-        self.assertEqual((self.host(), self.host("mediahost")), ((True, ""), (True, "")))
+        self.assertEqual((self.host(), self.host("hostb")), ((True, ""), (True, "")))
 
     def test_a_reason_is_one_short_printable_line(self):
         for bad in ("a\nb", "x" * 201, "tab\there"):
             with self.subTest(bad=bad):
-                self.assertIn("--reason", self.cli("disable", "mlbox", "--reason", bad)[1])
+                self.assertIn("--reason", self.cli("disable", "hosta", "--reason", bad)[1])
         self.assertEqual(self.host(), (True, ""))
-        self.assertNotEqual(self.cli("enable", "mlbox", "--reason", "x")[1], "")    # enabling takes none
+        self.assertNotEqual(self.cli("enable", "hosta", "--reason", "x")[1], "")    # enabling takes none
 
     def test_with_compute_off_or_no_database_it_refuses_and_creates_nothing(self):
         self.write_config(enabled=False)
         before = schema(self.db_path)
-        self.assertIn("compute.enabled", self.cli("disable", "mlbox")[1])
+        self.assertIn("compute.enabled", self.cli("disable", "hosta")[1])
         self.assertIn("compute.enabled", self.cli("list")[1])
         self.assertEqual(schema(self.db_path), before)
         self.write_config(enabled=True)
         missing = Path(self.dir.name) / "elsewhere" / "vapula.db"
-        self.assertIn("no database", self.cli("disable", "mlbox", db_path=missing)[1])
+        self.assertIn("no database", self.cli("disable", "hosta", db_path=missing)[1])
         self.assertFalse(missing.parent.exists())
         self.assertIn("config", self.cli("list", config_path=Path(self.dir.name) / "no-config.json")[1])
 
     def test_the_defaults_are_the_services_own_files(self):
         with patch.dict(os.environ, {"VAPULA_DB": str(self.db_path), "VAPULA_CONFIG": str(self.config_path)}):
-            out, refusal = self.cli("disable", "mediahost", config_path=None, db_path=None)
-        self.assertEqual((refusal, self.host("mediahost")), ("", (False, "")))
+            out, refusal = self.cli("disable", "hostb", config_path=None, db_path=None)
+        self.assertEqual((refusal, self.host("hostb")), ("", (False, "")))
 
     def test_list_shows_each_host_with_its_state_and_the_reason(self):
         self.clock.at += 5
-        self.store.compute_heartbeat("mlbox", pressure=3.5, running_runs=[], busy=True,
-                                     busy_reason="another process holds the lock file /home/b/sundering-eval/lock",
+        self.store.compute_heartbeat("hosta", pressure=3.5, running_runs=[], busy=True,
+                                     busy_reason="another process holds the lock file /home/b/example-eval/lock",
                                      clock=self.clock)
         out, refusal = self.cli("list")
         self.assertEqual(refusal, "")
         rows = {line.split()[0]: line for line in out.splitlines()[1:]}
-        self.assertEqual(set(rows), {"mlbox", "mediahost"})
-        self.assertRegex(rows["mlbox"], r"busy .*another process holds the lock file /home/b/sundering-eval/lock")
-        self.assertRegex(rows["mediahost"], r"^mediahost +open\b")
-        self.cli("disable", "mlbox", "--reason", "benchmarks until Friday")
-        self.store.compute_heartbeat("mediahost", pressure=45.0, running_runs=[], clock=self.clock)
+        self.assertEqual(set(rows), {"hosta", "hostb"})
+        self.assertRegex(rows["hosta"], r"busy .*another process holds the lock file /home/b/example-eval/lock")
+        self.assertRegex(rows["hostb"], r"^hostb +open\b")
+        self.cli("disable", "hosta", "--reason", "benchmarks until Friday")
+        self.store.compute_heartbeat("hostb", pressure=45.0, running_runs=[], clock=self.clock)
         rows = {line.split()[0]: line for line in self.cli("list")[0].splitlines()[1:]}
-        self.assertRegex(rows["mlbox"], r"disabled .*benchmarks until Friday")      # the owner's word comes first
-        self.assertRegex(rows["mediahost"], r"^mediahost +open\b")                               # its own threshold is 50
-        self.store.compute_heartbeat("mediahost", pressure=55.0, running_runs=[], clock=self.clock)
-        self.assertRegex(self.cli("list")[0], r"mediahost +loaded .*55.*50")
+        self.assertRegex(rows["hosta"], r"disabled .*benchmarks until Friday")      # the owner's word comes first
+        self.assertRegex(rows["hostb"], r"^hostb +open\b")                               # its own threshold is 50
+        self.store.compute_heartbeat("hostb", pressure=55.0, running_runs=[], clock=self.clock)
+        self.assertRegex(self.cli("list")[0], r"hostb +loaded .*55.*50")
         self.clock.at += 60
-        self.assertRegex(self.cli("list")[0], r"mediahost +silent\b")
+        self.assertRegex(self.cli("list")[0], r"hostb +silent\b")
         # A host whose runner is no longer in config.json is given no run whatever its row says.
         self.config_path.write_text(json.dumps({"compute": {"enabled": True, "runners": []}}))
-        self.assertRegex(self.cli("list")[0], r"mediahost +no runner\b")
+        self.assertRegex(self.cli("list")[0], r"hostb +no runner\b")
 
     def test_list_shows_the_idle_cores_and_a_host_whose_cores_other_work_is_using(self):
         """vap-oq6f.58: next to no CPU pressure, and almost every core in use."""
         self.clock.at += 5
-        self.store.compute_heartbeat("mlbox", pressure=0.45, running_runs=[], host_cores=12,
+        self.store.compute_heartbeat("hosta", pressure=0.45, running_runs=[], host_cores=12,
                                      cores_in_use_elsewhere=9.6, clock=self.clock)
-        self.store.compute_heartbeat("mediahost", pressure=0.0, running_runs=[], clock=self.clock)
+        self.store.compute_heartbeat("hostb", pressure=0.0, running_runs=[], clock=self.clock)
         out, refusal = self.cli("list")
         self.assertEqual(refusal, "")
         heading, *lines = out.splitlines()
         self.assertEqual(heading.split(), ["HOST", "STATE", "RUNS", "PRESSURE", "IDLE", "WHY"])
         rows = {line.split()[0]: line for line in lines}
         # Still open, for a run that fits in what is idle; the line says how much that is.
-        self.assertRegex(rows["mlbox"], r"^mlbox +open +0 +0\.45 +2\.4/12 +9\.6 of 12 cores are in use by other work$")
-        self.assertRegex(rows["mediahost"], r"^mediahost +open +0 +0 +-$")        # its runner does not say
+        self.assertRegex(rows["hosta"], r"^hosta +open +0 +0\.45 +2\.4/12 +9\.6 of 12 cores are in use by other work$")
+        self.assertRegex(rows["hostb"], r"^hostb +open +0 +0 +-$")        # its runner does not say
         # With a pool run of two cores on it there is not one core left: no run of any size.
-        run_id = self.store.compute_create_run("ancilla", ["x"], cores=2, clock=self.clock)
-        self.store.compute_start_run(run_id, "mlbox", clock=self.clock)
+        run_id = self.store.compute_create_run("cibot", ["x"], cores=2, clock=self.clock)
+        self.store.compute_start_run(run_id, "hosta", clock=self.clock)
         rows = {line.split()[0]: line for line in self.cli("list")[0].splitlines()[1:]}
-        self.assertRegex(rows["mlbox"], r"^mlbox +in use +1 +0\.45 +0\.4/12 +9\.6 of 12 cores are in use by other "
+        self.assertRegex(rows["hosta"], r"^hosta +in use +1 +0\.45 +0\.4/12 +9\.6 of 12 cores are in use by other "
                                         r"work and 2 by pool runs$")
         # Being busy by the runner's own word, and the owner's switch, come first.
-        self.store.compute_heartbeat("mlbox", pressure=0.45, running_runs=[], host_cores=12,
+        self.store.compute_heartbeat("hosta", pressure=0.45, running_runs=[], host_cores=12,
                                      cores_in_use_elsewhere=9.6, busy=True, busy_reason="a lock", clock=self.clock)
-        self.assertRegex(self.cli("list")[0], r"mlbox +busy +1 +0\.45 +0\.4/12 +a lock")
+        self.assertRegex(self.cli("list")[0], r"hosta +busy +1 +0\.45 +0\.4/12 +a lock")
         # Noise of under half a core is not a reason, and is not given as one.
-        self.store.compute_heartbeat("mediahost", pressure=0.0, running_runs=[], host_cores=16,
+        self.store.compute_heartbeat("hostb", pressure=0.0, running_runs=[], host_cores=16,
                                      cores_in_use_elsewhere=0.3, clock=self.clock)
-        self.assertRegex(self.cli("list")[0], r"(?m)^mediahost +open +0 +0 +15\.7/16$")
+        self.assertRegex(self.cli("list")[0], r"(?m)^hostb +open +0 +0 +15\.7/16$")
 
 
 if __name__ == "__main__":

@@ -34,7 +34,7 @@ REAL_BD = native_bd()
 
 def _bd_has_claim_receipts(bd):
     """Whether *bd* takes `ready --claim-request-id`, which claim receipts
-    (e4d8faa) need. devhost's bd build has it; npm's bd 1.3.0 does not."""
+    (e4d8faa) need. ctrlhost's bd build has it; npm's bd 1.3.0 does not."""
     if not bd:
         return False
     try:
@@ -167,11 +167,11 @@ class StubTests(ServerBeadsTestCase):
         self.assert_nothing_created(fake)
 
     def test_a_typo_in_fleet_json_creates_no_database(self):
-        # Ancilla_Suite is enrolled; a .fleet.json naming Ancilla_Suit must not bd init it.
+        # Example_Suite is enrolled; a .fleet.json naming CiBot_Suit must not bd init it.
         fake = self.bd(existing=False)
-        with self.assertRaisesRegex(server_beads.NotFound, "'Ancilla_Suit' is not enrolled"):
-            server_beads.claim("Ancilla_Suit")
-        self.assert_nothing_created(fake, "Ancilla_Suit")
+        with self.assertRaisesRegex(server_beads.NotFound, "'CiBot_Suit' is not enrolled"):
+            server_beads.claim("CiBot_Suit")
+        self.assert_nothing_created(fake, "CiBot_Suit")
 
     def test_a_database_without_beads_tables_is_refused_never_initialised(self):
         fake = self.bd(bare=True)
@@ -268,9 +268,9 @@ class StubTests(ServerBeadsTestCase):
         self.assertEqual(meta["project_id"], "0b5e7d9e-1c2a-4f00-8a00-000000000001")
 
     def test_a_mixed_case_database_keeps_its_exact_name_in_path_and_metadata(self):
-        # beads-enroll names databases like AlephNought and Ancilla_Suite (vap-fz9t).
+        # beads-enroll names databases like AlephNought and Example_Suite (vap-fz9t).
         fake = self.bd(existing=True, answers={"count": "{}"})
-        for name in ("AlephNought", "Ancilla_Suite"):
+        for name in ("AlephNought", "Example_Suite"):
             with self.subTest(name=name):
                 path = server_beads.existing_stub(name)
                 self.assertEqual(path, Path(self.temp.name) / f"server-{name}")
@@ -289,7 +289,7 @@ class StubTests(ServerBeadsTestCase):
 
     def test_existing_stub_refuses_names_outside_beads_database(self):
         fake = self.bd(existing=True)
-        for name in ("Ancilla-Suite", "../vap", "a" * 65, "vap\n", "", None):
+        for name in ("Example-Suite", "../vap", "a" * 65, "vap\n", "", None):
             with self.subTest(name=name), self.assertRaises(server_beads.NotEnrolled):
                 server_beads.existing_stub(name)
         self.assertEqual(fake.calls, [])
@@ -1132,9 +1132,9 @@ class RealServerTests(_RealServerCase):
             cfg = vapula_config.Config((), (), "x:y", coordination=vapula_config.CoordinationConfig(
                 True, 10, 120, (
                     vapula_config.CoordinationPrincipal("sender", hashlib.sha256(token_a.encode()).hexdigest(),
-                                                         ("yalt/*",), ("register", "delegate:offer"), beads_actor="sender"),
+                                                         ("acme/*",), ("register", "delegate:offer"), beads_actor="sender"),
                     vapula_config.CoordinationPrincipal("receiver", hashlib.sha256(token_b.encode()).hexdigest(),
-                                                         ("yalt/*",), ("register", "delegate:accept"), beads_actor="receiver"),
+                                                         ("acme/*",), ("register", "delegate:accept"), beads_actor="receiver"),
                 )))
             plugin = Path(__file__).resolve().parents[2] / "adapters/opencode-vapula"
             class Model(BaseHTTPRequestHandler):
@@ -1193,7 +1193,7 @@ class RealServerTests(_RealServerCase):
 
             receiver = call("/api/v1/coordination/sessions", token_b, {
                 "schemaVersion": 1, "instanceId": "receiver", "runtime": "opencode",
-                "repository": "yalt/source"})[1]
+                "repository": "acme/source"})[1]
             # Release requires a live recipient; setup, sender boot and drain
             # can outlast the 120 s lease on a loaded host (vap-vcf8).
             self._keep_session_alive(base, receiver)
@@ -1223,12 +1223,12 @@ class RealServerTests(_RealServerCase):
                     return {"default_branch": branch}
 
                 def ensure_branch(self, repo, name):
-                    assert (repo, name) == ("yalt/source", branch)
+                    assert (repo, name) == ("acme/source", branch)
 
             stop = threading.Event()
             failures = []
             args = SimpleNamespace(handoff_config=str(handoff_config), principal_token_file=str(principal_file),
-                receiver_principal="receiver", repo="yalt/source", branch=branch, bead=bead_id,
+                receiver_principal="receiver", repo="acme/source", branch=branch, bead=bead_id,
                 api_url=base, instance="cli-sender", receipt=str(receipt_path))
             # The CLI thread is a daemon. When a failed test outlives its
             # join, the CLI's own finally never stops its broker or OpenCode
@@ -1280,7 +1280,7 @@ class RealServerTests(_RealServerCase):
                 self.assertEqual(store.coordination_handoff_sender(receipt["coordinationSessionId"])["gate_id"],
                                  receipt["gateId"])
                 status, offer = call("/api/v1/coordination/delegations", receipt["coordinationSessionToken"], {
-                    "repository": "yalt/source", "beadId": bead_id, "toSessionId": receiver["sessionId"],
+                    "repository": "acme/source", "beadId": bead_id, "toSessionId": receiver["sessionId"],
                     "reason": "CLI pilot", "clientRef": "cli-offer"})
                 self.assertEqual(status, 201)
                 status, accepted = call(f'/api/v1/coordination/delegations/{offer["delegationId"]}/accept',
@@ -1452,9 +1452,9 @@ class RealServerTests(_RealServerCase):
             cfg = vapula_config.Config((), (), "x:y", coordination=vapula_config.CoordinationConfig(
                 True, 10, 120, (
                     vapula_config.CoordinationPrincipal("sender", hashlib.sha256(token_a.encode()).hexdigest(),
-                                                         ("yalt/*",), ("register", "delegate:offer"), beads_actor="sender"),
+                                                         ("acme/*",), ("register", "delegate:offer"), beads_actor="sender"),
                     vapula_config.CoordinationPrincipal("receiver", hashlib.sha256(token_b.encode()).hexdigest(),
-                                                         ("yalt/*",), ("register", "delegate:accept"), beads_actor="receiver"),
+                                                         ("acme/*",), ("register", "delegate:accept"), beads_actor="receiver"),
                 )))
             class OriginGitea:
                 def __init__(self):
@@ -1462,16 +1462,16 @@ class RealServerTests(_RealServerCase):
                     self.created_pull = None
 
                 def settings(self, repo):
-                    assert repo == "yalt/source"
+                    assert repo == "acme/source"
                     return {"beads": {"database": "itest"}, "integration_branch": source_branch,
                             "verify_command": "test -f recipient.txt"}
 
                 def clone_url(self, repo):
-                    assert repo == "yalt/source"
+                    assert repo == "acme/source"
                     return str(origin)
 
                 def request(self, path):
-                    assert path == f"/repos/yalt/source/branches/{source_branch}"
+                    assert path == f"/repos/acme/source/branches/{source_branch}"
                     return {"commit": {"id": starting_sha}}
 
                 def open_pull(self, repo, *, head, base, title, body, origin_only=False):
@@ -1481,17 +1481,17 @@ class RealServerTests(_RealServerCase):
                     self.opened.append((repo, head, base))
                     sha = subprocess.run(["git", "-C", str(origin), "rev-parse", "refs/heads/" + head],
                                          check=True, capture_output=True, text=True).stdout.strip()
-                    self.created_pull = {"number": 1, "html_url": "https://gitea.test/yalt/source/pulls/1",
+                    self.created_pull = {"number": 1, "html_url": "https://gitea.test/acme/source/pulls/1",
                                          "head": {"ref": head, "sha": sha, "repo": {"full_name": repo}},
                                          "base": {"ref": base, "repo": {"full_name": repo}}}
                     return self.created_pull
 
                 def pull(self, repo, number):
-                    assert repo == "yalt/source" and number == 1
+                    assert repo == "acme/source" and number == 1
                     return self.created_pull
 
                 def check_state(self, repo, sha):
-                    assert repo == "yalt/source" and sha == self.created_pull["head"]["sha"]
+                    assert repo == "acme/source" and sha == self.created_pull["head"]["sha"]
                     return "green"
 
             engine = SimpleNamespace(git=OriginGitea(), token="test-token")
@@ -1518,12 +1518,12 @@ class RealServerTests(_RealServerCase):
                 with response:
                     return response.status, json.load(response)
 
-            def register(token, instance, repo="yalt/source"):
+            def register(token, instance, repo="acme/source"):
                 return call("POST", "/api/v1/coordination/sessions", token, {
                     "schemaVersion": 1, "instanceId": instance, "runtime": "opencode",
                     "repository": repo})[1]
 
-            sender, receiver = register(token_a, "sender"), register(token_b, "receiver", "yalt/receiver-home")
+            sender, receiver = register(token_a, "sender"), register(token_b, "receiver", "acme/receiver-home")
             # A loaded run outlasts the 120 s lease; an expired sender token
             # answers the publish check with 401 instead of 403 (vap-uwiv).
             self._keep_session_alive(base, sender)
@@ -1561,7 +1561,7 @@ class RealServerTests(_RealServerCase):
             self._await_progress(lambda: "started" if (workspace / "started").exists() else len(calls),
                                  "started", lambda: f"sender model calls: {calls!r}")
             status, offer = call("POST", "/api/v1/coordination/delegations", sender["sessionToken"], {
-                "repository": "yalt/source", "beadId": bead_id, "toSessionId": receiver["sessionId"],
+                "repository": "acme/source", "beadId": bead_id, "toSessionId": receiver["sessionId"],
                 "reason": "Continue in the origin project", "clientRef": "api-handoff"})
             self.assertEqual(status, 201)
             accept_path = f'/api/v1/coordination/delegations/{offer["delegationId"]}/accept'
@@ -1762,7 +1762,7 @@ class RealServerTests(_RealServerCase):
             publication = service.store.coordination_handoff_publication(offer["delegationId"])
             self.assertEqual(publication["stage"], "passed", publication["error_detail"])
             self.assertEqual(engine.git.opened,
-                             [("yalt/source", "delegation/" + offer["delegationId"], source_branch)])
+                             [("acme/source", "delegation/" + offer["delegationId"], source_branch)])
             pushed = subprocess.run(
                 ["git", "-C", str(origin), "show",
                  "delegation/" + offer["delegationId"] + ":recipient.txt"],
@@ -2378,7 +2378,7 @@ class RealServerTests(_RealServerCase):
             task = server_beads.run("itest", ["create", "Shared task", "-p", "1", "--silent"]).strip()
             token_a, token_b = "shared-a-secret", "shared-b-secret"
             principals = tuple(vapula_config.CoordinationPrincipal(
-                name, hashlib.sha256(token.encode()).hexdigest(), ("yalt/shared",),
+                name, hashlib.sha256(token.encode()).hexdigest(), ("acme/shared",),
                 ("register", "beads:claim"), beads_actor=name)
                 for name, token in (("alice", token_a), ("bob", token_b)))
             cfg = vapula_config.Config((), (), "x:y",
@@ -2423,11 +2423,11 @@ class RealServerTests(_RealServerCase):
             for name, token in (("alice", token_a), ("bob", token_b)):
                 status, issued = call("POST", "/api/v1/coordination/sessions", token, {
                     "schemaVersion": 1, "instanceId": name, "runtime": "opencode",
-                    "repository": "yalt/shared", "model": {}, "capabilities": {}})
+                    "repository": "acme/shared", "model": {}, "capabilities": {}})
                 self.assertEqual(status, 201)
                 sessions.append(issued["sessionToken"])
             for token in sessions:
-                status, ready = call("GET", "/api/v1/coordination/beads/ready?repository=yalt/shared", token)
+                status, ready = call("GET", "/api/v1/coordination/beads/ready?repository=acme/shared", token)
                 self.assertEqual(status, 200)
                 self.assertIn(task, [row["beadId"] for row in ready["beads"]])
                 self.assertNotIn(blocked, [row["beadId"] for row in ready["beads"]])
@@ -2437,7 +2437,7 @@ class RealServerTests(_RealServerCase):
             def claim(token, ref):
                 barrier.wait()
                 results.append((token, ref, call("POST", "/api/v1/coordination/beads/claim", token,
-                                                 {"repository": "yalt/shared", "clientRef": ref})))
+                                                 {"repository": "acme/shared", "clientRef": ref})))
 
             workers = [threading.Thread(target=claim, args=(token, f"claim-{index}"))
                        for index, token in enumerate(sessions)]
@@ -2452,7 +2452,7 @@ class RealServerTests(_RealServerCase):
             self.assertEqual(claimed["bead"]["beadId"], task)
             other_token = next(token for token in sessions if token != owner_token)
             for token in sessions:
-                status, visible = call("GET", f"/api/v1/coordination/beads/{task}?repository=yalt/shared", token)
+                status, visible = call("GET", f"/api/v1/coordination/beads/{task}?repository=acme/shared", token)
                 self.assertEqual(status, 200)
                 self.assertEqual(visible["bead"]["assignee"], claimed["bead"]["assignee"])
             self.assertEqual(server_beads.show("itest", task)["assignee"], claimed["bead"]["assignee"])
@@ -2461,12 +2461,12 @@ class RealServerTests(_RealServerCase):
             restarted_app = vapula_server.App(cfg, reopened, engine, wake=threading.Event(), ui_dir=None,
                                               resolve_coord_repo=lambda repo: repo)
             self.assertEqual(call("POST", "/api/v1/coordination/beads/claim", owner_token,
-                                  {"repository": "yalt/shared", "clientRef": owner_ref},
+                                  {"repository": "acme/shared", "clientRef": owner_ref},
                                   current=restarted_app)[1]["bead"]["beadId"], task)
             self.assertEqual(call("POST", f"/api/v1/coordination/beads/{task}/heartbeat", owner_token,
-                                  {"repository": "yalt/shared"})[0], 200)
+                                  {"repository": "acme/shared"})[0], 200)
             self.assertEqual(call("POST", f"/api/v1/coordination/beads/{task}/heartbeat", other_token,
-                                  {"repository": "yalt/shared"})[1]["code"], "BEAD_NOT_HELD")
+                                  {"repository": "acme/shared"})[1]["code"], "BEAD_NOT_HELD")
             self.assertIsNone(server_beads.show("itest", blocked).get("assignee"))
 
             # The Beads receipt ties a committed claim with a lost HTTP reply
@@ -2480,7 +2480,7 @@ class RealServerTests(_RealServerCase):
 
             with patch("vapula.server.server_beads.run_existing", side_effect=commit_then_lose):
                 status, failed = call("POST", "/api/v1/coordination/beads/claim", owner_token,
-                                      {"repository": "yalt/shared", "clientRef": "committed-lost"})
+                                      {"repository": "acme/shared", "clientRef": "committed-lost"})
             self.assertEqual((status, failed["code"]), (503, "CLAIM_UNCERTAIN"))
             self.assertEqual(server_beads.show("itest", committed_task)["assignee"],
                              claimed["bead"]["assignee"])
@@ -2502,7 +2502,7 @@ class RealServerTests(_RealServerCase):
             other_task = server_beads.run("itest", ["create", "Other client task", "--silent"]).strip()
             with patch("vapula.server.server_beads.run_existing", side_effect=TimeoutError):
                 status, failed = call("POST", "/api/v1/coordination/beads/claim", other_token,
-                                      {"repository": "yalt/shared", "clientRef": other_ref})
+                                      {"repository": "acme/shared", "clientRef": other_ref})
             self.assertEqual((status, failed["code"]), (503, "CLAIM_UNCERTAIN"))
             self.assertEqual(server_beads.run_existing_json("itest", ["ready", "--claim"],
                                                              actor=other_name)[0]["id"], other_task)
@@ -2514,7 +2514,7 @@ class RealServerTests(_RealServerCase):
             restarted_app = vapula_server.App(cfg, restarted, engine, wake=threading.Event(), ui_dir=None,
                                               resolve_coord_repo=lambda repo: repo)
             status, recovered = call("POST", "/api/v1/coordination/beads/claim", owner_token,
-                                     {"repository": "yalt/shared", "clientRef": "committed-lost"},
+                                     {"repository": "acme/shared", "clientRef": "committed-lost"},
                                      current=restarted_app)
             self.assertEqual(status, 200)
             self.assertEqual(recovered["bead"]["beadId"], committed_task)
@@ -2523,7 +2523,7 @@ class RealServerTests(_RealServerCase):
                                                           "committed-lost")["state"], "claimed")
             for ref in (other_ref, "fresh-ref"):
                 status, failed = call("POST", "/api/v1/coordination/beads/claim", other_token,
-                                      {"repository": "yalt/shared", "clientRef": ref},
+                                      {"repository": "acme/shared", "clientRef": ref},
                                       current=restarted_app)
                 self.assertEqual((status, failed["code"]), (409, "CLAIM_UNCERTAIN"))
             self.assertEqual(server_beads.show("itest", other_task)["assignee"], other_name)
@@ -2598,7 +2598,7 @@ class RealServerTests(_RealServerCase):
 
 @unittest.skipUnless(REAL and _lan_address(), "real dolt, bd, git and a LAN address required")
 class RealPasswordServerTests(_RealServerCase):
-    """A password user at a LAN address, as on devhost. bd only rewrites a
+    """A password user at a LAN address, as on ctrlhost. bd only rewrites a
     loopback stub's port file itself, so the warning needs a real address."""
 
     LISTEN, HOST = "0.0.0.0", _lan_address()

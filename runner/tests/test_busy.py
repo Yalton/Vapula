@@ -81,7 +81,7 @@ def test_a_missing_lock_file_or_directory_is_not_busy(tmp_path, lock):
 
 
 def test_the_test_takes_no_lock_so_a_tool_that_does_not_wait_never_loses_to_it(lock, monkeypatch):
-    # sundering's tools take their lock with `flock -n` and report the box busy when refused: a test
+    # exampleapp's tools take their lock with `flock -n` and report the box busy when refused: a test
     # that held the file, even shared and for an instant, could make an idle box look busy to them.
     def refuse(*_):
         raise AssertionError("the test must not take a lock")
@@ -167,12 +167,12 @@ def test_the_reason_is_one_short_printable_line(tmp_path, hold):
 
 def test_busy_locks_is_read_and_is_empty_unless_set(tmp_path):
     assert list(srv.load_config(write_config(tmp_path)).busy_locks) == []
-    found = srv.load_config(write_config(tmp_path, busy_locks=["/home/bench/sundering-eval/lock", "/run/lock/x"]))
-    assert list(found.busy_locks) == ["/home/bench/sundering-eval/lock", "/run/lock/x"]
+    found = srv.load_config(write_config(tmp_path, busy_locks=["/home/bench/example-eval/lock", "/run/lock/x"]))
+    assert list(found.busy_locks) == ["/home/bench/example-eval/lock", "/run/lock/x"]
 
 
 @pytest.mark.parametrize("value", [
-    "/one/path", ["relative/lock"], ["~/sundering-eval/lock"], [7], [""], ["/a\x00b"], ["/a\nb"],
+    "/one/path", ["relative/lock"], ["~/example-eval/lock"], [7], [""], ["/a\x00b"], ["/a\nb"],
     ["/x"] * (busy.MAX_LOCKS + 1), ["/" + "x" * 5000], None])
 def test_unusable_busy_locks_are_refused(tmp_path, value):
     with pytest.raises(srv.ConfigError, match="busy_locks"):

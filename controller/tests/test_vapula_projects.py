@@ -410,17 +410,17 @@ class TicketLinkTests(unittest.TestCase):
 
 class EnrollHintTests(unittest.TestCase):
     def test_command_and_config_from_the_repository_name(self):
-        hint = projects.enroll_hint("yalt/Ancilla-Suite")
-        self.assertEqual(hint["prefix"], "Ancilla-Suite")
-        self.assertEqual(hint["database"], "Ancilla_Suite")
-        self.assertEqual(hint["command"], "beads-enroll Ancilla-Suite")
-        self.assertEqual(hint["fleet_json"], {"beads": {"database": "Ancilla_Suite"}})
+        hint = projects.enroll_hint("acme/Example-Suite")
+        self.assertEqual(hint["prefix"], "Example-Suite")
+        self.assertEqual(hint["database"], "Example_Suite")
+        self.assertEqual(hint["command"], "beads-enroll Example-Suite")
+        self.assertEqual(hint["fleet_json"], {"beads": {"database": "Example_Suite"}})
 
     def test_an_enrolled_database_is_kept(self):
-        self.assertEqual(projects.enroll_hint("yalt/vapula", "vap")["fleet_json"], {"beads": {"database": "vap"}})
+        self.assertEqual(projects.enroll_hint("acme/vapula", "vap")["fleet_json"], {"beads": {"database": "vap"}})
 
     def test_a_name_beads_enroll_would_refuse_gets_no_command(self):
-        for repo in ("yalt/1st", "yalt/.hidden", "yalt/trailing-"):
+        for repo in ("acme/1st", "acme/.hidden", "acme/trailing-"):
             with self.subTest(repo=repo):
                 hint = projects.enroll_hint(repo)
                 self.assertIsNone(hint["command"])

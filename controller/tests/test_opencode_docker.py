@@ -30,7 +30,7 @@ os.environ["FLEET_OPENCODE_UNCONFIRMED"] = os.path.join(_STATE_TMP, "unconfirmed
 )
 class OpenCodeDockerTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_container_session_events_and_model_reply(self):
-        model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "qwen2.5-coder:7b")
+        model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "test-mini-model:7b")
         with tempfile.TemporaryDirectory() as workspace:
             isolation.make_worker_writable(Path(workspace))
             worker = await start_opencode_worker(

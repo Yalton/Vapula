@@ -28,7 +28,7 @@ RECENT = (NOW - timedelta(hours=12)).isoformat().replace("+00:00", "Z")
 
 def bead(bead_id, *, status="closed", closed_at=OLD, labels=(), **metadata):
     return {"id": bead_id, "status": status, "closed_at": closed_at if status == "closed" else None,
-            "labels": list(labels), "metadata": {"repo": "yalt/watchtower", **metadata}}
+            "labels": list(labels), "metadata": {"repo": "acme/watchtower", **metadata}}
 
 
 class PruneFinishedWorkspacesTests(unittest.TestCase):
@@ -64,64 +64,64 @@ class PruneFinishedWorkspacesTests(unittest.TestCase):
         return sorted(path.name for path in self.root.iterdir())
 
     def test_old_finished_issue_workspace_and_its_siblings_are_removed(self):
-        self.make("yalt-watchtower-issue-46", "yalt-watchtower-issue-46-controller",
-                  "yalt-watchtower-issue-46-references", "yalt-watchtower-pr-12-cifix-1",
-                  "yalt-watchtower-pr-12-cifix-1-controller", "yalt-watchtower-pr-12-conflict-2")
+        self.make("acme-watchtower-issue-46", "acme-watchtower-issue-46-controller",
+                  "acme-watchtower-issue-46-references", "acme-watchtower-pr-12-cifix-1",
+                  "acme-watchtower-pr-12-cifix-1-controller", "acme-watchtower-pr-12-conflict-2")
         removed = self.prune([bead("q-1", issue=46, completion_pr=12)])
         self.assertEqual(sorted(removed), sorted([
-            "yalt-watchtower-issue-46", "yalt-watchtower-issue-46-controller",
-            "yalt-watchtower-issue-46-references", "yalt-watchtower-pr-12-cifix-1",
-            "yalt-watchtower-pr-12-cifix-1-controller", "yalt-watchtower-pr-12-conflict-2"]))
+            "acme-watchtower-issue-46", "acme-watchtower-issue-46-controller",
+            "acme-watchtower-issue-46-references", "acme-watchtower-pr-12-cifix-1",
+            "acme-watchtower-pr-12-cifix-1-controller", "acme-watchtower-pr-12-conflict-2"]))
         self.assertEqual(self.remaining(), [])
-        self.reclaim.assert_any_call(self.root.resolve() / "yalt-watchtower-issue-46")
+        self.reclaim.assert_any_call(self.root.resolve() / "acme-watchtower-issue-46")
 
     def test_old_finished_bead_workspace_is_removed(self):
-        self.make("yalt-watchtower-bead-wt-7", "yalt-watchtower-bead-wt-7-controller")
+        self.make("acme-watchtower-bead-wt-7", "acme-watchtower-bead-wt-7-controller")
         rows = [bead("q-2", source_bead="wt-7", source_database="watchtower", completion_pr=3)]
         self.assertEqual(len(self.prune(rows)), 2)
         self.assertEqual(self.remaining(), [])
 
     def test_recently_finished_work_is_kept(self):
-        self.make("yalt-watchtower-issue-46")
+        self.make("acme-watchtower-issue-46")
         self.assertEqual(self.prune([bead("q-1", issue=46, closed_at=RECENT)]), [])
-        self.assertEqual(self.remaining(), ["yalt-watchtower-issue-46"])
+        self.assertEqual(self.remaining(), ["acme-watchtower-issue-46"])
 
     def test_unknown_finish_time_is_kept(self):
-        self.make("yalt-watchtower-issue-46", "yalt-watchtower-issue-47")
+        self.make("acme-watchtower-issue-46", "acme-watchtower-issue-47")
         rows = [bead("q-1", issue=46, closed_at=None), bead("q-2", issue=47, closed_at="not a time")]
         self.assertEqual(self.prune(rows), [])
         self.assertEqual(len(self.remaining()), 2)
 
     def test_in_progress_work_is_kept_even_beside_an_old_closed_bead(self):
-        self.make("yalt-watchtower-issue-46", "yalt-watchtower-issue-48")
+        self.make("acme-watchtower-issue-46", "acme-watchtower-issue-48")
         rows = [bead("q-1", issue=46), bead("q-2", issue=46, status="in_progress"),
                 bead("q-3", issue=48, status="open")]
         self.assertEqual(self.prune(rows), [])
         self.assertEqual(len(self.remaining()), 2)
 
     def test_registry_worker_still_running_is_kept(self):
-        self.make("yalt-watchtower-issue-46")
+        self.make("acme-watchtower-issue-46")
         self.registry.write_text(json.dumps({"fleet-worker-a": {"bead": "q-1", "stopped_at": None}}))
         self.assertEqual(self.prune([bead("q-1", issue=46)]), [])
-        self.assertEqual(self.remaining(), ["yalt-watchtower-issue-46"])
+        self.assertEqual(self.remaining(), ["acme-watchtower-issue-46"])
 
     def test_mounted_workspace_is_kept(self):
-        self.make("yalt-watchtower-issue-46", "yalt-watchtower-issue-47")
-        mounted = {self.root.resolve() / "yalt-watchtower-issue-46" / "sub"}
+        self.make("acme-watchtower-issue-46", "acme-watchtower-issue-47")
+        mounted = {self.root.resolve() / "acme-watchtower-issue-46" / "sub"}
         with patch.object(scan.isolation, "live_mount_sources", return_value=mounted):
             removed = self.prune([bead("q-1", issue=46), bead("q-2", issue=47)])
-        self.assertEqual(removed, ["yalt-watchtower-issue-47"])
-        self.assertEqual(self.remaining(), ["yalt-watchtower-issue-46"])
+        self.assertEqual(removed, ["acme-watchtower-issue-47"])
+        self.assertEqual(self.remaining(), ["acme-watchtower-issue-46"])
 
     def test_unanswered_docker_listing_removes_nothing(self):
-        self.make("yalt-watchtower-issue-46")
+        self.make("acme-watchtower-issue-46")
         with patch.object(scan.isolation, "live_mount_sources", side_effect=RuntimeError("docker down")):
             with self.assertRaises(RuntimeError):
                 self.prune([bead("q-1", issue=46)])
-        self.assertEqual(self.remaining(), ["yalt-watchtower-issue-46"])
+        self.assertEqual(self.remaining(), ["acme-watchtower-issue-46"])
 
     def test_candidate_retained_for_human_inspection_is_kept(self):
-        self.make("yalt-watchtower-issue-46", "yalt-watchtower-issue-47", "yalt-watchtower-bead-wt-9")
+        self.make("acme-watchtower-issue-46", "acme-watchtower-issue-47", "acme-watchtower-bead-wt-9")
         rows = [bead("q-1", issue=46, labels=[scan.STUCK_LABEL]),
                 bead("q-2", issue=47, phase=scan.PHASE_STUCK, publication_state="repair-stuck"),
                 bead("q-3", source_bead="wt-9", source_database="watchtower", bead_give_up="failed twice")]
@@ -129,30 +129,30 @@ class PruneFinishedWorkspacesTests(unittest.TestCase):
         self.assertEqual(len(self.remaining()), 3)
 
     def test_unknown_names_and_vapula_job_dirs_are_kept(self):
-        self.make("d-0123456789ab-1-thread", "yalt-watchtower-d-0123456789ab-1", "notes",
-                  "yalt-watchtower-issue-46-extra", "yalt-watchtower-pr-99-cifix-1",
-                  "yalt-watchtower-issue-50")
-        (self.root / "yalt-watchtower-issue-46").symlink_to(self.root / "notes")
+        self.make("d-0123456789ab-1-thread", "acme-watchtower-d-0123456789ab-1", "notes",
+                  "acme-watchtower-issue-46-extra", "acme-watchtower-pr-99-cifix-1",
+                  "acme-watchtower-issue-50")
+        (self.root / "acme-watchtower-issue-46").symlink_to(self.root / "notes")
         rows = [bead("q-1", issue=46, completion_pr=12)]
         self.assertEqual(self.prune(rows), [])
         self.assertEqual(len(self.remaining()), 7)
 
     def test_one_failed_removal_does_not_stop_the_rest(self):
-        self.make("yalt-watchtower-issue-46", "yalt-watchtower-issue-47")
+        self.make("acme-watchtower-issue-46", "acme-watchtower-issue-47")
         real = scan.shutil.rmtree
 
         def rmtree(path, *args, **kwargs):
-            if Path(path).name == "yalt-watchtower-issue-46":
+            if Path(path).name == "acme-watchtower-issue-46":
                 raise PermissionError("busy")
             return real(path, *args, **kwargs)
 
         with patch.object(scan.shutil, "rmtree", side_effect=rmtree):
             removed = self.prune([bead("q-1", issue=46), bead("q-2", issue=47)])
-        self.assertEqual(removed, ["yalt-watchtower-issue-47"])
-        self.assertEqual(self.remaining(), ["yalt-watchtower-issue-46"])
+        self.assertEqual(removed, ["acme-watchtower-issue-47"])
+        self.assertEqual(self.remaining(), ["acme-watchtower-issue-46"])
 
     def test_one_pass_removes_at_most_the_cap(self):
-        names = [f"yalt-watchtower-issue-{n}" for n in range(scan.WORKSPACE_PRUNE_PER_PASS + 3)]
+        names = [f"acme-watchtower-issue-{n}" for n in range(scan.WORKSPACE_PRUNE_PER_PASS + 3)]
         self.make(*names)
         rows = [bead(f"q-{n}", issue=n) for n in range(len(names))]
         self.assertEqual(len(self.prune(rows)), scan.WORKSPACE_PRUNE_PER_PASS)

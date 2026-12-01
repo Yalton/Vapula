@@ -1,6 +1,6 @@
 """A server-mode .beads workspace for one database on the shared beads server.
 
-Shared by fleet.server_beads (the scanner's stubs on devhost) and
+Shared by fleet.server_beads (the scanner's stubs on the controller) and
 bin/beads-enroll (workstation clones, through the command line below),
 so both attach to the server the same way. Standard library only, and no
 package imports: beads-enroll runs this file directly. Only beads-enroll
@@ -123,7 +123,7 @@ def write(root, *, host, port, user, database, prefix=None):
 
     *prefix* is the issue prefix (default: the database name). The two differ
     for a repo whose issue IDs carry capitals or hyphens, such as prefix
-    Ancilla-Suite in database Ancilla_Suite. For a database that exists, bd
+    Example-App in database Example_App. For a database that exists, bd
     takes the prefix from the database, so this only matters to `bd init`.
 
     Built beside the target and renamed into place, so a concurrent reader

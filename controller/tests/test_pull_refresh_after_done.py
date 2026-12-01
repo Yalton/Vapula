@@ -26,7 +26,7 @@ class PullRefreshAfterDoneTests(unittest.TestCase):
     def test_pull_merged_on_forge_after_job_done_is_recorded_with_time(self):
         cfg = config.Config(
             (config.Contact("frontier", "Frontier", "claude", None, ("direct",)),),
-            ("yalt/*",),
+            ("acme/*",),
             config.hash_password("pw"),
         )
         forge = MagicMock()

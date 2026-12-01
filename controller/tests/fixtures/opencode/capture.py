@@ -1,6 +1,6 @@
 """Capture a live OpenCode turn (SSE + message dumps) from a local-tier worker.
 
-Run on devhost with PYTHONPATH=~/agent-fleet/controller and Vapula venv.
+Run on ctrlhost with PYTHONPATH=~/agent-fleet/controller and Vapula venv.
 usage: capture.py <workspace> <outdir> <context_tokens> <output_tokens> <prompt-file> [max_seconds]
 """
 import asyncio, json, os, secrets, sys, time
@@ -10,7 +10,7 @@ from fleet.opencode_config import local_model_config
 from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_identifier import OpenCodeIdentifier
 
-MODEL = "nemotron-lightning:128k"
+MODEL = "test-small-model"
 # CAPTURE_BASE_URL points a capture at another proxy (e.g. one that injects a provider error).
 BASE = os.environ.get("CAPTURE_BASE_URL", "http://172.17.0.1:8787/v1")
 

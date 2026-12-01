@@ -89,7 +89,7 @@ Every repository whose origin is your Gitea (`VAPULA_GITEA_HOST`, owner `BEADS_O
 - Origin `git@HOST:OWNER/...`, `ssh://git@HOST/OWNER/...` or `https://HOST/OWNER/...`: it runs `beads-enroll PREFIX` from the clone root, so the workspace starts in server mode (`.beads/metadata.json` has `"dolt_mode": "server"`). `--database NAME` is passed on to `beads-enroll`; any other argument is refused, because enrollment takes no `bd init` arguments.
 - Anything else, including no origin: it runs `bd init --prefix PREFIX` with any extra arguments (for example `--stealth`) and never contacts the server.
 
-`VAPULA_GITEA_HOST` and `BEADS_OWNER` name the host and owner it matches (`BEADS_OWNER` may list several, such as your user and the orgs you run: `yalt,agents`); they come from the environment or `~/.config/vapula/client.env` (see [Client settings](../adapters/coordination-bridge/README.md#client-settings)). With either unset, no repository counts as yours and it runs plain `bd init`. It finds `beads-enroll` next to its own real path, so a symlink works: `ln -s /path/to/Vapula/bin/beads-init /path/to/Vapula/bin/beads-enroll ~/.local/bin/`. Agent instructions that say `bd init --stealth` should say `beads-init PREFIX --stealth`, which keeps the stealth mode for other people's repositories.
+`VAPULA_GITEA_HOST` and `BEADS_OWNER` name the host and owner it matches (`BEADS_OWNER` may list several, such as your user and the orgs you run: `example-owner,example-org`); they come from the environment or `~/.config/vapula/client.env` (see [Client settings](../adapters/coordination-bridge/README.md#client-settings)). With either unset, no repository counts as yours and it runs plain `bd init`. It finds `beads-enroll` next to its own real path, so a symlink works: `ln -s /path/to/Vapula/bin/beads-init /path/to/Vapula/bin/beads-enroll ~/.local/bin/`. Agent instructions that say `bd init --stealth` should say `beads-init PREFIX --stealth`, which keeps the stealth mode for other people's repositories.
 
 PREFIX follows the same rule as `beads-enroll`: `^[A-Za-z]([A-Za-z0-9_-]*[A-Za-z0-9_])?$`, kept as typed, so mixed case such as `Lads` works on both paths. In one of your repositories the server database is `--database NAME` if given, else the prefix with `-` turned into `_`, and an existing database with that name is attached, not replaced. Pick one no other repository uses.
 
@@ -99,7 +99,7 @@ Repositories that already have an embedded workspace are flagged. The presence h
 
 `cd controller && python3 -m unittest discover -q -s tests` must report OK.
 
-<a id="step-2-owner-devhost-prerequisites"></a>
+<a id="step-2-owner-controller-prerequisites"></a>
 
 ### Step 2 (owner): host prerequisites
 

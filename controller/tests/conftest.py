@@ -13,7 +13,7 @@ Temporary files go under one run directory in /var/tmp unless TMPDIR, TEMP
 or TMP is already set. /tmp on the workstation is a tmpfs with a per-user
 quota that other agents' clones keep near full, and a run that hit it failed
 with truncated tar files (vap-8lfs). /var/tmp is disk-backed there and on
-ci-box and devhost, and short enough for the AF_UNIX socket paths tests make.
+ci-box and ctrlhost, and short enough for the AF_UNIX socket paths tests make.
 TMPDIR is exported, so deploy.sh, git and xdist workers use the same root,
 and the root goes when the run ends, with anything a test leaked into it.
 
@@ -36,9 +36,10 @@ import tempfile
 import unittest
 
 # The host's units always load the install configuration, which sets the
-# Gitea URL and the local model endpoint (there are no built-in ones); tests
-# start from the same place. A test about their absence removes them.
+# Gitea URL, local model endpoint, and local model (there are no built-in ones);
+# tests start from the same place. A test about their absence removes them.
 os.environ.setdefault("FLEET_OPENCODE_BASE_URL", "http://models.test:8080/v1")
+os.environ.setdefault("FLEET_OPENCODE_MODEL", "test-local-model")
 os.environ.setdefault("GITEA_URL", "https://gitea.test")
 
 import pytest  # noqa: E402

@@ -28,11 +28,11 @@ def publication(tmp_path, monkeypatch):
     store = Store(root / "vapula.db")
     cfg = config.Config(
         (config.Contact("local", "Local", "local", None, ("direct",)),),
-        ("yalt/*",), config.hash_password("pw"),
+        ("acme/*",), config.hash_password("pw"),
     )
     forge = MagicMock()
     forge.clone_url.return_value = str(remote)
-    forge.open_pull.return_value = {"number": 15, "html_url": "https://gitea.test/yalt/demo/pulls/15"}
+    forge.open_pull.return_value = {"number": 15, "html_url": "https://gitea.test/acme/demo/pulls/15"}
     eng = engine.Engine(store, cfg, forge, MagicMock(), workspace_root=root, token="fixture-token")
     commands, base_paths = [], []
     base_unavailable = False
@@ -113,7 +113,7 @@ def publication(tmp_path, monkeypatch):
         (worker / "architecture/demo.c4").write_text("model {}\n")
         (worker / recovery.TOOL_CACHE).mkdir()
         (worker / recovery.TOOL_CACHE / "marker").touch()
-        repo = "yalt/demo"
+        repo = "acme/demo"
         forge.settings.return_value = dict(project.DEFAULTS, verify_command=command,
                                           publication_review=False, **settings)
         tid = store.create_direct("local", repo, "Add architecture map")
@@ -140,7 +140,7 @@ git rev-parse --is-inside-work-tree >/dev/null
 git rev-parse refs/remotes/origin/integration >/dev/null
 test -f .fleet-cache/marker
 grep -qx '# demo' README.md
-echo "ModuleNotFoundError: No module named 'ancilla_lib'"
+echo "ModuleNotFoundError: No module named 'cibot_lib'"
 elapsed=0.3
 if test -f architecture/demo.c4; then elapsed=0.7; fi
 echo "===== 78 errors in ${elapsed}s ====="
@@ -283,11 +283,11 @@ def test_beaded_job_waives_pre_existing_base_verification_failure_and_notes_pr(t
     store = Store(root / "vapula.db")
     cfg = config.Config(
         (config.Contact("local", "Local", "local", None, ("direct",)),),
-        ("yalt/*",), config.hash_password("pw"),
+        ("acme/*",), config.hash_password("pw"),
     )
     forge = MagicMock()
     forge.clone_url.return_value = str(remote)
-    forge.open_pull.return_value = {"number": 22, "html_url": "https://gitea.test/yalt/vikman/pulls/22"}
+    forge.open_pull.return_value = {"number": 22, "html_url": "https://gitea.test/acme/vikman/pulls/22"}
     forge.settings.return_value = dict(project.DEFAULTS, verify_command="sh verify.sh",
                                        publication_review=False)
     eng = engine.Engine(store, cfg, forge, MagicMock(), workspace_root=root, token="fixture-token", beads=True)
@@ -318,7 +318,7 @@ def test_beaded_job_waives_pre_existing_base_verification_failure_and_notes_pr(t
 
     monkeypatch.setattr(subprocess, "run", docker)
 
-    tid = store.create_direct("local", "yalt/vikman", "Delete unused helpers")
+    tid = store.create_direct("local", "acme/vikman", "Delete unused helpers")
     store.set_plan(tid, 0, [{"title": "Delete unused helpers", "description": "Delete dead code",
                              "acceptance": "Helpers removed"}], "planner")
     thread_repo = root / f"{tid}-1-thread"

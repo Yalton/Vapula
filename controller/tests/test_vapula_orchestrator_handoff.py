@@ -97,13 +97,13 @@ class HandoffSchemaTests(unittest.TestCase):
         self.assertEqual(orchestrator_handoff.map_job_state({"state": "stopping"}), "cancelled")
         # Plain "done" without a merged PR or met goal must NOT claim done_when_passed=True.
         unverified_done = orchestrator_handoff.project_status({
-            "id": "j-1", "state": "done", "updated_at": "2026-11-24T00:00:00Z", "url": "http://devhost/j-1",
+            "id": "j-1", "state": "done", "updated_at": "2026-11-24T00:00:00Z", "url": "http://ctrlhost/j-1",
         })
         self.assertEqual(unverified_done["state"], "done")
         self.assertFalse(unverified_done["done_when_passed"])
         merged = orchestrator_handoff.project_status({
             "id": "j-2", "state": "merged", "pr_state": "merged",
-            "updated_at": "2026-11-24T00:00:00Z", "url": "http://devhost/j-2",
+            "updated_at": "2026-11-24T00:00:00Z", "url": "http://ctrlhost/j-2",
         })
         self.assertTrue(merged["done_when_passed"])
 

@@ -145,7 +145,7 @@ def _agent_ids():
 
 def main(argv=None, path=None) -> None:
     parser = argparse.ArgumentParser(prog="python3 -m vapula.apitoken", description=__doc__.splitlines()[0])
-    parser.add_argument("name", nargs="?", help="client name, e.g. ancilla")
+    parser.add_argument("name", nargs="?", help="client name, e.g. ci-bot")
     parser.add_argument("--grant-scanner-outcomes", metavar="TOKEN_FILE", default=None,
                         help="set may_report_outcomes on the client holding the token in TOKEN_FILE "
                              "(no rotation; deploy runs this)")

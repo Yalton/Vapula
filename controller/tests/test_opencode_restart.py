@@ -587,7 +587,7 @@ class RealWorkerRestartTests(unittest.TestCase):
             self.assertEqual(status, 201)
             thread_id = json.loads(body)["id"]
             attempt_id = store.new_attempt(thread_id, "direct/test", str(workspace), "local")
-            model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "ornith-1.5-q4")
+            model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "test-local-model")
             name = "fleet-direct-restarttest"
             runtime = OpenCodeRuntime(store, model=model, base_url=os.environ["FLEET_TEST_OLLAMA_URL"],
                                       image=os.environ["FLEET_TEST_OPENCODE_IMAGE"], network="bridge")

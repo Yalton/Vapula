@@ -12,10 +12,10 @@ Each client is an entry in `~/.config/vapula/config.json` under `api_clients`:
 
 ```json
 {
-  "public_url": "http://devhost:8800",
+  "public_url": "http://vapula.example.net:8800",
   "api_clients": [
     {
-      "name": "ancilla",
+      "name": "ci-bot",
       "token_sha256": "<sha256 hex of the bearer token>",
       "callback_secret": "<64 hex chars>",
       "contacts": ["local", "claude"],
@@ -24,7 +24,7 @@ Each client is an entry in `~/.config/vapula/config.json` under `api_clients`:
       "may_merge_review": false,
       "may_pass_usage_gate": false,
       "may_report_outcomes": false,
-      "callback_hosts": ["ancilla.lan", "hooks.lan:9000"],
+      "callback_hosts": ["ci-bot.example.net", "hooks.example.net:9000"],
       "max_open_jobs": 10
     }
   ]
@@ -54,16 +54,16 @@ Mint, rotate and revoke tokens with the CLI. Run it on the controller host from 
 ```bash
 cd ~/agent-fleet/controller
 # new client: needs --contact and --repo (or --may-create-repo)
-python3 -m vapula.apitoken ancilla --contact local --contact claude \
-    --repo 'example-owner/*' --callback-host ancilla.lan
+python3 -m vapula.apitoken ci-bot --contact local --contact claude \
+    --repo 'example-owner/*' --callback-host ci-bot.example.net
 # change the open-job cap (kept across rotations like the other scopes)
-python3 -m vapula.apitoken ancilla --max-open-jobs 20
+python3 -m vapula.apitoken ci-bot --max-open-jobs 20
 # rotate the token (scopes are kept unless you pass new ones)
-python3 -m vapula.apitoken ancilla
+python3 -m vapula.apitoken ci-bot
 # rotate the callback secret as well
-python3 -m vapula.apitoken ancilla --rotate-secret
+python3 -m vapula.apitoken ci-bot --rotate-secret
 # remove the client
-python3 -m vapula.apitoken ancilla --revoke
+python3 -m vapula.apitoken ci-bot --revoke
 systemctl --user restart vapula.service   # config is read at startup
 ```
 
@@ -94,12 +94,12 @@ Errors are JSON `{"error": "..."}`:
 ### POST /api/v1/jobs
 
 ```bash
-curl -sS -X POST http://devhost:8800/api/v1/jobs \
+curl -sS -X POST http://vapula.example.net:8800/api/v1/jobs \
   -H "Authorization: Bearer $VAPULA_TOKEN" -H 'Content-Type: application/json' \
   -d '{"contact": "local", "repo": "example-owner/agent-integration-lab",
        "instruction": "Add a --version flag to the CLI",
-       "client_ref": "ancilla-task-42",
-       "callback_url": "https://ancilla.lan/hooks/vapula"}'
+       "client_ref": "ci-task-42",
+       "callback_url": "https://ci-bot.example.net/hooks/vapula"}'
 ```
 
 | Field | Required | Notes |
@@ -156,7 +156,7 @@ The job body for a goal job has `kind: "goal"`, `goal` (the parsed spec: `mode` 
 ### GET /api/v1/jobs/{id}
 
 ```bash
-curl -sS http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04 -H "Authorization: Bearer $VAPULA_TOKEN"
+curl -sS http://vapula.example.net:8800/api/v1/jobs/d-3f2a9c1b7e04 -H "Authorization: Bearer $VAPULA_TOKEN"
 ```
 
 ```json
@@ -177,14 +177,14 @@ curl -sS http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04 -H "Authorization: Beare
   ],
   "branch": "direct/d-3f2a9c1b7e04-2",
   "summary": null,
-  "client_ref": "ancilla-task-42",
+  "client_ref": "ci-task-42",
   "created_at": "2026-10-04T10:00:00+00:00",
   "updated_at": "2026-10-04T10:21:13+00:00",
   "done": false,
   "outcome": null,
   "resume_at": null,
   "past_usage_gate": "inherit",
-  "url": "http://devhost:8800/?contact=local&thread=d-3f2a9c1b7e04"
+  "url": "http://vapula.example.net:8800/?contact=local&thread=d-3f2a9c1b7e04"
 }
 ```
 
@@ -221,7 +221,7 @@ From a shell, `bin/vapula agents` prints the same list as a table (`--all` adds 
 Steers a job exactly as the owner's message box does. A running worker gets the message on the next engine tick. A finished or stalled job takes it as a follow-up and runs again.
 
 ```bash
-curl -sS -X POST http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04/messages \
+curl -sS -X POST http://vapula.example.net:8800/api/v1/jobs/d-3f2a9c1b7e04/messages \
   -H "Authorization: Bearer $VAPULA_TOKEN" -H 'Content-Type: application/json' \
   -d '{"text": "Also document the flag in the README"}'
 # 202 {"ok": true, "result": "delivered" | "queued"}
@@ -242,7 +242,7 @@ The fleet's track record: how the owner treated each pull request the fleet or V
  "by_risk": [{"key": "low", "total": 20, "merged_unchanged": 17, "merged_owner_commits": 1,
               "changes_requested": 1, "closed_unmerged": 1, "withdrawn": 0, "unchanged_rate": 0.85,
               "evidence_rate": 0.6, "median_merge_seconds": 840, "median_lines": 36}],
- "by_tier": [{"key": "local", "...": "same fields"}], "by_model": [{"key": "qwen3-coder", "...": "same fields"}]}
+ "by_tier": [{"key": "local", "...": "same fields"}], "by_model": [{"key": "example-model", "...": "same fields"}]}
 ```
 
 Outcomes, first match wins: `merged_owner_commits` (merged, but someone pushed after the fleet's last commit), `changes_requested` (someone other than the bot requested changes; it merged anyway, or the fleet withdrew it), `merged_unchanged`, `closed_unmerged` (closed by someone other than the bot) and `withdrawn` (the fleet closed its own pull request). `unchanged_rate` is `merged_unchanged` over the group's total less `withdrawn`, null when that is 0. `risk` is `low`, `medium`, `high` or `unrated` (no `risk:*` label and no review). A tier or model the record does not know reads `unknown`.
@@ -304,7 +304,7 @@ A `title` becomes the first line of the instruction, and the engine titles the P
 
    ```bash
    cd ~/agent-fleet/controller
-   python3 -m vapula.apitoken ancilla --contact local --contact claude --repo 'example-owner/*'
+   python3 -m vapula.apitoken ci-bot --contact local --contact claude --repo 'example-owner/*'
    systemctl --user restart vapula.service
    ```
 
@@ -400,7 +400,7 @@ To watch deliveries on the controller: `sqlite3 ~/.local/state/vapula/vapula.db 
 1. Deploy as usual. On first start, the store adds the new thread columns and the `callbacks` and `pulls` tables, and copies each thread's current PR into `pulls`. No manual migration is needed.
 2. Optionally set `public_url` in `config.json` so job links are absolute.
 3. Mint a client with `python3 -m vapula.apitoken` (see above) and hand its token and callback secret to the client's operator.
-4. Restart `vapula.service` after editing `config.json`. Agents, models, per-agent concurrency limits, the usage threshold and the local endpoint (`local_endpoint`, the llama.cpp server) live in `fleet-settings.json` and change from the Settings page without a restart. `contacts` and `max_direct_workers` in `config.json` are read only once, to write the first `fleet-settings.json`, and are ignored after that. A settings file written before the second local engine is upgraded once when Vapula starts: its old endpoint is replaced by the default `local_endpoint` and agents on `nemotron-lightning:128k` move to `ornith-1.5-q4`, the default local model; a local agent on `nemotron-lightning:128k` in a newer file moves too. The `local-small` tier is retired: a settings file that still has `local_small_endpoint` or a `local-small` agent (Pip) is upgraded once with both removed and a warning, and `tier:local-small` tickets run on `local`.
+4. Restart `vapula.service` after editing `config.json`. Agents, models, per-agent concurrency limits, the usage threshold and the local endpoint (`local_endpoint`, the llama.cpp server) live in `fleet-settings.json` and change from the Settings page without a restart. `contacts` and `max_direct_workers` in `config.json` are read only once, to write the first `fleet-settings.json`, and are ignored after that. A legacy settings file that still has `local_small_endpoint` or a `local-small` agent is upgraded once with both removed and a warning, and `tier:local-small` tickets run on `local`.
 5. For team handoff from the beads server (vap-nwzg.6), give the scanner its own client. Its contacts limit which agents a `team:<name>` roster may use, and its repos limit where team jobs can run:
 
    ```bash
@@ -428,7 +428,7 @@ A client hands Vapula a command; the router picks a pool host and answers with t
     "enabled": true,
     "images": ["gitea.example/fleet/run-python:latest"],
     "exclusive_labels": ["gpu"],
-    "runners": [{"name": "mlbox", "token_sha256": "<sha256 hex>", "ticket_secret": "<64 hex chars>"}]
+    "runners": [{"name": "pool-host-1", "token_sha256": "<sha256 hex>", "ticket_secret": "<64 hex chars>"}]
   }
 }
 ```
@@ -458,7 +458,7 @@ A client sees and stops only its own runs; any other run id reads as 404. Times 
 
 ```json
 {"request": {"command": ["pytest", "-q"], "cpus": 4, "image": "gitea.example/fleet/run-python:latest"},
- "requires": ["python"], "wait": 120, "host": "mlbox", "repo": "example-owner/lab"}
+ "requires": ["python"], "wait": 120, "host": "pool-host-1", "repo": "example-owner/lab"}
 ```
 
 | Field | Meaning |
@@ -474,8 +474,8 @@ The run id is chosen by Vapula (`r-` and 32 hexadecimal digits); a client cannot
 201:
 
 ```json
-{"run": {"id": "r-...", "state": "running", "host": "mlbox", "...": "as GET /api/v1/compute/runs/{id}"},
- "host": "mlbox", "data_url": "http://192.168.1.20:8787", "ticket": "v2....", "ticket_expires": 1763140000}
+{"run": {"id": "r-...", "state": "running", "host": "pool-host-1", "...": "as GET /api/v1/compute/runs/{id}"},
+ "host": "pool-host-1", "data_url": "http://192.0.2.20:8787", "ticket": "v2....", "ticket_expires": 1763140000}
 ```
 
 Send the snapshot to `data_url` + `/v1/runs/<id>` with `Authorization: Vapula-Ticket <ticket>` within the ticket's five minutes. This ticket is the only one that can start the run, and this answer is the only place it appears; it is not stored and cannot be read again. It also serves the run's status, outputs and cancel on the runner while it lasts; after that, ask for a fresh one with `POST /api/v1/compute/runs/{id}/ticket`.
@@ -524,7 +524,7 @@ The `/mcp` endpoint offers these tools when compute is enabled and the token has
 ### GET /api/v1/compute/runs/{id}
 
 ```json
-{"id": "r-...", "state": "running", "host": "mlbox", "data_url": "http://192.168.1.20:8787",
+{"id": "r-...", "state": "running", "host": "pool-host-1", "data_url": "http://192.0.2.20:8787",
  "command": ["pytest", "-q"], "requires": ["python"], "cores": 4, "pinned_host": "", "repo": "",
  "queued_at": 1763139700.0, "started_at": 1763139700.5, "finished_at": null, "exit_status": null,
  "failure_reason": "", "stop_requested": false, "timings": {}}
@@ -547,7 +547,7 @@ A queued run is cancelled at once. A running run is flagged (`stop_requested`), 
 A fresh ticket for the client's own run, for a run that has outlived its first one. No body (or `{}`). 200, with `Cache-Control: no-store`:
 
 ```json
-{"id": "r-...", "state": "running", "host": "mlbox", "data_url": "http://192.168.1.20:8787",
+{"id": "r-...", "state": "running", "host": "pool-host-1", "data_url": "http://192.0.2.20:8787",
  "ticket": "v2....", "ticket_expires": 1763140300}
 ```
 
@@ -570,7 +570,7 @@ Requires `may_run_compute` or `may_manage_compute`.
 
 ```json
 {"queue": 0, "exclusive_labels": ["gpu"],
- "hosts": [{"name": "mlbox", "labels": ["python"], "cores": 16, "free_cores": 12,
+ "hosts": [{"name": "pool-host-1", "labels": ["python"], "cores": 16, "free_cores": 12,
   "memory_mb": 64000, "pressure": 2.5, "running": 1, "exclusive": false, "max_runs": 2, "max_run_cpus": 8.0,
   "max_run_memory_bytes": 8589934592, "enabled": true, "disabled_reason": "", "live": true,
   "busy": false, "busy_reason": "", "high_pressure": 20.0, "over_pressure": false,
@@ -583,11 +583,11 @@ Requires `may_run_compute` or `may_manage_compute`.
 
 ### POST /api/v1/compute/hosts/register
 
-Runner only. `{"labels": ["python"], "cores": 16, "memory_mb": 64000, "version": "0.1", "data_url": "http://192.168.1.20:8787", "max_runs": 2, "max_run_cpus": 8, "max_run_memory_bytes": 8589934592, "warm_slots": true}`. `cores` is the number of cores the host gives the pool over all its runs at once (a whole number, 1 to 4096). The last three are optional and say what the runner takes: the runs it holds at once (a whole number from 1), and the most cpus (a number) and memory (bytes) one run may ask for. A runner that leaves one out (a runner from before they existed) has no such limit as far as Vapula knows and is chosen by its cores alone; registering again without one forgets it. `busy` (optional, true or false) and `busy_reason` (optional, one printable line of at most 200 characters, kept only with `busy` true) say whether the host is doing work Vapula did not start, as in a heartbeat; a runner that leaves `busy` out is not busy. `host_cores` (optional, a whole number from 1 to 4096) and `cores_in_use_elsewhere` (optional, a number from 0 to 4096) are as in a heartbeat; a registration without them forgets them. `warm_slots` (optional, true or false) says the runner takes a request with `warm`; a runner that leaves it out is one from before warm slots, and is sent such a request only when no host says it takes them. Registering forgets the slots the host's heartbeats listed. The host's name is the runner's name in `compute.runners`; a `name` in the body must equal it (403). `data_url` must be `http://host:port` and nothing more: no other scheme, no credentials, path, query or fragment, not a wildcard or multicast address (400). It is not compared with the address the request came from: Vapula may sit behind a proxy, and a runner may listen on another interface than the one it calls from. Clients upload their working tree to this address, so a runner token is trusted with that, as the runner itself is. Registering counts as a heartbeat and does not re-enable a host the owner disabled. Answers `{"name", "enabled", "data_url", "heartbeat_seconds": 5}`.
+Runner only. `{"labels": ["python"], "cores": 16, "memory_mb": 64000, "version": "0.1", "data_url": "http://192.0.2.20:8787", "max_runs": 2, "max_run_cpus": 8, "max_run_memory_bytes": 8589934592, "warm_slots": true}`. `cores` is the number of cores the host gives the pool over all its runs at once (a whole number, 1 to 4096). The last three are optional and say what the runner takes: the runs it holds at once (a whole number from 1), and the most cpus (a number) and memory (bytes) one run may ask for. A runner that leaves one out (a runner from before they existed) has no such limit as far as Vapula knows and is chosen by its cores alone; registering again without one forgets it. `busy` (optional, true or false) and `busy_reason` (optional, one printable line of at most 200 characters, kept only with `busy` true) say whether the host is doing work Vapula did not start, as in a heartbeat; a runner that leaves `busy` out is not busy. `host_cores` (optional, a whole number from 1 to 4096) and `cores_in_use_elsewhere` (optional, a number from 0 to 4096) are as in a heartbeat; a registration without them forgets them. `warm_slots` (optional, true or false) says the runner takes a request with `warm`; a runner that leaves it out is one from before warm slots, and is sent such a request only when no host says it takes them. Registering forgets the slots the host's heartbeats listed. The host's name is the runner's name in `compute.runners`; a `name` in the body must equal it (403). `data_url` must be `http://host:port` and nothing more: no other scheme, no credentials, path, query or fragment, not a wildcard or multicast address (400). It is not compared with the address the request came from: Vapula may sit behind a proxy, and a runner may listen on another interface than the one it calls from. Clients upload their working tree to this address, so a runner token is trusted with that, as the runner itself is. Registering counts as a heartbeat and does not re-enable a host the owner disabled. Answers `{"name", "enabled", "data_url", "heartbeat_seconds": 5}`.
 
 ### POST /api/v1/compute/hosts/heartbeat
 
-Runner only. `{"pressure": 2.5, "running_runs": ["r-..."], "disk": {"warm_bytes": 0, "cache_bytes": 0}, "slots": [{"key": "af2893df266cfc7752f16f7d4a29e1b7", "free": true}]}`: the CPU pressure reading (or null), the run ids the runner holds, optionally its warm and cache disk use, and optionally the warm slots it holds: at most 64, each the 32 hex digits of the slot's key and whether no run holds it, each key once (400 otherwise). A heartbeat without `slots` keeps the last list. Optionally also `"busy": true, "busy_reason": "another process holds the lock file /home/bench/sundering-eval/lock"`: the host is doing work Vapula did not start, and is given no run until a heartbeat says otherwise. Each heartbeat sets it anew: one without `busy` (a runner from before it), or with `busy` false, says the host is not busy. The reason is shown with the pool and used for nothing. Optionally also `"host_cores": 12, "cores_in_use_elsewhere": 9.6`: all the cores the host has (a whole number from 1 to 4096), and how many of them work that is not the runner's own runs was using, averaged over about the last 30 seconds (a number from 0 to 4096; from `/proc/stat`, less what the runner's run containers used). Vapula gives the host a run only while `host_cores` less `cores_in_use_elsewhere` less the cores of the runs it has there covers the run. Each heartbeat sets both anew: one without them (a runner from before vap-oq6f.58, or one that cannot measure) says nothing, and every core of the host then counts as idle. What a runner lists is kept with its own host and read for that host alone: a runner can make its own host preferred for a tree, as it could by reporting less pressure, and can say nothing of another host. 409 for a host that has not registered (register again). Answers `{"stop": ["r-..."]}`: the listed runs of this host that their client stopped. A run of another host, or an id Vapula does not know, is never in it.
+Runner only. `{"pressure": 2.5, "running_runs": ["r-..."], "disk": {"warm_bytes": 0, "cache_bytes": 0}, "slots": [{"key": "af2893df266cfc7752f16f7d4a29e1b7", "free": true}]}`: the CPU pressure reading (or null), the run ids the runner holds, optionally its warm and cache disk use, and optionally the warm slots it holds: at most 64, each the 32 hex digits of the slot's key and whether no run holds it, each key once (400 otherwise). A heartbeat without `slots` keeps the last list. Optionally also `"busy": true, "busy_reason": "another process holds the lock file /home/bench/example-eval/lock"`: the host is doing work Vapula did not start, and is given no run until a heartbeat says otherwise. Each heartbeat sets it anew: one without `busy` (a runner from before it), or with `busy` false, says the host is not busy. The reason is shown with the pool and used for nothing. Optionally also `"host_cores": 12, "cores_in_use_elsewhere": 9.6`: all the cores the host has (a whole number from 1 to 4096), and how many of them work that is not the runner's own runs was using, averaged over about the last 30 seconds (a number from 0 to 4096; from `/proc/stat`, less what the runner's run containers used). Vapula gives the host a run only while `host_cores` less `cores_in_use_elsewhere` less the cores of the runs it has there covers the run. Each heartbeat sets both anew: one without them (a runner from before vap-oq6f.58, or one that cannot measure) says nothing, and every core of the host then counts as idle. What a runner lists is kept with its own host and read for that host alone: a runner can make its own host preferred for a tree, as it could by reporting less pressure, and can say nothing of another host. 409 for a host that has not registered (register again). Answers `{"stop": ["r-..."]}`: the listed runs of this host that their client stopped. A run of another host, or an id Vapula does not know, is never in it.
 
 ### POST /api/v1/compute/runs/{id}/result
 
@@ -595,4 +595,4 @@ Runner only, for a run given to its own host; any other id is 404. `{"state": "f
 
 ### POST /api/v1/compute/hosts/{name}/disable and POST /api/v1/compute/hosts/{name}/enable
 
-Requires `may_manage_compute`. Takes a pool host out of (or puts it back into) scheduling without restarting the controller. `disable` accepts an optional `{"reason": "..."}` (up to 200 printable characters, shown in `GET /api/v1/compute/pool` and cleared on `enable`). Answers `{"host": "mlbox", "enabled": false, "disabled_reason": "..."}` or `404` for an unknown host. Also exposed via `vapula pool list`, `vapula pool disable <host> [--reason ...]`, and `vapula pool enable <host>`.
+Requires `may_manage_compute`. Takes a pool host out of (or puts it back into) scheduling without restarting the controller. `disable` accepts an optional `{"reason": "..."}` (up to 200 printable characters, shown in `GET /api/v1/compute/pool` and cleared on `enable`). Answers `{"host": "pool-host-1", "enabled": false, "disabled_reason": "..."}` or `404` for an unknown host. Also exposed via `vapula pool list`, `vapula pool disable <host> [--reason ...]`, and `vapula pool enable <host>`.

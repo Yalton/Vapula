@@ -716,7 +716,7 @@ class PythonVerificationTests(unittest.TestCase):
         self.assertTrue(all("python:3.14-slim" in launch for launch in docker.launches()))
 
     def test_without_requires_python_the_python_the_repository_runs_is_used(self):
-        # yalt/MassTranscribeGradio runs on python:3.9-slim; on the newest
+        # acme/ExampleTranscribe runs on python:3.9-slim; on the newest
         # CPython its old pins had no wheels (vap-2h7h).
         for files, image in (({".python-version": "3.10.14\n"}, "python:3.10-slim"),
                              ({".python-version": "# pyenv\npypy3.10\n3.11\n"}, "python:3.11-slim"),

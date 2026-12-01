@@ -69,7 +69,7 @@ def resnapshot(bead_id, issue, event, *, previous_base_label=""):
 
 
 # Tier labels the fleet no longer runs, and the tier each one now means.
-# tier:local-small was the retired Nemotron tier: its tickets run on local.
+# tier:local-small was a retired legacy tier: its tickets run on local.
 # Gitea keeps the old labels; only their beads are relabelled.
 LEGACY_TIERS = {"tier:claude": "tier:frontier", "tier:codex": "tier:frontier",
                 "tier:local-coder": "tier:local", "tier:local-small": "tier:local"}

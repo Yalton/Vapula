@@ -69,7 +69,9 @@ KEYS = {
     "FLEET_SEARXNG_URL": ("", "SearXNG for worker web search; empty for none"),
     "BEADS_SERVER_HOST": ("", "this host's LAN address the shared beads Dolt server binds; empty for no "
                               "shared beads server (the scanner uses only its local queue)"),
-    "FLEET_BEELZE_TUNNEL_HOST": ("", "ssh host of the Beelze MCP tunnel; empty for none"),
+    "FLEET_MCP_TUNNEL_HOST": ("", "ssh host of an optional remote MCP tunnel; empty for none"),
+    "FLEET_MCP_TUNNEL_FORWARD": ("", "optional ssh -L spec (bind:port:target:port) for the remote MCP tunnel"),
+    "FLEET_MCP_TUNNEL_KEY": ("", "optional ssh identity file path for the remote MCP tunnel"),
     "VAPULA_EXPOSURE": ("local", "browser exposure: local or proxy (legacy-lan only for existing installs)"),
     "VAPULA_PUBLIC_ORIGIN": ("", "HTTPS origin, such as https://vapula.example.net, for proxy exposure"),
     "FLEET_ANTIGRAVITY_QUOTA_MODELS": ("", "comma-separated model names whose Antigravity quota gates its work, "
@@ -192,8 +194,18 @@ def _check(key, value):
             "must be docker0's private IPv4 address (172.17.0.1 by default)"
     if key == "FLEET_OPENCODE_MODEL":
         return None if MODEL.fullmatch(value) else "must be a model ID"
-    if key in ("BEADS_SERVER_HOST", "FLEET_BEELZE_TUNNEL_HOST"):
+    if key in ("BEADS_SERVER_HOST", "FLEET_MCP_TUNNEL_HOST"):
         return None if _ipv4(value) or HOSTNAME.fullmatch(value) else "must be an IPv4 address or hostname"
+    if key == "FLEET_MCP_TUNNEL_FORWARD":
+        parts = value.split(":")
+        if len(parts) != 4:
+            return "must be bind_addr:bind_port:target_host:target_port"
+        bind_host, bind_port, target_host, target_port = parts
+        ok_hosts = (_ipv4(bind_host) or HOSTNAME.fullmatch(bind_host)) and (_ipv4(target_host) or HOSTNAME.fullmatch(target_host))
+        ok_ports = all(p.isdigit() and 1 <= int(p) <= 65535 for p in (bind_port, target_port))
+        return None if (ok_hosts and ok_ports) else "must be bind_addr:bind_port:target_host:target_port"
+    if key == "FLEET_MCP_TUNNEL_KEY":
+        return None if value.startswith(("/", "~/")) else "must be an absolute or ~/ path"
     if key == "FLEET_ANTIGRAVITY_QUOTA_MODELS":
         return None if re.fullmatch(r"[a-z0-9.-]+(,[a-z0-9.-]+)*", value) else \
             "must be comma-separated lowercase model names, such as flash"
@@ -274,6 +286,8 @@ def host_env(merged: dict) -> dict:
     ip = merged["FLEET_DOCKER_HOST_IP"]
     env = {key: value for key, value in merged.items() if key not in DEPLOY_ONLY}
     env["FLEET_BROKER_UPSTREAM"] = merged["FLEET_BROKER_UPSTREAM"] or f"http://{ip}:{HEADROOM_PORT}"
+    env["FLEET_MCP_TUNNEL_FORWARD"] = merged["FLEET_MCP_TUNNEL_FORWARD"] or "172.20.0.1:8793:127.0.0.1:18081"
+    env["FLEET_MCP_TUNNEL_KEY"] = merged["FLEET_MCP_TUNNEL_KEY"] or "~/.ssh/fleet-mcp-tunnel"
     env.update({
         "FLEET_BROKER_LISTEN": f"{ip}:{BROKER_PORT}",
         "FLEET_BROKER_URL": f"http://{ip}:{BROKER_PORT}",

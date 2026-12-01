@@ -987,7 +987,7 @@ class LandingTests(BeadFixture, unittest.TestCase):
         self.assertIn("add docs", prompt.call_args.kwargs["follow_ups"])
 
 
-LOCAL_ENGINE = ResolvedEngine("opencode", "local", "qwen3.6-35b-a3b", "http://172.17.0.1:8080/v1")
+LOCAL_ENGINE = ResolvedEngine("opencode", "local", "test-alt-model", "http://172.17.0.1:8080/v1")
 CLAUDE_ENGINE = ResolvedEngine("claude-code", "claude", "sonnet")
 
 
@@ -1019,7 +1019,7 @@ class RetiredSmallTierBeadTests(BeadFixture, unittest.TestCase):
 
     def test_every_bead_runs_on_the_threads_own_agent_without_a_note(self):
         first = self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
-        self.assertEqual((first["bead_seq"], first["provider"], first["model"]), (1, "local", "qwen3.6-35b-a3b"))
+        self.assertEqual((first["bead_seq"], first["provider"], first["model"]), (1, "local", "test-alt-model"))
         self.assertEqual(self.start.call_args.kwargs["engine"], LOCAL_ENGINE)
         self.step()
         self.assertEqual((self.thread()["bead_seq"], self.launched()[0]), (2, "local"))
@@ -1144,8 +1144,8 @@ class SettingsPlanningTests(unittest.TestCase):
             def planner_engine(self, provider, contact_id=None):
                 test.calls.append((provider, contact_id))
                 return {"claude": ResolvedEngine("claude-code", "claude", "sonnet"),
-                        "local": ResolvedEngine("opencode", "local", "qwen3-coder:30b",
-                                                "http://mlbox:11434/v1")}[provider]
+                        "local": ResolvedEngine("opencode", "local", "test-coder-model:30b",
+                                                "http://hosta:11434/v1")}[provider]
 
         cfg = Cfg(CFG.contacts, CFG.repos, CFG.password_scrypt)
         self.eng = engine.Engine(self.store, cfg, self.git, self.cap, workspace_root=self.root, token="T",
@@ -1177,7 +1177,7 @@ class SettingsPlanningTests(unittest.TestCase):
         self.eng.step(self.store.thread(self.tid))
         self.assertEqual(self.calls, [("local", "local")])
         self.assertEqual(self.start.call_args.args[2], "local")
-        self.assertEqual(self.store.current_attempt(self.tid)["model"], "qwen3-coder:30b")
+        self.assertEqual(self.store.current_attempt(self.tid)["model"], "test-coder-model:30b")
         self.assertEqual(self.store.current_attempt(self.tid)["agent"], "local")
 
     def test_planner_worker_capacity_follows_the_agent_that_runs_it(self):

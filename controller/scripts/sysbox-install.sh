@@ -8,7 +8,7 @@
 # The sysbox-ce package's postinst adds "bip": "172.20.0.1/16" and a
 # 172.25.0.0/16 address pool to daemon.json and restarts Docker unless both keys
 # are already set, and refuses to install at all while any container exists.
-# On devhost that would move docker0 off 172.17.0.1 (search, the catalog and
+# That would move docker0 off 172.17.0.1 (search, the catalog and
 # Vapula's worker listener all live there) onto fleet-workers' 172.20.0.0/16.
 # So both keys are written first with the values Docker uses today: docker0's
 # current address and Docker's built-in local pools (moby v29
@@ -28,7 +28,7 @@ URL="https://github.com/nestybox/sysbox/releases/download/v${VERSION}/sysbox-ce_
 SHA256="${SYSBOX_SHA256:-9d6d5484f980d0a17f86c492c1262015c2afb66280bdb97215b79fde6a0261c5}"
 DAEMON_JSON="${SYSBOX_DAEMON_JSON:-/etc/docker/daemon.json}"
 DOCKER_ROOT="${SYSBOX_DOCKER_ROOT:-/var/lib/docker}"
-# devhost's disk was 81% full when this was written (vap-74wp). The package is
+# Keep disk usage in mind when installing (vap-74wp). The package is
 # small; the headroom is for the engine images the live checks pull.
 MIN_FREE_KB=$((5 * 1024 * 1024))
 POOLS='[{"base":"172.17.0.0/16","size":16},{"base":"172.18.0.0/16","size":16},

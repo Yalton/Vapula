@@ -137,7 +137,7 @@ class PublicationReviewTests(unittest.TestCase):
     def test_deploy_json_with_target_missing_from_visible_deploy_hosts_is_rejected(self):
         """vap-7pd3: when deploy-hosts is visible in /workspace and .deploy.json names an unsupported
         target, the reviewer rejects it and publication is blocked."""
-        (self.trusted / "deploy-hosts.json").write_text('{"hosts": ["webbox", "mlbox"]}\n')
+        (self.trusted / "deploy-hosts.json").write_text('{"hosts": ["webbox", "hosta"]}\n')
         (self.trusted / ".deploy.json").write_text('{"target": "unknownbox"}\n')
         self._git("add", "deploy-hosts.json", ".deploy.json")
         diff = self._git("diff", "--cached")
@@ -204,7 +204,7 @@ class PublicationReviewTests(unittest.TestCase):
         from vapula import prompts
         self.assertIn("Vapula has no deploy path for other repositories", prompts.WORK_ORDER_MECHANISM)
         self.assertNotIn(".deploy.json", prompts.WORK_ORDER_MECHANISM)
-        self.assertNotIn("homelab-ops", prompts.WORK_ORDER_MECHANISM)
+        self.assertNotIn("acmeorg-ops", prompts.WORK_ORDER_MECHANISM)
 
     def test_unverified_mechanism_parsing_variants_and_mixed_notes(self):
         """vap-7pd3: regex normalizes bullets, bold/italic markers, spaces before colon, and dashes."""
@@ -213,7 +213,7 @@ class PublicationReviewTests(unittest.TestCase):
             "unverified mechanism: .deploy.json, claimed reader Jenkins",
             "- **unverified mechanism** : .deploy.json, claimed reader Jenkins",
             "* unverified mechanism - stacks/app.yml, claimed reader stacks",
-            "  **Unverified Mechanism:** .deploy.json, claimed reader homelab-ops",
+            "  **Unverified Mechanism:** .deploy.json, claimed reader acmeorg-ops",
             "- *unverified mechanism* — foo.conf, claimed reader other repo",
         ]
         regular = [
@@ -858,14 +858,14 @@ def test_publication_review_accepts_opencode_final_message_without_file(tmp_path
                     "commit", "-q", "-m", "add spec"], check=True)
     head = subprocess.run(["git", "-C", str(trusted), "rev-parse", "HEAD"],
                           check=True, capture_output=True, text=True).stdout.strip()
-    aid = store.new_attempt(tid, f"direct/{tid}", str(tmp_path / "builder"), "local", model="ornith-1.5-q4")
+    aid = store.new_attempt(tid, f"direct/{tid}", str(tmp_path / "builder"), "local", model="test-local-model")
     store.update_attempt(aid, stage="committed", starting_sha=base, commit_sha=head, finished_at="now")
     store.set_state(tid, "publishing")
     engine._write_private(engine.pr_body_path(trusted), "Approved task: add shot-spec section")
     engine._write_private(engine.review_input_path(trusted), json.dumps({
         "intent": "Approved task", "summary": "Added shot-spec", "assumptions": "none", "verification": "true"}))
 
-    resolved = fleet_settings.ResolvedEngine("opencode", "local", "ornith-1.5-q4", "http://local")
+    resolved = fleet_settings.ResolvedEngine("opencode", "local", "test-local-model", "http://local")
     worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
     final_msg = (
         "Looks clean.\n```json\n"
@@ -913,14 +913,14 @@ def test_publication_review_retries_once_when_verdict_missing_then_stalls(tmp_pa
                     "commit", "-q", "-m", "add spec"], check=True)
     head = subprocess.run(["git", "-C", str(trusted), "rev-parse", "HEAD"],
                           check=True, capture_output=True, text=True).stdout.strip()
-    aid = store.new_attempt(tid, f"direct/{tid}", str(tmp_path / "builder"), "local", model="ornith-1.5-q4")
+    aid = store.new_attempt(tid, f"direct/{tid}", str(tmp_path / "builder"), "local", model="test-local-model")
     store.update_attempt(aid, stage="committed", starting_sha=base, commit_sha=head, finished_at="now")
     store.set_state(tid, "publishing")
     engine._write_private(engine.pr_body_path(trusted), "Approved task")
     engine._write_private(engine.review_input_path(trusted), json.dumps({
         "intent": "Approved task", "summary": "Added shot-spec", "assumptions": "none", "verification": "true"}))
 
-    resolved = fleet_settings.ResolvedEngine("opencode", "local", "ornith-1.5-q4", "http://local")
+    resolved = fleet_settings.ResolvedEngine("opencode", "local", "test-local-model", "http://local")
     worker = isolation.Worker("fleet-direct-review", "http://e", "k", "c", isolation.OPENCODE)
     prompts_seen = []
 

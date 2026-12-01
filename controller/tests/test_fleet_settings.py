@@ -49,7 +49,7 @@ class ValidationTests(unittest.TestCase):
     def test_sample_round_trips(self):
         settings = fleet_settings.validate(sample())
         self.assertEqual(settings.to_json(), sample())
-        self.assertEqual(settings.agent("local").engine.model, "ornith-1.5-q4")
+        self.assertEqual(settings.agent("local").engine.model, "test-local-model")
         self.assertIsNone(settings.agent("nobody"))
 
     def test_running_agent_limit_defaults_and_round_trips_only_when_set(self):
@@ -68,12 +68,12 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(old.agent("frontier").engine.fallback_model, "")
         with self.assertRaises(ValueError):
             old.engine_for(old.agent("frontier"), "local")
-        raw["agents"][3]["engine"]["fallback_model"] = "qwen3.6-35b-a3b"
+        raw["agents"][3]["engine"]["fallback_model"] = "test-alt-model"
         configured = fleet_settings.validate(raw)
         self.assertEqual(configured.to_json(), raw)
         resolved = configured.engine_for(configured.agent("frontier"), "local")
         self.assertEqual((resolved.runtime, resolved.provider, resolved.model, resolved.endpoint),
-                         ("opencode", "local", "qwen3.6-35b-a3b", raw["fleet"]["local_endpoint"]))
+                         ("opencode", "local", "test-alt-model", raw["fleet"]["local_endpoint"]))
         raw["agents"][3]["engine"]["fallback_model"] = " bad "
         self.assertEqual(field_of(raw), "agents.3.engine.fallback_model")
 
@@ -202,7 +202,7 @@ class ValidationTests(unittest.TestCase):
             (lambda r: r["fleet"].update(local_endpoint="http:///v1"), "fleet.local_endpoint"),
             (lambda r: r["fleet"].pop("local_endpoint"), "fleet"),
             # Retired with the local-small tier: validate() refuses it; load() upgrades it away.
-            (lambda r: r["fleet"].update(local_small_endpoint="http://mlbox:8787/v1"), "fleet"),
+            (lambda r: r["fleet"].update(local_small_endpoint="http://hosta:8787/v1"), "fleet"),
         ]
         for change, field in cases:
             raw = sample()
@@ -261,43 +261,43 @@ class ValidationTests(unittest.TestCase):
 
     def test_the_endpoint_loses_its_trailing_slash(self):
         raw = sample()
-        raw["fleet"]["local_endpoint"] = "http://mlbox:11434/v1/"
-        self.assertEqual(fleet_settings.validate(raw).fleet.local_endpoint, "http://mlbox:11434/v1")
+        raw["fleet"]["local_endpoint"] = "http://hosta:11434/v1/"
+        self.assertEqual(fleet_settings.validate(raw).fleet.local_endpoint, "http://hosta:11434/v1")
 
     def test_trusted_labelers_are_optional_and_round_trip(self):
         raw = sample()
         self.assertEqual(fleet_settings.validate(raw).fleet.trusted_labelers, ())
         self.assertNotIn("trusted_labelers", fleet_settings.validate(raw).to_json()["fleet"])
-        raw["fleet"]["trusted_labelers"] = ["purple-bot", "Ancilla.bot", "PURPLE-BOT"]
+        raw["fleet"]["trusted_labelers"] = ["purple-bot", "CiBot.bot", "PURPLE-BOT"]
         settings = fleet_settings.validate(raw)
-        self.assertEqual(settings.fleet.trusted_labelers, ("purple-bot", "Ancilla.bot"))
-        self.assertEqual(settings.to_json()["fleet"]["trusted_labelers"], ["purple-bot", "Ancilla.bot"])
+        self.assertEqual(settings.fleet.trusted_labelers, ("purple-bot", "CiBot.bot"))
+        self.assertEqual(settings.to_json()["fleet"]["trusted_labelers"], ["purple-bot", "CiBot.bot"])
         self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
 
     def test_repo_trusted_labelers_are_optional_and_round_trip(self):
         raw = sample()
         self.assertEqual(fleet_settings.validate(raw).fleet.repo_trusted_labelers, ())
         self.assertNotIn("repo_trusted_labelers", fleet_settings.validate(raw).to_json()["fleet"])
-        raw["fleet"]["repo_trusted_labelers"] = {"yalt/Vapula": ["purple-bot", "PURPLE-BOT", "ancilla"],
+        raw["fleet"]["repo_trusted_labelers"] = {"acme/Vapula": ["purple-bot", "PURPLE-BOT", "cibot"],
                                                  "acme/tools": []}
         settings = fleet_settings.validate(raw)
         self.assertEqual(settings.fleet.repo_trusted_labelers,
-                         (("yalt/Vapula", ("purple-bot", "ancilla")), ("acme/tools", ())))
+                         (("acme/Vapula", ("purple-bot", "cibot")), ("acme/tools", ())))
         self.assertEqual(settings.to_json()["fleet"]["repo_trusted_labelers"],
-                         {"yalt/Vapula": ["purple-bot", "ancilla"], "acme/tools": []})
+                         {"acme/Vapula": ["purple-bot", "cibot"], "acme/tools": []})
         self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
 
     def test_org_owners_are_optional_and_round_trip(self):
         raw = sample()
         self.assertEqual(fleet_settings.validate(raw).fleet.org_owners, ())
         self.assertNotIn("org_owners", fleet_settings.validate(raw).to_json()["fleet"])
-        raw["fleet"]["org_owners"] = {"agents": "yalt", "Acme": "dev-login"}
+        raw["fleet"]["org_owners"] = {"agents": "acme", "Acme": "dev-login"}
         settings = fleet_settings.validate(raw)
-        self.assertEqual(settings.fleet.org_owners, (("agents", "yalt"), ("Acme", "dev-login")))
+        self.assertEqual(settings.fleet.org_owners, (("agents", "acme"), ("Acme", "dev-login")))
         self.assertEqual(settings.fleet.org_owner("acme"), "dev-login")
         self.assertIsNone(settings.fleet.org_owner("other"))
         self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
-        for bad in ({"agents": ["yalt"]}, {"agents": "no spaces"}, {"agents": "a", "AGENTS": "b"}, ["agents"]):
+        for bad in ({"agents": ["acme"]}, {"agents": "no spaces"}, {"agents": "a", "AGENTS": "b"}, ["agents"]):
             raw["fleet"]["org_owners"] = bad
             with self.subTest(bad=bad), self.assertRaises(fleet_settings.SettingsError):
                 fleet_settings.validate(raw)
@@ -312,15 +312,15 @@ class ValidationTests(unittest.TestCase):
         settings = fleet_settings.validate(raw)
         self.assertEqual(settings.fleet.grant_skip(), frozenset())
         self.assertEqual(settings.to_json()["fleet"]["bot_grant_skip"], [])
-        raw["fleet"]["bot_grant_skip"] = ["yalt/Vapula", "YALT/vapula", "acme/tools"]
+        raw["fleet"]["bot_grant_skip"] = ["acme/Vapula", "ACME/vapula", "acme/tools"]
         settings = fleet_settings.validate(raw)
-        self.assertEqual(settings.fleet.bot_grant_skip, ("yalt/Vapula", "acme/tools"))
+        self.assertEqual(settings.fleet.bot_grant_skip, ("acme/Vapula", "acme/tools"))
         self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
-        self.assertEqual(settings.fleet.grant_skip(), {"yalt/vapula", "acme/tools"})
+        self.assertEqual(settings.fleet.grant_skip(), {"acme/vapula", "acme/tools"})
 
     def test_invalid_bot_grant_skip_is_refused_at_its_field(self):
         field = "fleet.bot_grant_skip"
-        for value, where in (("yalt/r", field), (["no-slash"], f"{field}.0"),
+        for value, where in (("acme/r", field), (["no-slash"], f"{field}.0"),
                              (["o/r", 3], f"{field}.1"), ([f"o/r{i}" for i in range(201)], field)):
             raw = sample()
             raw["fleet"]["bot_grant_skip"] = value
@@ -329,14 +329,14 @@ class ValidationTests(unittest.TestCase):
 
     def test_repo_trusted_labelers_match_the_repo_in_any_case(self):
         raw = sample()
-        raw["fleet"]["repo_trusted_labelers"] = {"yalt/Vapula": ["ancilla"]}
+        raw["fleet"]["repo_trusted_labelers"] = {"acme/Vapula": ["cibot"]}
         fleet = fleet_settings.validate(raw).fleet
-        self.assertEqual(fleet.labelers_for("YALT/vapula"), ("ancilla",))
-        self.assertEqual(fleet.labelers_for("yalt/other"), ())
+        self.assertEqual(fleet.labelers_for("ACME/vapula"), ("cibot",))
+        self.assertEqual(fleet.labelers_for("acme/other"), ())
 
     def test_invalid_repo_trusted_labelers_are_refused_at_their_field(self):
         field = "fleet.repo_trusted_labelers"
-        for value, where in ((["yalt/r"], field), ({f"o/r{i}": [] for i in range(101)}, field),
+        for value, where in ((["acme/r"], field), ({f"o/r{i}": [] for i in range(101)}, field),
                              ({"no-slash": []}, f"{field}.no-slash"), ({"a/b/c": []}, f"{field}.a/b/c"),
                              ({"o/r": [], "O/R": []}, f"{field}.O/R"),
                              ({"o/r": "purple-bot"}, f"{field}.o/r"), ({"o/r": ["x"] * 51}, f"{field}.o/r"),
@@ -363,8 +363,8 @@ class EngineTests(unittest.TestCase):
     def test_local_engine_carries_the_fleet_endpoint(self):
         local = self.settings.agent("local")
         self.assertEqual(self.settings.engine_for(local), fleet_settings.ResolvedEngine(
-            "opencode", "local", "ornith-1.5-q4", "http://172.17.0.1:8787/v1"))
-        self.assertEqual(self.settings.engine_for(local, "local").model, "ornith-1.5-q4")
+            "opencode", "local", "test-local-model", "http://172.17.0.1:8787/v1"))
+        self.assertEqual(self.settings.engine_for(local, "local").model, "test-local-model")
         with self.assertRaises(ValueError):
             self.settings.engine_for(local, "claude")
 
@@ -397,7 +397,7 @@ class EngineTests(unittest.TestCase):
 
     def test_summaries(self):
         self.assertEqual(self.settings.agent("local").engine.summary(),
-                         "OpenCode · local · ornith-1.5-q4")
+                         "OpenCode · local · test-local-model")
         self.assertEqual(self.settings.agent("frontier").engine.summary(),
                          "Auto · frontier · opus / gpt-5.6-terra")
         self.assertEqual(self.settings.agent("claude").engine.summary(), "Claude Code · claude · opus")
@@ -442,9 +442,10 @@ class FileCase(unittest.TestCase):
                                       "FLEET_AVATARS_DIR": str(self.avatars)})
         env.start()
         self.addCleanup(env.stop)
-        for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL"):
+        for name in ("FLEET_CLAUDE_MODEL",):
             os.environ.pop(name, None)  # patch.dict restores them
         os.environ["FLEET_OPENCODE_BASE_URL"] = ENDPOINT  # the install configuration's; there is no built-in one
+        os.environ["FLEET_OPENCODE_MODEL"] = "test-local-model"  # likewise: no built-in local model
         # usage.THRESHOLD is read from FLEET_USAGE_THRESHOLD at import: pin it too.
         threshold = patch.object(fleet_settings.usage, "THRESHOLD", 70.0)
         threshold.start()
@@ -462,7 +463,7 @@ class FileTests(FileCase):
         self.assertEqual([(a.id, a.name, a.handle) for a in settings.agents],
                          [("local", "Forge", "forge"), ("claude", "Clio", "clio"), ("frontier", "Nova", "nova")])
         self.assertEqual(settings.engine_for(settings.agent("local")), fleet_settings.ResolvedEngine(
-            "opencode", "local", "ornith-1.5-q4", ENDPOINT))
+            "opencode", "local", "test-local-model", ENDPOINT))
         self.assertNotIn("local_small_endpoint", settings.to_json()["fleet"])
         self.assertEqual(settings.agent("claude").engine.model, "opus")
         self.assertEqual(dict(settings.agent("frontier").engine.models), {"claude": "opus", "codex": "gpt-5.6-terra"})
@@ -479,14 +480,19 @@ class FileTests(FileCase):
         with self.assertRaisesRegex(fleet_settings.SettingsError, "FLEET_OPENCODE_BASE_URL is not set"):
             fleet_settings.migrate(copy_avatars=False)
 
+    def test_migration_without_an_install_model_names_the_key(self):
+        os.environ.pop("FLEET_OPENCODE_MODEL")
+        with self.assertRaisesRegex(fleet_settings.SettingsError, "FLEET_OPENCODE_MODEL is not set"):
+            fleet_settings.migrate(copy_avatars=False)
+
     def test_migration_reads_model_env_and_defaults_without_messenger_json(self):
         os.environ["VAPULA_CONFIG"] = str(Path(self.dir.name) / "missing.json")
-        os.environ["FLEET_OPENCODE_MODEL"] = "qwen3-coder:30b"
-        os.environ["FLEET_OPENCODE_BASE_URL"] = "http://llmhost:8080/v1/"
+        os.environ["FLEET_OPENCODE_MODEL"] = "test-coder-model:30b"
+        os.environ["FLEET_OPENCODE_BASE_URL"] = "http://modelhost:8080/v1/"
         settings = fleet_settings.validate(fleet_settings.migrate(copy_avatars=False))
         self.assertEqual([a.id for a in settings.agents], ["local", "claude", "codex", "frontier"])
-        self.assertEqual(settings.agent("local").engine.model, "qwen3-coder:30b")
-        self.assertEqual(settings.fleet.local_endpoint, "http://llmhost:8080/v1")
+        self.assertEqual(settings.agent("local").engine.model, "test-coder-model:30b")
+        self.assertEqual(settings.fleet.local_endpoint, "http://modelhost:8080/v1")
         self.assertEqual({a.avatar for a in settings.agents}, {""})
         self.assertFalse(self.avatars.exists())
 
@@ -729,16 +735,16 @@ def old_settings():
     return raw
 
 
-# The live devhost file's shape when the local-small tier was retired (2026-10-12):
+# The live ctrlhost file's shape when the local-small tier was retired (2026-10-12):
 # Pip on local-small, its endpoint, and a team.
 LIVE_BEFORE_RETIREMENT = {
     "version": 12,
     "agents": [
         {"id": "local", "name": "Forge", "handle": "forge", "avatar": "local-e0cdb706fd58.webp",
-         "engine": {"runtime": "opencode", "provider": "local", "model": "ornith-1.5-q4"},
+         "engine": {"runtime": "opencode", "provider": "local", "model": "test-local-model"},
          "modes": ["tickets", "direct"], "archived": False},
         {"id": "pip", "name": "Pip", "handle": "pip", "avatar": "",
-         "engine": {"runtime": "opencode", "provider": "local-small", "model": "nemotron-lightning:128k"},
+         "engine": {"runtime": "opencode", "provider": "local-small", "model": "test-small-model"},
          "modes": ["tickets"], "archived": False},
         {"id": "claude", "name": "Clio", "handle": "clio", "avatar": "claude-073a649105bf.webp",
          "engine": {"runtime": "claude-code", "provider": "claude", "model": "opus"},
@@ -819,7 +825,7 @@ class UpgradeTests(FileCase):
 
     def test_a_file_without_a_team_gains_the_default_team(self):
         raw = sample()
-        raw["fleet"]["local_small_endpoint"] = "http://mlbox:8787/v1"  # after the second engine, before the team
+        raw["fleet"]["local_small_endpoint"] = "http://hosta:8787/v1"  # after the second engine, before the team
         del raw["team"]
         self.path.write_text(json.dumps(raw))
         settings = fleet_settings.load(self.path)
@@ -827,37 +833,12 @@ class UpgradeTests(FileCase):
                          fleet_settings.default_team(raw["agents"]))
         self.assertEqual(settings.fleet.local_endpoint, raw["fleet"]["local_endpoint"])  # not a pre-engine file
 
-    def test_a_local_agent_on_nemotron_moves_to_the_default_model_in_any_file(self):
-        raw = sample()  # a current file: a team and no small endpoint
-        raw["agents"][0]["engine"]["model"] = "nemotron-lightning:128k"
-        raw["agents"].append({"id": "anvil", "name": "Anvil", "handle": "anvil", "avatar": "",
-                              "engine": {"runtime": "opencode", "provider": "local", "model": "qwen3-coder:30b"},
-                              "modes": ["direct"], "archived": False})
-        self.assertTrue(fleet_settings.needs_upgrade(raw))
-        self.write_old(raw)
-        settings = fleet_settings.load()
-        self.assertEqual(settings.version, raw["version"] + 1)
-        self.assertEqual(settings.agent("local").engine.model, "ornith-1.5-q4")
-        self.assertEqual(settings.agent("anvil").engine.model, "qwen3-coder:30b")  # the owner's choice stays
-        self.assertEqual(settings.fleet.local_endpoint, raw["fleet"]["local_endpoint"])
-        self.assertFalse(fleet_settings.needs_upgrade(json.loads(self.path.read_text())))
-
     def test_the_old_endpoint_is_replaced_by_the_new_server(self):
         self.write_old()
         settings = fleet_settings.load()
         self.assertEqual(settings.fleet.local_endpoint, ENDPOINT)
         self.assertEqual(set(settings.to_json()["fleet"]), {"usage_threshold", "local_endpoint"})
         self.assertIsNone(settings.agent("pip"))  # the upgrade no longer adds the retired small agent
-
-    def test_old_default_models_move_to_ornith_and_custom_models_stay(self):
-        raw = old_settings()
-        raw["agents"].append({"id": "anvil", "name": "Anvil", "handle": "anvil", "avatar": "",
-                              "engine": {"runtime": "opencode", "provider": "local", "model": "qwen3-coder:30b"},
-                              "modes": ["direct"], "archived": False})
-        self.write_old(raw)
-        settings = fleet_settings.load()
-        self.assertEqual(settings.agent("local").engine.model, "ornith-1.5-q4")
-        self.assertEqual(settings.agent("anvil").engine.model, "qwen3-coder:30b")
         self.assertEqual(settings.agent("claude").engine.model, "opus")
 
     def test_the_live_file_from_before_the_retirement_loads_without_pip_or_its_endpoint(self):
@@ -867,7 +848,7 @@ class UpgradeTests(FileCase):
         self.assertEqual(settings.version, 13)
         self.assertEqual([a.id for a in settings.agents], ["local", "claude", "codex", "frontier"])
         self.assertEqual(settings.fleet.to_json(), {"usage_threshold": 70, "local_endpoint": ENDPOINT})
-        self.assertEqual(settings.agent("local").engine.model, "ornith-1.5-q4")  # the owner's model stays
+        self.assertEqual(settings.agent("local").engine.model, "test-local-model")  # the owner's model stays
         self.assertEqual(settings.team.to_json(), LIVE_BEFORE_RETIREMENT["team"])
         self.assertIsNone(settings.ticket_agent("local-small"))
         self.assertIn("dropped fleet.local_small_endpoint", err.getvalue())

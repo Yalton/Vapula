@@ -119,8 +119,8 @@ class ResumeTests(unittest.TestCase):
 
 class McpTests(unittest.TestCase):
     ENV = {"FLEET_TEAM_MCP_URL": "http://172.20.0.1:8790/team-mcp",
-           "FLEET_BEELZE_MCP_URL": "http://172.20.0.1:8793/mcp", "FLEET_BEELZE_GEMINI_TOKEN": "beelze-secret-1",
-           "FLEET_MLBOX_MCP_URL": "", "FLEET_MLBOX_MCP_TOKEN": ""}
+           "FLEET_FETCH_MCP_URL": "http://172.20.0.1:8793/mcp", "FLEET_FETCH_GEMINI_TOKEN": "fetch-secret-1",
+           "FLEET_MEDIA_MCP_URL": "", "FLEET_MEDIA_MCP_TOKEN": ""}
 
     def setUp(self):
         # These cases are about the team and remote servers; LocalMcpTests covers the stdio ones.
@@ -139,7 +139,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(servers[TEAM_MCP_NAME], {"serverUrl": self.ENV["FLEET_TEAM_MCP_URL"],
                                                   "headers": {"Authorization": "Bearer team-secret-1"},
                                                   "disabled": False})
-        self.assertEqual(servers["beelze"]["headers"], {"Authorization": "Bearer beelze-secret-1"})
+        self.assertEqual(servers["fetch"]["headers"], {"Authorization": "Bearer fetch-secret-1"})
         command = args[-1]
         # Written into the private home after the master's copy, then unset before agy runs.
         self.assertLess(command.index("cp -R"), command.index("FLEET_MCP_CONFIG"))
@@ -147,8 +147,8 @@ class McpTests(unittest.TestCase):
         self.assertIn('> "$HOME/.gemini/config/mcp_config.json"', command)
         flat = " ".join(args)
         self.assertNotIn("team-secret-1", flat)
-        self.assertNotIn("beelze-secret-1", flat)
-        detail = isolation.launch_diagnostic("Bearer team-secret-1 and Bearer beelze-secret-1 rejected", env)
+        self.assertNotIn("fetch-secret-1", flat)
+        detail = isolation.launch_diagnostic("Bearer team-secret-1 and Bearer fetch-secret-1 rejected", env)
         self.assertNotIn("secret-1", detail)
 
     def test_the_written_file_is_what_agy_reads(self):
@@ -165,8 +165,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(written, json.loads(env["FLEET_MCP_CONFIG"]))
 
     def test_no_servers_leaves_the_command_as_before(self):
-        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "", "FLEET_BEELZE_MCP_URL": "",
-                                     "FLEET_MLBOX_MCP_URL": ""}):
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "", "FLEET_FETCH_MCP_URL": "",
+                                     "FLEET_MEDIA_MCP_URL": ""}):
             args, env = antigravity_worker.launch_args(NAME, Path("/w"), "p", "s", Path("/c"), agent_id="gemini")
         self.assertNotIn("FLEET_MCP_CONFIG", env)
         self.assertEqual(args[-1], antigravity_worker.COMMAND)
@@ -188,8 +188,8 @@ class LocalMcpTests(unittest.TestCase):
     """The image's stdio MCP servers, as a Claude Code worker gets them (vap-ukd4)."""
 
     def launch(self, **kwargs):
-        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "", "FLEET_BEELZE_MCP_URL": "",
-                                     "FLEET_MLBOX_MCP_URL": ""}):
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "", "FLEET_FETCH_MCP_URL": "",
+                                     "FLEET_MEDIA_MCP_URL": ""}):
             return antigravity_worker.launch_args(NAME, Path("/w"), "p", "s", Path("/c"), **kwargs)
 
     def test_a_writing_worker_gets_the_images_stdio_servers_in_agys_format(self):

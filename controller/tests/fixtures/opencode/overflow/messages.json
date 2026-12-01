@@ -13,7 +13,7 @@
    "agent": "build",
    "model": {
     "providerID": "fleet",
-    "modelID": "nemotron-lightning:128k"
+    "modelID": "test-small-model"
    }
   },
   "parts": [
@@ -36,7 +36,7 @@
     "completed": 1791150584869
    },
    "parentID": "msg_108e4c2bc001w33HCk0pfN0E28",
-   "modelID": "nemotron-lightning:128k",
+   "modelID": "test-small-model",
    "providerID": "fleet",
    "mode": "build",
    "agent": "build",
@@ -139,7 +139,7 @@
     "completed": 1791150585099
    },
    "parentID": "msg_108e4c2bc001w33HCk0pfN0E28",
-   "modelID": "nemotron-lightning:128k",
+   "modelID": "test-small-model",
    "providerID": "fleet",
    "mode": "build",
    "agent": "build",
@@ -174,7 +174,7 @@
    "agent": "build",
    "model": {
     "providerID": "fleet",
-    "modelID": "nemotron-lightning:128k"
+    "modelID": "test-small-model"
    }
   },
   "parts": [
@@ -198,7 +198,7 @@
     "completed": 1791150605423
    },
    "parentID": "msg_108e4f511001XxlPpbPvcyCXub",
-   "modelID": "nemotron-lightning:128k",
+   "modelID": "test-small-model",
    "providerID": "fleet",
    "mode": "compaction",
    "agent": "compaction",
@@ -283,7 +283,7 @@
    "agent": "build",
    "model": {
     "providerID": "fleet",
-    "modelID": "nemotron-lightning:128k"
+    "modelID": "test-small-model"
    }
   },
   "parts": [
@@ -314,7 +314,7 @@
     "completed": 1791150607833
    },
    "parentID": "msg_108e5447b001yALlCJOVCIpzfq",
-   "modelID": "nemotron-lightning:128k",
+   "modelID": "test-small-model",
    "providerID": "fleet",
    "mode": "build",
    "agent": "build",

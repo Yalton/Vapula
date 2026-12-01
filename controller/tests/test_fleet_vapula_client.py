@@ -69,7 +69,7 @@ class MessengerClientTests(unittest.TestCase):
         self.assertEqual(seen, [vapula_client.TIMEOUT, 5])
 
     def create(self, ref="fleet-vap-reporting-1", **overrides):
-        args = {"repo": "yalt/lab", "instruction": "Work these beads.", "team": SAMPLE["team"],
+        args = {"repo": "acme/lab", "instruction": "Work these beads.", "team": SAMPLE["team"],
                 "standing_team_id": "reporting", "client_ref": ref, **overrides}
         return vapula_client.create_team_job(**args)
 
@@ -78,7 +78,7 @@ class MessengerClientTests(unittest.TestCase):
         self.assertTrue(created)
         row = self.store.thread(job["id"])
         self.assertEqual((row["kind"], row["repo"], row["api_client"], row["client_ref"]),
-                         ("team", "yalt/lab", "fleet", "fleet-vap-reporting-1"))
+                         ("team", "acme/lab", "fleet", "fleet-vap-reporting-1"))
         self.assertEqual((job["team"], job["state"], job["done"]), (SAMPLE["team"], "queued", False))
         again, created = self.create()
         self.assertEqual((again["id"], created), (job["id"], False))

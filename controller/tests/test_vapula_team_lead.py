@@ -283,10 +283,10 @@ class ActionTests(TeamCase):
         self.assertNotIn("o__gone", prompt)
 
     def test_read_repos_stays_inside_an_api_clients_repositories(self):
-        scoped = ApiClient("ancilla", "0" * 64, ("frontier",), ("o/*",))
+        scoped = ApiClient("cibot", "0" * 64, ("frontier",), ("o/*",))
         self.cfg._cfg = dataclasses.replace(self.cfg._cfg, api_clients=(scoped,))
         self.job = self.store.create_team("o/r", "Add co-op mode", dict(TEAM), ["o/r", "o/kit"],
-                                          api_client="ancilla")
+                                          api_client="cibot")
         self.git.repo_exists.return_value = True
         self.tick()
         self.lead_says({"read_repos": ["x/secret"]})

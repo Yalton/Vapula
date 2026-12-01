@@ -16,7 +16,7 @@ GOOD = {
         {"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["tickets", "direct"]},
         {"id": "claude", "name": "Claude", "tier": "frontier", "provider": "claude", "modes": ["direct"]},
     ],
-    "repos": ["yalt/agent-integration-lab"],
+    "repos": ["acme/agent-integration-lab"],
     "password_scrypt": "",
     "max_direct_workers": 2,
 }
@@ -42,7 +42,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(loaded.contact("claude").provider, "claude")
         self.assertEqual(loaded.contact("local").modes, ("tickets", "direct"))
         self.assertIsNone(loaded.contact("nobody"))
-        self.assertEqual(loaded.repos, ("yalt/agent-integration-lab",))
+        self.assertEqual(loaded.repos, ("acme/agent-integration-lab",))
 
     def test_rejects_bad_fields(self):
         cases = [

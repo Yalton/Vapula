@@ -263,7 +263,7 @@ class OrchestratorReportLoopIntegrationTests(unittest.TestCase):
         self.store = Store(self.root / "vapula.db")
         self.cfg = Config(
             (Contact("local", "Local", "local", None, ("direct",)),),
-            ("yalt/*", "business/*"),
+            ("acme/*", "business/*"),
             config.hash_password("pw"),
             public_url="https://vapula.test",
             orchestrator=OrchestratorConfig(daily_cap=20, timezone="America/Chicago", digest_interval_seconds=600),

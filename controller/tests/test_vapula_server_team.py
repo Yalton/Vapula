@@ -73,7 +73,7 @@ class BlankRepositoryJobTests(TeamCase):
     def submit(self):
         status, _, raw = self.app.handle("POST", "/api/threads",
                                          {"Content-Type": "application/json", "Cookie": self.cookie},
-                                         json.dumps({"kind": "team", "instruction": "Build homelab-status",
+                                         json.dumps({"kind": "team", "instruction": "Build acmeorg-status",
                                                      "repos": [], "epic_mode": True}).encode())
         self.assertEqual(status, 201, raw)
         self.job = json.loads(raw)["thread"]["id"]
@@ -83,7 +83,7 @@ class BlankRepositoryJobTests(TeamCase):
         self.assertEqual((self.submit()["repo"], Store.repos(self.thread())), ("", []))
         self.tick()
         job = self.thread()
-        self.assertTrue(job["repo"].startswith("fleet/build-homelab-status-"))
+        self.assertTrue(job["repo"].startswith("fleet/build-acmeorg-status-"))
         self.assertEqual(Store.repos(job), [job["repo"]])
         self.assertEqual((job["repo_created"], job["state"]), (1, "leading"))
         self.git.create_org_repo.assert_called_once_with("fleet", job["repo"].split("/", 1)[1],
@@ -155,40 +155,40 @@ class BlankRepositoryJobTests(TeamCase):
 class TeamApiTests(ServerCase):
     def test_contacts_show_frontier_fallback_model_before_job_starts(self):
         raw = json.loads(self.settings_path.read_text())
-        next(a for a in raw["agents"] if a["id"] == "frontier")["engine"]["fallback_model"] = "ornith-1.5-q4"
+        next(a for a in raw["agents"] if a["id"] == "frontier")["engine"]["fallback_model"] = "test-local-model"
         self.settings_path.write_text(json.dumps(raw))
         contacts = self.json("GET", "/api/contacts")[1]
         self.assertEqual(next(c for c in contacts if c["id"] == "frontier")["fallback_model"],
-                         "ornith-1.5-q4")
+                         "test-local-model")
 
     def test_detail_shows_the_actual_models_used_by_team_roles(self):
         job = self.create()[1]["thread"]["id"]
         self.store.add_pieces(job, [piece("p1")])
-        for role, piece_id, agent, model in (("lead", "", "frontier", "ornith-1.5-q4"),
-                                             ("builder", "p1", "local", "ornith-1.5-q4"),
-                                             ("piece-review", "p1", "local", "ornith-1.5-q4")):
+        for role, piece_id, agent, model in (("lead", "", "frontier", "test-local-model"),
+                                             ("builder", "p1", "local", "test-local-model"),
+                                             ("piece-review", "p1", "local", "test-local-model")):
             self.store.new_attempt(job, "team/test", "/w", "local", model=model,
                                    piece_id=piece_id, role=role, agent=agent)
         detail = self.json("GET", f"/api/threads/{job}")[1]
         self.assertEqual([(a["role"], a["agent"], a["provider"], a["model"])
                           for a in detail["team_attempts"]],
-                         [("lead", "frontier", "local", "ornith-1.5-q4"),
-                          ("builder", "local", "local", "ornith-1.5-q4"),
-                          ("piece-review", "local", "local", "ornith-1.5-q4")])
+                         [("lead", "frontier", "local", "test-local-model"),
+                          ("builder", "local", "local", "test-local-model"),
+                          ("piece-review", "local", "local", "test-local-model")])
 
     def test_detail_keeps_every_builder_model_that_contributed_to_a_piece(self):
         # A retried build that switched models still counts the earlier model, so a
         # reviewer on that model is flagged as sharing the builder's model.
         job = self.create()[1]["thread"]["id"]
         self.store.add_pieces(job, [piece("p1")])
-        for role, model in (("builder", "ornith-1.5-q4"), ("builder", "claude-opus"),
-                            ("builder", "claude-opus"), ("piece-review", "ornith-1.5-q4"),
+        for role, model in (("builder", "test-local-model"), ("builder", "claude-opus"),
+                            ("builder", "claude-opus"), ("piece-review", "test-local-model"),
                             ("piece-review", "gpt-5")):
             self.store.new_attempt(job, "team/test", "/w", "local", model=model,
                                    piece_id="p1", role=role, agent="local")
         detail = self.json("GET", f"/api/threads/{job}")[1]
         self.assertEqual(sorted((a["role"], a["model"]) for a in detail["team_attempts"]),
-                         [("builder", "claude-opus"), ("builder", "ornith-1.5-q4"),
+                         [("builder", "claude-opus"), ("builder", "test-local-model"),
                           ("piece-review", "gpt-5")])
 
     def test_real_gitea_client_search_create_then_start_team(self):
@@ -482,7 +482,7 @@ class OwnerAgentMessageTests(ServerCase):
                                             api_clients=(client(repos=("o/*",)),),
                                             team_limits=(("messages_per_job", 4),)), self.settings_path)
         self.app.cfg = self.cfg
-        self.job = self.store.create_team("o/r", "x", dict(TEAM), ["o/r"], api_client="ancilla", client_ref="r1")
+        self.job = self.store.create_team("o/r", "x", dict(TEAM), ["o/r"], api_client="cibot", client_ref="r1")
         self.store.add_pieces(self.job, [piece("p1"), piece("p2")])
         self.path = f"/api/threads/{self.job}/agent-messages"
 
@@ -570,7 +570,7 @@ class OwnerAgentMessageTests(ServerCase):
                                   ({"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"}, 401),
                                   ({"Content-Type": "application/json", "Cookie": "fm_session=forged"}, 401),
                                   ({"Content-Type": "application/json", "Cookie": self.cookie,
-                                    "Origin": "http://evil.example", "Host": "devhost:8800"}, 403),
+                                    "Origin": "http://evil.example", "Host": "ctrlhost:8800"}, 403),
                                   ({"Content-Type": "text/plain", "Cookie": self.cookie}, 415)):
             with self.subTest(headers=headers):
                 self.assertEqual(self.app.handle("POST", self.path, headers, raw)[0], expected)

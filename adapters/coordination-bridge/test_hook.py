@@ -300,12 +300,12 @@ class HookTests(unittest.TestCase):
         worktree = self.root / "linked"
         subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", str(worktree)], check=True)
         self.assertEqual(hook.beads_database(str(worktree)), "vap")
-        for name in ("AlephNought", "Ancilla_Suite", "my_repo-2"):  # beads-enroll's names, an older one
+        for name in ("AlephNought", "Example_Suite", "my_repo-2"):  # beads-enroll's names, an older one
             metadata.write_text(json.dumps({"dolt_mode": "server", "dolt_database": name}))
             self.assertEqual(hook.beads_database(str(main)), name)
         for value in ({"dolt_mode": "embedded", "dolt_database": "vap"},
                       {"dolt_mode": "server", "dolt_database": "Bad Name"},
-                      {"dolt_mode": "server", "dolt_database": "Ancilla-Suite"}, ["vap"]):
+                      {"dolt_mode": "server", "dolt_database": "Example-Suite"}, ["vap"]):
             metadata.write_text(json.dumps(value))
             self.assertIsNone(hook.beads_database(str(main)))
         metadata.write_text("{not json")
@@ -452,14 +452,14 @@ class HookTests(unittest.TestCase):
 
     def test_watcher_registers_without_repository_when_initial_repo_is_refused(self):
         """vap-yuip: a 403/404 repository on initial registration falls back to repository=''."""
-        self.refused_repos.add("Mirrors/Sundering")
+        self.refused_repos.add("Mirrors/ExampleApp")
         with patch.dict(os.environ, self.env):
-            path = hook.state_path("claude-code", "sundering-refused", os.getpid())
+            path = hook.state_path("claude-code", "exampleapp-refused", os.getpid())
         bridge.save_state(path, {
             "ownerPid": os.getpid(), "ownerBirth": hook.process_record(os.getpid())[1],
-            "runtime": "claude-code", "instanceId": "claude-code:sundering-refused",
-            "repository": "Mirrors/Sundering", "model": "claude-opus-5-5",
-            "beadsDatabase": "sundering",
+            "runtime": "claude-code", "instanceId": "claude-code:exampleapp-refused",
+            "repository": "Mirrors/ExampleApp", "model": "claude-opus-5-5",
+            "beadsDatabase": "exampleapp",
         })
         log = path.with_suffix(".log")
         with patch.dict(os.environ, self.env):
@@ -471,8 +471,8 @@ class HookTests(unittest.TestCase):
                 self.assertEqual(state["sessionId"], "cs-123")
                 self.assertEqual(state["repository"], "")
                 regs = [body for kind, body in self.events if kind == "register"]
-                self.assertEqual([r["repository"] for r in regs], ["Mirrors/Sundering", ""])
-                self.assertIn("refused repository Mirrors/Sundering (HTTP 403)", log.read_text())
+                self.assertEqual([r["repository"] for r in regs], ["Mirrors/ExampleApp", ""])
+                self.assertIn("refused repository Mirrors/ExampleApp (HTTP 403)", log.read_text())
             finally:
                 path.with_suffix(".stop").touch()
                 watcher.join(timeout=4)
@@ -485,7 +485,7 @@ class HookTests(unittest.TestCase):
         bridge.save_state(path, {
             "ownerPid": os.getpid(), "ownerBirth": hook.process_record(os.getpid())[1],
             "runtime": "claude-code", "instanceId": "claude-code:outage-reconnect",
-            "repository": "games/Sundering", "model": "claude-opus-5-5",
+            "repository": "games/ExampleApp", "model": "claude-opus-5-5",
         })
         log = path.with_suffix(".log")
         start = time.monotonic()
@@ -991,7 +991,7 @@ class ClientSettingTests(unittest.TestCase):
         """vap-x0f5: repos on GitHub, Bitbucket, or custom Git servers resolve as host/owner/name."""
         self.config.write_text("VAPULA_GITEA_HOST=gitea.example.net\n")
         for label, remote_url, expected in (
-            ("custom-ssh", "ssh://git@git-ssh.other.example/tony/sundering.git", "git-ssh.other.example/tony/sundering"),
+            ("custom-ssh", "ssh://git@git-ssh.other.example/tony/exampleapp.git", "git-ssh.other.example/tony/exampleapp"),
             ("github-https", "https://github.com/octocat/hello-world.git", "github.com/octocat/hello-world"),
             ("bitbucket-scp", "git@bitbucket.org:team/service.git", "bitbucket.org/team/service"),
         ):

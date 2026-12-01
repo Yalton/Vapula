@@ -58,7 +58,7 @@ def trusted_labelers(repo, bot, user_owner=True, *, fleet_settings):
     fleet.org_owners does not list.
     fleet.trusted_labelers adds users fleet-wide, and
     fleet.repo_trusted_labelers adds users for one repository; neither can
-    remove the defaults. Both live in devhost's fleet-settings.json: a
+    remove the defaults. Both live in the controller's fleet-settings.json: a
     repository's own .fleet.json is ignored here, since anyone who can push
     the repository could add themselves to it (vap-7nvb).
     """

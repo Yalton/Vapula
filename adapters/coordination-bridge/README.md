@@ -62,7 +62,7 @@ written: no quotes, no `export`, no variable expansion.
 | --- | --- | --- |
 | `VAPULA_URL` | hooks, bridge, mail MCP, OpenCode plugin, `vapula`, `fleet-handoff` | `http://127.0.0.1:8800` |
 | `VAPULA_GITEA_HOST` | hooks, OpenCode plugin, `beads-init` | no repository is detected from the Git origin |
-| `BEADS_OWNER` | hooks, `beads-init` | no repository counts as the owner's: no embedded-Beads warning, and `beads-init` runs plain `bd init`. It may list several owners (your user and the orgs you run), separated by commas or spaces, for example `yalt,agents` |
+| `BEADS_OWNER` | hooks, `beads-init` | no repository counts as the owner's: no embedded-Beads warning, and `beads-init` runs plain `bd init`. It may list several owners (your user and the orgs you run), separated by commas or spaces, for example `example-owner,example-org` |
 | `BEADS_SERVER_HOST` | `beads-enroll`, `beads-migrate`, `beads-doctor` | `beads-enroll` and `beads-migrate` stop with exit status 2; `beads-doctor` reports it as not set |
 | `FLEET_SKILLS_REPO` | `sync-fleet-skills` | required, unless `--fleet-skills` is given |
 | `FLEET_SKILLS_GITEA_REPO` | `sync-fleet-skills` | `owner/name` taken from the clone URL (needed when the URL is a local path) |

@@ -32,16 +32,16 @@ test("a repository's epics show as a bead graph with what waits on the owner", a
   const asks: string[] = [];
   await page.route("**/api/projects/repo**", (route) => {
     asks.push(new URL(route.request().url()).searchParams.get("repo") ?? "");
-    return route.fulfill({ json: { repo: "yalt/watchtower", database: "watch", state: "ok", view: VIEW,
+    return route.fulfill({ json: { repo: "acme/watchtower", database: "watch", state: "ok", view: VIEW,
       enroll: { prefix: "watchtower", database: "watch", command: "beads-enroll watchtower", fleet_json: { beads: { database: "watch" } } } } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page.getByTestId("project-state")).toContainText("Running");
   await expect(page.getByTestId("project-focus")).toContainText("w-1.2 agent working");
   await expect(page.getByTestId("project-focus").getByRole("button", { name: "Open the live run" })).toBeVisible();
-  expect(asks[0]).toBe("yalt/watchtower");
+  expect(asks[0]).toBe("acme/watchtower");
   const lane = page.getByTestId("epic-lane");
   await expect(lane.getByTestId("epic-state")).toContainText("1/3 done · 1 waiting on you");
   await expect(lane.getByTestId("epic-walk")).toHaveText("Journey walk 1: 0 of 1 journeys passed; 1 bug filed.");
@@ -53,7 +53,7 @@ test("a repository's epics show as a bead graph with what waits on the owner", a
   await expect(page.getByTestId("needs-owner")).toContainText("w-1.3");
   await expect(page.getByTestId("assumptions")).toContainText("w-1.1");
   // The repository is remembered in the pane's list.
-  await expect(page.getByRole("button", { name: "yalt/watchtower" })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("button", { name: "acme/watchtower" })).toHaveAttribute("aria-current", "page");
 });
 
 test("a review that is due but not started says why (vap-u4bf)", async ({ page }) => {
@@ -62,9 +62,9 @@ test("a review that is due but not started says why (vap-u4bf)", async ({ page }
   const view = { ...VIEW, state: "between-runs",
     epics: [{ ...VIEW.epics[0], state: "between-runs" }], beads: [VIEW.beads[0], assumed, waiting, asked] };
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page.getByTestId("project-focus")).toContainText("w-1.2 waiting for review: waiting for codex review usage");
 });
@@ -75,9 +75,9 @@ test("a claimed bead with no live worker is between runs, never Running", async 
   const view = { ...VIEW, state: "between-runs",
     epics: [{ ...VIEW.epics[0], state: "between-runs" }], beads: [VIEW.beads[0], assumed, waiting, asked] };
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page.getByTestId("project-state")).toContainText("Between runs: no agent working now");
   await expect(page.getByTestId("project-state")).not.toContainText("Running");
@@ -90,11 +90,11 @@ test("a claimed bead with no live worker is between runs, never Running", async 
 
 test("an unenrolled repository shows how to enroll it", async ({ page }) => {
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/My-Tool", database: null, state: "no-config", view: null,
+    repo: "acme/My-Tool", database: null, state: "no-config", view: null,
     enroll: { prefix: "My-Tool", database: "My_Tool", command: "beads-enroll My-Tool",
       fleet_json: { beads: { database: "My_Tool" } } } } }));
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/My-Tool");
+  await page.getByLabel("Repository").fill("acme/My-Tool");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const card = page.getByTestId("enroll");
   await expect(card).toContainText("beads-enroll My-Tool");
@@ -104,10 +104,10 @@ test("an unenrolled repository shows how to enroll it", async ({ page }) => {
 
 test("a beads server outage is said, never shown as an empty project", async ({ page }) => {
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "unavailable", view: null,
+    repo: "acme/watchtower", database: "watch", state: "unavailable", view: null,
     enroll: { prefix: "watchtower", database: "watch", command: null, fleet_json: null } } }));
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page.getByTestId("enroll")).toContainText("could not be read");
   await expect(page.getByText("No open epics")).toHaveCount(0);
@@ -120,12 +120,12 @@ test("polls wait for a stalled request instead of piling up", async ({ page }) =
   await page.route("**/api/projects/repo**", async (route) => {
     asks += 1;
     await new Promise<void>((resolve) => { answer = resolve; });
-    await route.fulfill({ json: { repo: "yalt/watchtower", database: "watch", state: "ok",
+    await route.fulfill({ json: { repo: "acme/watchtower", database: "watch", state: "ok",
       view: { ...VIEW, state: "needs-owner" },
       enroll: { prefix: "watchtower", database: "watch", command: null, fleet_json: null } } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect.poll(() => asks).toBe(1);
   await page.clock.runFor(60_000);  // four poll ticks while the first request hangs
@@ -144,7 +144,7 @@ const TWO_EPICS = {
     usage_wait_until: null, agents: [], counts: { total: 1, done: 0, in_progress: 0, needs_owner: 0 } }],
 };
 const project = (extra: Record<string, unknown> = {}) => ({
-  id: "p-0123456789ab", repo: "yalt/watchtower", database: "watch", epics: ["w-2"], agent: "local",
+  id: "p-0123456789ab", repo: "acme/watchtower", database: "watch", epics: ["w-2"], agent: "local",
   past_gate: "on", needs_approval: false, source: "beads", state: "active", labels: "applied", labels_failed: [],
   writing: false,
   created_at: "2026-11-02T18:00:00+00:00", updated_at: "2026-11-02T18:00:00+00:00",
@@ -155,7 +155,7 @@ test("an epic's Assign agent action starts a project for only that epic", async 
   const posted: Record<string, unknown>[] = [];
   let listed = [project({ id: "p-aaaaaaaaaaaa", epics: ["w-1"] })];
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => {
     if (route.request().method() === "GET") return route.fulfill({ json: { projects: listed } });
     posted.push(route.request().postDataJSON());
@@ -165,7 +165,7 @@ test("an epic's Assign agent action starts a project for only that epic", async 
       replaced: [], other_pins: [] } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page.getByRole("region", { name: "Epic w-1" }).getByRole("button", { name: /Assign w-1/ })).toHaveCount(0);
   await page.getByRole("region", { name: "Epic w-2" }).getByRole("button", { name: "Assign w-2 to an agent" }).click();
@@ -175,7 +175,7 @@ test("an epic's Assign agent action starts a project for only that epic", async 
   await form.getByLabel("Agent").selectOption("codex");
   await form.getByRole("button", { name: "Start" }).click();
   await expect.poll(() => posted).toEqual([{
-    repo: "yalt/watchtower", epics: ["w-2"], agent: "codex", past_usage_gate: "inherit",
+    repo: "acme/watchtower", epics: ["w-2"], agent: "codex", past_usage_gate: "inherit",
   }]);
   await expect(page.getByTestId("project").filter({ hasText: "w-2" })).toContainText("Vector");
 });
@@ -184,7 +184,7 @@ test("Assign all open epics preselects the repository's available epics", async 
   const posted: Record<string, unknown>[] = [];
   const view = { ...TWO_EPICS, epics: TWO_EPICS.epics.map((epic) => ({ ...epic, agent: null, team: null })) };
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => {
     if (route.request().method() === "GET") return route.fulfill({ json: { projects: [] } });
     posted.push(route.request().postDataJSON());
@@ -192,7 +192,7 @@ test("Assign all open epics preselects the repository's available epics", async 
       replaced: [], other_pins: [] } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await page.getByRole("button", { name: "Assign all open epics" }).click();
   await page.getByTestId("start-project").getByLabel("Epic w-2").uncheck();
@@ -202,7 +202,7 @@ test("Assign all open epics preselects the repository's available epics", async 
   await form.getByLabel("Agent").selectOption("codex");
   await form.getByRole("button", { name: "Start" }).click();
   await expect.poll(() => posted).toEqual([{
-    repo: "yalt/watchtower", epics: ["w-1", "w-2", "w-3"], agent: "codex", past_usage_gate: "inherit",
+    repo: "acme/watchtower", epics: ["w-1", "w-2", "w-3"], agent: "codex", past_usage_gate: "inherit",
   }]);
 });
 
@@ -212,7 +212,7 @@ test("a project starts from chosen epics, and a partial label write is shown and
   const asked: string[] = [];
   page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.accept(); });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, async (route) => {
     if (route.request().method() === "GET") return route.fulfill({ json: { projects: listed } });
     posted.push(route.request().postDataJSON());
@@ -233,7 +233,7 @@ test("a project starts from chosen epics, and a partial label write is shown and
     return route.fulfill({ json: { project: listed[0] } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page.getByTestId("project")).toHaveCount(1);
   await page.getByRole("button", { name: "New project" }).click();
@@ -246,7 +246,7 @@ test("a project starts from chosen epics, and a partial label write is shown and
   await form.getByLabel("Usage gate").selectOption("on");
   await form.getByRole("button", { name: "Start" }).click();
   await expect(form).toHaveCount(0);
-  const first = { repo: "yalt/watchtower", epics: ["w-2"], agent, past_usage_gate: "on" };
+  const first = { repo: "acme/watchtower", epics: ["w-2"], agent, past_usage_gate: "on" };
   expect(posted).toEqual([first, { ...first, replace: true }]);
   expect(asked[0]).toContain("past the usage gate");  // the "on" choice is confirmed first
   expect(asked[1]).toContain("w-2 is pinned to Vector");
@@ -266,14 +266,14 @@ test("a project starts from chosen epics, and a partial label write is shown and
 test("a project's usage gate is changed from its card", async ({ page }) => {
   const puts: unknown[] = [];
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [project()] } }));
   await page.route("**/api/projects/p-0123456789ab/usage-gate", (route) => {
     puts.push(route.request().postDataJSON());
     return route.fulfill({ json: { project: project({ past_gate: "off" }) } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await page.getByLabel("Usage gate for p-0123456789ab").selectOption("off");
   await expect.poll(() => puts).toEqual([{ past_usage_gate: "off" }]);
@@ -284,7 +284,7 @@ test("taking over pinned epics waits for the owner's yes", async ({ page }) => {
   const posted: unknown[] = [];
   page.on("dialog", (dialog) => void dialog.dismiss());
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => {
     if (route.request().method() === "GET") return route.fulfill({ json: { projects: [] } });
     posted.push(route.request().postDataJSON());
@@ -292,7 +292,7 @@ test("taking over pinned epics waits for the owner's yes", async ({ page }) => {
       pins: [{ epic: "w-1", agent: "claude" }], other_pins: [] } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await page.getByRole("button", { name: "New project" }).click();
   const form = page.getByTestId("start-project");
@@ -307,14 +307,14 @@ test("allowing a project past the usage gate is confirmed first", async ({ page 
   let answer = false;
   page.on("dialog", (dialog) => void (answer ? dialog.accept() : dialog.dismiss()));
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [project({ past_gate: "off" })] } }));
   await page.route("**/api/projects/p-0123456789ab/usage-gate", (route) => {
     puts.push(route.request().postDataJSON());
     return route.fulfill({ json: { project: project({ past_gate: "on" }) } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const gate = page.getByLabel("Usage gate for p-0123456789ab");
   await gate.selectOption("on");
@@ -331,7 +331,7 @@ test("a project is released after a confirm, and the hold is followed", async ({
   const asked: string[] = [];
   page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.accept(); });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: listed } }));
   await page.route("**/api/projects/p-0123456789ab/release", (route) => {
     const releasing = project({ state: "releasing", labels: "pending", writing: true });
@@ -339,7 +339,7 @@ test("a project is released after a confirm, and the hold is followed", async ({
     return route.fulfill({ json: { project: releasing } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const card = page.getByTestId("project");
   await card.getByRole("button", { name: "Release project" }).click();
@@ -359,9 +359,9 @@ test("held beads are listed with the branch their work went to", async ({ page }
   const waiting = bead("w-1.4", "held");
   const view = { ...VIEW, beads: [...VIEW.beads.filter((b) => b.id !== "w-1.2"), held, waiting] };
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view, enroll: ENROLLED } }));
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const list = page.getByTestId("held");
   await expect(list).toContainText("Handed back to you");
@@ -376,14 +376,14 @@ test("a hand-off is confirmed first and names who finishes running work", async 
   let answer = false;
   page.on("dialog", (dialog) => { asked.push(dialog.message()); void (answer ? dialog.accept() : dialog.dismiss()); });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [project()] } }));
   await page.route("**/api/projects/p-0123456789ab/handoff", (route) => {
     posted.push(route.request().postDataJSON());
     return route.fulfill({ json: { project: project({ agent: "claude", labels: "pending", writing: true }) } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const choose = page.getByLabel("Hand off p-0123456789ab");
   await expect(choose.locator("option[value=local]")).toHaveCount(0);  // not to the agent it already runs on
@@ -399,11 +399,11 @@ test("a hand-off is confirmed first and names who finishes running work", async 
 test("after a hand-off the card says the fleet starts now, not at its next pass (vap-4l0m)", async ({ page }) => {
   let scan = "starting";
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [project({
     scan, run: { state: "between-runs", usage_wait_until: null, needs_owner: 0 } })] } }));
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const run = page.getByTestId("project").getByTestId("project-run");
   await expect(run).toHaveText("Starting now: the fleet is scanning for work");
@@ -419,7 +419,7 @@ test("one bead of a running project is given to another agent from its graph box
   let pinned = false;
   const view = () => ({ ...VIEW, beads: [...VIEW.beads, pinned ? { ...ready, labels: ["agent:local"], agent: "local" } : ready] });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: view(), enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: view(), enroll: ENROLLED } }));
   const running = project({ epics: ["w-1"], agent: "claude", run: { state: "running", usage_wait_until: null, needs_owner: 1 } });
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [running] } }));
   await page.route("**/api/projects/p-0123456789ab/beads/**", (route) => {
@@ -429,7 +429,7 @@ test("one bead of a running project is given to another agent from its graph box
       bead: "w-1.4", agent: pinned ? "local" : null, before: pinned ? null : "local" } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const lane = page.getByTestId("epic-lane");
   // Running, done and owner-held beads keep their agent; only open, unclaimed work can be given.
@@ -454,7 +454,7 @@ test("a bead the fleet gave up on is tried again on the agent chosen for it", as
   const posted: unknown[] = [];
   const failed = bead("w-1.4", "failed", { labels: ["fleet:failed", "human"] });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: { ...VIEW, beads: [...VIEW.beads, failed] }, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: { ...VIEW, beads: [...VIEW.beads, failed] }, enroll: ENROLLED } }));
   const running = project({ epics: ["w-1"], agent: "claude", run: { state: "running", usage_wait_until: null, needs_owner: 1 } });
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [running] } }));
   await page.route("**/api/projects/p-0123456789ab/beads/**", (route) => {
@@ -463,7 +463,7 @@ test("a bead the fleet gave up on is tried again on the agent chosen for it", as
       bead: "w-1.4", agent: "local", before: null, retried: true } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await page.getByTestId("epic-lane").locator('[data-bead-id="w-1.4"]').click();
   const panel = page.getByTestId("bead-agent");
@@ -477,14 +477,14 @@ test("starting a project past the usage gate is confirmed first", async ({ page 
   const posted: unknown[] = [];
   page.on("dialog", (dialog) => void dialog.dismiss());
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => {
     if (route.request().method() === "GET") return route.fulfill({ json: { projects: [] } });
     posted.push(route.request().postDataJSON());
     return route.fulfill({ status: 500, json: { error: "unexpected" } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await page.getByRole("button", { name: "New project" }).click();
   const form = page.getByTestId("start-project");
@@ -510,7 +510,7 @@ test("a concept is planned in a chat, and the breakdown is previewed as a bead g
   const posted: Record<string, unknown>[] = [];
   const replies: unknown[] = [];
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: listed } }));
   await page.route("**/api/projects/plan", (route) => {
     posted.push(route.request().postDataJSON());
@@ -528,7 +528,7 @@ test("a concept is planned in a chat, and the breakdown is previewed as a bead g
     return route.fulfill({ status: 202, json: { project: row } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await page.getByRole("button", { name: "New project" }).click();
   const form = page.getByTestId("start-project");
@@ -539,7 +539,7 @@ test("a concept is planned in a chat, and the breakdown is previewed as a bead g
   await form.getByLabel("Agent").selectOption("claude");
   await form.getByRole("button", { name: "Start planning" }).click();
   await expect(form).toHaveCount(0);
-  expect(posted).toEqual([{ repo: "yalt/watchtower", agent: "claude", kind: "concept", text: "A calculator with a CLI",
+  expect(posted).toEqual([{ repo: "acme/watchtower", agent: "claude", kind: "concept", text: "A calculator with a CLI",
     past_usage_gate: "inherit", approval: true }]);
   const planning = page.getByTestId("planning");
   await expect(planning.getByTestId("planning-state")).toContainText("the agent is working");
@@ -579,7 +579,7 @@ test("a planned breakdown is created as beads, then approved or revised", async 
   const asked: string[] = [];
   page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.accept(); });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: listed } }));
   await page.route(/\/api\/projects\/p-0000000000bb\/(create-beads|approve|revise)$/, (route) => {
     const action = new URL(route.request().url()).pathname.split("/").pop()!;
@@ -594,7 +594,7 @@ test("a planned breakdown is created as beads, then approved or revised", async 
     return route.fulfill({ status: action === "create-beads" ? 202 : 200, json: { project: next } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await page.getByRole("button", { name: "Open the plan" }).click();
   const planning = page.getByTestId("planning");
@@ -633,10 +633,10 @@ test("releasing a plan whose first write began says its beads are closed", async
   const asked: string[] = [];
   page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.dismiss(); });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
+    repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: rows } }));
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const cards = page.getByTestId("project");
   await expect(cards.nth(1).getByTestId("project-run")).toHaveText("Releasing: closing the plan's beads");
@@ -652,7 +652,7 @@ test("beads waiting for approval outside any plan are approved or dismissed", as
   const asked: string[] = [];
   page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.accept(); });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: { ...VIEW, pending_approval: pending },
+    repo: "acme/watchtower", database: "watch", state: "ok", view: { ...VIEW, pending_approval: pending },
     enroll: { prefix: "watchtower", database: "watch", command: "beads-enroll watchtower", fleet_json: { beads: { database: "watch" } } } } }));
   await page.route(/\/api\/projects\/pending\/(approve|dismiss)$/, (route) => {
     const action = route.request().url().endsWith("approve") ? "approve" : "dismiss";
@@ -663,7 +663,7 @@ test("beads waiting for approval outside any plan are approved or dismissed", as
     return route.fulfill({ json: { bead: body.bead, state: action === "approve" ? "approved" : "dismissed" } });
   });
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const list = page.getByTestId("pending-approval");
   await expect(list.getByRole("heading")).toHaveText("Waiting for approval (3)");
@@ -679,15 +679,15 @@ test("beads waiting for approval outside any plan are approved or dismissed", as
   await list.getByRole("button", { name: "Approve w-9" }).click();
   await expect(list.getByRole("alert")).toHaveText("bd failed: server unreachable");
   await expect(list).toContainText("Flaky retry");
-  expect(calls).toEqual(["approve yalt/watchtower w-7", "dismiss yalt/watchtower w-8", "approve yalt/watchtower w-9"]);
+  expect(calls).toEqual(["approve acme/watchtower w-7", "dismiss acme/watchtower w-8", "approve acme/watchtower w-9"]);
 });
 
 test("no list is drawn when nothing waits for approval", async ({ page }) => {
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: { ...VIEW, pending_approval: [] },
+    repo: "acme/watchtower", database: "watch", state: "ok", view: { ...VIEW, pending_approval: [] },
     enroll: { prefix: "watchtower", database: "watch", command: null, fleet_json: null } } }));
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page.getByTestId("project-state")).toContainText("Running");
   await expect(page.getByTestId("pending-approval")).toHaveCount(0);
@@ -698,11 +698,11 @@ test("a bead under a blocked epic says what holds it", async ({ page }) => {
   const held = bead("w-1.4", "blocked", { blocked_by: ["w-0"], blocked_via: "w-1" });
   const own = bead("w-1.5", "blocked", { blocked_by: ["w-1.4"], blocked_via: null });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok", view: { ...VIEW, beads: [...VIEW.beads, held, own] },
+    repo: "acme/watchtower", database: "watch", state: "ok", view: { ...VIEW, beads: [...VIEW.beads, held, own] },
     enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [] } }));
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const lane = page.getByTestId("epic-lane");
   await expect(lane.locator('[data-bead-id="w-1.4"]')).toContainText("blocked: w-1 waits on w-0");
@@ -720,12 +720,12 @@ test("a finished project shows its epics under Finished, not an empty page (vap-
     totals: { closed: 2, deferred: 1, open: 0 }, complete: true,
   };
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/allstotle", database: "all", state: "ok", view, enroll: ENROLLED } }));
+    repo: "acme/allstotle", database: "all", state: "ok", view, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [project({
-    repo: "yalt/allstotle", epics: ["a-1"], labels: "partial", labels_failed: [{ epic: "a-1", error: "a-1 is closed" }],
+    repo: "acme/allstotle", epics: ["a-1"], labels: "partial", labels_failed: [{ epic: "a-1", error: "a-1 is closed" }],
     run: { state: "finished", usage_wait_until: null, needs_owner: 0 } })] } }));
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/allstotle");
+  await page.getByLabel("Repository").fill("acme/allstotle");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page.getByTestId("project-complete")).toContainText("Project complete. 2 beads closed, 1 deferred.");
   await expect(page.getByText("No open epics")).toHaveCount(0);
@@ -736,16 +736,16 @@ test("a finished project shows its epics under Finished, not an empty page (vap-
 });
 
 test("bead boxes link their pull requests and say merged, and the epic links the review pull request (vap-iriw)", async ({ page }) => {
-  const url = (n: number) => `https://repo.example/yalt/watchtower/pulls/${n}`;
+  const url = (n: number) => `https://repo.example/acme/watchtower/pulls/${n}`;
   const merged = bead("w-1.4", "done", { pull: { number: 4, url: url(4), state: "merged", merged_at: "2026-11-08T15:00:00Z" } });
   const ci = bead("w-1.5", "between-runs", { pull: { number: 5, url: url(5), state: "ci", merged_at: null } });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
-    repo: "yalt/watchtower", database: "watch", state: "ok",
+    repo: "acme/watchtower", database: "watch", state: "ok",
     view: { ...VIEW, beads: [...VIEW.beads, merged, ci], integration_pull: { number: 9, url: url(9) } },
     enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: [] } }));
   await openProjects(page);
-  await page.getByLabel("Repository").fill("yalt/watchtower");
+  await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const lane = page.getByTestId("epic-lane");
   const done = lane.locator('[data-bead-id="w-1.4"]').getByTestId("bead-pull");
