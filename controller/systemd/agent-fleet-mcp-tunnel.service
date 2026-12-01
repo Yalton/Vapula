@@ -1,0 +1,19 @@
+[Unit]
+Description=Private remote MCP SSH tunnel for fleet workers
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=FLEET_MCP_TUNNEL_HOST=
+Environment=FLEET_MCP_TUNNEL_FORWARD=172.20.0.1:8793:127.0.0.1:18081
+Environment=FLEET_MCP_TUNNEL_KEY=~/.ssh/fleet-mcp-tunnel
+# The install configuration (fleet/install_config.py, written by deploy.sh)
+# overrides the neutral defaults above.
+EnvironmentFile=-%h/.config/agent-fleet/install.env
+ExecStart=/usr/bin/ssh -N -i ${FLEET_MCP_TUNNEL_KEY} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -L ${FLEET_MCP_TUNNEL_FORWARD} ${FLEET_MCP_TUNNEL_HOST}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

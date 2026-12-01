@@ -815,23 +815,23 @@ ssh "$HOST" "'${uv_bin}' venv --allow-existing --python /usr/bin/python3 \$HOME/
 # state. Restored last, to its pre-deploy state: image and broker exist.
 scp "$SRC/systemd/agent-fleet-scan.service" "$HOST:/tmp/agent-fleet-scan.service"
 scp "$SRC/systemd/agent-fleet-scan.timer" "$HOST:/tmp/agent-fleet-scan.timer"
-scp "$SRC/systemd/agent-fleet-beelze-tunnel.service" "$HOST:/tmp/agent-fleet-beelze-tunnel.service"
+scp "$SRC/systemd/agent-fleet-mcp-tunnel.service" "$HOST:/tmp/agent-fleet-mcp-tunnel.service"
 ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/systemd/user/agent-fleet-scan.service \
   && install -m 0644 /tmp/agent-fleet-scan.timer \$HOME/.config/systemd/user/agent-fleet-scan.timer \
-  && install -m 0644 /tmp/agent-fleet-beelze-tunnel.service \$HOME/.config/systemd/user/agent-fleet-beelze-tunnel.service \
-  && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer /tmp/agent-fleet-beelze-tunnel.service \
+  && install -m 0644 /tmp/agent-fleet-mcp-tunnel.service \$HOME/.config/systemd/user/agent-fleet-mcp-tunnel.service \
+  && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer /tmp/agent-fleet-mcp-tunnel.service \
   && systemctl --user daemon-reload \
   && ${scan_timer_restore}"
-# The Beelze tunnel is enabled by hand (docs/remote-mcps.md). With no host
+# The remote MCP SSH tunnel is enabled by hand (docs/remote-mcps.md). With no host
 # configured it is stopped, since ssh with no destination would restart-loop;
 # a running one restarts when the configuration changed.
-if [ -z "$FLEET_BEELZE_TUNNEL_HOST" ]; then
-  ssh "$HOST" "if systemctl --user is-enabled --quiet agent-fleet-beelze-tunnel.service \
-      || systemctl --user is-active --quiet agent-fleet-beelze-tunnel.service; then \
-    systemctl --user disable --now agent-fleet-beelze-tunnel.service && echo 'beelze tunnel: no host; stopped'; fi"
+if [ -z "$FLEET_MCP_TUNNEL_HOST" ]; then
+  ssh "$HOST" "if systemctl --user is-enabled --quiet agent-fleet-mcp-tunnel.service \
+      || systemctl --user is-active --quiet agent-fleet-mcp-tunnel.service; then \
+    systemctl --user disable --now agent-fleet-mcp-tunnel.service && echo 'mcp tunnel: no host; stopped'; fi"
 elif [ "$install_changed" = yes ]; then
-  ssh "$HOST" "if systemctl --user is-active --quiet agent-fleet-beelze-tunnel.service; then \
-    systemctl --user restart agent-fleet-beelze-tunnel.service && echo 'beelze tunnel: restarted'; fi"
+  ssh "$HOST" "if systemctl --user is-active --quiet agent-fleet-mcp-tunnel.service; then \
+    systemctl --user restart agent-fleet-mcp-tunnel.service && echo 'mcp tunnel: restarted'; fi"
 fi
 if [ "$scan_timer_state" != new ] && [ "${scan_timer_state#* }" = inactive ]; then
   echo "scan timer was stopped before this deploy; left stopped" >&2

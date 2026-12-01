@@ -282,7 +282,9 @@ FLEET_OPENCODE_BASE_URL=http://192.168.1.174:8080/v1
 FLEET_OPENCODE_MODEL=ornith-1.5-q4
 FLEET_SEARXNG_URL=http://192.168.1.112:7070
 BEADS_SERVER_HOST=192.168.1.154
-FLEET_BEELZE_TUNNEL_HOST=192.168.1.212
+FLEET_MCP_TUNNEL_HOST=192.168.1.212
+FLEET_MCP_TUNNEL_FORWARD=
+FLEET_MCP_TUNNEL_KEY=
 """
 
 PORTS_BLOCKED = "172.17.0.1:8800 blocked\n172.20.0.1:8800 blocked\n192.168.1.154:8800 blocked\n8801 open"
@@ -1751,7 +1753,9 @@ FLEET_OPENCODE_BASE_URL=http://10.0.0.20:11434/v1
 FLEET_OPENCODE_MODEL=qwen3-coder:30b
 FLEET_SEARXNG_URL=
 BEADS_SERVER_HOST=10.0.0.5
-FLEET_BEELZE_TUNNEL_HOST=
+FLEET_MCP_TUNNEL_HOST=
+FLEET_MCP_TUNNEL_FORWARD=
+FLEET_MCP_TUNNEL_KEY=
 FLEET_ANTIGRAVITY_QUOTA_MODELS=
 FLEET_DOCKER_PRUNE_BUILD_CACHE=
 """
@@ -1827,10 +1831,10 @@ class DeployInstallConfigTests(unittest.TestCase):
         self.assertIn("if [ '${install_changed}' = yes ] && systemctl --user is-active --quiet beads-dolt.service",
                       deploy)
 
-    def test_no_beelze_host_stops_the_tunnel(self):
+    def test_no_mcp_tunnel_host_stops_the_tunnel(self):
         _, log = self.deploy(install_config=NEW_HOST_CONFIG.replace(
             "FLEET_EYESOL8_REPO=https://gitea.example.net/acme/Eyesol8.git\n", ""))
-        self.assertTrue(any("disable --now agent-fleet-beelze-tunnel.service" in line for line in log), log)
+        self.assertTrue(any("disable --now agent-fleet-mcp-tunnel.service" in line for line in log), log)
 
     def test_without_a_configuration_devbox_keeps_its_values(self):
         _, log = self.deploy()
@@ -1842,7 +1846,7 @@ class DeployInstallConfigTests(unittest.TestCase):
     def test_every_host_unit_loads_the_install_configuration(self):
         for unit in ("agent-fleet-scan.service", "agent-fleet-watchdog.service", "fleet-broker.service",
                      "fleet-catalog.service", "vapula.service", "beads-dolt.service", "beads-backup.service",
-                     "agent-fleet-beelze-tunnel.service"):
+                     "agent-fleet-mcp-tunnel.service"):
             with self.subTest(unit):
                 text = (UNITS / unit).read_text()
                 self.assertIn("EnvironmentFile=-%h/.config/agent-fleet/install.env", text)
@@ -1851,7 +1855,7 @@ class DeployInstallConfigTests(unittest.TestCase):
                 loaded = text.splitlines().index("EnvironmentFile=-%h/.config/agent-fleet/install.env")
                 self.assertTrue(all(i < loaded for i in environment), unit)
         self.assertIn("--host ${BEADS_SERVER_HOST}", (UNITS / "beads-dolt.service").read_text())
-        self.assertIn(" ${FLEET_BEELZE_TUNNEL_HOST}", (UNITS / "agent-fleet-beelze-tunnel.service").read_text())
+        self.assertIn(" ${FLEET_MCP_TUNNEL_HOST}", (UNITS / "agent-fleet-mcp-tunnel.service").read_text())
 
 
 class DeployGuardTests(unittest.TestCase):
