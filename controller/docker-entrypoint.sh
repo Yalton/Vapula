@@ -36,9 +36,23 @@ WORKER_IMG="${FLEET_AGENT_IMAGE:-fleet-worker:latest}"
 if [ "${FLEET_AUTO_BUILD_WORKER_IMAGE:-1}" != "0" ] && [ -S /var/run/docker.sock ] && [ -f /app/controller/worker-image/Dockerfile ]; then
   if ! docker image inspect "$WORKER_IMG" >/dev/null 2>&1; then
     echo "vapula: building worker image $WORKER_IMG in background..." >&2
-    (docker build -t "$WORKER_IMG" /app/controller/worker-image >/tmp/worker-image-build.log 2>&1 \
-      && echo "vapula: worker image $WORKER_IMG ready" >&2 \
-      || { echo "vapula: worker image build failed (see /tmp/worker-image-build.log)" >&2; tail -n 20 /tmp/worker-image-build.log >&2; }) &
+    (
+      if (
+        set -e
+        CTX="$(mktemp -d /tmp/worker-image-ctx.XXXXXX)"
+        trap 'rm -rf "$CTX"' EXIT
+        cp -a /app/controller/worker-image/. "$CTX/"
+        cp /app/bin/vapula "$CTX/vapula"
+        EYESOL8_URL="${FLEET_EYESOL8_REPO:-https://github.com/Yalton/Eyesol8.git}"
+        git clone --depth 1 "$EYESOL8_URL" "$CTX/eyesol8" >/tmp/worker-image-build.log 2>&1
+        docker build -t "$WORKER_IMG" "$CTX" >>/tmp/worker-image-build.log 2>&1
+      ); then
+        echo "vapula: worker image $WORKER_IMG ready" >&2
+      else
+        echo "vapula: worker image build failed (see /tmp/worker-image-build.log)" >&2
+        tail -n 20 /tmp/worker-image-build.log >&2
+      fi
+    ) &
   fi
 fi
 

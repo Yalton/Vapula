@@ -56,6 +56,9 @@ if not updated:
 env_path.write_text("\n".join(lines) + "\n")
 PY
 
+if [ -z "${GITEA_PORT:-}" ] && [ -f "$ENV_FILE" ]; then
+  GITEA_PORT="$(grep -E '^GITEA_PORT=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+fi
 echo "Gitea ready at http://localhost:${GITEA_PORT:-3000}"
 echo "  Owner login: ${OWNER} / ${OWNER_PASS}"
 echo "  Bot token written to ${ENV_FILE} (GITEA_TOKEN)."
