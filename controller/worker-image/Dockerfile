@@ -149,6 +149,13 @@ RUN groupadd --gid 10001 worker \
 COPY opencode.json /etc/fleet/opencode.json
 COPY vapula /usr/local/bin/vapula
 RUN chmod 0755 /usr/local/bin/vapula
+COPY arc-src /tmp/arc-src
+RUN if [ -f /tmp/arc-src/go.mod ]; then \
+        cd /tmp/arc-src && CGO_ENABLED=0 GOOS=linux /usr/local/go/bin/go build -trimpath -ldflags="-s -w" -o /usr/local/bin/arc ./cmd/arc; \
+    else \
+        echo "note: arc-src not staged; arc CLI omitted from worker image" >&2; \
+    fi \
+    && rm -rf /tmp/arc-src /root/.cache /root/go
 ENV OPENCODE_CONFIG=/etc/fleet/opencode.json \
     AGY_CLI_DISABLE_AUTO_UPDATE=1 \
     CARGO_HOME=/workspace/.fleet-cache/cargo \

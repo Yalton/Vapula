@@ -299,7 +299,7 @@ async def start_opencode_worker(
         raise ValueError("worker password is too short")
     values = {**isolation.WORKER_PYTHON_ENV,
               "OPENCODE_SERVER_PASSWORD": password, "OPENCODE_CONFIG_CONTENT": config_content,
-              **isolation.catalog_env()}
+              **isolation.catalog_env(), **isolation.arc_env()}
     if compute_env and not strict:
         values.update(compute_env)
     if strict:
