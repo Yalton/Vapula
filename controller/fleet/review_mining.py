@@ -252,8 +252,12 @@ def clean_line(text, limit):
 
 
 def _post(url, payload, timeout):
+    headers = {"Content-Type": "application/json"}
+    token = (os.environ.get("FLEET_OPENCODE_API_KEY") or os.environ.get("WAYGATE_API_KEY") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers=headers, method="POST")
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
 

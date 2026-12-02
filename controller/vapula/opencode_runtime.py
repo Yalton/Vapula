@@ -12,7 +12,7 @@ import threading
 
 from fleet.harness_contract import HarnessPrompt, TurnOutcome, TurnSettlement
 from fleet import settings as fleet_settings
-from fleet.opencode_config import local_model_config
+from fleet.opencode_config import local_model_api_key, local_model_config
 from fleet.opencode_docker import REMOVE_LIMIT, OpenCodeDockerWorker, start_opencode_worker
 from fleet.opencode_harness import OpenCodeHarness, reconcile_transcript
 from fleet.opencode_identifier import OpenCodeIdentifier
@@ -94,7 +94,7 @@ class OpenCodeRuntime:
         url = base_url or self.base_url or fleet_settings.default_endpoint()
         return local_model_config(
             model or self.model, url, context_tokens=131072, output_tokens=16384,
-            api_key="headroom-local" if "8787" in url else None, team_token=team_token,
+            api_key=local_model_api_key(url), team_token=team_token,
             agent_id=agent_id,
         )
 

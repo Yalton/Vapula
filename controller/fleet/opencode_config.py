@@ -125,6 +125,19 @@ def mcp_servers() -> dict:
     }
 
 
+def local_model_api_key(base_url: str, environ=None) -> str | None:
+    """Bearer token for the local OpenAI-compatible model endpoint (e.g. Waygate or Headroom).
+
+    Prefers an explicit FLEET_OPENCODE_API_KEY or WAYGATE_API_KEY from the environment;
+    falls back to the Headroom placeholder when *base_url* targets port 8787.
+    """
+    env = os.environ if environ is None else environ
+    token = (env.get("FLEET_OPENCODE_API_KEY") or env.get("WAYGATE_API_KEY") or "").strip()
+    if token:
+        return token
+    return "headroom-local" if "8787" in base_url else None
+
+
 def local_model_config(
     model_id: str, base_url: str, *, context_tokens: int, output_tokens: int,
     api_key: str | None = None, team_token: str | None = None, agent_id: str | None = None,
