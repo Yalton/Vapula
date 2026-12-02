@@ -28,7 +28,8 @@ from fleet import remote_mcp
 from fleet import settings as fleet_settings
 from fleet.harness_contract import stable_event_id
 from fleet.opencode_config import (REJECT_MESSAGE, SEARCH_MCP_NAME, TEAM_MCP_NAME, TEAM_TOOLS, headless_permission,
-                                   local_model_config, mcp_servers, team_mcp)
+                                   local_model_api_key,
+    local_model_config, mcp_servers, team_mcp)
 from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_attribution import created_epoch_ms
 from fleet.opencode_harness import child_part_activity, error_message, part_activity, task_child_session
@@ -122,7 +123,7 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
     url = base_url or BASE_URL or fleet_settings.default_endpoint()
     content = local_model_config(
         model or MODEL, url, context_tokens=131072, output_tokens=16384,
-        api_key="headroom-local" if "8787" in url else None, team_token=team_token,
+        api_key=local_model_api_key(url), team_token=team_token,
         agent_id=agent_id,
     )
     return _limited(content, read_only, writable, local=True), prompt_model(provider, model)
