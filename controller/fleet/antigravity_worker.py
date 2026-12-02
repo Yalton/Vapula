@@ -157,6 +157,7 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
         # The image pins agy; its self-updater must never replace it mid-run.
         "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
         **isolation.catalog_env(),
+        **isolation.arc_env(),
     }
     if compute_env and not read_only:
         env.update(compute_env)

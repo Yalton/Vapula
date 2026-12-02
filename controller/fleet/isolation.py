@@ -282,6 +282,22 @@ def catalog_env() -> dict[str, str]:
     return {CATALOG_ENV: url} if url.startswith("http://") else {}
 
 
+ARC_SERVER_ENV = "ARC_SERVER_URL"
+ARC_TOKEN_ENV = "ARC_AGENT_TOKEN"
+
+
+def arc_env() -> dict[str, str]:
+    """Arc governance server URL and agent token for a worker, when configured."""
+    url = os.environ.get(ARC_SERVER_ENV, "").strip()
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return {}
+    out = {ARC_SERVER_ENV: url}
+    token = os.environ.get(ARC_TOKEN_ENV, "").strip()
+    if token:
+        out[ARC_TOKEN_ENV] = token
+    return out
+
+
 def skills_mount(destination: str) -> list[str]:
     """`--mount` flags exposing the shared skills checkout at *destination*.
 

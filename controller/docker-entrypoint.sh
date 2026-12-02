@@ -45,6 +45,10 @@ if [ "${FLEET_AUTO_BUILD_WORKER_IMAGE:-1}" != "0" ] && [ -S /var/run/docker.sock
         cp /app/bin/vapula "$CTX/vapula"
         EYESOL8_URL="${FLEET_EYESOL8_REPO:-https://github.com/Yalton/Eyesol8.git}"
         git clone --depth 1 "$EYESOL8_URL" "$CTX/eyesol8" >/tmp/worker-image-build.log 2>&1
+        mkdir -p "$CTX/arc-src"
+        if [ -n "${FLEET_ARC_REPO:-}" ]; then
+          git clone --depth 1 "$FLEET_ARC_REPO" "$CTX/arc-src" >>/tmp/worker-image-build.log 2>&1
+        fi
         docker build -t "$WORKER_IMG" "$CTX" >>/tmp/worker-image-build.log 2>&1
       ); then
         echo "vapula: worker image $WORKER_IMG ready" >&2

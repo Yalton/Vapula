@@ -557,6 +557,20 @@ if ! git clone --quiet --bare "$EYESOL8_REPO" "$stage/eyesol8.git" \
   echo "could not fetch Eyesol8 ${EYESOL8_REV} from ${EYESOL8_REPO}; the worker image needs it" >&2
   exit 1
 fi
+mkdir -p "$stage/worker-image/arc-src"
+if [ -z "${FLEET_ARC_REPO:-}" ] && [ -z "${FAKE_SRC:-}" ] && [ -f "$HOME/.config/agent-fleet/arc-build.env" ]; then
+  # shellcheck disable=SC1090
+  . "$HOME/.config/agent-fleet/arc-build.env"
+fi
+ARC_REPO="${FLEET_ARC_REPO:-}"
+ARC_REV="${FLEET_ARC_REV:-c5639ccff2a46f5a5ad1a9d2ce2348121c9dabfd}"
+if [ -n "$ARC_REPO" ]; then
+  if ! git clone --quiet --bare "$ARC_REPO" "$stage/arc.git" \
+    || ! git -C "$stage/arc.git" archive --prefix=worker-image/arc-src/ "$ARC_REV" | tar -C "$stage" -xf -; then
+    echo "could not fetch Arc ${ARC_REV} from ${ARC_REPO}" >&2
+    exit 1
+  fi
+fi
 
 # Workers must run the pinned image the controller was tested against. Built
 # before the broker and the scan timer, so no scan launches a stale image.

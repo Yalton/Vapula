@@ -185,6 +185,7 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
         # Nothing but model traffic, which the broker carries, leaves the worker.
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
         **isolation.catalog_env(),
+        **isolation.arc_env(),
     }
     if compute_env and not read_only:
         env.update(compute_env)
