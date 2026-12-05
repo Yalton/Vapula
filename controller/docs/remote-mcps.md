@@ -14,8 +14,8 @@ and `TEAM` endpoints) registers a remote MCP server named `<name>` (lowercased,
 `_` turned into `-`):
 
 ```ini
-# Waygate unified MCP switchboard (beelze.*, forgejo.*, opmodel.* — replaces
-# the legacy SSH tunnel to loopback Beelze) and optional local model bearer token
+# Waygate unified MCP switchboard (one endpoint that fronts several MCP
+# servers, replacing per-server SSH tunnels) and optional local model bearer token
 FLEET_WAYGATE_MCP_URL=http://192.168.50.212:8900/mcp
 FLEET_WAYGATE_MCP_TOKEN=<Waygate virtual key>
 FLEET_OPENCODE_API_KEY=<Waygate virtual key>
