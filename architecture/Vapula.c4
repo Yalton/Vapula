@@ -49,20 +49,44 @@ model {
     }
   }
 
+  Vapula.broker -[uses]-> Vapula.fleet {
+    description 'imports (6)'
+  }
+  Vapula.controller -[uses]-> Vapula.broker {
+    description 'imports (1)'
+  }
+  Vapula.controller -[uses]-> Vapula.fleet {
+    description 'imports (108)'
+  }
+  Vapula.evals -[uses]-> Vapula.controller {
+    description 'imports (1)'
+  }
+  Vapula.evals -[uses]-> Vapula.fleet {
+    description 'imports (9)'
+  }
+  Vapula.fleet -[uses]-> Vapula.controller {
+    description 'imports (8)'
+  }
+  Vapula.ui -[uses]-> Vapula.controller {
+    description 'imports (3)'
+  }
+  Vapula.ui -[uses]-> Vapula.fleet {
+    description 'imports (5)'
+  }
 }
 
 views {
   view index {
     title 'Vapula — L4 Components (1/2)'
-    description 'Components with no import links to other components'
-    include Vapula.broker, Vapula.catalog, Vapula.cli, Vapula.controller, Vapula.coordination_bridge, Vapula.deploy, Vapula.evals, Vapula.fleet, Vapula.opencode_adapter, Vapula.runner
+    description 'Controller, Fleet scanner and harnesses, Prompt evals, Web UI, Credential broker and their direct dependencies'
+    include Vapula.controller, Vapula.fleet, Vapula.evals, Vapula.ui, Vapula.broker
     autoLayout TopBottom
   }
 
   view slice_2 {
     title 'Vapula — L4 Components (2/2)'
     description 'Components with no import links to other components'
-    include Vapula.ui
+    include Vapula.catalog, Vapula.cli, Vapula.coordination_bridge, Vapula.deploy, Vapula.opencode_adapter, Vapula.runner
     autoLayout TopBottom
   }
 }
