@@ -10,5 +10,9 @@
     "push_main": "owner",
     "merge": "pr",
     "default_branch": "master"
+  },
+  "beads": {
+    "database": "vap",
+    "intake": "marked"
   }
 }
