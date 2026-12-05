@@ -29,7 +29,12 @@ NAME_PATTERN = r"fleet-(?:opencode|direct|worker|eval)-[a-zA-Z0-9_-]+"
 # owned by UID 10001 that the controller could not remove. safe.directory
 # accepts the controller-owned checkout: without it git refuses /workspace
 # (dubious ownership), so the agent sees no repository and cannot commit.
+# opencode-seed-deps (worker-image/) gives OpenCode's config directories the
+# image's @opencode-ai/plugin install; without it a repository plugin holds
+# every request until a registry install finishes, past the launch timeouts.
+# An image built before it existed starts as before.
 SERVE_COMMAND = ("umask 0007; git config --global --add safe.directory /workspace; "
+                 "if command -v opencode-seed-deps >/dev/null; then opencode-seed-deps /workspace/.opencode; fi; "
                  "exec opencode serve --hostname 0.0.0.0 --port 4096")
 # A timed-out `docker run` may still be committed by the daemon afterwards, so
 # one proof of absence is not enough until this long after the name was noted.

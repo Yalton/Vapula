@@ -45,7 +45,7 @@ model {
     }
     deploy = component 'Deployment and operations' {
       description 'Docker, systemd units, install and deploy scripts, firewall, backup and test-runner shell scripts.'
-      technology '33 files, 0 symbols'
+      technology '34 files, 0 symbols'
     }
   }
 
