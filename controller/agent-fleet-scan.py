@@ -49,6 +49,7 @@ from fleet import bug_outcome
 from fleet import journey_walk
 from fleet import try_it
 from fleet import ci_logs
+from fleet import agent_slots
 from vapula import capacity, publication_review, review, worker_events
 from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
 from vapula.prompts import WORK_ORDER_MECHANISM
@@ -84,7 +85,6 @@ DISCOVERIES_FILE = ".fleet-discoveries.json"
 # One RTX 4090 runs one 30B model at a time; ollama serialises the rest. Spawning
 # more than this produces a queue, not throughput. API-backed fleets can raise it.
 # Agent containers counted against fleet.max_running_agents (vap-emhw.1); fleet/isolation.py names them.
-AGENT_CONTAINER_PREFIXES = ("fleet-worker-", "fleet-direct-", "fleet-eval-")
 
 # Two failed attempts is enough. A cron retrying an impossible task forever is a
 # treadmill that burns a GPU.
@@ -4608,28 +4608,6 @@ def active_repos(rows, now=None):
     return found
 
 
-def launch_budget(override=None):
-    """How many agents this scan may start (vap-emhw.1): fleet.max_running_agents less the agent
-    containers already running, so one scan fills every free slot. *override* is --max-spawn.
-
-    When Docker cannot be asked, the scan starts at most one, as the shipped timer used to.
-    """
-    if override is not None:
-        return max(0, override)
-    limit = (FLEET_SETTINGS.fleet.running_agent_limit() if FLEET_SETTINGS is not None
-             else fleet_settings.DEFAULT_MAX_RUNNING_AGENTS)
-    try:
-        listed = isolation._run(["ps", "--format", "{{.Names}}"], timeout=30).stdout.split()
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"  launch slots: could not ask Docker which agents run ({one_line(exc, None)}); "
-              "starting at most one", file=sys.stderr)
-        return min(1, limit)
-    running = sum(1 for name in listed if name.startswith(AGENT_CONTAINER_PREFIXES))
-    budget = max(0, limit - running)
-    print(f"  launch slots: {running} of {limit} agents running, {budget} free")
-    return budget
-
-
 def load_fleet_settings():
     """Read the fleet settings once for this run; never writes them.
 
@@ -4697,9 +4675,11 @@ def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=No
     engine = ticket_engine(tier, bead)
     # Taken before the launch, so the prompt sorts ahead of the worker's first event.
     prompt_at = view_registry.now()
+    agent = ticket_agent_for_tier(tier, bead)
+    agent_slots.check(agent)  # its concurrent job limit, before any grant or launch (vap-4vqk.3)
     worker, token = launch.start(workdir, prompt, tier, settings=settings,
                                  name=name, on_worker=on_worker, on_launch=on_launch, engine=engine,
-                                 agent_id=(agent.id if (agent := ticket_agent_for_tier(tier, bead)) else None),
+                                 agent_id=agent.id if agent else None,
                                  **({"read_only": True, "writable": writable} if read_only else {}))
     return record_view(worker, tier, token, view, prompt, prompt_at, gitea_token, bead)
 
@@ -5438,6 +5418,46 @@ def admit_maintenance_claim(bead, busy):
     return False
 
 
+def _preview_dispatch(token, max_spawn, blocked, exclude, pin_exclude, override_exclude, overridden, slots):
+    """dispatch --dry-run: print what a real dispatch would claim, claiming nothing."""
+    # Read-only: claiming here would leave beads in_progress with no worker
+    # behind them, which is the opposite of what a dry run is for.
+    candidates = beads.ready(limit=0)
+    try:
+        _, busy_maintenance, preferred = _maintenance_gate_state(
+            beads.list_all(), exclude, {bead["id"] for bead in candidates})
+    except ScanTimeout:
+        raise
+    except Exception as exc:  # noqa: BLE001 - preview must not promise a launch
+        busy_maintenance, preferred = None, {}
+        print(f"  maintenance concurrency preview failed ({one_line(exc, token)})",
+              file=sys.stderr)
+    admitted = 0
+    for bead in candidates:
+        metadata = bead.get("metadata") or {}
+        maintenance_held = (_is_maintenance_bead(bead) and
+                            (busy_maintenance is None or
+                             _maintenance_waits(bead, busy_maintenance, preferred)))
+        labels = bead.get("labels") or []
+        # The real dispatch claims a pinned bead in the pinned pass, which
+        # lifts the tiers a pin never needs: preview it the same way.
+        pinned = pinned_agent_id(bead)
+        held_by = (override_exclude if pinned in overridden
+                   and bead_override(bead, pinned) == server_beads.PAST_GATE
+                   else pin_exclude if pinned else exclude)
+        if (maintenance_held or
+                any(label != MAINTENANCE_WAIT_LABEL and label in held_by for label in labels)
+                or (blocked and not has_tier_label(bead)
+                    and _held_tier(bead, blocked, token))):
+            print(f"  {work_name(metadata)}: held by capacity/policy gate")
+        elif admitted < max_spawn:
+            print(f"  {work_name(metadata)}: would spawn")
+            admitted += 1
+            if busy_maintenance is not None and _is_maintenance_bead(bead):
+                busy_maintenance.add(metadata["repo"])
+    return admitted
+
+
 def dispatch(token, bot, max_spawn, dry_run, used=None):
     """Claim ready beads and start a worker for each.
 
@@ -5477,48 +5497,19 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
               *(f"{server_beads.AGENT_LABEL}{agent_id}" for agent_id in overridden)}
     override_exclude = [label for label in exclude if label not in lifted] + avoid_excludes(
         used, [FLEET_SETTINGS.agent(agent_id) for agent_id in overridden], past_gate=True)
+    # Agents at their concurrent job limit leave their beads unclaimed (vap-4vqk.3).
+    slots = agent_slots.DispatchHold(FLEET_SETTINGS, project.TIERS,
+                                     plain=[exclude, override_exclude], pinned=[pin_exclude],
+                                     hand_back=provider_busy)
+    slots.hold_full()
     passes = [(exclude, None)]
     if pin_exclude != exclude:
         passes.append((pin_exclude, f"{server_beads.AGENT_LABEL}*"))
     if overridden:
         passes.append((override_exclude, f"{server_beads.PAST_GATE_LABEL}:*"))
     if dry_run:
-        # Read-only: claiming here would leave beads in_progress with no worker
-        # behind them, which is the opposite of what a dry run is for.
-        candidates = beads.ready(limit=0)
-        try:
-            _, busy_maintenance, preferred = _maintenance_gate_state(
-                beads.list_all(), exclude, {bead["id"] for bead in candidates})
-        except ScanTimeout:
-            raise
-        except Exception as exc:  # noqa: BLE001 - preview must not promise a launch
-            busy_maintenance, preferred = None, {}
-            print(f"  maintenance concurrency preview failed ({one_line(exc, token)})",
-                  file=sys.stderr)
-        admitted = 0
-        for bead in candidates:
-            metadata = bead.get("metadata") or {}
-            maintenance_held = (_is_maintenance_bead(bead) and
-                                (busy_maintenance is None or
-                                 _maintenance_waits(bead, busy_maintenance, preferred)))
-            labels = bead.get("labels") or []
-            # The real dispatch claims a pinned bead in the pinned pass, which
-            # lifts the tiers a pin never needs: preview it the same way.
-            pinned = pinned_agent_id(bead)
-            held_by = (override_exclude if pinned in overridden
-                       and bead_override(bead, pinned) == server_beads.PAST_GATE
-                       else pin_exclude if pinned else exclude)
-            if (maintenance_held or
-                    any(label != MAINTENANCE_WAIT_LABEL and label in held_by for label in labels)
-                    or (blocked and not has_tier_label(bead)
-                        and _held_tier(bead, blocked, token))):
-                print(f"  {work_name(metadata)}: held by capacity/policy gate")
-            elif admitted < max_spawn:
-                print(f"  {work_name(metadata)}: would spawn")
-                admitted += 1
-                if busy_maintenance is not None and _is_maintenance_bead(bead):
-                    busy_maintenance.add(metadata["repo"])
-        return admitted
+        return _preview_dispatch(token, max_spawn, blocked, exclude, pin_exclude, override_exclude,
+                                 overridden, slots)
 
     # Capacity is decided before claiming, never after: an issue whose tier has
     # no window left is simply not claimable this scan, so there is no claim to
@@ -5563,6 +5554,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
 
     claim_pass = 0
     spawned = 0
+
     while spawned < max_spawn:
         pass_exclude, pattern = passes[claim_pass]
         if pattern:
@@ -5623,6 +5615,10 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                 print(f"  {work_name(metadata)}: pinned agent {pinned_agent_id(bead)} has no usage left; "
                       "left unclaimed")
                 break
+        agent = ticket_agent_for_tier(current_tier(bead), bead)
+        if slots.full(agent):  # filled since the excludes were built
+            slots.wait(bead, agent, agent_slots.limit_reason(agent), passes, claim_pass + 1)
+            continue
         if needs_fork(bead):
             launch_failed(bead, "the owner's fork is not created yet; the fleet retries "
                                 "it each scan")
@@ -5700,6 +5696,9 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                       "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "normal"})
         except ScanTimeout:
             raise
+        except agent_slots.AgentAtLimit as exc:
+            slots.wait(bead, agent, one_line(exc, token), passes, claim_pass + 1)
+            continue
         except launch.ProviderBusy as exc:
             provider_busy(bead, one_line(exc, token))
             break
@@ -5732,6 +5731,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         if busy_maintenance is not None and _is_maintenance_bead(bead):
             busy_maintenance.add(repo)
         spawned += 1
+        slots.took(agent)
         print(f"  {work_name(metadata)}: claimed {bead['id']} and spawned {worker.conversation}")
     return spawned
 
@@ -11362,7 +11362,7 @@ def _main():
     full = args.full or (not args.light and full_sweep_due())
     if full and not args.dry_run:
         begin_full_sweep()
-    args.max_spawn = launch_budget(args.max_spawn)
+    args.max_spawn = agent_slots.launch_budget(FLEET_SETTINGS, args.max_spawn)
 
     phase("usage-gate")
     # Direct usage filtering is per tier at dispatch and CI remediation time.
