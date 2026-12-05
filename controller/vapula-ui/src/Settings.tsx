@@ -15,9 +15,7 @@ const isLocal = (provider: string): provider is LocalProvider => LOCAL_PROVIDERS
 const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
   "engine.models.antigravity", "engine.fallback_model", "modes", "archived", "past_usage_gate", "max_concurrent"];
-const FLEET_FIELDS = ["fleet.max_running_agents", "fleet.usage_threshold", "fleet.local_endpoint"];
-/** fleet/settings.py DEFAULT_MAX_RUNNING_AGENTS: shown while the file does not set the limit. */
-const DEFAULT_RUNNING_AGENTS = 4;
+const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint"];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", record: "Track record", other: "Other configuration" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
@@ -529,14 +527,6 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       <p className="text-xs text-slate-400">For the full key list and install steps, see <code>controller/README.md</code> in the deployment checkout. Keep secrets out of <code>install.env</code>.</p>
     </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
       <p className="text-sm text-slate-400">These values are saved in <code>fleet-settings.json</code> without a restart. Later worker launches and capacity decisions can use them in existing jobs too.</p>
-      <div>
-        <label htmlFor="fleet-running" className={label}>Running agent limit</label>
-        <input id="fleet-running" type="number" min={1} max={16} className={input}
-          value={fleet.max_running_agents ?? DEFAULT_RUNNING_AGENTS}
-          onChange={(e) => setFleet({ ...fleet, max_running_agents: Number(e.target.value) })} />
-        <p className="mt-1 text-xs text-slate-400">All agents on the host at once: ticket workers, reviews, repairs and direct tasks. Each scan starts agents until this many run, reviews first.</p>
-        <FieldMessage error={error} field="fleet.max_running_agents" name="max_running_agents" />
-      </div>
       <div>
         <label htmlFor="fleet-threshold" className={label}>Usage threshold (%)</label>
         <input id="fleet-threshold" type="number" min={1} max={100} className={input} value={fleet.usage_threshold}

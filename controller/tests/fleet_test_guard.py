@@ -12,6 +12,8 @@ test modules that drive those flows call ``install``:
   no transcript into the developer's real state directory;
 * ``isolation.DOCKER`` points at a path that cannot exist, so any other docker
   call fails loudly instead of reaching the daemon;
+* ``agent_slots.running`` counts no jobs, so no test reads the developer's real
+  view registry or Vapula store;
 * ``broker_client.SOCKET`` points at a missing socket, so a default broker call
   is ``BrokerUnavailable`` on every host, exactly as on a host without one.
 
@@ -26,7 +28,9 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from fleet import broker_client, isolation, opencode_docker, worker_transcript
+from collections import Counter
+
+from fleet import agent_slots, broker_client, isolation, opencode_docker, worker_transcript
 
 FORBIDDEN_DOCKER = "/nonexistent/fleet-unit-tests-must-not-run-docker"
 FORBIDDEN_BROKER_SOCKET = Path("/nonexistent/fleet-unit-tests-must-not-reach-the-broker.sock")
@@ -48,7 +52,8 @@ def install(add_cleanup) -> None:
                     patch.object(opencode_docker, "_remove_container", _stopped),
                     patch.object(worker_transcript, "save", _no_transcript),
                     patch.object(isolation, "DOCKER", FORBIDDEN_DOCKER),
-                    patch.object(broker_client, "SOCKET", FORBIDDEN_BROKER_SOCKET)):
+                    patch.object(broker_client, "SOCKET", FORBIDDEN_BROKER_SOCKET),
+                    patch.object(agent_slots, "running", lambda db=None: Counter())):
         patcher.start()
         add_cleanup(patcher.stop)
 

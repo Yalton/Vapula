@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import atexit
 import base64
+from collections import Counter
 import contextlib
 import copy
 import hashlib
@@ -10433,7 +10434,7 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
             offered.append(max_spawn)
             return 0, False
         self.scan_once(FakeQueue(), FakeGitea(), extra_patches=[
-            patch.object(scan, "launch_budget", return_value=3),
+            patch.object(scan.agent_slots, "launch_budget", return_value=3),
             patch.object(scan, "recover_ci_candidates", return_value=2),
             patch.object(scan, "recover_merge_conflicts", conflicts),
             patch.object(scan, "remediate_ci_failures", ci),
@@ -11000,34 +11001,6 @@ class ActiveRepoTests(unittest.TestCase):
         self.assertEqual(scan_trigger.FULL_SWEEP_REQUEST, scan.FULL_SWEEP_REQUEST)
 
 
-class LaunchBudgetTests(unittest.TestCase):
-    """vap-emhw.1: a scan fills every free agent slot, not a fixed two (or one) per scan."""
-
-    def budget(self, names, limit=None, override=None, fails=False):
-        fleet = SimpleNamespace(running_agent_limit=lambda: limit or 4)
-        listed = subprocess.CompletedProcess([], 0, "".join(f"{n}\n" for n in names), "")
-        run = MagicMock(side_effect=subprocess.CalledProcessError(1, "docker") if fails else None,
-                        return_value=listed)
-        with patch.object(scan, "FLEET_SETTINGS", SimpleNamespace(fleet=fleet)), \
-                patch.object(scan.isolation, "_run", run), patch("builtins.print"):
-            return scan.launch_budget(override), run
-
-    def test_running_agents_take_slots_and_helpers_do_not(self):
-        budget, run = self.budget(["fleet-worker-1", "fleet-direct-2", "fleet-search-mcp", "portainer"], limit=5)
-        self.assertEqual(budget, 3)
-        self.assertEqual(run.call_args.args[0], ["ps", "--format", "{{.Names}}"])
-
-    def test_a_full_host_starts_nothing(self):
-        self.assertEqual(self.budget([f"fleet-worker-{n}" for n in range(6)] + ["fleet-eval-x"])[0], 0)
-
-    def test_docker_that_cannot_be_asked_starts_at_most_one(self):
-        self.assertEqual(self.budget([], fails=True)[0], 1)
-
-    def test_max_spawn_overrides_the_setting_and_skips_docker(self):
-        budget, run = self.budget(["fleet-worker-1"], override=3)
-        self.assertEqual(budget, 3)
-        run.assert_not_called()
-
 class ScanPassListingTests(unittest.TestCase):
     """vap-nbzp: each `bd list --all` opens the whole embedded Dolt store on
     ctrlhost's slow disk, and nearly every phase of a pass starts by listing the
@@ -11081,7 +11054,7 @@ class ScanPassListingTests(unittest.TestCase):
             patch.object(scan, "server_beads", server),
             patch.object(scan.isolation, "running_workers", return_value=set()),
             # The fake bd answers every subprocess, so Docker's agent count is not asked here.
-            patch.object(scan, "launch_budget", return_value=2),
+            patch.object(scan.agent_slots, "launch_budget", return_value=2),
             patch.object(scan.isolation, "reap_stale_verifiers", return_value=[]),
             patch.object(scan, "provider_usage", return_value={}),
             patch.object(scan, "open_review_pull"),
@@ -11972,6 +11945,59 @@ class PinnedDispatchTests(unittest.TestCase):
         self.assertEqual(count, 0)
         spawn.assert_not_called()
         reopen.assert_called_once_with("fleet-1")
+
+    def numbered(self, agent, number, tier="local"):
+        bead = self.bead(agent, tier)
+        bead["id"], bead["metadata"] = f"fleet-{number}", {**bead["metadata"], "issue": number}
+        return bead
+
+    FREE = {"claude": {"five_hour": 10, "seven_day": 10}, "codex": {"seven_day": 10}}
+
+    def test_a_scan_starts_no_more_workers_than_the_agent_limit(self):
+        """vap-4vqk.3: Forge (limit 2) ran four ticket workers at once; the fleet-wide
+        budget (12) was the only check. Other agents' beads still start."""
+        for running, expected in ((0, ["fleet-1", "fleet-2", "fleet-9"]), (1, ["fleet-1", "fleet-9"]),
+                                  (2, ["fleet-9"])):
+            queue = [*(self.numbered("local", n) for n in range(1, 6)),
+                     self.numbered("claude", 9, "frontier")]
+
+            def claim(actor, exclude_labels=None, label_pattern=None):
+                for bead in queue:
+                    if not set(bead["labels"]) & set(exclude_labels or ()) and (
+                            label_pattern is None or any(l.startswith("agent:") for l in bead["labels"])):
+                        queue.remove(bead)
+                        return bead
+                return None
+
+            with self.subTest(running=running), \
+                    patch.object(scan.agent_slots, "running", return_value=Counter({"local": running})), \
+                    patch.object(scan.beads, "ready_claim", side_effect=claim), \
+                    patch.object(scan.beads, "reopen") as reopen, patch.object(scan.beads, "set_metadata"), \
+                    patch.object(scan.server_beads, "note"), patch.object(scan.view_registry, "record_alert"), \
+                    patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                    patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
+                    patch.object(scan, "spawn", side_effect=lambda *a, **k: (worker("c"), "/w", "base")) as spawn, \
+                    patch("builtins.print"):
+                count = scan.dispatch("token", "bot", max_spawn=12, dry_run=False, used=self.FREE)
+            self.assertEqual([c.kwargs["bead"]["id"] for c in spawn.call_args_list], expected)
+            self.assertEqual(count, len(expected))
+            reopen.assert_not_called()  # the full agent's beads are never claimed
+
+    def test_a_launch_refused_at_the_limit_hands_the_bead_back_and_dispatch_goes_on(self):
+        local, claude = self.bead("local"), self.bead("claude", "frontier")
+        claude["id"], claude["metadata"] = "fleet-9", {**claude["metadata"], "issue": 9}
+        refused = scan.agent_slots.AgentAtLimit("agent local is at its concurrent job limit (2)")
+        with patch.object(scan.beads, "ready_claim", side_effect=[local, claude, *[None] * 5]), \
+                patch.object(scan.beads, "reopen") as reopen, patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.server_beads, "note"), patch.object(scan.view_registry, "record_alert") as alert, \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scan, "spawn", side_effect=[refused, (worker("conv-9"), "/w", "base")]), \
+                patch("builtins.print"):
+            count = scan.dispatch("token", "bot", max_spawn=12, dry_run=False, used=self.FREE)
+        self.assertEqual(count, 1)
+        reopen.assert_called_once_with("fleet-1")
+        alert.assert_not_called()  # a wait, not a launch failure
 
     def test_every_stuck_path_keeps_the_pin(self):
         self.assertEqual(scan.stuck_labels(self.bead("local")), ["tier:local", scan.STUCK_LABEL, "agent:local"])

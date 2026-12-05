@@ -520,12 +520,14 @@ so a second scan while workers run skips everything already in progress. A
 worker that dies or ends without a usable candidate hands its bead back as a
 failed attempt; see [design.md](design.md#failure-handling).
 
-Each scan starts agents until `fleet.max_running_agents` (Settings, default
-4) are running on the host. That count includes reviews, repairs and Vapula's
-own direct workers. Reviews and repairs go before new claims. Workers outlive
-the scan. Raise the limit only as far as the host and your local model
-server's slots allow; frontier tiers are bounded by the usage gate instead.
-For a one-off run, `--max-spawn N` replaces the count.
+There is no host-wide agent cap. Each agent's concurrent job limit
+(Settings, Agents, `max_concurrent`) is the only one: it counts that agent's
+ticket workers, reviews, repairs and Vapula's direct and team jobs. Each scan
+starts agents until every agent is at its limit; reviews and repairs go before
+new claims, and a full agent's beads wait while the other agents keep
+claiming. Workers outlive the scan. Keep the local agent's limit within your
+model server's slots; frontier tiers are also bounded by the usage gate. For a
+one-off run, `--max-spawn N` caps how many one scan starts.
 
 ### Bot access on the owner's new repositories
 

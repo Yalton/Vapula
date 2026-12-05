@@ -314,8 +314,6 @@ export type AgentSettings = {
 };
 export type FleetLimits = {
   usage_threshold: number; local_endpoint: string;
-  /** Agent containers allowed on the host at once; absent means the default (fleet/settings.py). */
-  max_running_agents?: number;
   /** Extra Gitea logins whose `agent` label the scanner accepts; edited in the file, kept by a UI save. */
   trusted_labelers?: string[];
   /** Extra logins trusted on one repository, keyed "owner/repo"; edited in the file, kept by a UI save. */

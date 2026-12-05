@@ -9,7 +9,7 @@ model {
     }
     fleet = component 'Fleet scanner and harnesses' {
       description 'Deterministic repository scanner, Beads queue projection, scheduled maintenance and upkeep, and the disposable worker harnesses (OpenCode, Claude, Antigravity).'
-      technology '69 files, 1059 symbols'
+      technology '70 files, 1067 symbols'
     }
     broker = component 'Credential broker' {
       description 'Service that holds provider credentials and grants, proxies model API calls for workers and meters usage.'
@@ -65,7 +65,7 @@ model {
     description 'imports (9)'
   }
   Vapula.fleet -[uses]-> Vapula.controller {
-    description 'imports (8)'
+    description 'imports (9)'
   }
   Vapula.ui -[uses]-> Vapula.controller {
     description 'imports (3)'
