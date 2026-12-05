@@ -1,0 +1,209 @@
+# arc architecture registry (SPEC.md, "Registry schema").
+# Source of truth for concepts, boundaries, flags and removals. After editing,
+# run 'arc validate' and 'arc render'.
+version: 1
+
+system:
+  name: "Vapula"
+  summary: |
+    Vapula is a self-hosted system that assigns software work to coding agents and keeps repositories maintained.
+    A Python controller serves a web UI, an HTTP/MCP job API and a multi-agent team orchestrator, and runs a scheduled
+    repository fleet scanner. A credential broker fronts model providers, a compute-pool runner executes heavy builds
+    and tests for `vapula run`, and adapters connect external agent harnesses to Vapula's coordination hub.
+
+# Things this system deliberately does not do; triage matches keywords.
+#   - id: no-web-ui
+#     text: No browser UI; operators use the CLI.
+#     keywords: [web ui, dashboard, frontend]
+non_goals: []
+
+# Files never subject to placement checks.
+ignore:
+  - "**/*_test.go"
+  - "**/testdata/**"
+  - "**/test_*.py"
+  - "**/*_test.py"
+  - "**/conftest.py"
+  - "**/*.test.ts"
+  - "**/*.spec.ts"
+  - "**/*.test.tsx"
+  - "**/*.spec.tsx"
+  - "**/*.test.js"
+  - "**/*.spec.js"
+  - "**/__tests__/**"
+  - "**/*Tests.cs"
+  - "**/*Test.cs"
+  - "**/Tests/**"
+  - "**/test_*.gd"
+  - "**/*_test.gd"
+  - "controller/tests/**"
+  - "controller/vapula-ui/tests/**"
+  - "runner/tests/**"
+  - "vendor/**"
+  - "node_modules/**"
+  - "**/node_modules/**"
+  - "**/__pycache__/**"
+  - "architecture/**"
+  - "likec4.config.json"
+  - "docs/**"
+  - "*.md"
+  - "**/*.md"
+  - ".dockerignore"
+  - "**/.gitignore"
+  - "README*"
+  - "LICENSE*"
+  - ".arch/**"
+  - ".beads/**"
+  - ".beads.*/**"
+  - ".worktrees/**"
+  - ".claude/**"
+  - ".codex/**"
+  - ".opencode/**"
+  - ".agents/**"
+  - ".gemini/**"
+  - ".serena/**"
+  - ".github/**"
+  - ".gitea/**"
+  - ".forgejo/**"
+  - ".gitignore"
+  - ".gitattributes"
+  - ".fleet.json"
+  - ".deploy.json"
+  - ".vapula/**"
+  - ".env.example"
+  - "*.example.yaml"
+  - "Dockerfile*"
+  - "compose*.yaml"
+  - "compose*.yml"
+  - "docker-compose*.yml"
+  - "Makefile"
+  - "Justfile"
+  - "go.mod"
+  - "go.sum"
+  - "pyproject.toml"
+  - "uv.lock"
+  - "Cargo.toml"
+  - "Cargo.lock"
+  - "package.json"
+  - "package-lock.json"
+  - "pnpm-lock.yaml"
+  - "tsconfig*.json"
+  - "*.csproj"
+  - "*.sln"
+  - "project.godot"
+  - "**/*.uid"
+  - "**/*.import"
+
+# One entry per domain concept. Each file may be owned by at most one concept,
+# and every glob in paths must match at least one file.
+#   - id: goal
+#     name: Goal
+#     summary: The only representation of an operator goal.
+#     paths: ["internal/goal/**"]
+#     storage: [goals]          # tables / collections / buckets
+#     env: [GOAL_DB_URL]        # env var names owned
+#     aliases: [objective]
+#     reason: Why it exists and why no existing concept could own it.
+#     rules:
+#       - Short, agent-facing rule.
+concepts:
+  - id: controller
+    name: Controller
+    summary: HTTP/SSE/MCP server, direct-task and goal-job engine, multi-agent team orchestrator, SQLite store, coordination hub and compute handoff.
+    reason: The one process that owns job, thread, team and coordination state; everything else is a client of it or a worker it launches.
+    paths: ["controller/vapula/**"]
+  - id: fleet
+    name: Fleet scanner and harnesses
+    summary: Deterministic repository scanner, Beads queue projection, scheduled maintenance and upkeep, and the disposable worker harnesses (OpenCode, Claude, Antigravity).
+    reason: Runs on a timer and in worker containers independently of the controller server, with its own entry points and config.
+    paths: ["controller/fleet/**", "controller/agent-fleet-scan.py", "controller/agent-fleet-watchdog.py"]
+  - id: broker
+    name: Credential broker
+    summary: Service that holds provider credentials and grants, proxies model API calls for workers and meters usage.
+    reason: Separate privileged service so workers never see raw provider credentials.
+    paths: ["controller/broker/**"]
+  - id: catalog
+    name: Catalog
+    summary: Small service that serves the fleet's catalog of repositories and remote MCP endpoints.
+    reason: Its own systemd service and entry point, independent of the controller.
+    paths: ["controller/catalog/**"]
+  - id: ui
+    name: Web UI
+    summary: React/Vite messaging-style web app for tasks, teams, inbox, projects and settings, with Playwright helper scripts.
+    reason: A separate TypeScript build and runtime from the Python controller that serves it.
+    paths: ["controller/vapula-ui/**"]
+  - id: evals
+    name: Prompt evals
+    summary: Bench that runs the real worker prompt on fixed tasks and scores regressions.
+    reason: Offline measurement tool, not part of the running system.
+    paths: ["controller/evals/**"]
+  - id: runner
+    name: Compute runner
+    summary: Daemon on a pool host that runs `vapula run` tickets in hardened containers and speaks the data-port protocol.
+    reason: Deployed to different hosts from the controller and has its own wire protocol and install.
+    paths: ["runner/**"]
+  - id: coordination-bridge
+    name: Coordination bridge
+    summary: Standard-library CLI and hook that let a harness without a native adapter register, message peers and read its inbox via the coordination API.
+    reason: Harness-side client in plain Python, shipped separately from the controller.
+    paths: ["adapters/coordination-bridge/**"]
+  - id: opencode-adapter
+    name: OpenCode adapter
+    summary: OpenCode plugin providing presence, mailbox, approvals, bead claiming and handoff against the Vapula API.
+    reason: JavaScript plugin loaded inside OpenCode, a different runtime from the Python bridge.
+    paths: ["adapters/opencode-vapula/**"]
+  - id: cli
+    name: Operator CLI and helpers
+    summary: The `vapula` command (job submission, `vapula run` offload) plus beads and fleet helper scripts.
+    reason: Operator-side entry points installed on workstations, separate from the server.
+    paths: ["bin/**"]
+  - id: deploy
+    name: Deployment and operations
+    summary: Docker, systemd units, install and deploy scripts, firewall, backup and test-runner shell scripts.
+    reason: Packaging and host operations, not application logic.
+    paths:
+      - "controller/deploy.sh"
+      - "controller/docker-entrypoint.sh"
+      - "controller/scripts/**"
+      - "controller/systemd/**"
+      - "controller/search/**"
+      - "controller/worker-image/**"
+      - "controller/*.txt"
+      - "controller/install.env.example"
+      - "scripts/*"
+
+# Import restrictions: files matching from may not depend on files matching deny.
+#   - id: writes-through-actions
+#     from: ["internal/api/**"]
+#     deny: ["internal/store/**"]
+#     reason: All writes go through internal/actions.
+boundaries: []
+
+# Feature flags; each names its owning concept and an expiry date.
+#   - name: USE_NEW_SCHEDULER
+#     concept: scheduler
+#     purpose: Gate the v2 scheduler during rollout.
+#     expires: 2026-12-01
+flags: []
+
+# Code scheduled for deletion.
+#   - id: old-queue
+#     what: internal/queue (v1 job queue)
+#     paths: ["internal/queue/**"]
+#     replaced_by: scheduler
+#     remove_by: 2026-11-15
+removals: []
+
+limits:
+  file_lines: 1000
+  function_lines: 150
+
+# External tools run by 'arc gate'.
+#   - id: staticcheck
+#     command: ["staticcheck", "./..."]
+#     baseline: true
+checks: []
+
+# true when the repository tracks work in beads: the agent snippet then asks
+# for the bead fields 'arc triage' checks.
+beads: false
