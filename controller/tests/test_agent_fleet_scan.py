@@ -11001,34 +11001,6 @@ class ActiveRepoTests(unittest.TestCase):
         self.assertEqual(scan_trigger.FULL_SWEEP_REQUEST, scan.FULL_SWEEP_REQUEST)
 
 
-class LaunchBudgetTests(unittest.TestCase):
-    """vap-emhw.1: a scan fills every free agent slot, not a fixed two (or one) per scan."""
-
-    def budget(self, names, limit=None, override=None, fails=False):
-        fleet = SimpleNamespace(running_agent_limit=lambda: limit or 4)
-        listed = subprocess.CompletedProcess([], 0, "".join(f"{n}\n" for n in names), "")
-        run = MagicMock(side_effect=subprocess.CalledProcessError(1, "docker") if fails else None,
-                        return_value=listed)
-        with patch.object(scan, "FLEET_SETTINGS", SimpleNamespace(fleet=fleet)), \
-                patch.object(scan.isolation, "_run", run), patch("builtins.print"):
-            return scan.agent_slots.launch_budget(scan.FLEET_SETTINGS, override), run
-
-    def test_running_agents_take_slots_and_helpers_do_not(self):
-        budget, run = self.budget(["fleet-worker-1", "fleet-direct-2", "fleet-search-mcp", "portainer"], limit=5)
-        self.assertEqual(budget, 3)
-        self.assertEqual(run.call_args.args[0], ["ps", "--format", "{{.Names}}"])
-
-    def test_a_full_host_starts_nothing(self):
-        self.assertEqual(self.budget([f"fleet-worker-{n}" for n in range(6)] + ["fleet-eval-x"])[0], 0)
-
-    def test_docker_that_cannot_be_asked_starts_at_most_one(self):
-        self.assertEqual(self.budget([], fails=True)[0], 1)
-
-    def test_max_spawn_overrides_the_setting_and_skips_docker(self):
-        budget, run = self.budget(["fleet-worker-1"], override=3)
-        self.assertEqual(budget, 3)
-        run.assert_not_called()
-
 class ScanPassListingTests(unittest.TestCase):
     """vap-nbzp: each `bd list --all` opens the whole embedded Dolt store on
     ctrlhost's slow disk, and nearly every phase of a pass starts by listing the

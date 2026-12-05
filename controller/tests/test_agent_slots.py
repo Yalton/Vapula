@@ -162,11 +162,20 @@ class DispatchHoldTests(unittest.TestCase):
 
 
 class LaunchBudgetTests(unittest.TestCase):
-    def test_no_settings_uses_the_default_fleet_limit(self):
-        listed = subprocess.CompletedProcess([], 0, "", "")
-        with patch.object(agent_slots.isolation, "_run", return_value=listed), patch("builtins.print"):
-            self.assertEqual(agent_slots.launch_budget(None),
-                             fleet_settings.DEFAULT_MAX_RUNNING_AGENTS)
+    """vap-4vqk.3: no host-wide cap; a scan may start every agent's free slots."""
+
+    def test_the_budget_is_every_agent_free_slots(self):
+        configured = settings(2)
+        total = sum(agent.max_concurrent for agent in configured.active())
+        with patch("builtins.print"):
+            self.assertEqual(agent_slots.launch_budget(configured, counts=Counter()), total)
+            # Forge over its limit frees nothing and takes nothing from the others.
+            self.assertEqual(agent_slots.launch_budget(configured, counts=Counter({"local": 4, "claude": 1})),
+                             total - 2 - 1)
+
+    def test_max_spawn_overrides_and_no_settings_starts_one(self):
+        self.assertEqual(agent_slots.launch_budget(settings(), 3), 3)
+        self.assertEqual(agent_slots.launch_budget(None), 1)
 
 
 if __name__ == "__main__":

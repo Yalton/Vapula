@@ -23,7 +23,7 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
-from fleet import isolation, launch, settings as fleet_settings, view_registry
+from fleet import isolation, launch, view_registry
 from vapula import direct_containers
 
 
@@ -36,45 +36,33 @@ def limit_reason(agent) -> str:
     return f"agent {agent.id} is at its concurrent job limit ({agent.max_concurrent})"
 
 
-# Containers that are agents and take a host slot; helpers such as fleet-search-mcp do not.
-AGENT_CONTAINER_PREFIXES = ("fleet-worker-", "fleet-direct-", "fleet-eval-")
-
-
-def _docker_names():
-    return isolation._run(["ps", "--format", "{{.Names}}"], timeout=30).stdout.split()
-
-
 def _running_containers():
     """Names of the running containers, or None when Docker cannot be asked."""
     try:
-        return set(_docker_names())
+        return set(isolation._run(["ps", "--format", "{{.Names}}"], timeout=30).stdout.split())
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"  agent slots: could not ask Docker which workers run ({exc}); "
               "counting the registry's live workers", file=sys.stderr)
         return None
 
 
-def launch_budget(settings, override=None):
-    """How many agents this scan may start (vap-emhw.1): fleet.max_running_agents less the agent
-    containers already running, so one scan fills every free slot. *override* is --max-spawn.
+def launch_budget(settings, override=None, counts: Counter | None = None):
+    """How many agents this scan may start: every active agent's free slots added up, so
+    one scan fills them all. There is no host-wide cap (vap-4vqk.3); each launch still
+    checks its own agent (check, DispatchHold). *override* is --max-spawn.
 
-    When Docker cannot be asked, the scan starts at most one, as the shipped timer used to.
-    Each agent's own limit is checked per launch (check, DispatchHold).
+    With no settings the scan starts at most one, as the shipped timer used to.
     """
     if override is not None:
         return max(0, override)
-    limit = (settings.fleet.running_agent_limit() if settings is not None
-             else fleet_settings.DEFAULT_MAX_RUNNING_AGENTS)
-    try:
-        listed = _docker_names()
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"  launch slots: could not ask Docker which agents run ({exc}); "
-              "starting at most one", file=sys.stderr)
-        return min(1, limit)
-    running = sum(1 for name in listed if name.startswith(AGENT_CONTAINER_PREFIXES))
-    budget = max(0, limit - running)
-    print(f"  launch slots: {running} of {limit} agents running, {budget} free")
-    return budget
+    if settings is None:
+        return 1
+    counts = running() if counts is None else counts
+    agents = settings.active()
+    free = sum(max(0, agent.max_concurrent - counts.get(agent.id, 0)) for agent in agents)
+    busy = sum(counts.get(agent.id, 0) for agent in agents)
+    print(f"  launch slots: {busy} agent jobs running, {free} free across {len(agents)} agents")
+    return free
 
 
 def ticket_workers(running=None) -> Counter:

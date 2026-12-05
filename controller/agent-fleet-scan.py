@@ -82,10 +82,6 @@ REVIEW_THEMES_MARGIN_SECONDS = 180
 VAPULA_ORG = os.environ.get("VAPULA_ORG", "fleet")
 DISCOVERIES_FILE = ".fleet-discoveries.json"
 
-# One RTX 4090 runs one 30B model at a time; ollama serialises the rest. Spawning
-# more than this produces a queue, not throughput. API-backed fleets can raise it.
-# Agent containers counted against fleet.max_running_agents (vap-emhw.1); fleet/isolation.py names them.
-
 # Two failed attempts is enough. A cron retrying an impossible task forever is a
 # treadmill that burns a GPU.
 MAX_ATTEMPTS = 2
@@ -11335,7 +11331,7 @@ def _main():
     parser.add_argument("--dry-run", action="store_true",
                         help="report what would happen, claim nothing, spawn nothing")
     parser.add_argument("--max-spawn", type=int, default=None,
-                        help="start at most this many agents; default: fill fleet.max_running_agents")
+                        help="start at most this many agents; default: every agent's free slots")
     sweep = parser.add_mutually_exclusive_group()
     sweep.add_argument("--full", action="store_true", help="sweep every tracked repository this run")
     sweep.add_argument("--light", action="store_true",

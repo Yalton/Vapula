@@ -626,15 +626,18 @@ expensive runs.
 
 The caps that exist:
 
-- `fleet.max_running_agents` in `fleet-settings.json` (default 4, at most 16)
-  caps the agent containers running on the host: scan workers, reviews,
-  repairs, Vapula's direct and team workers, and evals (vap-emhw.1). Each scan
-  counts what is already running and starts agents until that many run.
-  Reviews and repairs of work already built go first, then merge-conflict
-  repairs and CI fixes, and only then new claims. Workers are detached and
-  outlive the scan. `--max-spawn N` overrides the count for one run.
+- There is no host-wide cap. `fleet.max_running_agents` (vap-emhw.1) was
+  retired in vap-4vqk.3; a settings file that still sets it is accepted and
+  the value ignored.
 - `agents[].max_concurrent` in `fleet-settings.json` gives each contact its
-  own limit for direct jobs, team attempts and publication reviews and repairs.
+  own limit for direct jobs, team attempts and publication reviews and repairs,
+  and for the scanner's ticket workers, reviews and repairs of that agent. Each
+  scan counts every agent's running jobs (the view registry's live workers and
+  Vapula's store) and starts agents until each is at its limit. Reviews and
+  repairs of work already built go first, then merge-conflict repairs and CI
+  fixes, and only then new claims; a full agent's beads stay unclaimed while
+  other agents keep claiming. Workers are detached and outlive the scan.
+  `--max-spawn N` caps how many one scan starts.
   It defaults to 2 for local agents and 3 for frontier agents. During this
   release, the old `fleet.max_direct_workers` value fills missing per-agent
   limits when the controller upgrades the settings file. `GET /api/v1/agents`

@@ -71,13 +71,13 @@ AGENT_OPTIONAL_KEYS = {"past_usage_gate", "max_concurrent"}
 MAX_CONCURRENT = 16
 FLEET_KEYS = {"usage_threshold", "local_endpoint"}
 LEGACY_WORKER_LIMIT = "max_direct_workers"
+# fleet.max_running_agents capped every agent on the host together (vap-emhw.1). It is retired:
+# each agent's max_concurrent is the only limit (vap-4vqk.3). A file that still sets it stays
+# valid; the value is ignored and dropped on the next save.
+RETIRED_RUNNING_LIMIT = "max_running_agents"
 # Optional fleet keys: a settings file written before them stays valid.
 FLEET_OPTIONAL_KEYS = {LEGACY_WORKER_LIMIT, "trusted_labelers", "repo_trusted_labelers", "bot_grant_skip", "org_owners",
-                       "max_running_agents", "cli_providers"}
-# fleet.max_running_agents: how many agent containers (scan workers, reviews, repairs, direct
-# tasks, evals) may run on the host at once. Each scan launches until that many run (vap-emhw.1).
-DEFAULT_MAX_RUNNING_AGENTS = 4
-MAX_RUNNING_AGENTS = 16
+                       RETIRED_RUNNING_LIMIT, "cli_providers"}
 # fleet.org_owners is {"org": login}: the person who counts as the owner of every repository
 # of an organisation they run (vap-ygpv). The scanner cannot read an organisation's members,
 # and a user-owned repository's owner is its owner login; this gives an organisation one.
@@ -209,17 +209,11 @@ class Fleet:
     bot_grant_skip: tuple[str, ...] | None = None
     # (organisation, owner login) pairs in file order.
     org_owners: tuple[tuple[str, str], ...] = ()
-    # None when the file does not set it: DEFAULT_MAX_RUNNING_AGENTS applies and is not written back.
-    max_running_agents: int | None = None
     # Owner-configured CLI-spawnable frontier providers (vap-3nb1).
     cli_providers: tuple[CliProvider, ...] = ()
 
     def cli_provider(self, provider_id: str) -> CliProvider | None:
         return next((p for p in self.cli_providers if p.id == provider_id), None)
-
-    def running_agent_limit(self):
-        """How many agent containers may run on the host at once."""
-        return DEFAULT_MAX_RUNNING_AGENTS if self.max_running_agents is None else self.max_running_agents
 
     def org_owner(self, org):
         """The login fleet.org_owners names as *org*'s owner, matched in any case, or None."""
@@ -251,8 +245,6 @@ class Fleet:
             data["bot_grant_skip"] = list(self.bot_grant_skip)
         if self.org_owners:
             data["org_owners"] = dict(self.org_owners)
-        if self.max_running_agents is not None:
-            data["max_running_agents"] = self.max_running_agents
         if self.cli_providers:
             data["cli_providers"] = [p.to_json() for p in self.cli_providers]
         return data
@@ -586,8 +578,6 @@ def validate(raw) -> Settings:
                   (_repo_list(fleet_raw["bot_grant_skip"], "fleet.bot_grant_skip")
                    if "bot_grant_skip" in fleet_raw else None),
                   _org_owners(fleet_raw.get("org_owners", {}), "fleet.org_owners"),
-                  (_int(fleet_raw["max_running_agents"], 1, MAX_RUNNING_AGENTS, "fleet.max_running_agents")
-                   if "max_running_agents" in fleet_raw else None),
                   cli_providers)
     # Archived agents stay valid team names so archiving never makes a save fail; use-time checks are elsewhere.
     team = _team(raw["team"], {agent.id: agent for agent in agents})

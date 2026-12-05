@@ -52,15 +52,13 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(settings.agent("local").engine.model, "test-local-model")
         self.assertIsNone(settings.agent("nobody"))
 
-    def test_running_agent_limit_defaults_and_round_trips_only_when_set(self):
-        # vap-emhw.1: a file written before the setting keeps its default and is not rewritten.
-        self.assertEqual(fleet_settings.validate(sample()).fleet.running_agent_limit(),
-                         fleet_settings.DEFAULT_MAX_RUNNING_AGENTS)
+    def test_the_retired_host_wide_agent_cap_is_accepted_and_dropped(self):
+        # vap-4vqk.3: per-agent limits alone bound launches; an old file stays valid.
         raw = sample()
-        raw["fleet"]["max_running_agents"] = 7
+        raw["fleet"]["max_running_agents"] = 12
         settings = fleet_settings.validate(raw)
-        self.assertEqual(settings.fleet.running_agent_limit(), 7)
-        self.assertEqual(settings.to_json(), raw)
+        self.assertFalse(hasattr(settings.fleet, "max_running_agents"))
+        self.assertEqual(settings.to_json(), sample())
 
     def test_auto_local_fallback_is_opt_in_and_uses_the_selected_model(self):
         raw = sample()
@@ -194,9 +192,6 @@ class ValidationTests(unittest.TestCase):
             (lambda r: r["fleet"].update(max_direct_workers=17), "fleet.max_direct_workers"),
             (lambda r: r["fleet"].update(max_direct_workers=True), "fleet.max_direct_workers"),
             (lambda r: r["fleet"].update(usage_threshold=101), "fleet.usage_threshold"),
-            (lambda r: r["fleet"].update(max_running_agents=0), "fleet.max_running_agents"),
-            (lambda r: r["fleet"].update(max_running_agents=17), "fleet.max_running_agents"),
-            (lambda r: r["fleet"].update(max_running_agents="4"), "fleet.max_running_agents"),
             (lambda r: r["fleet"].update(local_endpoint="ftp://host/v1"), "fleet.local_endpoint"),
             (lambda r: r["fleet"].update(local_endpoint="http://user@host/v1"), "fleet.local_endpoint"),
             (lambda r: r["fleet"].update(local_endpoint="http:///v1"), "fleet.local_endpoint"),
