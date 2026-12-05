@@ -54,10 +54,12 @@ RUN curl -fsSL -o /tmp/go.tgz https://go.dev/dl/go1.26.9.linux-amd64.tar.gz \
         | sha256sum -c - \
     && tar -C /usr/local -xzf /tmp/go.tgz \
     && rm /tmp/go.tgz
+# One OpenCode version for the CLI and the plugin package seeded below.
+ARG OPENCODE_VERSION=1.18.29
 # The opencode-ai package's postinstall fetches the platform binary, so
 # scripts must run.
 RUN npm install -g --no-audit --no-fund \
-        opencode-ai@1.18.29 \
+        opencode-ai@${OPENCODE_VERSION} \
         @anthropic-ai/claude-code@2.1.289 \
         @playwright/mcp@0.0.83 \
     && npm cache clean --force
@@ -147,6 +149,19 @@ RUN groupadd --gid 10001 worker \
 # start passes OPENCODE_CONFIG_CONTENT (fleet/opencode_config.py) with the
 # install's FLEET_OPENCODE_BASE_URL or the agent's endpoint, which overrides it.
 COPY opencode.json /etc/fleet/opencode.json
+# OpenCode installs @opencode-ai/plugin@<its version> into each config
+# directory at startup and, when any plugin is configured (a repository's
+# .opencode/plugins), holds every request until that finishes: minutes in a
+# worker, never with no network. opencode-seed-deps (run by the worker start,
+# fleet/opencode_docker.py SERVE_COMMAND) links this install in instead.
+RUN mkdir /opt/opencode-deps && cd /opt/opencode-deps \
+    && printf '{"name":"opencode-deps","private":true}\n' > package.json \
+    && npm install --no-audit --no-fund --ignore-scripts --save-exact \
+        @opencode-ai/plugin@${OPENCODE_VERSION} \
+    && npm cache clean --force \
+    && chmod -R a+rX /opt/opencode-deps
+COPY opencode-seed-deps /usr/local/bin/opencode-seed-deps
+RUN chmod 0755 /usr/local/bin/opencode-seed-deps
 COPY vapula /usr/local/bin/vapula
 RUN chmod 0755 /usr/local/bin/vapula
 COPY arc-src /tmp/arc-src

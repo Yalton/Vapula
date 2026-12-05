@@ -71,6 +71,14 @@ GODOT_XVFB = ("/opt/uv-tools/eyesol8/bin/python -c " + shlex.quote(
     'finally:\n'
     '    s.stop(grace_seconds=0)\n'
     'print("godot xvfb ok")'))
+# A checkout with a plugin, seeded the way the worker start seeds it; the
+# config load must finish with no network. The plugin directory is removed.
+OPENCODE_PLUGIN_OFFLINE = (
+    "mkdir -p /workspace/.opencode/plugins"
+    " && echo 'export const Smoke = async () => ({})' > /workspace/.opencode/plugins/smoke.js"
+    " && opencode-seed-deps /workspace/.opencode"
+    " && timeout -k 5 60 opencode debug config >/dev/null"
+    " && rm -rf /workspace/.opencode && echo opencode plugin offline ok")
 # Each line prints one fact; any failure stops the script nonzero.
 SCRIPT = "; ".join([
     "set -eu",
@@ -94,6 +102,9 @@ SCRIPT = "; ".join([
     "echo godot $(godot --headless --version)",
     GODOT_XVFB,
     "vapula --help >/dev/null",
+    # A repository plugin must not make OpenCode wait on a registry install
+    # (opencode-seed-deps): offline, its config loads at once.
+    OPENCODE_PLUGIN_OFFLINE,
     "cargo --version",
     "rustc --version",
     "go version",

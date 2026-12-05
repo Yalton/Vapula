@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Give OpenCode's config directories the plugin package the image already holds.
+
+At startup OpenCode 1.18 runs `npm install @opencode-ai/plugin@<its version>`
+in every writable config directory ($HOME/.config/opencode and a checkout's
+.opencode). When any plugin is configured, such as a repository's
+.opencode/plugins/*.js, it holds every request, `POST /session` included,
+until those installs finish. In a worker that took minutes (about 120 MB of
+registry metadata into an empty tmpfs home), so launches timed out; with no
+network (verifiers) it never finishes.
+
+OpenCode skips the install when the directory's package-lock.json already
+lists every package its package.json declares and node_modules exists. This
+copies the image's install (worker-image/Dockerfile, /opt/opencode-deps) into
+each directory OpenCode would otherwise install into: package.json and
+package-lock.json, and node_modules as a link to the image copy.
+
+A directory whose package.json declares other packages belongs to its
+repository and is left alone: OpenCode installs those as before. The files
+written here are the ones OpenCode writes itself and lists in the
+.gitignore it creates in a .opencode directory.
+
+Usage: opencode-seed-deps [DIRECTORY ...]; $HOME/.config/opencode is always
+seeded. Problems are reported on stderr and never fail the container start.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+
+SEED = "/opt/opencode-deps"
+PLUGIN = "@opencode-ai/plugin"
+DEPENDENCY_KEYS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+
+
+def managed_by_opencode(directory: str) -> bool:
+    """True when OpenCode, not the repository, owns *directory*'s packages."""
+    try:
+        with open(os.path.join(directory, "package.json"), encoding="utf-8") as handle:
+            package = json.load(handle)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    if not isinstance(package, dict):
+        return False
+    names: set[str] = set()
+    for key in DEPENDENCY_KEYS:
+        declared = package.get(key) or {}
+        if not isinstance(declared, dict):
+            return False
+        names |= set(declared)
+    return names <= {PLUGIN}
+
+
+def seed(directory: str, source: str = SEED) -> bool:
+    """Seed *directory* from *source*; False when it is left alone."""
+    if not os.path.isdir(directory) or not os.access(directory, os.W_OK):
+        return False
+    if not managed_by_opencode(directory):
+        return False
+    for name in ("package.json", "package-lock.json"):
+        shutil.copyfile(os.path.join(source, name), os.path.join(directory, name))
+    modules = os.path.join(directory, "node_modules")
+    # A partial install left by an earlier, interrupted start is replaced.
+    if os.path.islink(modules) or os.path.isfile(modules):
+        os.unlink(modules)
+    elif os.path.isdir(modules):
+        shutil.rmtree(modules)
+    os.symlink(os.path.join(source, "node_modules"), modules)
+    return True
+
+
+def main(argv: list[str], source: str = SEED) -> int:
+    if not os.path.isdir(os.path.join(source, "node_modules")):
+        print(f"opencode-seed-deps: {source} has no install; OpenCode installs as usual",
+              file=sys.stderr)
+        return 0
+    home = os.path.join(os.path.expanduser("~"), ".config", "opencode")
+    try:
+        os.makedirs(home, exist_ok=True)
+    except OSError as exc:
+        print(f"opencode-seed-deps: {home}: {exc}", file=sys.stderr)
+    for directory in [home, *argv]:
+        try:
+            seed(directory, source)
+        except OSError as exc:
+            print(f"opencode-seed-deps: {directory}: {exc}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

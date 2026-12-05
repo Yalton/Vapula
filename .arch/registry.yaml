@@ -117,6 +117,7 @@ concepts:
     summary: Deterministic repository scanner, Beads queue projection, scheduled maintenance and upkeep, and the disposable worker harnesses (OpenCode, Claude, Antigravity).
     reason: Runs on a timer and in worker containers independently of the controller server, with its own entry points and config.
     paths: ["controller/fleet/**", "controller/agent-fleet-scan.py", "controller/agent-fleet-watchdog.py"]
+    env: [FLEET_OPENCODE_UNCONFIRMED, FLEET_STATE_DIR, FLEET_OPENCODE_IMAGE]
   - id: broker
     name: Credential broker
     summary: Service that holds provider credentials and grants, proxies model API calls for workers and meters usage.

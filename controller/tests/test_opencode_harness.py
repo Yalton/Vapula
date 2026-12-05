@@ -96,7 +96,9 @@ class PinnedOpenCodeTests(unittest.TestCase):
         pin must re-check prompt.ts runLoop (and the real-worker push probes) before changing
         PUSH_COVERAGE_OPENCODE_VERSION."""
         dockerfile = (Path(__file__).resolve().parents[1] / "worker-image" / "Dockerfile").read_text()
-        pins = re.findall(r"opencode-ai@([0-9][0-9.]*)", dockerfile)
+        # The version is one ARG shared by the CLI and its seeded plugin package.
+        self.assertEqual(re.findall(r"opencode-ai@([^\s\\]+)", dockerfile), ["${OPENCODE_VERSION}"])
+        pins = re.findall(r"^ARG OPENCODE_VERSION=([0-9][0-9.]*)$", dockerfile, re.MULTILINE)
         self.assertEqual(len(pins), 1, f"expected one opencode-ai pin in worker-image/Dockerfile, found {pins}")
         self.assertEqual(pins[0], PUSH_COVERAGE_OPENCODE_VERSION,
                          "the worker image pins another OpenCode: re-verify OpenCodeEventTranslator.covers_pushes")
