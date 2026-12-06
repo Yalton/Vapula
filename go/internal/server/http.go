@@ -12,6 +12,7 @@ import (
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -22,6 +23,8 @@ type Server struct {
 	settings *SettingsStore
 	auth     *AuthManager
 	hub      *SSEHub
+	sessions *harnesses.SessionRegistry
+	forge    adapters.Forge
 	mux      *http.ServeMux
 }
 
@@ -49,6 +52,20 @@ type Option func(*Server)
 func WithPassword(password string) Option {
 	return func(s *Server) {
 		s.auth = NewAuthManager(password)
+	}
+}
+
+// WithSessions binds a live ACP SessionRegistry for real-time steering and stop.
+func WithSessions(reg *harnesses.SessionRegistry) Option {
+	return func(s *Server) {
+		s.sessions = reg
+	}
+}
+
+// WithForge binds a Forgejo/Gitea adapter for repository preview and metadata queries.
+func WithForge(f adapters.Forge) Option {
+	return func(s *Server) {
+		s.forge = f
 	}
 }
 

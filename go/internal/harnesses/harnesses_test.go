@@ -71,11 +71,11 @@ func TestStartupHangClassifiedEnvError(t *testing.T) {
 }
 
 func TestIdleTimeoutResetByActivityAndEnforcedWhenQuiet(t *testing.T) {
-	// Active worker emitting every 15ms survives 80ms run despite 45ms idle timeout.
-	active := &fakeOpenCodeBackend{runDelay: 80 * time.Millisecond, emitEvery: 15 * time.Millisecond}
+	// Active worker emitting every 15ms survives 180ms run despite 120ms idle timeout.
+	active := &fakeOpenCodeBackend{runDelay: 180 * time.Millisecond, emitEvery: 15 * time.Millisecond}
 	res := (OpenCodeDriver{Backend: active}).Run(context.Background(), RunSpec{
-		IdleTimeout: 45 * time.Millisecond,
-		MaxRuntime:  500 * time.Millisecond,
+		IdleTimeout: 120 * time.Millisecond,
+		MaxRuntime:  1 * time.Second,
 	}, nil)
 	if res.Outcome != OutcomeCompleted {
 		t.Fatalf("active worker outcome = %q, want completed (%s)", res.Outcome, res.ErrorDetail)

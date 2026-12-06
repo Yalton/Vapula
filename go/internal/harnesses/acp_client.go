@@ -1,0 +1,450 @@
+package harnesses
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ACPBackend runs containerized coding agents over Agent Client Protocol (ACP)
+// stdio JSON-RPC 2.0 (`opencode acp`, etc.), enabling structured tool_call /
+// message streaming and live mid-run steering via SessionRegistry.
+type ACPBackend struct {
+	DockerBin    string
+	ModelBaseURL string
+	ModelID      string
+	ModelAPIKey  string
+	Registry     *SessionRegistry
+}
+
+// SessionRegistry tracks live ACP sessions keyed by thread/run ID so the HTTP
+// server can steer or cancel running workers in real time.
+type SessionRegistry struct {
+	mu       sync.RWMutex
+	sessions map[string]*ACPSession
+}
+
+// NewSessionRegistry creates an empty SessionRegistry.
+func NewSessionRegistry() *SessionRegistry {
+	return &SessionRegistry{sessions: map[string]*ACPSession{}}
+}
+
+// Register binds a live ACPSession to key.
+func (r *SessionRegistry) Register(key string, s *ACPSession) {
+	if r == nil || key == "" || s == nil {
+		return
+	}
+	r.mu.Lock()
+	r.sessions[key] = s
+	r.mu.Unlock()
+}
+
+// Unregister removes key from the registry.
+func (r *SessionRegistry) Unregister(key string) {
+	if r == nil || key == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.sessions, key)
+	r.mu.Unlock()
+}
+
+// Steer sends a live steering message to an active ACP session.
+// Returns true if an active session accepted the steering message.
+func (r *SessionRegistry) Steer(key, text string) bool {
+	if r == nil || key == "" || strings.TrimSpace(text) == "" {
+		return false
+	}
+	r.mu.RLock()
+	s := r.sessions[key]
+	r.mu.RUnlock()
+	if s == nil {
+		return false
+	}
+	return s.Steer(text)
+}
+
+// Cancel cancels an active ACP session.
+func (r *SessionRegistry) Cancel(key string) bool {
+	if r == nil || key == "" {
+		return false
+	}
+	r.mu.RLock()
+	s := r.sessions[key]
+	r.mu.RUnlock()
+	if s == nil {
+		return false
+	}
+	s.Cancel()
+	return true
+}
+
+// ACPSession manages one JSON-RPC 2.0 ACP stdio connection.
+type ACPSession struct {
+	w         io.Writer
+	r         io.Reader
+	wMu       sync.Mutex
+	nextID    atomic.Int64
+	sessionID string
+	steerCh   chan string
+	cancelFn  context.CancelFunc
+	closed    atomic.Bool
+}
+
+// NewACPSession constructs an ACPSession over raw reader/writer pipes.
+func NewACPSession(r io.Reader, w io.Writer, cancel context.CancelFunc) *ACPSession {
+	return &ACPSession{
+		r:        r,
+		w:        w,
+		steerCh:  make(chan string, 8),
+		cancelFn: cancel,
+	}
+}
+
+// Steer cancels the in-flight prompt turn and queues text as the next prompt in
+// the same ACP session.
+func (s *ACPSession) Steer(text string) bool {
+	if s.closed.Load() {
+		return false
+	}
+	select {
+	case s.steerCh <- text:
+		go s.sendCancel()
+		return true
+	default:
+		return false
+	}
+}
+
+// Cancel sends session/cancel and cancels the session context.
+func (s *ACPSession) Cancel() {
+	s.sendCancel()
+	if s.cancelFn != nil {
+		s.cancelFn()
+	}
+}
+
+func (s *ACPSession) sendCancel() {
+	if s.sessionID == "" || s.closed.Load() {
+		return
+	}
+	_ = s.sendJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/cancel",
+		"params":  map[string]any{"sessionId": s.sessionID},
+	})
+}
+
+func (s *ACPSession) sendJSON(v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	s.wMu.Lock()
+	defer s.wMu.Unlock()
+	_, err = s.w.Write(append(raw, '\n'))
+	return err
+}
+
+// BuildACPDockerArgs builds hardened interactive (`-i`) docker run args for ACP.
+func BuildACPDockerArgs(spec RunSpec) []string {
+	image := spec.Image
+	if image == "" {
+		image = "fleet-worker:latest"
+	}
+	args := []string{
+		"run", "--rm", "-i",
+		"--name", spec.WorkerName,
+		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges",
+		"--workdir", "/workspace",
+		"--env", "HOME=/tmp",
+		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", spec.WorkspaceDir),
+	}
+	if spec.BrokerURL != "" {
+		args = append(args, "--env", "VAPULA_BROKER_URL="+spec.BrokerURL)
+	}
+	if spec.BrokerToken != "" {
+		args = append(args, "--env", "VAPULA_BROKER_TOKEN="+spec.BrokerToken)
+	}
+	if spec.Runtime == "opencode" || spec.Runtime == "" {
+		args = append(args, "-e", "OPENCODE_CONFIG_CONTENT")
+	}
+	for k, v := range spec.Env {
+		if k != "" && !strings.Contains(k, "=") {
+			args = append(args, "--env", k+"="+v)
+		}
+	}
+	args = append(args, image, "opencode", "acp")
+	return args
+}
+
+// RunCLI launches a containerized ACP agent, executes spec.Prompt (plus any
+// live steering messages sent via Registry.Steer), and streams structured events.
+func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event)) (string, error) {
+	bin := b.DockerBin
+	if bin == "" {
+		bin = "docker"
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, bin, BuildACPDockerArgs(spec)...)
+	cmd.Env = os.Environ()
+	if (spec.Runtime == "opencode" || spec.Runtime == "") && b.ModelBaseURL != "" {
+		modelID := spec.Model
+		if modelID == "" {
+			modelID = b.ModelID
+		}
+		if modelID == "" {
+			modelID = "deep"
+		}
+		cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+BuildOpenCodeConfig(modelID, b.ModelBaseURL, b.ModelAPIKey))
+	}
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return "", fmt.Errorf("%w: stdin pipe: %v", ErrStartupEnv, err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", fmt.Errorf("%w: stdout pipe: %v", ErrStartupEnv, err)
+	}
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("%w: docker start: %v", ErrStartupEnv, err)
+	}
+
+	sess := NewACPSession(stdout, stdin, cancel)
+	regKey := spec.Env["VAPULA_THREAD_ID"]
+	if regKey == "" {
+		regKey = spec.WorkerName
+	}
+	b.Registry.Register(regKey, sess)
+	defer func() {
+		sess.closed.Store(true)
+		b.Registry.Unregister(regKey)
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}()
+
+	return sess.RunPromptLoop(runCtx, "/workspace", spec.Prompt, onEvent)
+}
+
+// RunPromptLoop executes ACP initialize -> session/new -> session/prompt and
+// continues with any queued steering prompts until the session settles.
+func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt string, onEvent func(Event)) (string, error) {
+	sc := bufio.NewScanner(s.r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	initID := s.nextID.Add(1)
+	if err := s.sendJSON(map[string]any{
+		"jsonrpc": "2.0", "id": initID, "method": "initialize",
+		"params": map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}},
+	}); err != nil {
+		return "", fmt.Errorf("%w: acp initialize write: %v", ErrStartupEnv, err)
+	}
+	if _, err := s.waitForResponse(sc, initID, nil, nil); err != nil {
+		return "", fmt.Errorf("%w: acp initialize: %v", ErrStartupEnv, err)
+	}
+
+	newID := s.nextID.Add(1)
+	if err := s.sendJSON(map[string]any{
+		"jsonrpc": "2.0", "id": newID, "method": "session/new",
+		"params": map[string]any{"cwd": cwd, "mcpServers": []any{}},
+	}); err != nil {
+		return "", fmt.Errorf("%w: acp session/new write: %v", ErrStartupEnv, err)
+	}
+	res, err := s.waitForResponse(sc, newID, nil, nil)
+	if err != nil {
+		return "", fmt.Errorf("%w: acp session/new: %v", ErrStartupEnv, err)
+	}
+	sid, _ := res["sessionId"].(string)
+	if sid == "" {
+		return "", fmt.Errorf("%w: acp session/new missing sessionId", ErrStartupEnv)
+	}
+	s.sessionID = sid
+
+	curPrompt := initialPrompt
+	var lastMsg string
+	for {
+		if ctx.Err() != nil {
+			return lastMsg, ctx.Err()
+		}
+		pID := s.nextID.Add(1)
+		if err := s.sendJSON(map[string]any{
+			"jsonrpc": "2.0", "id": pID, "method": "session/prompt",
+			"params": map[string]any{
+				"sessionId": s.sessionID,
+				"prompt":    []map[string]string{{"type": "text", "text": curPrompt}},
+			},
+		}); err != nil {
+			return lastMsg, err
+		}
+		var msgBuf strings.Builder
+		var msgID string
+		flushMsg := func() {
+			txt := strings.TrimSpace(msgBuf.String())
+			if txt == "" {
+				msgBuf.Reset()
+				return
+			}
+			lastMsg = txt
+			if onEvent != nil {
+				id := msgID
+				if id == "" {
+					id = fmt.Sprintf("msg-%d", time.Now().UnixNano())
+				}
+				onEvent(Event{ID: id, Kind: "acp_message", Text: txt, Timestamp: time.Now()})
+			}
+			msgBuf.Reset()
+			msgID = ""
+		}
+
+		_, err := s.waitForResponse(sc, pID, func(u map[string]any) {
+			s.handleSessionUpdate(u, &msgBuf, &msgID, flushMsg, onEvent)
+		}, func(reqID any, method string) {
+			if method == "session/request_permission" {
+				_ = s.sendJSON(map[string]any{
+					"jsonrpc": "2.0", "id": reqID,
+					"result": map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": "allow_once"}},
+				})
+			}
+		})
+		flushMsg()
+		if err != nil {
+			// If steered mid-turn, session/cancel causes a cancelled response; drain steerCh.
+			select {
+			case next := <-s.steerCh:
+				curPrompt = next
+				continue
+			default:
+				return lastMsg, err
+			}
+		}
+		select {
+		case next := <-s.steerCh:
+			curPrompt = next
+			continue
+		default:
+			return lastMsg, nil
+		}
+	}
+}
+
+func (s *ACPSession) waitForResponse(sc *bufio.Scanner, wantID int64, onUpdate func(map[string]any), onRequest func(any, string)) (map[string]any, error) {
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var msg map[string]any
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			continue
+		}
+		if method, ok := msg["method"].(string); ok {
+			if method == "session/update" && onUpdate != nil {
+				if params, ok := msg["params"].(map[string]any); ok {
+					if u, ok := params["update"].(map[string]any); ok {
+						onUpdate(u)
+					}
+				}
+			} else if reqID, hasID := msg["id"]; hasID && onRequest != nil {
+				onRequest(reqID, method)
+			}
+			continue
+		}
+		if idFloat, ok := msg["id"].(float64); ok && int64(idFloat) == wantID {
+			if errObj, hasErr := msg["error"]; hasErr && errObj != nil {
+				return nil, fmt.Errorf("acp error: %v", errObj)
+			}
+			res, _ := msg["result"].(map[string]any)
+			return res, nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return nil, io.EOF
+}
+
+func (s *ACPSession) handleSessionUpdate(u map[string]any, msgBuf *strings.Builder, msgID *string, flushMsg func(), onEvent func(Event)) {
+	kind, _ := u["sessionUpdate"].(string)
+	switch kind {
+	case "agent_thought_chunk":
+		if onEvent != nil {
+			onEvent(Event{ID: fmt.Sprintf("th-%d", time.Now().UnixNano()), Kind: "acp_thought", Timestamp: time.Now()})
+		}
+	case "agent_message_chunk":
+		if id, _ := u["messageId"].(string); id != "" && *msgID != "" && id != *msgID {
+			flushMsg()
+		}
+		if id, _ := u["messageId"].(string); id != "" {
+			*msgID = id
+		}
+		if content, ok := u["content"].(map[string]any); ok {
+			if txt, _ := content["text"].(string); txt != "" {
+				msgBuf.WriteString(txt)
+			}
+		}
+	case "tool_call", "tool_call_update":
+		flushMsg()
+		if onEvent == nil {
+			return
+		}
+		callID, _ := u["toolCallId"].(string)
+		tool, _ := u["kind"].(string)
+		title, _ := u["title"].(string)
+		if tool == "" {
+			tool = title
+		}
+		status, _ := u["status"].(string)
+		if status == "" {
+			status = "in_progress"
+		}
+		outText := extractACPContent(u["content"])
+		payload, _ := json.Marshal(map[string]any{
+			"id":        "tc-" + callID + "-" + status,
+			"type":      "tool_call",
+			"tool":      tool,
+			"callId":    callID,
+			"messageId": s.sessionID,
+			"status":    status,
+			"args":      u["rawInput"],
+			"output":    outText,
+			"title":     title,
+			"timestamp": time.Now().UTC().UnixMilli(),
+		})
+		onEvent(Event{ID: "tc-" + callID + "-" + status, Kind: "acp_tool_call", Text: string(payload), Timestamp: time.Now()})
+	}
+}
+
+func extractACPContent(v any) string {
+	arr, ok := v.([]any)
+	if !ok {
+		return ""
+	}
+	var b strings.Builder
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if inner, ok := m["content"].(map[string]any); ok {
+			if txt, _ := inner["text"].(string); txt != "" {
+				b.WriteString(txt)
+			}
+		} else if txt, _ := m["text"].(string); txt != "" {
+			b.WriteString(txt)
+		}
+	}
+	return b.String()
+}

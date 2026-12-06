@@ -1,0 +1,186 @@
+package server
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/projects"
+)
+
+type projectRecord struct {
+	ID              string            `json:"id"`
+	Repo            string            `json:"repo"`
+	Database        string            `json:"database"`
+	Epics           []string          `json:"epics"`
+	Agent           string            `json:"agent"`
+	PastGate        string            `json:"past_gate"`
+	WeeklyBudgetPct *float64          `json:"weekly_budget_pct,omitempty"`
+	DailyPacePct    *float64          `json:"daily_pace_pct,omitempty"`
+	NeedsApproval   bool              `json:"needs_approval"`
+	Source          string            `json:"source"`
+	State           string            `json:"state"`
+	Labels          string            `json:"labels"`
+	LabelsFailed    []any             `json:"labels_failed"`
+	Writing         bool              `json:"writing"`
+	CreatedAt       string            `json:"created_at"`
+	UpdatedAt       string            `json:"updated_at"`
+	BeadPins        map[string]string `json:"bead_pins,omitempty"`
+}
+
+type projectStore struct {
+	path string
+	mu   sync.Mutex
+}
+
+func (p *projectStore) load() []projectRecord {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	raw, err := os.ReadFile(p.path)
+	if err != nil {
+		return []projectRecord{}
+	}
+	var out []projectRecord
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return []projectRecord{}
+	}
+	return out
+}
+
+func (p *projectStore) save(items []projectRecord) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(p.path), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(items, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(p.path, append(raw, '\n'), 0o600)
+}
+
+func (s *Server) registerProjectRoutes() {
+	ps := &projectStore{path: filepath.Join(s.cfg.StateDir, "projects.json")}
+	projSvc := projects.Service{Beads: adapters.CLIBeadsClient{}}
+
+	s.mux.Handle("GET /api/projects/repo", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		repo := strings.TrimSpace(r.URL.Query().Get("repo"))
+		db := strings.TrimSpace(r.URL.Query().Get("database"))
+		if db == "" && strings.Contains(repo, "/") {
+			_, name, _ := strings.Cut(repo, "/")
+			db = name
+		}
+		writeJSON(w, http.StatusOK, projSvc.BuildRepoView(r.Context(), repo, db))
+	})))
+
+	s.mux.Handle("GET /api/projects", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		repo := strings.TrimSpace(r.URL.Query().Get("repo"))
+		all := ps.load()
+		filtered := make([]projectRecord, 0, len(all))
+		for _, pr := range all {
+			if repo == "" || pr.Repo == repo {
+				filtered = append(filtered, pr)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"projects": filtered})
+	})))
+
+	s.mux.Handle("POST /api/projects", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Repo     string   `json:"repo"`
+			Epics    []string `json:"epics"`
+			Agent    string   `json:"agent"`
+			PastGate string   `json:"past_usage_gate"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Repo == "" {
+			writeError(w, r, http.StatusBadRequest, "repo is required", "repo", nil)
+			return
+		}
+		if body.PastGate == "" {
+			body.PastGate = "inherit"
+		}
+		if body.Epics == nil {
+			body.Epics = []string{}
+		}
+		_, db, _ := strings.Cut(body.Repo, "/")
+		now := time.Now().UTC().Format(time.RFC3339)
+		buf := make([]byte, 5)
+		_, _ = rand.Read(buf)
+		pr := projectRecord{
+			ID:           "proj-" + hex.EncodeToString(buf),
+			Repo:         body.Repo,
+			Database:     db,
+			Epics:        body.Epics,
+			Agent:        body.Agent,
+			PastGate:     body.PastGate,
+			Source:       "epics",
+			State:        "active",
+			Labels:       "applied",
+			LabelsFailed: []any{},
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		items := append(ps.load(), pr)
+		if err := ps.save(items); err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"project": pr})
+	})))
+
+	s.mux.Handle("POST /api/projects/{id}/release", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.updateProject(w, r, ps, func(pr *projectRecord) { pr.State = "released" })
+	})))
+
+	s.mux.Handle("POST /api/projects/{id}/handoff", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Agent string `json:"agent"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		s.updateProject(w, r, ps, func(pr *projectRecord) { pr.Agent = body.Agent })
+	})))
+
+	s.mux.Handle("PUT /api/projects/{id}/usage-gate", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			PastGate string `json:"past_usage_gate"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		s.updateProject(w, r, ps, func(pr *projectRecord) { pr.PastGate = body.PastGate })
+	})))
+
+	s.mux.Handle("DELETE /api/projects/{id}", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		all := ps.load()
+		next := make([]projectRecord, 0, len(all))
+		for _, pr := range all {
+			if pr.ID != id {
+				next = append(next, pr)
+			}
+		}
+		_ = ps.save(next)
+		writeJSON(w, http.StatusOK, map[string]any{})
+	})))
+}
+
+func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, ps *projectStore, mutate func(*projectRecord)) {
+	id := r.PathValue("id")
+	all := ps.load()
+	for i := range all {
+		if all[i].ID == id {
+			mutate(&all[i])
+			all[i].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			_ = ps.save(all)
+			writeJSON(w, http.StatusOK, map[string]any{"project": all[i]})
+			return
+		}
+	}
+	writeError(w, r, http.StatusNotFound, "project not found", "id", nil)
+}

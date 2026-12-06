@@ -116,13 +116,21 @@ func (s Service) InboxReply(ctx context.Context) (map[string]any, error) {
 				v := it.Acted
 				acted = &v
 			}
+			opts := it.Options
+			if opts == nil {
+				opts = []map[string]any{}
+			}
+			body := it.Body
+			if body == nil {
+				body = []string{}
+			}
 			m := map[string]any{
 				"id":          it.ID,
 				"batch_id":    it.BatchID,
 				"title":       it.Title,
-				"body":        it.Body,
+				"body":        body,
 				"hands":       it.Hands,
-				"options":     it.Options,
+				"options":     opts,
 				"images":      []any{},
 				"answer":      it.Answer,
 				"note":        it.Note,

@@ -59,6 +59,40 @@ func (d DirectService) SubmitDirect(ctx context.Context, contact, repo, instruct
 	return th, nil
 }
 
+// SubmitTeam creates a team job thread (kind="team") and enqueues its lead WorkItem.
+func (d DirectService) SubmitTeam(ctx context.Context, repo, instruction, standingTeamID string) (store.Thread, error) {
+	if repo == "" || instruction == "" {
+		return store.Thread{}, errors.New("repo and instruction are required")
+	}
+	id := "t-" + randID(6)
+	th := store.Thread{
+		ID:             id,
+		Kind:           "team",
+		Contact:        "team",
+		Repo:           repo,
+		Instruction:    instruction,
+		State:          "queued",
+		PastGate:       "inherit",
+		StandingTeamID: standingTeamID,
+	}
+	if err := d.Store.CreateThread(ctx, th); err != nil {
+		return store.Thread{}, err
+	}
+	payload, _ := json.Marshal(map[string]any{"thread_id": id, "instruction": instruction})
+	if err := d.Store.EnqueueWorkItem(ctx, store.WorkItem{
+		ID:          "team:" + id,
+		SourceKind:  "team",
+		Repo:        repo,
+		ExternalID:  id,
+		AgentID:     "local",
+		Priority:    1,
+		PayloadJSON: string(payload),
+	}, d.now()); err != nil {
+		return store.Thread{}, err
+	}
+	return th, nil
+}
+
 // GoalSpec defines a check- or metric-driven iterative goal loop.
 type GoalSpec struct {
 	Mode          string   `json:"mode"`      // "check" | "metric"

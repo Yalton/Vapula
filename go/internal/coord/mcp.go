@@ -48,47 +48,111 @@ func (s Service) HandleMCP(ctx context.Context, req MCPRequest) map[string]any {
 }
 
 func (s Service) callTool(ctx context.Context, name string, args map[string]any) (any, error) {
-	str := func(k string) string { v, _ := args[k].(string); return v }
+	str := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := args[k].(string); ok && v != "" {
+				return v
+			}
+		}
+		return ""
+	}
 	switch name {
 	case "list_agents":
 		return s.ListConnectedAgents(ctx)
 	case "send":
-		return s.SendMail(ctx, str("sender_session"), str("sender"), str("recipient"), str("repo"), str("body"), str("priority"))
+		return s.SendMail(ctx, str("sender_session"), str("sender", "from_agent", "from"), str("recipient", "to_agent", "to"), str("repo"), str("body"), str("priority"))
 	case "inbox":
-		return s.Store.ListInboxMail(ctx, str("recipient"), 0, s.now())
+		msgs, err := s.Store.ListInboxMail(ctx, str("recipient", "agent_id"), 0, s.now())
+		if err != nil {
+			return nil, err
+		}
+		if msgs == nil {
+			msgs = []store.CoordMail{}
+		}
+		return msgs, nil
 	case "ack":
-		if err := s.Store.AckCoordMail(ctx, str("id")); err != nil {
+		id := str("id", "message_id")
+		if id == "" {
+			return nil, fmt.Errorf("id or message_id is required")
+		}
+		if err := s.Store.AckCoordMail(ctx, id); err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true}, nil
 	case "ask_owner":
-		batchID := "batch-" + randomHex(5)
-		itemID := "item-" + randomHex(5)
-		batch := store.ApprovalBatch{
-			ID:           batchID,
-			SessionID:    str("session_id"),
-			PrincipalID:  str("principal_id"),
-			Repo:         str("repo"),
-			SessionLabel: str("session_label"),
-			CreatedAt:    s.now().Unix(),
-			Items: []store.ApprovalItem{
-				{ID: itemID, BatchID: batchID, Position: 0, Title: str("title"), Body: []string{str("body")}},
-			},
-		}
-		if err := s.Store.CreateApprovalBatch(ctx, batch); err != nil {
-			return nil, err
-		}
-		return map[string]any{"batch_id": batchID, "item_id": itemID}, nil
+		return s.handleAskOwner(ctx, args, str)
 	case "check_answers":
 		return s.InboxReply(ctx)
 	case "mark_acted":
-		if err := s.Store.MarkApprovalActed(ctx, str("item_id"), str("acted")); err != nil {
+		if err := s.Store.MarkApprovalActed(ctx, str("item_id", "id"), str("acted", "action_summary")); err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true}, nil
 	default:
 		return nil, fmt.Errorf("unknown tool %q", name)
 	}
+}
+
+func (s Service) handleAskOwner(ctx context.Context, args map[string]any, str func(...string) string) (any, error) {
+	batchID := "batch-" + randomHex(5)
+	var items []store.ApprovalItem
+	if rawQs, ok := args["questions"].([]any); ok && len(rawQs) > 0 {
+		for i, rq := range rawQs {
+			qm, ok := rq.(map[string]any)
+			if !ok {
+				continue
+			}
+			title, _ := qm["title"].(string)
+			prompt, _ := qm["prompt"].(string)
+			if title == "" {
+				title = prompt
+			}
+			var body []string
+			if b, ok := qm["body"].(string); ok && b != "" {
+				body = []string{b}
+			} else if prompt != "" && prompt != title {
+				body = []string{prompt}
+			}
+			opts := toOptionMaps(qm["options"])
+			hands, _ := qm["hands"].(bool)
+			items = append(items, store.ApprovalItem{
+				ID: "item-" + randomHex(5), BatchID: batchID, Position: i,
+				Title: title, Body: body, Hands: hands, Options: opts,
+			})
+		}
+	}
+	if len(items) == 0 {
+		items = []store.ApprovalItem{{
+			ID: "item-" + randomHex(5), BatchID: batchID, Position: 0,
+			Title: str("title", "prompt"), Body: []string{str("body")}, Options: toOptionMaps(args["options"]),
+		}}
+	}
+	batch := store.ApprovalBatch{
+		ID: batchID, SessionID: str("session_id"), PrincipalID: str("principal_id"),
+		Repo: str("repo"), SessionLabel: str("session_label"),
+		CreatedAt: s.now().Unix(), Items: items,
+	}
+	if err := s.Store.CreateApprovalBatch(ctx, batch); err != nil {
+		return nil, err
+	}
+	return map[string]any{"batch_id": batchID, "item_id": items[0].ID, "item_count": len(items)}, nil
+}
+
+func toOptionMaps(v any) []map[string]any {
+	arr, ok := v.([]any)
+	if !ok {
+		return []map[string]any{}
+	}
+	out := make([]map[string]any, 0, len(arr))
+	for _, x := range arr {
+		switch opt := x.(type) {
+		case string:
+			out = append(out, map[string]any{"key": opt, "label": opt})
+		case map[string]any:
+			out = append(out, opt)
+		}
+	}
+	return out
 }
 
 func mcpOK(id, result any) map[string]any {
