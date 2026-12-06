@@ -11999,6 +11999,39 @@ class PinnedDispatchTests(unittest.TestCase):
         reopen.assert_called_once_with("fleet-1")
         alert.assert_not_called()  # a wait, not a launch failure
 
+    def test_a_failed_launch_stays_claimed_so_the_beads_behind_it_still_launch(self):
+        """vap-hyrr: slop-infra-6e2 failed every scan and velma-dictate-78a, queued behind it, never ran."""
+        failing, behind = self.bead("local"), self.bead("claude", "frontier")
+        behind["id"], behind["metadata"] = "fleet-9", {**behind["metadata"], "issue": 9}
+        reopened = []
+        with patch.object(scan.beads, "ready_claim", side_effect=[failing, behind, *[None] * 5]), \
+                patch.object(scan.beads, "reopen", side_effect=reopened.append), \
+                patch.object(scan.beads, "set_metadata"), patch.object(scan.server_beads, "note"), \
+                patch.object(scan.view_registry, "record_alert") as alert, \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scan, "spawn", side_effect=[TimeoutError("ReadTimeout"),
+                                                         (worker("conv-9"), "/w", "base")]) as spawn, \
+                patch("sys.stderr"), patch("builtins.print"):
+            count = scan.dispatch("token", "bot", max_spawn=12, dry_run=False, used=self.FREE)
+        self.assertEqual(count, 1)
+        self.assertEqual(spawn.call_count, 2)
+        self.assertEqual(reopened, ["fleet-1"])  # handed back once, after the launches
+        self.assertIn("ReadTimeout", alert.call_args.args[0])
+
+    def test_a_failed_launch_is_handed_back_when_the_scan_times_out(self):
+        reopened = []
+        with patch.object(scan.beads, "ready_claim", side_effect=[self.bead("local"), scan.ScanTimeout()]), \
+                patch.object(scan.beads, "reopen", side_effect=reopened.append), \
+                patch.object(scan.beads, "set_metadata"), patch.object(scan.server_beads, "note"), \
+                patch.object(scan.view_registry, "record_alert"), \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scan, "spawn", side_effect=OSError("docker run failed")), \
+                patch("sys.stderr"), patch("builtins.print"), self.assertRaises(scan.ScanTimeout):
+            scan.dispatch("token", "bot", max_spawn=12, dry_run=False, used=self.FREE)
+        self.assertEqual(reopened, ["fleet-1"])
+
     def test_every_stuck_path_keeps_the_pin(self):
         self.assertEqual(scan.stuck_labels(self.bead("local")), ["tier:local", scan.STUCK_LABEL, "agent:local"])
         self.assertEqual(scan.stuck_labels(DispatchTests._bead(self, 1)), ["tier:local", scan.STUCK_LABEL])
@@ -12264,8 +12297,12 @@ class SurfacedRefusalTests(unittest.TestCase):
 
     def test_a_launch_failure_reaches_the_view_and_the_source_bead_once_per_reason(self):
         refused = "no active settings agent takes local tickets"
-        reopen, stored, alert, note = self._report(scan.launch_failed, refused, refused, "docker run failed")
-        self.assertEqual(reopen.call_count, 3)
+        failed = []
+        reopen, stored, alert, note = self._report(lambda bead, why: scan.launch_failed(bead, why, failed),
+                                                   refused, refused, "docker run failed")
+        # Kept claimed for the rest of dispatch, which hands it back (vap-hyrr).
+        self.assertEqual(reopen.call_count, 0)
+        self.assertEqual(failed, ["fleet-4"] * 3)
         self.assertEqual([c.kwargs for c in stored.call_args_list],
                          [{"launch_failure": refused}, {"launch_failure": "docker run failed"}])
         self.assertEqual(alert.call_count, 2)
