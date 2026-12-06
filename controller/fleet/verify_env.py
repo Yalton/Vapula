@@ -123,6 +123,46 @@ def prepare_allowance(repo: str | None) -> int:
     return PREPARE_SECONDS if not data or data.get("pending_fault") else 0
 
 
+# A repository's learned verify limit (vap-vel1): doubled after each timeout, never past this.
+MAX_VERIFY_SECONDS = 3600
+
+
+def learned_timeout(*, repo: str | None = None, source: Path | None = None) -> int:
+    """The verify limit this repository has needed so far, or 0 when none was learned.
+
+    Named by 'owner/name' (*repo*) or by a checkout of it (*source*).
+    """
+    key = repo.replace("/", "--", 1) if repo and "/" in repo else (repo_key(source) if source else None)
+    if not key:
+        return 0
+    try:
+        return min(int(record(ENV_ROOT / key).get("verify_timeout_seconds") or 0), MAX_VERIFY_SECONDS)
+    except (TypeError, ValueError):
+        return 0
+
+
+def note_timeout(source: Path, seconds: float) -> int:
+    """Record that a verify of the checkout's repository ran out of *seconds*.
+
+    The repository's limit becomes twice that, at most MAX_VERIFY_SECONDS, and
+    is returned; 0 when the checkout has no origin or the limit cannot grow.
+    """
+    key = repo_key(source)
+    if key is None or seconds >= MAX_VERIFY_SECONDS:
+        return 0
+    root = _root(key)
+    lock = _lock(root)
+    try:
+        data = record(root)
+        limit = min(max(int(seconds) * 2, int(data.get("verify_timeout_seconds") or 0)), MAX_VERIFY_SECONDS)
+        data["verify_timeout_seconds"] = limit
+        data["timeouts"] = int(data.get("timeouts") or 0) + 1
+        _save(root, data)
+        return limit
+    finally:
+        lock.close()
+
+
 def known(source: Path) -> bool:
     """Whether the checkout's repository has an environment (and so must not verify on the pool)."""
     key = repo_key(source)

@@ -46,6 +46,8 @@ class Verification:
     output_digest: str | None = None
     # Non-empty when verification could not run because the environment is broken, naming the missing piece.
     environment_fault: str = ""
+    # Set when the verify ran out of time and its repository's limit grew to this for the next one (vap-vel1).
+    raised_timeout: int = 0
 
 
 # The most a rerun of a failed verification's failing tests may take (vap-p82y): a few
@@ -409,6 +411,8 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
     *skip_tests* runs only the configured E2E check after a publication waiver.
     """
     timeout = (run_toml_timeout(candidate.workspace) or VERIFY_TIMEOUT_SECONDS) if timeout_seconds is None else timeout_seconds
+    # What this repository has needed before, when that is more (vap-vel1).
+    timeout = max(timeout, verify_env.learned_timeout(source=candidate.workspace))
     options = {"timeout_seconds": timeout, **({"ecosystem": ecosystem} if ecosystem else {})}
     exit_code = digest = None
 
@@ -427,6 +431,7 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
         passed, detail, exit_code, digest, env_fault = _heal_environment(
             candidate, command, timeout, rerun_seconds, primary, (passed, detail, exit_code, digest), env_fault)
         timed_out = _timed_out(passed, detail)
+    raised = verify_env.note_timeout(candidate.workspace, timeout) if timed_out else 0
     flaky_tests = ()
     rerun = None if (passed or timed_out or env_fault) else flaky.rerun_command(command, detail)
     rerun_timeout = rerun and flaky_rerun_timeout(timeout, rerun_seconds() if rerun_seconds else None)
@@ -449,7 +454,7 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
         return Verification(passed, detail, _timed_out(passed, detail), flaky_tests,
                             exit_code=None if passed else exit_code,
                             output_digest=None if passed else digest,
-                            environment_fault="" if passed else env_fault)
+                            environment_fault="" if passed else env_fault, raised_timeout=raised)
     try:
         destination = evidence.new_run(candidate.workspace)
     except ValueError as exc:

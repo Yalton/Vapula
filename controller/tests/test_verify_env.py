@@ -88,13 +88,13 @@ def test_requirements_come_from_every_declared_group_but_the_project_itself(tmp_
 
 
 def test_repo_key_reads_the_origin_of_a_checkout_and_of_a_linked_worktree(tmp_path):
-    main = checkout(tmp_path / "main", origin="git@forge.example:ancilla/hermes-ancilla.git", **{"a": "x"})
-    assert REPO_KEY(main) == "ancilla--hermes-ancilla"
+    main = checkout(tmp_path / "main", origin="git@forge.example:acme/gadget-tool.git", **{"a": "x"})
+    assert REPO_KEY(main) == "acme--gadget-tool"
     subprocess.run(["git", "-C", str(main), "add", "a"], check=True)
     subprocess.run(["git", "-C", str(main), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"],
                    check=True)
     subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", str(tmp_path / "linked")], check=True)
-    assert REPO_KEY(tmp_path / "linked") == "ancilla--hermes-ancilla"
+    assert REPO_KEY(tmp_path / "linked") == "acme--gadget-tool"
     assert REPO_KEY(tmp_path) is None
 
 
@@ -285,3 +285,25 @@ def test_setup_containers_never_see_a_remote_credential(tmp_path, env_root, dock
     assert verify_env.prepare(fake_isolation(), source, source, "npm test", 300).steps == ["npm install"]
     assert "secret" not in (source / ".git" / "config").read_text()
     assert "https://forge.example/acme/widgets.git" in (source / ".git" / "config").read_text()
+
+
+def test_a_repository_learns_a_longer_verify_limit_from_each_timeout(tmp_path, env_root):
+    source = checkout(tmp_path / "c")
+    assert verify_env.learned_timeout(source=source) == 0
+    assert verify_env.note_timeout(source, 300) == 600
+    assert verify_env.note_timeout(source, 600) == 1200
+    assert verify_env.learned_timeout(repo="acme/widgets") == 1200 == verify_env.learned_timeout(source=source)
+    assert verify_env.note_timeout(source, 2400) == 3600
+    assert verify_env.note_timeout(source, 3600) == 0  # the cap: no more to learn
+    assert verify_env.learned_timeout(repo="other/repo") == 0
+
+
+def test_verify_uses_the_learned_limit_and_reports_raising_it(tmp_path, env_root):
+    source = checkout(tmp_path / "c")
+    verify_env.note_timeout(source, 300)
+    slow = (False, "....\nverification timed out after 600s", None, None)
+    with patch.object(recovery.isolation, "verify_with_status", return_value=slow) as verify:
+        result = recovery.verify(recovery.Candidate(source, "abc", True, ""), "pytest",
+                                 timeout_seconds=300, capture_exit_code=True)
+    assert verify.call_args.kwargs["timeout_seconds"] == 600
+    assert result.timed_out and result.raised_timeout == 1200

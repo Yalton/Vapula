@@ -215,9 +215,14 @@ default applies:
 
 A verify that runs out of time is not counted as a failed attempt: a loaded
 host slows a correct candidate as often as the candidate hangs. The claim is
-kept and the next scan verifies again, like a Docker or registry failure. After
-three timeouts in a row the bead is marked stuck for the owner, with a note to
-raise `verify_timeout_seconds`, instead of moving to another tier.
+kept and the next scan verifies again, like a Docker or registry failure. The
+fleet also learns each repository's verify time (vap-vel1): a timeout doubles
+that repository's limit, up to 3600 seconds, in its verify environment's
+`record.json` (`verify_timeout_seconds`), and every later verify of the
+repository, and the scan's deadline arithmetic, use the larger of that and the
+configured limit. A timeout that raised the limit is not counted at all. Once
+the limit is at 3600 seconds, three timeouts in a row mark the bead stuck for
+the owner instead of moving it to another tier.
 
 A verify that fails is read for the tests that failed (vap-p82y,
 `fleet/flaky.py`). The test run must be the command's last step: Go's `go

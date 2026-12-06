@@ -261,7 +261,8 @@ def _effective_verify_timeout(timeout_seconds):
 
 
 def _verify_budget(timeout_seconds, e2e_command=None, e2e_timeout_seconds=None, repo=None):
-    return (_effective_verify_timeout(timeout_seconds) + verify_env.prepare_allowance(repo)
+    return (max(_effective_verify_timeout(timeout_seconds), verify_env.learned_timeout(repo=repo))
+            + verify_env.prepare_allowance(repo)
             + (_effective_verify_timeout(e2e_timeout_seconds) if e2e_command else 0))
 
 
@@ -2567,9 +2568,8 @@ def verify_candidate(bead, candidate, settings, token, *, retry_timeout=False):
     timeouts go to the owner instead of down the tier ladder. A verify that
     failed for an environment reason (fleet/verify_env.py could not supply a
     package, command or download) is counted the same way, never repaired
-    (vap-4vqk.8). Only a caller that re-enters the verify from its own phase on
-    the next scan passes it. A Python verify is counted before it starts, so
-    one the scan's alarm cuts short still counts toward the cap.
+    (vap-4vqk.8). A timeout that raised the repository's limit is not counted
+    (vap-vel1). Only a caller that re-enters the verify on the next scan passes it.
     """
     metadata = bead.get("metadata") or {}
     failures = int(metadata.get("verify_infra_failures") or 0)
@@ -2593,12 +2593,12 @@ def verify_candidate(bead, candidate, settings, token, *, retry_timeout=False):
         return count_infra_failure(bead, token, exc,
                                    "Python verify could not reach PyPI/registry",
                                    recorded=counted)
+    if retry_timeout and verification.raised_timeout:  # not counted: the next verify gets more time (vap-vel1)
+        raise isolation.InfrastructureError(f"verify timed out; limit now {verification.raised_timeout}s")
     if retry_timeout and (verification.timed_out or verification.environment_fault):
         last, fault = verification.detail.rsplit("\n", 1)[-1], verification.environment_fault
-        return count_infra_failure(
-            bead, token, isolation.InfrastructureError(
-                f"verify environment: {fault}" if fault else
-                f"{last}; a slower suite sets verify_timeout_seconds (up to 3600) in .fleet.json"),
+        return count_infra_failure(bead, token, isolation.InfrastructureError(
+            f"verify environment: {fault}" if fault else f"{last}; the longest verify limit is 3600s"),
             "verification kept failing on its environment" if fault else "verification kept timing out",
             recorded=counted)
     if counted or failures:

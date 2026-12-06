@@ -7623,10 +7623,23 @@ class BeadWorkerTests(unittest.TestCase):
                                                     retry_timeout=True))
         self.assertEqual(stuck.call_args.args[2],
                          "verification kept timing out after 3 attempts: verification timed out after 900s; "
-                         "a slower suite sets verify_timeout_seconds (up to 3600) in .fleet.json")
+                         "the longest verify limit is 3600s")
         # A caller without its own re-entry gets the timeout back as a failed verification.
         with patch.object(scan.recovery, "verify", return_value=slow), patch.object(scan.beads, "set_metadata"):
             self.assertIs(scan.verify_candidate(mirror(), candidate, dict(self.SETTINGS), "token"), slow)
+
+    def test_a_timeout_that_raised_the_repository_limit_is_retried_uncounted(self):
+        """vap-vel1: the next verify gets the longer limit, so this one costs the bead nothing."""
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        slow = scan.recovery.Verification(False, "verification timed out after 300s", True, raised_timeout=600)
+        with patch.object(scan.recovery, "verify", return_value=slow), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                self.assertRaisesRegex(scan.isolation.InfrastructureError, "limit now 600s"):
+            scan.verify_candidate(mirror(verify_infra_failures=2), candidate, dict(self.SETTINGS), "token",
+                                  retry_timeout=True)
+        set_metadata.assert_not_called()
+        with patch.object(scan.verify_env, "learned_timeout", return_value=1200):
+            self.assertEqual(scan._verify_budget(300, repo="o/r"), 1200)
 
     def test_an_environment_failure_is_retried_not_repaired_then_goes_to_the_owner(self):
         """vap-4vqk.8: a package or download the verifier lacked is not the candidate's fault."""
