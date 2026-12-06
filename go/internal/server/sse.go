@@ -1,0 +1,149 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// SSEHub fans out thread and event updates to connected EventSource clients.
+type SSEHub struct {
+	mu   sync.RWMutex
+	subs map[string]map[chan []byte]struct{}
+}
+
+// NewSSEHub creates an empty SSEHub.
+func NewSSEHub() *SSEHub {
+	return &SSEHub{subs: make(map[string]map[chan []byte]struct{})}
+}
+
+// Subscribe registers a buffered channel for threadID.
+func (h *SSEHub) Subscribe(threadID string) (chan []byte, func()) {
+	ch := make(chan []byte, 32)
+	h.mu.Lock()
+	if h.subs[threadID] == nil {
+		h.subs[threadID] = make(map[chan []byte]struct{})
+	}
+	h.subs[threadID][ch] = struct{}{}
+	h.mu.Unlock()
+
+	cancel := func() {
+		h.mu.Lock()
+		if m, ok := h.subs[threadID]; ok {
+			delete(m, ch)
+			if len(m) == 0 {
+				delete(h.subs, threadID)
+			}
+		}
+		h.mu.Unlock()
+	}
+	return ch, cancel
+}
+
+// Publish broadcasts a JSON payload to all subscribers of threadID without blocking.
+func (h *SSEHub) Publish(threadID string, payload any) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	h.mu.RLock()
+	for ch := range h.subs[threadID] {
+		select {
+		case ch <- raw:
+		default:
+		}
+	}
+	h.mu.RUnlock()
+}
+
+func (s *Server) handleThreadEvents(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	evs, err := s.store.ListEventsAfter(r.Context(), id, after)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+		return
+	}
+	items := make([]map[string]any, 0, len(evs))
+	nextSeq := after
+	for _, ev := range evs {
+		var body map[string]any
+		_ = json.Unmarshal([]byte(ev.BodyJSON), &body)
+		if body == nil {
+			body = map[string]any{"id": ev.EventID}
+		}
+		items = append(items, map[string]any{
+			"seq":      ev.Seq,
+			"series":   ev.Series,
+			"bead_seq": ev.BeadSeq,
+			"piece_id": ev.PieceID,
+			"role":     ev.Role,
+			"event":    body,
+		})
+		if ev.Seq > nextSeq {
+			nextSeq = ev.Seq
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next": nextSeq})
+}
+
+func (s *Server) handleThreadStream(w http.ResponseWriter, r *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, r, http.StatusInternalServerError, "streaming unsupported", "", nil)
+		return
+	}
+	id := r.PathValue("id")
+	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch, unsub := s.hub.Subscribe(id)
+	defer unsub()
+
+	if th, err := s.store.GetThread(r.Context(), id); err == nil && th != nil {
+		if raw, err := json.Marshal(map[string]any{"type": "thread", "thread": th}); err == nil {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+		}
+	}
+	if evs, err := s.store.ListEventsAfter(r.Context(), id, after); err == nil {
+		for _, ev := range evs {
+			var body map[string]any
+			_ = json.Unmarshal([]byte(ev.BodyJSON), &body)
+			frame := map[string]any{
+				"type":     "event",
+				"seq":      ev.Seq,
+				"series":   ev.Series,
+				"bead_seq": ev.BeadSeq,
+				"piece_id": ev.PieceID,
+				"role":     ev.Role,
+				"event":    body,
+			}
+			if raw, err := json.Marshal(frame); err == nil {
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+			}
+		}
+	}
+	fl.Flush()
+
+	keepalive := time.NewTicker(25 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case raw := <-ch:
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+			fl.Flush()
+		case <-keepalive.C:
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			fl.Flush()
+		}
+	}
+}
