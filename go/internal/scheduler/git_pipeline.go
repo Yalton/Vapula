@@ -26,6 +26,7 @@ type GitPipelineExecutor struct {
 	Verifier    verify.Verifier
 	Forge       adapters.Forge
 	Store       *store.Store
+	OnPublish   func(threadID string, payload any)
 	MaxRepairs  int
 }
 
@@ -93,6 +94,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			Image:        image,
 			WorkspaceDir: repoDir,
 			Prompt:       curPrompt,
+			Env:          map[string]string{"VAPULA_THREAD_ID": threadID},
 			IdleTimeout:  15 * time.Minute,
 			MaxRuntime:   30 * time.Minute,
 		}, func(ev harnesses.Event) {
@@ -184,36 +186,68 @@ func (g GitPipelineExecutor) recordPromptEvent(ctx context.Context, threadID str
 		return
 	}
 	id := fmt.Sprintf("prompt-a%d", attempt)
-	body, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"id":        id,
 		"type":      "fleet.prompt",
 		"text":      prompt,
 		"timestamp": time.Now().UTC().UnixMilli(),
-	})
-	_, _ = g.Store.AddEvent(ctx, store.ThreadEvent{
+	}
+	body, _ := json.Marshal(payload)
+	seq, _ := g.Store.AddEvent(ctx, store.ThreadEvent{
 		ThreadID: threadID,
 		EventID:  id,
 		Role:     "",
 		BodyJSON: string(body),
 	})
+	if g.OnPublish != nil && seq > 0 {
+		g.OnPublish(threadID, map[string]any{"type": "event", "seq": seq, "series": 0, "bead_seq": 0, "piece_id": "", "role": "", "event": payload})
+	}
 }
 
 func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID string, attempt int, ev harnesses.Event) {
-	if g.Store == nil || threadID == "" || strings.TrimSpace(ev.Text) == "" {
+	if g.Store == nil || threadID == "" || ev.Kind == "acp_thought" {
 		return
 	}
+	var payload map[string]any
 	evID := fmt.Sprintf("a%d-%s", attempt, ev.ID)
-	payload, ok := TranslateOpenCodeLine(ev.Text, evID, ev.Timestamp)
-	if !ok {
-		return
+	switch ev.Kind {
+	case "acp_tool_call":
+		if err := json.Unmarshal([]byte(ev.Text), &payload); err != nil {
+			return
+		}
+	case "acp_message":
+		if strings.TrimSpace(ev.Text) == "" {
+			return
+		}
+		payload = map[string]any{
+			"id":   evID,
+			"kind": "MessageEvent",
+			"llm_message": map[string]any{
+				"role":    "assistant",
+				"content": []map[string]string{{"type": "text", "text": ev.Text}},
+			},
+			"timestamp": ev.Timestamp.UTC().UnixMilli(),
+		}
+	default:
+		if strings.TrimSpace(ev.Text) == "" {
+			return
+		}
+		var ok bool
+		payload, ok = TranslateOpenCodeLine(ev.Text, evID, ev.Timestamp)
+		if !ok {
+			return
+		}
 	}
 	body, _ := json.Marshal(payload)
-	_, _ = g.Store.AddEvent(ctx, store.ThreadEvent{
+	seq, _ := g.Store.AddEvent(ctx, store.ThreadEvent{
 		ThreadID: threadID,
 		EventID:  evID,
 		Role:     "",
 		BodyJSON: string(body),
 	})
+	if g.OnPublish != nil && seq > 0 {
+		g.OnPublish(threadID, map[string]any{"type": "event", "seq": seq, "series": 0, "bead_seq": 0, "piece_id": "", "role": "", "event": payload})
+	}
 }
 
 func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {

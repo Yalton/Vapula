@@ -34,16 +34,6 @@ func main() {
 	}
 	defer st.Close()
 
-	srv := server.New(cfg, st)
-	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 15 * time.Second,
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	forgeToken := ""
 	if cfg.ForgeTokenFile != "" {
 		if raw, err := os.ReadFile(cfg.ForgeTokenFile); err == nil {
@@ -55,11 +45,23 @@ func main() {
 		forge = adapters.NewForgejoClient(cfg.ForgeURL, forgeToken, 30*time.Second)
 	}
 
+	sessions := harnesses.NewSessionRegistry()
+	srv := server.New(cfg, st, server.WithSessions(sessions), server.WithForge(forge))
+	httpSrv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	driver := harnesses.ClaudeDriver{
-		Backend: harnesses.DockerCLIBackend{
+		Backend: harnesses.ACPBackend{
 			ModelBaseURL: cfg.ModelBaseURL,
 			ModelID:      cfg.ModelID,
 			ModelAPIKey:  cfg.ModelAPIKey,
+			Registry:     sessions,
 		},
 	}
 	var verifyExec runner.Executor = runner.DockerExecutor{}
@@ -79,6 +81,7 @@ func main() {
 			Verifier:    verify.Verifier{Executor: verifyExec, Store: st},
 			Forge:       forge,
 			Store:       st,
+			OnPublish:   srv.Hub().Publish,
 		},
 		AgentSlots: map[string]int{"local": 4, "claude": 2, "codex": 2, "antigravity": 2},
 		LeaseTTL:   5 * time.Minute,

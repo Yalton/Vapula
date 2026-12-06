@@ -42,10 +42,22 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/threads` — list threads optionally filtered by `kind`.
 - `GET /api/threads/{id}` — inspect a direct, ticket, or team thread.
 - `DELETE /api/threads/{id}` — delete a finished thread and its stored events.
-- `POST /api/threads/{id}/stop` — stop a thread and mark it stopped.
+- `POST /api/threads/{id}/stop` — cancel an active ACP session and mark the thread stopped.
+- `POST /api/threads/{id}/messages` — steer a live ACP session mid-run or queue a follow-up turn.
+- `POST /api/threads/{id}/agent-messages` — steer a team job agent by address.
 - `POST /api/v1/compute/lease` — select a warm compute-pool host and issue a signed v2 run ticket.
 - `POST /api/threads` — create a multi-agent team job thread and enqueue piece DAG items.
 - `GET /api/standing-teams` — list configured standing teams.
 - `GET /api/projects/repo` — build live ProjectRepo / ProjectView lanes directly from Beads.
 - `GET /api/projects` — list active projects for a repository.
+- `POST /api/projects` — create and persist a new project for repository epics.
+- `POST /api/projects/{id}/release` — release a project from active fleet ownership.
+- `POST /api/projects/{id}/handoff` — hand off a project to another agent.
+- `PUT /api/projects/{id}/usage-gate` — update a project's usage gate setting.
+- `DELETE /api/projects/{id}` — delete a project record.
 - `GET /api/maintenance/repos` — list repositories enrolled in decoupled EOL maintenance sweeps.
+- `GET /api/maintenance/repos/preview` — preview a Forgejo repository for maintenance enrollment.
+- `POST /api/maintenance/repos` — enroll a repository for EOL & security maintenance sweeps.
+- `GET /api/maintenance/repos/{owner}/{repo}/issues` — list open maintenance issues for a repository.
+- `DELETE /api/maintenance/repos/{owner}/{repo}` — unenroll a repository from maintenance sweeps.
+- `POST /api/maintenance/repos/{owner}/{repo}/remove` — remove an unenrolled repository record.

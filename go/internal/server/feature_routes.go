@@ -7,9 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/jobs"
-	"vapula.dev/vapula/internal/projects"
 	"vapula.dev/vapula/internal/store"
 	"vapula.dev/vapula/internal/teams"
 )
@@ -18,9 +16,10 @@ func (s *Server) registerFeatureRoutes() {
 	directSvc := jobs.DirectService{Store: s.store, Now: time.Now}
 	router := jobs.NewComputeRouter()
 	teamEng := teams.Engine{Store: s.store, Now: time.Now}
-	projSvc := projects.Service{Beads: adapters.CLIBeadsClient{}}
 
 	s.registerThreadRoutes(directSvc)
+	s.registerMaintenanceRoutes()
+	s.registerProjectRoutes()
 
 	s.mux.Handle("POST /api/v1/compute/lease", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -49,10 +48,11 @@ func (s *Server) registerFeatureRoutes() {
 
 	s.mux.Handle("POST /api/threads", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Kind        string            `json:"kind"`
-			Instruction string            `json:"instruction"`
-			Repos       []string          `json:"repos"`
-			Pieces      []teams.PieceSpec `json:"pieces"`
+			Kind           string            `json:"kind"`
+			Instruction    string            `json:"instruction"`
+			Repos          []string          `json:"repos"`
+			Pieces         []teams.PieceSpec `json:"pieces"`
+			StandingTeamID string            `json:"standing_team_id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
@@ -62,7 +62,13 @@ func (s *Server) registerFeatureRoutes() {
 		if len(body.Repos) > 0 {
 			repo = body.Repos[0]
 		}
-		th, err := directSvc.SubmitDirect(r.Context(), "team", repo, body.Instruction, "inherit")
+		var th store.Thread
+		var err error
+		if body.Kind == "team" {
+			th, err = directSvc.SubmitTeam(r.Context(), repo, body.Instruction, body.StandingTeamID)
+		} else {
+			th, err = directSvc.SubmitDirect(r.Context(), "local", repo, body.Instruction, "inherit")
+		}
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
 			return
@@ -70,25 +76,11 @@ func (s *Server) registerFeatureRoutes() {
 		if len(body.Pieces) > 0 {
 			_, _ = teamEng.EnqueuePieces(r.Context(), th.ID, body.Pieces)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"thread": th})
+		writeJSON(w, http.StatusOK, map[string]any{"thread": s.threadToUI(th)})
 	})))
 
 	s.mux.Handle("GET /api/standing-teams", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, []any{})
-	})))
-
-	s.mux.Handle("GET /api/projects/repo", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		repo := r.URL.Query().Get("repo")
-		db := r.URL.Query().Get("database")
-		writeJSON(w, http.StatusOK, projSvc.BuildRepoView(r.Context(), repo, db))
-	})))
-
-	s.mux.Handle("GET /api/projects", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"projects": []any{}})
-	})))
-
-	s.mux.Handle("GET /api/maintenance/repos", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"repos": map[string]any{}, "gitea_url": s.cfg.ForgeURL})
 	})))
 }
 
@@ -147,6 +139,9 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 
 	s.mux.Handle("POST /api/threads/{id}/stop", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
+		if s.sessions != nil {
+			s.sessions.Cancel(id)
+		}
 		if err := s.store.UpdateThreadResult(r.Context(), id, "stopped", "stopped by operator", 0, ""); err != nil {
 			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 			return
@@ -157,6 +152,29 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 			return
 		}
 		writeJSON(w, http.StatusOK, s.threadToUI(*th))
+	})))
+
+	s.mux.Handle("POST /api/threads/{id}/messages", s.requireAuth(http.HandlerFunc(s.handleThreadMessage)))
+
+	s.mux.Handle("POST /api/threads/{id}/agent-messages", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var body struct {
+			To   string `json:"to"`
+			Text string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" {
+			writeError(w, r, http.StatusBadRequest, "text required", "text", nil)
+			return
+		}
+		delivery := "next-run"
+		if s.sessions != nil && s.sessions.Steer(id, body.Text) {
+			delivery = "inbox"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"messages": []map[string]any{{"id": 1, "to": body.To, "delivery": delivery}},
+			"skipped":  []any{},
+		})
 	})))
 
 	s.mux.Handle("GET /api/threads", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -171,6 +189,55 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"threads": out})
 	})))
+}
+
+func (s *Server) handleThreadMessage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" {
+		writeError(w, r, http.StatusBadRequest, "message text required", "text", nil)
+		return
+	}
+	th, err := s.store.GetThread(r.Context(), id)
+	if err != nil || th == nil {
+		writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
+		return
+	}
+	evID := "owner-" + time.Now().UTC().Format("20060102T150405.000000000")
+	evPayload := map[string]any{
+		"id":   evID,
+		"kind": "MessageEvent",
+		"llm_message": map[string]any{
+			"role":    "user",
+			"content": []map[string]string{{"type": "text", "text": body.Text}},
+		},
+		"timestamp": time.Now().UTC().UnixMilli(),
+	}
+	rawEv, _ := json.Marshal(evPayload)
+	seq, _ := s.store.AddEvent(r.Context(), store.ThreadEvent{
+		ThreadID: id, EventID: evID, Role: "", BodyJSON: string(rawEv),
+	})
+	if seq > 0 {
+		s.hub.Publish(id, map[string]any{"type": "event", "seq": seq, "series": 0, "bead_seq": 0, "piece_id": "", "role": "", "event": evPayload})
+	}
+	if s.sessions != nil && s.sessions.Steer(id, body.Text) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": "delivered"})
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{"thread_id": id, "contact": th.Contact, "instruction": body.Text})
+	_ = s.store.EnqueueWorkItem(r.Context(), store.WorkItem{
+		ID:          "followup:" + id + ":" + evID,
+		SourceKind:  "direct",
+		Repo:        th.Repo,
+		ExternalID:  id,
+		AgentID:     th.Contact,
+		Priority:    1,
+		PayloadJSON: string(payload),
+	}, time.Now())
+	_ = s.store.UpdateThreadResult(r.Context(), id, "queued", "", th.PRNumber, th.PRURL)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": "queued"})
 }
 
 func (s *Server) threadToUI(th store.Thread) map[string]any {

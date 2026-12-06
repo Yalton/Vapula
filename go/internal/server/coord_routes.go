@@ -61,6 +61,28 @@ func (s *Server) registerCoordRoutes() {
 			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 			return
 		}
+		if threads, err := s.store.ListThreadsByKind(r.Context(), ""); err == nil {
+			items := make([]map[string]any, 0)
+			for _, th := range threads {
+				if th.State == "needs_owner" || th.State == "needs-you" || th.State == "stalled" || th.State == "usage-wait" {
+					why := th.Reason
+					if why == "" {
+						why = "Waiting on owner"
+					}
+					var bead any
+					if th.TicketBead != "" {
+						bead = th.TicketBead
+					}
+					items = append(items, map[string]any{
+						"thread":     s.threadToUI(th),
+						"why":        why,
+						"bead":       bead,
+						"updated_at": th.UpdatedAt,
+					})
+				}
+			}
+			reply["items"] = items
+		}
 		writeJSON(w, http.StatusOK, reply)
 	})))
 
