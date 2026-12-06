@@ -38,13 +38,17 @@ CONTROLLER_TESTS = "controller/tests"
 
 def scope(paths: list[str], tests: dict[str, str]) -> dict[str, str]:
     """The steps `paths` need, given each controller test module's text by path."""
-    full = {"controller": "full", "controller_tests": "", "adapters": "true"}
+    full = {"controller": "full", "controller_tests": "", "adapters": "true", "go": "true"}
     if not paths:
         return full
     modules: set[str] = set()
     adapters = False
+    go_changed = False
     for path in paths:
         parts = path.split("/")
+        if parts[0] == "go" and len(parts) >= 2:
+            go_changed = True
+            continue
         if parts[0] == "adapters" and len(parts) > 2:
             adapters = True
             modules.update(test for test, text in tests.items() if parts[1] in text)
@@ -58,6 +62,7 @@ def scope(paths: list[str], tests: dict[str, str]) -> dict[str, str]:
         "controller": "some" if modules else "none",
         "controller_tests": " ".join(sorted(m.removeprefix("controller/") for m in modules)),
         "adapters": "true" if adapters else "false",
+        "go": "true" if go_changed else "false",
     }
 
 

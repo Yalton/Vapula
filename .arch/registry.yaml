@@ -159,6 +159,26 @@ concepts:
     summary: The `vapula` command (job submission, `vapula run` offload) plus beads and fleet helper scripts.
     reason: Operator-side entry points installed on workstations, separate from the server.
     paths: ["bin/**"]
+  - id: go-core
+    name: Go core packages
+    summary: Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient).
+    reason: Side-by-side Go core libraries developed cleanly without coupling to legacy Python concepts until cutover (epic vap-f9m4).
+    paths: ["go/internal/**", "go/go.*"]
+    env:
+      - VAPULA_LISTEN_ADDR
+      - VAPULA_STATE_DIR
+      - VAPULA_DB_PATH
+      - VAPULA_BROKER_LISTEN
+      - VAPULA_BROKER_HOME
+      - VAPULA_BROKER_UPSTREAM
+      - VAPULA_RUNNER_LISTEN
+      - VAPULA_UI_DIR
+      - VAPULA_PUBLIC_URL
+  - id: go-cmd
+    name: Go binary entrypoints
+    summary: Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.
+    reason: Separate thin main-package binaries so go-core libraries remain reusable and testable without CLI/daemon startup side effects.
+    paths: ["go/cmd/**"]
   - id: deploy
     name: Deployment and operations
     summary: Docker, systemd units, install and deploy scripts, firewall, backup and test-runner shell scripts.
