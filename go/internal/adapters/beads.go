@@ -1,0 +1,115 @@
+package adapters
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+// SourceBead is a ready bead read directly from an enrolled repository's Beads database.
+type SourceBead struct {
+	ID          string   `json:"id"`
+	Title       string   `json:"title"`
+	Description string   `json:"description"`
+	Priority    int      `json:"priority"`
+	Status      string   `json:"status"`
+	Assignee    string   `json:"assignee"`
+	Parent      string   `json:"parent"`
+	Labels      []string `json:"labels"`
+}
+
+// BeadsSource reads and updates enrolled repositories' Beads databases directly
+// without any intermediate fleet mirror database.
+type BeadsSource interface {
+	ListReady(ctx context.Context, database string) ([]SourceBead, error)
+	Claim(ctx context.Context, database, beadID, assignee string) error
+	Release(ctx context.Context, database, beadID string) error
+	Close(ctx context.Context, database, beadID, reason string) error
+	ReclaimExpired(ctx context.Context, database string, olderThan time.Duration) error
+}
+
+// CLIBeadsClient implements BeadsSource using bounded context calls to the bd CLI.
+type CLIBeadsClient struct {
+	Bin     string
+	Timeout time.Duration
+}
+
+func (c CLIBeadsClient) bin() string {
+	if c.Bin != "" {
+		return c.Bin
+	}
+	return "bd"
+}
+
+func (c CLIBeadsClient) timeout() time.Duration {
+	if c.Timeout > 0 {
+		return c.Timeout
+	}
+	return 15 * time.Second
+}
+
+func (c CLIBeadsClient) run(ctx context.Context, args ...string) ([]byte, error) {
+	rctx, cancel := context.WithTimeout(ctx, c.timeout())
+	defer cancel()
+	cmd := exec.CommandContext(rctx, c.bin(), args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("bd %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return out, nil
+}
+
+func (c CLIBeadsClient) ListReady(ctx context.Context, database string) ([]SourceBead, error) {
+	args := []string{"ready", "--json"}
+	if database != "" {
+		args = append(args, "--db", database)
+	}
+	out, err := c.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	var beads []SourceBead
+	if err := json.Unmarshal(out, &beads); err != nil {
+		return nil, err
+	}
+	return beads, nil
+}
+
+func (c CLIBeadsClient) Claim(ctx context.Context, database, beadID, assignee string) error {
+	args := []string{"update", beadID, "--if-assignee=", "--status", "in_progress", "--assignee", assignee}
+	if database != "" {
+		args = append(args, "--db", database)
+	}
+	_, err := c.run(ctx, args...)
+	return err
+}
+
+func (c CLIBeadsClient) Release(ctx context.Context, database, beadID string) error {
+	args := []string{"update", beadID, "--force", "--status", "open", "--assignee", ""}
+	if database != "" {
+		args = append(args, "--db", database)
+	}
+	_, err := c.run(ctx, args...)
+	return err
+}
+
+func (c CLIBeadsClient) Close(ctx context.Context, database, beadID, reason string) error {
+	args := []string{"close", beadID, "--reason", reason}
+	if database != "" {
+		args = append(args, "--db", database)
+	}
+	_, err := c.run(ctx, args...)
+	return err
+}
+
+func (c CLIBeadsClient) ReclaimExpired(ctx context.Context, database string, olderThan time.Duration) error {
+	args := []string{"reclaim", "--older-than", olderThan.String()}
+	if database != "" {
+		args = append(args, "--db", database)
+	}
+	_, err := c.run(ctx, args...)
+	return err
+}

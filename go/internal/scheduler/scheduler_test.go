@@ -1,0 +1,141 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/intake"
+	"vapula.dev/vapula/internal/store"
+)
+
+type fakeBeadsSource struct {
+	mu       sync.Mutex
+	ready    map[string][]adapters.SourceBead
+	errFor   map[string]error
+	claimed  []string
+	closed   []string
+	released []string
+}
+
+func (f *fakeBeadsSource) ListReady(_ context.Context, db string) ([]adapters.SourceBead, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.errFor[db]; err != nil {
+		return nil, err
+	}
+	return f.ready[db], nil
+}
+
+func (f *fakeBeadsSource) Claim(_ context.Context, _, id, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.claimed = append(f.claimed, id)
+	return nil
+}
+
+func (f *fakeBeadsSource) Release(_ context.Context, _, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.released = append(f.released, id)
+	return nil
+}
+
+func (f *fakeBeadsSource) Close(_ context.Context, _, id, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = append(f.closed, id)
+	return nil
+}
+
+func (f *fakeBeadsSource) ReclaimExpired(_ context.Context, _ string, _ time.Duration) error {
+	return nil
+}
+
+type stubWorkExecutor struct {
+	mu      sync.Mutex
+	started []string
+	fn      func(item *store.WorkItem) ExecutionOutcome
+}
+
+func (s *stubWorkExecutor) ExecuteWorkItem(_ context.Context, item *store.WorkItem) ExecutionOutcome {
+	s.mu.Lock()
+	s.started = append(s.started, item.ExternalID)
+	s.mu.Unlock()
+	return s.fn(item)
+}
+
+func TestOneFailingRepoNeverBlocksOthersAndClaimOnlyWhenSlotAndLockFree(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "sched.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	fb := &fakeBeadsSource{
+		errFor: map[string]error{"broken_db": errors.New("connection refused")},
+		ready: map[string][]adapters.SourceBead{
+			"hermes_db": {
+				{ID: "h-1", Title: "Register tables", Description: "Files: .arch/registry.yaml", Priority: 2, Labels: []string{"agent:local"}},
+				{ID: "h-2", Title: "Register env", Description: "Files: .arch/registry.yaml", Priority: 2, Labels: []string{"agent:local"}},
+			},
+		},
+	}
+
+	w := intake.Watcher{Beads: fb, Store: st}
+	rep := w.PollOnce(ctx, []intake.EnrolledRepo{
+		{Repo: "org/broken", Database: "broken_db"},
+		{Repo: "org/hermes", Database: "hermes_db", DefaultAgent: "local"},
+		{Repo: "org/archived", Database: "arch_db", Archived: true},
+	})
+	if rep.Enqueued != 2 || rep.RepoErrors["org/broken"] == nil {
+		t.Fatalf("unexpected PollReport: %+v", rep)
+	}
+	// Intake MUST NOT claim any source beads before slot+lock reservation.
+	if len(fb.claimed) != 0 {
+		t.Fatalf("intake claimed beads prematurely: %v", fb.claimed)
+	}
+
+	exec := &stubWorkExecutor{fn: func(item *store.WorkItem) ExecutionOutcome {
+		if item.ExternalID == "h-1" {
+			// Simulate h-1 getting parked/failed: MUST release .arch/registry.yaml lock for h-2!
+			return ExecutionOutcome{FinalState: store.WorkStateHeld, Phase: "held"}
+		}
+		return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "merged", PRNumber: 42}
+	}}
+
+	sched := &Scheduler{
+		OwnerID:    "vapulad-1",
+		Store:      st,
+		Beads:      fb,
+		Executor:   exec,
+		AgentSlots: map[string]int{"local": 2},
+		LeaseTTL:   time.Minute,
+	}
+
+	// First tick claims ONLY h-1 because h-2 shares .arch/registry.yaml.
+	n1, err := sched.Tick(ctx, 4)
+	if err != nil || n1 != 1 {
+		t.Fatalf("tick 1 = (%d, %v), want 1", n1, err)
+	}
+	sched.Wait()
+
+	// Second tick immediately picks up h-2 because holding h-1 freed its lock!
+	n2, err := sched.Tick(ctx, 4)
+	if err != nil || n2 != 1 {
+		t.Fatalf("tick 2 = (%d, %v), want 1", n2, err)
+	}
+	sched.Wait()
+
+	if len(fb.released) != 1 || fb.released[0] != "h-1" {
+		t.Fatalf("released = %v, want [h-1]", fb.released)
+	}
+	if len(fb.closed) != 1 || fb.closed[0] != "h-2" {
+		t.Fatalf("closed = %v, want [h-2]", fb.closed)
+	}
+}
