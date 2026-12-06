@@ -24,6 +24,8 @@ import tempfile
 import time
 import uuid
 
+from fleet import verify_env
+
 
 # deploy.sh builds worker-image/ as fleet-worker:latest and pins the units to
 # the exact image ID through FLEET_AGENT_IMAGE (worker-image.env).
@@ -897,7 +899,9 @@ def verify_with_status(workspace: str | Path, command: str, *, timeout_seconds: 
         needs_go_vendor = ((snapshot / "go.mod").is_file() and "go test" in command
                            and not (snapshot / "vendor").exists())
         pool_fn = _POOL_VERIFIER
-        if pool_fn is not None and ecosystem != "python" and evidence_dir is None and not needs_go_vendor:
+        # The pool verifies with no network and no caches: only a candidate needing no environment goes there.
+        if (pool_fn is not None and ecosystem != "python" and evidence_dir is None and not needs_go_vendor
+                and not verify_env.needed(snapshot, command) and not verify_env.known(source)):
             try:
                 pool_result = pool_fn(snapshot, command, timeout_seconds=timeout,
                                       output_limit=VERIFY_OUTPUT_LIMIT, output_digest=output_digest)
@@ -905,7 +909,7 @@ def verify_with_status(workspace: str | Path, command: str, *, timeout_seconds: 
                 pool_result = None
             if pool_result is not None:
                 return pool_result
-        image, script, python_mounts = IMAGE, "umask 0007; " + command, []
+        image, script, extra_args, prepare_failure = IMAGE, "umask 0007; " + command, [], ""
         if ecosystem == "python":
             try:
                 image = python_image(snapshot)
@@ -921,60 +925,33 @@ def verify_with_status(workspace: str | Path, command: str, *, timeout_seconds: 
                                                             image, timeout)
             if failure:
                 return False, failure, None, None
-            python_mounts = ["--mount", f"type=bind,src={host_mount_path(requirements)},dst={PYTHON_REQUIREMENTS},readonly"]
+            extra_args = ["--mount", f"type=bind,src={host_mount_path(requirements)},dst={PYTHON_REQUIREMENTS},readonly"]
             install = ""
             if any_lines:
-                python_mounts += ["--mount", f"type=bind,src={host_mount_path(wheelhouse)},dst={WHEELHOUSE},readonly"]
+                extra_args += ["--mount", f"type=bind,src={host_mount_path(wheelhouse)},dst={WHEELHOUSE},readonly"]
                 install = (f"/tmp/venv/bin/python -I -m pip install --quiet --no-index "
                            f"--find-links {WHEELHOUSE} {'--no-deps ' if complete else ''}"
                            f"-r {PYTHON_REQUIREMENTS} && ")
             script = ("umask 0007; python -I -m venv /tmp/venv && " + install
                       + "true || { echo 'offline install from the prefetched wheelhouse failed' >&2; "
                       "exit 1; }; export PATH=/tmp/venv/bin:$PATH; " + command)
-        elif ((snapshot / "go.mod").is_file() and "go test" in command
-                and not (snapshot / "vendor").exists()):
-            manifests = {item: (snapshot / item).read_bytes() if (snapshot / item).exists()
-                         else None for item in ("go.mod", "go.sum")}
-            vendor_name = _name("go-vendor")
-            vendor_args = _hardening_args(vendor_name, snapshot, network="bridge",
-                                          detached=False, create=True) + [
-                "--env", "HOME=/tmp", "--env", "GOTOOLCHAIN=local",
-                "--env", "GOPROXY=https://proxy.golang.org", "--env", "GOSUMDB=sum.golang.org",
-                "--env", "GOPRIVATE=", "--env", "GONOSUMDB=",
-                "--env", "GOCACHE=/tmp/go-cache", "--env", "GOMODCACHE=/tmp/go-modules",
-                "--entrypoint", "/bin/sh", IMAGE, "-c", "umask 0007; go mod vendor",
-            ]
-            created = False
+        else:
+            # The candidate's dependencies, installed with network (fleet/verify_env.py, vap-4vqk.8).
+            if needs_go_vendor and (failure := verify_env.go_vendor(sys.modules[__name__], snapshot, timeout)):
+                return False, failure, None, None
             try:
-                try:
-                    subprocess.run([DOCKER, *vendor_args], text=True, capture_output=True,
-                                   check=True, timeout=CREATE_TIMEOUT_SECONDS)
-                    created = True
-                except subprocess.TimeoutExpired:
-                    _await_container(vendor_name, CREATE_GRACE_SECONDS)
-                    return False, "Go module vendoring container could not be created in time", None, None
-                except subprocess.CalledProcessError as exc:
-                    return False, "Go module vendoring container failed: " + (exc.stderr or "")[-2000:], None, None
-                vendor = subprocess.run([DOCKER, "start", "--attach", vendor_name], text=True,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        timeout=timeout)
-            except subprocess.TimeoutExpired:
-                return False, "Go module vendoring timed out", None, None
-            finally:
-                if not created:
-                    _await_container(vendor_name, CREATE_GRACE_SECONDS)
-                stop_worker(vendor_name)
-            if vendor.returncode:
-                return False, "Go module vendoring failed: " + (vendor.stdout + vendor.stderr)[-2000:], None, None
-            if any(((snapshot / item).read_bytes() if (snapshot / item).exists() else None)
-                   != before for item, before in manifests.items()):
-                return False, "Go vendoring changed the submitted module manifests", None, None
+                env = verify_env.prepare(sys.modules[__name__], source, snapshot, command, timeout)
+            except verify_env.PrepareError as exc:
+                return False, f"{verify_env.PREPARE_FAILED} {exc}"[-12000:], None, None
+            if env is not None:
+                prepare_failure = env.failure
+                extra_args, script = env.docker_args(host_mount_path), "umask 0007; " + env.prefix() + command
         name = _name("verifier")
         args = _hardening_args(name, snapshot, network="none", detached=False, create=True) + [
             # Ahead of agent workers when the host is busy (vap-p82y): a verdict waits on the
             # verifier, and a starved suite fails timing-sensitive tests. Workers can wait.
             "--cpu-shares", str(VERIFIER_CPU_SHARES),
-            *((*PYTHON_ENV, *python_mounts) if ecosystem == "python" else ()),
+            *(PYTHON_ENV if ecosystem == "python" else ()), *extra_args,
             "--entrypoint", "/bin/sh", image, "-c", script,
         ]
         # Create, then start: a killed `docker run` can leave the daemon still
@@ -1063,6 +1040,8 @@ def verify_with_status(workspace: str | Path, command: str, *, timeout_seconds: 
                                 for chunk in (getattr(process, "stdout", None), getattr(process, "stderr", None)))
             digest = output_digest(whole)
             result = (process.returncode == 0, detail[-12000:], process.returncode, digest)
+        if not result[0] and prepare_failure:  # only a failing verify is blamed on it
+            result = (False, f"{result[1]}\n{verify_env.PREPARE_FAILED} {prepare_failure}"[-12000:], *result[2:])
         if evidence_dir is not None:
             from fleet import evidence
             files, omitted = evidence.collect(snapshot, evidence_dir)

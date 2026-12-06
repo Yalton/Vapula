@@ -7628,6 +7628,25 @@ class BeadWorkerTests(unittest.TestCase):
         with patch.object(scan.recovery, "verify", return_value=slow), patch.object(scan.beads, "set_metadata"):
             self.assertIs(scan.verify_candidate(mirror(), candidate, dict(self.SETTINGS), "token"), slow)
 
+    def test_an_environment_failure_is_retried_not_repaired_then_goes_to_the_owner(self):
+        """vap-4vqk.8: a package or download the verifier lacked is not the candidate's fault."""
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        missing = scan.recovery.Verification(False, "ModuleNotFoundError: No module named 'fastapi'",
+                                             environment_fault="missing Python package 'fastapi'")
+        with patch.object(scan.recovery, "verify", return_value=missing), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                self.assertRaisesRegex(scan.isolation.InfrastructureError,
+                                       "verify environment: missing Python package 'fastapi'"):
+            scan.verify_candidate(mirror(), candidate, dict(self.SETTINGS), "token", retry_timeout=True)
+        set_metadata.assert_called_once_with("fleet-9", verify_infra_failures=1)
+        with patch.object(scan.recovery, "verify", return_value=missing), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            self.assertIsNone(scan.verify_candidate(mirror(verify_infra_failures=2), candidate,
+                                                    dict(self.SETTINGS), "token", retry_timeout=True))
+        self.assertTrue(stuck.call_args.args[2].startswith(
+            "verification kept failing on its environment after 3 attempts"))
+
     def test_a_verify_that_answers_resets_the_infrastructure_count(self):
         candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
         bead = mirror(maintenance_ecosystem="python", verify_infra_failures=2)
@@ -10962,7 +10981,7 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
                                  return_value=dict(self.SETTINGS, verify_timeout_seconds=1800)), \
                     patch.object(scan.beads, "set_metadata"):
                 scan.finalize_terminal_candidate(self.bead(), "token")
-        extend.assert_called_once_with(1800, None, None)
+        extend.assert_called_once_with(1800, None, None, "o/r")
         self.assertIn(f"{1800 + scan.VERIFY_DEADLINE_MARGIN_SECONDS}s", str(raised.exception))
         self.assertIn("1800s project verify", str(raised.exception))
         self.assertNotIn(f"{scan.SCAN_DEADLINE_SECONDS}s and", str(raised.exception))

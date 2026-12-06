@@ -20,7 +20,7 @@ import tomllib
 from urllib.parse import urlsplit
 from pathlib import Path
 
-from fleet import core_dumps, evidence, flaky, isolation, project
+from fleet import core_dumps, evidence, flaky, isolation, project, verify_env
 
 
 @dataclass(frozen=True)
@@ -86,9 +86,12 @@ def detect_environment_fault(detail: str) -> str | None:
     match = _ENV_MISSING_CMD.search(detail)
     if match:
         return f"missing command '{match.group(1)}'"
+    match = verify_env.NETWORK_FAULT.search(detail)
+    if match:
+        return f"the offline verifier has no network ({match.group(0)})"
     for prefix in ("could not create verifier:", "verifier could not be created",
                    "no Python image for this candidate:",
-                   "offline install from the prefetched wheelhouse failed"):
+                   "offline install from the prefetched wheelhouse failed", verify_env.PREPARE_FAILED):
         if prefix in detail:
             for line in detail.splitlines():
                 if prefix in line:
@@ -360,6 +363,37 @@ def publication_rejected(candidate: Candidate) -> bool:
                                         "credential rejected:"))
 
 
+def _heal_environment(candidate, command, timeout, rerun_seconds, primary, first, env_fault):
+    """Fix the environment after an environment failure and verify once more (vap-4vqk.8).
+
+    Returns (passed, detail, exit_code, digest, environment_fault). A missing
+    module that is the checkout's own or not on PyPI, or a network need that a
+    warm-up could not satisfy, is the candidate's own fault: the fault is
+    cleared so it is repaired. Anything else that still fails stays an
+    environment fault. When the scan has no room for the fix and a second
+    verify, the fix is left to the next verify's preparation (defer_heal).
+    """
+    if verify_env.PREPARE_FAILED in first[1]:
+        return (*first, env_fault)  # an infrastructure failure, retried next scan
+    room = rerun_seconds() if rerun_seconds else None
+    try:
+        if room is not None and room < 2 * timeout:
+            healed = verify_env.defer_heal(candidate.workspace, first[1])
+            return (*first, "" if healed == "" else env_fault)
+        healed = verify_env.heal(isolation, candidate.workspace, command, first[1], timeout)
+    except verify_env.PrepareError as exc:
+        return (*first, f"{env_fault}; {exc}")
+    if not healed:
+        return (*first, "" if healed == "" else env_fault)
+    passed, detail, exit_code, digest = primary()
+    if passed:
+        return True, f"environment: {healed}\n{detail}", None, None, ""
+    fault = "" if _timed_out(passed, detail) else (detect_environment_fault(detail) or "")
+    if fault.startswith("the offline verifier has no network"):
+        fault = ""  # the tests need network at run time even with everything fetched: the candidate's fault
+    return passed, f"environment: {healed}, then:\n{detail}"[-12000:], exit_code, digest, fault
+
+
 def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None = None,
            ecosystem: str | None = None, e2e_command: str | None = None,
            e2e_timeout_seconds: float | None = None, rerun_seconds=None,
@@ -377,14 +411,22 @@ def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None 
     timeout = (run_toml_timeout(candidate.workspace) or VERIFY_TIMEOUT_SECONDS) if timeout_seconds is None else timeout_seconds
     options = {"timeout_seconds": timeout, **({"ecosystem": ecosystem} if ecosystem else {})}
     exit_code = digest = None
+
+    def primary():
+        if capture_exit_code:
+            return isolation.verify_with_status(candidate.workspace, command, **options)
+        return (*isolation.verify(candidate.workspace, command, **options), None, None)
+
     if skip_tests:
         passed, detail = True, ""
-    elif capture_exit_code:
-        passed, detail, exit_code, digest = isolation.verify_with_status(candidate.workspace, command, **options)
     else:
-        passed, detail = isolation.verify(candidate.workspace, command, **options)
+        passed, detail, exit_code, digest = primary()
     timed_out = _timed_out(passed, detail)
     env_fault = "" if (passed or timed_out) else (detect_environment_fault(detail) or "")
+    if env_fault and not ecosystem:
+        passed, detail, exit_code, digest, env_fault = _heal_environment(
+            candidate, command, timeout, rerun_seconds, primary, (passed, detail, exit_code, digest), env_fault)
+        timed_out = _timed_out(passed, detail)
     flaky_tests = ()
     rerun = None if (passed or timed_out or env_fault) else flaky.rerun_command(command, detail)
     rerun_timeout = rerun and flaky_rerun_timeout(timeout, rerun_seconds() if rerun_seconds else None)

@@ -99,6 +99,19 @@ def _no_real_vapula_token():
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _no_verify_environment(tmp_path_factory):
+    """No test prepares a repository's verify environment (fleet/verify_env.py) under the real
+    home: every checkout counts as one without an origin. tests/test_verify_env.py patches
+    repo_key back for itself."""
+    from unittest.mock import patch
+    from fleet import verify_env
+    with patch.object(verify_env, "repo_key", lambda workspace: None), \
+            patch.object(verify_env, "prepare_allowance", lambda repo: 0), \
+            patch.object(verify_env, "ENV_ROOT", tmp_path_factory.mktemp("verify-env")):
+        yield
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _test_stores_skip_fsync():
     connect = Store._connect
 
