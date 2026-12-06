@@ -1,0 +1,425 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+)
+
+const (
+	WorkStateQueued     = "queued"
+	WorkStateClaimed    = "claimed"
+	WorkStateRunning    = "running"
+	WorkStateVerifying  = "verifying"
+	WorkStateHeld       = "held"
+	WorkStateNeedsOwner = "needs_owner"
+	WorkStateFailed     = "failed"
+	WorkStateDone       = "done"
+
+	MaxLearnedVerifySeconds = 3600
+)
+
+// WorkItem is a single unit of work scheduled by Vapula regardless of producer
+// (enrolled bead, Forge issue, direct task, team piece, or EOL upkeep).
+type WorkItem struct {
+	ID              string
+	SourceKind      string
+	Repo            string
+	ExternalID      string
+	EpicID          string
+	AgentID         string
+	Tier            string
+	Priority        int
+	State           string
+	Phase           string
+	LeaseOwner      string
+	LeasedUntil     int64
+	Attempts        int
+	InfraAttempts   int
+	CandidateBranch string
+	CandidateSHA    string
+	PRNumber        int
+	PRURL           string
+	DependsOn       []string
+	LockKeys        []string
+	PayloadJSON     string
+	ErrorKind       string
+	ErrorDetail     string
+	CreatedAt       int64
+	UpdatedAt       int64
+}
+
+// EnqueueWorkItem inserts a new queued WorkItem or ignores if already present.
+func (s *Store) EnqueueWorkItem(ctx context.Context, item WorkItem, now time.Time) error {
+	if item.State == "" {
+		item.State = WorkStateQueued
+	}
+	if item.PayloadJSON == "" {
+		item.PayloadJSON = "{}"
+	}
+	depJSON, err := json.Marshal(nonNilSlice(item.DependsOn))
+	if err != nil {
+		return err
+	}
+	lockJSON, err := json.Marshal(nonNilSlice(item.LockKeys))
+	if err != nil {
+		return err
+	}
+	ts := now.Unix()
+	if item.CreatedAt == 0 {
+		item.CreatedAt = ts
+	}
+	item.UpdatedAt = ts
+
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO work_items (
+			id, source_kind, repo, external_id, epic_id, agent_id, tier, priority,
+			state, phase, depends_on_json, lock_keys_json, payload_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (source_kind, repo, external_id) DO NOTHING
+	`, item.ID, item.SourceKind, item.Repo, item.ExternalID, item.EpicID, item.AgentID,
+		item.Tier, item.Priority, item.State, item.Phase, string(depJSON), string(lockJSON),
+		item.PayloadJSON, item.CreatedAt, item.UpdatedAt)
+	return err
+}
+
+// ClaimNextWorkItem atomically expires stale leases, checks per-agent slot limits,
+// dependencies, and resource_locks, and claims the highest-priority eligible WorkItem.
+func (s *Store) ClaimNextWorkItem(
+	ctx context.Context,
+	owner string,
+	agentSlots map[string]int,
+	leaseTTL time.Duration,
+	now time.Time,
+) (*WorkItem, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowUnix := now.Unix()
+	if _, err := expireStaleLeasesTx(ctx, tx, nowUnix); err != nil {
+		return nil, false, err
+	}
+
+	activeByAgent, err := activeAgentCountsTx(ctx, tx)
+	if err != nil {
+		return nil, false, err
+	}
+	doneSet, err := doneItemIDsTx(ctx, tx)
+	if err != nil {
+		return nil, false, err
+	}
+	heldLocks, err := activeLockKeysTx(ctx, tx, nowUnix)
+	if err != nil {
+		return nil, false, err
+	}
+
+	candidates, err := queuedWorkItemsTx(ctx, tx)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var chosen *WorkItem
+	for i := range candidates {
+		c := &candidates[i]
+		if limit, ok := agentSlots[c.AgentID]; ok && limit > 0 && activeByAgent[c.AgentID] >= limit {
+			continue
+		}
+		if !allDone(c.DependsOn, doneSet) {
+			continue
+		}
+		if anyLocked(c.LockKeys, heldLocks) {
+			continue
+		}
+		chosen = c
+		break
+	}
+	if chosen == nil {
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+
+	leaseUntil := now.Add(leaseTTL).Unix()
+	_, err = tx.ExecContext(ctx, `
+		UPDATE work_items
+		SET state = ?, lease_owner = ?, leased_until = ?, attempts = attempts + 1, updated_at = ?
+		WHERE id = ?
+	`, WorkStateClaimed, owner, leaseUntil, nowUnix, chosen.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, lk := range chosen.LockKeys {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO resource_locks (lock_key, work_item_id, leased_until)
+			VALUES (?, ?, ?)
+		`, lk, chosen.ID, leaseUntil); err != nil {
+			return nil, false, fmt.Errorf("acquire lock %q: %w", lk, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+
+	chosen.State = WorkStateClaimed
+	chosen.LeaseOwner = owner
+	chosen.LeasedUntil = leaseUntil
+	chosen.Attempts++
+	chosen.UpdatedAt = nowUnix
+	return chosen, true, nil
+}
+
+// HeartbeatWorkItem extends the lease on an active WorkItem and all of its resource locks.
+func (s *Store) HeartbeatWorkItem(ctx context.Context, id, owner string, leaseTTL time.Duration, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	until := now.Add(leaseTTL).Unix()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE work_items SET leased_until = ?, updated_at = ?
+		WHERE id = ? AND lease_owner = ? AND state IN (?, ?, ?)
+	`, until, now.Unix(), id, owner, WorkStateClaimed, WorkStateRunning, WorkStateVerifying)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("work item lease not owned or inactive")
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE resource_locks SET leased_until = ? WHERE work_item_id = ?
+	`, until, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// TransitionWorkItem moves a WorkItem to newState. Any terminal or parked state
+// (done, failed, held, needs_owner, queued) atomically releases all resource_locks.
+func (s *Store) TransitionWorkItem(
+	ctx context.Context,
+	id, newState, phase, errKind, errDetail string,
+	now time.Time,
+) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	release := newState == WorkStateDone || newState == WorkStateFailed ||
+		newState == WorkStateHeld || newState == WorkStateNeedsOwner || newState == WorkStateQueued
+
+	if release {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE work_items
+			SET state = ?, phase = ?, lease_owner = '', leased_until = 0,
+				error_kind = ?, error_detail = ?, updated_at = ?
+			WHERE id = ?
+		`, newState, phase, errKind, errDetail, now.Unix(), id)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM resource_locks WHERE work_item_id = ?`, id); err != nil {
+			return err
+		}
+	} else {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE work_items
+			SET state = ?, phase = ?, error_kind = ?, error_detail = ?, updated_at = ?
+			WHERE id = ?
+		`, newState, phase, errKind, errDetail, now.Unix(), id)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ExpireStaleLeases requeues expired claimed/running items and frees their resource locks.
+func (s *Store) ExpireStaleLeases(ctx context.Context, now time.Time) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	n, err := expireStaleLeasesTx(ctx, tx, now.Unix())
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// GetRepoVerifyTimeout returns the learned verify limit in seconds (0 if none learned).
+func (s *Store) GetRepoVerifyTimeout(ctx context.Context, repo string) (int, error) {
+	var sec int
+	err := s.db.QueryRowContext(ctx, `SELECT learned_timeout_seconds FROM repo_verify_state WHERE repo = ?`, repo).Scan(&sec)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return sec, err
+}
+
+// RecordRepoVerifyTimeout doubles the repo's verify timeout after a timeout, capped at 3600s.
+func (s *Store) RecordRepoVerifyTimeout(ctx context.Context, repo string, timedOutSeconds int, now time.Time) (int, error) {
+	if timedOutSeconds <= 0 {
+		return 0, nil
+	}
+	cur, err := s.GetRepoVerifyTimeout(ctx, repo)
+	if err != nil {
+		return 0, err
+	}
+	next := timedOutSeconds * 2
+	if cur > next {
+		next = cur
+	}
+	if next > MaxLearnedVerifySeconds {
+		next = MaxLearnedVerifySeconds
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO repo_verify_state (repo, learned_timeout_seconds, timeouts, updated_at)
+		VALUES (?, ?, 1, ?)
+		ON CONFLICT (repo) DO UPDATE SET
+			learned_timeout_seconds = excluded.learned_timeout_seconds,
+			timeouts = repo_verify_state.timeouts + 1,
+			updated_at = excluded.updated_at
+	`, repo, next, now.Unix())
+	return next, err
+}
+
+func expireStaleLeasesTx(ctx context.Context, tx *sql.Tx, nowUnix int64) (int, error) {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE work_items
+		SET state = ?, lease_owner = '', leased_until = 0, updated_at = ?
+		WHERE state IN (?, ?, ?) AND leased_until > 0 AND leased_until <= ?
+	`, WorkStateQueued, nowUnix, WorkStateClaimed, WorkStateRunning, WorkStateVerifying, nowUnix)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM resource_locks WHERE leased_until <= ?`, nowUnix); err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+func activeAgentCountsTx(ctx context.Context, tx *sql.Tx) (map[string]int, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT agent_id, COUNT(*) FROM work_items
+		WHERE state IN (?, ?, ?) GROUP BY agent_id
+	`, WorkStateClaimed, WorkStateRunning, WorkStateVerifying)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var agent string
+		var cnt int
+		if err := rows.Scan(&agent, &cnt); err != nil {
+			return nil, err
+		}
+		out[agent] = cnt
+	}
+	return out, rows.Err()
+}
+
+func doneItemIDsTx(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM work_items WHERE state = ?`, WorkStateDone)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+func activeLockKeysTx(ctx context.Context, tx *sql.Tx, nowUnix int64) (map[string]bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT lock_key FROM resource_locks WHERE leased_until > ?`, nowUnix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		out[k] = true
+	}
+	return out, rows.Err()
+}
+
+func queuedWorkItemsTx(ctx context.Context, tx *sql.Tx) ([]WorkItem, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, source_kind, repo, external_id, epic_id, agent_id, tier, priority,
+			state, phase, attempts, infra_attempts, depends_on_json, lock_keys_json,
+			payload_json, created_at, updated_at
+		FROM work_items
+		WHERE state = ?
+		ORDER BY priority ASC, created_at ASC, id ASC
+	`, WorkStateQueued)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WorkItem
+	for rows.Next() {
+		var it WorkItem
+		var depRaw, lockRaw string
+		if err := rows.Scan(&it.ID, &it.SourceKind, &it.Repo, &it.ExternalID, &it.EpicID,
+			&it.AgentID, &it.Tier, &it.Priority, &it.State, &it.Phase, &it.Attempts,
+			&it.InfraAttempts, &depRaw, &lockRaw, &it.PayloadJSON, &it.CreatedAt, &it.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(depRaw), &it.DependsOn)
+		_ = json.Unmarshal([]byte(lockRaw), &it.LockKeys)
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
+func allDone(deps []string, done map[string]bool) bool {
+	for _, d := range deps {
+		if !done[d] {
+			return false
+		}
+	}
+	return true
+}
+
+func anyLocked(keys []string, locked map[string]bool) bool {
+	for _, k := range keys {
+		if locked[k] {
+			return true
+		}
+	}
+	return false
+}
+
+func nonNilSlice(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}

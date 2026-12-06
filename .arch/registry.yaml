@@ -164,6 +164,18 @@ concepts:
     summary: Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient).
     reason: Side-by-side Go core libraries developed cleanly without coupling to legacy Python concepts until cutover (epic vap-f9m4).
     paths: ["go/internal/**", "go/go.*"]
+    storage:
+      - repo_verify_state
+      - resource_locks
+      - vap_alerts
+      - vap_approval_batches
+      - vap_approval_items
+      - vap_coord_mail
+      - vap_coord_sessions
+      - vap_events
+      - vap_meta
+      - vap_threads
+      - work_items
     env:
       - VAPULA_LISTEN_ADDR
       - VAPULA_STATE_DIR

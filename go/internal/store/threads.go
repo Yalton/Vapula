@@ -1,0 +1,130 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// Thread represents a direct, ticket, or team conversation row for vapula-ui.
+type Thread struct {
+	ID             string `json:"id"`
+	Kind           string `json:"kind"`
+	Contact        string `json:"contact"`
+	Repo           string `json:"repo"`
+	Title          string `json:"title"`
+	Instruction    string `json:"instruction"`
+	State          string `json:"state"`
+	Reason         string `json:"reason"`
+	PRNumber       int    `json:"pr_number"`
+	PRURL          string `json:"pr_url"`
+	PastGate       string `json:"past_usage_gate"`
+	StandingTeamID string `json:"standing_team_id,omitempty"`
+	TicketBead     string `json:"ticket_bead,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+	Version        int    `json:"version"`
+}
+
+// ThreadEvent is one streamed event row backing /api/threads/{id}/events and SSE.
+type ThreadEvent struct {
+	Seq       int64  `json:"seq"`
+	ThreadID  string `json:"thread_id"`
+	EventID   string `json:"event_id"`
+	Series    int    `json:"series"`
+	BeadSeq   int    `json:"bead_seq"`
+	PieceID   string `json:"piece_id"`
+	Role      string `json:"role"`
+	BodyJSON  string `json:"body_json"`
+	CreatedAt string `json:"created_at"`
+}
+
+// CreateThread inserts a new thread row.
+func (s *Store) CreateThread(ctx context.Context, th Thread) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	if th.CreatedAt == "" {
+		th.CreatedAt = now
+	}
+	if th.UpdatedAt == "" {
+		th.UpdatedAt = now
+	}
+	if th.State == "" {
+		th.State = "queued"
+	}
+	if th.PastGate == "" {
+		th.PastGate = "inherit"
+	}
+	if th.Version <= 0 {
+		th.Version = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO vap_threads (
+			id, kind, contact, repo, title, instruction, state, reason,
+			pr_number, pr_url, past_gate, standing_team_id, ticket_bead,
+			created_at, updated_at, version
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, th.ID, th.Kind, th.Contact, th.Repo, th.Title, th.Instruction, th.State, th.Reason,
+		th.PRNumber, th.PRURL, th.PastGate, th.StandingTeamID, th.TicketBead,
+		th.CreatedAt, th.UpdatedAt, th.Version)
+	return err
+}
+
+// GetThread retrieves one thread by ID.
+func (s *Store) GetThread(ctx context.Context, id string) (*Thread, error) {
+	var th Thread
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, kind, contact, repo, title, instruction, state, reason,
+			pr_number, pr_url, past_gate, standing_team_id, ticket_bead,
+			created_at, updated_at, version
+		FROM vap_threads WHERE id = ?
+	`, id).Scan(&th.ID, &th.Kind, &th.Contact, &th.Repo, &th.Title, &th.Instruction,
+		&th.State, &th.Reason, &th.PRNumber, &th.PRURL, &th.PastGate,
+		&th.StandingTeamID, &th.TicketBead, &th.CreatedAt, &th.UpdatedAt, &th.Version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &th, nil
+}
+
+// AddEvent appends an event idempotently by (thread_id, event_id) and returns its seq.
+func (s *Store) AddEvent(ctx context.Context, ev ThreadEvent) (int64, error) {
+	if ev.CreatedAt == "" {
+		ev.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO vap_events (
+			thread_id, event_id, series, bead_seq, piece_id, role, body_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, ev.ThreadID, ev.EventID, ev.Series, ev.BeadSeq, ev.PieceID, ev.Role, ev.BodyJSON, ev.CreatedAt)
+	if err != nil {
+		return 0, err
+	}
+	seq, _ := res.LastInsertId()
+	return seq, nil
+}
+
+// ListEventsAfter returns events for threadID with seq > after in ascending order.
+func (s *Store) ListEventsAfter(ctx context.Context, threadID string, after int64) ([]ThreadEvent, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT seq, thread_id, event_id, series, bead_seq, piece_id, role, body_json, created_at
+		FROM vap_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC
+	`, threadID, after)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ThreadEvent
+	for rows.Next() {
+		var ev ThreadEvent
+		if err := rows.Scan(&ev.Seq, &ev.ThreadID, &ev.EventID, &ev.Series,
+			&ev.BeadSeq, &ev.PieceID, &ev.Role, &ev.BodyJSON, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
