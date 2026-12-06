@@ -1,0 +1,109 @@
+package adapters
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// ErrMergeUnauthorized is returned when a repository's git_authority forbids agent merges.
+var ErrMergeUnauthorized = errors.New("merge not permitted by repository git_authority")
+
+// GitAuthority mirrors .fleet.json git_authority policy.
+type GitAuthority struct {
+	Commit        string `json:"commit"`
+	PushBranch    string `json:"push_branch"`
+	PushMain      string `json:"push_main"`
+	Merge         string `json:"merge"`
+	DefaultBranch string `json:"default_branch"`
+}
+
+// CanMergePR reports whether automated merge is allowed for targetBranch.
+func (g GitAuthority) CanMergePR(targetBranch string, isDefault bool) bool {
+	if isDefault && strings.EqualFold(g.PushMain, "owner") && strings.EqualFold(g.Merge, "owner") {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(g.Merge))
+	return mode == "pr" || mode == "agent" || mode == "auto"
+}
+
+// RepoMeta describes basic Forge repository properties.
+type RepoMeta struct {
+	FullName      string
+	DefaultBranch string
+	Archived      bool
+	CloneURL      string
+	HTMLURL       string
+}
+
+// PullRequest represents an open or merged pull request.
+type PullRequest struct {
+	Number    int
+	Title     string
+	URL       string
+	HeadRef   string
+	HeadSHA   string
+	BaseRef   string
+	State     string
+	Merged    bool
+	Mergeable bool
+}
+
+// CIState summarizes combined commit check/status results.
+type CIState string
+
+const (
+	CIPending CIState = "pending"
+	CISuccess CIState = "success"
+	CIFailure CIState = "failure"
+	CINone    CIState = "none"
+)
+
+// ForgeIssue represents an issue labelled for agent pickup.
+type ForgeIssue struct {
+	Number int
+	Title  string
+	Body   string
+	Labels []string
+	Author string
+	URL    string
+}
+
+// MergeRequest configures an API pull request merge.
+type MergeRequest struct {
+	PRNumber      int
+	HeadSHA       string
+	SourceBranch  string
+	TargetBranch  string
+	IsDefaultBase bool
+	Method        string // "merge" | "squash"
+	Authority     GitAuthority
+}
+
+// Forge is the swappable Git hosting / PR / CI interface (Forgejo/Gitea, GitHub, etc.).
+type Forge interface {
+	GetRepo(ctx context.Context, owner, repo string) (RepoMeta, error)
+	HasCIWorkflows(ctx context.Context, owner, repo, ref string) (bool, error)
+	FastForwardBranch(ctx context.Context, owner, repo, branch, targetSHA string) (bool, error)
+	OpenOrUpdatePR(ctx context.Context, owner, repo, head, base, title, body string) (PullRequest, error)
+	GetCIStatus(ctx context.Context, owner, repo, sha string) (CIState, error)
+	MergePR(ctx context.Context, owner, repo string, req MergeRequest) error
+	ListAgentIssues(ctx context.Context, owner, repo, label string) ([]ForgeIssue, error)
+}
+
+// WorkflowDirs are checked in priority order when detecting repository CI workflows.
+var WorkflowDirs = []string{".forgejo/workflows", ".gitea/workflows", ".github/workflows"}
+
+func isWorkflowFile(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml")
+}
+
+func splitOwnerRepo(full string) (string, string, error) {
+	owner, repo, ok := strings.Cut(strings.TrimSpace(full), "/")
+	if !ok || owner == "" || repo == "" {
+		return "", "", fmt.Errorf("invalid repository %q: expected owner/name", full)
+	}
+	return owner, repo, nil
+}
