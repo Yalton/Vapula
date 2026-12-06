@@ -96,11 +96,11 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			MaxRuntime:   30 * time.Minute,
 		}, func(ev harnesses.Event) {
 			if g.Store != nil && threadID != "" && strings.TrimSpace(ev.Text) != "" {
-				body, _ := json.Marshal(map[string]any{"kind": ev.Kind, "text": ev.Text, "attempt": attempt})
+				body, _ := json.Marshal(map[string]any{"id": ev.ID, "kind": "log", "text": ev.Text, "attempt": attempt})
 				_, _ = g.Store.AddEvent(ctx, store.ThreadEvent{
 					ThreadID: threadID,
 					EventID:  fmt.Sprintf("a%d-%s", attempt, ev.ID),
-					Role:     "worker",
+					Role:     "",
 					BodyJSON: string(body),
 				})
 			}
