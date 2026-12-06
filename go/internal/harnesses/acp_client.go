@@ -212,7 +212,7 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 
 	cmd := exec.CommandContext(runCtx, bin, BuildWorkerDockerArgs(spec, true)...)
 	cmd.Env = os.Environ()
-	if (spec.Runtime == "opencode" || spec.Runtime == "") && b.ModelBaseURL != "" {
+	if spec.Runtime == "opencode" || spec.Runtime == "" {
 		modelID := spec.Model
 		if modelID == "" {
 			modelID = b.ModelID
@@ -220,7 +220,11 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 		if modelID == "" {
 			modelID = "deep"
 		}
-		cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+BuildOpenCodeConfig(modelID, b.ModelBaseURL, b.ModelAPIKey))
+		if spec.BrokerURL != "" && spec.BrokerToken != "" {
+			cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+BuildCodexOpenCodeConfig(modelID, spec.BrokerURL, spec.BrokerToken))
+		} else if b.ModelBaseURL != "" {
+			cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+BuildOpenCodeConfig(modelID, b.ModelBaseURL, b.ModelAPIKey))
+		}
 	}
 
 	forceRemoveContainer(bin, spec.WorkerName)

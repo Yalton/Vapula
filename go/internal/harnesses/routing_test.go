@@ -36,10 +36,10 @@ func TestResolveRuntimeAllFiveAgents(t *testing.T) {
 		t.Fatalf("Nova fallback mismatch: %q %q %q", rt, prov, mdl)
 	}
 
-	if got := BuildRuntimeCommand("claude-code", "opus", "fix"); !reflect.DeepEqual(got, []string{"claude", "--output-format", "stream-json", "--verbose", "-p", "fix", "--model", "opus"}) {
+	if got := BuildRuntimeCommand("claude-code", "opus", "fix"); !reflect.DeepEqual(got, []string{"claude", "--permission-mode", "bypassPermissions", "--output-format", "stream-json", "--verbose", "-p", "fix", "--model", "opus"}) {
 		t.Fatalf("claude cmd mismatch: %#v", got)
 	}
-	if got := BuildRuntimeCommand("antigravity", "", "fix"); !reflect.DeepEqual(got, []string{"agy", "--print-timeout", "0s", "-p", "fix"}) {
+	if got := BuildRuntimeCommand("antigravity", "", "fix"); !reflect.DeepEqual(got, []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "0s", "-p", "fix"}) {
 		t.Fatalf("agy cmd mismatch: %#v", got)
 	}
 	if got := BuildRuntimeCommand("opencode", "", "fix"); !reflect.DeepEqual(got, []string{"opencode", "acp"}) {

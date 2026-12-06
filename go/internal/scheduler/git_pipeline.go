@@ -2,6 +2,8 @@ package scheduler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -89,34 +91,29 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		maxRepairs = 2
 	}
 
-	eng := harnesses.AgentEngine{AgentID: item.AgentID, Name: item.AgentID, Runtime: "opencode", Provider: "local", Model: g.DefaultModel}
-	if g.ResolveAgent != nil && item.AgentID != "" {
-		if resolved := g.ResolveAgent(item.AgentID); resolved.Runtime != "" || resolved.Provider != "" {
-			eng = resolved
-		}
+	rtCfg, cleanupGrant, err := g.prepareAgentRuntime(item, threadID)
+	if err != nil {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: err.Error()})
 	}
-	runtimeName, provName, modelName := harnesses.ResolveRuntime(eng, g.DefaultModel, g.BrokerURL != "")
-	stopPresence := g.startWorkerPresence(ctx, threadID, eng, runtimeName, provName, modelName, item)
+	defer cleanupGrant()
+	stopPresence := g.startWorkerPresence(ctx, threadID, rtCfg.eng, rtCfg.runtimeName, rtCfg.provName, rtCfg.modelName, item)
 	defer stopPresence()
 
 	curPrompt := prompt
 	for attempt := 0; attempt <= maxRepairs; attempt++ {
 		g.recordPromptEvent(ctx, threadID, attempt, curPrompt)
 		hRes := g.Driver.Run(ctx, harnesses.RunSpec{
-			WorkerName:   "vapula-worker-" + sanitizeName(item.ExternalID),
-			Runtime:      runtimeName,
-			Model:        modelName,
+			WorkerName:   rtCfg.workerName,
+			Runtime:      rtCfg.runtimeName,
+			Model:        rtCfg.modelName,
 			Image:        image,
 			WorkspaceDir: repoDir,
 			Prompt:       curPrompt,
-			BrokerURL:    g.BrokerURL,
-			Env: map[string]string{
-				"VAPULA_THREAD_ID": threadID,
-				"VAPULA_AGENT_ID":  eng.Name,
-				"VAPULA_COORD_URL": g.CoordURL,
-			},
-			IdleTimeout: 15 * time.Minute,
-			MaxRuntime:  30 * time.Minute,
+			BrokerURL:    rtCfg.brokerURL,
+			BrokerToken:  rtCfg.brokerToken,
+			Env:          rtCfg.workerEnv,
+			IdleTimeout:  15 * time.Minute,
+			MaxRuntime:   30 * time.Minute,
 		}, func(ev harnesses.Event) {
 			g.recordWorkerEvent(ctx, threadID, attempt, ev)
 		})
@@ -199,6 +196,61 @@ func (g GitPipelineExecutor) updateThread(ctx context.Context, threadID, state, 
 	if g.Store != nil && threadID != "" {
 		_ = g.Store.UpdateThreadResult(ctx, threadID, state, reason, prNum, prURL)
 	}
+}
+
+type preparedRuntime struct {
+	eng         harnesses.AgentEngine
+	workerName  string
+	runtimeName string
+	provName    string
+	modelName   string
+	brokerURL   string
+	brokerToken string
+	workerEnv   map[string]string
+}
+
+func (g GitPipelineExecutor) prepareAgentRuntime(item *store.WorkItem, threadID string) (preparedRuntime, func(), error) {
+	brokerClient := harnesses.DefaultBrokerAdminClient("")
+	eng := harnesses.AgentEngine{AgentID: item.AgentID, Name: item.AgentID, Runtime: "opencode", Provider: "local", Model: g.DefaultModel}
+	if g.ResolveAgent != nil && item.AgentID != "" {
+		if resolved := g.ResolveAgent(item.AgentID); resolved.Runtime != "" || resolved.Provider != "" {
+			eng = resolved
+		}
+	}
+	rtName, provName, modelName := harnesses.ResolveRuntime(eng, g.DefaultModel, brokerClient.Available())
+	if provName == "local" && g.DefaultModel != "" {
+		modelName = g.DefaultModel
+	}
+	sum := sha256.Sum256([]byte(item.ExternalID))
+	workerName := "fleet-worker-" + hex.EncodeToString(sum[:8])
+	cleanup := func() {}
+	brokerURL, brokerToken := "", ""
+	if provName == "claude" || provName == "codex" {
+		tok, err := brokerClient.Register(workerName, provName, 500000, 1800)
+		if err != nil {
+			return preparedRuntime{}, cleanup, fmt.Errorf("broker grant failed: %w", err)
+		}
+		brokerURL = brokerClient.BrokerURL
+		brokerToken = tok
+		cleanup = func() { brokerClient.Revoke(workerName) }
+	}
+	env := map[string]string{
+		"VAPULA_THREAD_ID": threadID,
+		"VAPULA_AGENT_ID":  eng.Name,
+		"VAPULA_COORD_URL": g.CoordURL,
+	}
+	if rtName == "antigravity" {
+		if home, err := os.UserHomeDir(); err == nil {
+			agyAuth := filepath.Join(home, "agent-fleet", "antigravity", ".gemini")
+			if st, err := os.Stat(agyAuth); err == nil && st.IsDir() {
+				env["VAPULA_AGY_AUTH_DIR"] = agyAuth
+			}
+		}
+	}
+	return preparedRuntime{
+		eng: eng, workerName: workerName, runtimeName: rtName, provName: provName,
+		modelName: modelName, brokerURL: brokerURL, brokerToken: brokerToken, workerEnv: env,
+	}, cleanup, nil
 }
 
 func (g GitPipelineExecutor) startWorkerPresence(ctx context.Context, threadID string, eng harnesses.AgentEngine, runtimeName, provName, modelName string, item *store.WorkItem) func() {
