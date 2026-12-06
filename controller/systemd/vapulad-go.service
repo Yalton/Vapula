@@ -1,0 +1,19 @@
+[Unit]
+Description=Vapula Go Core (side-by-side Ship-of-Theseus controller and scheduler)
+After=network-online.target fleet-broker.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent-fleet/current
+Environment=VAPULA_LISTEN_ADDR=0.0.0.0:8802
+Environment=VAPULA_STATE_DIR=%h/agent-fleet/go-state
+Environment=VAPULA_UI_DIR=%h/agent-fleet/vapula-ui
+Environment=VAPULA_BROKER_LISTEN=127.0.0.1:8791
+ExecStart=%h/agent-fleet/current/bin/vapulad
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

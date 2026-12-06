@@ -115,3 +115,17 @@ func TestClaudeDriverPropagatesStartupEnvError(t *testing.T) {
 		t.Fatalf("outcome = %q, want startup_env_error", res.Outcome)
 	}
 }
+
+func TestBuildHarnessDockerArgsHardeningAndPrintTimeoutZero(t *testing.T) {
+	args := BuildHarnessDockerArgs(RunSpec{
+		WorkerName:   "vapula-worker-test",
+		Runtime:      "antigravity",
+		WorkspaceDir: "/tmp/ws",
+		Prompt:       "fix lint",
+		BrokerURL:    "http://127.0.0.1:8790",
+	})
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--cap-drop=ALL") || !strings.Contains(joined, "--print-timeout 0s") {
+		t.Fatalf("unexpected docker harness args: %s", joined)
+	}
+}
