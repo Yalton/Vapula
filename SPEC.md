@@ -21,3 +21,11 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/models` — list available models for a configured provider.
 - `GET /api/threads/{id}/events` — fetch stored thread events after `seq`.
 - `GET /api/threads/{id}/stream` — Server-Sent Events stream of thread state and live events.
+
+## Coordination, Inbox & MCP Routes (`vap-f9m4.12`)
+
+- `GET /api/coordination/agents` — list live connected agent sessions.
+- `POST /api/coordination/sessions` — register or heartbeat a connected agent session.
+- `GET /api/inbox` — list threads waiting on owner and open/answered approval batches.
+- `POST /api/approvals/items/{id}/answer` — record an owner answer or dismissal on an approval item.
+- `POST /mcp` — JSON-RPC 2.0 MCP endpoint (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`).

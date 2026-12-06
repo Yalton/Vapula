@@ -1,0 +1,92 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"vapula.dev/vapula/internal/coord"
+	"vapula.dev/vapula/internal/store"
+)
+
+func (s *Server) registerCoordRoutes() {
+	svc := coord.Service{Store: s.store, Now: time.Now}
+
+	s.mux.Handle("GET /api/coordination/agents", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		agents, err := svc.ListConnectedAgents(r.Context())
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, agents)
+	})))
+
+	s.mux.Handle("POST /api/coordination/sessions", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			SessionID string `json:"session_id"`
+			AgentID   string `json:"agent_id"`
+			Runtime   string `json:"runtime"`
+			Repo      string `json:"repo"`
+			Status    string `json:"status"`
+			BeadID    string `json:"bead_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.SessionID == "" {
+			writeError(w, r, http.StatusBadRequest, "session_id is required", "session_id", nil)
+			return
+		}
+		now := time.Now()
+		agent := body.AgentID
+		if agent == "" {
+			agent = body.SessionID
+		}
+		status := body.Status
+		if status == "" {
+			status = "idle"
+		}
+		if err := s.store.UpsertCoordSession(r.Context(), store.CoordSession{
+			ID: body.SessionID, PrincipalID: agent, InstanceID: body.SessionID, Generation: 1,
+			TokenHash: body.SessionID, Runtime: body.Runtime, Repo: body.Repo, Status: status,
+			BeadID: body.BeadID, StartedAt: now.Unix(), LastHeartbeatAt: now.Unix(),
+			ExpiresAt: now.Add(2 * time.Minute).Unix(),
+		}); err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})))
+
+	s.mux.Handle("GET /api/inbox", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply, err := svc.InboxReply(r.Context())
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, reply)
+	})))
+
+	s.mux.Handle("POST /api/approvals/items/{id}/answer", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Answer    string `json:"answer"`
+			Note      string `json:"note"`
+			Dismissed bool   `json:"dismissed"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
+			return
+		}
+		if err := s.store.AnswerApprovalItem(r.Context(), r.PathValue("id"), body.Answer, body.Note, body.Dismissed, time.Now()); err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})))
+
+	s.mux.Handle("POST /mcp", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req coord.MCPRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid MCP JSON-RPC request", "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, svc.HandleMCP(r.Context(), req))
+	})))
+}

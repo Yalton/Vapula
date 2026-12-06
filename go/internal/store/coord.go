@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
@@ -22,6 +23,48 @@ type CoordSession struct {
 	StartedAt        int64  `json:"startedAt"`
 	LastHeartbeatAt  int64  `json:"lastHeartbeatAt"`
 	ExpiresAt        int64  `json:"expiresAt"`
+}
+
+// CoordMail is one peer-to-peer message stored in the coordination bus.
+type CoordMail struct {
+	Seq             int64  `json:"seq"`
+	ID              string `json:"id"`
+	SenderSession   string `json:"sender_session"`
+	SenderPrincipal string `json:"sender"`
+	RecipientKey    string `json:"recipient"`
+	Repo            string `json:"repo"`
+	Body            string `json:"body"`
+	Priority        string `json:"priority"`
+	State           string `json:"state"`
+	CreatedAt       int64  `json:"created_at"`
+	ExpiresAt       int64  `json:"expires_at"`
+}
+
+// ApprovalBatch is one batch of owner questions queued via ask_owner.
+type ApprovalBatch struct {
+	ID           string         `json:"id"`
+	SessionID    string         `json:"session_id"`
+	PrincipalID  string         `json:"principal_id"`
+	Repo         string         `json:"repo"`
+	SessionLabel string         `json:"session_label"`
+	CreatedAt    int64          `json:"created_at"`
+	Items        []ApprovalItem `json:"items"`
+}
+
+// ApprovalItem is one question inside an ApprovalBatch.
+type ApprovalItem struct {
+	ID          string              `json:"id"`
+	BatchID     string              `json:"batch_id"`
+	Position    int                 `json:"position"`
+	Title       string              `json:"title"`
+	Body        []string            `json:"body"`
+	Options     []map[string]any    `json:"options"`
+	Hands       bool                `json:"hands"`
+	Answer      string              `json:"answer"`
+	Note        string              `json:"note"`
+	AnsweredAt  int64               `json:"answered_at"`
+	DismissedAt int64               `json:"dismissed_at"`
+	Acted       string              `json:"acted"`
 }
 
 // UpsertCoordSession registers or updates a connected agent session.
@@ -72,4 +115,155 @@ func (s *Store) ListLiveCoordSessions(ctx context.Context, now time.Time) ([]Coo
 		out = append(out, cs)
 	}
 	return out, rows.Err()
+}
+
+// SendCoordMail persists one peer message for recipient.
+func (s *Store) SendCoordMail(ctx context.Context, m CoordMail) (int64, error) {
+	if m.Priority == "" {
+		m.Priority = "normal"
+	}
+	if m.State == "" {
+		m.State = "queued"
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO vap_coord_mail (
+			id, sender_session, sender_principal, recipient_key, repo, body, priority, state, created_at, expires_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, m.ID, m.SenderSession, m.SenderPrincipal, m.RecipientKey, m.Repo, m.Body, m.Priority, m.State, m.CreatedAt, m.ExpiresAt)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// ListInboxMail returns unexpired queued messages for recipient after seq.
+func (s *Store) ListInboxMail(ctx context.Context, recipient string, afterSeq int64, now time.Time) ([]CoordMail, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT seq, id, sender_session, sender_principal, recipient_key, repo, body, priority, state, created_at, expires_at
+		FROM vap_coord_mail
+		WHERE recipient_key = ? AND seq > ? AND state != 'read' AND expires_at > ?
+		ORDER BY seq ASC
+	`, recipient, afterSeq, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CoordMail
+	for rows.Next() {
+		var m CoordMail
+		if err := rows.Scan(&m.Seq, &m.ID, &m.SenderSession, &m.SenderPrincipal, &m.RecipientKey,
+			&m.Repo, &m.Body, &m.Priority, &m.State, &m.CreatedAt, &m.ExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// AckCoordMail marks a message as read.
+func (s *Store) AckCoordMail(ctx context.Context, msgID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE vap_coord_mail SET state = 'read' WHERE id = ?`, msgID)
+	return err
+}
+
+// CreateApprovalBatch inserts an owner approval batch and all of its items atomically.
+func (s *Store) CreateApprovalBatch(ctx context.Context, b ApprovalBatch) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO vap_approval_batches (id, session_id, principal_id, repo, session_label, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, b.ID, b.SessionID, b.PrincipalID, b.Repo, b.SessionLabel, b.CreatedAt); err != nil {
+		return err
+	}
+	for i, it := range b.Items {
+		bodyRaw, _ := json.Marshal(it.Body)
+		optRaw, _ := json.Marshal(it.Options)
+		hands := 0
+		if it.Hands {
+			hands = 1
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO vap_approval_items (id, batch_id, position, title, body_json, options_json, hands)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+		`, it.ID, b.ID, i, it.Title, string(bodyRaw), string(optRaw), hands); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// AnswerApprovalItem records an owner answer or dismissal on an approval item.
+func (s *Store) AnswerApprovalItem(ctx context.Context, itemID, answer, note string, dismissed bool, now time.Time) error {
+	ts := now.Unix()
+	if dismissed {
+		_, err := s.db.ExecContext(ctx, `
+			UPDATE vap_approval_items SET dismissed_at = ?, note = ? WHERE id = ?
+		`, ts, note, itemID)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE vap_approval_items SET answer = ?, note = ?, answered_at = ?, dismissed_at = 0 WHERE id = ?
+	`, answer, note, ts, itemID)
+	return err
+}
+
+// MarkApprovalActed records what the agent did with the owner's answer.
+func (s *Store) MarkApprovalActed(ctx context.Context, itemID, acted string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE vap_approval_items SET acted = ? WHERE id = ?`, acted, itemID)
+	return err
+}
+
+// ListApprovalBatches returns all non-withdrawn, non-expired batches with their items.
+func (s *Store) ListApprovalBatches(ctx context.Context) ([]ApprovalBatch, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, session_id, principal_id, repo, session_label, created_at
+		FROM vap_approval_batches
+		WHERE withdrawn_at = 0 AND expired_at = 0
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var batches []ApprovalBatch
+	for rows.Next() {
+		var b ApprovalBatch
+		if err := rows.Scan(&b.ID, &b.SessionID, &b.PrincipalID, &b.Repo, &b.SessionLabel, &b.CreatedAt); err != nil {
+			return nil, err
+		}
+		batches = append(batches, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range batches {
+		irows, err := s.db.QueryContext(ctx, `
+			SELECT id, batch_id, position, title, body_json, options_json, hands, answer, note, answered_at, dismissed_at, acted
+			FROM vap_approval_items WHERE batch_id = ? ORDER BY position ASC
+		`, batches[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		for irows.Next() {
+			var it ApprovalItem
+			var bodyRaw, optRaw string
+			var hands int
+			if err := irows.Scan(&it.ID, &it.BatchID, &it.Position, &it.Title, &bodyRaw, &optRaw,
+				&hands, &it.Answer, &it.Note, &it.AnsweredAt, &it.DismissedAt, &it.Acted); err != nil {
+				irows.Close()
+				return nil, err
+			}
+			it.Hands = hands != 0
+			_ = json.Unmarshal([]byte(bodyRaw), &it.Body)
+			_ = json.Unmarshal([]byte(optRaw), &it.Options)
+			batches[i].Items = append(batches[i].Items, it)
+		}
+		irows.Close()
+	}
+	return batches, nil
 }
