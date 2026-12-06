@@ -759,9 +759,10 @@ have no utilisation window, a spending cap belongs in the model proxy.
 Google Antigravity is a third frontier provider beside Claude and Codex
 (vap-ysdr). Its workers run Google's own `agy` CLI headless:
 `agy -p "$prompt" --output-format stream-json --dangerously-skip-permissions
---print-timeout 3600s --settings /fleet-agy/session-settings.json`, the container's
+--print-timeout 0s --settings /fleet-agy/session-settings.json`, the container's
 main process, read from `docker logs` like Claude Code
-(`fleet/antigravity_worker.py`).
+(`fleet/antigravity_worker.py`). `agy` has no timeout of its own; the scanner
+stops the worker by its agent's quiet and time limits (`fleet/worker_limits.py`).
 
 **No broker.** Antigravity's terms forbid third-party software from using or
 refreshing its OAuth token or proxying its traffic. The broker therefore holds

@@ -67,16 +67,42 @@ class StatusTests(unittest.TestCase):
     def test_an_unanswered_api_on_a_running_container_is_running(self):
         self.assertEqual(self.status({"/session/status": OSError("refused")})[0], None)
 
-    def test_a_worker_past_its_deadline_is_aborted_and_failed(self):
-        status, calls = self.status({"/session/status": {"ses_1": {"type": "busy"}}},
-                                    age=opencode_worker.MAX_SECONDS + 1)
+    def busy(self, age, active_ago, limits=(5400, None)):
+        """A busy session *age* seconds old whose newest part is *active_ago* seconds old."""
+        now_ms = time.time() * 1000
+        message = {"info": {"role": "assistant", "id": "msg_2", "time": {"created": now_ms - 9e6}},
+                   "parts": [{"type": "tool", "state": {"time": {"start": now_ms - active_ago * 1000}}}]}
+        with patch.object(opencode_worker.worker_limits, "limits", return_value=limits):
+            return self.status({"/session/status": {"ses_1": {"type": "busy"}},
+                                "/session/ses_1/message": [message]}, age=age)
+
+    def test_a_long_running_session_with_recent_tool_activity_keeps_running(self):
+        """vap-4vqk.7: workers that were still working were aborted at one hour."""
+        self.assertEqual(self.busy(age=3 * 3600, active_ago=120), (None, []))
+
+    def test_a_session_quiet_past_its_agents_idle_limit_is_aborted_with_the_reason(self):
+        status, calls = self.busy(age=3 * 3600, active_ago=5500)
         self.assertEqual(status, "ERROR")
         self.assertEqual(calls, ["/session/ses_1/abort"])
+        self.assertIn("no output or tool activity for 91 minutes",
+                      opencode_worker.worker_limits.reason(WORKER.container))
+
+    def test_the_agents_time_limit_aborts_even_an_active_session(self):
+        status, calls = self.busy(age=7300, active_ago=5, limits=(5400, 7200))
+        self.assertEqual((status, calls), ("ERROR", ["/session/ses_1/abort"]))
+
+    def test_an_unreadable_session_is_not_quiet_but_the_time_limit_still_applies(self):
+        responses = {"/session/status": {"ses_1": {"type": "busy"}}, "/session/ses_1/message": OSError("timed out")}
+        for limits, expected in (((5400, None), (None, [])), ((5400, 7200), ("ERROR", ["/session/ses_1/abort"]))):
+            with patch.object(opencode_worker.worker_limits, "limits", return_value=limits):
+                self.assertEqual(self.status(responses, age=5 * 3600), expected)
 
     def test_an_unknown_start_time_fails_closed(self):
         idle = {"/session/status": {}, "/session/ses_1/message": []}
         self.assertEqual(self.status(idle, age=None)[0], "ERROR")
-        status, calls = self.status({"/session/status": {"ses_1": {"type": "busy"}}}, age=None)
+        with patch.object(opencode_worker.worker_limits, "limits", return_value=(5400, None)):
+            status, calls = self.status({"/session/status": {"ses_1": {"type": "busy"}},
+                                         "/session/ses_1/message": []}, age=None)
         self.assertEqual(status, "ERROR")
         self.assertEqual(calls, ["/session/ses_1/abort"])
 

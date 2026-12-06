@@ -26,7 +26,6 @@ import hashlib
 import json
 import os
 import subprocess
-import time
 import uuid
 from pathlib import Path
 
@@ -36,7 +35,6 @@ from fleet.opencode_config import TEAM_MCP_NAME, team_mcp_url
 from fleet.opencode_event_size import truncate_tool_call
 
 MODEL = os.environ.get("FLEET_AGY_MODEL", "gemini-4-argon")
-MAX_SECONDS = int(os.environ.get("FLEET_AGY_MAX_SECONDS", "3600"))
 ENDPOINT = "docker:logs"
 KEY = "none"
 # Where the worker's copy of the master home is mounted, read-only.
@@ -153,7 +151,8 @@ def launch_args(name: str, checkout: Path, prompt: str, session: str, home: Path
     env = {
         **isolation.WORKER_PYTHON_ENV,
         "FLEET_PROMPT": prompt, "FLEET_AGY_MODEL": model or MODEL, "FLEET_SESSION": session,
-        "FLEET_AGY_TIMEOUT": f"{MAX_SECONDS}s", "FLEET_AGY_SETTINGS": f"{HOME_MOUNT}/{antigravity.SESSION_SETTINGS}",
+        "FLEET_AGY_TIMEOUT": "0s",  # 0: no turn limit; fleet/worker_limits stops it
+        "FLEET_AGY_SETTINGS": f"{HOME_MOUNT}/{antigravity.SESSION_SETTINGS}",
         # The image pins agy; its self-updater must never replace it mid-run.
         "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
         **isolation.catalog_env(),
@@ -239,7 +238,8 @@ def terminal_status(worker: isolation.Worker) -> str | None:
 
     agy exits 3 (with an AGY_ERROR line) when a turn ends on a model or agent
     failure, and its result carries finished_reason when a turn was cut short.
-    A running worker past its deadline is ERROR. An unanswered Docker reads as running.
+    A running worker quiet past its agent's idle limit, or past its agent's
+    time limit, is ERROR (fleet/worker_limits). An unanswered Docker reads as running.
     """
     from fleet import claude_worker
     try:
@@ -247,8 +247,7 @@ def terminal_status(worker: isolation.Worker) -> str | None:
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
     if state == "running":
-        # agy's own --print-timeout ends the turn first; this is the backstop.
-        return "ERROR" if started is None or time.time() - started > MAX_SECONDS + 300 else None
+        return "ERROR" if claude_worker.quiet(worker.container, started) else None
     if state != "exited" or code != 0:
         return "ERROR"
     try:

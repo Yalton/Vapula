@@ -14,7 +14,16 @@ const LOCAL_PROVIDERS: string[] = ["local"];
 const isLocal = (provider: string): provider is LocalProvider => LOCAL_PROVIDERS.includes(provider);
 const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
-  "engine.models.antigravity", "engine.fallback_model", "modes", "archived", "past_usage_gate", "max_concurrent"];
+  "engine.models.antigravity", "engine.fallback_model", "modes", "archived", "past_usage_gate", "max_concurrent",
+  "idle_minutes", "max_runtime_minutes"];
+// Worker stop limits (fleet/settings.py, vap-4vqk.7): the server's defaults when a file leaves them out.
+const DEFAULT_IDLE_MINUTES = 90;
+const TIMED_PROVIDERS: Record<string, number> = { claude: 120, codex: 120, frontier: 120 };
+const idleOf = (agent: AgentSettings) => agent.idle_minutes ?? DEFAULT_IDLE_MINUTES;
+const runtimeOf = (agent: AgentSettings) =>
+  agent.max_runtime_minutes !== undefined ? agent.max_runtime_minutes : TIMED_PROVIDERS[agent.engine.provider] ?? null;
+const wholeIn = (value: unknown, low: number, high: number) =>
+  typeof value === "number" && Number.isInteger(value) && value >= low && value <= high;
 const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint"];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", record: "Track record", other: "Other configuration" } as const;
@@ -221,6 +230,16 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       setError({ field: at("max_concurrent"), message: "Concurrent job limit must be an integer between 1 and 16." });
       return;
     }
+    if (!wholeIn(idleOf(agent), 0, 1440)) {
+      setError({ field: at("idle_minutes"), message: "Stop when quiet for must be a whole number of minutes, 0 to 1440." });
+      return;
+    }
+    const runtime = runtimeOf(agent);
+    if (runtime !== null && !wholeIn(runtime, 1, 10080)) {
+      setError({ field: at("max_runtime_minutes"), message: "Time limit must be 1 to 10080 minutes, or empty for none." });
+      return;
+    }
+    agent = { ...agent, idle_minutes: idleOf(agent), max_runtime_minutes: runtime };
     begin();
     const exists = agent.id !== "" && settings.agents.some((a) => a.id === agent.id);
     const agents = exists ? settings.agents.map((a) => (a.id === agent.id ? agent : a)) : [...settings.agents, agent];
@@ -475,6 +494,22 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             }} />
           <p className="mt-1 text-xs text-slate-500">Includes direct jobs, team work and publication reviews and repairs.</p>
           <FieldMessage error={error} field={at("max_concurrent")} name="max_concurrent" />
+        </div>
+        <div>
+          <label htmlFor="agent-idle-minutes" className={label}>Stop when quiet for (minutes)</label>
+          <input id="agent-idle-minutes" type="number" min={0} max={1440} required className={input}
+            value={Number.isNaN(idleOf(draft)) ? "" : idleOf(draft)}
+            onChange={(e) => update({ idle_minutes: e.target.value.trim() === "" ? Number.NaN : Number(e.target.value) })} />
+          <p className="mt-1 text-xs text-slate-500">A job with no output or tool activity for this long is stopped as hung. 0 never stops a quiet job.</p>
+          <FieldMessage error={error} field={at("idle_minutes")} name="idle_minutes" />
+        </div>
+        <div>
+          <label htmlFor="agent-max-runtime" className={label}>Time limit (minutes)</label>
+          <input id="agent-max-runtime" type="number" min={1} max={10080} className={input} placeholder="No limit"
+            value={runtimeOf(draft) ?? ""}
+            onChange={(e) => update({ max_runtime_minutes: e.target.value.trim() === "" ? null : Number(e.target.value) })} />
+          <p className="mt-1 text-xs text-slate-500">A job still running this long after it started is stopped, even if it is working. Empty: no limit. Direct OpenCode tasks still stop at one hour for now.</p>
+          <FieldMessage error={error} field={at("max_runtime_minutes")} name="max_runtime_minutes" />
         </div>
         {!isLocal(draft.engine.provider) && <div>
           <label className="flex items-center gap-2 text-sm text-slate-200">

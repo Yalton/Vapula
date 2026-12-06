@@ -281,9 +281,12 @@ class StatusTests(unittest.TestCase):
                          "ERROR")
         self.assertEqual(self.status("exited", 3, lines('AGY_ERROR: {"code": "RESOURCE_EXHAUSTED"}')), "ERROR")
 
-    def test_running_is_none_until_past_its_deadline(self):
-        self.assertIsNone(self.status("running", None))
-        self.assertEqual(self.status("running", None, started=0.0), "ERROR")
+    def test_running_is_none_until_quiet_past_its_agents_idle_limit(self):
+        from fleet import worker_limits
+        with patch.object(worker_limits, "limits", return_value=(5400, None)), \
+             patch.object(worker_limits, "last_log_activity", return_value=None):
+            self.assertIsNone(self.status("running", None))
+            self.assertEqual(self.status("running", None, started=0.0), "ERROR")  # silent since its start
 
 
 class EventTests(unittest.TestCase):

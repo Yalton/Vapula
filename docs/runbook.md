@@ -529,6 +529,18 @@ claiming. Workers outlive the scan. Keep the local agent's limit within your
 model server's slots; frontier tiers are also bounded by the usage gate. For a
 one-off run, `--max-spawn N` caps how many one scan starts.
 
+A running worker is stopped by its agent's two time settings (Settings,
+Agents): **Stop when quiet for** (`idle_minutes`, default 90) stops a worker
+with no output or tool activity for that long as hung, and 0 turns it off;
+**Time limit** (`max_runtime_minutes`) stops a worker that long after its
+start even if it is working. The time limit defaults to 120 minutes for
+Claude, Codex and frontier agents and to none for the rest, so a local
+worker making progress runs until it finishes. The bead's hand-back comment
+says which limit stopped it. For a worker with a credential grant the
+broker's grant deadline follows the time limit (no limit: 30 days), in place
+of the repository's `broker_deadline_seconds`. Vapula's direct OpenCode tasks
+still stop at `VAPULA_DIRECT_OPENCODE_MAX_SECONDS` (one hour) until vap-8s9f.
+
 ### Bot access on the owner's new repositories
 
 Each scan adds the bot as a write collaborator on the owner's new

@@ -133,6 +133,7 @@ concepts:
     summary: React/Vite messaging-style web app for tasks, teams, inbox, projects and settings, with Playwright helper scripts.
     reason: A separate TypeScript build and runtime from the Python controller that serves it.
     paths: ["controller/vapula-ui/**"]
+    env: [FLEET_OPENCODE_BASE_URL, FLEET_OPENCODE_MODEL]  # the Playwright backend sets the local model install values (scripts/playwright-backend.py)
   - id: evals
     name: Prompt evals
     summary: Bench that runs the real worker prompt on fixed tasks and scores regressions.
