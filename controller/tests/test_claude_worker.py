@@ -38,12 +38,42 @@ class StatusTests(unittest.TestCase):
              patch.object(claude_worker, "_log_lines", return_value=list(lines)):
             return claude_worker.terminal_status(WORKER)
 
-    def test_running_is_running_until_the_deadline(self):
-        self.assertIsNone(self.status("running"))
-        self.assertEqual(self.status("running", age=claude_worker.MAX_SECONDS + 1), "ERROR")
+    def quiet_status(self, age, quiet, limits=(5400, None)):
+        """A running worker *age* seconds old whose last output was *quiet* seconds ago (None: none)."""
+        last = None if quiet is None else time.time() - quiet
+        with patch.object(claude_worker.worker_limits, "limits", return_value=limits), \
+             patch.object(claude_worker.worker_limits, "last_log_activity", return_value=last) as read:
+            return self.status("running", age=age), read
+
+    def test_a_long_running_worker_that_keeps_printing_is_never_stopped(self):
+        """vap-4vqk.7: no wall-clock cap; only quiet, or the agent's own time limit, stops a worker."""
+        status, read = self.quiet_status(age=60, quiet=None)
+        self.assertIsNone(status)
+        read.assert_not_called()  # too young to stop: Docker's log is not read
+        self.assertIsNone(self.quiet_status(age=5 * 3600, quiet=60)[0])
+
+    def test_a_worker_quiet_past_its_agents_idle_limit_is_stopped_with_the_reason(self):
+        self.assertEqual(self.quiet_status(age=5 * 3600, quiet=5500)[0], "ERROR")
+        self.assertIn("no output or tool activity for 91 minutes (the limit is 90 minutes)",
+                      claude_worker.worker_limits.reason(WORKER.container))
+        self.assertEqual(self.quiet_status(age=5500, quiet=None)[0], "ERROR")  # silent since its start
+
+    def test_the_agents_time_limit_stops_a_busy_worker_and_idle_zero_never_does(self):
+        self.assertEqual(self.quiet_status(age=7300, quiet=5, limits=(5400, 7200))[0], "ERROR")
+        self.assertIn("time limit of 120 minutes", claude_worker.worker_limits.reason(WORKER.container))
+        self.assertIsNone(self.quiet_status(age=30 * 3600, quiet=20 * 3600, limits=(0, None))[0])
+
+    def test_an_unreadable_docker_log_is_not_quiet_but_the_time_limit_still_applies(self):
+        unreadable = OSError("docker logs timed out")
+        for limits, expected in (((5400, None), None), ((5400, 7200), "ERROR")):
+            with patch.object(claude_worker.worker_limits, "limits", return_value=limits), \
+                 patch.object(claude_worker.worker_limits, "last_log_activity", side_effect=unreadable):
+                self.assertEqual(self.status("running", age=5 * 3600), expected)
 
     def test_running_with_an_unknown_start_time_fails_closed(self):
-        self.assertEqual(self.status("running", age=None), "ERROR")
+        with patch.object(claude_worker.worker_limits, "limits", return_value=(5400, None)), \
+             patch.object(claude_worker.worker_limits, "last_log_activity", return_value=None):
+            self.assertEqual(self.status("running", age=None), "ERROR")
 
     def test_clean_exit_with_a_successful_result_finished(self):
         self.assertEqual(self.status("exited", lines=logs({"type": "system"}, RESULT_OK)), "FINISHED")

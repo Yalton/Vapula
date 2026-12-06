@@ -64,7 +64,7 @@ class ScannerUsageGateTests(unittest.TestCase):
                 patch("fleet.claude_worker.start", return_value="worker") as start:
             scan.spawn_ci_fix("o/r", pull, status, "bot", "token", False, tier="frontier", attempt=1,
                               used={"claude": {"five_hour": 1, "seven_day": 1}, "codex": {"five_hour": 1, "seven_day": 50}})
-        self.assertEqual(register.call_args.args[1:], ("claude", 1000, 60))
+        self.assertEqual(register.call_args.args[1:], ("claude", 1000, 7200))  # the agent's 120-minute time limit (vap-4vqk.7)
         self.assertEqual(start.call_args.kwargs["token"], "grant-token")
 
 

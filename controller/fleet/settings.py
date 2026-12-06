@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fleet import usage
+from fleet import usage, worker_limits
 
 ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 HANDLE = re.compile(r"[a-z0-9_]{1,24}")
@@ -67,7 +67,7 @@ TEAM_PARALLEL = 8
 TIER_COST = {"local": 1, "codex": 2, "claude": 2, "antigravity": 2, "frontier": 3}
 AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
 # Optional agent keys: a settings file written before them stays valid.
-AGENT_OPTIONAL_KEYS = {"past_usage_gate", "max_concurrent"}
+AGENT_OPTIONAL_KEYS = {"past_usage_gate", "max_concurrent", "idle_minutes", "max_runtime_minutes"}
 MAX_CONCURRENT = 16
 FLEET_KEYS = {"usage_threshold", "local_endpoint"}
 LEGACY_WORKER_LIMIT = "max_direct_workers"
@@ -164,14 +164,15 @@ class Agent:
     modes: tuple[str, ...]
     max_concurrent: int
     archived: bool = False
-    # Allowed past the usage gate: this agent's work ignores fleet.usage_threshold and runs until
-    # the vendor refuses (fleet.usage.VENDOR_LIMIT). A job may override it either way.
+    # Allowed past the usage gate: ignores fleet.usage_threshold until the vendor refuses (usage.VENDOR_LIMIT).
     past_usage_gate: bool = False
+    idle_minutes: int = worker_limits.DEFAULT_IDLE_MINUTES  # when its workers are stopped: fleet/worker_limits.py
+    max_runtime_minutes: int | None = None  # None: no time limit
 
     def to_json(self):
         data = {"id": self.id, "name": self.name, "handle": self.handle, "avatar": self.avatar,
                 "engine": self.engine.to_json(), "modes": list(self.modes), "archived": self.archived,
-                "max_concurrent": self.max_concurrent}
+                "max_concurrent": self.max_concurrent, **worker_limits.json_fields(self)}
         if self.past_usage_gate:
             data["past_usage_gate"] = True
         return data
@@ -504,15 +505,14 @@ def _agent(item, field, legacy_limit, custom_providers=()):
     if (not isinstance(modes, list) or not modes or any(mode not in MODES for mode in modes)
             or len(set(modes)) != len(modes)):
         raise SettingsError("modes must be a non-empty subset of direct, tickets", f"{field}.modes")
-    archived = item["archived"]
-    if not isinstance(archived, bool):
-        raise SettingsError("archived must be true or false", f"{field}.archived")
-    past_gate = item.get("past_usage_gate", False)
-    if not isinstance(past_gate, bool):
-        raise SettingsError("past_usage_gate must be true or false", f"{field}.past_usage_gate")
+    archived, past_gate = item["archived"], item.get("past_usage_gate", False)
+    for key, value in (("archived", archived), ("past_usage_gate", past_gate)):
+        if not isinstance(value, bool):
+            raise SettingsError(f"{key} must be true or false", f"{field}.{key}")
     default = legacy_limit if legacy_limit is not None else default_max_concurrent(engine.provider)
     limit = _int(item.get("max_concurrent", default), 1, MAX_CONCURRENT, f"{field}.max_concurrent")
-    return Agent(agent_id, name, handle, avatar, engine, tuple(modes), limit, archived, past_gate)
+    return Agent(agent_id, name, handle, avatar, engine, tuple(modes), limit, archived, past_gate,
+                 *worker_limits.parse(item, engine.provider, field))
 
 
 def _team(raw, agents, field="team"):

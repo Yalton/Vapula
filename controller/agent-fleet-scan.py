@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, sibling_order, subscription, sync, tamper, usage, view_registry, worker_transcript
+from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, sibling_order, subscription, sync, tamper, usage, view_registry, worker_limits, worker_transcript
 from fleet import settings as fleet_settings
 from fleet import bug_outcome
 from fleet import journey_walk
@@ -5187,7 +5187,7 @@ def reconcile(token, deferred_repos=()):
             attempts = int((bead.get("metadata") or {}).get(attempts_key(tier)) or 0) + 1
             beads.set_metadata(bead["id"], **{attempts_key(tier): attempts})
             beads.reopen(bead["id"])
-            report_work(bead, "Worker ended without a pull request; returned to the queue.", token)
+            report_work(bead, f"Worker ended without a pull request{worker_limits.note(worker.container)}; returned to the queue.", token)
             print(f"  {work_name(metadata)}: worker {status}; bead reopened (attempt {attempts} at {tier})")
             # A model that has failed twice will fail again. Move the work up the
             # ladder rather than letting one hard issue stall the whole chain.

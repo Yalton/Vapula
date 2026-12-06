@@ -401,6 +401,37 @@ test("a refused field shows its error beside the field", async ({ page }) => {
   await expect(page.getByLabel("Concurrent job limit")).toHaveValue("4");
 });
 
+test("an agent sets when its jobs are stopped: quiet too long, or past a time limit", async ({ page }) => {
+  const clio = () => page.getByRole("main").getByRole("button", { name: /^Clio avatar/ }).click();
+  const quiet = () => page.getByLabel("Stop when quiet for (minutes)");
+  const timeLimit = () => page.getByLabel("Time limit (minutes)");
+  const save = async () => {
+    await page.getByRole("button", { name: "Save agent" }).click();
+    await expect(page.getByRole("status")).toHaveText("Saved Clio");
+    await clio();
+  };
+  await openSettings(page);
+  await clio();
+  // A Claude agent keeps its two-hour limit by default; quiet for 90 minutes stops any agent.
+  await expect(quiet()).toHaveValue("90");
+  await expect(timeLimit()).toHaveValue("120");
+  await quiet().fill("2000");
+  await page.getByRole("button", { name: "Save agent" }).click();
+  await expect(page.getByTestId("error-idle_minutes")).toContainText("0 to 1440");
+  await quiet().fill("45");
+  await timeLimit().fill("300");
+  await save();
+  await expect(quiet()).toHaveValue("45");
+  await expect(timeLimit()).toHaveValue("300");
+  await timeLimit().fill("");
+  await save();
+  await expect(timeLimit()).toHaveValue("");
+  await expect(timeLimit()).toHaveAttribute("placeholder", "No limit");
+  await quiet().fill("90");
+  await timeLimit().fill("120");
+  await save();
+});
+
 test("a save after another change elsewhere asks for a reload", async ({ page }) => {
   await editAnvil(page);
   await page.getByLabel("Name").fill("Anvil X");

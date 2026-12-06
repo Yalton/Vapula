@@ -4930,7 +4930,7 @@ class BrokerLaunchTests(unittest.TestCase):
             scan.start_isolated("/w", "prompt", "claude", self.SETTINGS)
         # The worker token goes to the container only: never to Beads or output.
         self.assertNotIn("grant-token", str(metadata.call_args_list) + str(printed.call_args_list))
-        register.assert_called_once_with("fleet-worker-0123456789abcdef", "claude", 1000, 60)
+        register.assert_called_once_with("fleet-worker-0123456789abcdef", "claude", 1000, 7200)  # the agent's time limit, not the repo's 60 s (vap-4vqk.7)
         self.assertEqual(start.call_args.kwargs["name"], "fleet-worker-0123456789abcdef")
         self.assertEqual(start.call_args.kwargs["token"], "grant-token")
 

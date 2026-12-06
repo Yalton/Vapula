@@ -44,7 +44,9 @@ for stale in (settings_file, settings_file.with_name(settings_file.name + ".last
 shutil.rmtree(root / "avatars", ignore_errors=True)
 for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_USAGE_THRESHOLD"):
     os.environ.pop(name, None)
-os.environ["FLEET_OPENCODE_BASE_URL"] = INSTALL["FLEET_OPENCODE_BASE_URL"]  # there is no built-in endpoint
+# There is no built-in endpoint or local model: the install's test values stand in for both.
+os.environ["FLEET_OPENCODE_BASE_URL"] = INSTALL["FLEET_OPENCODE_BASE_URL"]
+os.environ["FLEET_OPENCODE_MODEL"] = INSTALL["FLEET_OPENCODE_MODEL"]
 (root / "token").write_text("dummy-token\n")
 (root / "vapula.db").unlink(missing_ok=True)
 (root / "ws").mkdir(exist_ok=True)

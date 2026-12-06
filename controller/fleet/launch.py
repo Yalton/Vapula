@@ -95,6 +95,22 @@ def _start_antigravity(workdir, prompt, *, name, models, limits, on_worker, on_l
         raise
 
 
+# A grant's deadline when the worker's agent sets no time limit: the broker needs one.
+NO_TIME_LIMIT_SECONDS = 30 * 24 * 3600
+
+
+def grant_deadline(settings, agent_id):
+    """Seconds the broker grant lives: the agent's max_runtime_minutes (vap-4vqk.7), else the
+    repository's broker_deadline_seconds when the worker has no settings agent."""
+    try:
+        agent = fleet_settings.agent(agent_id) if agent_id else None
+    except Exception:  # noqa: BLE001 - unreadable settings keep the repository's deadline
+        agent = None
+    if agent is None:
+        return settings["broker_deadline_seconds"]
+    return agent.max_runtime_minutes * 60 if agent.max_runtime_minutes else NO_TIME_LIMIT_SECONDS
+
+
 def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=None,
           claude_state=None, read_only=False, writable=(), engine=None, team_token=None, agent_id=None,
           compute_env=None):
@@ -158,8 +174,7 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
         except BaseException as exc:
             _redact_error(exc, team_token, compute_token)
             raise
-    token = broker_client.register(name, tier, settings["broker_budget"],
-                                   settings["broker_deadline_seconds"])
+    token = broker_client.register(name, tier, settings["broker_budget"], grant_deadline(settings, agent_id))
     try:
         if on_worker:
             on_worker(name)

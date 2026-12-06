@@ -34,12 +34,11 @@ from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_attribution import created_epoch_ms
 from fleet.opencode_harness import child_part_activity, error_message, part_activity, task_child_session
 from fleet.opencode_identifier import OpenCodeIdentifier
+from fleet import worker_limits
 
 MODEL = os.environ.get("FLEET_OPENCODE_MODEL", "")
 # The install configuration sets it; with neither it nor an agent endpoint, a local job fails clearly.
 BASE_URL = os.environ.get("FLEET_OPENCODE_BASE_URL", "")
-# The 2026-10-03 spike finished a real multi-file issue in about five minutes.
-MAX_SECONDS = int(os.environ.get("FLEET_OPENCODE_MAX_SECONDS", "3600"))
 # OpenCode can report the session idle for a moment after prompt_async returns,
 # before its first reply exists. Only a reply-less idle past this is a failure.
 START_GRACE_SECONDS = 180
@@ -220,7 +219,9 @@ def terminal_status(worker: isolation.Worker) -> str | None:
     """FINISHED or ERROR once the worker's turn is over; None while it runs.
 
     An unanswered API with the container still running is ambiguous, so it
-    reads as running until the deadline: never duplicate work.
+    reads as running: never duplicate work. A busy session quiet past its
+    agent's idle limit, or past its agent's time limit, is aborted
+    (fleet/worker_limits); there is no fixed wall-clock cap.
     """
     try:
         state, started = _container(worker.container)
@@ -228,8 +229,8 @@ def terminal_status(worker: isolation.Worker) -> str | None:
         return None
     if state != "running":
         return "ERROR"
-    # An unreadable start time fails closed: past the grace and the deadline,
-    # rather than never timing out a stuck worker.
+    # An unreadable start time fails closed: past the start grace, and counted
+    # as quiet when no activity is seen, rather than never timing out a stuck worker.
     elapsed = time.time() - started if started is not None else float("inf")
     reject_permissions(worker)
     try:
@@ -253,13 +254,25 @@ def terminal_status(worker: isolation.Worker) -> str | None:
                 return "ERROR"
     except (OSError, ValueError, RuntimeError):
         pass
-    if elapsed > MAX_SECONDS:
+    if elapsed > worker_limits.soonest(worker.container) and _stopped(worker, started):
         try:
             _request(worker, f"/session/{worker.conversation}/abort", "POST")
         except (OSError, ValueError, RuntimeError):
             pass  # The controller's stop removes the container regardless.
         return "ERROR"
     return None
+
+
+def _stopped(worker: isolation.Worker, started: float | None) -> bool:
+    """Whether the worker must stop (fleet/worker_limits.stopped), its session's
+    messages and parts being the activity record. An unanswered API is ambiguous:
+    it is not counted as quiet, so only the time limit can stop the worker."""
+    try:
+        messages = _request(worker, f"/session/{worker.conversation}/message", timeout=60) or []
+        last = worker_limits.last_session_activity(messages)
+    except (OSError, ValueError, RuntimeError):
+        last = time.time()
+    return worker_limits.stopped(worker.container, last, started)
 
 
 def reject_permissions(worker: isolation.Worker) -> int:

@@ -20,7 +20,7 @@ import subprocess
 import time
 import uuid
 
-from fleet import broker_client, isolation
+from fleet import broker_client, isolation, worker_limits
 from fleet import remote_mcp
 from fleet.harness_contract import stable_event_id
 from fleet.opencode_config import TEAM_MCP_NAME, TEAM_TOOLS, team_mcp_url
@@ -28,7 +28,6 @@ from fleet.opencode_event_size import truncate_tool_call
 
 # This alias resolves to the current Opus model.
 MODEL = os.environ.get("FLEET_CLAUDE_MODEL", "opus")
-MAX_SECONDS = int(os.environ.get("FLEET_CLAUDE_MAX_SECONDS", "3600"))
 # The worker has no endpoint or key of its own: everything is read through
 # Docker. These placeholders keep the shared worker metadata complete.
 ENDPOINT = "docker:logs"
@@ -286,19 +285,32 @@ def _messages(lines):
             yield stamp, line, message
 
 
+def quiet(container: str, started: float | None) -> bool:
+    """Whether a running Claude or agy worker must stop (fleet/worker_limits.stopped),
+    its last stdout line being its last activity. Docker's log is read only once
+    the container could be stopped; an unreadable start time fails closed."""
+    if started is not None and time.time() - started <= worker_limits.soonest(container):
+        return False
+    try:
+        last = worker_limits.last_log_activity(container, isolation.DOCKER)
+    except OSError:
+        last = time.time()  # unreadable is not quiet: only the time limit can stop it this scan
+    return worker_limits.stopped(container, last, started)
+
+
 def terminal_status(worker: isolation.Worker) -> str | None:
     """FINISHED once Claude Code exits with a successful result; ERROR otherwise.
 
-    A running worker past its deadline is ERROR, and the controller's stop
-    removes it. An unanswered Docker is ambiguous, so it reads as running.
+    A running worker quiet past its agent's idle limit, or past its agent's
+    time limit, is ERROR (fleet/worker_limits), and the controller's stop removes it. An unanswered
+    Docker is ambiguous, so it reads as running.
     """
     try:
         state, code, started = _inspect(worker.container)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
     if state == "running":
-        # An unreadable start time fails closed rather than never timing out.
-        return "ERROR" if started is None or time.time() - started > MAX_SECONDS else None
+        return "ERROR" if quiet(worker.container, started) else None
     if state != "exited" or code != 0:
         return "ERROR"
     try:

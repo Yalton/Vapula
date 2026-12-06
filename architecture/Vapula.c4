@@ -9,7 +9,7 @@ model {
     }
     fleet = component 'Fleet scanner and harnesses' {
       description 'Deterministic repository scanner, Beads queue projection, scheduled maintenance and upkeep, and the disposable worker harnesses (OpenCode, Claude, Antigravity).'
-      technology '71 files, 1068 symbols'
+      technology '72 files, 1079 symbols'
     }
     broker = component 'Credential broker' {
       description 'Service that holds provider credentials and grants, proxies model API calls for workers and meters usage.'
