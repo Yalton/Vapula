@@ -14,6 +14,7 @@ import (
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/runner"
 	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/server"
@@ -69,23 +70,45 @@ func main() {
 		verifyExec = fixedImageExecutor{image: cfg.WorkerImage}
 	}
 
+	harnesses.CleanupOrphanWorkers("docker")
+
 	sched := &scheduler.Scheduler{
 		OwnerID: "vapulad",
 		Store:   st,
 		Beads:   adapters.CLIBeadsClient{},
 		Executor: scheduler.GitPipelineExecutor{
-			ForgeURL:    cfg.ForgeURL,
-			ForgeToken:  forgeToken,
-			WorkerImage: cfg.WorkerImage,
-			Driver:      driver,
-			Verifier:    verify.Verifier{Executor: verifyExec, Store: st},
-			Forge:       forge,
-			Store:       st,
-			OnPublish:   srv.Hub().Publish,
+			ForgeURL:     cfg.ForgeURL,
+			ForgeToken:   forgeToken,
+			WorkerImage:  cfg.WorkerImage,
+			DefaultModel: cfg.ModelID,
+			CoordURL:     "http://host.docker.internal:8802",
+			BrokerURL:    cfg.BrokerListen,
+			ResolveAgent: srv.ResolveAgent,
+			Driver:       driver,
+			Verifier:     verify.Verifier{Executor: verifyExec, Store: st},
+			Forge:        forge,
+			Store:        st,
+			OnPublish:    srv.Hub().Publish,
 		},
-		AgentSlots: map[string]int{"local": 4, "claude": 2, "codex": 2, "antigravity": 2},
+		AgentSlots: map[string]int{"local": 2, "claude": 2, "codex": 2, "antigravity": 2},
 		LeaseTTL:   5 * time.Minute,
 	}
+	watcher := intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now}
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if repos := srv.EnrolledProjectRepos(); len(repos) > 0 {
+					_ = watcher.PollOnce(ctx, repos)
+				}
+			}
+		}
+	}()
+
 	go func() {
 		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()

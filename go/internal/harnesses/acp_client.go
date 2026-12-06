@@ -166,6 +166,9 @@ func BuildACPDockerArgs(spec RunSpec) []string {
 		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
+		"--memory=4g",
+		"--cpus=2",
+		"--pids-limit=512",
 		"--workdir", "/workspace",
 		"--env", "HOME=/tmp",
 		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", spec.WorkspaceDir),
@@ -188,9 +191,18 @@ func BuildACPDockerArgs(spec RunSpec) []string {
 	return args
 }
 
-// RunCLI launches a containerized ACP agent, executes spec.Prompt (plus any
-// live steering messages sent via Registry.Steer), and streams structured events.
+// RunCLI launches a containerized agent: uses ACP stdio (`opencode acp`) for
+// OpenCode runtimes (with live steering via Registry) and streaming CLI output
+// for claude-code / antigravity runtimes.
 func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event)) (string, error) {
+	if spec.Runtime == "claude-code" || spec.Runtime == "claude" || spec.Runtime == "antigravity" {
+		return (DockerCLIBackend{
+			DockerBin:    b.DockerBin,
+			ModelBaseURL: b.ModelBaseURL,
+			ModelID:      b.ModelID,
+			ModelAPIKey:  b.ModelAPIKey,
+		}).RunCLI(ctx, spec, onEvent)
+	}
 	bin := b.DockerBin
 	if bin == "" {
 		bin = "docker"
@@ -198,7 +210,7 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, bin, BuildACPDockerArgs(spec)...)
+	cmd := exec.CommandContext(runCtx, bin, BuildWorkerDockerArgs(spec, true)...)
 	cmd.Env = os.Environ()
 	if (spec.Runtime == "opencode" || spec.Runtime == "") && b.ModelBaseURL != "" {
 		modelID := spec.Model
@@ -211,6 +223,7 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 		cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+BuildOpenCodeConfig(modelID, b.ModelBaseURL, b.ModelAPIKey))
 	}
 
+	forceRemoveContainer(bin, spec.WorkerName)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return "", fmt.Errorf("%w: stdin pipe: %v", ErrStartupEnv, err)
@@ -219,6 +232,8 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 	if err != nil {
 		return "", fmt.Errorf("%w: stdout pipe: %v", ErrStartupEnv, err)
 	}
+	var stderrBuf strings.Builder
+	cmd.Stderr = &stderrBuf
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("%w: docker start: %v", ErrStartupEnv, err)
 	}
@@ -233,10 +248,19 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 		sess.closed.Store(true)
 		b.Registry.Unregister(regKey)
 		_ = stdin.Close()
+		forceRemoveContainer(bin, spec.WorkerName)
 		_ = cmd.Wait()
 	}()
 
-	return sess.RunPromptLoop(runCtx, "/workspace", spec.Prompt, onEvent)
+	last, err := sess.RunPromptLoop(runCtx, "/workspace", spec.Prompt, onEvent)
+	if err != nil && stderrBuf.Len() > 0 {
+		errMsg := strings.TrimSpace(stderrBuf.String())
+		if len(errMsg) > 400 {
+			errMsg = errMsg[len(errMsg)-400:]
+		}
+		return last, fmt.Errorf("%w (stderr: %s)", err, errMsg)
+	}
+	return last, err
 }
 
 // RunPromptLoop executes ACP initialize -> session/new -> session/prompt and

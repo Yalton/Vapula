@@ -7,6 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
+
+	"vapula.dev/vapula/internal/harnesses"
 )
 
 // EngineSettings mirrors controller/vapula-ui/src/api.ts EngineSettings.
@@ -348,6 +351,49 @@ func (s *Server) handleOperatorCredentials(w http.ResponseWriter, _ *http.Reques
 	})
 }
 
-func (s *Server) handleCoordBeads(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"repositories": []any{}})
+func (s *Server) handleCoordBeads(w http.ResponseWriter, r *http.Request) {
+	repoFilter := r.URL.Query().Get("repo")
+	sessions, err := s.store.ListLiveCoordSessions(r.Context(), time.Now())
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"repositories": []any{}})
+		return
+	}
+	seen := map[string]bool{}
+	repos := make([]map[string]any, 0)
+	for _, cs := range sessions {
+		if cs.Repo == "" || seen[cs.Repo] || (repoFilter != "" && cs.Repo != repoFilter) {
+			continue
+		}
+		seen[cs.Repo] = true
+		repos = append(repos, map[string]any{
+			"repository": cs.Repo,
+			"state":      "ok",
+			"counts":     map[string]any{"inProgress": 0, "ready": 0, "readyByPriority": map[string]int{}},
+			"ready":      []any{},
+			"inProgress": []any{},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"repositories": repos})
+}
+
+// ResolveAgent looks up a configured agent's engine settings by ID or handle.
+func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
+	cfg, err := s.settings.Load()
+	if err != nil {
+		return harnesses.AgentEngine{AgentID: agentID}
+	}
+	for _, a := range cfg.Agents {
+		if a.ID == agentID || a.Handle == agentID {
+			return harnesses.AgentEngine{
+				AgentID:       a.ID,
+				Name:          a.Name,
+				Runtime:       a.Engine.Runtime,
+				Provider:      a.Engine.Provider,
+				Model:         a.Engine.Model,
+				Models:        a.Engine.Models,
+				FallbackModel: a.Engine.FallbackModel,
+			}
+		}
+	}
+	return harnesses.AgentEngine{AgentID: agentID}
 }

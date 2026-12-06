@@ -1,0 +1,111 @@
+package harnesses
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+// AgentEngine describes the resolved runtime/provider/model for a configured agent.
+type AgentEngine struct {
+	AgentID       string
+	Name          string
+	Runtime       string // "opencode" | "claude-code" | "antigravity" | "auto"
+	Provider      string // "local" | "claude" | "codex" | "antigravity" | "frontier"
+	Model         string
+	Models        map[string]string
+	FallbackModel string
+}
+
+// ResolveRuntime maps an AgentEngine (including "auto"/"frontier") to a concrete
+// container runtime ("opencode" | "claude-code" | "antigravity"), provider, and model.
+func ResolveRuntime(eng AgentEngine, defaultLocalModel string, hasBroker bool) (runtime, provider, model string) {
+	rt := strings.TrimSpace(eng.Runtime)
+	prov := strings.TrimSpace(eng.Provider)
+	mdl := strings.TrimSpace(eng.Model)
+
+	if rt == "" || rt == "auto" || prov == "frontier" {
+		if hasBroker {
+			if m := strings.TrimSpace(eng.Models["claude"]); m != "" {
+				return "claude-code", "claude", m
+			}
+			if m := strings.TrimSpace(eng.Models["codex"]); m != "" {
+				return "opencode", "codex", m
+			}
+		}
+		// Fallback to local model when frontier broker is unavailable.
+		fb := strings.TrimSpace(eng.FallbackModel)
+		if fb == "" {
+			fb = defaultLocalModel
+		}
+		if fb == "" {
+			fb = "deep"
+		}
+		return "opencode", "local", fb
+	}
+
+	if mdl == "" {
+		if prov == "local" || prov == "" {
+			mdl = defaultLocalModel
+		}
+	}
+	return rt, prov, mdl
+}
+
+// BuildRuntimeCommand returns the container command argv for the resolved runtime.
+func BuildRuntimeCommand(runtime, model, prompt string) []string {
+	switch runtime {
+	case "claude-code", "claude":
+		args := []string{"claude", "--output-format", "stream-json", "--verbose", "-p", prompt}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		return args
+	case "antigravity":
+		return []string{"agy", "--print-timeout", "0s", "-p", prompt}
+	default:
+		// OpenCode speaks native ACP over stdio.
+		return []string{"opencode", "acp"}
+	}
+}
+
+// BuildWorkerDockerArgs builds hardened docker run args for any agent runtime.
+func BuildWorkerDockerArgs(spec RunSpec, interactive bool) []string {
+	image := spec.Image
+	if image == "" {
+		image = "fleet-worker:latest"
+	}
+	args := []string{"run", "--rm"}
+	if interactive {
+		args = append(args, "-i")
+	}
+	args = append(args,
+		"--name", spec.WorkerName,
+		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges",
+		"--memory=4g",
+		"--cpus=2",
+		"--pids-limit=512",
+		"--workdir", "/workspace",
+		"--env", "HOME=/tmp",
+		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", spec.WorkspaceDir),
+	)
+	if spec.BrokerURL != "" {
+		args = append(args, "--env", "VAPULA_BROKER_URL="+spec.BrokerURL)
+	}
+	if spec.BrokerToken != "" {
+		args = append(args, "--env", "VAPULA_BROKER_TOKEN="+spec.BrokerToken)
+	}
+	if spec.Runtime == "opencode" || spec.Runtime == "" {
+		args = append(args, "-e", "OPENCODE_CONFIG_CONTENT")
+	}
+	for k, v := range spec.Env {
+		if k != "" && !strings.Contains(k, "=") {
+			args = append(args, "--env", k+"="+v)
+		}
+	}
+	args = append(args, image)
+	args = append(args, BuildRuntimeCommand(spec.Runtime, spec.Model, spec.Prompt)...)
+	return args
+}
