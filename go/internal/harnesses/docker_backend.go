@@ -3,6 +3,7 @@ package harnesses
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,10 +11,47 @@ import (
 	"time"
 )
 
+// BuildOpenCodeConfig builds headless OPENCODE_CONFIG_CONTENT JSON for an
+// OpenAI-compatible model endpoint (never asking interactive permission prompts).
+func BuildOpenCodeConfig(modelID, baseURL, apiKey string) string {
+	opts := map[string]any{"baseURL": strings.TrimRight(baseURL, "/")}
+	if apiKey != "" {
+		opts["apiKey"] = apiKey
+	}
+	cfg := map[string]any{
+		"model": "fleet/" + modelID,
+		"provider": map[string]any{
+			"fleet": map[string]any{
+				"npm":     "@ai-sdk/openai-compatible",
+				"name":    "Local fleet",
+				"options": opts,
+				"models": map[string]any{
+					modelID: map[string]any{
+						"name":  modelID,
+						"limit": map[string]int{"context": 131072, "output": 16384},
+					},
+				},
+			},
+		},
+		"permission": map[string]string{
+			"read":               "allow",
+			"edit":               "allow",
+			"bash":               "allow",
+			"doom_loop":          "deny",
+			"external_directory": "deny",
+		},
+	}
+	raw, _ := json.Marshal(cfg)
+	return string(raw)
+}
+
 // DockerCLIBackend runs a containerized coding-agent CLI (OpenCode, Claude, Antigravity)
 // with non-root UID mapping, dropped Linux capabilities, and broker-only credentials.
 type DockerCLIBackend struct {
-	DockerBin string
+	DockerBin    string
+	ModelBaseURL string
+	ModelID      string
+	ModelAPIKey  string
 }
 
 // BuildHarnessDockerArgs builds hardened docker run arguments for spec.
@@ -29,6 +67,7 @@ func BuildHarnessDockerArgs(spec RunSpec) []string {
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
 		"--workdir", "/workspace",
+		"--env", "HOME=/tmp",
 		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", spec.WorkspaceDir),
 	}
 	if spec.BrokerURL != "" {
@@ -36,6 +75,10 @@ func BuildHarnessDockerArgs(spec RunSpec) []string {
 	}
 	if spec.BrokerToken != "" {
 		args = append(args, "--env", "VAPULA_BROKER_TOKEN="+spec.BrokerToken)
+	}
+	if spec.Runtime == "opencode" || spec.Runtime == "" {
+		// Pass OPENCODE_CONFIG_CONTENT via process env (-e without =value) so secrets never appear in argv.
+		args = append(args, "-e", "OPENCODE_CONFIG_CONTENT")
 	}
 	for k, v := range spec.Env {
 		if k != "" && !strings.Contains(k, "=") {
@@ -62,6 +105,18 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 		bin = "docker"
 	}
 	cmd := exec.CommandContext(ctx, bin, BuildHarnessDockerArgs(spec)...)
+	cmd.Env = os.Environ()
+	if (spec.Runtime == "opencode" || spec.Runtime == "") && b.ModelBaseURL != "" {
+		modelID := spec.Model
+		if modelID == "" {
+			modelID = b.ModelID
+		}
+		if modelID == "" {
+			modelID = "deep"
+		}
+		cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+BuildOpenCodeConfig(modelID, b.ModelBaseURL, b.ModelAPIKey))
+	}
+
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", fmt.Errorf("%w: stdout pipe: %v", ErrStartupEnv, err)
@@ -72,12 +127,17 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 	}
 
 	var lastLine string
+	var tail []string
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	seq := 0
 	for sc.Scan() {
 		line := sc.Text()
 		lastLine = line
+		tail = append(tail, line)
+		if len(tail) > 20 {
+			tail = tail[1:]
+		}
 		seq++
 		if onEvent != nil {
 			onEvent(Event{
@@ -89,7 +149,7 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 		}
 	}
 	if err := cmd.Wait(); err != nil {
-		return lastLine, err
+		return strings.Join(tail, "\n"), fmt.Errorf("%v: %s", err, strings.Join(tail, " | "))
 	}
 	return lastLine, nil
 }

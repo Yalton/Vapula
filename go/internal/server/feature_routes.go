@@ -18,6 +18,15 @@ func (s *Server) registerFeatureRoutes() {
 	teamEng := teams.Engine{Store: s.store, Now: time.Now}
 	projSvc := projects.Service{Beads: adapters.CLIBeadsClient{}}
 
+	s.mux.Handle("GET /api/contacts/{contact}/threads", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		threads, err := s.store.ListThreadsByContact(r.Context(), r.PathValue("contact"))
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, threads)
+	})))
+
 	s.mux.Handle("POST /api/contacts/{contact}/threads", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Repo        string `json:"repo"`

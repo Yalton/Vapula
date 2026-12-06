@@ -186,6 +186,12 @@ concepts:
       - VAPULA_RUNNER_LISTEN
       - VAPULA_UI_DIR
       - VAPULA_PUBLIC_URL
+      - VAPULA_FORGE_URL
+      - VAPULA_FORGE_TOKEN_FILE
+      - VAPULA_MODEL_BASE_URL
+      - VAPULA_MODEL_ID
+      - VAPULA_MODEL_API_KEY
+      - VAPULA_WORKER_IMAGE
   - id: go-cmd
     name: Go binary entrypoints
     summary: Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.

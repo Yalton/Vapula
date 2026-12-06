@@ -1,0 +1,257 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/store"
+	"vapula.dev/vapula/internal/verify"
+)
+
+// GitPipelineExecutor executes a WorkItem end-to-end:
+// clone -> branch -> container harness -> offline verify -> commit/push -> Forge PR.
+type GitPipelineExecutor struct {
+	ForgeURL    string
+	ForgeToken  string
+	WorkerImage string
+	Driver      harnesses.Driver
+	Verifier    verify.Verifier
+	Forge       adapters.Forge
+	Store       *store.Store
+	MaxRepairs  int
+}
+
+// ExecuteWorkItem runs the full git + container + verify + PR pipeline for item.
+func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.WorkItem) ExecutionOutcome {
+	owner, repoName, ok := strings.Cut(strings.TrimSpace(item.Repo), "/")
+	if !ok || owner == "" || repoName == "" {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "bad_repo", ErrorKind: "config", ErrorDetail: "invalid repo name"})
+	}
+	if g.ForgeURL == "" || g.Forge == nil {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "forge URL not configured"})
+	}
+
+	prompt, title, threadID := parseItemPrompt(item)
+	g.updateThread(ctx, threadID, "running", "", 0, "")
+
+	wsRoot, err := os.MkdirTemp("", "vapula-ws-"+item.ExternalID+"-")
+	if err != nil {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: err.Error()})
+	}
+	defer os.RemoveAll(wsRoot)
+
+	askpass, err := writeAskPass(wsRoot, g.ForgeToken)
+	if err != nil {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: err.Error()})
+	}
+
+	repoMeta, err := g.Forge.GetRepo(ctx, owner, repoName)
+	if err != nil {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "get repo: " + err.Error()})
+	}
+	baseBranch := repoMeta.DefaultBranch
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+
+	repoDir := filepath.Join(wsRoot, "repo")
+	cloneURL := fmt.Sprintf("%s/%s/%s.git", strings.TrimRight(g.ForgeURL, "/"), owner, repoName)
+	if out, err := runGit(ctx, wsRoot, askpass, "clone", "--depth", "1", "--branch", baseBranch, cloneURL, repoDir); err != nil {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "git clone failed: " + out})
+	}
+
+	branch := "vapula/" + item.ExternalID
+	if out, err := runGit(ctx, repoDir, askpass, "checkout", "-b", branch); err != nil {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "git checkout failed: " + out})
+	}
+	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", "Vapula Bot")
+	_, _ = runGit(ctx, repoDir, askpass, "config", "user.email", "vapula@localhost")
+
+	image := g.WorkerImage
+	if image == "" {
+		image = "fleet-worker:latest"
+	}
+	maxRepairs := g.MaxRepairs
+	if maxRepairs <= 0 {
+		maxRepairs = 2
+	}
+
+	curPrompt := prompt
+	for attempt := 0; attempt <= maxRepairs; attempt++ {
+		hRes := g.Driver.Run(ctx, harnesses.RunSpec{
+			WorkerName:   "vapula-worker-" + sanitizeName(item.ExternalID),
+			Runtime:      "opencode",
+			Image:        image,
+			WorkspaceDir: repoDir,
+			Prompt:       curPrompt,
+			IdleTimeout:  15 * time.Minute,
+			MaxRuntime:   30 * time.Minute,
+		}, func(ev harnesses.Event) {
+			if g.Store != nil && threadID != "" && strings.TrimSpace(ev.Text) != "" {
+				body, _ := json.Marshal(map[string]any{"kind": ev.Kind, "text": ev.Text, "attempt": attempt})
+				_, _ = g.Store.AddEvent(ctx, store.ThreadEvent{
+					ThreadID: threadID,
+					EventID:  fmt.Sprintf("a%d-%s", attempt, ev.ID),
+					Role:     "worker",
+					BodyJSON: string(body),
+				})
+			}
+		})
+		if hRes.Outcome != harnesses.OutcomeCompleted {
+			state := store.WorkStateFailed
+			if hRes.Outcome == harnesses.OutcomeStartupEnvError {
+				state = store.WorkStateNeedsOwner
+			}
+			return g.finish(ctx, item, ExecutionOutcome{FinalState: state, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail})
+		}
+
+		statusOut, err := runGit(ctx, repoDir, askpass, "status", "--porcelain")
+		if err != nil || strings.TrimSpace(statusOut) == "" {
+			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "worker exited without modifying any files"})
+		}
+
+		verifyCmd, requires := detectVerifyCommand(repoDir)
+		if len(verifyCmd) > 0 {
+			vRes := g.Verifier.Verify(ctx, verify.Candidate{
+				RunID:         sanitizeName(item.ExternalID),
+				Repo:          item.Repo,
+				WorkspaceDir:  repoDir,
+				VerifyCommand: verifyCmd,
+				Requires:      requires,
+			})
+			switch vRes.Outcome {
+			case verify.OutcomePass:
+				// verified!
+			case verify.OutcomeEnvError:
+				return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: vRes.Detail})
+			case verify.OutcomeTimeout:
+				return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "timeout_requeue", ErrorKind: "timeout", ErrorDetail: vRes.Detail})
+			case verify.OutcomeCodeFail:
+				if attempt == maxRepairs {
+					return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "verify_failed", ErrorKind: "code_fail", ErrorDetail: vRes.Detail})
+				}
+				curPrompt = fmt.Sprintf("Verification failed:\n%s\n\nFix the issue and keep changes minimal.", vRes.Detail)
+				continue
+			}
+		}
+
+		if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_add", ErrorKind: "git", ErrorDetail: out})
+		}
+		commitMsg := fmt.Sprintf("%s (%s)", title, item.ExternalID)
+		if out, err := runGit(ctx, repoDir, askpass, "commit", "-m", commitMsg); err != nil {
+			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_commit", ErrorKind: "git", ErrorDetail: out})
+		}
+		if out, err := runGit(ctx, repoDir, askpass, "push", "-u", "origin", branch); err != nil {
+			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "git_push", ErrorKind: "env_error", ErrorDetail: out})
+		}
+
+		pr, err := g.Forge.OpenOrUpdatePR(ctx, owner, repoName, branch, baseBranch, commitMsg, "Automated PR created by Vapula Go core (`vapulad`).")
+		if err != nil {
+			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_open", ErrorKind: "env_error", ErrorDetail: err.Error()})
+		}
+		return g.finish(ctx, item, ExecutionOutcome{
+			FinalState: store.WorkStateDone,
+			Phase:      "pr_opened",
+			PRNumber:   pr.Number,
+			PRURL:      pr.URL,
+		})
+	}
+	return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "exhausted"})
+}
+
+func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, out ExecutionOutcome) ExecutionOutcome {
+	_, _, threadID := parseItemPrompt(item)
+	st := out.FinalState
+	if out.PRNumber > 0 {
+		st = "pr"
+	}
+	g.updateThread(ctx, threadID, st, out.ErrorDetail, out.PRNumber, out.PRURL)
+	fmt.Printf("vapulad work_item=%s repo=%s state=%s phase=%s pr=%d url=%s err=%s\n",
+		item.ID, item.Repo, out.FinalState, out.Phase, out.PRNumber, out.PRURL, out.ErrorDetail)
+	return out
+}
+
+func (g GitPipelineExecutor) updateThread(ctx context.Context, threadID, state, reason string, prNum int, prURL string) {
+	if g.Store != nil && threadID != "" {
+		_ = g.Store.UpdateThreadResult(ctx, threadID, state, reason, prNum, prURL)
+	}
+}
+
+func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
+	var m map[string]any
+	_ = json.Unmarshal([]byte(item.PayloadJSON), &m)
+	threadID, _ = m["thread_id"].(string)
+	instr, _ := m["instruction"].(string)
+	t, _ := m["title"].(string)
+	desc, _ := m["description"].(string)
+	if instr != "" {
+		prompt = instr
+		title = instr
+		if len(title) > 72 {
+			title = title[:72]
+		}
+	} else {
+		title = t
+		prompt = t + "\n\n" + desc
+	}
+	if title == "" {
+		title = "Vapula automated update"
+	}
+	return prompt, title, threadID
+}
+
+func detectVerifyCommand(repoDir string) ([]string, string) {
+	if raw, err := os.ReadFile(filepath.Join(repoDir, ".fleet.json")); err == nil {
+		var fj struct {
+			VerifyCommand string `json:"verify_command"`
+		}
+		if json.Unmarshal(raw, &fj) == nil && strings.TrimSpace(fj.VerifyCommand) != "" {
+			return []string{"sh", "-c", fj.VerifyCommand}, "python"
+		}
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "tests")); err == nil {
+		return []string{"python3", "-m", "pytest", "-q"}, "python"
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "go.mod")); err == nil {
+		return []string{"go", "test", "./..."}, "go"
+	}
+	return nil, ""
+}
+
+func writeAskPass(dir, token string) (string, error) {
+	p := filepath.Join(dir, "askpass.sh")
+	body := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n*Username*) echo \"vapula-bot\" ;;\n*) echo %q ;;\nesac\n", token)
+	if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+func runGit(ctx context.Context, dir, askpass string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+askpass)
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func sanitizeName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}

@@ -90,6 +90,42 @@ func (s *Store) GetThread(ctx context.Context, id string) (*Thread, error) {
 	return &th, nil
 }
 
+// UpdateThreadResult updates a thread's state, reason, and PR metadata.
+func (s *Store) UpdateThreadResult(ctx context.Context, id, state, reason string, prNumber int, prURL string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE vap_threads
+		SET state = ?, reason = ?, pr_number = ?, pr_url = ?, updated_at = ?, version = version + 1
+		WHERE id = ?
+	`, state, reason, prNumber, prURL, now, id)
+	return err
+}
+
+// ListThreadsByContact returns all threads for a contact ordered newest first.
+func (s *Store) ListThreadsByContact(ctx context.Context, contact string) ([]Thread, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, kind, contact, repo, title, instruction, state, reason,
+		       pr_number, pr_url, past_gate, standing_team_id, ticket_bead,
+		       created_at, updated_at, version
+		FROM vap_threads WHERE contact = ? ORDER BY updated_at DESC, created_at DESC
+	`, contact)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Thread{}
+	for rows.Next() {
+		var th Thread
+		if err := rows.Scan(&th.ID, &th.Kind, &th.Contact, &th.Repo, &th.Title, &th.Instruction,
+			&th.State, &th.Reason, &th.PRNumber, &th.PRURL, &th.PastGate,
+			&th.StandingTeamID, &th.TicketBead, &th.CreatedAt, &th.UpdatedAt, &th.Version); err != nil {
+			return nil, err
+		}
+		out = append(out, th)
+	}
+	return out, rows.Err()
+}
+
 // AddEvent appends an event idempotently by (thread_id, event_id) and returns its seq.
 func (s *Store) AddEvent(ctx context.Context, ev ThreadEvent) (int64, error) {
 	if ev.CreatedAt == "" {

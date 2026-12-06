@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -42,19 +44,47 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	forgeToken := ""
+	if cfg.ForgeTokenFile != "" {
+		if raw, err := os.ReadFile(cfg.ForgeTokenFile); err == nil {
+			forgeToken = strings.TrimSpace(string(raw))
+		}
+	}
+	var forge adapters.Forge
+	if cfg.ForgeURL != "" {
+		forge = adapters.NewForgejoClient(cfg.ForgeURL, forgeToken, 30*time.Second)
+	}
+
+	driver := harnesses.ClaudeDriver{
+		Backend: harnesses.DockerCLIBackend{
+			ModelBaseURL: cfg.ModelBaseURL,
+			ModelID:      cfg.ModelID,
+			ModelAPIKey:  cfg.ModelAPIKey,
+		},
+	}
+	var verifyExec runner.Executor = runner.DockerExecutor{}
+	if cfg.WorkerImage != "" {
+		verifyExec = fixedImageExecutor{image: cfg.WorkerImage}
+	}
+
 	sched := &scheduler.Scheduler{
 		OwnerID: "vapulad",
 		Store:   st,
 		Beads:   adapters.CLIBeadsClient{},
-		Executor: scheduler.PipelineExecutor{
-			Driver:   harnesses.ClaudeDriver{Backend: harnesses.DockerCLIBackend{}},
-			Verifier: verify.Verifier{Executor: runner.DockerExecutor{}, Store: st},
+		Executor: scheduler.GitPipelineExecutor{
+			ForgeURL:    cfg.ForgeURL,
+			ForgeToken:  forgeToken,
+			WorkerImage: cfg.WorkerImage,
+			Driver:      driver,
+			Verifier:    verify.Verifier{Executor: verifyExec, Store: st},
+			Forge:       forge,
+			Store:       st,
 		},
 		AgentSlots: map[string]int{"local": 4, "claude": 2, "codex": 2, "antigravity": 2},
 		LeaseTTL:   5 * time.Minute,
 	}
 	go func() {
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -73,10 +103,20 @@ func main() {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
-	fmt.Printf("vapulad listening on %s (ui=%s, db=%s)\n", cfg.ListenAddr, cfg.UIDir, cfg.DBPath)
+	fmt.Printf("vapulad listening on %s (ui=%s, db=%s, forge=%s, model=%s)\n",
+		cfg.ListenAddr, cfg.UIDir, cfg.DBPath, cfg.ForgeURL, cfg.ModelID)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		fmt.Fprintf(os.Stderr, "vapulad serve error: %v\n", err)
 		os.Exit(1)
 	}
 	sched.Wait()
+}
+
+type fixedImageExecutor struct {
+	image string
+}
+
+func (f fixedImageExecutor) Execute(ctx context.Context, spec runner.ExecSpec, stdout, stderr io.Writer) runner.ExecResult {
+	spec.Config.Image = f.image
+	return (runner.DockerExecutor{}).Execute(ctx, spec, stdout, stderr)
 }
