@@ -1,0 +1,155 @@
+package server
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/store"
+)
+
+// Server serves the Vapula HTTP/SSE API and the React Web UI bundle.
+type Server struct {
+	cfg      config.Config
+	store    *store.Store
+	settings *SettingsStore
+	auth     *AuthManager
+	hub      *SSEHub
+	mux      *http.ServeMux
+}
+
+// New constructs a Server wired to cfg and st.
+func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
+	s := &Server{
+		cfg:      cfg,
+		store:    st,
+		settings: NewSettingsStore(filepath.Join(cfg.StateDir, "settings.json")),
+		auth:     NewAuthManager(""),
+		hub:      NewSSEHub(),
+		mux:      http.NewServeMux(),
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	s.registerRoutes()
+	return s
+}
+
+// Option customizes Server construction (e.g. password auth in tests/prod).
+type Option func(*Server)
+
+// WithPassword enables password-based session authentication.
+func WithPassword(password string) Option {
+	return func(s *Server) {
+		s.auth = NewAuthManager(password)
+	}
+}
+
+// Hub exposes the SSE hub so background workers can broadcast thread/event updates.
+func (s *Server) Hub() *SSEHub {
+	return s.hub
+}
+
+// Handler returns the root http.Handler wrapped with request-ID middleware.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := strings.TrimSpace(r.Header.Get(adapters.RequestIDHeader))
+		if reqID == "" {
+			reqID = newRequestID()
+		}
+		w.Header().Set(adapters.RequestIDHeader, reqID)
+		r = r.WithContext(adapters.WithRequestID(r.Context(), reqID))
+		s.mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("POST /login", s.handleLogin)
+
+	s.mux.Handle("GET /api/contacts", s.requireAuth(http.HandlerFunc(s.handleContacts)))
+	s.mux.Handle("GET /api/settings", s.requireAuth(http.HandlerFunc(s.handleGetSettings)))
+	s.mux.Handle("PUT /api/settings", s.requireAuth(http.HandlerFunc(s.handlePutSettings)))
+	s.mux.Handle("DELETE /api/agents/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteAgent)))
+	s.mux.Handle("GET /api/alerts", s.requireAuth(http.HandlerFunc(s.handleGetAlerts)))
+	s.mux.Handle("POST /api/alerts/dismiss", s.requireAuth(http.HandlerFunc(s.handleDismissAlerts)))
+	s.mux.Handle("GET /api/track-record", s.requireAuth(http.HandlerFunc(s.handleTrackRecord)))
+	s.mux.Handle("GET /api/models", s.requireAuth(http.HandlerFunc(s.handleModels)))
+
+	s.mux.Handle("GET /api/threads/{id}/events", s.requireAuth(http.HandlerFunc(s.handleThreadEvents)))
+	s.mux.Handle("GET /api/threads/{id}/stream", s.requireAuth(http.HandlerFunc(s.handleThreadStream)))
+
+	s.registerCoordRoutes()
+	s.registerFeatureRoutes()
+	s.mux.HandleFunc("/", s.handleUI)
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if s.store != nil {
+		if err := s.store.Ping(r.Context()); err != nil {
+			writeError(w, r, http.StatusServiceUnavailable, "store unavailable", "", nil)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"time": time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeError(w, r, http.StatusNotFound, "not found", "", nil)
+		return
+	}
+	uiDir := s.cfg.UIDir
+	if uiDir == "" {
+		writeError(w, r, http.StatusNotFound, "ui not configured", "", nil)
+		return
+	}
+	clean := filepath.Clean("/" + r.URL.Path)
+	target := filepath.Join(uiDir, strings.TrimPrefix(clean, "/"))
+	if st, err := os.Stat(target); err == nil && !st.IsDir() {
+		http.ServeFile(w, r, target)
+		return
+	}
+	index := filepath.Join(uiDir, "index.html")
+	if _, err := os.Stat(index); err == nil {
+		http.ServeFile(w, r, index)
+		return
+	}
+	writeError(w, r, http.StatusNotFound, "ui bundle not found", "", nil)
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func writeError(w http.ResponseWriter, r *http.Request, status int, msg, field string, version *int) {
+	payload := map[string]any{
+		"error":      msg,
+		"request_id": adapters.RequestIDFromContext(r.Context()),
+	}
+	if field != "" {
+		payload["field"] = field
+	}
+	if version != nil {
+		payload["version"] = *version
+	}
+	writeJSON(w, status, payload)
+}
+
+func newRequestID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}

@@ -1,0 +1,42 @@
+# Vapula Go Core Interface Specification
+
+## Compute Runner Routes (`vap-f9m4.3`)
+
+- `GET /healthz` — runner liveness check.
+- `GET /v1/capacity` — runner core count, active run count, and warm slot keys.
+- `POST /v1/runs/{id}` — execute a v2-ticket-authenticated container run with workspace tar archive upload.
+Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), compatible with `controller/vapula-ui/src/api.ts`.
+
+## Core & Settings Routes (`vap-f9m4.7`)
+
+- `GET /healthz` — readiness probe verifying SQLite WAL store connectivity.
+- `POST /login` — operator password authentication issuing an `HttpOnly` session cookie.
+- `GET /api/contacts` — list configured agents formatted as Web UI contacts.
+- `GET /api/settings` — read fleet settings (`version`, `agents`, `fleet`, `team`) and team limits.
+- `PUT /api/settings` — optimistic-versioned update of fleet settings (`409` on stale version).
+- `DELETE /api/agents/{id}` — remove an agent entry from fleet settings (`204`).
+- `GET /api/alerts` — list active operator alerts.
+- `POST /api/alerts/dismiss` — dismiss one or all alerts.
+- `GET /api/track-record` — pull-request merge and unchanged-rate metrics.
+- `GET /api/models` — list available models for a configured provider.
+- `GET /api/threads/{id}/events` — fetch stored thread events after `seq`.
+- `GET /api/threads/{id}/stream` — Server-Sent Events stream of thread state and live events.
+
+## Coordination, Inbox & MCP Routes (`vap-f9m4.12`)
+
+- `GET /api/coordination/agents` — list live connected agent sessions.
+- `POST /api/coordination/sessions` — register or heartbeat a connected agent session.
+- `GET /api/inbox` — list threads waiting on owner and open/answered approval batches.
+- `POST /api/approvals/items/{id}/answer` — record an owner answer or dismissal on an approval item.
+- `POST /mcp` — JSON-RPC 2.0 MCP endpoint (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`).
+
+## Direct Jobs, Teams, Projects, Compute & Maintenance Routes (`vap-f9m4.14`–`.17`)
+
+- `POST /api/contacts/{contact}/threads` — create a direct/goal job thread and enqueue a WorkItem.
+- `GET /api/threads/{id}` — inspect a direct, ticket, or team thread.
+- `POST /api/v1/compute/lease` — select a warm compute-pool host and issue a signed v2 run ticket.
+- `POST /api/threads` — create a multi-agent team job thread and enqueue piece DAG items.
+- `GET /api/standing-teams` — list configured standing teams.
+- `GET /api/projects/repo` — build live ProjectRepo / ProjectView lanes directly from Beads.
+- `GET /api/projects` — list active projects for a repository.
+- `GET /api/maintenance/repos` — list repositories enrolled in decoupled EOL maintenance sweeps.

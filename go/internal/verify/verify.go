@@ -1,0 +1,87 @@
+package verify
+
+import (
+	"bytes"
+	"context"
+	"time"
+
+	"vapula.dev/vapula/internal/runner"
+	"vapula.dev/vapula/internal/store"
+)
+
+const DefaultVerifyTimeoutSeconds = 300
+
+// Candidate describes a completed worker workspace ready for verification.
+type Candidate struct {
+	RunID                  string
+	Repo                   string
+	WorkspaceDir           string
+	VerifyCommand          []string
+	Requires               string
+	ChangedFiles           []string
+	AllowStaticArcFastPath bool
+}
+
+// Result is the structured outcome of verifying a Candidate.
+type Result struct {
+	Outcome        Outcome
+	Detail         string
+	Output         string
+	EnvHash        string
+	LearnedTimeout int
+}
+
+// Verifier runs offline verification against cached runner environments and
+// learns per-repo timeouts in store without charging infra faults to the model.
+type Verifier struct {
+	Executor runner.Executor
+	Store    *store.Store
+}
+
+// Verify executes verification asynchronously under ctx with learned per-repo timeouts.
+func (v Verifier) Verify(ctx context.Context, cand Candidate) Result {
+	envHash := EnvCacheKey(cand.WorkspaceDir)
+	cmd := cand.VerifyCommand
+	if cand.AllowStaticArcFastPath && IsStaticArcOnlyDiff(cand.ChangedFiles) {
+		cmd = []string{"sh", "-c", "arc validate && arc gate"}
+	}
+
+	runCfg, err := runner.LoadRunConfig(cand.WorkspaceDir, cand.Requires)
+	if err != nil {
+		return Result{Outcome: OutcomeEnvError, Detail: err.Error(), EnvHash: envHash}
+	}
+	runCfg.Network = "none"
+
+	timeoutSec := DefaultVerifyTimeoutSeconds
+	if v.Store != nil {
+		if learned, err := v.Store.GetRepoVerifyTimeout(ctx, cand.Repo); err == nil && learned > timeoutSec {
+			timeoutSec = learned
+		}
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	var out bytes.Buffer
+	execRes := v.Executor.Execute(runCtx, runner.ExecSpec{
+		RunID:        cand.RunID,
+		WorkspaceDir: cand.WorkspaceDir,
+		Repo:         cand.Repo,
+		Config:       runCfg,
+		Command:      cmd,
+		ReadOnlyWork: true,
+	}, &out, &out)
+
+	outcome, detail := ClassifyFailure(execRes.ExitCode, execRes.Outcome, out.String(), false)
+	learned := 0
+	if outcome == OutcomeTimeout && v.Store != nil {
+		learned, _ = v.Store.RecordRepoVerifyTimeout(ctx, cand.Repo, timeoutSec, time.Now())
+	}
+	return Result{
+		Outcome:        outcome,
+		Detail:         detail,
+		Output:         out.String(),
+		EnvHash:        envHash,
+		LearnedTimeout: learned,
+	}
+}

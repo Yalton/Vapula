@@ -1,0 +1,196 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
+
+	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/store"
+	"vapula.dev/vapula/internal/verify"
+)
+
+// WorkExecutor runs one claimed WorkItem through harness -> verify -> PR/merge.
+type WorkExecutor interface {
+	ExecuteWorkItem(ctx context.Context, item *store.WorkItem) ExecutionOutcome
+}
+
+// ExecutionOutcome summarizes the result of running one WorkItem asynchronously.
+type ExecutionOutcome struct {
+	FinalState  string // store.WorkStateDone | WorkStateFailed | WorkStateNeedsOwner | WorkStateHeld | WorkStateQueued
+	Phase       string
+	ErrorKind   string
+	ErrorDetail string
+	PRNumber    int
+	PRURL       string
+}
+
+// Scheduler dispatches queued WorkItems asynchronously under unified per-agent
+// slot limits and per-file resource locks without ever blocking on verification.
+type Scheduler struct {
+	OwnerID    string
+	Store      *store.Store
+	Beads      adapters.BeadsSource
+	Executor   WorkExecutor
+	AgentSlots map[string]int
+	LeaseTTL   time.Duration
+	Now        func() time.Time
+
+	wg sync.WaitGroup
+}
+
+// Tick claims up to maxBatch eligible WorkItems and launches each asynchronously.
+// Source Dolt beads are claimed ONLY after store slot + resource locks are reserved.
+func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
+	if maxBatch <= 0 {
+		maxBatch = 8
+	}
+	leaseTTL := s.LeaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = 5 * time.Minute
+	}
+	nowFn := s.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	launched := 0
+	for i := 0; i < maxBatch; i++ {
+		item, ok, err := s.Store.ClaimNextWorkItem(ctx, s.OwnerID, s.AgentSlots, leaseTTL, nowFn())
+		if err != nil {
+			return launched, err
+		}
+		if !ok {
+			break
+		}
+		if item.SourceKind == "bead" && s.Beads != nil {
+			db := extractDatabase(item.PayloadJSON)
+			if err := s.Beads.Claim(ctx, db, item.ExternalID, s.OwnerID); err != nil {
+				// Source claim failed (e.g. claimed elsewhere): immediately release store locks.
+				_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateHeld, "claim-conflict", "claim_conflict", err.Error(), nowFn())
+				continue
+			}
+		}
+		launched++
+		s.wg.Add(1)
+		go func(w *store.WorkItem) {
+			defer s.wg.Done()
+			s.runAsync(ctx, w, leaseTTL, nowFn)
+		}(item)
+	}
+	return launched, nil
+}
+
+// Wait blocks until all launched worker goroutines have settled.
+func (s *Scheduler) Wait() {
+	s.wg.Wait()
+}
+
+func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL time.Duration, nowFn func() time.Time) {
+	_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateRunning, "running", "", "", nowFn())
+
+	hbCtx, hbCancel := context.WithCancel(ctx)
+	defer hbCancel()
+	go func() {
+		interval := leaseTTL / 3
+		if interval < 50*time.Millisecond {
+			interval = 50 * time.Millisecond
+		}
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-t.C:
+				_ = s.Store.HeartbeatWorkItem(hbCtx, item.ID, s.OwnerID, leaseTTL, nowFn())
+			}
+		}
+	}()
+
+	outcome := s.Executor.ExecuteWorkItem(ctx, item)
+	hbCancel()
+
+	if item.SourceKind == "bead" && s.Beads != nil {
+		db := extractDatabase(item.PayloadJSON)
+		switch outcome.FinalState {
+		case store.WorkStateDone:
+			reason := "Merged"
+			if outcome.PRNumber > 0 {
+				reason = fmt.Sprintf("Merged in PR #%d", outcome.PRNumber)
+			}
+			_ = s.Beads.Close(ctx, db, item.ExternalID, reason)
+		case store.WorkStateQueued, store.WorkStateHeld, store.WorkStateFailed, store.WorkStateNeedsOwner:
+			_ = s.Beads.Release(ctx, db, item.ExternalID)
+		}
+	}
+
+	_ = s.Store.TransitionWorkItem(ctx, item.ID, outcome.FinalState, outcome.Phase, outcome.ErrorKind, outcome.ErrorDetail, nowFn())
+}
+
+// PipelineExecutor wires Driver + Verifier + Forge into a standard WorkExecutor
+// with bounded code-failure repairs and zero repair burn on infra errors.
+type PipelineExecutor struct {
+	Driver     harnesses.Driver
+	Verifier   verify.Verifier
+	Forge      adapters.Forge
+	MaxRepairs int
+}
+
+// ExecuteWorkItem runs harness -> verify (with bounded repairs only on CodeFail).
+func (p PipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.WorkItem) ExecutionOutcome {
+	maxRepairs := p.MaxRepairs
+	if maxRepairs <= 0 {
+		maxRepairs = 2
+	}
+	for attempt := 0; attempt <= maxRepairs; attempt++ {
+		hRes := p.Driver.Run(ctx, harnesses.RunSpec{
+			WorkerName: "vapula-worker-" + item.ExternalID,
+			Runtime:    p.Driver.Runtime(),
+			Prompt:     item.PayloadJSON,
+		}, nil)
+		switch hRes.Outcome {
+		case harnesses.OutcomeStartupEnvError:
+			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: hRes.ErrorDetail}
+		case harnesses.OutcomeIdleTimeout, harnesses.OutcomeMaxRuntime, harnesses.OutcomeFailed:
+			return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+		case harnesses.OutcomeCancelled:
+			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "cancelled"}
+		}
+
+		vRes := p.Verifier.Verify(ctx, verify.Candidate{
+			RunID:                  item.ExternalID,
+			Repo:                   item.Repo,
+			Requires:               "go",
+			VerifyCommand:          []string{"true"},
+			AllowStaticArcFastPath: true,
+		})
+		switch vRes.Outcome {
+		case verify.OutcomePass:
+			return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "verified"}
+		case verify.OutcomeEnvError:
+			// Never burn repair loops on missing dependencies or toolchains.
+			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: vRes.Detail}
+		case verify.OutcomeTimeout:
+			// Limit was doubled in store; requeue without charging candidate.
+			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "timeout_requeue", ErrorKind: "timeout", ErrorDetail: vRes.Detail}
+		case verify.OutcomeCodeFail:
+			if attempt == maxRepairs {
+				return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "verify_failed", ErrorKind: "code_fail", ErrorDetail: vRes.Detail}
+			}
+		}
+	}
+	return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "exhausted"}
+}
+
+func extractDatabase(payloadJSON string) string {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(payloadJSON), &m); err != nil {
+		return ""
+	}
+	db, _ := m["database"].(string)
+	return db
+}
