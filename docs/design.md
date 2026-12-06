@@ -153,6 +153,54 @@ direct, bead and team builder prompts tell the worker to read it before
 reproducing or verifying behavior and update it when a feature is added or
 moved. The file is optional; the controller does not create or validate it.
 
+The verifier has no network, so before it runs the fleet installs what the
+candidate's own files declare (vap-4vqk.8, `fleet/verify_env.py`). Nothing is
+asked of the repository. In the same hardened container, with network and no
+credentials, it installs:
+
+- every requirement in `pyproject.toml` (`dependencies`, all
+  `optional-dependencies`, `dependency-groups`) and `requirements*.txt`, with
+  `pip install --target`. The project itself is not installed; the checkout
+  provides it;
+- `npm ci` (or `npm install` without a lockfile) for a root `package.json`,
+  unless the project also declares Python requirements and the command names
+  no Node tool (npm, npx, node, yarn, pnpm, jest, vitest, mocha, playwright);
+- `go mod vendor` when the command runs `go test` and there is no `vendor/`;
+- `dotnet restore` when the command runs `dotnet` and the image has the SDK.
+
+Each repository keeps one environment on the host, under
+`FLEET_VERIFY_ENV_ROOT` (default `~/agent-fleet/verify-env/<owner>--<repo>`):
+`user/` is the verify's `HOME` (pip, npm and NuGet caches), `tmp/` is its
+`/tmp`, `py/` holds the Python packages, and `record.json` records what the
+repository needed. The verifier gets the environment read-only, with `py/`
+first on `PYTHONPATH` and `PATH`, so the image's own packages stay visible and
+no candidate can change what later candidates are verified with. Only after a
+warm-up (below) are `user/` and `tmp/` mounted writable as its `HOME` and
+`/tmp`. The Python install is redone only when the declared requirements or
+the image change; `tmp/` entries untouched for a week are removed. Remote URLs
+lose any `user:token@` before a container with network sees the checkout. A
+verify of the same repository waits for another one's install to finish. A
+step that fails does not stop the verify: it runs with what there is, and the
+failure is reported only if the verify then fails. Such a verify does not go to
+the compute pool, whose verifier has no environment.
+
+When the offline run still fails for an environment reason (a missing module
+or command, or a network error such as `EAI_AGAIN`), the fleet fixes the
+environment and verifies once more, if the scan's deadline leaves room for
+two more verifies. Otherwise the fix is recorded (`pending_fault`) and made by
+the next verify's preparation, and the scan's deadline grants that verify the
+900 seconds of a first preparation. A Python module the declarations left out is installed and
+remembered in `record.json`, so later verifies of that repository have it. A
+missing module that is part of the checkout (at any depth), or that PyPI says
+it does not have, is the candidate's fault and is repaired as usual. An install
+or warm-up that could not reach the network blames nobody. For anything else the command
+runs once with network against the same `user/` and `tmp/`, so a test script
+that downloads its own tools leaves them where the offline run finds them. The
+verifier itself never gets network: a suite that still needs the network after
+the warm-up fails as the candidate's. An environment failure that remains
+(including a failed install) is handled like a timeout below: the next scan
+tries again, and after three the bead is marked stuck for the owner.
+
 It is stopped after `FLEET_VERIFY_TIMEOUT` seconds (default 300). A project
 whose suite is slower than that sets its own limit, a whole number of seconds
 from 60 to 3600. Any other value is ignored with a warning, and the fleet
@@ -167,9 +215,14 @@ default applies:
 
 A verify that runs out of time is not counted as a failed attempt: a loaded
 host slows a correct candidate as often as the candidate hangs. The claim is
-kept and the next scan verifies again, like a Docker or registry failure. After
-three timeouts in a row the bead is marked stuck for the owner, with a note to
-raise `verify_timeout_seconds`, instead of moving to another tier.
+kept and the next scan verifies again, like a Docker or registry failure. The
+fleet also learns each repository's verify time (vap-vel1): a timeout doubles
+that repository's limit, up to 3600 seconds, in its verify environment's
+`record.json` (`verify_timeout_seconds`), and every later verify of the
+repository, and the scan's deadline arithmetic, use the larger of that and the
+configured limit. A timeout that raised the limit is not counted at all. Once
+the limit is at 3600 seconds, three timeouts in a row mark the bead stuck for
+the owner instead of moving it to another tier.
 
 A verify that fails is read for the tests that failed (vap-p82y,
 `fleet/flaky.py`). The test run must be the command's last step: Go's `go
@@ -187,7 +240,8 @@ fate run first.
 The scanner runs this verify inline, inside a scan that is otherwise stopped
 after `FLEET_SCAN_DEADLINE` seconds (default 600). Before each verify it checks
 whether the time left in the scan covers both command limits (the project's, or
-the fleet default) plus a 300-second margin. The margin covers the work around
+the fleet default) plus a 300-second margin, and 900 seconds more for a repository whose
+environment has never been prepared. The margin covers the work around
 the checks that their limits do not: copying snapshots, creating and removing
 containers, and the commit, push and PR afterwards. A verify that fits runs
 as it is. One that does not fit moves the scan deadline out to its limit plus
@@ -198,8 +252,9 @@ other bead whose verify does not fit in the same scan is skipped untouched, in
 its current phase, and the next scan finalizes it. A scan that extends its
 deadline holds the scanner lock for that whole time, up to 140 minutes, and no
 other scan runs until it finishes. This is accepted. Such a scan lasts at most
-600 + 2 × 3600 + 2 × 300 = 8400 seconds. The watchdog's scan-stale limit is 10200
-seconds, which is that worst case plus two 900-second scan intervals. The
+600 + 2 × 3600 + 2 × 300 + 900 = 9300 seconds. The watchdog's scan-stale limit
+is 10200 seconds, which is the 8400-second worst case of a prepared repository
+plus two 900-second scan intervals, and still covers a first preparation. The
 watchdog reads the same `FLEET_SCAN_DEADLINE`, so a different deadline must be
 set on both units. When an extended deadline expires, the scan's timeout error
 states the limit it exceeded.

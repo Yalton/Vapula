@@ -702,6 +702,21 @@ cannot be saved is reported as `transcript not saved (...)` and the stop goes
 ahead. Workers Vapula runs for jobs are not covered; their conversations are
 in Vapula's own store.
 
+### A repository's verify environment
+
+The verifier installs each repository's declared dependencies itself and
+keeps them in `~/agent-fleet/verify-env/<owner>--<repo>/` on devBox (see
+[design.md](design.md), vap-4vqk.8). `record.json` there lists what it
+installed (`python`, `python_extra` for modules it had to add after a failure,
+`steps`, `warmups`). A bead stuck with "verification kept failing on its
+environment" names what was missing. To start a repository's environment over,
+remove its directory; the next verify rebuilds it. Files in it belong to uid
+10001, so remove it through Docker:
+
+```bash
+docker run --rm -v ~/agent-fleet/verify-env:/e alpine rm -rf /e/<owner>--<repo>
+```
+
 ### Resuming a stuck bead
 
 A stuck bead stays `in_progress` with its candidate kept. Removing

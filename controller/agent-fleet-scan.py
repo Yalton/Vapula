@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, sibling_order, subscription, sync, tamper, usage, view_registry, worker_limits, worker_transcript
+from fleet import bead_work, beads, broker_client, evidence, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, pull_outcomes, recovery, review_mining, server_beads, sibling_order, subscription, sync, tamper, usage, verify_env, view_registry, worker_limits, worker_transcript
 from fleet import settings as fleet_settings
 from fleet import bug_outcome
 from fleet import journey_walk
@@ -260,15 +260,16 @@ def _effective_verify_timeout(timeout_seconds):
     return recovery.VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else int(timeout_seconds)
 
 
-def _verify_budget(timeout_seconds, e2e_command=None, e2e_timeout_seconds=None):
-    return (_effective_verify_timeout(timeout_seconds)
+def _verify_budget(timeout_seconds, e2e_command=None, e2e_timeout_seconds=None, repo=None):
+    return (max(_effective_verify_timeout(timeout_seconds), verify_env.learned_timeout(repo=repo))
+            + verify_env.prepare_allowance(repo)
             + (_effective_verify_timeout(e2e_timeout_seconds) if e2e_command else 0))
 
 
-def _verify_fits(timeout_seconds, e2e_command=None, e2e_timeout_seconds=None):
+def _verify_fits(timeout_seconds, e2e_command=None, e2e_timeout_seconds=None, repo=None):
     """Whether the armed alarm leaves room for this verify and what follows it."""
     remaining = _deadline["fires"] - time.monotonic()
-    return remaining >= (_verify_budget(timeout_seconds, e2e_command, e2e_timeout_seconds)
+    return remaining >= (_verify_budget(timeout_seconds, e2e_command, e2e_timeout_seconds, repo)
                          + VERIFY_DEADLINE_MARGIN_SECONDS)
 
 
@@ -284,7 +285,7 @@ def verify_deferred(bead, token):
     try:
         settings = project_settings(bead["metadata"]["repo"], token)
         fits = _verify_fits(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
-                            settings.get("e2e_timeout_seconds"))
+                            settings.get("e2e_timeout_seconds"), bead["metadata"]["repo"])
     except Exception:  # noqa: BLE001 - deferring is always safe
         pass
     if not fits:
@@ -301,16 +302,16 @@ def flaky_rerun_seconds():
     return _deadline["fires"] - time.monotonic() - VERIFY_DEADLINE_MARGIN_SECONDS
 
 
-def extend_deadline_for_verify(timeout_seconds, e2e_command=None, e2e_timeout_seconds=None):
+def extend_deadline_for_verify(timeout_seconds, e2e_command=None, e2e_timeout_seconds=None, repo=None):
     """Make room for a verify and its publish, at most once per scan.
 
     A second extension is refused here as well as deferred earlier: time has
     passed since verify_deferred looked, and the bound above depends on it.
     """
-    if (_deadline["at"] is None or _verify_fits(timeout_seconds, e2e_command, e2e_timeout_seconds)
+    if (_deadline["at"] is None or _verify_fits(timeout_seconds, e2e_command, e2e_timeout_seconds, repo)
             or _deadline["extended"]):
         return
-    effective = _verify_budget(timeout_seconds, e2e_command, e2e_timeout_seconds)
+    effective = _verify_budget(timeout_seconds, e2e_command, e2e_timeout_seconds, repo)
     seconds = effective + VERIFY_DEADLINE_MARGIN_SECONDS
     _deadline["extended"] = True
     _deadline["limit"] = (f"the {seconds}s it was extended to for a {effective}s "
@@ -2564,14 +2565,11 @@ def verify_candidate(bead, candidate, settings, token, *, retry_timeout=False):
     *retry_timeout*, a verify that runs out of time is handled the same way
     (vap-jxf7): a loaded host slows a correct candidate's suite, so a timeout
     is retried rather than counted as the candidate's failure, and repeated
-    timeouts go to the owner instead of down the tier ladder. Only a caller
-    that re-enters the verify from its own phase on the next scan passes it.
-
-    Its pull, prefetch and probe come on top of the verify timeout the scan's
-    deadline extension allows, so a Python verify is counted as failed before
-    it starts: one the scan's alarm cuts short (ScanTimeout is not an
-    Exception) still counts, and reaching the cap marks the bead stuck instead
-    of repeating it every scan ahead of dispatch.
+    timeouts go to the owner instead of down the tier ladder. A verify that
+    failed for an environment reason (fleet/verify_env.py could not supply a
+    package, command or download) is counted the same way, never repaired
+    (vap-4vqk.8). A timeout that raised the repository's limit is not counted
+    (vap-vel1). Only a caller that re-enters the verify on the next scan passes it.
     """
     metadata = bead.get("metadata") or {}
     failures = int(metadata.get("verify_infra_failures") or 0)
@@ -2595,12 +2593,14 @@ def verify_candidate(bead, candidate, settings, token, *, retry_timeout=False):
         return count_infra_failure(bead, token, exc,
                                    "Python verify could not reach PyPI/registry",
                                    recorded=counted)
-    if retry_timeout and verification.timed_out:
-        last = verification.detail.rsplit("\n", 1)[-1]
-        return count_infra_failure(
-            bead, token, isolation.InfrastructureError(
-                f"{last}; a slower suite sets verify_timeout_seconds (up to 3600) in .fleet.json"),
-            "verification kept timing out", recorded=counted)
+    if retry_timeout and verification.raised_timeout:  # not counted: the next verify gets more time (vap-vel1)
+        raise isolation.InfrastructureError(f"verify timed out; limit now {verification.raised_timeout}s")
+    if retry_timeout and (verification.timed_out or verification.environment_fault):
+        last, fault = verification.detail.rsplit("\n", 1)[-1], verification.environment_fault
+        return count_infra_failure(bead, token, isolation.InfrastructureError(
+            f"verify environment: {fault}" if fault else f"{last}; the longest verify limit is 3600s"),
+            "verification kept failing on its environment" if fault else "verification kept timing out",
+            recorded=counted)
     if counted or failures:
         beads.set_metadata(bead["id"], verify_infra_failures=0)
     if verification.flaky:
@@ -2691,7 +2691,7 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
     try:
         settings = project_settings(repo, token)
         extend_deadline_for_verify(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
-                                   settings.get("e2e_timeout_seconds"))
+                                   settings.get("e2e_timeout_seconds"), repo)
         if not recovery.is_ancestor(repo_url(repo), old, head, token=token):
             print(f"  {repo}!{pull['number']}: refreshed head lost verified candidate")
             return False
@@ -8586,7 +8586,7 @@ def _finalize_terminal_candidate(bead, token):
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
         settings = project_settings(metadata["repo"], token)
         extend_deadline_for_verify(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
-                                   settings.get("e2e_timeout_seconds"))
+                                   settings.get("e2e_timeout_seconds"), metadata["repo"])
         verification = verify_candidate(bead, candidate, settings, token, retry_timeout=True)
         if verification is None:
             return True
@@ -8956,7 +8956,7 @@ def _finalize_conflict_candidate(bead, token):
                 return True
             settings = project_settings(repo, token)
             extend_deadline_for_verify(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
-                                       settings.get("e2e_timeout_seconds"))
+                                       settings.get("e2e_timeout_seconds"), repo)
             verification = verify_candidate(bead, candidate, settings, token)
             if verification is None:
                 return True
@@ -9414,7 +9414,7 @@ def advance_publication_review(bead, token, *, max_spawn=0, used=None):
             return 0
         settings = project_settings(metadata["repo"], token)
         extend_deadline_for_verify(settings.get("verify_timeout_seconds"), settings.get("e2e_command"),
-                                   settings.get("e2e_timeout_seconds"))
+                                   settings.get("e2e_timeout_seconds"), metadata["repo"])
         verification = verify_candidate(bead, candidate, settings, token)
         if verification is None or not verification.passed:
             mark_repair_stuck(bead, token, "review repair failed verification: " +
