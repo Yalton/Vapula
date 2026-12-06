@@ -20,49 +20,7 @@ func (s *Server) registerFeatureRoutes() {
 	teamEng := teams.Engine{Store: s.store, Now: time.Now}
 	projSvc := projects.Service{Beads: adapters.CLIBeadsClient{}}
 
-	s.mux.Handle("GET /api/contacts/{contact}/threads", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		threads, err := s.store.ListThreadsByContact(r.Context(), r.PathValue("contact"))
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
-			return
-		}
-		out := make([]map[string]any, 0, len(threads))
-		for _, th := range threads {
-			out = append(out, s.threadToUI(th))
-		}
-		writeJSON(w, http.StatusOK, out)
-	})))
-
-	s.mux.Handle("POST /api/contacts/{contact}/threads", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Repo        string `json:"repo"`
-			Instruction string `json:"instruction"`
-			PastGate    string `json:"past_usage_gate"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
-			return
-		}
-		th, err := directSvc.SubmitDirect(r.Context(), r.PathValue("contact"), body.Repo, body.Instruction, body.PastGate)
-		if err != nil {
-			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
-			return
-		}
-		writeJSON(w, http.StatusOK, s.threadToUI(th))
-	})))
-
-	s.mux.Handle("GET /api/threads/{id}", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		th, err := s.store.GetThread(r.Context(), r.PathValue("id"))
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
-			return
-		}
-		if th == nil {
-			writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
-			return
-		}
-		writeJSON(w, http.StatusOK, s.threadToUI(*th))
-	})))
+	s.registerThreadRoutes(directSvc)
 
 	s.mux.Handle("POST /api/v1/compute/lease", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -131,6 +89,87 @@ func (s *Server) registerFeatureRoutes() {
 
 	s.mux.Handle("GET /api/maintenance/repos", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"repos": map[string]any{}, "gitea_url": s.cfg.ForgeURL})
+	})))
+}
+
+func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
+	s.mux.Handle("GET /api/contacts/{contact}/threads", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		threads, err := s.store.ListThreadsByContact(r.Context(), r.PathValue("contact"))
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		out := make([]map[string]any, 0, len(threads))
+		for _, th := range threads {
+			out = append(out, s.threadToUI(th))
+		}
+		writeJSON(w, http.StatusOK, out)
+	})))
+
+	s.mux.Handle("POST /api/contacts/{contact}/threads", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Repo        string `json:"repo"`
+			Instruction string `json:"instruction"`
+			PastGate    string `json:"past_usage_gate"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
+			return
+		}
+		th, err := directSvc.SubmitDirect(r.Context(), r.PathValue("contact"), body.Repo, body.Instruction, body.PastGate)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.threadToUI(th))
+	})))
+
+	s.mux.Handle("GET /api/threads/{id}", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		th, err := s.store.GetThread(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		if th == nil {
+			writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.threadToUI(*th))
+	})))
+
+	s.mux.Handle("DELETE /api/threads/{id}", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := s.store.DeleteThread(r.Context(), r.PathValue("id")); err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})))
+
+	s.mux.Handle("POST /api/threads/{id}/stop", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if err := s.store.UpdateThreadResult(r.Context(), id, "stopped", "stopped by operator", 0, ""); err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		th, err := s.store.GetThread(r.Context(), id)
+		if err != nil || th == nil {
+			writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.threadToUI(*th))
+	})))
+
+	s.mux.Handle("GET /api/threads", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		threads, err := s.store.ListThreadsByKind(r.Context(), r.URL.Query().Get("kind"))
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		out := make([]map[string]any, 0, len(threads))
+		for _, th := range threads {
+			out = append(out, s.threadToUI(th))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"threads": out})
 	})))
 }
 

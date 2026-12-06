@@ -39,7 +39,10 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 
 - `GET /api/contacts/{contact}/threads` — list direct and ticket threads for a contact.
 - `POST /api/contacts/{contact}/threads` — create a direct/goal job thread and enqueue a WorkItem.
+- `GET /api/threads` — list threads optionally filtered by `kind`.
 - `GET /api/threads/{id}` — inspect a direct, ticket, or team thread.
+- `DELETE /api/threads/{id}` — delete a finished thread and its stored events.
+- `POST /api/threads/{id}/stop` — stop a thread and mark it stopped.
 - `POST /api/v1/compute/lease` — select a warm compute-pool host and issue a signed v2 run ticket.
 - `POST /api/threads` — create a multi-agent team job thread and enqueue piece DAG items.
 - `GET /api/standing-teams` — list configured standing teams.

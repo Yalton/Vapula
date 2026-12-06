@@ -126,6 +126,44 @@ func (s *Store) ListThreadsByContact(ctx context.Context, contact string) ([]Thr
 	return out, rows.Err()
 }
 
+// ListThreadsByKind returns all threads matching kind ordered newest first.
+func (s *Store) ListThreadsByKind(ctx context.Context, kind string) ([]Thread, error) {
+	q := `
+		SELECT id, kind, contact, repo, title, instruction, state, reason,
+		       pr_number, pr_url, past_gate, standing_team_id, ticket_bead,
+		       created_at, updated_at, version
+		FROM vap_threads`
+	var args []any
+	if kind != "" {
+		q += ` WHERE kind = ?`
+		args = append(args, kind)
+	}
+	q += ` ORDER BY updated_at DESC, created_at DESC`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Thread{}
+	for rows.Next() {
+		var th Thread
+		if err := rows.Scan(&th.ID, &th.Kind, &th.Contact, &th.Repo, &th.Title, &th.Instruction,
+			&th.State, &th.Reason, &th.PRNumber, &th.PRURL, &th.PastGate,
+			&th.StandingTeamID, &th.TicketBead, &th.CreatedAt, &th.UpdatedAt, &th.Version); err != nil {
+			return nil, err
+		}
+		out = append(out, th)
+	}
+	return out, rows.Err()
+}
+
+// DeleteThread removes a thread and its stored events.
+func (s *Store) DeleteThread(ctx context.Context, id string) error {
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_events WHERE thread_id = ?`, id)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM vap_threads WHERE id = ?`, id)
+	return err
+}
+
 // AddEvent appends an event idempotently by (thread_id, event_id) and returns its seq.
 func (s *Store) AddEvent(ctx context.Context, ev ThreadEvent) (int64, error) {
 	if ev.CreatedAt == "" {
