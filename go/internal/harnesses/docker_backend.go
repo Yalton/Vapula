@@ -107,8 +107,14 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 	if bin == "" {
 		bin = "docker"
 	}
-	cmd := exec.CommandContext(ctx, bin, BuildHarnessDockerArgs(spec)...)
+	cmd := exec.CommandContext(ctx, bin, BuildWorkerDockerArgs(spec, false)...)
 	cmd.Env = os.Environ()
+	if (spec.Runtime == "claude-code" || spec.Runtime == "claude") && spec.BrokerURL != "" && spec.BrokerToken != "" {
+		cmd.Env = append(cmd.Env,
+			"ANTHROPIC_BASE_URL="+spec.BrokerURL,
+			"ANTHROPIC_AUTH_TOKEN="+spec.BrokerToken,
+		)
+	}
 	if (spec.Runtime == "opencode" || spec.Runtime == "") && b.ModelBaseURL != "" {
 		modelID := spec.Model
 		if modelID == "" {

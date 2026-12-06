@@ -56,13 +56,17 @@ func ResolveRuntime(eng AgentEngine, defaultLocalModel string, hasBroker bool) (
 func BuildRuntimeCommand(runtime, model, prompt string) []string {
 	switch runtime {
 	case "claude-code", "claude":
-		args := []string{"claude", "--output-format", "stream-json", "--verbose", "-p", prompt}
+		args := []string{"claude", "--permission-mode", "bypassPermissions", "--output-format", "stream-json", "--verbose", "-p", prompt}
 		if model != "" {
 			args = append(args, "--model", model)
 		}
 		return args
 	case "antigravity":
-		return []string{"agy", "--print-timeout", "0s", "-p", prompt}
+		args := []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "0s", "-p", prompt}
+		if strings.HasPrefix(model, "Gemini ") || strings.HasPrefix(model, "Claude ") {
+			args = append(args, "--model", model)
+		}
+		return args
 	default:
 		// OpenCode speaks native ACP over stdio.
 		return []string{"opencode", "acp"}
@@ -81,6 +85,7 @@ func BuildWorkerDockerArgs(spec RunSpec, interactive bool) []string {
 	}
 	args = append(args,
 		"--name", spec.WorkerName,
+		"--add-host=host.docker.internal:host-gateway",
 		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
@@ -100,8 +105,16 @@ func BuildWorkerDockerArgs(spec RunSpec, interactive bool) []string {
 	if spec.Runtime == "opencode" || spec.Runtime == "" {
 		args = append(args, "-e", "OPENCODE_CONFIG_CONTENT")
 	}
+	if spec.Runtime == "claude-code" || spec.Runtime == "claude" {
+		args = append(args, "-e", "ANTHROPIC_BASE_URL", "-e", "ANTHROPIC_AUTH_TOKEN")
+	}
+	if spec.Runtime == "antigravity" {
+		if authSrc := spec.Env["VAPULA_AGY_AUTH_DIR"]; authSrc != "" {
+			args = append(args, "--mount", fmt.Sprintf("type=bind,src=%s,dst=/tmp/.gemini", authSrc))
+		}
+	}
 	for k, v := range spec.Env {
-		if k != "" && !strings.Contains(k, "=") {
+		if k != "" && k != "VAPULA_AGY_AUTH_DIR" && !strings.Contains(k, "=") {
 			args = append(args, "--env", k+"="+v)
 		}
 	}
