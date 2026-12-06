@@ -87,6 +87,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/threads/{id}/stream", s.requireAuth(http.HandlerFunc(s.handleThreadStream)))
 
 	s.registerCoordRoutes()
+	s.registerFeatureRoutes()
 	s.mux.HandleFunc("/", s.handleUI)
 }
 

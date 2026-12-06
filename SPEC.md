@@ -29,3 +29,14 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/inbox` — list threads waiting on owner and open/answered approval batches.
 - `POST /api/approvals/items/{id}/answer` — record an owner answer or dismissal on an approval item.
 - `POST /mcp` — JSON-RPC 2.0 MCP endpoint (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`).
+
+## Direct Jobs, Teams, Projects, Compute & Maintenance Routes (`vap-f9m4.14`–`.17`)
+
+- `POST /api/contacts/{contact}/threads` — create a direct/goal job thread and enqueue a WorkItem.
+- `GET /api/threads/{id}` — inspect a direct, ticket, or team thread.
+- `POST /api/v1/compute/lease` — select a warm compute-pool host and issue a signed v2 run ticket.
+- `POST /api/threads` — create a multi-agent team job thread and enqueue piece DAG items.
+- `GET /api/standing-teams` — list configured standing teams.
+- `GET /api/projects/repo` — build live ProjectRepo / ProjectView lanes directly from Beads.
+- `GET /api/projects` — list active projects for a repository.
+- `GET /api/maintenance/repos` — list repositories enrolled in decoupled EOL maintenance sweeps.
