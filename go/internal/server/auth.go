@@ -2,32 +2,73 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"sync"
+
+	"golang.org/x/crypto/scrypt"
 )
 
 const sessionCookieName = "vapula_session"
 
 // AuthManager handles optional operator password sessions and API bearer tokens.
 type AuthManager struct {
-	password string
+	password       string
+	passwordScrypt string
 
-	mu       sync.RWMutex
-	sessions map[string]bool
-	tokens   map[string]string // token -> client name
+	mu          sync.RWMutex
+	sessions    map[string]bool
+	tokens      map[string]string // raw token -> client name
+	tokenHashes map[string]string // sha256 hex -> client name
 }
 
 // NewAuthManager creates an AuthManager. An empty password allows LAN-only access.
 func NewAuthManager(password string) *AuthManager {
 	return &AuthManager{
-		password: password,
-		sessions: make(map[string]bool),
-		tokens:   make(map[string]string),
+		password:    password,
+		sessions:    make(map[string]bool),
+		tokens:      make(map[string]string),
+		tokenHashes: make(map[string]string),
 	}
+}
+
+// SetPasswordScrypt enables scrypt password verification ("<salt_hex>:<digest_hex>").
+func (a *AuthManager) SetPasswordScrypt(stored string) {
+	a.mu.Lock()
+	a.passwordScrypt = strings.TrimSpace(stored)
+	a.mu.Unlock()
+}
+
+// AddBearerHash registers a SHA-256 hex hashed API client bearer token.
+func (a *AuthManager) AddBearerHash(sha256Hex, client string) {
+	if sha256Hex == "" {
+		return
+	}
+	a.mu.Lock()
+	a.tokenHashes[strings.ToLower(strings.TrimSpace(sha256Hex))] = client
+	a.mu.Unlock()
+}
+
+// CheckScryptPassword verifies password against Python hashlib.scrypt (n=16384, r=8, p=1, dklen=32).
+func CheckScryptPassword(stored, password string) bool {
+	saltHex, digestHex, ok := strings.Cut(stored, ":")
+	if !ok || saltHex == "" || digestHex == "" {
+		return false
+	}
+	salt, err1 := hex.DecodeString(saltHex)
+	expected, err2 := hex.DecodeString(digestHex)
+	if err1 != nil || err2 != nil || len(expected) == 0 {
+		return false
+	}
+	got, err := scrypt.Key([]byte(password), salt, 16384, 8, 1, len(expected))
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(got, expected) == 1
 }
 
 // AddBearerToken registers an API client bearer token.
@@ -45,7 +86,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 		return
 	}
-	if s.auth.password != "" && subtle.ConstantTimeCompare([]byte(body.Password), []byte(s.auth.password)) != 1 {
+	if s.auth.passwordScrypt != "" {
+		if !CheckScryptPassword(s.auth.passwordScrypt, body.Password) {
+			writeError(w, r, http.StatusUnauthorized, "invalid password", "password", nil)
+			return
+		}
+	} else if s.auth.password != "" && subtle.ConstantTimeCompare([]byte(body.Password), []byte(s.auth.password)) != 1 {
 		writeError(w, r, http.StatusUnauthorized, "invalid password", "password", nil)
 		return
 	}
@@ -69,7 +115,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.auth.password == "" {
+		if s.auth.password == "" && s.auth.passwordScrypt == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -84,10 +130,13 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 		}
 		if hdr := strings.TrimSpace(r.Header.Get("Authorization")); len(hdr) > 7 && strings.EqualFold(hdr[:7], "Bearer ") {
 			tok := strings.TrimSpace(hdr[7:])
+			sum := sha256.Sum256([]byte(tok))
+			hashHex := hex.EncodeToString(sum[:])
 			s.auth.mu.RLock()
-			_, ok := s.auth.tokens[tok]
+			_, okRaw := s.auth.tokens[tok]
+			_, okHash := s.auth.tokenHashes[hashHex]
 			s.auth.mu.RUnlock()
-			if ok {
+			if okRaw || okHash {
 				next.ServeHTTP(w, r)
 				return
 			}

@@ -47,7 +47,7 @@ func main() {
 	}
 
 	sessions := harnesses.NewSessionRegistry()
-	srv := server.New(cfg, st, server.WithSessions(sessions), server.WithForge(forge))
+	srv := server.New(cfg, st, server.WithSessions(sessions), server.WithForge(forge), server.WithForgeToken(forgeToken))
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
