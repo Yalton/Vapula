@@ -190,6 +190,13 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 	if pastGate == "" {
 		pastGate = "inherit"
 	}
+	uiState := th.State
+	switch uiState {
+	case "pr":
+		uiState = "done"
+	case "needs_owner":
+		uiState = "needs-you"
+	}
 	deletable := th.State != "running" && th.State != "queued"
 	return map[string]any{
 		"id":              th.ID,
@@ -199,7 +206,7 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"title":           th.Title,
 		"issue":           nil,
 		"instruction":     th.Instruction,
-		"state":           th.State,
+		"state":           uiState,
 		"reason":          th.Reason,
 		"pr_number":       prNum,
 		"pr_url":          prURL,
