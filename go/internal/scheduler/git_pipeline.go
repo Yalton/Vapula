@@ -86,6 +86,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 
 	curPrompt := prompt
 	for attempt := 0; attempt <= maxRepairs; attempt++ {
+		g.recordPromptEvent(ctx, threadID, attempt, curPrompt)
 		hRes := g.Driver.Run(ctx, harnesses.RunSpec{
 			WorkerName:   "vapula-worker-" + sanitizeName(item.ExternalID),
 			Runtime:      "opencode",
@@ -95,15 +96,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			IdleTimeout:  15 * time.Minute,
 			MaxRuntime:   30 * time.Minute,
 		}, func(ev harnesses.Event) {
-			if g.Store != nil && threadID != "" && strings.TrimSpace(ev.Text) != "" {
-				body, _ := json.Marshal(map[string]any{"id": ev.ID, "kind": "log", "text": ev.Text, "attempt": attempt})
-				_, _ = g.Store.AddEvent(ctx, store.ThreadEvent{
-					ThreadID: threadID,
-					EventID:  fmt.Sprintf("a%d-%s", attempt, ev.ID),
-					Role:     "",
-					BodyJSON: string(body),
-				})
-			}
+			g.recordWorkerEvent(ctx, threadID, attempt, ev)
 		})
 		if hRes.Outcome != harnesses.OutcomeCompleted {
 			state := store.WorkStateFailed
@@ -186,6 +179,43 @@ func (g GitPipelineExecutor) updateThread(ctx context.Context, threadID, state, 
 	}
 }
 
+func (g GitPipelineExecutor) recordPromptEvent(ctx context.Context, threadID string, attempt int, prompt string) {
+	if g.Store == nil || threadID == "" {
+		return
+	}
+	id := fmt.Sprintf("prompt-a%d", attempt)
+	body, _ := json.Marshal(map[string]any{
+		"id":        id,
+		"type":      "fleet.prompt",
+		"text":      prompt,
+		"timestamp": time.Now().UTC().UnixMilli(),
+	})
+	_, _ = g.Store.AddEvent(ctx, store.ThreadEvent{
+		ThreadID: threadID,
+		EventID:  id,
+		Role:     "",
+		BodyJSON: string(body),
+	})
+}
+
+func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID string, attempt int, ev harnesses.Event) {
+	if g.Store == nil || threadID == "" || strings.TrimSpace(ev.Text) == "" {
+		return
+	}
+	evID := fmt.Sprintf("a%d-%s", attempt, ev.ID)
+	payload, ok := TranslateOpenCodeLine(ev.Text, evID, ev.Timestamp)
+	if !ok {
+		return
+	}
+	body, _ := json.Marshal(payload)
+	_, _ = g.Store.AddEvent(ctx, store.ThreadEvent{
+		ThreadID: threadID,
+		EventID:  evID,
+		Role:     "",
+		BodyJSON: string(body),
+	})
+}
+
 func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
 	var m map[string]any
 	_ = json.Unmarshal([]byte(item.PayloadJSON), &m)
@@ -254,4 +284,107 @@ func sanitizeName(s string) string {
 		}
 	}
 	return strings.Trim(b.String(), "-")
+}
+
+// TranslateOpenCodeLine converts one line of `opencode run --format json` NDJSON
+// output into a ThreadView-compatible event (tool_call for collapsible Agent activity
+// blocks, MessageEvent for assistant prose, error for errors). Returns ok=false for
+// step boundary markers that should not be persisted.
+func TranslateOpenCodeLine(line, fallbackID string, ts time.Time) (map[string]any, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return nil, false
+	}
+	tsMs := ts.UTC().UnixMilli()
+	if ts.IsZero() {
+		tsMs = time.Now().UTC().UnixMilli()
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return map[string]any{
+			"id":        fallbackID,
+			"type":      "tool_call",
+			"tool":      "worker",
+			"status":    "completed",
+			"output":    trimmed,
+			"timestamp": tsMs,
+		}, true
+	}
+	var raw struct {
+		Type      string `json:"type"`
+		Timestamp int64  `json:"timestamp"`
+		Error     any    `json:"error"`
+		Part      struct {
+			ID        string `json:"id"`
+			MessageID string `json:"messageID"`
+			Tool      string `json:"tool"`
+			CallID    string `json:"callID"`
+			Text      string `json:"text"`
+			State     struct {
+				Status string         `json:"status"`
+				Input  map[string]any `json:"input"`
+				Output string         `json:"output"`
+				Title  string         `json:"title"`
+			} `json:"state"`
+		} `json:"part"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
+		return map[string]any{
+			"id":        fallbackID,
+			"type":      "tool_call",
+			"tool":      "worker",
+			"status":    "completed",
+			"output":    trimmed,
+			"timestamp": tsMs,
+		}, true
+	}
+	if raw.Timestamp > 0 {
+		tsMs = raw.Timestamp
+	}
+	id := raw.Part.ID
+	if id == "" {
+		id = fallbackID
+	}
+	switch raw.Type {
+	case "step_start", "step_finish":
+		return nil, false
+	case "tool_use":
+		status := raw.Part.State.Status
+		if status == "" {
+			status = "completed"
+		}
+		return map[string]any{
+			"id":        id,
+			"type":      "tool_call",
+			"tool":      raw.Part.Tool,
+			"callId":    raw.Part.CallID,
+			"messageId": raw.Part.MessageID,
+			"status":    status,
+			"args":      raw.Part.State.Input,
+			"output":    raw.Part.State.Output,
+			"title":     raw.Part.State.Title,
+			"timestamp": tsMs,
+		}, true
+	case "text":
+		if strings.TrimSpace(raw.Part.Text) == "" {
+			return nil, false
+		}
+		return map[string]any{
+			"id":   id,
+			"kind": "MessageEvent",
+			"llm_message": map[string]any{
+				"role":    "assistant",
+				"content": []map[string]string{{"type": "text", "text": raw.Part.Text}},
+			},
+			"timestamp": tsMs,
+		}, true
+	case "error":
+		return map[string]any{
+			"id":        id,
+			"type":      "error",
+			"error":     raw.Error,
+			"timestamp": tsMs,
+		}, true
+	default:
+		return nil, false
+	}
 }

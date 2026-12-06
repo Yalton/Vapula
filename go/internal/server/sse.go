@@ -70,11 +70,11 @@ func normalizeEventBody(eventID string, raw string) map[string]any {
 	}
 	if kind, _ := body["kind"].(string); kind == "log" {
 		if txt, _ := body["text"].(string); txt != "" {
-			body["kind"] = "MessageEvent"
-			body["llm_message"] = map[string]any{
-				"role":    "assistant",
-				"content": []map[string]string{{"type": "text", "text": txt}},
-			}
+			delete(body, "kind")
+			body["type"] = "tool_call"
+			body["tool"] = "worker"
+			body["status"] = "completed"
+			body["output"] = txt
 		}
 	}
 	return body

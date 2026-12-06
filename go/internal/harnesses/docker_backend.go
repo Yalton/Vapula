@@ -92,7 +92,7 @@ func BuildHarnessDockerArgs(spec RunSpec) []string {
 	case "claude":
 		args = append(args, "claude", "-p", spec.Prompt)
 	default:
-		args = append(args, "opencode", "run", spec.Prompt)
+		args = append(args, "opencode", "run", "--format", "json", spec.Prompt)
 	}
 	return args
 }
