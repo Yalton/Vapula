@@ -46,11 +46,11 @@ model {
     go_core = component 'Go core packages' {
       summary 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, …'
       description 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient).'
-      technology '19 files, 31 symbols'
+      technology '24 files, 51 symbols'
     }
     go_cmd = component 'Go binary entrypoints' {
       description 'Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.'
-      technology '6 files, 0 symbols'
+      technology '7 files, 0 symbols'
     }
     deploy = component 'Deployment and operations' {
       description 'Docker, systemd units, install and deploy scripts, firewall, backup and test-runner shell scripts.'
@@ -77,7 +77,7 @@ model {
     description 'imports (9)'
   }
   Vapula.go_cmd -[uses]-> Vapula.go_core {
-    description 'imports (1)'
+    description 'imports (3)'
   }
   Vapula.ui -[uses]-> Vapula.controller {
     description 'imports (3)'
