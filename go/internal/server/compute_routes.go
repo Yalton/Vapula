@@ -1,0 +1,225 @@
+package server
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"vapula.dev/vapula/internal/runner"
+)
+
+type computeHostState struct {
+	Name          string   `json:"name"`
+	DataURL       string   `json:"data_url"`
+	Labels        []string `json:"labels"`
+	Cores         int      `json:"cores"`
+	MemoryMB      int      `json:"memory_mb"`
+	ActiveRuns    int      `json:"active_runs"`
+	FreeCores     float64  `json:"free_cores"`
+	Load1m        float64  `json:"load_1m"`
+	RunnerVersion string   `json:"runner_version"`
+	Enabled       bool     `json:"enabled"`
+	LastSeenAt    int64    `json:"last_seen_at"`
+}
+
+type computeRunRecord struct {
+	ID      string   `json:"id"`
+	Host    string   `json:"host"`
+	DataURL string   `json:"data_url"`
+	State   string   `json:"state"`
+	Command []string `json:"command"`
+	Exit    *int     `json:"exit_code,omitempty"`
+	Created int64    `json:"created_at"`
+}
+
+type computePoolState struct {
+	mu      sync.RWMutex
+	runners map[string]VapulaComputeRunner // token_sha256 -> runner
+	secrets map[string]string              // host name -> ticket_secret
+	hosts   map[string]*computeHostState
+	runs    map[string]*computeRunRecord
+}
+
+func newComputePoolState(cfg VapulaComputeConfig) *computePoolState {
+	cp := &computePoolState{
+		runners: make(map[string]VapulaComputeRunner),
+		secrets: make(map[string]string),
+		hosts:   make(map[string]*computeHostState),
+		runs:    make(map[string]*computeRunRecord),
+	}
+	for _, r := range cfg.Runners {
+		if r.TokenSHA256 != "" {
+			cp.runners[strings.ToLower(strings.TrimSpace(r.TokenSHA256))] = r
+		}
+		if r.Name != "" && r.TicketSecret != "" {
+			cp.secrets[r.Name] = r.TicketSecret
+		}
+	}
+	return cp
+}
+
+func (cp *computePoolState) authRunner(r *http.Request) (VapulaComputeRunner, bool) {
+	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(hdr) <= 7 || !strings.EqualFold(hdr[:7], "Bearer ") {
+		return VapulaComputeRunner{}, false
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(hdr[7:])))
+	hashHex := hex.EncodeToString(sum[:])
+	cp.mu.RLock()
+	rn, ok := cp.runners[hashHex]
+	cp.mu.RUnlock()
+	return rn, ok
+}
+
+func (s *Server) registerComputePoolRoutes() {
+	cp := newComputePoolState(s.vapulaCfg.Compute)
+
+	s.mux.HandleFunc("POST /api/v1/compute/hosts/register", func(w http.ResponseWriter, r *http.Request) {
+		rn, ok := cp.authRunner(r)
+		if !ok {
+			writeError(w, r, http.StatusUnauthorized, "invalid runner token", "", nil)
+			return
+		}
+		var body struct {
+			DataURL       string   `json:"data_url"`
+			Labels        []string `json:"labels"`
+			Cores         int      `json:"cores"`
+			MemoryMB      int      `json:"memory_mb"`
+			RunnerVersion string   `json:"runner_version"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		cp.mu.Lock()
+		cp.hosts[rn.Name] = &computeHostState{
+			Name: rn.Name, DataURL: body.DataURL, Labels: body.Labels,
+			Cores: body.Cores, MemoryMB: body.MemoryMB, FreeCores: float64(body.Cores),
+			RunnerVersion: body.RunnerVersion, Enabled: true, LastSeenAt: time.Now().Unix(),
+		}
+		cp.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "host": rn.Name})
+	})
+
+	s.mux.HandleFunc("POST /api/v1/compute/hosts/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		rn, ok := cp.authRunner(r)
+		if !ok {
+			writeError(w, r, http.StatusUnauthorized, "invalid runner token", "", nil)
+			return
+		}
+		var body struct {
+			ActiveRuns int     `json:"active_runs"`
+			Load1m     float64 `json:"load_1m"`
+			FreeCores  float64 `json:"free_cores"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		cp.mu.Lock()
+		h, exists := cp.hosts[rn.Name]
+		if !exists {
+			h = &computeHostState{Name: rn.Name, Enabled: true}
+			cp.hosts[rn.Name] = h
+		}
+		h.ActiveRuns = body.ActiveRuns
+		h.Load1m = body.Load1m
+		if body.FreeCores > 0 {
+			h.FreeCores = body.FreeCores
+		}
+		h.LastSeenAt = time.Now().Unix()
+		cp.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	s.mux.Handle("GET /api/v1/compute/pool", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cp.mu.RLock()
+		hosts := make([]*computeHostState, 0, len(cp.hosts))
+		for _, h := range cp.hosts {
+			hosts = append(hosts, h)
+		}
+		configured := len(cp.secrets)
+		cp.mu.RUnlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":            s.vapulaCfg.Compute.Enabled,
+			"configured_runners": configured,
+			"hosts":              hosts,
+		})
+	})))
+
+	s.mux.Handle("POST /api/v1/compute/runs", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Command []string `json:"command"`
+			Tree    string   `json:"tree"`
+			Image   string   `json:"image"`
+			Labels  []string `json:"labels"`
+			DryRun  bool     `json:"dry_run"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
+			return
+		}
+		cp.mu.RLock()
+		var best *computeHostState
+		for _, h := range cp.hosts {
+			if !h.Enabled || time.Since(time.Unix(h.LastSeenAt, 0)) > 5*time.Minute {
+				continue
+			}
+			if best == nil || h.FreeCores > best.FreeCores {
+				best = h
+			}
+		}
+		secret := ""
+		if best != nil {
+			secret = cp.secrets[best.Name]
+		}
+		cp.mu.RUnlock()
+		if best == nil {
+			writeError(w, r, http.StatusServiceUnavailable, "no online compute pool hosts", "", nil)
+			return
+		}
+		b := make([]byte, 5)
+		_, _ = rand.Read(b)
+		runID := "r-" + hex.EncodeToString(b)
+		reqBytes, _ := json.Marshal(body)
+		tok, _ := runner.SignTicket(secret, runID, "cli", time.Now().Add(5*time.Minute).Unix(), reqBytes, body.Tree)
+		rec := &computeRunRecord{ID: runID, Host: best.Name, DataURL: best.DataURL, State: "leased", Command: body.Command, Created: time.Now().Unix()}
+		if !body.DryRun {
+			cp.mu.Lock()
+			cp.runs[runID] = rec
+			cp.mu.Unlock()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"run_id": runID, "host": best.Name, "data_url": best.DataURL, "ticket": tok,
+		})
+	})))
+
+	s.mux.Handle("GET /api/v1/compute/runs/{id}", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cp.mu.RLock()
+		rec := cp.runs[r.PathValue("id")]
+		cp.mu.RUnlock()
+		if rec == nil {
+			writeError(w, r, http.StatusNotFound, "run not found", "id", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, rec)
+	})))
+
+	s.mux.HandleFunc("POST /api/v1/compute/runs/{id}/result", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := cp.authRunner(r); !ok {
+			writeError(w, r, http.StatusUnauthorized, "invalid runner token", "", nil)
+			return
+		}
+		var body struct {
+			ExitCode int    `json:"exit_code"`
+			State    string `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		cp.mu.Lock()
+		if rec := cp.runs[r.PathValue("id")]; rec != nil {
+			rec.Exit = &body.ExitCode
+			rec.State = body.State
+		}
+		cp.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+}

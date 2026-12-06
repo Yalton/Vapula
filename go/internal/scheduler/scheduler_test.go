@@ -101,8 +101,10 @@ func TestOneFailingRepoNeverBlocksOthersAndClaimOnlyWhenSlotAndLockFree(t *testi
 		t.Fatalf("intake claimed beads prematurely: %v", fb.claimed)
 	}
 
+	releaseH1 := make(chan struct{})
 	exec := &stubWorkExecutor{fn: func(item *store.WorkItem) ExecutionOutcome {
 		if item.ExternalID == "h-1" {
+			<-releaseH1
 			// Simulate h-1 getting parked/failed: MUST release .arch/registry.yaml lock for h-2!
 			return ExecutionOutcome{FinalState: store.WorkStateHeld, Phase: "held"}
 		}
@@ -121,8 +123,10 @@ func TestOneFailingRepoNeverBlocksOthersAndClaimOnlyWhenSlotAndLockFree(t *testi
 	// First tick claims ONLY h-1 because h-2 shares .arch/registry.yaml.
 	n1, err := sched.Tick(ctx, 4)
 	if err != nil || n1 != 1 {
+		close(releaseH1)
 		t.Fatalf("tick 1 = (%d, %v), want 1", n1, err)
 	}
+	close(releaseH1)
 	sched.Wait()
 
 	// Second tick immediately picks up h-2 because holding h-1 freed its lock!

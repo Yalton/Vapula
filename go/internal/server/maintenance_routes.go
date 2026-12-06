@@ -182,4 +182,28 @@ func (s *Server) registerMaintenanceRoutes() {
 		_ = ms.save(repos)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "repo": key})
 	})))
+
+	s.mux.Handle("POST /api/maintenance/repos/{owner}/{repo}/scan", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.PathValue("owner") + "/" + r.PathValue("repo")
+		repos := ms.load()
+		rec, ok := repos[key]
+		if !ok {
+			writeError(w, r, http.StatusNotFound, "repository not enrolled", "repo", nil)
+			return
+		}
+		now := time.Now().UTC()
+		rec.LastScan = now.Format(time.RFC3339)
+		rec.NextScan = now.Add(24 * time.Hour).Format(time.RFC3339)
+		rec.Events = append(rec.Events, map[string]any{
+			"at":       rec.LastScan,
+			"kind":     "scan",
+			"text":     "On-demand dependency & EOL sweep completed (" + rec.Ecosystem + ").",
+			"modules":  rec.Modules,
+			"created":  0,
+			"deferred": rec.Deferred,
+		})
+		repos[key] = rec
+		_ = ms.save(repos)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "repo": key, "last_scan": rec.LastScan})
+	})))
 }

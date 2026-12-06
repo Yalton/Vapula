@@ -76,10 +76,22 @@ func (s *Server) registerProjectRoutes() {
 		repo := strings.TrimSpace(r.URL.Query().Get("repo"))
 		db := strings.TrimSpace(r.URL.Query().Get("database"))
 		if db == "" && strings.Contains(repo, "/") {
-			_, name, _ := strings.Cut(repo, "/")
-			db = name
+			owner, name, _ := strings.Cut(repo, "/")
+			if home, err := os.UserHomeDir(); err == nil {
+				cand := filepath.Join(home, "agent-fleet", "beads", owner+"-"+name)
+				if st, err := os.Stat(cand); err == nil && st.IsDir() {
+					db = cand
+				}
+			}
+			if db == "" {
+				db = name
+			}
 		}
 		writeJSON(w, http.StatusOK, projSvc.BuildRepoView(r.Context(), repo, db))
+	})))
+
+	s.mux.Handle("POST /api/projects/plan", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.handlePlanProject(w, r, ps)
 	})))
 
 	s.mux.Handle("GET /api/projects", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -169,6 +181,49 @@ func (s *Server) registerProjectRoutes() {
 		_ = ps.save(next)
 		writeJSON(w, http.StatusOK, map[string]any{})
 	})))
+}
+
+func (s *Server) handlePlanProject(w http.ResponseWriter, r *http.Request, ps *projectStore) {
+	var body struct {
+		Repo     string `json:"repo"`
+		Agent    string `json:"agent"`
+		Kind     string `json:"kind"`
+		Text     string `json:"text"`
+		PastGate string `json:"past_usage_gate"`
+		Approval bool   `json:"approval"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Repo == "" || strings.TrimSpace(body.Text) == "" {
+		writeError(w, r, http.StatusBadRequest, "repo and text are required", "repo", nil)
+		return
+	}
+	if body.PastGate == "" {
+		body.PastGate = "inherit"
+	}
+	if body.Kind == "" {
+		body.Kind = "spec"
+	}
+	_, db, _ := strings.Cut(body.Repo, "/")
+	now := time.Now().UTC().Format(time.RFC3339)
+	buf := make([]byte, 5)
+	_, _ = rand.Read(buf)
+	pr := projectRecord{
+		ID:            "proj-" + hex.EncodeToString(buf),
+		Repo:          body.Repo,
+		Database:      db,
+		Epics:         []string{},
+		Agent:         body.Agent,
+		PastGate:      body.PastGate,
+		NeedsApproval: body.Approval,
+		Source:        body.Kind,
+		State:         "planning",
+		Labels:        "pending",
+		LabelsFailed:  []any{},
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	items := append(ps.load(), pr)
+	_ = ps.save(items)
+	writeJSON(w, http.StatusOK, map[string]any{"project": pr})
 }
 
 func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, ps *projectStore, mutate func(*projectRecord)) {

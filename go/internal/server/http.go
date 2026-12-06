@@ -18,25 +18,33 @@ import (
 
 // Server serves the Vapula HTTP/SSE API and the React Web UI bundle.
 type Server struct {
-	cfg      config.Config
-	store    *store.Store
-	settings *SettingsStore
-	auth     *AuthManager
-	hub      *SSEHub
-	sessions *harnesses.SessionRegistry
-	forge    adapters.Forge
-	mux      *http.ServeMux
+	cfg        config.Config
+	vapulaCfg  VapulaConfig
+	store      *store.Store
+	settings   *SettingsStore
+	auth       *AuthManager
+	hub        *SSEHub
+	sessions   *harnesses.SessionRegistry
+	forge      adapters.Forge
+	forgeToken string
+	mux        *http.ServeMux
 }
 
 // New constructs a Server wired to cfg and st.
 func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
+	vcfg, _ := LoadVapulaConfig("")
+	auth := NewAuthManager("")
+	for _, c := range vcfg.APIClients {
+		auth.AddBearerHash(c.TokenSHA256, c.Name)
+	}
 	s := &Server{
-		cfg:      cfg,
-		store:    st,
-		settings: NewSettingsStore(filepath.Join(cfg.StateDir, "settings.json")),
-		auth:     NewAuthManager(""),
-		hub:      NewSSEHub(),
-		mux:      http.NewServeMux(),
+		cfg:       cfg,
+		vapulaCfg: vcfg,
+		store:     st,
+		settings:  NewSettingsStore(filepath.Join(cfg.StateDir, "settings.json")),
+		auth:      auth,
+		hub:       NewSSEHub(),
+		mux:       http.NewServeMux(),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -66,6 +74,22 @@ func WithSessions(reg *harnesses.SessionRegistry) Option {
 func WithForge(f adapters.Forge) Option {
 	return func(s *Server) {
 		s.forge = f
+	}
+}
+
+// WithForgeToken supplies the Forgejo token for automated maintenance enrollment PRs.
+func WithForgeToken(tok string) Option {
+	return func(s *Server) {
+		s.forgeToken = tok
+	}
+}
+
+// WithScryptAuth enables scrypt password authentication from ~/.config/vapula/config.json.
+func WithScryptAuth() Option {
+	return func(s *Server) {
+		if s.vapulaCfg.PasswordScrypt != "" {
+			s.auth.SetPasswordScrypt(s.vapulaCfg.PasswordScrypt)
+		}
 	}
 }
 
@@ -110,6 +134,7 @@ func (s *Server) registerRoutes() {
 
 	s.registerCoordRoutes()
 	s.registerFeatureRoutes()
+	s.registerComputePoolRoutes()
 	s.mux.HandleFunc("/", s.handleUI)
 }
 

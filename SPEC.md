@@ -46,11 +46,18 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `POST /api/threads/{id}/messages` — steer a live ACP session mid-run or queue a follow-up turn.
 - `POST /api/threads/{id}/agent-messages` — steer a team job agent by address.
 - `POST /api/v1/compute/lease` — select a warm compute-pool host and issue a signed v2 run ticket.
+- `POST /api/v1/compute/hosts/register` — register a compute pool host runner with bearer token.
+- `POST /api/v1/compute/hosts/heartbeat` — report live runner load and active run counts.
+- `GET /api/v1/compute/pool` — list configured and online compute pool hosts.
+- `POST /api/v1/compute/runs` — lease a compute pool host and issue a signed v2 run ticket.
+- `GET /api/v1/compute/runs/{id}` — inspect a compute pool run record.
+- `POST /api/v1/compute/runs/{id}/result` — record final exit status for a compute pool run.
 - `POST /api/threads` — create a multi-agent team job thread and enqueue piece DAG items.
 - `GET /api/standing-teams` — list configured standing teams.
 - `GET /api/projects/repo` — build live ProjectRepo / ProjectView lanes directly from Beads.
 - `GET /api/projects` — list active projects for a repository.
 - `POST /api/projects` — create and persist a new project for repository epics.
+- `POST /api/projects/plan` — start a spec or concept planning project.
 - `POST /api/projects/{id}/release` — release a project from active fleet ownership.
 - `POST /api/projects/{id}/handoff` — hand off a project to another agent.
 - `PUT /api/projects/{id}/usage-gate` — update a project's usage gate setting.
@@ -61,3 +68,4 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/maintenance/repos/{owner}/{repo}/issues` — list open maintenance issues for a repository.
 - `DELETE /api/maintenance/repos/{owner}/{repo}` — unenroll a repository from maintenance sweeps.
 - `POST /api/maintenance/repos/{owner}/{repo}/remove` — remove an unenrolled repository record.
+- `POST /api/maintenance/repos/{owner}/{repo}/scan` — trigger an on-demand maintenance scan.
